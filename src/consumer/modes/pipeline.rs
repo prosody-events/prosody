@@ -19,7 +19,7 @@ use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
-    build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
+    build_common_middleware, build_typed_state, cassandra_deps, memory_deps, own_loader,
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::heartbeat::HeartbeatRegistry;
@@ -222,8 +222,9 @@ where
                 .await
             }
             (false, TriggerStoreConfiguration::Cassandra(config)) => {
-                let deps = cassandra_deps(&setup, config, response.request_subsystem()).await?;
-                Self::pipeline_consumer_with_policy(
+                let (deps, loader) =
+                    cassandra_deps(&setup, config, response.request_subsystem()).await?;
+                let built = Self::pipeline_consumer_with_policy(
                     TypedConsumerSetup {
                         consumer: setup.consumer,
                         common: setup.common,
@@ -234,7 +235,8 @@ where
                     handler,
                     response,
                 )
-                .await
+                .await;
+                own_loader(built, loader).await
             }
         }
     }

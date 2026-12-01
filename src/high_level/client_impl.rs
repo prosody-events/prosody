@@ -462,6 +462,11 @@ where
             consumer.shutdown().await;
         }
 
+        // The consumer shares this loader, so it stops after the consumer.
+        if let Some(reader) = self.reader.get() {
+            reader.shutdown().await;
+        }
+
         self.router.shutdown().await?;
         Ok(())
     }

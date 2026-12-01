@@ -17,7 +17,7 @@ use crate::consumer::middleware::topic::FailureTopicMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
-    build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
+    build_common_middleware, build_typed_state, cassandra_deps, memory_deps, own_loader,
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::high_level::config::TriggerStoreConfiguration;
@@ -131,8 +131,9 @@ where
                 .await
             }
             (false, TriggerStoreConfiguration::Cassandra(config)) => {
-                let deps = cassandra_deps(&setup, config, response.request_subsystem()).await?;
-                Self::low_latency_consumer_with_policy(
+                let (deps, loader) =
+                    cassandra_deps(&setup, config, response.request_subsystem()).await?;
+                let built = Self::low_latency_consumer_with_policy(
                     TypedConsumerSetup {
                         consumer: setup.consumer,
                         common: setup.common,
@@ -144,7 +145,8 @@ where
                     handler,
                     response,
                 )
-                .await
+                .await;
+                own_loader(built, loader).await
             }
         }
     }

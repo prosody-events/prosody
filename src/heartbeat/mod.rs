@@ -199,7 +199,13 @@ impl Heartbeat {
     /// This method sleeps for a duration calculated as the stall threshold
     /// divided by `HEARTBEAT_MARGIN`.
     pub async fn next(&self) {
-        sleep(self.inner.stall_threshold / HEARTBEAT_MARGIN).await;
+        sleep(self.interval()).await;
+    }
+
+    /// Returns the time between two heartbeat checks: the stall threshold
+    /// divided by `HEARTBEAT_MARGIN`.
+    pub(crate) fn interval(&self) -> Duration {
+        self.inner.stall_threshold / HEARTBEAT_MARGIN
     }
 
     /// Returns `true` if the time since the last heartbeat exceeds the

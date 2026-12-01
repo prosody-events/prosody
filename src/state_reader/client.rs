@@ -54,6 +54,14 @@ where
         StateReader::new(&self.deps, subsystem, descriptor)
     }
 
+    /// Stops the shared message loader. See
+    /// [`StateReaderDependencies::shutdown`].
+    ///
+    /// Await it before the Tokio runtime drops.
+    pub async fn shutdown(&self) {
+        self.deps.shutdown().await;
+    }
+
     pub(crate) fn deps(&self) -> StateReaderDependencies<C, B> {
         self.deps.clone()
     }

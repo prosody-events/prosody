@@ -148,6 +148,7 @@ pub(crate) use crate::consumer::wiring::state::{
     CassandraStateProvider, KeyedStateInputs, MemoryStateProvider,
 };
 use crate::heartbeat::HeartbeatRegistry;
+use crate::loader::KafkaLoader;
 pub use crate::otel::SpanRelation;
 pub use crate::state::config::{KeyedStateConfiguration, KeyedStateConfigurationBuilderError};
 // `descriptor::Keyed` (the key-axis lifter) is deliberately not re-exported
@@ -159,7 +160,6 @@ use crossbeam_utils::CachePadded;
 use educe::Educe;
 use futures::executor::block_on;
 use parking_lot::{Mutex, RwLock};
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
@@ -215,8 +215,9 @@ struct RuntimeState {
 /// one, and exactly one caller ever does. So holding this value is what proves
 /// a caller owns the teardown, and every other caller gets `None` and touches
 /// nothing shared.
-struct Teardown {
+struct Teardown<C: Codec> {
     probe_server: Option<ProbeServer>,
+    loader: Option<KafkaLoader<C>>,
 }
 
 /// High-level Kafka consumer implementation.
@@ -257,10 +258,11 @@ pub struct ProsodyConsumer<C: Codec = JsonCodec> {
     #[educe(Debug(ignore))]
     heartbeats: HeartbeatRegistry,
 
-    /// Names the codec of the consumer's payloads. The codec itself runs on
-    /// the partition tasks.
+    /// The Kafka loader that this consumer built with its own reader
+    /// dependencies. Teardown stops it after the sweep. `None` when the caller
+    /// owns the loader, or when the backend loads from memory.
     #[educe(Debug(ignore))]
-    _codec: PhantomData<fn() -> C>,
+    loader: Option<KafkaLoader<C>>,
 }
 
 /// Every clone reaches the same consumer, so a clone is a second owner and
@@ -278,7 +280,7 @@ impl<C: Codec> Clone for ProsodyConsumer<C> {
             assignment: self.assignment.clone(),
             runtime_state: Arc::clone(&self.runtime_state),
             heartbeats: self.heartbeats.clone(),
-            _codec: PhantomData,
+            loader: self.loader.clone(),
         }
     }
 }
@@ -326,8 +328,8 @@ impl<C: Codec> ProsodyConsumer<C> {
 
     /// Stops this consumer after all handlers finish.
     ///
-    /// It stops the poll loop, sweeps each partition, and stops the probe
-    /// server.
+    /// It stops the poll loop, sweeps each partition, and stops the Kafka
+    /// loader that it built and the probe server.
     ///
     /// A second call finds no runtime state and does no work.
     /// A call on a clone behaves the same after another clone stops the
@@ -351,7 +353,7 @@ impl<C: Codec> ProsodyConsumer<C> {
     /// Answers `None` to every caller but the one that takes the runtime state,
     /// so a losing caller runs no teardown step. The winner gets the poll
     /// loop's join failure for its caller to log.
-    async fn stop_polling(&mut self) -> Option<(Teardown, Option<ShutdownError>)> {
+    async fn stop_polling(&mut self) -> Option<(Teardown<C>, Option<ShutdownError>)> {
         let RuntimeState {
             poll_handle,
             probe_server,
@@ -365,16 +367,24 @@ impl<C: Codec> ProsodyConsumer<C> {
                 message: format!("{error:#}"),
             }),
         };
-        Some((Teardown { probe_server }, poll_failure))
+        let teardown = Teardown {
+            probe_server,
+            loader: self.loader.take(),
+        };
+        Some((teardown, poll_failure))
     }
 }
 
-impl Teardown {
-    /// Stops the probe server after all partition handlers stop.
+impl<C: Codec> Teardown<C> {
+    /// Stops the Kafka loader and the probe server after all partition
+    /// handlers stop.
     ///
     /// The [`Swept`](sweep::Swept) proof is the parameter, and only the sweep
     /// mints one, so this step cannot run before the sweep.
     async fn release(self, _swept: sweep::Swept) {
+        if let Some(loader) = self.loader {
+            loader.stop().await;
+        }
         if let Some(probe_server) = self.probe_server {
             probe_server.shutdown().await;
         }

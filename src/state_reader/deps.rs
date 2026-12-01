@@ -8,7 +8,7 @@ use crate::consumer::{ConsumerConfiguration, KeyedStateConfiguration};
 use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
-use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::loader::{KafkaLoader, MemoryLoader, MessageLoader};
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CellQueries, IdentityQueries, PublicationQueries,
@@ -199,6 +199,14 @@ where
     #[must_use]
     pub fn is_stalled(&self) -> bool {
         self.heartbeats.any_stalled()
+    }
+
+    /// Stops the shared message loader and waits until it releases its
+    /// resources. See [`MessageLoader::shutdown`].
+    ///
+    /// Every clone and reader shares the loader, so later message loads fail.
+    pub async fn shutdown(&self) {
+        self.backend.loader().shutdown().await;
     }
 
     pub(crate) fn backend(&self) -> &Arc<B> {

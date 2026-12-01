@@ -52,12 +52,14 @@ fn consumer_capacity_provisions_one_resolve_batch_per_event() {
 
 #[tokio::test]
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
-    let (tx, _rx) = mpsc::channel(1);
+    let (commands, _queue) = channel();
+    let (_done, stopped) = oneshot::channel();
     let loader = KafkaLoader::<JsonCodec> {
-        tx,
+        commands,
         semaphore: Arc::new(Semaphore::new(0)),
         cache: Arc::new(Cache::new(1)),
         message_spans: SpanRelation::default(),
+        stopped: stopped.shared(),
     };
 
     let error = timeout(
@@ -201,6 +203,7 @@ mod interleaved;
 mod loading;
 mod rack;
 mod seek_decision;
+mod shutdown;
 /// Unit tests proving `create_load_span` wires the "load" span to the
 /// producer-propagated context exactly as [`related_span!`] dictates, for
 /// both `SpanRelation` modes. No Kafka required.

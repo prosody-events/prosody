@@ -1,15 +1,22 @@
 use super::request::{handle_request, seek_to_first_active_offset, unassign_partition};
 use super::{
-    ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Handle, HashMap, Heartbeat,
-    KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset, Partition,
-    RecordMeta, Request, Responses, Span, SpanRelation, TextMapCompositePropagator, Timeout, Topic,
-    TryRecvError, debug, decode_record, error, mpsc, new_propagator, related_span, select, warn,
+    ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Command, Duration, HashMap,
+    Heartbeat, KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset,
+    Partition, Receiver, RecordMeta, RecvTimeoutError, Responses, Span, SpanRelation,
+    TextMapCompositePropagator, Timeout, Topic, debug, decode_record, error, new_propagator,
+    related_span, warn,
 };
 use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
 
+/// Serves load requests until a [`Command::Stop`] arrives or every sender
+/// drops.
+///
+/// The loop runs on its own thread and uses no Tokio resource. So a Tokio
+/// runtime can shut down at any time without a wait for this loop and without
+/// a wake into a stopped timer driver.
 pub(super) fn poll_loop<C: Codec>(
-    mut rx: mpsc::Receiver<Request<C::Payload>>,
+    commands: &Receiver<Command<C::Payload>>,
     consumer: &BaseConsumer<LogContext>,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
@@ -25,31 +32,26 @@ pub(super) fn poll_loop<C: Codec>(
     loop {
         heartbeat.beat();
 
-        // Drain all pending requests
+        // An idle loop waits one heartbeat interval for its first command.
+        // Then it takes each queued command without a wait.
+        let mut wait = if active.is_empty() {
+            heartbeat.interval()
+        } else {
+            Duration::ZERO
+        };
         loop {
-            match rx.try_recv() {
-                Ok(request) => handle_request(request, &mut active, consumer),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
+            match commands.recv_timeout(wait) {
+                Ok(Command::Load(request)) => handle_request(request, &mut active, consumer),
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     debug!("Message loader poll loop shutting down");
                     return;
                 }
+                Err(RecvTimeoutError::Timeout) => break,
             }
+            wait = Duration::ZERO;
         }
 
-        // If idle, wait for a request (with heartbeat timeout)
         if active.is_empty() {
-            debug!("Poll loop idle, waiting for requests");
-            if let Some(request) = Handle::current().block_on(async {
-                select! {
-                    r = rx.recv() => r,
-                    () = heartbeat.next() => None,
-                }
-            }) {
-                handle_request(request, &mut active, consumer);
-            }
-
-            // Channel close (None from recv) detected on next drain iteration
             continue;
         }
 

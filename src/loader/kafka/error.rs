@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use rdkafka::error::KafkaError;
@@ -64,15 +65,20 @@ pub enum KafkaLoaderError {
     /// Failed to retrieve the hostname for the consumer client ID.
     #[error("failed to get hostname: {0:#}")]
     Hostname(Arc<whoami::Error>),
+
+    /// Failed to start the poll thread.
+    #[error("failed to start the Kafka loader poll thread: {0:#}")]
+    Thread(Arc<io::Error>),
 }
 
 impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::LoaderShutdown | Self::ConsumerCreation(_) | Self::Hostname(_) => {
-                ErrorCategory::Terminal
-            }
+            Self::LoaderShutdown
+            | Self::ConsumerCreation(_)
+            | Self::Hostname(_)
+            | Self::Thread(_) => ErrorCategory::Terminal,
 
             Self::CapacityExhausted => ErrorCategory::Transient,
 
