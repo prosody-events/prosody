@@ -4,15 +4,14 @@
 //! poll thread. The loader needs no broker to start and stop.
 
 use super::{EventLog, consumer_config, start};
+use crate::JsonCodec;
 use crate::consumer::ConsumerError;
 use crate::consumer::decode::IgnoreRequests;
 use crate::consumer::wiring::own_loader;
 use crate::heartbeat::HeartbeatRegistry;
-use crate::loader::{KafkaLoader, KafkaLoaderError, MessageLoader};
-use crate::{JsonCodec, Topic};
+use crate::loader::KafkaLoader;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
-use futures::FutureExt;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -33,7 +32,10 @@ async fn a_failed_build_stops_the_loader() -> Result<()> {
         matches!(built, Err(ConsumerError::MockCluster { .. })),
         "the build failure did not reach the caller"
     );
-    ensure!(stopped(&handle), "the failed build left the loader running");
+    ensure!(
+        handle.has_stopped(),
+        "the failed build left the loader running"
+    );
     Ok(())
 }
 
@@ -50,19 +52,8 @@ async fn a_consumer_shutdown_stops_the_loader_that_it_owns() -> Result<()> {
     own_loader(Ok(consumer), loader).await?.shutdown().await;
 
     ensure!(
-        stopped(&handle),
+        handle.has_stopped(),
         "the consumer shutdown left the loader running"
     );
     Ok(())
-}
-
-/// Whether the poll thread of `handle` has ended. A stopped loader refuses a
-/// load before it waits. A live one waits for a broker that the test does not
-/// run.
-fn stopped(handle: &KafkaLoader<JsonCodec>) -> bool {
-    let load = handle.load_message(Topic::from("orders"), 0, 0);
-    matches!(
-        load.now_or_never(),
-        Some(Err(KafkaLoaderError::LoaderShutdown))
-    )
 }
