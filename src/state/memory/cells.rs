@@ -10,6 +10,7 @@ use crate::state::{CollectionId, EventRef};
 use ahash::RandomState;
 use async_stream::try_stream;
 use bytes::Bytes;
+use educe::Educe;
 use futures::Stream;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -48,9 +49,15 @@ type MarkerMap = scc::HashMap<CollectionId, MarkerState, RandomState>;
 /// else while you hold an entry. scc gives a released bucket lock to the next
 /// waiter, so a blocking waiter can stop the worker thread that must run the
 /// async task that owns the lock.
-#[derive(Clone, Debug, Default)]
+///
+/// The `Debug` form omits both maps, because scc formats a map with blocking
+/// calls.
+#[derive(Clone, Default, Educe)]
+#[educe(Debug)]
 pub struct MemoryCells {
+    #[educe(Debug(ignore))]
     pub(super) inner: Arc<CellMap>,
+    #[educe(Debug(ignore))]
     pub(super) markers: Arc<MarkerMap>,
 }
 
