@@ -57,6 +57,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 mod lifecycle;
+mod loader;
 mod rack;
 mod responding;
 mod selection;

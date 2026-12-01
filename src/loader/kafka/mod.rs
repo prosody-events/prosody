@@ -9,8 +9,9 @@
 //! - **Dedicated consumer**: Uses a separate [`BaseConsumer`] with manual
 //!   partition assignment to avoid interfering with the primary consumer's
 //!   group coordination
-//! - **Dedicated poll thread**: One thread that uses no Tokio resource polls
-//!   Kafka and fulfills load requests. [`MessageLoader::shutdown`] stops it.
+//! - **Dedicated poll thread**: One thread polls Kafka and fulfills load
+//!   requests. [`MessageLoader::shutdown`] stops it. [`poll_loop`] states why a
+//!   Tokio runtime can drop while it runs.
 //! - **Backpressure**: Semaphore-based permits limit concurrent decoding
 //!   operations
 //! - **Lazy validation**: Detects deleted offsets by comparing requested vs
@@ -167,8 +168,7 @@ type LoadedCache<P> = Arc<Cache<(Topic, Partition, Offset), DecodedRecord<P>>>;
 ///
 /// All clones share one poll thread. The thread stops when
 /// [`MessageLoader::shutdown`] runs through any clone, or when the last clone
-/// drops. The thread uses no Tokio resource, so a runtime can drop while a
-/// clone lives. Await `shutdown` before the runtime drops, so that the Kafka
+/// drops. Await `shutdown` before the runtime drops, so that the Kafka
 /// consumer closes cleanly.
 pub struct KafkaLoader<C: Codec = JsonCodec> {
     /// Commands to the poll thread. The queue has no fixed capacity, and it
@@ -265,9 +265,8 @@ impl<C: Codec> KafkaLoader<C> {
 
         let message_spans = config.message_spans;
         let heartbeat = heartbeats.register("kafka loader");
-        // The loop waits on a std channel on a plain thread, so it polls no
-        // Tokio timer and no runtime drop waits for it. Do not use
-        // `spawn_blocking` here: a runtime drop waits for each blocking task.
+        // Do not use `spawn_blocking` here: a runtime drop waits for each
+        // blocking task.
         thread::Builder::new()
             .name("prosody-loader".to_owned())
             .spawn(move || {
@@ -293,7 +292,7 @@ impl<C: Codec> KafkaLoader<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying `BaseConsumer` cannot be created.
+    /// Returns the errors of [`Self::new`].
     pub fn for_consumer(
         consumer_config: &ConsumerConfiguration,
         responder: Option<&SubsystemName>,
@@ -316,12 +315,12 @@ impl<C: Codec> KafkaLoader<C> {
     /// consumer of any codec can stop the loader that it owns.
     pub(crate) async fn stop(&self) {
         if self.commands.send(Command::Stop).is_err() {
-            debug!("Kafka loader poll thread already stopped");
+            debug!("The poll thread of the Kafka loader already stopped");
         }
         if self.stopped.clone().await.is_err() {
             error!(
-                "The Kafka loader poll thread stopped because of a panic. Its pending loads \
-                 failed. Report this defect."
+                "The poll thread of the Kafka loader stopped because of a panic. Its pending \
+                 loads failed. Report this defect."
             );
         }
     }

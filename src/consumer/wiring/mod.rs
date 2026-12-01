@@ -113,22 +113,22 @@ where
     .with_default_read_cache_ttl(setup.common.keyed_state.read_cache_ttl)
 }
 
-/// Builds the Cassandra reader dependencies that one consumer owns. It also
-/// returns their Kafka loader, which [`own_loader`] hands to that consumer.
-pub(in crate::consumer) async fn cassandra_deps<C>(
+/// Builds a consumer with `build` over Cassandra reader dependencies that the
+/// consumer owns.
+///
+/// The teardown of the consumer stops the Kafka loader of those dependencies.
+/// A failed build stops the loader at once.
+pub(in crate::consumer) async fn with_cassandra_deps<C, F, Fut>(
     setup: &ConsumerSetup<'_>,
     config: &CassandraConfiguration,
     responder: Option<&SubsystemName>,
-) -> Result<
-    (
-        StateReaderDependencies<C, CassandraReaderBackend<C>>,
-        KafkaLoader<C>,
-    ),
-    ConsumerError,
->
+    build: F,
+) -> Result<ProsodyConsumer<C>, ConsumerError>
 where
     C: Codec,
     C::Payload: Clone,
+    F: FnOnce(StateReaderDependencies<C, CassandraReaderBackend<C>>) -> Fut,
+    Fut: Future<Output = Result<ProsodyConsumer<C>, ConsumerError>>,
 {
     let deps = StateReaderDependencies::cassandra_with_loader(
         config,
@@ -139,16 +139,12 @@ where
     .await?
     .with_default_read_cache_ttl(setup.common.keyed_state.read_cache_ttl);
     let loader = deps.backend().loader().clone();
-    Ok((deps, loader))
+    own_loader(build(deps).await, loader).await
 }
 
 /// Makes the teardown of a built consumer stop `loader`. If the build failed,
 /// it stops `loader` at once.
-///
-/// Call it only for a consumer that built the reader dependencies of `loader`.
-/// A caller that shares its dependencies with the consumer stops the loader
-/// itself.
-pub(in crate::consumer) async fn own_loader<C: Codec>(
+async fn own_loader<C: Codec>(
     built: Result<ProsodyConsumer<C>, ConsumerError>,
     loader: KafkaLoader<C>,
 ) -> Result<ProsodyConsumer<C>, ConsumerError> {

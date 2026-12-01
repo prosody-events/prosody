@@ -1,17 +1,22 @@
 //! The lifecycle of the poll thread: a shutdown through any clone, the end
-//! after the last clone drops, and a Tokio runtime drop while a clone lives.
+//! after the last clone drops, a Tokio runtime drop while a clone lives, and
+//! the loads that wait for the end.
 //!
 //! The loader needs no broker to start, wait, and stop, so these tests need no
-//! Kafka.
+//! Kafka. Without a broker, a load waits until the poll thread ends.
 
 use super::*;
 use crate::test_util::ModelProperty;
 use color_eyre::eyre::{Result, ensure, eyre};
+use serde_json::Value;
 use std::mem::replace;
 use tokio::runtime::{Builder, Runtime};
 
 /// Bounds each wait. A wait that reaches it is a hang, not a slow pass.
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// The outcome of one load through the loader under test.
+type Loaded = Result<ConsumerRecord<Value>, KafkaLoaderError>;
 
 /// One step of a loader lifecycle. An index selects a live handle, modulo the
 /// number of live handles. A step that needs a handle does nothing when none
@@ -24,19 +29,24 @@ enum Step {
     Drop(usize),
     /// Shuts down through `callers` handles at once, from handle `from`.
     Shutdown { from: usize, callers: usize },
-    /// Loads through a handle after the thread ends. A load before the end
-    /// waits for a broker, so the step skips it.
+    /// Loads through a handle.
     Load(usize),
-    /// Drops the Tokio runtime while every handle lives, then builds another.
+    /// Drops the Tokio runtime, then builds another. The drop cancels each
+    /// pending load.
     Restart,
 }
 
-/// Drives one loader and checks it against the model: the poll thread ends
-/// only through a shutdown or the drop of the last handle, and it always ends
-/// cleanly.
+/// Drives one loader and checks it against the model after each step.
+///
+/// In the model, the poll thread ends after a shutdown. It also ends when the
+/// last handle and the last pending load drop. Each load before the end waits.
+/// The end fails each pending load and each later load with
+/// [`KafkaLoaderError::LoaderShutdown`].
 struct Harness {
     runtime: Runtime,
     handles: Vec<KafkaLoader<JsonCodec>>,
+    /// The loads that wait for the end. Each one holds a handle.
+    pending: Vec<JoinHandle<Loaded>>,
     /// Completes when the poll thread ends. It holds no command sender, so it
     /// never keeps the thread alive.
     stopped: Shared<oneshot::Receiver<()>>,
@@ -66,30 +76,35 @@ impl Harness {
         let runtime = runtime()?;
         let loader = {
             let _entered = runtime.enter();
-            KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?
+            KafkaLoader::<JsonCodec>::new(config(), &HeartbeatRegistry::test())?
         };
         Ok(Self {
             runtime,
             stopped: loader.stopped.clone(),
             handles: vec![loader],
+            pending: Vec::new(),
             ended: false,
         })
     }
 
     /// Applies one step. Returns whether the loader agrees with the model.
     fn apply(&mut self, step: Step) -> Result<bool> {
-        if let Step::Restart = step {
-            let previous = replace(&mut self.runtime, runtime()?);
-            drop_runtime(previous)?;
-            return Ok(true);
-        }
+        let agrees = self.step(step)?;
+        Ok(agrees && self.waits_until_the_end())
+    }
 
+    /// Applies one step. Returns whether the outcomes of the step agree with
+    /// the model.
+    fn step(&mut self, step: Step) -> Result<bool> {
         let live = self.handles.len();
-        if live == 0 {
-            return Ok(true);
-        }
-
         match step {
+            Step::Restart => {
+                let previous = replace(&mut self.runtime, runtime()?);
+                drop_runtime(previous)?;
+                self.pending.clear();
+                self.end_without_senders()
+            }
+            _ if live == 0 => Ok(true),
             Step::Clone(index) => {
                 let handle = self.handles[index % live].clone();
                 self.handles.push(handle);
@@ -97,46 +112,91 @@ impl Harness {
             }
             Step::Drop(index) => {
                 self.handles.swap_remove(index % live);
-                if !self.handles.is_empty() || self.ended {
-                    return Ok(true);
-                }
-                self.ended = true;
-                self.wait_for_end()
+                self.end_without_senders()
             }
             Step::Shutdown { from, callers } => {
                 let from = from % live;
                 let calls =
                     (from..from + callers).map(|index| self.handles[index % live].shutdown());
                 within(&self.runtime, "a shutdown", join_all(calls))?;
-                self.ended = true;
-                Ok(matches!(self.stopped.clone().now_or_never(), Some(Ok(()))))
+                let stopped = matches!(self.stopped.clone().now_or_never(), Some(Ok(())));
+                Ok(self.end()? && stopped)
             }
             Step::Load(index) if self.ended => {
                 let load = self.handles[index % live].load_message(Topic::from("orders"), 0, 0);
-                let loaded = within(&self.runtime, "a load after the stop", load)?;
-                Ok(matches!(loaded, Err(KafkaLoaderError::LoaderShutdown)))
+                let loaded = within(&self.runtime, "a load after the end", load)?;
+                Ok(refused(&loaded))
             }
-            Step::Load(_) | Step::Restart => Ok(true),
+            Step::Load(index) => {
+                let handle = self.handles[index % live].clone();
+                let load = async move { handle.load_message(Topic::from("orders"), 0, 0).await };
+                self.pending.push(self.runtime.spawn(load));
+                Ok(true)
+            }
         }
     }
 
-    /// Stops the loader through a live handle, if one remains, and drops the
-    /// runtime. Returns whether the poll thread ended cleanly.
-    fn finish(mut self) -> Result<bool> {
-        if let Some(handle) = self.handles.first() {
-            within(&self.runtime, "the final shutdown", handle.shutdown())?;
+    /// Returns whether the poll thread and each pending load still wait. The
+    /// model expects both before the end.
+    fn waits_until_the_end(&self) -> bool {
+        self.ended
+            || (self.stopped.clone().now_or_never().is_none()
+                && !self.pending.iter().any(JoinHandle::is_finished))
+    }
+
+    /// Ends the model when no handle and no pending load remains, because then
+    /// no command sender keeps the poll thread alive. Returns whether the
+    /// loader agrees.
+    fn end_without_senders(&mut self) -> Result<bool> {
+        if self.ended || !self.handles.is_empty() || !self.pending.is_empty() {
+            return Ok(true);
         }
-        let clean = self.wait_for_end()?;
+        self.end()
+    }
+
+    /// Marks the end in the model and waits for the poll thread to end.
+    /// Returns whether the thread ended cleanly and each pending load failed
+    /// with [`KafkaLoaderError::LoaderShutdown`].
+    fn end(&mut self) -> Result<bool> {
+        self.ended = true;
+        let clean = within(&self.runtime, "the poll thread end", self.stopped.clone())?.is_ok();
+        let mut refused_all = true;
+        for load in self.pending.drain(..) {
+            let loaded = within(&self.runtime, "a pending load", load)??;
+            refused_all &= refused(&loaded);
+        }
+        Ok(clean && refused_all)
+    }
+
+    /// Ends the loader through a live handle. Without one, a runtime drop
+    /// cancels the pending loads and so ends it. Then drops the runtime.
+    /// Returns whether the loader agrees with the model.
+    fn finish(mut self) -> Result<bool> {
+        let agrees = if let Some(handle) = self.handles.first() {
+            within(&self.runtime, "the final shutdown", handle.shutdown())?;
+            self.end()?
+        } else {
+            self.step(Step::Restart)?
+        };
         self.handles.clear();
         drop_runtime(self.runtime)?;
-        Ok(clean)
+        Ok(agrees)
     }
+}
 
-    /// Waits for the poll thread to end. Returns whether it ended cleanly.
-    fn wait_for_end(&self) -> Result<bool> {
-        let ended = within(&self.runtime, "the poll thread end", self.stopped.clone())?;
-        Ok(ended.is_ok())
+/// The shared test configuration, with a permit for every pending load and a
+/// short seek, so each pass of a busy poll thread ends soon.
+fn config() -> LoaderConfiguration {
+    LoaderConfiguration {
+        max_permits: Semaphore::MAX_PERMITS,
+        seek_timeout: Duration::from_millis(1),
+        ..loader_config()
     }
+}
+
+/// Whether `loaded` is the failure of a load after the end.
+fn refused(loaded: &Loaded) -> bool {
+    matches!(loaded, Err(KafkaLoaderError::LoaderShutdown))
 }
 
 /// A multi-thread runtime, the kind that waits for its blocking tasks when it
@@ -169,9 +229,8 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
 }
 
 /// Shutdowns through any clone, concurrent shutdowns, the drop of the last
-/// clone, and runtime drops, in any order, end the poll thread cleanly. No
-/// runtime drop or shutdown hangs, and a load after the end fails with
-/// [`KafkaLoaderError::LoaderShutdown`].
+/// clone, loads, and runtime drops, in any order, agree with the model. No
+/// runtime drop or shutdown hangs, and the poll thread always ends cleanly.
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {
     fn property(steps: Vec<Step>) -> Result<bool> {
@@ -186,13 +245,18 @@ fn every_lifecycle_ends_the_poll_thread_cleanly() {
     QuickCheck::new().quickcheck(ModelProperty(property));
 }
 
-/// The defect that this module guards: a runtime drops while a clone lives.
-/// The drop must not wait for the poll thread, and it must not wake the thread
-/// into a stopped timer driver. The thread then stops cleanly on request.
+/// The defect that this module guards: a runtime drops while a clone and a
+/// load live. The drop must not wait for the poll thread, and it must not wake
+/// the thread into a stopped timer driver. The thread then stops cleanly on
+/// request.
 #[test]
 fn runtime_drop_with_a_live_loader_neither_hangs_nor_panics() -> Result<()> {
     let mut harness = Harness::start()?;
-    harness.apply(Step::Restart)?;
+    ensure!(harness.apply(Step::Load(0))?, "the load did not wait");
+    ensure!(
+        harness.apply(Step::Restart)?,
+        "the runtime drop ended the loader"
+    );
     ensure!(harness.finish()?, "the poll thread did not end cleanly");
     Ok(())
 }

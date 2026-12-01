@@ -67,7 +67,7 @@ pub enum KafkaLoaderError {
     Hostname(Arc<whoami::Error>),
 
     /// Failed to start the poll thread.
-    #[error("failed to start the Kafka loader poll thread: {0:#}")]
+    #[error("failed to start the poll thread of the Kafka loader: {0:#}")]
     Thread(Arc<io::Error>),
 }
 

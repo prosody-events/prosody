@@ -17,7 +17,7 @@ use crate::consumer::middleware::topic::FailureTopicMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
-    build_common_middleware, build_typed_state, cassandra_deps, memory_deps, own_loader,
+    build_common_middleware, build_typed_state, memory_deps, with_cassandra_deps,
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::high_level::config::TriggerStoreConfiguration;
@@ -131,22 +131,22 @@ where
                 .await
             }
             (false, TriggerStoreConfiguration::Cassandra(config)) => {
-                let (deps, loader) =
-                    cassandra_deps(&setup, config, response.request_subsystem()).await?;
-                let built = Self::low_latency_consumer_with_policy(
-                    TypedConsumerSetup {
-                        consumer: setup.consumer,
-                        common: setup.common,
-                        deps,
-                    },
-                    low_latency_config,
-                    producer,
-                    telemetry,
-                    handler,
-                    response,
-                )
-                .await;
-                own_loader(built, loader).await
+                let responder = response.request_subsystem().cloned();
+                with_cassandra_deps(&setup, config, responder.as_ref(), |deps| {
+                    Self::low_latency_consumer_with_policy(
+                        TypedConsumerSetup {
+                            consumer: setup.consumer,
+                            common: setup.common,
+                            deps,
+                        },
+                        low_latency_config,
+                        producer,
+                        telemetry,
+                        handler,
+                        response,
+                    )
+                })
+                .await
             }
         }
     }

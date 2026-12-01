@@ -1,3 +1,4 @@
+use super::worker::command_wait;
 use super::*;
 use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
@@ -7,7 +8,7 @@ use crate::heartbeat::HeartbeatRegistry;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
-use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic};
+use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic, loader_config};
 use crate::tracing::init_test_logging;
 use crate::{Offset, Partition, Topic};
 use ahash::AHashMap;
@@ -30,24 +31,32 @@ fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
 }
 
-fn loader_config() -> LoaderConfiguration {
-    LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
-        group_id: "prosody-test".to_owned(),
-        rack: None,
-        max_permits: 10,
-        cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
-        poll_interval: Duration::from_millis(1),
-        seek_timeout: Duration::from_secs(5),
-        discard_threshold: 10,
-        message_spans: SpanRelation::default(),
-        responder: None,
-    }
-}
-
 #[test]
 fn consumer_capacity_provisions_one_resolve_batch_per_event() {
     assert_eq!(loader_capacity(64), 64 * RESOLVE_FANOUT);
+}
+
+/// An idle poll loop waits for a command for less than the stall threshold, so
+/// its heartbeat never stalls. A busy loop does not wait, so it polls Kafka at
+/// once.
+#[test]
+fn an_idle_poll_loop_beats_before_a_stall() {
+    fn property(threshold_millis: u32, busy: bool) -> bool {
+        let threshold = Duration::from_millis(u64::from(threshold_millis) + 1);
+        let heartbeat = Heartbeat::new("kafka loader", threshold);
+        let mut active = ActiveRequests::<()>::default();
+        if busy {
+            active.insert((Topic::from("orders"), 0), PartitionState::default());
+        }
+
+        let wait = command_wait(&active, &heartbeat);
+        if busy {
+            wait.is_zero()
+        } else {
+            !wait.is_zero() && wait < threshold
+        }
+    }
+    QuickCheck::new().quickcheck(property as fn(u32, bool) -> bool);
 }
 
 #[tokio::test]

@@ -340,7 +340,8 @@ impl<C: Codec> ProsodyConsumer<C> {
         }
     }
 
-    /// Stops polling, drains every manager, and releases the probe server.
+    /// Stops polling, drains every manager, then stops the Kafka loader that
+    /// the consumer owns and the probe server.
     async fn finish_shutdown(&mut self) -> Option<ShutdownError> {
         let (teardown, poll_failure) = self.stop_polling().await?;
         let swept = sweep::drain_managers(&self.managers).await;

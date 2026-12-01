@@ -32,13 +32,7 @@ pub(super) fn poll_loop<C: Codec>(
     loop {
         heartbeat.beat();
 
-        // An idle loop waits one heartbeat interval for its first command.
-        // Then it takes each queued command without a wait.
-        let mut wait = if active.is_empty() {
-            heartbeat.interval()
-        } else {
-            Duration::ZERO
-        };
+        let mut wait = command_wait(&active, heartbeat);
         loop {
             match commands.recv_timeout(wait) {
                 Ok(Command::Load(request)) => handle_request(request, &mut active, consumer),
@@ -48,6 +42,7 @@ pub(super) fn poll_loop<C: Codec>(
                 }
                 Err(RecvTimeoutError::Timeout) => break,
             }
+            // Take each later queued command without a wait.
             wait = Duration::ZERO;
         }
 
@@ -95,6 +90,19 @@ pub(super) fn poll_loop<C: Codec>(
             consumer,
             config.responder.as_ref(),
         );
+    }
+}
+
+/// Returns how long the poll loop waits for its first command on one pass.
+///
+/// An idle loop waits one heartbeat interval, so it beats again before its
+/// heartbeat stalls. A loop with active requests does not wait, because it
+/// must poll Kafka.
+pub(super) fn command_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat) -> Duration {
+    if active.is_empty() {
+        heartbeat.interval()
+    } else {
+        Duration::ZERO
     }
 }
 
