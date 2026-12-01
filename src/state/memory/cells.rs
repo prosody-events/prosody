@@ -43,11 +43,11 @@ type MarkerMap = scc::HashMap<CollectionId, MarkerState, RandomState>;
 ///
 /// # Lock discipline
 ///
-/// Every access to these maps uses the blocking `_sync` interface of scc, and
-/// no access awaits while it holds an entry. scc gives a released bucket lock
-/// to the next waiter. An async waiter can thus own the lock before its task
-/// runs again. A blocking call behind that waiter stops the worker thread that
-/// must run the task, so a mix of the two interfaces can deadlock.
+/// Every access to these maps uses the async interface of scc. Never mix a
+/// `_sync` call with an `_async` call on one map, and never await anything
+/// else while you hold an entry. scc gives a released bucket lock to the next
+/// waiter, so a blocking waiter can stop the worker thread that must run the
+/// async task that owns the lock.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryCells {
     pub(super) inner: Arc<CellMap>,
@@ -61,70 +61,93 @@ impl MemoryCells {
         Self::default()
     }
 
-    pub(super) fn read_committed_cell(&self, collection: &CollectionId, cell: CellRef<'_>) -> Cell {
+    pub(super) async fn read_committed_cell(
+        &self,
+        collection: &CollectionId,
+        cell: CellRef<'_>,
+    ) -> Cell {
         self.inner
-            .read_sync(&CellLookup(collection, cell), |_, stored| stored.to_cell())
+            .read_async(&CellLookup(collection, cell), |_, stored| stored.to_cell())
+            .await
             .unwrap_or_else(|| Cell::Resolved(Committed::new(None)))
     }
 
-    pub(crate) fn marker_state(&self, collection: &CollectionId) -> MarkerState {
+    pub(crate) async fn marker_state(&self, collection: &CollectionId) -> MarkerState {
         self.markers
-            .read_sync(collection, |_, state| state.clone())
+            .read_async(collection, |_, state| state.clone())
+            .await
             .unwrap_or_default()
     }
 
-    fn reader_evidence(&self, collection: &CollectionId) -> ReaderEvidence {
-        let state = self.marker_state(collection);
-        let staged_committed = state.staged.as_ref().is_some_and(|marker| {
-            marker.touched().iter().any(|(state_type, name)| {
+    async fn reader_evidence(&self, collection: &CollectionId) -> ReaderEvidence {
+        let state = self.marker_state(collection).await;
+
+        let mut staged_committed = false;
+        if let Some(marker) = &state.staged {
+            for (state_type, name) in marker.touched() {
                 if *state_type == collection.state_type() && name == collection.name() {
-                    return false;
+                    continue;
                 }
                 let id =
                     CollectionId::new(collection.state_key().clone(), *state_type, name.clone());
-                self.marker_state(&id)
-                    .committed
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.certifies(marker))
-            })
-        });
+                staged_committed = self
+                    .markers
+                    .read_async(&id, |_, other| {
+                        other
+                            .committed
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.certifies(marker))
+                    })
+                    .await
+                    .unwrap_or(false);
+                if staged_committed {
+                    break;
+                }
+            }
+        }
+
         ReaderEvidence {
             state,
             staged_committed,
         }
     }
 
-    pub(crate) fn read_committed(
+    pub(crate) async fn read_committed(
         &self,
         collection: &CollectionId,
         cell: CellRef<'_>,
     ) -> Option<Bytes> {
-        let evidence = self.reader_evidence(collection);
+        let evidence = self.reader_evidence(collection).await;
         if !evidence.survives(cell) {
             return None;
         }
-        resolve_for_reader(&self.read_committed_cell(collection, cell), &evidence).cloned()
+        resolve_for_reader(&self.read_committed_cell(collection, cell).await, &evidence).cloned()
     }
 
-    pub(crate) fn read_committed_many<P: Projection>(
+    pub(crate) async fn read_committed_many<'a, P: Projection>(
         &self,
         collection: &CollectionId,
         section: Section,
-        batch: &ReadBatch<'_>,
-    ) -> Answers<Option<P::Payload>> {
-        let evidence = self.reader_evidence(collection);
-        batch.map(|&coordinate| {
-            let key = CellRef {
-                section,
-                coordinate,
-            };
-            if !evidence.survives(key) {
-                return None;
-            }
-            resolve_for_reader(&self.read_committed_cell(collection, key), &evidence)
-                .cloned()
-                .map(P::from_value)
-        })
+        batch: &ReadBatch<'a>,
+    ) -> Result<Answers<Option<P::Payload>>, Infallible> {
+        let evidence = &self.reader_evidence(collection).await;
+        batch
+            .read(|coordinate: &'a [u8]| {
+                cooperative(async move {
+                    let key = CellRef {
+                        section,
+                        coordinate,
+                    };
+                    if !evidence.survives(key) {
+                        return Ok(None);
+                    }
+                    let stored = self.read_committed_cell(collection, key).await;
+                    Ok(resolve_for_reader(&stored, evidence)
+                        .cloned()
+                        .map(P::from_value))
+                })
+            })
+            .await
     }
 
     pub(crate) fn scan_committed<'a>(
@@ -133,17 +156,19 @@ impl MemoryCells {
         scan: Scan<'a>,
     ) -> impl Stream<Item = Result<(CellKey, Bytes), Infallible>> + Send + use<'a> {
         try_stream! {
-            let evidence = self.reader_evidence(collection);
+            let evidence = self.reader_evidence(collection).await;
             let mut raw: Vec<(CellKey, Cell)> = Vec::new();
-            self.inner.iter_sync(|(id, cell), stored| {
-                if id == collection
-                    && cell.section == scan.section
-                    && scan.contains(&cell.coordinate)
-                {
-                    raw.push((cell.clone(), stored.to_cell()));
-                }
-                true
-            });
+            self.inner
+                .iter_async(|(id, cell), stored| {
+                    if id == collection
+                        && cell.section == scan.section
+                        && scan.contains(&cell.coordinate)
+                    {
+                        raw.push((cell.clone(), stored.to_cell()));
+                    }
+                    true
+                })
+                .await;
             raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
             if scan.dir == Direction::Backward {
                 raw.reverse();
@@ -160,33 +185,41 @@ impl MemoryCells {
     }
 
     #[cfg(test)]
-    pub(crate) fn stored_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
+    pub(crate) async fn stored_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
         let mut out = Vec::new();
-        self.inner.iter_sync(|(id, cell), _stored| {
-            if id == collection {
-                out.push(cell.clone());
-            }
-            true
-        });
+        self.inner
+            .iter_async(|(id, cell), _stored| {
+                if id == collection {
+                    out.push(cell.clone());
+                }
+                true
+            })
+            .await;
         out
     }
 
     #[cfg(test)]
-    pub(crate) fn provisional_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
+    pub(crate) async fn provisional_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
         let mut out = Vec::new();
-        self.inner.iter_sync(|(id, cell), stored| {
-            if id == collection && matches!(stored, StoredCell::Provisional { .. }) {
-                out.push(cell.clone());
-            }
-            true
-        });
+        self.inner
+            .iter_async(|(id, cell), stored| {
+                if id == collection && matches!(stored, StoredCell::Provisional { .. }) {
+                    out.push(cell.clone());
+                }
+                true
+            })
+            .await;
         out
     }
 
     #[cfg(test)]
-    pub(crate) fn unsettled_marker_of(&self, collection: &CollectionId) -> Option<EventMarker> {
+    pub(crate) async fn unsettled_marker_of(
+        &self,
+        collection: &CollectionId,
+    ) -> Option<EventMarker> {
         self.markers
-            .read_sync(collection, |_, marker| marker.staged.clone())
+            .read_async(collection, |_, marker| marker.staged.clone())
+            .await
             .flatten()
     }
 }

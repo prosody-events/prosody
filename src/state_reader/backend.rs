@@ -32,7 +32,6 @@ use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use futures::{Stream, TryStreamExt};
 use std::convert::Infallible;
 use std::error::Error;
-use std::future::ready;
 use std::marker::PhantomData;
 
 #[cfg(test)]
@@ -82,12 +81,12 @@ impl CellSource for MemoryCells {
 }
 
 impl<P: Projection> CommittedCellSource<P> for MemoryCells {
-    fn load<'a>(
-        &'a self,
-        id: &'a CollectionId,
-        cell: CellRef<'a>,
-    ) -> impl Future<Output = Result<Option<P::Payload>, Self::Error>> + Send + use<'a, P> {
-        ready(Ok(self.read_committed(id, cell).map(P::from_value)))
+    async fn load(
+        &self,
+        id: &CollectionId,
+        cell: CellRef<'_>,
+    ) -> Result<Option<P::Payload>, Self::Error> {
+        Ok(self.read_committed(id, cell).await.map(P::from_value))
     }
 
     fn load_many<'buf, 'a>(
@@ -97,7 +96,7 @@ impl<P: Projection> CommittedCellSource<P> for MemoryCells {
         batch: &'a ReadBatch<'buf>,
     ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
     {
-        ready(Ok(self.read_committed_many::<P>(id, section, batch)))
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(
@@ -122,7 +121,7 @@ impl<P: Projection> CommittedCellSource<P> for ScriptedCellSource {
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, Self::Error> {
-        let read = self.read_committed(id, cell);
+        let read = self.read_committed(id, cell).await;
         // The test barrier holds each reader after its read and before its
         // answer.
         self.meet().await;
@@ -136,7 +135,7 @@ impl<P: Projection> CommittedCellSource<P> for ScriptedCellSource {
         batch: &'a ReadBatch<'buf>,
     ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
     {
-        ready(self.read_committed_many::<P>(id, section, batch))
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(

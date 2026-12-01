@@ -93,7 +93,7 @@ pub(super) fn prop_resolve_reads_each_marker_once() {
                         .await?
                         .into_inner();
                     assert_eq!(actual, expected);
-                    assert_eq!(actual, cells.read_committed(&id, cell.as_ref()));
+                    assert_eq!(actual, cells.read_committed(&id, cell.as_ref()).await);
                 }
                 assert_eq!(store.marker_reads(), count, "one snapshot per call");
                 for collection in &collections {
