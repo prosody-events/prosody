@@ -10,10 +10,15 @@ use crate::test_util::ModelProperty;
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::Value;
 use std::mem::replace;
+use std::sync::LazyLock;
 use tokio::runtime::{Builder, Runtime};
 
 /// Bounds each wait. A wait that reaches it is a hang, not a slow pass.
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A topic that no broker holds, so each load waits until the poll thread
+/// ends.
+static TOPIC: LazyLock<Topic> = LazyLock::new(|| Topic::from(test_topic("shutdown").as_str()));
 
 /// The outcome of one load through the loader under test.
 type Loaded = Result<ConsumerRecord<Value>, KafkaLoaderError>;
@@ -71,12 +76,20 @@ impl Arbitrary for Step {
 }
 
 impl Harness {
-    /// Builds one loader inside a runtime, as an owner does.
-    fn start() -> Result<Self> {
+    /// Builds one loader inside a runtime, as an owner does. Without a
+    /// permit, each load waits for one. With permits, each load waits for the
+    /// poll thread.
+    fn start(max_permits: usize) -> Result<Self> {
         let runtime = runtime()?;
+        let config = LoaderConfiguration {
+            max_permits,
+            // A short seek, so each pass of a busy poll thread ends soon.
+            seek_timeout: Duration::from_millis(1),
+            ..loader_config()
+        };
         let loader = {
             let _entered = runtime.enter();
-            KafkaLoader::<JsonCodec>::new(config(), &HeartbeatRegistry::test())?
+            KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?
         };
         Ok(Self {
             runtime,
@@ -119,17 +132,16 @@ impl Harness {
                 let calls =
                     (from..from + callers).map(|index| self.handles[index % live].shutdown());
                 within(&self.runtime, "a shutdown", join_all(calls))?;
-                let stopped = matches!(self.stopped.clone().now_or_never(), Some(Ok(())));
-                Ok(self.end()? && stopped)
+                Ok(self.handles[from].has_stopped() && self.end()?)
             }
             Step::Load(index) if self.ended => {
-                let load = self.handles[index % live].load_message(Topic::from("orders"), 0, 0);
+                let load = self.handles[index % live].load_message(*TOPIC, 0, 0);
                 let loaded = within(&self.runtime, "a load after the end", load)?;
                 Ok(refused(&loaded))
             }
             Step::Load(index) => {
                 let handle = self.handles[index % live].clone();
-                let load = async move { handle.load_message(Topic::from("orders"), 0, 0).await };
+                let load = async move { handle.load_message(*TOPIC, 0, 0).await };
                 self.pending.push(self.runtime.spawn(load));
                 Ok(true)
             }
@@ -184,16 +196,6 @@ impl Harness {
     }
 }
 
-/// The shared test configuration, with a permit for every pending load and a
-/// short seek, so each pass of a busy poll thread ends soon.
-fn config() -> LoaderConfiguration {
-    LoaderConfiguration {
-        max_permits: Semaphore::MAX_PERMITS,
-        seek_timeout: Duration::from_millis(1),
-        ..loader_config()
-    }
-}
-
 /// Whether `loaded` is the failure of a load after the end.
 fn refused(loaded: &Loaded) -> bool {
     matches!(loaded, Err(KafkaLoaderError::LoaderShutdown))
@@ -231,10 +233,12 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
 /// Shutdowns through any clone, concurrent shutdowns, the drop of the last
 /// clone, loads, and runtime drops, in any order, agree with the model. No
 /// runtime drop or shutdown hangs, and the poll thread always ends cleanly.
+/// This holds with a permit for each load and with no permit.
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {
-    fn property(steps: Vec<Step>) -> Result<bool> {
-        let mut harness = Harness::start()?;
+    fn property((starved, steps): (bool, Vec<Step>)) -> Result<bool> {
+        let max_permits = if starved { 0 } else { Semaphore::MAX_PERMITS };
+        let mut harness = Harness::start(max_permits)?;
         for step in steps {
             if !harness.apply(step)? {
                 return Ok(false);
@@ -251,7 +255,7 @@ fn every_lifecycle_ends_the_poll_thread_cleanly() {
 /// request.
 #[test]
 fn runtime_drop_with_a_live_loader_neither_hangs_nor_panics() -> Result<()> {
-    let mut harness = Harness::start()?;
+    let mut harness = Harness::start(Semaphore::MAX_PERMITS)?;
     ensure!(harness.apply(Step::Load(0))?, "the load did not wait");
     ensure!(
         harness.apply(Step::Restart)?,

@@ -84,12 +84,8 @@ use whoami::hostname;
 #[cfg(test)]
 mod tests;
 
-/// Multiple response channels waiting for the same offset, with one shared
-/// permit.
-///
-/// When multiple callers request the same offset, only one permit is needed for
-/// decoding. Subsequent callers' permits are dropped, but they still acquire
-/// permits initially to maintain backpressure semantics.
+/// The response channels that wait for one offset. The poll thread decodes
+/// the message once and sends a clone to each channel.
 type Responses<P> = SmallVec<[oneshot::Sender<Result<DecodedRecord<P>, KafkaLoaderError>>; 1]>;
 
 /// Per-partition state for the loader poll loop.
@@ -172,8 +168,10 @@ type LoadedCache<P> = Arc<Cache<(Topic, Partition, Offset), DecodedRecord<P>>>;
 /// consumer closes cleanly.
 pub struct KafkaLoader<C: Codec = JsonCodec> {
     /// Commands to the poll thread. The queue has no fixed capacity, and it
-    /// allocates its slots in blocks as commands arrive. The permits bound the
-    /// loads in flight, and the thread empties the queue on each pass.
+    /// allocates its slots in blocks as commands arrive. The thread empties
+    /// the queue on each pass. A queued load holds a permit until its caller
+    /// cancels it, so only cancelled loads can make the queue longer than the
+    /// permit count.
     commands: Sender<Command<C::Payload>>,
     semaphore: Arc<Semaphore>,
     cache: LoadedCache<C::Payload>,
@@ -311,9 +309,11 @@ impl<C: Codec> KafkaLoader<C> {
     /// [`MessageLoader::shutdown`] calls it.
     ///
     /// Pending and later loads through every clone fail with
-    /// [`KafkaLoaderError::LoaderShutdown`]. It needs no `Clone` payload, so a
-    /// consumer of any codec can stop the loader that it owns.
+    /// [`KafkaLoaderError::LoaderShutdown`]. A load that waits for a permit
+    /// is pending. It needs no `Clone` payload, so a consumer of any codec can
+    /// stop the loader that it owns.
     pub(crate) async fn stop(&self) {
+        self.semaphore.close();
         if self.commands.send(Command::Stop).is_err() {
             debug!("The poll thread of the Kafka loader already stopped");
         }
@@ -416,7 +416,6 @@ impl<C: Codec> KafkaLoader<C> {
         // Create response channel
         let (tx, rx) = oneshot::channel();
 
-        // Send load request with decode permit
         self.commands
             .send(Command::Load(Request {
                 topic,
@@ -433,7 +432,6 @@ impl<C: Codec> KafkaLoader<C> {
             "Load request queued, awaiting response"
         );
 
-        // Wait for decoded message (decode permit was dropped in poll loop)
         let decoded = rx.await.map_err(|_| KafkaLoaderError::LoaderShutdown)??;
 
         // Cache the decoded message (no permit needed, quick_cache manages capacity)

@@ -31,6 +31,14 @@ fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
 }
 
+impl<C: Codec> KafkaLoader<C> {
+    /// Whether the poll thread ended cleanly. A clean end follows the drop of
+    /// the command queue and of the Kafka consumer.
+    pub(crate) fn has_stopped(&self) -> bool {
+        matches!(self.stopped.clone().now_or_never(), Some(Ok(())))
+    }
+}
+
 #[test]
 fn consumer_capacity_provisions_one_resolve_batch_per_event() {
     assert_eq!(loader_capacity(64), 64 * RESOLVE_FANOUT);
