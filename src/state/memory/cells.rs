@@ -79,6 +79,35 @@ impl MemoryCells {
             .unwrap_or_default()
     }
 
+    /// Copies the raw cells that `scan` selects, in scan order.
+    ///
+    /// The copy completes before the caller resolves a cell, so no entry stays
+    /// held across a resolve.
+    pub(super) async fn snapshot(
+        &self,
+        collection: &CollectionId,
+        scan: Scan<'_>,
+    ) -> Vec<(CellKey, Cell)> {
+        let mut raw = Vec::new();
+        self.inner
+            .iter_async(|(id, cell), stored| {
+                if id == collection
+                    && cell.section == scan.section
+                    && scan.contains(&cell.coordinate)
+                {
+                    raw.push((cell.clone(), stored.to_cell()));
+                }
+                true
+            })
+            .await;
+
+        raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
+        if scan.dir == Direction::Backward {
+            raw.reverse();
+        }
+        raw
+    }
+
     async fn reader_evidence(&self, collection: &CollectionId) -> ReaderEvidence {
         let state = self.marker_state(collection).await;
 
@@ -157,23 +186,7 @@ impl MemoryCells {
     ) -> impl Stream<Item = Result<(CellKey, Bytes), Infallible>> + Send + use<'a> {
         try_stream! {
             let evidence = self.reader_evidence(collection).await;
-            let mut raw: Vec<(CellKey, Cell)> = Vec::new();
-            self.inner
-                .iter_async(|(id, cell), stored| {
-                    if id == collection
-                        && cell.section == scan.section
-                        && scan.contains(&cell.coordinate)
-                    {
-                        raw.push((cell.clone(), stored.to_cell()));
-                    }
-                    true
-                })
-                .await;
-            raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
-            if scan.dir == Direction::Backward {
-                raw.reverse();
-            }
-            for (cell, stored) in raw {
+            for (cell, stored) in self.snapshot(collection, scan).await {
                 if !evidence.survives(cell.as_ref()) { continue; }
                 if let Some(bytes) =
                     cooperative(async { resolve_for_reader(&stored, &evidence).cloned() }).await

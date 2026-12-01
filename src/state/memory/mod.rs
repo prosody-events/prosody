@@ -1,7 +1,7 @@
 //! In-memory keyed-state stores.
 
 use super::cell::{Cell, Committed, Projection, ProvisionalCell, ProvisionalWrite};
-use super::cell_key::{CellKey, Coordinate, Direction, Scan, Section};
+use super::cell_key::{CellKey, Coordinate, Scan, Section};
 use super::marker::{EventMarker, MarkerState, SectionClear};
 use super::resolve::{EvidenceLookup, ResolveCellError};
 use super::store::{
@@ -152,29 +152,11 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
         scan: Scan<'a>,
     ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         try_stream! {
-            // Snapshot the matching raw cells first, then resolve each
-            // lazily. No entry stays held across a resolve.
-            let mut raw: Vec<(CellKey, Cell)> = Vec::new();
-            self.map()
-                .iter_async(|(id, cell), stored| {
-                    if id == collection
-                        && cell.section == scan.section
-                        && scan.contains(&cell.coordinate)
-                    {
-                        raw.push((cell.clone(), stored.to_cell()));
-                    }
-                    true
-                })
-                .await;
-            raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
-            if scan.dir == Direction::Backward {
-                raw.reverse();
-            }
             // The resolved fast path touches no tokio leaf, so a large in-memory
             // scan would drain in one poll; a per-item `cooperative` yield point
             // fires every ~128 items.
             let lookup = EvidenceLookup::new(self, collection);
-            for (cell, stored) in raw {
+            for (cell, stored) in self.cells.snapshot(collection, scan).await {
                 let committed =
                     cooperative(lookup.resolve(stored)).await?;
                 if let Some(bytes) = committed.into_inner() {
