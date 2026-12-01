@@ -6,15 +6,12 @@ use crate::state::cell_key::{CellKey, Coordinate, Section};
 use crate::state::store::CellStore;
 use crate::state::tests::support::fresh_collection;
 use bytes::Bytes;
-use color_eyre::eyre::{Report, Result, bail};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use color_eyre::eyre::{Report, Result, WrapErr, bail};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 use tokio::runtime::Builder;
 
-/// How long the test waits for the reader to start before it releases the cell.
-const HOLD: Duration = Duration::from_millis(100);
-
-/// The hang guard for the writer and the reader after the release.
+/// The hang guard for each wait of the test.
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// A writer and a reader of one contended cell both finish on one worker.
@@ -26,7 +23,8 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// cannot run, and both tasks stop.
 ///
 /// Falsification: change the cell read of [`MemoryCells`] to `read_sync`.
-/// Both tasks then miss the deadline.
+/// Both tasks then miss the deadline. Change the cell write of
+/// [`MemoryCellStore`] to `upsert_sync`. The reader then does not start.
 #[test]
 fn writer_and_reader_of_one_cell_finish_on_one_worker() -> Result<()> {
     let cells = MemoryCells::new();
@@ -65,9 +63,9 @@ fn writer_and_reader_of_one_cell_finish_on_one_worker() -> Result<()> {
     });
 
     // The reader starts only after the writer yields.
-    if let Err(RecvTimeoutError::Disconnected) = reading_rx.recv_timeout(HOLD) {
-        bail!("the reader task ended before it read");
-    }
+    reading_rx
+        .recv_timeout(DEADLINE)
+        .wrap_err("the reader task did not start")?;
     drop(held);
 
     let mut finished = Vec::with_capacity(2);
