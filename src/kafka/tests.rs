@@ -89,23 +89,24 @@ fn prop_base_config_keeps_alive_and_sends_the_idle_limit(idle: Option<Duration>)
         && config.get("connections.max.idle.ms") == expected.as_deref()
 }
 
-/// Every Kafka client configuration accepts an idle limit exactly when
-/// librdkafka can carry it: at least one whole millisecond, and at most
-/// 2^31 - 1 milliseconds. A shorter limit truncates to zero, which disables
-/// the idle close.
+/// Every Kafka client configuration accepts an idle limit exactly when it is
+/// at least 62 seconds and at most 2^31 - 1 milliseconds. A shorter limit can
+/// close a connection that waits for a reply. librdkafka cannot carry a
+/// longer limit.
 ///
 /// Falsify: drop `validate_connections_max_idle` from any configuration, or
-/// move either bound in `validate_millis` or `MAX_CONNECTIONS_MAX_IDLE`.
+/// move `MIN_CONNECTIONS_MAX_IDLE` or `MAX_CONNECTIONS_MAX_IDLE`.
 #[quickcheck]
 fn prop_idle_limits_accept_only_what_librdkafka_carries(
     anchor: u8,
     below: bool,
     exponent: u8,
 ) -> Result<bool> {
+    let min = Duration::from_secs(62);
     let max = Duration::from_millis(i32::MAX.unsigned_abs().into());
-    let idle = near_bound(max, anchor, below, exponent);
+    let idle = near_bound(min, max, anchor, below, exponent);
     let servers = vec!["kafka:9092".to_owned()];
-    let carried = idle.as_millis() >= 1 && idle <= max;
+    let carried = (min..=max).contains(&idle);
 
     let consumer = ConsumerConfiguration::builder()
         .bootstrap_servers(servers.clone())

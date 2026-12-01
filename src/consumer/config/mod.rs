@@ -111,6 +111,8 @@ pub struct ConsumerConfiguration {
     /// Set it below the time after which the network drops an idle flow. The
     /// message loader and keyed-state setup use the same limit. See
     /// `CONFIGURATION.md` for when to set it.
+    ///
+    /// The accepted range is 62 seconds to about 24 days.
     #[builder(
         default = "from_option_duration_env(\"PROSODY_KAFKA_CONNECTIONS_MAX_IDLE\")?",
         setter(into)

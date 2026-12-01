@@ -25,13 +25,19 @@ pub(crate) fn extends_base(config: &ClientConfig, connections_max_idle: Option<D
     keeps_base && config.get(CONNECTIONS_MAX_IDLE) == base.get(CONNECTIONS_MAX_IDLE)
 }
 
-/// A duration near one bound of a millisecond setting: zero, one millisecond,
-/// or `max`. It lies zero to about one second below or above that bound, so the
-/// bound itself and its nearest neighbors stay reachable.
-pub(crate) fn near_bound(max: Duration, anchor: u8, below: bool, exponent: u8) -> Duration {
+/// A duration near one bound of a duration setting: zero, `min`, or `max`. It
+/// lies zero to about one second below or above that bound, so the bound
+/// itself and its nearest neighbors stay reachable.
+pub(crate) fn near_bound(
+    min: Duration,
+    max: Duration,
+    anchor: u8,
+    below: bool,
+    exponent: u8,
+) -> Duration {
     let bound = match anchor % 3 {
         0 => Duration::ZERO,
-        1 => Duration::from_millis(1),
+        1 => min,
         _ => max,
     };
     let offset = Duration::from_nanos((1 << (exponent % 31)) - 1);

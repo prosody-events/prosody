@@ -88,7 +88,7 @@ fn prop_millisecond_settings_accept_only_what_librdkafka_carries(
         (ConsumerConfigurationBuilder::fetch_wait, wait_max),
     ];
     for (set, max) in settings {
-        let value = near_bound(max, anchor, below, exponent);
+        let value = near_bound(Duration::from_millis(1), max, anchor, below, exponent);
         let config = set(&mut required(), value).build()?;
         let carried = value.as_millis() >= 1 && value <= max;
         if config.validate().is_ok() != carried {

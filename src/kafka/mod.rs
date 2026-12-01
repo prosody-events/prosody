@@ -25,6 +25,21 @@ use crate::error::log_at;
 #[cfg(test)]
 mod tests;
 
+/// librdkafka's socket timeout. Prosody keeps the 60-second default.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most that librdkafka subtracts from an idle limit. It gives each
+/// broker a different limit, so the connections do not all close together.
+const IDLE_JITTER: Duration = Duration::from_secs(2);
+
+/// The shortest idle limit for a broker connection.
+///
+/// The idle limit must not be shorter than the longest wait for a reply on a
+/// healthy connection, which the socket timeout bounds. librdkafka measures
+/// idle time from the last send or receive, so a shorter limit closes a
+/// connection that waits for a reply.
+const MIN_CONNECTIONS_MAX_IDLE: Duration = SOCKET_TIMEOUT.saturating_add(IDLE_JITTER);
+
 /// The longest idle limit that librdkafka accepts for a broker connection.
 const MAX_CONNECTIONS_MAX_IDLE: Duration = Duration::from_millis(2_147_483_647);
 
@@ -82,8 +97,12 @@ pub(crate) fn base_config(
     config
 }
 
-/// Validates an idle limit for broker connections. See [`base_config`].
+/// Validates an idle limit for broker connections. See
+/// [`MIN_CONNECTIONS_MAX_IDLE`] and [`base_config`].
 pub(crate) fn validate_connections_max_idle(idle: &Duration) -> Result<(), ValidationError> {
+    if *idle < MIN_CONNECTIONS_MAX_IDLE {
+        return Err(ValidationError::new("below_the_minimum"));
+    }
     validate_millis(*idle, MAX_CONNECTIONS_MAX_IDLE)
 }
 

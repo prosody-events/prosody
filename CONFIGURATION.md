@@ -201,9 +201,12 @@ network's drop time keeps each flow open. Kubernetes can set these values for ea
 When you cannot tune keep-alive, set `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE`. The client then
 closes a broker connection after that long without traffic, and connects again when it needs
 that broker. Set it below the network's drop time, for example `230s` for a 350-second or a
-240-second limit. The value must be between 1ms and about 24 days. The consumer, the producer,
-and each client that they create use it. An admin client uses it only when the admin
-configuration comes from its builder. `AdminConfiguration::new` sets no limit.
+240-second limit. The value must be between 62s and about 24 days. A shorter limit can close a
+connection that waits for a reply.
+
+The consumer, the producer, and each client that they create use the limit. An admin client
+uses it only when the admin configuration comes from its builder. `AdminConfiguration::new`
+sets no limit.
 
 ## Telemetry
 
