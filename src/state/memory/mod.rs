@@ -55,7 +55,7 @@ impl MemoryCellStore {
     }
 
     /// Deletes cells outside the frozen survivors of a section clear.
-    async fn erase_clear(&self, collection: &CollectionId, clear: &SectionClear) {
+    fn erase_clear(&self, collection: &CollectionId, clear: &SectionClear) {
         let mut removed: Vec<CellKey> = Vec::new();
         self.map().iter_sync(|(id, cell), _stored| {
             if id == collection
@@ -67,16 +67,14 @@ impl MemoryCellStore {
             true
         });
         for cell in removed {
-            self.map()
-                .remove_async(&(collection.clone(), cell.clone()))
-                .await;
+            self.map().remove_sync(&(collection.clone(), cell));
         }
     }
 
     /// Applies resolved values without marker resolution.
     ///
     /// Callers must resolve required section clears before this function.
-    async fn apply_resolved(
+    fn apply_resolved(
         &self,
         collection: &CollectionId,
         cells: &[(CellKey, Option<Bytes>)],
@@ -85,26 +83,22 @@ impl MemoryCellStore {
         // Erase the cleared sections before upserting `cells` (belt-and-braces
         // — survivors are excluded positionally anyway).
         for clear in clears {
-            self.erase_clear(collection, clear).await;
+            self.erase_clear(collection, clear);
         }
         for (cell, data) in cells {
             match data {
                 // Present value: upsert the resolved cell.
                 Some(_) => {
-                    self.map()
-                        .upsert_async(
-                            (collection.clone(), cell.clone()),
-                            StoredCell::Resolved(data.clone()),
-                        )
-                        .await;
+                    self.map().upsert_sync(
+                        (collection.clone(), cell.clone()),
+                        StoredCell::Resolved(data.clone()),
+                    );
                 }
                 // Absent value: remove the entry (the row-absence invariant —
                 // a missing entry already reads `Resolved(Committed(None))` via
                 // `read_raw`'s default). Removing an absent key is a no-op.
                 None => {
-                    self.map()
-                        .remove_async(&(collection.clone(), cell.clone()))
-                        .await;
+                    self.map().remove_sync(&(collection.clone(), cell.clone()));
                 }
             }
         }
@@ -226,22 +220,19 @@ impl CellStore for MemoryCellStore {
         // mirrors the documented stage ordering.
         self.cells
             .markers
-            .entry_async(collection.id().clone())
-            .await
+            .entry_sync(collection.id().clone())
             .or_default()
             .get_mut()
             .staged = Some(marker.clone());
         for (cell, write) in writes {
-            self.map()
-                .upsert_async(
-                    (collection.id().clone(), cell.clone()),
-                    StoredCell::Provisional {
-                        data: write.data().cloned(),
-                        prev: write.prev().cloned(),
-                        event: write.event(),
-                    },
-                )
-                .await;
+            self.map().upsert_sync(
+                (collection.id().clone(), cell.clone()),
+                StoredCell::Provisional {
+                    data: write.data().cloned(),
+                    prev: write.prev().cloned(),
+                    event: write.event(),
+                },
+            );
         }
         Ok(())
     }
@@ -252,7 +243,7 @@ impl CellStore for MemoryCellStore {
         cells: &'a [(CellKey, Option<Bytes>)],
         clears: &'a [SectionClear],
     ) -> Result<(), Self::Error> {
-        self.apply_resolved(collection.id(), cells, clears).await;
+        self.apply_resolved(collection.id(), cells, clears);
         Ok(())
     }
 
@@ -264,8 +255,7 @@ impl CellStore for MemoryCellStore {
         for cell in cells {
             if let Entry::Occupied(mut entry) = self
                 .map()
-                .entry_async((collection.id().clone(), cell.clone()))
-                .await
+                .entry_sync((collection.id().clone(), cell.clone()))
                 && let StoredCell::Provisional { data, .. } = entry.get()
             {
                 let data = data.clone();
@@ -282,8 +272,7 @@ impl CellStore for MemoryCellStore {
         Ok(self
             .cells
             .markers
-            .read_async(collection, |_, state| state.clone())
-            .await
+            .read_sync(collection, |_, state| state.clone())
             .unwrap_or_default())
     }
 
@@ -295,8 +284,7 @@ impl CellStore for MemoryCellStore {
     ) -> Result<(), Self::Error> {
         self.cells
             .markers
-            .entry_async(collection.id().clone())
-            .await
+            .entry_sync(collection.id().clone())
             .or_default()
             .get_mut()
             .committed = Some(marker.into());
@@ -323,15 +311,14 @@ impl CellStore for MemoryCellStore {
             self.mark_resolved(collection, &keeps).await?;
         }
         if !absents.is_empty() {
-            self.apply_resolved(collection.id(), &absents, &[]).await;
+            self.apply_resolved(collection.id(), &absents, &[]);
         }
         for clear in clears {
-            self.erase_clear(collection.id(), clear).await;
+            self.erase_clear(collection.id(), clear);
         }
         self.cells
             .markers
-            .entry_async(collection.id().clone())
-            .await
+            .entry_sync(collection.id().clone())
             .or_default()
             .get_mut()
             .staged = None;
@@ -352,8 +339,8 @@ impl CellStore for MemoryCellStore {
             .iter()
             .map(|(cell, write)| (cell.clone(), write.prev().cloned()))
             .collect();
-        self.apply_resolved(collection.id(), &cells, &[]).await;
-        if let Some(mut entry) = self.cells.markers.get_async(collection.id()).await {
+        self.apply_resolved(collection.id(), &cells, &[]);
+        if let Some(mut entry) = self.cells.markers.get_sync(collection.id()) {
             entry.get_mut().staged = None;
             if entry.get().committed.is_none() {
                 let _ = entry.remove();
@@ -362,3 +349,6 @@ impl CellStore for MemoryCellStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

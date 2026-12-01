@@ -40,6 +40,14 @@ type MarkerMap = scc::HashMap<CollectionId, MarkerState, RandomState>;
 ///
 /// Cells and unsettled event markers survive partition reassignment within the
 /// process because clones share these maps.
+///
+/// # Lock discipline
+///
+/// Every access to these maps uses the blocking `_sync` interface of scc, and
+/// no access awaits while it holds an entry. scc gives a released bucket lock
+/// to the next waiter. An async waiter can thus own the lock before its task
+/// runs again. A blocking call behind that waiter stops the worker thread that
+/// must run the task, so a mix of the two interfaces can deadlock.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryCells {
     pub(super) inner: Arc<CellMap>,
