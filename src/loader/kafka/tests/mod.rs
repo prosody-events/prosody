@@ -46,7 +46,7 @@ fn an_idle_poll_loop_beats_before_a_stall() {
         let heartbeat = Heartbeat::new("kafka loader", threshold);
         let mut active = ActiveRequests::<()>::default();
         if busy {
-            active.insert((Topic::from("orders"), 0), PartitionState::default());
+            active.insert((Topic::from("orders"), 0_i32), PartitionState::default());
         }
 
         let wait = command_wait(&active, &heartbeat);
