@@ -397,10 +397,11 @@ how **stale** this read-only client tolerates a cached value (sub-second
 **Standalone readers.** A process with no consumer of its own can build
 `StateReaderDependencies::cassandra`, then pass it to `StateReaderClient::new`.
 These dependencies start no Kafka client, and a reader over them cannot read a
-Kafka message reference. Build `StateReaderDependencies::cassandra_with_loader`
-to read message references. The high-level client shares one dependency family
-across its consumer and all readers. A new reader thus never opens a second
-Cassandra session, Kafka loader, or cache.
+Kafka message reference. Dependencies from
+`StateReaderDependencies::cassandra_with_loader` read every cell type. The
+high-level client shares one dependency family across its consumer and all
+readers. A new reader thus never opens a second Cassandra session, Kafka
+loader, or cache.
 
 **Routing rows.** A reader finds the state of a collection through routing
 rows. A consumer writes the row of a topic just before a handler for that topic

@@ -97,7 +97,8 @@ where
     C: Codec,
 {
     /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
-    /// without a loader.
+    /// without a loader. Use [`StateReaderDependencies::cassandra_with_loader`]
+    /// to read Kafka message references.
     ///
     /// # Errors
     ///
@@ -111,8 +112,8 @@ where
             .map_err(|error| StateReaderError::store(&error))?;
         let backend = cassandra_components(store, || Ok(())).await?;
 
-        // This family has no loader and serves no consumer. No heartbeat
-        // registers, so the name and the threshold have no effect.
+        // No heartbeat can register on this family (see `heartbeats`), so the
+        // name and the threshold have no effect.
         let heartbeats = HeartbeatRegistry::new(String::new(), Duration::ZERO);
         Ok(Self::build(
             backend,
@@ -215,7 +216,10 @@ where
         self
     }
 
-    /// Reports whether the Kafka loader, if the family has one, is stalled.
+    /// Reports whether a heartbeat of this family is stalled.
+    ///
+    /// The Kafka loader registers a heartbeat, and so does a consumer over the
+    /// family. A family with neither is never stalled.
     #[must_use]
     pub fn is_stalled(&self) -> bool {
         self.heartbeats.any_stalled()
@@ -237,7 +241,12 @@ where
         &self.publications
     }
 
-    pub(crate) fn heartbeats(&self) -> &HeartbeatRegistry {
+    /// Only a consumer family gives out the registry. No heartbeat can then
+    /// register on a family without a loader.
+    pub(crate) fn heartbeats(&self) -> &HeartbeatRegistry
+    where
+        B: ConsumerReaderBackend<C>,
+    {
         &self.heartbeats
     }
 
