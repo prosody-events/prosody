@@ -79,29 +79,42 @@ impl MemoryCells {
             .unwrap_or_default()
     }
 
-    /// Copies the raw cells that `scan` selects, in scan order.
+    /// Copies the cells of `collection` that `keep` selects, in key order.
     ///
-    /// The copy completes before the caller resolves a cell, so no entry stays
-    /// held across a resolve.
-    pub(super) async fn snapshot(
+    /// Invariant: the copy holds each cell once. scc can visit an entry again
+    /// when the map shrinks during the walk, so this function removes the
+    /// repeats. The walk completes before the caller resolves a cell, so no
+    /// entry stays held across a resolve.
+    async fn copy_cells(
         &self,
         collection: &CollectionId,
-        scan: Scan<'_>,
+        mut keep: impl FnMut(&CellKey, &StoredCell) -> bool,
     ) -> Vec<(CellKey, Cell)> {
-        let mut raw = Vec::new();
+        let mut cells = Vec::new();
         self.inner
             .iter_async(|(id, cell), stored| {
-                if id == collection
-                    && cell.section == scan.section
-                    && scan.contains(&cell.coordinate)
-                {
-                    raw.push((cell.clone(), stored.to_cell()));
+                if id == collection && keep(cell, stored) {
+                    cells.push((cell.clone(), stored.to_cell()));
                 }
                 true
             })
             .await;
 
-        raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
+        cells.sort_by(|(a, _), (b, _)| a.cmp(b));
+        cells.dedup_by(|(a, _), (b, _)| a == b);
+        cells
+    }
+
+    /// Copies the raw cells that `scan` selects, in scan order.
+    pub(super) async fn snapshot(
+        &self,
+        collection: &CollectionId,
+        scan: Scan<'_>,
+    ) -> Vec<(CellKey, Cell)> {
+        let selected = |cell: &CellKey, _: &StoredCell| {
+            cell.section == scan.section && scan.contains(&cell.coordinate)
+        };
+        let mut raw = self.copy_cells(collection, selected).await;
         if scan.dir == Direction::Backward {
             raw.reverse();
         }
@@ -199,30 +212,16 @@ impl MemoryCells {
 
     #[cfg(test)]
     pub(crate) async fn stored_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
-        let mut out = Vec::new();
-        self.inner
-            .iter_async(|(id, cell), _stored| {
-                if id == collection {
-                    out.push(cell.clone());
-                }
-                true
-            })
-            .await;
-        out
+        let cells = self.copy_cells(collection, |_, _| true).await;
+        cells.into_iter().map(|(cell, _)| cell).collect()
     }
 
     #[cfg(test)]
     pub(crate) async fn provisional_coordinates(&self, collection: &CollectionId) -> Vec<CellKey> {
-        let mut out = Vec::new();
-        self.inner
-            .iter_async(|(id, cell), stored| {
-                if id == collection && matches!(stored, StoredCell::Provisional { .. }) {
-                    out.push(cell.clone());
-                }
-                true
-            })
-            .await;
-        out
+        let provisional =
+            |_: &CellKey, stored: &StoredCell| matches!(stored, StoredCell::Provisional { .. });
+        let cells = self.copy_cells(collection, provisional).await;
+        cells.into_iter().map(|(cell, _)| cell).collect()
     }
 
     #[cfg(test)]
