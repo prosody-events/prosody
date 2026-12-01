@@ -8,9 +8,10 @@ use crate::subsystem::SubsystemName;
 
 /// A standalone client for published keyed-state reads.
 ///
-/// It retains the Cassandra session, Kafka message loader, caches, and source
-/// snapshots supplied as dependencies. Those components can be shared with a
-/// producer or consumer, while this client's lifecycle remains independent.
+/// It retains the stores, the message loader if the family has one, the
+/// caches, and the source snapshots supplied as dependencies. Those components
+/// can be shared with a producer or consumer, while this client's lifecycle
+/// remains independent.
 pub struct StateReaderClient<C: Codec, B> {
     deps: StateReaderDependencies<C, B>,
 }

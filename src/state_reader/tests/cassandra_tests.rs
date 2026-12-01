@@ -3,7 +3,8 @@
 //! The [`CassandraReaderBackend`] seeds committed state through the **real**
 //! owner [`KeyedStateSession`](crate::state::session::KeyedStateSession) over a
 //! `CassandraStore` and reads it back through the production
-//! shared cell resources ([`CassandraCellResources`]). The same
+//! shared cell resources ([`CassandraCellResources`]). The reader family has no
+//! loader, as `StateReaderDependencies::cassandra` builds it. The same
 //! `run_reader_{value,map,set,deque}_trace` runner the memory suite uses
 //! ([`reader_suite`](super::reader_suite)) runs here over live CQL, adding
 //! Cassandra coverage for Value, Map, Set, Deque, scans, and the two-group
@@ -29,7 +30,6 @@ use crate::Key;
 use crate::Topic;
 use crate::cassandra::CassandraStore as CassandraConn;
 use crate::codec::JsonCodec;
-use crate::loader::MemoryLoader;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CassandraStore as CassandraCellStore, CellQueries, IdentityQueries, PublicationQueries,
@@ -44,7 +44,9 @@ use crate::state::publication::{PublicationStore, StatePublication};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::tests::collection_suite::{DequeOp, MapOp, Trace};
 use crate::state::{StateName, StateType};
-use crate::state_reader::backend::ReaderComponents;
+use crate::state_reader::backend::{
+    CassandraReaderBackend as CoreCassandraReaderBackend, ReaderComponents,
+};
 use crate::state_reader::cache::ReaderCache;
 use crate::state_reader::deps::StateReaderDependencies;
 use crate::state_reader::{PartitionCount, StateReader};
@@ -88,13 +90,7 @@ struct CassandraReaderBackend {
 }
 
 impl ReaderBackend for CassandraReaderBackend {
-    type DepsBackend = ReaderComponents<
-        JsonCodec,
-        CassandraCellResources,
-        CassandraPublicationStore,
-        CassandraDescriptorIdentityStore,
-        MemoryLoader<Value>,
-    >;
+    type DepsBackend = CoreCassandraReaderBackend<JsonCodec, ()>;
     type OwnerCell = CassandraCellStore;
 
     fn registry(&self) -> Arc<CollectionDefRegistry> {
@@ -134,24 +130,13 @@ impl ReaderBackend for CassandraReaderBackend {
         Ok(())
     }
 
-    fn deps(
-        &self,
-    ) -> StateReaderDependencies<
-        JsonCodec,
-        ReaderComponents<
-            JsonCodec,
-            CassandraCellResources,
-            CassandraPublicationStore,
-            CassandraDescriptorIdentityStore,
-            MemoryLoader<Value>,
-        >,
-    > {
+    fn deps(&self) -> StateReaderDependencies<JsonCodec, Self::DepsBackend> {
         StateReaderDependencies::from_parts(
             ReaderComponents::new(
                 self.cells.clone(),
                 self.publications.clone(),
                 self.identities.clone(),
-                MemoryLoader::new(),
+                (),
             ),
             ReaderCache::with_budget(1 << 20),
         )

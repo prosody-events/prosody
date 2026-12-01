@@ -71,33 +71,33 @@ pub(crate) async fn publication_store() -> Result<CassandraPublicationStore> {
 
 /// Reads the published `cart` and `receipt` back through standalone
 /// Cassandra-backed readers, exercising the full production read path:
-/// `StateReaderDependencies::cassandra`, publication-source discovery,
-/// frozen-identity validation against the reader's descriptor, probe-and-pin,
-/// and the committed projection. Both reads must observe exactly what the
-/// pipeline committed.
+/// `StateReaderDependencies::cassandra` and `cassandra_with_loader`,
+/// publication-source discovery, frozen-identity validation against the
+/// reader's descriptor, probe-and-pin, and the committed projection. Both reads
+/// must observe exactly what the pipeline committed.
 pub(crate) async fn read_cart_via_standalone_reader(
     subsystem: &SubsystemName,
     consumer_config: &ConsumerConfiguration,
     key: &str,
 ) -> Result<()> {
-    // One `connect` opens the session, prepares the reader's queries, and builds
-    // the Kafka loader. The plain `Value` read below never consults the loader;
-    // the receipt read does.
+    // The plain `Value` read needs no loader, so its dependencies start no
+    // Kafka client. The receipt read needs the Kafka loader.
     let keyed_state = KeyedStateConfiguration::builder()
         .read_cache_size(Some(ByteSize::new(
             NonZeroU64::new(READER_CACHE_BYTES)
                 .ok_or_else(|| eyre!("reader cache budget must be positive"))?,
         )))
         .build()?;
-    let deps = StateReaderDependencies::<JsonCodec, CassandraReaderBackend<JsonCodec>>::cassandra(
-        consumer_config,
-        &common::test_cassandra_config(),
-        &keyed_state,
-    )
-    .await?;
-    let reader = StateReaderClient::new(deps);
+    let cassandra = common::test_cassandra_config();
+    let cells = StateReaderClient::new(
+        StateReaderDependencies::<JsonCodec, CassandraReaderBackend<JsonCodec, ()>>::cassandra(
+            &cassandra,
+            &keyed_state,
+        )
+        .await?,
+    );
 
-    let value = reader.state(subsystem.clone(), cart())?.get(key).await?;
+    let value = cells.state(subsystem.clone(), cart())?.get(key).await?;
     ensure!(
         value == Some(json!(["apple", "banana"])),
         "standalone reader must observe the committed cart, got {value:?}"
@@ -107,8 +107,16 @@ pub(crate) async fn read_cart_via_standalone_reader(
     // `KafkaLoader`, which re-fetches the committed message ref's body
     // from Kafka. The reader binds the same message identity under its own
     // loader because the resolver id does not depend on the loader, so the
-    // source discovered above serves the second message the consumer recorded.
-    let receipt = reader
+    // source it discovers serves the second message the consumer recorded.
+    let messages = StateReaderClient::new(
+        StateReaderDependencies::<JsonCodec, CassandraReaderBackend<JsonCodec>>::cassandra_with_loader(
+            consumer_config,
+            &cassandra,
+            &keyed_state,
+        )
+        .await?,
+    );
+    let receipt = messages
         .state(
             subsystem.clone(),
             message_state::<KafkaLoader<JsonCodec>>(RECEIPT),

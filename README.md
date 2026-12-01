@@ -392,7 +392,10 @@ bounds how long the owner's written state is **retained** (Cassandra `USING
 TTL`, seconds granularity); `.read_cache` bounds how **stale** this read-only
 client tolerates a cached value (sub-second `Duration`s are fine). A process
 with no consumer of its own can build `StateReaderDependencies::cassandra`,
-then pass it to `StateReaderClient::new`. The high-level client shares one
+then pass it to `StateReaderClient::new`. These dependencies have no message
+loader, so they start no Kafka client. A reader over them cannot read a Kafka
+message reference. Build `StateReaderDependencies::cassandra_with_loader` to
+read message references. The high-level client shares one
 dependency family across its consumer and all readers, so composing a reader
 never opens a second Cassandra session, Kafka loader, or cache.
 

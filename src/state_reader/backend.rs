@@ -16,7 +16,7 @@ use crate::consumer::{
     CassandraStateProvider, ConsumerError, KeyedStateInputs, MemoryStateProvider,
 };
 use crate::error::ClassifyError;
-use crate::loader::{KafkaLoader, MemoryLoader, MessageLoader};
+use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -160,8 +160,11 @@ where
     type Publications: PublicationStore;
     /// Frozen descriptor-identity store.
     type Identities: DescriptorIdentityStore;
-    /// Message loader used by message-backed collections.
-    type Loader: MessageLoader<Payload = C::Payload>;
+    /// The loader that a message reference cell resolves through: a
+    /// [`MessageLoader`](crate::loader::MessageLoader), or `()` for a family
+    /// without one. A message cell names its loader type, so a read of it
+    /// compiles only over a family whose loader has that type.
+    type Loader: Clone + Send + Sync + 'static;
 
     /// Committed cell source.
     fn cells(&self) -> &Self::Cells;
@@ -169,7 +172,7 @@ where
     fn publications(&self) -> &Self::Publications;
     /// Descriptor-identity store.
     fn identities(&self) -> &Self::Identities;
-    /// Message loader.
+    /// The loader, or `()`.
     fn loader(&self) -> &Self::Loader;
 }
 
@@ -222,7 +225,7 @@ where
     S: CommittedCellSource<Values> + CommittedCellSource<Presence>,
     P: PublicationStore,
     I: DescriptorIdentityStore,
-    L: MessageLoader<Payload = C::Payload> + 'static,
+    L: Clone + Send + Sync + 'static,
 {
     type Cells = S;
     type Identities = I;
@@ -246,13 +249,17 @@ where
     }
 }
 
-/// Cassandra stores with a Kafka loader.
-pub type CassandraReaderBackend<C> = ReaderComponents<
+/// Cassandra stores with the message loader `L`.
+///
+/// The default loader is a [`KafkaLoader`]. With `L = ()`, the family has no
+/// loader and starts no Kafka client. A reader over it reads every cell type
+/// except a Kafka message reference.
+pub type CassandraReaderBackend<C, L = KafkaLoader<C>> = ReaderComponents<
     C,
     CassandraCellResources,
     CassandraPublicationStore,
     CassandraDescriptorIdentityStore,
-    KafkaLoader<C>,
+    L,
 >;
 
 /// In-memory stores and loader.
