@@ -6,10 +6,12 @@ use crate::telemetry::event::{
     KeyEvent, KeyState, MessageEventType, MessageSentEvent, MessageTelemetryEvent, PartitionEvent,
     PartitionState, TimerEventType, TimerTelemetryEvent,
 };
+use crate::test_util::kafka::extends_base;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use chrono::Utc;
 use color_eyre::eyre::{Result, ensure, eyre};
+use quickcheck_macros::quickcheck;
 use std::sync::Arc;
 
 fn timer_event_with(event_type: TimerEventType, timer_type: TimerType, key: &str) -> Data {
@@ -333,6 +335,16 @@ fn spawn_emitter_mock_returns_false() -> Result<()> {
         "mock-mode emitter must not spawn"
     );
     Ok(())
+}
+
+/// The emitter producer keeps every base setting, with the idle limit that it
+/// receives.
+///
+/// Falsify: pass no idle limit to `base_config` in `client_config`.
+#[quickcheck]
+fn emitter_keeps_the_base(idle: Option<Duration>) -> bool {
+    let client = client_config(&["kafka:9092".to_owned()], idle, "emitter");
+    extends_base(&client, idle)
 }
 
 /// Asserts that a serialized event time has millisecond precision and the

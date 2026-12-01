@@ -191,10 +191,7 @@ impl ProsodyAdminClient {
         // Use 30s timeout for admin operations to handle concurrent test execution
         let options = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
 
-        let kafka = base_config(
-            config.bootstrap_servers.join(","),
-            config.connections_max_idle,
-        );
+        let kafka = client_config(config);
         Ok(Self {
             client: kafka.create_with_context(LogContext)?,
             options,
@@ -354,6 +351,15 @@ impl ProsodyAdminClient {
     }
 }
 
+/// The admin client's librdkafka configuration: the base settings with the
+/// configured idle limit.
+fn client_config(config: &AdminConfiguration) -> ClientConfig {
+    base_config(
+        config.bootstrap_servers.join(","),
+        config.connections_max_idle,
+    )
+}
+
 fn topic_metadata_ready(metadata: &Metadata, name: &str, expected_partitions: Option<u16>) -> bool {
     metadata.topics().iter().any(|topic| {
         topic.name() == name
@@ -393,3 +399,6 @@ pub enum ProsodyAdminClientError {
     #[error("topic readiness check failed: {0}")]
     TopicReadyCheck(#[from] JoinError),
 }
+
+#[cfg(test)]
+mod tests;

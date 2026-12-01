@@ -5,8 +5,10 @@ use super::*;
 use crate::JsonCodec;
 use crate::state::descriptor::{StateDescriptor, value_state};
 use crate::subsystem::SubsystemName;
+use crate::test_util::kafka::extends_base;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
+use quickcheck_macros::quickcheck;
 use rdkafka::error::RDKafkaErrorCode::UnknownTopicOrPartition;
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
@@ -51,6 +53,24 @@ async fn fetch_counts_requires_every_topic() -> Result<()> {
         "a missing topic must fail the fetch, got {:?}",
         failure.map(|_| ())
     );
+    Ok(())
+}
+
+/// The client that fetches partition counts keeps every base setting, with the
+/// consumer's idle limit.
+///
+/// Falsify: pass no idle limit to `base_config` in `KeyedStateInputs::new`.
+#[quickcheck]
+fn count_client_keeps_the_base(idle: Option<Duration>) -> Result<()> {
+    let consumer = ConsumerConfiguration::builder()
+        .bootstrap_servers(vec!["kafka:9092".to_owned()])
+        .group_id("idle")
+        .connections_max_idle(idle)
+        .build()?;
+    let state = KeyedStateConfiguration::builder().build()?;
+
+    let inputs = KeyedStateInputs::new(state, &consumer, "v1", Duration::from_secs(30))?;
+    assert!(extends_base(&inputs.kafka, idle));
     Ok(())
 }
 
