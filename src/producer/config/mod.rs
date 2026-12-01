@@ -40,7 +40,8 @@ pub struct ProducerConfiguration {
     /// Environment variable: `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE`
     /// Default: None
     ///
-    /// See [`ConsumerConfiguration::connections_max_idle`](crate::consumer::ConsumerConfiguration::connections_max_idle).
+    /// The telemetry emitter uses the same limit. See
+    /// [`ConsumerConfiguration::connections_max_idle`](crate::consumer::ConsumerConfiguration::connections_max_idle).
     #[builder(
         default = "from_option_duration_env(\"PROSODY_KAFKA_CONNECTIONS_MAX_IDLE\")?",
         setter(into)
