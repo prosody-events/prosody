@@ -25,14 +25,22 @@ async fn fetch_counts_requires_every_topic() -> Result<()> {
     let bootstrap = cluster.bootstrap_servers();
     let topics = |names: &[&str]| names.iter().map(|&name| Topic::from(name)).collect();
 
-    let counts = fetch_counts(bootstrap.clone(), topics(&["routes-three", "routes-one"])).await?;
+    let counts = fetch_counts(
+        base_config(bootstrap.clone(), None),
+        topics(&["routes-three", "routes-one"]),
+    )
+    .await?;
     let broker: Vec<_> = BROKER_TOPICS
         .iter()
         .map(|&(topic, count)| Ok((Topic::from(topic), PartitionCount::try_from(count)?)))
         .collect::<Result<_>>()?;
     ensure!(counts == broker, "the fetch returned {counts:?}");
 
-    let failure = fetch_counts(bootstrap, topics(&["routes-three", "routes-absent"])).await;
+    let failure = fetch_counts(
+        base_config(bootstrap, None),
+        topics(&["routes-three", "routes-absent"]),
+    )
+    .await;
     ensure!(
         matches!(
             failure,

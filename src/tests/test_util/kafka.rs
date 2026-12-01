@@ -4,17 +4,42 @@ use crate::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use crate::kafka::base_config;
 use color_eyre::Result;
 use rdkafka::ClientConfig;
+use std::time::Duration;
 
 /// The local broker that `docker-compose.yaml` starts.
 pub(crate) const BOOTSTRAP: &str = "localhost:9094";
 
+/// The librdkafka setting that holds the idle limit for broker connections.
+const CONNECTIONS_MAX_IDLE: &str = "connections.max.idle.ms";
+
 /// Whether `config` keeps every setting of [`base_config`] for its own
-/// bootstrap servers.
-pub(crate) fn extends_base(config: &ClientConfig) -> bool {
-    let base = base_config(config.get("bootstrap.servers").unwrap_or_default());
-    base.config_map()
+/// bootstrap servers and `connections_max_idle`. It must also set no idle
+/// limit that the base does not set.
+pub(crate) fn extends_base(config: &ClientConfig, connections_max_idle: Option<Duration>) -> bool {
+    let bootstrap = config.get("bootstrap.servers").unwrap_or_default();
+    let base = base_config(bootstrap, connections_max_idle);
+    let keeps_base = base
+        .config_map()
         .into_iter()
-        .all(|(key, value)| config.get(key) == Some(value))
+        .all(|(key, value)| config.get(key) == Some(value));
+    keeps_base && config.get(CONNECTIONS_MAX_IDLE) == base.get(CONNECTIONS_MAX_IDLE)
+}
+
+/// A duration near one bound of a millisecond setting: zero, one millisecond,
+/// or `max`. It lies zero to about one second below or above that bound, so the
+/// bound itself and its nearest neighbors stay reachable.
+pub(crate) fn near_bound(max: Duration, anchor: u8, below: bool, exponent: u8) -> Duration {
+    let bound = match anchor % 3 {
+        0 => Duration::ZERO,
+        1 => Duration::from_millis(1),
+        _ => max,
+    };
+    let offset = Duration::from_nanos((1 << (exponent % 31)) - 1);
+    if below {
+        bound.saturating_sub(offset)
+    } else {
+        bound + offset
+    }
 }
 
 /// The admin client every test shares.

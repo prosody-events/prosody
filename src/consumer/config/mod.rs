@@ -2,11 +2,12 @@
 //! settings.
 
 use crate::ByteSize;
+use crate::kafka::{validate_connections_max_idle, validate_millis};
 use crate::loader::KafkaLoaderConfiguration;
 use crate::otel::SpanRelation;
 use crate::util::{
-    from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_env_or_file,
-    from_option_env_with_fallback, from_optional_vec_env, from_vec_env,
+    from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
+    from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env, from_vec_env,
 };
 use derive_builder::Builder;
 use std::env::var;
@@ -101,6 +102,21 @@ pub struct ConsumerConfiguration {
         setter(into)
     )]
     pub rack: Option<String>,
+
+    /// Close a broker connection after this long without traffic.
+    ///
+    /// Environment variable: `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE`
+    /// Default: None
+    ///
+    /// Set it below the time after which the network drops an idle flow. The
+    /// message loader and keyed-state setup use the same limit. See
+    /// `CONFIGURATION.md` for when to set it.
+    #[builder(
+        default = "from_option_duration_env(\"PROSODY_KAFKA_CONNECTIONS_MAX_IDLE\")?",
+        setter(into)
+    )]
+    #[validate(custom(function = "validate_connections_max_idle"))]
+    pub connections_max_idle: Option<Duration>,
 
     /// List of topics to subscribe to.
     ///
@@ -420,19 +436,6 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// requests without a pause.
 fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
-}
-
-/// Validates a duration that reaches librdkafka in whole milliseconds. A
-/// sub-millisecond duration truncates to zero, which has a special meaning, so
-/// the check rejects it. The check also rejects a duration above `max`.
-fn validate_millis(duration: Duration, max: Duration) -> Result<(), ValidationError> {
-    if duration.as_millis() == 0 {
-        return Err(ValidationError::new("below_a_millisecond"));
-    }
-    if duration > max {
-        return Err(ValidationError::new("above_the_maximum"));
-    }
-    Ok(())
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.

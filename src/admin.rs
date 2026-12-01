@@ -3,13 +3,13 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::kafka::{LogContext, base_config};
+use crate::kafka::{LogContext, base_config, validate_connections_max_idle};
 use derive_builder::Builder;
-use rdkafka::TopicPartitionList;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::KafkaError;
 use rdkafka::metadata::{Metadata, MetadataPartition};
+use rdkafka::{ClientConfig, TopicPartitionList};
 use thiserror::Error;
 use tokio::task::{JoinError, spawn_blocking};
 use tokio::time::sleep;
@@ -35,6 +35,19 @@ pub struct AdminConfiguration {
     #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub bootstrap_servers: Vec<String>,
+
+    /// Close a broker connection after this long without traffic.
+    ///
+    /// Environment variable: `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE`
+    /// Default: None
+    ///
+    /// See [`ConsumerConfiguration::connections_max_idle`](crate::consumer::ConsumerConfiguration::connections_max_idle).
+    #[builder(
+        default = "from_option_duration_env(\"PROSODY_KAFKA_CONNECTIONS_MAX_IDLE\")?",
+        setter(into)
+    )]
+    #[validate(custom(function = "validate_connections_max_idle"))]
+    pub connections_max_idle: Option<Duration>,
 }
 
 impl AdminConfiguration {
@@ -44,13 +57,17 @@ impl AdminConfiguration {
         AdminConfigurationBuilder::default()
     }
 
-    /// Creates a basic admin configuration with bootstrap servers.
+    /// Creates a basic admin configuration with bootstrap servers. It sets no
+    /// idle limit for broker connections.
     ///
     /// # Errors
     ///
     /// Returns a `ValidationErrors` if the bootstrap servers list is invalid.
     pub fn new(bootstrap_servers: Vec<String>) -> Result<Self, ValidationErrors> {
-        let config = Self { bootstrap_servers };
+        let config = Self {
+            bootstrap_servers,
+            connections_max_idle: None,
+        };
         config.validate()?;
         Ok(config)
     }
@@ -158,7 +175,8 @@ const TOPIC_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct ProsodyAdminClient {
     client: AdminClient<LogContext>,
     options: AdminOptions,
-    bootstrap_servers: Vec<String>,
+    /// The base configuration of the short-lived metadata clients.
+    kafka: ClientConfig,
 }
 
 impl ProsodyAdminClient {
@@ -173,11 +191,14 @@ impl ProsodyAdminClient {
         // Use 30s timeout for admin operations to handle concurrent test execution
         let options = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
 
+        let kafka = base_config(
+            config.bootstrap_servers.join(","),
+            config.connections_max_idle,
+        );
         Ok(Self {
-            client: base_config(config.bootstrap_servers.join(","))
-                .create_with_context(LogContext)?,
+            client: kafka.create_with_context(LogContext)?,
             options,
-            bootstrap_servers: config.bootstrap_servers.clone(),
+            kafka,
         })
     }
 
@@ -261,9 +282,8 @@ impl ProsodyAdminClient {
         name: &str,
         expected_partitions: Option<u16>,
     ) -> Result<(), ProsodyAdminClientError> {
-        let consumer: Arc<BaseConsumer<LogContext>> = Arc::new(
-            base_config(self.bootstrap_servers.join(",")).create_with_context(LogContext)?,
-        );
+        let consumer: Arc<BaseConsumer<LogContext>> =
+            Arc::new(self.kafka.create_with_context(LogContext)?);
         let deadline = Instant::now() + TOPIC_READY_TIMEOUT;
         loop {
             let metadata = spawn_blocking({

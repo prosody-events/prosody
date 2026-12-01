@@ -18,19 +18,15 @@ use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use std::time::Duration;
 use tracing::Level;
+use validator::ValidationError;
 
 use crate::error::log_at;
 
 #[cfg(test)]
 mod tests;
 
-/// How long a broker connection can stay idle before librdkafka closes it.
-///
-/// Some networks drop an idle flow without notice. EC2 connection tracking on
-/// Nitro v6 instances, NAT gateways, and NLBs drop it after 350 s. Azure drops
-/// it after 240 s. A request on a dropped flow stalls until
-/// `socket.timeout.ms` ends it. librdkafka uses this value for Azure brokers.
-const CONNECTIONS_MAX_IDLE: Duration = Duration::from_secs(230);
+/// The longest idle limit that librdkafka accepts for a broker connection.
+const MAX_CONNECTIONS_MAX_IDLE: Duration = Duration::from_millis(2_147_483_647);
 
 /// The librdkafka log facility for a failed broker connection.
 const CONNECTION_FAILURE: &str = "FAIL";
@@ -54,20 +50,54 @@ impl ConsumerContext for LogContext {}
 /// The base configuration for a librdkafka client that connects to
 /// `bootstrap_servers`. The client forwards log lines at error and above.
 ///
-/// The client closes a broker connection after [`CONNECTIONS_MAX_IDLE`]
-/// without traffic. It connects again when it needs that broker. librdkafka
-/// also keeps one connection open, so an idle client reconnects to one broker
-/// after each idle close.
-pub(crate) fn base_config(bootstrap_servers: impl Into<String>) -> ClientConfig {
+/// Some networks drop an idle flow without notice. EC2 connection tracking on
+/// Nitro v6 instances, NAT gateways, and NLBs drop it after 350 s. Azure drops
+/// it after 240 s. A request on a dropped flow stalls until
+/// `socket.timeout.ms` ends it. Two settings keep broker connections usable:
+///
+/// - TCP keep-alive is on for every broker socket. The host kernel sends the
+///   probes, at the interval in its `net.ipv4.tcp_keepalive_*` settings.
+///   librdkafka cannot set that interval. A host that probes more often than
+///   its network drops idle flows keeps each flow open. At the Linux default of
+///   2 hours, keep-alive has no effect.
+/// - When `connections_max_idle` is set, the client closes a broker connection
+///   after that long without traffic. It connects again when it needs that
+///   broker. Use it on a host that cannot tune keep-alive. Set it below the
+///   time after which the network drops an idle flow. When it is `None`,
+///   librdkafka applies its own default, which closes idle connections only to
+///   Azure brokers.
+pub(crate) fn base_config(
+    bootstrap_servers: impl Into<String>,
+    connections_max_idle: Option<Duration>,
+) -> ClientConfig {
     let mut config = ClientConfig::new();
     config
         .set("bootstrap.servers", bootstrap_servers)
-        .set(
-            "connections.max.idle.ms",
-            CONNECTIONS_MAX_IDLE.as_millis().to_string(),
-        )
+        .set("socket.keepalive.enable", "true")
         .set_log_level(RDKafkaLogLevel::Error);
+
+    if let Some(idle) = connections_max_idle {
+        config.set("connections.max.idle.ms", idle.as_millis().to_string());
+    }
     config
+}
+
+/// Validates an idle limit for broker connections. See [`base_config`].
+pub(crate) fn validate_connections_max_idle(idle: &Duration) -> Result<(), ValidationError> {
+    validate_millis(*idle, MAX_CONNECTIONS_MAX_IDLE)
+}
+
+/// Validates a duration that reaches librdkafka in whole milliseconds. A
+/// sub-millisecond duration truncates to zero, which has a special meaning, so
+/// the check rejects it. The check also rejects a duration above `max`.
+pub(crate) fn validate_millis(duration: Duration, max: Duration) -> Result<(), ValidationError> {
+    if duration.as_millis() == 0 {
+        return Err(ValidationError::new("below_a_millisecond"));
+    }
+    if duration > max {
+        return Err(ValidationError::new("above_the_maximum"));
+    }
+    Ok(())
 }
 
 /// Logs one librdkafka log line at the level that [`line_level`] selects.

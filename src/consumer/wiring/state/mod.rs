@@ -22,6 +22,7 @@ use crate::state::registry::CollectionDefRegistry;
 use crate::state_reader::PartitionCount;
 use crate::timers::duration::CompactDuration;
 use crate::{Codec, ConsumerGroup, EventIdentity, EventType, METADATA_TIMEOUT, Topic};
+use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::metadata::Metadata;
@@ -48,7 +49,8 @@ pub(crate) struct KeyedStateInputs {
     pub(in crate::consumer) owned: OwnedPartitions,
     registry: Arc<CollectionDefRegistry>,
     topics: Vec<Topic>,
-    bootstrap_servers: String,
+    /// The base configuration of the client that fetches partition counts.
+    kafka: ClientConfig,
     mock: bool,
     dedup_ttl: CompactDuration,
 }
@@ -84,7 +86,10 @@ impl KeyedStateInputs {
             owned: OwnedPartitions::default(),
             registry,
             topics,
-            bootstrap_servers: consumer_config.bootstrap_servers.join(","),
+            kafka: base_config(
+                consumer_config.bootstrap_servers.join(","),
+                consumer_config.connections_max_idle,
+            ),
             mock: consumer_config.mock,
             dedup_ttl: CompactDuration::new(u32::try_from(dedup_ttl.as_secs()).unwrap_or(u32::MAX)),
         })
@@ -136,7 +141,7 @@ impl KeyedStateInputs {
     ) -> Result<Routes<CassandraPublicationStore>, ConsumerError> {
         // Only published collections need counts.
         let counts = if self.registry.has_published() {
-            fetch_counts(self.bootstrap_servers.clone(), self.topics.clone()).await?
+            fetch_counts(self.kafka.clone(), self.topics.clone()).await?
         } else {
             Vec::new()
         };
@@ -243,12 +248,11 @@ where
 /// A short-lived client fetches the metadata. It has no group id, so it never
 /// joins the consumer group, and its drop does not wait for a group leave.
 async fn fetch_counts(
-    bootstrap_servers: String,
+    kafka: ClientConfig,
     topics: Vec<Topic>,
 ) -> Result<Vec<(Topic, PartitionCount)>, ConsumerError> {
     spawn_blocking(move || {
-        let client: BaseConsumer<LogContext> =
-            base_config(bootstrap_servers).create_with_context(LogContext)?;
+        let client: BaseConsumer<LogContext> = kafka.create_with_context(LogContext)?;
         let metadata = client.fetch_metadata(None, METADATA_TIMEOUT)?;
         let counts = topics
             .into_iter()

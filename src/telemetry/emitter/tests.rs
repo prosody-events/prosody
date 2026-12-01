@@ -313,7 +313,7 @@ fn spawn_emitter_disabled_returns_false() -> Result<()> {
     };
     let telemetry = Telemetry::new();
     ensure!(
-        !spawn_telemetry_emitter(&config, &[], &telemetry, false)?,
+        !spawn_telemetry_emitter(&config, &[], None, &telemetry, false)?,
         "disabled emitter must not spawn"
     );
     Ok(())
@@ -329,7 +329,7 @@ fn spawn_emitter_mock_returns_false() -> Result<()> {
     };
     let telemetry = Telemetry::new();
     ensure!(
-        !spawn_telemetry_emitter(&config, &["kafka:9092".to_owned()], &telemetry, true)?,
+        !spawn_telemetry_emitter(&config, &["kafka:9092".to_owned()], None, &telemetry, true)?,
         "mock-mode emitter must not spawn"
     );
     Ok(())
