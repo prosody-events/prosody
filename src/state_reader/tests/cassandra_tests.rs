@@ -4,7 +4,8 @@
 //! owner [`KeyedStateSession`](crate::state::session::KeyedStateSession) over a
 //! `CassandraStore` and reads it back through the production
 //! shared cell resources ([`CassandraCellResources`]). The reader family has no
-//! loader, as `StateReaderDependencies::cassandra` builds it. The same
+//! loader. It has the type that `StateReaderDependencies::cassandra` returns,
+//! but this suite builds it from the seeded stores. The same
 //! `run_reader_{value,map,set,deque}_trace` runner the memory suite uses
 //! ([`reader_suite`](super::reader_suite)) runs here over live CQL, adding
 //! Cassandra coverage for Value, Map, Set, Deque, scans, and the two-group

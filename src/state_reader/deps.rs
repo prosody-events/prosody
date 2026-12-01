@@ -96,12 +96,8 @@ impl<C> StateReaderDependencies<C, CassandraReaderBackend<C, ()>>
 where
     C: Codec,
 {
-    /// Builds Cassandra reader dependencies without a message loader.
-    ///
-    /// A reader over these dependencies reads every cell type except a Kafka
-    /// message reference. It starts no Kafka client. Use
-    /// [`StateReaderDependencies::cassandra_with_loader`] to read message
-    /// references.
+    /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
+    /// without a loader.
     ///
     /// # Errors
     ///
@@ -132,12 +128,8 @@ where
     C: Codec,
     C::Payload: Clone,
 {
-    /// Builds Cassandra reader dependencies with a Kafka message loader.
-    ///
-    /// A reader over these dependencies also reads a Kafka message reference.
-    /// The loader starts its Kafka consumer and its poll thread here. Use
-    /// [`StateReaderDependencies::cassandra`] when no reader reads a message
-    /// reference.
+    /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
+    /// with a [`KafkaLoader`].
     ///
     /// # Errors
     ///
@@ -223,7 +215,7 @@ where
         self
     }
 
-    /// Reports whether the shared Kafka loader heartbeat is stalled.
+    /// Reports whether the Kafka loader, if the family has one, is stalled.
     #[must_use]
     pub fn is_stalled(&self) -> bool {
         self.heartbeats.any_stalled()

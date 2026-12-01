@@ -2,7 +2,7 @@
 
 use crate::codec::Codec;
 use crate::state::descriptor::StateDescriptor;
-use crate::state_reader::backend::{CassandraReaderBackend, ReaderBackend};
+use crate::state_reader::backend::ReaderBackend;
 use crate::state_reader::{StateReader, StateReaderDependencies, StateReaderError};
 use crate::subsystem::SubsystemName;
 
@@ -59,7 +59,3 @@ where
         self.deps.clone()
     }
 }
-
-/// Standalone reader client backed by Cassandra and Kafka.
-pub type CassandraStateReaderClient<C = crate::JsonCodec> =
-    StateReaderClient<C, CassandraReaderBackend<C>>;

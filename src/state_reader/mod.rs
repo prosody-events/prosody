@@ -34,7 +34,7 @@ pub(crate) use backend::ConsumerReaderBackend;
 pub use backend::{
     CassandraReaderBackend, CellSource, CommittedCellSource, MemoryReaderBackend, ReaderBackend,
 };
-pub use client::{CassandraStateReaderClient, StateReaderClient};
+pub use client::StateReaderClient;
 pub use deps::StateReaderDependencies;
 pub use error::StateReaderError;
 pub(crate) use source::PUBLICATION_READ_LIMIT;
