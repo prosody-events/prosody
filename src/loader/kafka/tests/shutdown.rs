@@ -42,6 +42,10 @@ enum Step {
     Shutdown { from: usize, callers: usize },
     /// Loads through `callers` handles at once, from handle `from`.
     Load { from: usize, callers: usize },
+    /// Aborts one pending load.
+    Cancel(usize),
+    /// Waits until the poll thread returns the permits of cancelled loads.
+    Prune,
     /// Drops the Tokio runtime, then builds another. The drop cancels each
     /// pending load.
     Restart,
@@ -51,8 +55,10 @@ enum Step {
 ///
 /// In the model, the first load with a permit starts the poll thread. The
 /// thread ends after a shutdown. It also ends when the last handle and the last
-/// pending load drop. Each load before the end waits. The end fails each
-/// pending load and each later load with [`KafkaLoaderError::LoaderShutdown`].
+/// pending load drop. Each load before the end waits, and the request queue
+/// never refuses it as full. The end fails each pending load and each later
+/// load with [`KafkaLoaderError::LoaderShutdown`]. A cancelled load keeps its
+/// permit until the poll thread prunes it, and the end returns every permit.
 struct Harness {
     runtime: Runtime,
     handles: Vec<KafkaLoader<JsonCodec>>,
@@ -64,9 +70,14 @@ struct Harness {
     /// The permit count. With no permit, each load waits for one, so no load
     /// starts a thread.
     max_permits: usize,
-    /// How many permits the model expects the waiting loads to hold. A load
-    /// that the runtime drop cancels still holds its permit.
-    held: usize,
+    /// The permits of the loader. It outlives each handle, so the permit check
+    /// also runs after the last handle drops.
+    semaphore: Arc<Semaphore>,
+    /// The permits that the model expects the pending loads to hold.
+    live: usize,
+    /// The permits of cancelled loads. The poll thread returns each one at a
+    /// prune at the latest.
+    cancelled: usize,
     /// Completes when the poll thread ends. It holds no command sender, so it
     /// never keeps the thread alive. `None` until the thread starts.
     thread_end: Option<Shared<oneshot::Receiver<()>>>,
@@ -80,17 +91,19 @@ impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
         let index = usize::arbitrary(g);
         let callers = 1 + usize::from(u8::arbitrary(g) % 3);
-        match u8::arbitrary(g) % 6 {
+        match u8::arbitrary(g) % 9 {
             0 | 1 => Self::Clone(index),
             2 => Self::Drop(index),
             3 => Self::Shutdown {
                 from: index,
                 callers,
             },
-            4 => Self::Load {
+            4 | 5 => Self::Load {
                 from: index,
                 callers,
             },
+            6 => Self::Cancel(index),
+            7 => Self::Prune,
             _ => Self::Restart,
         }
     }
@@ -107,16 +120,18 @@ impl Harness {
             ..loader_config()
         };
         // The poll thread prunes cancelled loads once per heartbeat interval.
-        // A long stall threshold keeps that prune out of each case.
-        let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
+        // This stall threshold gives a prune every 5 ms.
+        let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_millis(25));
         let loader = KafkaLoader::<JsonCodec>::new(config, &heartbeats)?;
         Ok(Self {
             runtime: runtime()?,
+            semaphore: loader.semaphore.clone(),
             handles: vec![loader],
             pending: Vec::new(),
             heartbeats,
             max_permits,
-            held: 0,
+            live: 0,
+            cancelled: 0,
             thread_end: None,
             started: false,
             ended: false,
@@ -138,7 +153,16 @@ impl Harness {
                 let previous = replace(&mut self.runtime, runtime()?);
                 drop_runtime(previous)?;
                 self.pending.clear();
+                self.cancelled += self.live;
+                self.live = 0;
                 self.end_without_senders()
+            }
+            Step::Cancel(index) => self.cancel(index),
+            Step::Prune => {
+                let returned = self.max_permits - self.live;
+                let pruned = eventually(|| self.semaphore.available_permits() == returned);
+                self.cancelled = 0;
+                Ok(pruned)
             }
             _ if live == 0 => Ok(true),
             Step::Clone(index) => {
@@ -192,7 +216,7 @@ impl Harness {
             self.pending.push(self.runtime.spawn(load));
         }
         if self.max_permits > 0 {
-            self.held += callers;
+            self.live += callers;
             if !self.started {
                 self.started = true;
                 self.thread_end = self.handles[from].thread_end();
@@ -201,14 +225,30 @@ impl Harness {
         Ok(waited)
     }
 
+    /// Aborts one pending load. Returns whether the abort cancelled it.
+    fn cancel(&mut self, index: usize) -> Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        let load = self.pending.swap_remove(index % self.pending.len());
+        load.abort();
+        let cancelled = within(&self.runtime, "a cancelled load", load)?
+            .is_err_and(|error| error.is_cancelled());
+        if self.max_permits > 0 {
+            self.live -= 1;
+            self.cancelled += 1;
+        }
+        Ok(cancelled && self.end_without_senders()?)
+    }
+
     /// Returns whether the loader agrees with the model between steps: the
-    /// expected number of poll threads runs, the waiting loads hold the
-    /// expected permits, and before the end the thread and each pending load
-    /// still wait.
+    /// expected number of poll threads runs, the pending loads hold their
+    /// permits, a cancelled load holds its permit at most until a prune, and
+    /// before the end the thread and each pending load still wait.
     fn agrees(&self) -> bool {
-        let permits = self.handles.first().is_none_or(|handle| {
-            handle.semaphore.available_permits() + self.held == self.max_permits
-        });
+        let available = self.semaphore.available_permits();
+        let permits = available + self.live <= self.max_permits
+            && available + self.live + self.cancelled >= self.max_permits;
         let threads = usize::from(self.started && !self.ended);
         let waits = self.ended
             || (self
@@ -234,7 +274,6 @@ impl Harness {
     /// failed with [`KafkaLoaderError::LoaderShutdown`].
     fn end(&mut self) -> Result<bool> {
         self.ended = true;
-        self.held = 0;
         let clean = match self.thread_end.clone() {
             Some(end) => within(&self.runtime, "the poll thread end", end)?.is_ok(),
             None => true,
@@ -244,6 +283,8 @@ impl Harness {
             let loaded = within(&self.runtime, "a pending load", load)??;
             refused_all &= refused(&loaded);
         }
+        self.live = 0;
+        self.cancelled = 0;
         Ok(clean && refused_all)
     }
 
@@ -262,6 +303,19 @@ impl Harness {
         drop_runtime(self.runtime)?;
         Ok(agrees)
     }
+}
+
+/// Spins until `condition` holds. Returns `false` when it does not hold by
+/// [`DEADLINE`].
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
 }
 
 /// Whether `loaded` is the failure of a load after the end.
@@ -325,14 +379,14 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
         .map_err(|_| eyre!("the runtime drop hung"))
 }
 
-/// Loads, concurrent loads, shutdowns through any clone, concurrent
-/// shutdowns, the drop of the last clone, and runtime drops, in any order,
-/// agree with the model. No poll thread exists before the first load that
-/// misses the cache, and at most one ever runs. No runtime drop or shutdown
-/// hangs, and the poll thread always ends cleanly. After a shutdown, no thread
-/// runs and each load fails. Each waiting load holds its permit until the
-/// end, even after a runtime drop cancels it, while no prune runs. This holds with a permit for
-/// each load and with no permit.
+/// Loads, concurrent loads, cancellations, prunes, shutdowns through any
+/// clone, concurrent shutdowns, the drop of the last clone, and runtime drops,
+/// in any order, agree with the model. No poll thread exists before the first
+/// load that misses the cache, and at most one ever runs. The request queue
+/// never refuses a load as full. No runtime drop or shutdown hangs, and the
+/// poll thread always ends cleanly. After a shutdown, no thread runs, each
+/// load fails, and every permit returns. This holds with a permit for each
+/// load and with no permit.
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {
     fn property((starved, steps): (bool, Vec<Step>)) -> Result<bool> {

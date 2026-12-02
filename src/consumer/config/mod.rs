@@ -51,9 +51,9 @@ const MIN_FETCH_MAX_BYTES: u64 = 1_000_000;
 const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
 
 /// Largest `max_uncommitted`. The Kafka loader holds one resolve batch of
-/// permits for each uncommitted message, and its memory grows with the permit
-/// count. This maximum keeps that memory small. Production consumers use 256
-/// or less.
+/// permits for each uncommitted message. Its request queue preallocates one
+/// 64-byte slot for each permit, which is 8 MiB at this maximum. Production
+/// consumers use 256 or less.
 pub(crate) const MAX_UNCOMMITTED: usize = 1024;
 
 /// Longest fetch wait. librdkafka warns unless the wait is at least one second

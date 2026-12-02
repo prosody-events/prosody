@@ -11,7 +11,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::BaseConsumer;
 use std::mem::replace;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread;
 use tokio::sync::oneshot;
 use tracing::debug;
@@ -47,11 +47,12 @@ pub(super) struct Start {
 
 /// A poll thread that runs.
 pub(super) struct Running<P> {
-    /// Load requests to the poll thread. The queue has no fixed capacity, and
-    /// it allocates its slots in blocks as requests arrive. The thread empties
-    /// the queue on each pass. Each queued request carries its permit, so the
-    /// queue holds no more requests than the permit count.
-    requests: Sender<Request<P>>,
+    /// Load requests to the poll thread. The queue allocates one slot for each
+    /// permit when the thread starts, and it never allocates again.
+    ///
+    /// Invariant: the queue is never full. Each queued request holds one
+    /// permit, and the queue has a slot for each permit.
+    requests: SyncSender<Request<P>>,
     pub(super) ended: Ended,
 }
 
@@ -75,8 +76,12 @@ impl<P> Lifecycle<P> {
         };
         running
             .requests
-            .send(request)
-            .map_err(|_| KafkaLoaderError::LoaderShutdown)
+            .try_send(request)
+            .map_err(|error| match error {
+                // The queue invariant makes this arm unreachable.
+                TrySendError::Full(_) => KafkaLoaderError::CapacityExhausted,
+                TrySendError::Disconnected(_) => KafkaLoaderError::LoaderShutdown,
+            })
     }
 
     /// Moves the state to `Stopped`. Returns the end signal of the poll
@@ -122,7 +127,7 @@ impl Start {
             .client
             .create_with_context(LogContext)
             .map_err(KafkaLoaderError::ConsumerCreation)?;
-        let (requests, queue) = channel();
+        let (requests, queue) = sync_channel(self.config.max_permits);
         let (done, ended) = oneshot::channel();
         let config = self.config.clone();
         let heartbeat = self.heartbeats.register("kafka loader");
