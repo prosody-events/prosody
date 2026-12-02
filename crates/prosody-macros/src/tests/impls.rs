@@ -289,7 +289,10 @@ fn two_markers_on_one_method_rejected() -> Result<(), Error> {
 fn malformed_marker_argument_rejected() -> Result<(), Error> {
     assert_diagnostics(
         diagnose_methods(ARGS, MALFORMED_RESOLVE)?,
-        &[("expected `resolve(<type>)`", (2, 15, 2, 19))],
+        &[(
+            "expected `resolve(<type>)` or one `retain(<argument>: <type>)`",
+            (2, 15, 2, 19),
+        )],
     )
 }
 
@@ -380,6 +383,51 @@ impl Handle {
         "the bound is attached without the return type naming it: {rendered}"
     );
     Ok(())
+}
+
+/// `retain(value: T)` retains the argument before the write scope opens, and
+/// attaches the resolver context bound of `T`.
+#[test]
+fn retain_runs_before_the_write_scope() -> Result<(), Error> {
+    const RETAINING: &str = "\
+impl Handle {
+    #[write(op, retain(value: T))]
+    async fn set(&self, value: WriteOf<'_, T>) -> Result<(), HandleError> {
+        op.set(Kind::<T>::ENTRIES.at(&()), value)
+    }
+}
+";
+    let rendered = expand_methods(ARGS, RETAINING)?.to_string();
+    let retain = rendered.find("self . cells . retain :: < T > (& value) . await ;");
+    let write = rendered.find("self . cells . write");
+    assert!(
+        matches!((retain, write), (Some(retain), Some(write)) if retain < write),
+        "the retain must run before the write scope: {rendered}"
+    );
+    assert!(
+        rendered.contains("ContextOf < '__ctx , T >"),
+        "the retained type needs its resolver context bound: {rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn retain_on_a_read_rejected() -> Result<(), Error> {
+    const READ_RETAIN: &str = "\
+impl Handle {
+    #[read(op, retain(value: T))]
+    async fn get(&self, value: u32) -> u32 {
+        value
+    }
+}
+";
+    assert_diagnostics(
+        diagnose_methods(ARGS, READ_RETAIN)?,
+        &[(
+            "only a `#[write]` method retains a written value",
+            (2, 22, 2, 27),
+        )],
+    )
 }
 
 #[test]
