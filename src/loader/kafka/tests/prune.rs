@@ -1,0 +1,68 @@
+//! The prune of cancelled loads in the poll thread.
+
+use super::worker::prune_cancelled;
+use super::*;
+use std::collections::BTreeSet;
+
+/// One waiting load: its partition, its offset, and whether its caller
+/// cancelled it. Small ranges make loads share partitions and offsets.
+type Load = (u8, u8, bool);
+
+/// A prune drops exactly the cancelled loads and returns their permits. It
+/// keeps each other load. It removes and unassigns exactly the partitions
+/// whose loads were all cancelled, and it keeps no offset without a load.
+#[test]
+fn a_prune_drops_exactly_the_cancelled_loads() {
+    fn property(loads: Vec<Load>) -> bool {
+        let topic = Topic::from("prune");
+        let semaphore = Arc::new(Semaphore::new(loads.len()));
+        let mut active = ActiveRequests::<()>::default();
+        let mut receivers = Vec::with_capacity(loads.len());
+        let mut cancelled = 0;
+        let mut live_partitions = BTreeSet::new();
+        let mut all_partitions = BTreeSet::new();
+
+        for (partition, offset, cancel) in loads {
+            let partition = i32::from(partition % 3);
+            let (tx, rx) = oneshot::channel();
+            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                return false;
+            };
+            all_partitions.insert(partition);
+            if cancel {
+                cancelled += 1;
+            } else {
+                live_partitions.insert(partition);
+                receivers.push(rx);
+            }
+            active
+                .entry((topic, partition))
+                .or_default()
+                .offsets
+                .entry(i64::from(offset % 4))
+                .or_default()
+                .push(Waiter { tx, permit });
+        }
+
+        let mut unassigned = BTreeSet::new();
+        prune_cancelled(&mut active, |_, partition| {
+            unassigned.insert(partition);
+        });
+
+        let kept = active
+            .values()
+            .flat_map(|state| state.offsets.values())
+            .flatten()
+            .count();
+        let kept_partitions: BTreeSet<_> = active.keys().map(|&(_, partition)| partition).collect();
+        let no_empty_offset = active
+            .values()
+            .all(|state| state.offsets.values().all(|waiters| !waiters.is_empty()));
+        semaphore.available_permits() == cancelled
+            && kept == receivers.len()
+            && kept_partitions == live_partitions
+            && unassigned == &all_partitions - &live_partitions
+            && no_empty_offset
+    }
+    QuickCheck::new().quickcheck(property as fn(Vec<Load>) -> bool);
+}

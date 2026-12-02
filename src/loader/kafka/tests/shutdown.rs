@@ -106,7 +106,9 @@ impl Harness {
             seek_timeout: Duration::from_millis(1),
             ..loader_config()
         };
-        let heartbeats = HeartbeatRegistry::test();
+        // The poll thread prunes cancelled loads once per heartbeat interval.
+        // A long stall threshold keeps that prune out of each case.
+        let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
         let loader = KafkaLoader::<JsonCodec>::new(config, &heartbeats)?;
         Ok(Self {
             runtime: runtime()?,
@@ -321,7 +323,7 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
 /// misses the cache, and at most one ever runs. No runtime drop or shutdown
 /// hangs, and the poll thread always ends cleanly. After a shutdown, no thread
 /// runs and each load fails. Each waiting load holds its permit until the
-/// end, even after a runtime drop cancels it. This holds with a permit for
+/// end, even after a runtime drop cancels it, while no prune runs. This holds with a permit for
 /// each load and with no permit.
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {

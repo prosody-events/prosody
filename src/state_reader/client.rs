@@ -11,7 +11,7 @@ use crate::subsystem::SubsystemName;
 /// It retains the Cassandra session, Kafka message loader, caches, and source
 /// snapshots supplied as dependencies. A producer or consumer can share those
 /// components. Every holder of the same dependencies shares one loader, so
-/// [`shutdown`](Self::shutdown) ends message loads for each of them.
+/// [`shutdown`](Self::shutdown) ends Kafka message loads for each of them.
 ///
 /// Await `shutdown` before the Tokio runtime drops. A runtime drop does not
 /// stop the Kafka loader.

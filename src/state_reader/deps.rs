@@ -207,7 +207,8 @@ where
     /// Stops the shared message loader and waits until it releases its
     /// resources. See [`MessageLoader::shutdown`].
     ///
-    /// Every clone and reader shares the loader, so later message loads fail.
+    /// Every clone and reader shares the loader. After a Kafka loader stops,
+    /// later message loads fail. A memory loader has nothing to stop.
     pub async fn shutdown(&self) {
         self.backend.loader().shutdown().await;
     }

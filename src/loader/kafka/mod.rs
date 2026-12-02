@@ -134,9 +134,9 @@ struct Request<P> {
 /// One load that waits for the poll thread: its response channel and its
 /// decode permit.
 ///
-/// The permit stays with the load until the poll thread answers, even when
-/// the caller cancels the load. So the permit count bounds the command queue
-/// and the loads that wait in the poll thread.
+/// The permit stays with the load until the poll thread answers it, or until
+/// the poll thread finds that the caller cancelled it. So the permit count
+/// bounds the command queue and the loads that wait in the poll thread.
 struct Waiter<P> {
     tx: oneshot::Sender<Response<P>>,
     permit: OwnedSemaphorePermit,
@@ -154,6 +154,11 @@ impl<P> Waiter<P> {
     fn fail(self, error: KafkaLoaderError) {
         // A cancelled load has no receiver.
         let _ = self.tx.send(Err(error));
+    }
+
+    /// Whether the caller cancelled the load.
+    fn is_cancelled(&self) -> bool {
+        self.tx.is_closed()
     }
 }
 

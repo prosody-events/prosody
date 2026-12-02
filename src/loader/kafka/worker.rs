@@ -8,6 +8,7 @@ use super::{
 };
 use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
+use std::time::Instant;
 
 /// Serves load requests until a [`Command::Stop`] arrives or every sender
 /// drops.
@@ -26,11 +27,22 @@ pub(super) fn poll_loop<C: Codec>(
     let mut active: ActiveRequests<C::Payload> = HashMap::default();
     let propagator = new_propagator();
     let mut codec = C::default();
+    let mut pruned = Instant::now();
 
     debug!("Message loader poll loop started");
 
     loop {
         heartbeat.beat();
+
+        if pruned.elapsed() >= heartbeat.interval() {
+            prune_cancelled(&mut active, |topic, partition| {
+                if let Err(error) = unassign_partition(consumer, topic, partition) {
+                    warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
+                        "Failed to unassign partition after its loads were cancelled");
+                }
+            });
+            pruned = Instant::now();
+        }
 
         let mut wait = command_wait(&active, heartbeat);
         loop {
@@ -104,6 +116,28 @@ pub(super) fn command_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
     } else {
         Duration::ZERO
     }
+}
+
+/// Drops each waiting load that its caller cancelled, so its permit returns.
+/// Then removes each partition for which no load waits, and passes it to
+/// `unassign`.
+///
+/// Without this, an offset that never arrives keeps the permit of each
+/// cancelled load for it until the loader stops.
+pub(super) fn prune_cancelled<P>(
+    active: &mut ActiveRequests<P>,
+    mut unassign: impl FnMut(Topic, Partition),
+) {
+    active.retain(|&(topic, partition), state| {
+        state.offsets.retain(|_, waiters| {
+            waiters.retain(|waiter| !waiter.is_cancelled());
+            !waiters.is_empty()
+        });
+        if state.offsets.is_empty() {
+            unassign(topic, partition);
+        }
+        !state.offsets.is_empty()
+    });
 }
 
 /// Processes a poll result and fulfills any matching active requests.

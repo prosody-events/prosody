@@ -235,6 +235,7 @@ mod interleaved;
 /// Test: Request offset that was deleted before the request
 /// Expected: Should detect deleted offset via lazy validation
 mod loading;
+mod prune;
 mod rack;
 mod seek_decision;
 mod shutdown;

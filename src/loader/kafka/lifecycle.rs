@@ -121,6 +121,9 @@ impl Start {
         C: Codec,
         C::Payload: Clone,
     {
+        // The start runs once for each loader, under the lifecycle lock. It
+        // does no network I/O, so a concurrent first load waits only for
+        // librdkafka to start.
         let consumer: BaseConsumer<LogContext> = self
             .client
             .create_with_context(LogContext)
