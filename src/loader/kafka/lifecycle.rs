@@ -123,9 +123,10 @@ impl Start {
     /// registers the heartbeat, and this call waits for the creation.
     ///
     /// The thread creates and drops the consumer, so a failed start never
-    /// drops it on an async worker. The start runs once for each loader,
-    /// under the lifecycle lock. It does no network I/O, so a concurrent first
-    /// load waits only for librdkafka to start.
+    /// drops it on an async worker. The start runs once for each loader. The
+    /// first load blocks its Tokio worker and holds the lifecycle lock while
+    /// librdkafka creates the consumer. The creation does no network I/O, so a
+    /// concurrent first load waits only for librdkafka to start.
     fn spawn<C>(&self) -> Result<Running<C::Payload>, KafkaLoaderError>
     where
         C: Codec,
