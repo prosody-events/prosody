@@ -42,10 +42,7 @@ pub(super) fn poll_loop<C: Codec>(
             break;
         }
         prune_cancelled(&mut active, |topic, partition| {
-            if let Err(error) = unassign_partition(consumer, topic, partition) {
-                warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
-                    "Failed to unassign partition after its loads were cancelled");
-            }
+            release(consumer, topic, partition)
         });
 
         if active.is_empty() {
@@ -130,26 +127,42 @@ pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
 }
 
 /// Drops each waiting load that its caller cancelled, so its permit returns.
-/// Then removes each partition for which no load waits, and passes it to
-/// `unassign`.
+/// Then passes each partition for which no load waits to `unassign`, and
+/// removes it when `unassign` returns `true`.
 ///
 /// The poll loop calls it on each pass, so a cancelled load returns its permit
-/// within one pass. Without it, an offset that never arrives keeps the permit
-/// of each cancelled load for it while the poll thread runs.
+/// within one pass. A pass can block in a seek for up to the seek timeout.
+/// Without the prune, an offset that never arrives keeps the permit of each
+/// cancelled load for it while the poll thread runs.
 pub(super) fn prune_cancelled<P>(
     active: &mut ActiveRequests<P>,
-    mut unassign: impl FnMut(Topic, Partition),
+    mut unassign: impl FnMut(Topic, Partition) -> bool,
 ) {
     active.retain(|&(topic, partition), state| {
         state.offsets.retain(|_, waiters| {
             waiters.retain(|waiter| !waiter.is_cancelled());
             !waiters.is_empty()
         });
-        if state.offsets.is_empty() {
-            unassign(topic, partition);
-        }
-        !state.offsets.is_empty()
+        !state.offsets.is_empty() || !unassign(topic, partition)
     });
+}
+
+/// Unassigns a partition for which no load waits. Returns whether the
+/// unassign succeeded.
+///
+/// Invariant: `active` holds each partition that the consumer holds. So the
+/// caller removes the partition from `active` only after a successful
+/// unassign. Then the next pass tries a failed unassign again, and
+/// [`handle_request`] does not assign the partition a second time.
+fn release(consumer: &BaseConsumer<LogContext>, topic: Topic, partition: Partition) -> bool {
+    match unassign_partition(consumer, topic, partition) {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
+                "Failed to unassign a partition without loads. The next pass tries again");
+            false
+        }
+    }
 }
 
 /// Processes a poll result and fulfills any matching active requests.
@@ -304,23 +317,18 @@ fn fulfill_requests<C: Codec>(
     }
 }
 
-/// Cleans up partition entry and unassigns if no more requests remain.
-fn cleanup_if_empty<P>(
+/// Unassigns the partition and removes it from `active` when no load waits
+/// for it. Keeps it when the unassign fails, as [`release`] states.
+pub(super) fn cleanup_if_empty<P>(
     active: &mut ActiveRequests<P>,
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
     partition: Partition,
 ) {
-    let should_cleanup = active
-        .get(&(topic, partition))
-        .is_some_and(|s| s.offsets.is_empty());
-
-    if should_cleanup {
-        active.remove(&(topic, partition));
-        if let Err(error) = unassign_partition(consumer, topic, partition) {
-            warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
-                "Failed to unassign partition after fulfilling all requests");
-        }
+    let key = (topic, partition);
+    if active.get(&key).is_some_and(|s| s.offsets.is_empty()) && release(consumer, topic, partition)
+    {
+        active.remove(&key);
     }
 }
 
