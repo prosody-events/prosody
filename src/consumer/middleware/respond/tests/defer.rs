@@ -285,8 +285,6 @@ impl MessageLoader for RequestLoader {
     ) -> Result<ConsumerRecord<Value>, RequestLoaderError> {
         self.load_message(topic, partition, offset).await
     }
-
-    async fn shutdown(&self) {}
 }
 
 impl ClassifyError for RequestLoaderError {

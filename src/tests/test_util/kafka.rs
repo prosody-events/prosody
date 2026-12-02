@@ -2,32 +2,11 @@
 
 use crate::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use crate::kafka::base_config;
-use crate::loader::LoaderConfiguration;
-use crate::otel::SpanRelation;
 use color_eyre::Result;
 use rdkafka::ClientConfig;
-use std::time::Duration;
 
 /// The local broker that `docker-compose.yaml` starts.
 pub(crate) const BOOTSTRAP: &str = "localhost:9094";
-
-/// A Kafka loader configuration for [`BOOTSTRAP`].
-///
-/// A loader starts and stops without a broker. Only its loads need one.
-pub(crate) fn loader_config() -> LoaderConfiguration {
-    LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
-        group_id: "prosody-test".to_owned(),
-        rack: None,
-        max_permits: 10,
-        cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
-        poll_interval: Duration::from_millis(1),
-        seek_timeout: Duration::from_secs(5),
-        discard_threshold: 10,
-        message_spans: SpanRelation::default(),
-        responder: None,
-    }
-}
 
 /// Whether `config` keeps every setting of [`base_config`] for its own
 /// bootstrap servers.

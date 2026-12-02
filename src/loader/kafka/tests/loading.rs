@@ -12,30 +12,29 @@ async fn test_partition_truncated_mid_flight() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        with_loader(loader_config(), async |loader| {
-            // NOW request the deleted offset 40
-            let offset_40 = offsets[40];
-            let result = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offset_40),
-            )
-            .await?;
+        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
 
-            let Err(KafkaLoaderError::OffsetDeleted {
-                requested_offset,
-                next_offset,
-                ..
-            }) = result
-            else {
-                color_eyre::eyre::bail!("Expected OffsetDeleted, got: {result:?}");
-            };
+        // NOW request the deleted offset 40
+        let offset_40 = offsets[40];
+        let result = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offset_40),
+        )
+        .await?;
 
-            assert_eq!(requested_offset, offset_40);
-            assert!(next_offset >= offsets[50]);
+        let Err(KafkaLoaderError::OffsetDeleted {
+            requested_offset,
+            next_offset,
+            ..
+        }) = result
+        else {
+            color_eyre::eyre::bail!("Expected OffsetDeleted, got: {result:?}");
+        };
 
-            Ok(())
-        })
-        .await
+        assert_eq!(requested_offset, offset_40);
+        assert!(next_offset >= offsets[50]);
+
+        Ok(())
     })
     .await
 }
@@ -54,19 +53,18 @@ async fn test_seek_failure_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 30)]).await?;
 
-        with_loader(loader_config(), async |loader| {
-            // Load valid offset after LSO
-            let result = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[50]),
-            )
-            .await??;
+        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
 
-            assert_eq!(result.offset(), offsets[50]);
+        // Load valid offset after LSO
+        let result = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[50]),
+        )
+        .await??;
 
-            Ok(())
-        })
-        .await
+        assert_eq!(result.offset(), offsets[50]);
+
+        Ok(())
     })
     .await
 }
@@ -86,36 +84,35 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
             discard_threshold: 5, // Small threshold for testing
             ..loader_config()
         };
-        with_loader(config, async |loader| {
-            // Load offset 50 (position will be at 51)
-            let msg1 = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[50]),
-            )
-            .await??;
-            assert_eq!(msg1.offset(), offsets[50]);
+        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
 
-            // Load offset 55 - partition was unassigned after 50, position is Invalid.
-            // We seek to min_offset (55) in this state.
-            let msg2 = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[55]),
-            )
-            .await??;
-            assert_eq!(msg2.offset(), offsets[55]);
+        // Load offset 50 (position will be at 51)
+        let msg1 = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[50]),
+        )
+        .await??;
+        assert_eq!(msg1.offset(), offsets[50]);
 
-            // Load offset 70 - partition was unassigned after 55, position is Invalid.
-            // We seek to min_offset (70) in this state.
-            let msg3 = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[70]),
-            )
-            .await??;
-            assert_eq!(msg3.offset(), offsets[70]);
+        // Load offset 55 - partition was unassigned after 50, position is Invalid.
+        // We seek to min_offset (55) in this state.
+        let msg2 = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[55]),
+        )
+        .await??;
+        assert_eq!(msg2.offset(), offsets[55]);
 
-            Ok(())
-        })
-        .await
+        // Load offset 70 - partition was unassigned after 55, position is Invalid.
+        // We seek to min_offset (70) in this state.
+        let msg3 = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[70]),
+        )
+        .await??;
+        assert_eq!(msg3.offset(), offsets[70]);
+
+        Ok(())
     })
     .await
 }
@@ -140,34 +137,33 @@ async fn test_multi_partition_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        with_loader(loader_config(), async |loader| {
-            // Try to load deleted offset (should trigger seek failure and recovery)
-            let result = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[25]),
-            )
-            .await?;
+        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
 
-            // Should get OffsetDeleted error
-            let Err(KafkaLoaderError::OffsetDeleted {
-                requested_offset, ..
-            }) = result
-            else {
-                color_eyre::eyre::bail!("Expected OffsetDeleted error, got: {result:?}");
-            };
-            assert_eq!(requested_offset, offsets[25]);
+        // Try to load deleted offset (should trigger seek failure and recovery)
+        let result = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[25]),
+        )
+        .await?;
 
-            // Verify loader recovered and can load valid offsets
-            let msg = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, offsets[60]),
-            )
-            .await??;
-            assert_eq!(msg.offset(), offsets[60]);
+        // Should get OffsetDeleted error
+        let Err(KafkaLoaderError::OffsetDeleted {
+            requested_offset, ..
+        }) = result
+        else {
+            color_eyre::eyre::bail!("Expected OffsetDeleted error, got: {result:?}");
+        };
+        assert_eq!(requested_offset, offsets[25]);
 
-            Ok(())
-        })
-        .await
+        // Verify loader recovered and can load valid offsets
+        let msg = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, offsets[60]),
+        )
+        .await??;
+        assert_eq!(msg.offset(), offsets[60]);
+
+        Ok(())
     })
     .await
 }
@@ -197,26 +193,25 @@ async fn test_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        with_loader(loader_config(), async |loader| {
-            // Try to load the malformed message
-            let result = timeout(
-                Duration::from_mins(1),
-                loader.load_message(topic, 0, bad_offset),
-            )
-            .await?;
+        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
 
-            // Should get DecodeError
-            let Err(KafkaLoaderError::DecodeError(t, p, offset)) = result else {
-                color_eyre::eyre::bail!("Expected DecodeError, got: {result:?}");
-            };
+        // Try to load the malformed message
+        let result = timeout(
+            Duration::from_mins(1),
+            loader.load_message(topic, 0, bad_offset),
+        )
+        .await?;
 
-            assert_eq!(t, topic);
-            assert_eq!(p, 0_i32);
-            assert_eq!(offset, bad_offset);
+        // Should get DecodeError
+        let Err(KafkaLoaderError::DecodeError(t, p, offset)) = result else {
+            color_eyre::eyre::bail!("Expected DecodeError, got: {result:?}");
+        };
 
-            Ok(())
-        })
-        .await
+        assert_eq!(t, topic);
+        assert_eq!(p, 0_i32);
+        assert_eq!(offset, bad_offset);
+
+        Ok(())
     })
     .await
 }
@@ -233,19 +228,17 @@ async fn null_payload_loads_as_excise() -> color_eyre::Result<()> {
             Telemetry::new().sender(),
         )?;
         producer.excise([], topic, "test-key").await?;
-        with_loader(loader_config(), async |loader| {
-            let message =
-                timeout(Duration::from_mins(1), loader.load_message(topic, 0, 0)).await??;
+        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
 
-            let ConsumerRecord::Excise(message) = message else {
-                return Err(color_eyre::eyre::eyre!(
-                    "the loader returned a message payload"
-                ));
-            };
-            assert_eq!(message.key().as_ref(), "test-key");
-            Ok(())
-        })
-        .await
+        let message = timeout(Duration::from_mins(1), loader.load_message(topic, 0, 0)).await??;
+
+        let ConsumerRecord::Excise(message) = message else {
+            return Err(color_eyre::eyre::eyre!(
+                "the loader returned a message payload"
+            ));
+        };
+        assert_eq!(message.key().as_ref(), "test-key");
+        Ok(())
     })
     .await
 }
@@ -275,33 +268,35 @@ async fn test_concurrent_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        with_loader(loader_config(), async |loader| {
-            // Launch 3 concurrent requests for same bad offset
-            let mut handles = Vec::new();
-            for _ in 0_i32..3_i32 {
-                let loader = loader.clone();
-                handles.push(tokio::spawn(async move {
-                    timeout(
-                        Duration::from_mins(1),
-                        loader.load_message(topic, 0, bad_offset),
-                    )
-                    .await
-                }));
-            }
+        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
+            loader_config(),
+            &HeartbeatRegistry::test(),
+        )?);
 
-            // All should receive DecodeError
-            let results = join_all(handles).await;
-            for result in results {
-                let load_result = result??;
-                let Err(KafkaLoaderError::DecodeError(_, _, offset)) = load_result else {
-                    color_eyre::eyre::bail!("Expected DecodeError, got: {load_result:?}");
-                };
-                assert_eq!(offset, bad_offset);
-            }
+        // Launch 3 concurrent requests for same bad offset
+        let mut handles = Vec::new();
+        for _ in 0_i32..3_i32 {
+            let loader = Arc::clone(&loader);
+            handles.push(tokio::spawn(async move {
+                timeout(
+                    Duration::from_mins(1),
+                    loader.load_message(topic, 0, bad_offset),
+                )
+                .await
+            }));
+        }
 
-            Ok(())
-        })
-        .await
+        // All should receive DecodeError
+        let results = join_all(handles).await;
+        for result in results {
+            let load_result = result??;
+            let Err(KafkaLoaderError::DecodeError(_, _, offset)) = load_result else {
+                color_eyre::eyre::bail!("Expected DecodeError, got: {load_result:?}");
+            };
+            assert_eq!(offset, bad_offset);
+        }
+
+        Ok(())
     })
     .await
 }
@@ -331,43 +326,45 @@ async fn test_cache_permit_exhaustion() -> color_eyre::Result<()> {
             cache_size: 2,   // But only 2 cache permits
             ..loader_config()
         };
-        with_loader(config, async |loader| {
-            // Launch 10 concurrent loads for DIFFERENT offsets
-            // This will cause 8+ cache evictions since cache_size=2
-            let mut handles = Vec::new();
-            for i in 0..10 {
-                let loader = loader.clone();
-                let offset = offsets[i * 4]; // Spread out offsets
-                handles.push(tokio::spawn(async move {
-                    timeout(
-                        Duration::from_mins(1),
-                        loader.load_message(topic, 0, offset),
-                    )
-                    .await
-                }));
-            }
+        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
+            config,
+            &HeartbeatRegistry::test(),
+        )?);
 
-            // All loads should complete without deadlock
-            let results = join_all(handles).await;
-            let mut messages = Vec::new();
-            for result in results {
-                let msg = result???;
-                messages.push(msg);
-            }
+        // Launch 10 concurrent loads for DIFFERENT offsets
+        // This will cause 8+ cache evictions since cache_size=2
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let loader = Arc::clone(&loader);
+            let offset = offsets[i * 4]; // Spread out offsets
+            handles.push(tokio::spawn(async move {
+                timeout(
+                    Duration::from_mins(1),
+                    loader.load_message(topic, 0, offset),
+                )
+                .await
+            }));
+        }
 
-            // Verify we got all 10 messages
-            assert_eq!(messages.len(), 10);
+        // All loads should complete without deadlock
+        let results = join_all(handles).await;
+        let mut messages = Vec::new();
+        for result in results {
+            let msg = result???;
+            messages.push(msg);
+        }
 
-            // Hold onto all messages to keep load permits held
-            // This tests that cache permits are separate from load permits
-            for (idx, msg) in messages.iter().enumerate() {
-                let expected_offset = offsets[idx * 4];
-                assert_eq!(msg.offset(), expected_offset);
-            }
+        // Verify we got all 10 messages
+        assert_eq!(messages.len(), 10);
 
-            Ok(())
-        })
-        .await
+        // Hold onto all messages to keep load permits held
+        // This tests that cache permits are separate from load permits
+        for (idx, msg) in messages.iter().enumerate() {
+            let expected_offset = offsets[idx * 4];
+            assert_eq!(msg.offset(), expected_offset);
+        }
+
+        Ok(())
     })
     .await
 }
@@ -395,69 +392,70 @@ async fn test_cross_partition_lso_contamination() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(1_i32, offsets_p1[19])]).await?;
 
-        with_loader(loader_config(), async |loader| {
-            // Fire requests concurrently across both partitions.
-            // Partition 1 requests include deleted offsets (indices 0–18) and the
-            // LSO boundary (index 19). Partition 0 requests are all valid.
-            let requests: &[(Partition, Offset)] = &[
-                (1, offsets_p1[16]),
-                (0, offsets_p0[18]),
-                (0, offsets_p0[18]),
-                (1, offsets_p1[11]),
-                (1, offsets_p1[8]),
-                (0, offsets_p0[19]),
-                (0, offsets_p0[19]),
-                (0, offsets_p0[6]),
-                (0, offsets_p0[19]),
-                (0, offsets_p0[19]),
-                (0, offsets_p0[3]),
-            ];
+        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
+            loader_config(),
+            &HeartbeatRegistry::test(),
+        )?);
 
-            let results = join_all(requests.iter().map(|&(partition, offset)| {
-                let loader = loader.clone();
-                async move {
-                    timeout(
-                        Duration::from_mins(1),
-                        loader.load_message(topic, partition, offset),
-                    )
-                    .await
-                }
-            }))
-            .await;
+        // Fire requests concurrently across both partitions.
+        // Partition 1 requests include deleted offsets (indices 0–18) and the
+        // LSO boundary (index 19). Partition 0 requests are all valid.
+        let requests: &[(Partition, Offset)] = &[
+            (1, offsets_p1[16]),
+            (0, offsets_p0[18]),
+            (0, offsets_p0[18]),
+            (1, offsets_p1[11]),
+            (1, offsets_p1[8]),
+            (0, offsets_p0[19]),
+            (0, offsets_p0[19]),
+            (0, offsets_p0[6]),
+            (0, offsets_p0[19]),
+            (0, offsets_p0[19]),
+            (0, offsets_p0[3]),
+        ];
 
-            for (result, &(partition, offset)) in results.into_iter().zip(requests) {
-                let load_result = result?;
-                if partition == 1_i32 && offset < offsets_p1[19] {
-                    // Deleted — expect OffsetDeleted
-                    let Err(KafkaLoaderError::OffsetDeleted {
-                        partition: got_partition,
-                        requested_offset: got_offset,
-                        ..
-                    }) = load_result
-                    else {
-                        color_eyre::eyre::bail!(
-                            "partition {partition} offset {offset} expected OffsetDeleted, got: \
-                             {load_result:?}"
-                        );
-                    };
-                    assert_eq!(got_partition, partition);
-                    assert_eq!(got_offset, offset);
-                } else {
-                    // Valid — expect Ok
-                    let Ok(msg) = load_result else {
-                        color_eyre::eyre::bail!(
-                            "partition {partition} offset {offset} expected Ok, got: \
-                             {load_result:?}"
-                        );
-                    };
-                    assert_eq!(msg.partition(), partition);
-                    assert_eq!(msg.offset(), offset);
-                }
+        let results = join_all(requests.iter().map(|&(partition, offset)| {
+            let loader = Arc::clone(&loader);
+            async move {
+                timeout(
+                    Duration::from_mins(1),
+                    loader.load_message(topic, partition, offset),
+                )
+                .await
             }
+        }))
+        .await;
 
-            Ok(())
-        })
-        .await
+        for (result, &(partition, offset)) in results.into_iter().zip(requests) {
+            let load_result = result?;
+            if partition == 1_i32 && offset < offsets_p1[19] {
+                // Deleted — expect OffsetDeleted
+                let Err(KafkaLoaderError::OffsetDeleted {
+                    partition: got_partition,
+                    requested_offset: got_offset,
+                    ..
+                }) = load_result
+                else {
+                    color_eyre::eyre::bail!(
+                        "partition {partition} offset {offset} expected OffsetDeleted, got: \
+                         {load_result:?}"
+                    );
+                };
+                assert_eq!(got_partition, partition);
+                assert_eq!(got_offset, offset);
+            } else {
+                // Valid — expect Ok
+                let Ok(msg) = load_result else {
+                    color_eyre::eyre::bail!(
+                        "partition {partition} offset {offset} expected Ok, got: {load_result:?}"
+                    );
+                };
+                assert_eq!(msg.partition(), partition);
+                assert_eq!(msg.offset(), offset);
+            }
+        }
+
+        Ok(())
     })
     .await
 }

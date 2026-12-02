@@ -1,4 +1,3 @@
-use super::worker::request_wait;
 use super::*;
 use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
@@ -8,42 +7,59 @@ use crate::heartbeat::HeartbeatRegistry;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
-use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic, loader_config};
+use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic};
 use crate::tracing::init_test_logging;
 use crate::{Offset, Partition, Topic};
 use ahash::AHashMap;
-use futures::future::{Shared, join_all};
+use futures::future::join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use slotmap::{DefaultKey, SlotMap};
+use std::env;
 use std::iter::once_with;
 use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{env, io};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 mod result_request;
 
+/// Bounds each wait in the tests without a broker. A wait that reaches it is
+/// a hang, not a slow pass.
+const DEADLINE: Duration = Duration::from_secs(30);
+
 fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
 }
 
-impl<C: Codec> KafkaLoader<C> {
-    /// Whether the loader stopped. Then no poll thread runs, and none can
-    /// start.
-    pub(crate) fn has_stopped(&self) -> bool {
-        matches!(*self.lifecycle.lock(), Lifecycle::Stopped(_))
-    }
-
-    /// The end signal of the poll thread, or `None` when no thread runs.
-    fn thread_end(&self) -> Option<Shared<oneshot::Receiver<()>>> {
-        match &*self.lifecycle.lock() {
-            Lifecycle::Running(running) => Some(running.ended.clone()),
-            Lifecycle::Idle(_) | Lifecycle::Stopped(_) => None,
+/// Spins until `condition` holds. Returns `false` when it does not hold by
+/// [`DEADLINE`].
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
         }
+        thread::yield_now();
+    }
+    true
+}
+
+fn loader_config() -> LoaderConfiguration {
+    LoaderConfiguration {
+        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+        group_id: "prosody-test".to_owned(),
+        rack: None,
+        max_permits: 10,
+        cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
+        poll_interval: Duration::from_millis(1),
+        seek_timeout: Duration::from_secs(5),
+        discard_threshold: 10,
+        message_spans: SpanRelation::default(),
+        responder: None,
     }
 }
 
@@ -52,49 +68,25 @@ fn consumer_capacity_provisions_one_resolve_batch_per_event() {
     assert_eq!(loader_capacity(64), 64 * RESOLVE_FANOUT);
 }
 
-/// An idle poll loop waits for a command for less than the stall threshold, so
-/// its heartbeat never stalls. A busy loop does not wait, so it polls Kafka at
-/// once.
-#[test]
-fn an_idle_poll_loop_beats_before_a_stall() {
-    fn property(threshold_millis: u32, busy: bool) -> bool {
-        let threshold = Duration::from_millis(u64::from(threshold_millis) + 1);
-        let heartbeat = Heartbeat::new("kafka loader", threshold);
-        let mut active = ActiveRequests::<()>::default();
-        if busy {
-            active.insert((Topic::from("orders"), 0_i32), PartitionState::default());
-        }
-
-        let wait = request_wait(&active, &heartbeat);
-        if busy {
-            wait.is_zero()
-        } else {
-            !wait.is_zero() && wait < threshold
-        }
-    }
-    QuickCheck::new().quickcheck(property as fn(u32, bool) -> bool);
-}
-
 #[tokio::test]
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
     let config = LoaderConfiguration {
         max_permits: 0,
         ..loader_config()
     };
-    with_loader(config, async |loader| {
-        let error = timeout(
-            Duration::from_millis(100),
-            loader.try_load_message(Topic::from("orders"), 0, 1),
-        )
-        .await
-        .map_err(|_| color_eyre::eyre::eyre!("non-waiting load waited for capacity"))?
-        .err()
-        .ok_or_else(|| color_eyre::eyre::eyre!("load must fail without capacity"))?;
-        assert!(matches!(error, KafkaLoaderError::CapacityExhausted));
-        assert_eq!(error.classify_error(), ErrorCategory::Transient);
-        Ok(())
-    })
+    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+
+    let error = timeout(
+        Duration::from_millis(100),
+        loader.try_load_message(Topic::from("orders"), 0, 1),
+    )
     .await
+    .map_err(|_| color_eyre::eyre::eyre!("non-waiting load waited for capacity"))?
+    .err()
+    .ok_or_else(|| color_eyre::eyre::eyre!("load must fail without capacity"))?;
+    assert!(matches!(error, KafkaLoaderError::CapacityExhausted));
+    assert_eq!(error.classify_error(), ErrorCategory::Transient);
+    Ok(())
 }
 
 /// A loader holds at most the permits of the largest `max_uncommitted`,
@@ -113,29 +105,6 @@ fn a_loader_holds_at_most_the_largest_permit_count() -> color_eyre::Result<()> {
         );
     }
     Ok(())
-}
-
-/// A failed start of the poll thread is transient, because the next load
-/// starts it again.
-#[test]
-fn a_failed_start_is_transient() {
-    let creation =
-        KafkaLoaderError::ConsumerCreation(KafkaError::ClientCreation("no SSL context".to_owned()));
-    let thread = KafkaLoaderError::Thread(Arc::new(io::Error::other("no thread")));
-    assert_eq!(creation.classify_error(), ErrorCategory::Transient);
-    assert_eq!(thread.classify_error(), ErrorCategory::Transient);
-}
-
-/// Builds a loader from `config` and runs `body` with it. Then it stops the
-/// loader on every path and returns the outcome of `body`.
-async fn with_loader<T>(
-    config: LoaderConfiguration,
-    body: impl AsyncFnOnce(&KafkaLoader<JsonCodec>) -> color_eyre::Result<T>,
-) -> color_eyre::Result<T> {
-    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
-    let outcome = body(&loader).await;
-    loader.stop().await;
-    outcome
 }
 
 fn producer() -> color_eyre::Result<FutureProducer> {
@@ -261,13 +230,14 @@ async fn wait_for_lso(
 }
 
 mod interleaved;
+mod lifecycle;
 /// Test: Request offset that was deleted before the request
 /// Expected: Should detect deleted offset via lazy validation
 mod loading;
+mod poll;
 mod prune;
 mod rack;
 mod seek_decision;
-mod shutdown;
 /// Unit tests proving `create_load_span` wires the "load" span to the
 /// producer-propagated context exactly as [`related_span!`] dictates, for
 /// both `SpanRelation` modes. No Kafka required.

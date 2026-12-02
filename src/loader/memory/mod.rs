@@ -16,7 +16,7 @@ use ahash::HashMap;
 use chrono::Utc;
 use opentelemetry::Context;
 use parking_lot::RwLock;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{Semaphore, TryAcquireError};
@@ -230,11 +230,6 @@ impl<P: Clone + Send + Sync + 'static> MessageLoader for MemoryLoader<P> {
         offset: Offset,
     ) -> impl Future<Output = Result<ConsumerRecord<Self::Payload>, Self::Error>> + Send {
         self.load_message_impl(topic, partition, offset, PermitMode::Available)
-    }
-
-    /// Returns at once: the map has no background resource.
-    fn shutdown(&self) -> impl Future<Output = ()> + Send {
-        ready(())
     }
 }
 

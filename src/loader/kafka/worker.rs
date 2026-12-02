@@ -7,56 +7,46 @@ use super::{
 };
 use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
-use std::sync::Weak;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::RecvTimeoutError;
 
-/// Serves load requests until a stop. A stop drops the only sender of
-/// `requests`, and so does the drop of the last loader handle.
+/// Serves `first` and then each request in `requests`, until every sender of
+/// `requests` drops. The last loader handle holds the last sender.
 ///
-/// `sender` is a weak reference to that sender, so the loop sees a stop while
-/// requests remain queued. It checks for a stop before it takes each request
-/// and before each poll. After a stop, it returns and serves no queued request.
-/// So a stop waits at most for the librdkafka call in progress.
+/// Each pass takes the queued requests first. When the queue reports that
+/// its senders dropped, the loop returns before any further librdkafka call.
+/// The loader can no longer send a load then, and each queued load was
+/// cancelled.
 ///
 /// The loop runs on its own thread and uses no Tokio resource. So a Tokio
 /// runtime can shut down at any time without a wait for this loop and without
 /// a wake into a stopped timer driver.
 pub(super) fn poll_loop<C: Codec>(
+    first: Request<C::Payload>,
     requests: &Receiver<Request<C::Payload>>,
-    sender: &Weak<SyncSender<Request<C::Payload>>>,
     consumer: &BaseConsumer<LogContext>,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
 ) where
     C::Payload: Clone,
 {
-    let stopped = || sender.strong_count() == 0;
     let mut active: ActiveRequests<C::Payload> = HashMap::default();
     let propagator = new_propagator();
     let mut codec = C::default();
 
     debug!("Message loader poll loop started");
+    handle_request(first, &mut active, consumer);
 
     loop {
         heartbeat.beat();
+        if !take_requests(requests, &mut active, consumer, heartbeat) {
+            break;
+        }
         prune_cancelled(&mut active, |topic, partition| {
             if let Err(error) = unassign_partition(consumer, topic, partition) {
                 warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
                     "Failed to unassign partition after its loads were cancelled");
             }
         });
-
-        // Take each queued request. Wait only for the first.
-        let mut wait = request_wait(&active, heartbeat);
-        while !stopped()
-            && let Ok(request) = requests.recv_timeout(wait)
-        {
-            handle_request(request, &mut active, consumer);
-            wait = Duration::ZERO;
-        }
-        if stopped() {
-            break;
-        }
 
         if active.is_empty() {
             continue;
@@ -88,9 +78,6 @@ pub(super) fn poll_loop<C: Codec>(
             continue;
         }
 
-        if stopped() {
-            break;
-        }
         let Some(result) = consumer.poll(Timeout::After(config.poll_interval)) else {
             debug!("Poll returned no message");
             continue;
@@ -105,7 +92,28 @@ pub(super) fn poll_loop<C: Codec>(
             config.responder.as_ref(),
         );
     }
-    debug!("Message loader poll loop shutting down");
+    debug!("Message loader poll loop ended because no loader handle remains");
+}
+
+/// Takes each queued request into `active`. Waits only for the first, for the
+/// time that [`request_wait`] returns.
+///
+/// Returns `false` when every sender dropped and the queue is empty.
+fn take_requests<P>(
+    requests: &Receiver<Request<P>>,
+    active: &mut ActiveRequests<P>,
+    consumer: &BaseConsumer<LogContext>,
+    heartbeat: &Heartbeat,
+) -> bool {
+    let mut wait = request_wait(active, heartbeat);
+    loop {
+        match requests.recv_timeout(wait) {
+            Ok(request) => handle_request(request, active, consumer),
+            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+        wait = Duration::ZERO;
+    }
 }
 
 /// Returns how long the poll loop waits for its first request on one pass.
@@ -127,7 +135,7 @@ pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
 ///
 /// The poll loop calls it on each pass, so a cancelled load returns its permit
 /// within one pass. Without it, an offset that never arrives keeps the permit
-/// of each cancelled load for it until the loader stops.
+/// of each cancelled load for it while the poll thread runs.
 pub(super) fn prune_cancelled<P>(
     active: &mut ActiveRequests<P>,
     mut unassign: impl FnMut(Topic, Partition),

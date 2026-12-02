@@ -8,7 +8,7 @@ use crate::consumer::{ConsumerConfiguration, KeyedStateConfiguration};
 use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
-use crate::loader::{KafkaLoader, MemoryLoader, MessageLoader};
+use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CellQueries, IdentityQueries, PublicationQueries,
@@ -39,9 +39,6 @@ fn next_instance_id() -> u64 {
 }
 
 /// One backend family, cache, and heartbeat registry shared by every reader.
-///
-/// Await [`shutdown`](Self::shutdown) before the Tokio runtime drops. A
-/// runtime drop does not stop the Kafka loader.
 pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
     backend: Arc<B>,
     codec: PhantomData<fn() -> C>,
@@ -202,15 +199,6 @@ where
     #[must_use]
     pub fn is_stalled(&self) -> bool {
         self.heartbeats.any_stalled()
-    }
-
-    /// Stops the shared message loader and waits until it releases its
-    /// resources. See [`MessageLoader::shutdown`].
-    ///
-    /// Every clone and reader shares the loader. After a Kafka loader stops,
-    /// later message loads fail. A memory loader has nothing to stop.
-    pub async fn shutdown(&self) {
-        self.backend.loader().shutdown().await;
     }
 
     pub(crate) fn backend(&self) -> &Arc<B> {

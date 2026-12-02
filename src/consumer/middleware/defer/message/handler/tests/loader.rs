@@ -106,10 +106,6 @@ impl MessageLoader for FailableLoader {
             .await
             .map_err(FailableLoaderError::Inner)
     }
-
-    async fn shutdown(&self) {
-        self.inner.shutdown().await;
-    }
 }
 
 // ============================================================================

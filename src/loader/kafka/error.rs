@@ -14,9 +14,11 @@ pub enum KafkaLoaderError {
     #[error("Failed to decode message {0}/{1}:{2}")]
     DecodeError(Topic, Partition, Offset),
 
-    /// The loader has been shut down and cannot process requests.
-    #[error("Loader has shut down")]
-    LoaderShutdown,
+    /// The poll thread ended before it answered the load. This happens when
+    /// the load reaches the queue of a thread that failed to create its Kafka
+    /// consumer. The next load starts a new thread.
+    #[error("the poll thread of the Kafka loader ended before it answered the load")]
+    Closed,
 
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
@@ -76,14 +78,14 @@ impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::LoaderShutdown | Self::Hostname(_) => ErrorCategory::Terminal,
+            Self::Hostname(_) => ErrorCategory::Terminal,
 
-            // A failed start comes from a load and leaves the loader idle, so
-            // the next load starts it again. The constructor already
-            // validated the configuration.
-            Self::ConsumerCreation(_) | Self::Thread(_) | Self::CapacityExhausted => {
-                ErrorCategory::Transient
-            }
+            // A failed start comes from a load, and the next load starts a new
+            // poll thread. The constructor already validated the configuration.
+            Self::ConsumerCreation(_)
+            | Self::Thread(_)
+            | Self::Closed
+            | Self::CapacityExhausted => ErrorCategory::Transient,
 
             // Classify Kafka operation errors using shared implementation
             Self::Kafka(kafka_error) => kafka_error.classify_error(),

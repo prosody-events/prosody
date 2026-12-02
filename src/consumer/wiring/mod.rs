@@ -7,7 +7,6 @@
 //! poll loop.
 
 use crate::cassandra::config::CassandraConfiguration;
-use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::TypedConsumerSetup;
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
 use crate::consumer::error::ConsumerError;
@@ -22,12 +21,11 @@ use crate::consumer::middleware::{ComposedMiddleware, HandlerMiddleware};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::wiring::state::KeyedStateInputs;
 use crate::heartbeat::HeartbeatRegistry;
-use crate::loader::{KafkaLoader, LoaderConfiguration, MemoryLoader};
+use crate::loader::LoaderConfiguration;
+use crate::loader::MemoryLoader;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
-use crate::state_reader::{
-    CassandraReaderBackend, ConsumerReaderBackend, MemoryReaderBackend, ReaderBackend,
-    StateReaderDependencies,
-};
+use crate::state_reader::ConsumerReaderBackend;
+use crate::state_reader::{CassandraReaderBackend, MemoryReaderBackend, StateReaderDependencies};
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
 use crate::{Codec, EventIdentity};
@@ -113,51 +111,23 @@ where
     .with_default_read_cache_ttl(setup.common.keyed_state.read_cache_ttl)
 }
 
-/// Builds a consumer with `build` over Cassandra reader dependencies that the
-/// consumer owns.
-///
-/// The teardown of the consumer stops the Kafka loader of those dependencies.
-/// A failed build stops the loader at once.
-pub(in crate::consumer) async fn with_cassandra_deps<C, F, Fut>(
+pub(in crate::consumer) async fn cassandra_deps<C>(
     setup: &ConsumerSetup<'_>,
     config: &CassandraConfiguration,
     responder: Option<&SubsystemName>,
-    build: F,
-) -> Result<ProsodyConsumer<C>, ConsumerError>
+) -> Result<StateReaderDependencies<C, CassandraReaderBackend<C>>, ConsumerError>
 where
     C: Codec,
     C::Payload: Clone,
-    F: FnOnce(StateReaderDependencies<C, CassandraReaderBackend<C>>) -> Fut,
-    Fut: Future<Output = Result<ProsodyConsumer<C>, ConsumerError>>,
 {
-    let deps = StateReaderDependencies::cassandra_with_loader(
+    Ok(StateReaderDependencies::cassandra_with_loader(
         config,
         LoaderConfiguration::for_consumer(setup.consumer, responder),
         setup.common.keyed_state.reader_cache_size(),
         setup.consumer.stall_threshold,
     )
     .await?
-    .with_default_read_cache_ttl(setup.common.keyed_state.read_cache_ttl);
-    let loader = deps.backend().loader().clone();
-    own_loader(build(deps).await, loader).await
-}
-
-/// Makes the teardown of a built consumer stop `loader`. If the build failed,
-/// it stops `loader` at once.
-async fn own_loader<C: Codec>(
-    built: Result<ProsodyConsumer<C>, ConsumerError>,
-    loader: KafkaLoader<C>,
-) -> Result<ProsodyConsumer<C>, ConsumerError> {
-    match built {
-        Ok(mut consumer) => {
-            consumer.loader = Some(loader);
-            Ok(consumer)
-        }
-        Err(error) => {
-            loader.stop().await;
-            Err(error)
-        }
-    }
+    .with_default_read_cache_ttl(setup.common.keyed_state.read_cache_ttl))
 }
 
 /// Builds the common middleware shared by every mode — the single place any

@@ -9,12 +9,8 @@ use crate::subsystem::SubsystemName;
 /// A standalone client for published keyed-state reads.
 ///
 /// It retains the Cassandra session, Kafka message loader, caches, and source
-/// snapshots supplied as dependencies. A producer or consumer can share those
-/// components. Every holder of the same dependencies shares one loader, so
-/// [`shutdown`](Self::shutdown) ends Kafka message loads for each of them.
-///
-/// Await `shutdown` before the Tokio runtime drops. A runtime drop does not
-/// stop the Kafka loader.
+/// snapshots supplied as dependencies. Those components can be shared with a
+/// producer or consumer, while this client's lifecycle remains independent.
 pub struct StateReaderClient<C: Codec, B> {
     deps: StateReaderDependencies<C, B>,
 }
@@ -56,12 +52,6 @@ where
         D: StateDescriptor,
     {
         StateReader::new(&self.deps, subsystem, descriptor)
-    }
-
-    /// Stops the shared message loader. See
-    /// [`StateReaderDependencies::shutdown`].
-    pub async fn shutdown(&self) {
-        self.deps.shutdown().await;
     }
 
     pub(crate) fn deps(&self) -> StateReaderDependencies<C, B> {

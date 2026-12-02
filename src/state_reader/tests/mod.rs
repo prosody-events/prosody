@@ -30,4 +30,3 @@ mod probe;
 mod reader_suite;
 mod reader_tests;
 mod refresh_tests;
-mod shutdown;

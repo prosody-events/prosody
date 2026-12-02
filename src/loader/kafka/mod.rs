@@ -10,9 +10,9 @@
 //!   partition assignment to avoid interfering with the primary consumer's
 //!   group coordination
 //! - **Dedicated poll thread**: One thread polls Kafka and fulfills load
-//!   requests. The first load that misses the cache starts it, and
-//!   [`MessageLoader::shutdown`] stops it. [`worker::poll_loop`] states why a Tokio
-//!   runtime can drop while it runs.
+//!   requests. The first load that misses the cache starts it, and it ends
+//!   after the last loader handle drops. [`worker::poll_loop`] states why a
+//!   Tokio runtime can drop while it runs.
 //! - **Backpressure**: Semaphore-based permits limit concurrent decoding
 //!   operations
 //! - **Lazy validation**: Detects deleted offsets by comparing requested vs
@@ -170,7 +170,7 @@ mod worker;
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
-use lifecycle::{Lifecycle, Start};
+use lifecycle::Lifecycle;
 use worker::create_load_span;
 
 /// The most permits that one loader holds: the permits of the largest
@@ -194,9 +194,7 @@ type LoadedCache<P> = Arc<Cache<(Topic, Partition, Offset), DecodedRecord<P>>>;
 /// redundant Kafka reads.
 ///
 /// All clones share one poll thread. The first load that misses the cache
-/// starts it. The thread stops when [`MessageLoader::shutdown`] runs through
-/// any clone, or when the last clone drops. Await `shutdown` before the
-/// runtime drops, so that the Kafka consumer closes cleanly.
+/// starts it, and the thread ends after the last clone drops.
 pub struct KafkaLoader<C: Codec = JsonCodec> {
     lifecycle: Arc<Mutex<Lifecycle<C::Payload>>>,
     semaphore: Arc<Semaphore>,
@@ -239,13 +237,12 @@ where
     ) -> impl Future<Output = Result<ConsumerRecord<C::Payload>, Self::Error>> + Send {
         self.load_message_impl(topic, partition, offset, PermitMode::Available)
     }
-
-    fn shutdown(&self) -> impl Future<Output = ()> + Send {
-        self.stop()
-    }
 }
 
-impl<C: Codec> KafkaLoader<C> {
+impl<C: Codec> KafkaLoader<C>
+where
+    C::Payload: Clone,
+{
     /// Creates a new Kafka message loader.
     ///
     /// The first load that misses the cache creates a dedicated `BaseConsumer`
@@ -272,10 +269,7 @@ impl<C: Codec> KafkaLoader<C> {
     pub fn new(
         mut config: LoaderConfiguration,
         heartbeats: &HeartbeatRegistry,
-    ) -> Result<Self, KafkaLoaderError>
-    where
-        C::Payload: Clone,
-    {
+    ) -> Result<Self, KafkaLoaderError> {
         config.max_permits = config.max_permits.min(MAX_PERMITS);
         let client_id = hostname().map_err(|error| KafkaLoaderError::Hostname(Arc::new(error)))?;
         let client = client_config(&config, &client_id);
@@ -287,11 +281,11 @@ impl<C: Codec> KafkaLoader<C> {
             semaphore: Arc::new(Semaphore::new(config.max_permits)),
             cache: Arc::new(Cache::new(config.cache_size)),
             message_spans: config.message_spans,
-            lifecycle: Arc::new(Mutex::new(Lifecycle::Idle(Box::new(Start::new(
+            lifecycle: Arc::new(Mutex::new(Lifecycle::new(
                 client,
                 config,
                 heartbeats.clone(),
-            ))))),
+            ))),
         })
     }
 
@@ -304,35 +298,11 @@ impl<C: Codec> KafkaLoader<C> {
         consumer_config: &ConsumerConfiguration,
         responder: Option<&SubsystemName>,
         heartbeats: &HeartbeatRegistry,
-    ) -> Result<Self, KafkaLoaderError>
-    where
-        C::Payload: Clone,
-    {
+    ) -> Result<Self, KafkaLoaderError> {
         Self::new(
             LoaderConfiguration::for_consumer(consumer_config, responder),
             heartbeats,
         )
-    }
-
-    /// Stops the poll thread and waits until it drops its Kafka consumer.
-    /// [`MessageLoader::shutdown`] calls it. A loader that never started its
-    /// thread stops at once.
-    ///
-    /// Pending and later loads through every clone fail with
-    /// [`KafkaLoaderError::LoaderShutdown`]. A load that waits for a permit
-    /// is pending. It needs no `Clone` payload, so a consumer of any codec can
-    /// stop the loader that it owns.
-    pub(crate) async fn stop(&self) {
-        self.semaphore.close();
-        let Some(ended) = self.lifecycle.lock().stop() else {
-            return;
-        };
-        if ended.await.is_err() {
-            error!(
-                "The poll thread of the Kafka loader stopped because of a panic. Its pending \
-                 loads failed. Report this defect."
-            );
-        }
     }
 
     /// Loads a specific message from Kafka by offset.
@@ -343,9 +313,8 @@ impl<C: Codec> KafkaLoader<C> {
     /// original Kafka message headers, ensuring span lifecycles are independent
     /// of cache eviction.
     ///
-    /// Fails with [`KafkaLoaderError::LoaderShutdown`] after a stop, with the
-    /// start error if the poll thread does not start, or with a decode/Kafka
-    /// error if the message can't be found or decoded.
+    /// Fails with the start error if the poll thread does not start, or with a
+    /// decode/Kafka error if the message can't be found or decoded.
     #[instrument(level = "debug", skip(self, mode), fields(cached = Empty), err(level = "warn"))]
     async fn load_message_impl(
         &self,
@@ -353,10 +322,7 @@ impl<C: Codec> KafkaLoader<C> {
         partition: Partition,
         offset: Offset,
         mode: PermitMode,
-    ) -> Result<ConsumerRecord<C::Payload>, KafkaLoaderError>
-    where
-        C::Payload: Clone,
-    {
+    ) -> Result<ConsumerRecord<C::Payload>, KafkaLoaderError> {
         debug!(
             topic = %topic,
             partition = partition,
@@ -366,13 +332,14 @@ impl<C: Codec> KafkaLoader<C> {
 
         let semaphore = self.semaphore.clone();
         let load_permit = match mode {
+            // The semaphore never closes.
             PermitMode::Wait => semaphore
                 .acquire_owned()
                 .await
-                .map_err(|_| KafkaLoaderError::LoaderShutdown)?,
+                .map_err(|_| KafkaLoaderError::Closed)?,
             PermitMode::Available => {
                 semaphore.try_acquire_owned().map_err(|error| match error {
-                    TryAcquireError::Closed => KafkaLoaderError::LoaderShutdown,
+                    TryAcquireError::Closed => KafkaLoaderError::Closed,
                     TryAcquireError::NoPermits => KafkaLoaderError::CapacityExhausted,
                 })?
             }
@@ -418,10 +385,7 @@ impl<C: Codec> KafkaLoader<C> {
         partition: Partition,
         offset: Offset,
         permit: OwnedSemaphorePermit,
-    ) -> Result<(DecodedRecord<C::Payload>, OwnedSemaphorePermit), KafkaLoaderError>
-    where
-        C::Payload: Clone,
-    {
+    ) -> Result<(DecodedRecord<C::Payload>, OwnedSemaphorePermit), KafkaLoaderError> {
         debug!(
             topic = %topic,
             partition = partition,
@@ -446,7 +410,7 @@ impl<C: Codec> KafkaLoader<C> {
             "Load request queued, awaiting response"
         );
 
-        let (decoded, permit) = rx.await.map_err(|_| KafkaLoaderError::LoaderShutdown)??;
+        let (decoded, permit) = rx.await.map_err(|_| KafkaLoaderError::Closed)??;
 
         // Cache the decoded message (no permit needed, quick_cache manages capacity)
         let cache_key = (topic, partition, offset);

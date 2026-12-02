@@ -97,40 +97,34 @@ pub(crate) async fn read_cart_via_standalone_reader(
     .await?;
     let reader = StateReaderClient::new(deps);
 
-    // Stop the shared Kafka loader on every path, also when a read fails.
-    let outcome: Result<()> = async {
-        let value = reader.state(subsystem.clone(), cart())?.get(key).await?;
-        ensure!(
-            value == Some(json!(["apple", "banana"])),
-            "standalone reader must observe the committed cart, got {value:?}"
-        );
+    let value = reader.state(subsystem.clone(), cart())?.get(key).await?;
+    ensure!(
+        value == Some(json!(["apple", "banana"])),
+        "standalone reader must observe the committed cart, got {value:?}"
+    );
 
-        // The receipt is a Kafka-message cell, so this read goes through
-        // `KafkaLoader`, which re-fetches the committed message ref's body
-        // from Kafka. The reader binds the same message identity under its own
-        // loader because the resolver id does not depend on the loader, so the
-        // source discovered above serves the second message the consumer recorded.
-        let receipt = reader
-            .state(
-                subsystem.clone(),
-                message_state::<KafkaLoader<JsonCodec>>(RECEIPT),
-            )?
-            .get(key)
-            .await?
-            .ok_or_else(|| eyre!("standalone reader observed no published receipt"))?;
-        ensure!(
-            receipt.offset() == 1,
-            "receipt must reference the second message's offset, got {}",
-            receipt.offset()
-        );
-        ensure!(
-            receipt.payload() == &json!({ "id": "evt-2", "item": "banana" }),
-            "receipt must re-fetch the second message's body, got {:?}",
-            receipt.payload()
-        );
-        Ok(())
-    }
-    .await;
-    reader.shutdown().await;
-    outcome
+    // The receipt is a Kafka-message cell, so this read goes through
+    // `KafkaLoader`, which re-fetches the committed message ref's body
+    // from Kafka. The reader binds the same message identity under its own
+    // loader because the resolver id does not depend on the loader, so the
+    // source discovered above serves the second message the consumer recorded.
+    let receipt = reader
+        .state(
+            subsystem.clone(),
+            message_state::<KafkaLoader<JsonCodec>>(RECEIPT),
+        )?
+        .get(key)
+        .await?
+        .ok_or_else(|| eyre!("standalone reader observed no published receipt"))?;
+    ensure!(
+        receipt.offset() == 1,
+        "receipt must reference the second message's offset, got {}",
+        receipt.offset()
+    );
+    ensure!(
+        receipt.payload() == &json!({ "id": "evt-2", "item": "banana" }),
+        "receipt must re-fetch the second message's body, got {:?}",
+        receipt.payload()
+    );
+    Ok(())
 }

@@ -23,6 +23,7 @@ use crate::{Codec, EventIdentity, EventType};
 use parking_lot::Mutex;
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -165,7 +166,7 @@ where
         assignment,
         runtime_state,
         heartbeats,
-        loader: None,
+        _codec: PhantomData,
     })
 }
 

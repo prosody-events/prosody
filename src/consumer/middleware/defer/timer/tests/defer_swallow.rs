@@ -278,7 +278,7 @@ fn settlement_classification_table() {
         ),
         (
             "Loader rescue failure is Bypassed",
-            Err(DeferError::Loader(KafkaLoaderError::LoaderShutdown)),
+            Err(DeferError::Loader(KafkaLoaderError::Closed)),
             Settlement::Bypassed,
         ),
         (

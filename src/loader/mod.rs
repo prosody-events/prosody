@@ -81,12 +81,4 @@ pub trait MessageLoader: Send + Sync + Clone {
         partition: Partition,
         offset: Offset,
     ) -> impl Future<Output = Result<ConsumerRecord<Self::Payload>, Self::Error>> + Send;
-
-    /// Releases the background resources that every clone shares. Returns
-    /// after the loader releases them.
-    ///
-    /// The owner of the loader calls it once no more loads are necessary, and
-    /// before the Tokio runtime drops. A loader without background resources
-    /// returns at once.
-    fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
