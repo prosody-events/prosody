@@ -97,6 +97,17 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
     .await
 }
 
+/// A failed start of the poll thread is transient, because the next load
+/// starts it again.
+#[test]
+fn a_failed_start_is_transient() {
+    let creation =
+        KafkaLoaderError::ConsumerCreation(KafkaError::ClientCreation("no SSL context".to_owned()));
+    let thread = KafkaLoaderError::Thread(Arc::new(std::io::Error::other("no thread")));
+    assert_eq!(creation.classify_error(), ErrorCategory::Transient);
+    assert_eq!(thread.classify_error(), ErrorCategory::Transient);
+}
+
 /// Builds a loader from `config` and runs `body` with it. Then it stops the
 /// loader on every path and returns the outcome of `body`.
 async fn with_loader<T>(

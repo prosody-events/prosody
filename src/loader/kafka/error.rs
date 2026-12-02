@@ -54,7 +54,8 @@ pub enum KafkaLoaderError {
         next_offset: Offset,
     },
 
-    /// Failed to create the Kafka consumer.
+    /// Failed to create the Kafka consumer, or librdkafka rejected its
+    /// configuration.
     #[error("Failed to create Kafka consumer: {0:#}")]
     ConsumerCreation(KafkaError),
 
@@ -75,12 +76,14 @@ impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::LoaderShutdown
-            | Self::ConsumerCreation(_)
-            | Self::Hostname(_)
-            | Self::Thread(_) => ErrorCategory::Terminal,
+            Self::LoaderShutdown | Self::Hostname(_) => ErrorCategory::Terminal,
 
-            Self::CapacityExhausted => ErrorCategory::Transient,
+            // A failed start comes from a load and leaves the loader idle, so
+            // the next load starts it again. The constructor already
+            // validated the configuration.
+            Self::ConsumerCreation(_) | Self::Thread(_) | Self::CapacityExhausted => {
+                ErrorCategory::Transient
+            }
 
             // Classify Kafka operation errors using shared implementation
             Self::Kafka(kafka_error) => kafka_error.classify_error(),
