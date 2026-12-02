@@ -53,7 +53,10 @@ pub(super) struct Running<P> {
     ///
     /// Invariant: the queue is never full. Each queued request holds one
     /// permit, and the queue has a slot for each permit.
-    requests: SyncSender<Request<P>>,
+    ///
+    /// The poll thread holds a weak reference to this sender, so it sees a stop
+    /// before the queue drains.
+    requests: Arc<SyncSender<Request<P>>>,
     pub(super) ended: Ended,
 }
 
@@ -88,8 +91,10 @@ impl<P> Lifecycle<P> {
     /// Moves the state to `Stopped`. Returns the end signal of the poll
     /// thread, or `None` when no thread ever ran.
     ///
-    /// The move drops the sender of the request queue. The thread then serves
-    /// each queued request and ends.
+    /// The move drops the sender of the request queue. The poll thread sees the
+    /// stop before its next librdkafka call and ends, so the end waits at most
+    /// for the call in progress. The end fails each queued and pending load
+    /// with [`KafkaLoaderError::LoaderShutdown`].
     pub(super) fn stop(&mut self) -> Option<Ended> {
         let ended = match replace(self, Self::Stopped(None)) {
             Self::Idle(_) => None,
@@ -127,6 +132,8 @@ impl Start {
         C::Payload: Clone,
     {
         let (requests, queue) = sync_channel(self.config.max_permits);
+        let requests = Arc::new(requests);
+        let sender = Arc::downgrade(&requests);
         let (created, creation) = sync_channel(1);
         let (done, ended) = oneshot::channel();
         let (client, config, heartbeats) = (
@@ -148,7 +155,7 @@ impl Start {
                 let Ok((consumer, heartbeat)) = started else {
                     return;
                 };
-                poll_loop::<C>(&queue, &consumer, &config, &heartbeat);
+                poll_loop::<C>(&queue, &sender, &consumer, &config, &heartbeat);
                 // Release each resource before the signal, so that a stop
                 // returns after the release.
                 drop((queue, consumer, heartbeat));

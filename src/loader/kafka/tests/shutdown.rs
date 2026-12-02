@@ -1,10 +1,11 @@
 //! The lifecycle of the poll thread: the start at the first load, a shutdown
 //! through any clone, the end after the last clone drops, a Tokio runtime drop
-//! while a clone lives, and the loads that wait for the end.
+//! while a clone lives, and the loads that wait for the end or stay queued.
 //!
 //! The loader needs no broker to start, wait, and stop, so these tests need no
 //! Kafka. Without a broker, a load waits until the poll thread ends.
 
+use super::worker::poll_loop;
 use super::*;
 use crate::test_util::ModelProperty;
 use color_eyre::eyre::{Result, ensure, eyre};
@@ -12,11 +13,12 @@ use futures::FutureExt;
 use futures::poll;
 use serde_json::Value;
 use std::mem::replace;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Barrier, LazyLock};
 use std::task::Poll;
 use std::thread;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot::error::TryRecvError;
 
 /// Bounds each wait. A wait that reaches it is a hang, not a slow pass.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -422,4 +424,47 @@ fn runtime_drop_with_a_live_loader_neither_hangs_nor_panics() -> Result<()> {
     );
     ensure!(harness.finish()?, "the poll thread did not end cleanly");
     Ok(())
+}
+
+/// A stop ends the poll loop before it serves a queued load, also when the
+/// queue is full. The loop assigns no partition. Each queued load fails when
+/// the queue drops, and its permit returns.
+#[test]
+fn a_stop_serves_no_queued_load() {
+    fn property(loads: Vec<(u8, u8)>) -> Result<bool> {
+        let config = LoaderConfiguration {
+            max_permits: loads.len(),
+            ..loader_config()
+        };
+        let consumer: BaseConsumer<LogContext> =
+            client_config(&config, "stop").create_with_context(LogContext)?;
+        let heartbeat = Heartbeat::new("kafka loader", DEADLINE);
+        let semaphore = Arc::new(Semaphore::new(loads.len()));
+        let (requests, queue) = sync_channel(loads.len());
+        let mut responses = Vec::with_capacity(loads.len());
+        for (partition, offset) in loads {
+            let (tx, rx) = oneshot::channel();
+            let permit = semaphore.clone().try_acquire_owned()?;
+            requests.try_send(Request {
+                topic: *TOPIC,
+                partition: i32::from(partition % 3),
+                offset: i64::from(offset),
+                waiter: Waiter { tx, permit },
+            })?;
+            responses.push(rx);
+        }
+        let requests = Arc::new(requests);
+        let sender = Arc::downgrade(&requests);
+        drop(requests);
+
+        poll_loop::<JsonCodec>(&queue, &sender, &consumer, &config, &heartbeat);
+        let unassigned = consumer.assignment()?.count() == 0;
+        drop(queue);
+
+        let failed = responses
+            .iter_mut()
+            .all(|response| matches!(response.try_recv(), Err(TryRecvError::Closed)));
+        Ok(unassigned && failed && semaphore.available_permits() == responses.len())
+    }
+    QuickCheck::new().quickcheck(ModelProperty(property));
 }

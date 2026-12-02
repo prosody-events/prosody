@@ -2,28 +2,36 @@ use super::request::{handle_request, seek_to_first_active_offset, unassign_parti
 use super::{
     ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Duration, HashMap, Heartbeat,
     KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset, Partition,
-    Receiver, RecordMeta, RecvTimeoutError, Request, Responses, Span, SpanRelation,
-    TextMapCompositePropagator, Timeout, Topic, debug, decode_record, error, new_propagator,
-    related_span, warn,
+    Receiver, RecordMeta, Request, Responses, Span, SpanRelation, TextMapCompositePropagator,
+    Timeout, Topic, debug, decode_record, error, new_propagator, related_span, warn,
 };
 use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
+use std::sync::Weak;
+use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
-/// Serves load requests until the sender of the request queue drops. A stop
-/// drops it, and so does the drop of the last loader handle.
+/// Serves load requests until a stop. A stop drops the only sender of
+/// `requests`, and so does the drop of the last loader handle.
+///
+/// `sender` is a weak reference to that sender, so the loop sees a stop while
+/// requests remain queued. It checks for a stop before it takes each request
+/// and before each poll. After a stop, it returns and serves no queued request.
+/// So a stop waits at most for the librdkafka call in progress.
 ///
 /// The loop runs on its own thread and uses no Tokio resource. So a Tokio
 /// runtime can shut down at any time without a wait for this loop and without
 /// a wake into a stopped timer driver.
 pub(super) fn poll_loop<C: Codec>(
     requests: &Receiver<Request<C::Payload>>,
+    sender: &Weak<SyncSender<Request<C::Payload>>>,
     consumer: &BaseConsumer<LogContext>,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
 ) where
     C::Payload: Clone,
 {
+    let stopped = || sender.strong_count() == 0;
     let mut active: ActiveRequests<C::Payload> = HashMap::default();
     let propagator = new_propagator();
     let mut codec = C::default();
@@ -44,18 +52,16 @@ pub(super) fn poll_loop<C: Codec>(
             pruned = Instant::now();
         }
 
+        // Take each queued request. Wait only for the first.
         let mut wait = request_wait(&active, heartbeat);
-        loop {
-            match requests.recv_timeout(wait) {
-                Ok(request) => handle_request(request, &mut active, consumer),
-                Err(RecvTimeoutError::Disconnected) => {
-                    debug!("Message loader poll loop shutting down");
-                    return;
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-            }
-            // Take each later queued request without a wait.
+        while !stopped()
+            && let Ok(request) = requests.recv_timeout(wait)
+        {
+            handle_request(request, &mut active, consumer);
             wait = Duration::ZERO;
+        }
+        if stopped() {
+            break;
         }
 
         if active.is_empty() {
@@ -88,7 +94,9 @@ pub(super) fn poll_loop<C: Codec>(
             continue;
         }
 
-        // Poll once per iteration
+        if stopped() {
+            break;
+        }
         let Some(result) = consumer.poll(Timeout::After(config.poll_interval)) else {
             debug!("Poll returned no message");
             continue;
@@ -103,6 +111,7 @@ pub(super) fn poll_loop<C: Codec>(
             config.responder.as_ref(),
         );
     }
+    debug!("Message loader poll loop shutting down");
 }
 
 /// Returns how long the poll loop waits for its first request on one pass.
