@@ -109,9 +109,8 @@ pub(super) fn command_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
 /// Processes a poll result and fulfills any matching active requests.
 ///
 /// Performs lazy validation to detect deleted offsets by comparing requested
-/// offsets against the received offset. Decodes the message using the first
-/// response's permit and sends the result to all waiting channels. Unassigns
-/// the partition if all requests are fulfilled.
+/// offsets against the received offset. Decodes the message once and answers
+/// each waiting load. Unassigns the partition if all requests are fulfilled.
 fn process_poll_result<C: Codec>(
     result: Result<BorrowedMessage, KafkaError>,
     propagator: &TextMapCompositePropagator,
@@ -193,7 +192,7 @@ fn process_poll_result<C: Codec>(
     cleanup_if_empty(active, consumer, msg_topic, msg_partition);
 }
 
-/// Notifies senders about deleted offsets and logs warnings.
+/// Fails the loads of deleted offsets and logs warnings.
 fn notify_deleted_offsets<P>(
     deleted_offsets: BTreeMap<Offset, Responses<P>>,
     topic: Topic,
@@ -215,8 +214,8 @@ fn notify_deleted_offsets<P>(
             requested_offset,
             next_offset,
         };
-        for sender in senders {
-            let _ = sender.send(Err(error.clone()));
+        for waiter in senders {
+            waiter.fail(error.clone());
         }
     }
 }
@@ -233,7 +232,7 @@ fn fulfill_requests<C: Codec>(
     C::Payload: Clone,
 {
     // Read before the `&mut` borrow the decode takes; the caller already
-    // matched this message to these senders by both coordinates.
+    // matched this message to these loads by both coordinates.
     let partition = message.partition();
     let offset = message.offset();
 
@@ -246,15 +245,15 @@ fn fulfill_requests<C: Codec>(
     if let Some(decoded) = decoded_message {
         debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
             "Message loaded successfully");
-        for sender in senders {
-            let _ = sender.send(Ok(decoded.clone()));
+        for waiter in senders {
+            waiter.fulfill(decoded.clone());
         }
     } else {
         error!(topic = %topic, partition = partition, offset = offset,
             "Failed to decode message");
         let error = KafkaLoaderError::DecodeError(topic, partition, offset);
-        for sender in senders {
-            let _ = sender.send(Err(error.clone()));
+        for waiter in senders {
+            waiter.fail(error.clone());
         }
     }
 }

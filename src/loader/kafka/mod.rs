@@ -69,7 +69,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
-use tokio::sync::{Semaphore, TryAcquireError, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 use tracing::field::Empty;
 use tracing::{Span, debug, error, instrument, warn};
 
@@ -83,9 +83,12 @@ use whoami::hostname;
 #[cfg(test)]
 mod tests;
 
-/// The response channels that wait for one offset. The poll thread decodes
-/// the message once and sends a clone to each channel.
-type Responses<P> = SmallVec<[oneshot::Sender<Result<DecodedRecord<P>, KafkaLoaderError>>; 1]>;
+/// The loads that wait for one offset. The poll thread decodes the message
+/// once and answers each load with a clone.
+type Responses<P> = SmallVec<[Waiter<P>; 1]>;
+
+/// The answer to one load: the record with the permit that the load sent.
+type Response<P> = Result<(DecodedRecord<P>, OwnedSemaphorePermit), KafkaLoaderError>;
 
 /// Per-partition state for the loader poll loop.
 ///
@@ -125,7 +128,33 @@ struct Request<P> {
     topic: Topic,
     partition: Partition,
     offset: Offset,
-    tx: oneshot::Sender<Result<DecodedRecord<P>, KafkaLoaderError>>,
+    waiter: Waiter<P>,
+}
+
+/// One load that waits for the poll thread: its response channel and its
+/// decode permit.
+///
+/// The permit stays with the load until the poll thread answers, even when
+/// the caller cancels the load. So the permit count bounds the command queue
+/// and the loads that wait in the poll thread.
+struct Waiter<P> {
+    tx: oneshot::Sender<Response<P>>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl<P> Waiter<P> {
+    /// Returns the permit to the load with the record. A cancelled load
+    /// releases the permit.
+    fn fulfill(self, record: DecodedRecord<P>) {
+        // A cancelled load has no receiver, and its permit drops here.
+        let _ = self.tx.send(Ok((record, self.permit)));
+    }
+
+    /// Fails the load and releases its permit.
+    fn fail(self, error: KafkaLoaderError) {
+        // A cancelled load has no receiver.
+        let _ = self.tx.send(Err(error));
+    }
 }
 
 mod config;
@@ -339,20 +368,23 @@ impl<C: Codec> KafkaLoader<C> {
         let cache_key = (topic, partition, offset);
 
         // Get decoded message from cache or load from Kafka, tracking cache status
-        let (decoded_message, cached) = if let Some(cached) = self.cache.get(&cache_key) {
-            instrument_span.record("cached", true);
-            debug!(
-                topic = %topic,
-                partition = partition,
-                offset = offset,
-                "Loading message from cache"
-            );
-            (cached, true)
-        } else {
-            instrument_span.record("cached", false);
-            let decoded = self.load_from_kafka(topic, partition, offset).await?;
-            (decoded, false)
-        };
+        let (decoded_message, load_permit, cached) =
+            if let Some(cached) = self.cache.get(&cache_key) {
+                instrument_span.record("cached", true);
+                debug!(
+                    topic = %topic,
+                    partition = partition,
+                    offset = offset,
+                    "Loading message from cache"
+                );
+                (cached, load_permit, true)
+            } else {
+                instrument_span.record("cached", false);
+                let (decoded, load_permit) = self
+                    .load_from_kafka(topic, partition, offset, load_permit)
+                    .await?;
+                (decoded, load_permit, false)
+            };
 
         Ok(decoded_message.into_record(load_permit, |meta| {
             create_load_span(meta, cached, self.message_spans)
@@ -361,17 +393,19 @@ impl<C: Codec> KafkaLoader<C> {
 
     /// Loads a message from Kafka and caches the decoded result.
     ///
-    /// Sends a load request to the poll thread, which handles Kafka
-    /// polling and message decoding. Starts the thread when it does not exist
-    /// yet. The decoded message is cached using
-    /// `quick_cache`'s S3-FIFO eviction policy for efficient repeated access.
-    #[instrument(skip(self), level = "debug", err(level = "warn"))]
+    /// Sends a load request with its permit to the poll thread, which handles
+    /// Kafka polling and message decoding, and returns the permit with the
+    /// record. Starts the thread when it does not exist yet. The decoded
+    /// message is cached using `quick_cache`'s S3-FIFO eviction policy for
+    /// efficient repeated access.
+    #[instrument(skip(self, permit), level = "debug", err(level = "warn"))]
     async fn load_from_kafka(
         &self,
         topic: Topic,
         partition: Partition,
         offset: Offset,
-    ) -> Result<DecodedRecord<C::Payload>, KafkaLoaderError>
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(DecodedRecord<C::Payload>, OwnedSemaphorePermit), KafkaLoaderError>
     where
         C::Payload: Clone,
     {
@@ -389,7 +423,7 @@ impl<C: Codec> KafkaLoader<C> {
             topic,
             partition,
             offset,
-            tx,
+            waiter: Waiter { tx, permit },
         })?;
 
         debug!(
@@ -399,7 +433,7 @@ impl<C: Codec> KafkaLoader<C> {
             "Load request queued, awaiting response"
         );
 
-        let decoded = rx.await.map_err(|_| KafkaLoaderError::LoaderShutdown)??;
+        let (decoded, permit) = rx.await.map_err(|_| KafkaLoaderError::LoaderShutdown)??;
 
         // Cache the decoded message (no permit needed, quick_cache manages capacity)
         let cache_key = (topic, partition, offset);
@@ -412,7 +446,7 @@ impl<C: Codec> KafkaLoader<C> {
             "Message cached for future loads"
         );
 
-        Ok(decoded)
+        Ok((decoded, permit))
     }
 }
 

@@ -51,9 +51,8 @@ pub(super) struct Start {
 pub(super) struct Running<P> {
     /// Commands to the poll thread. The queue has no fixed capacity, and it
     /// allocates its slots in blocks as commands arrive. The thread empties
-    /// the queue on each pass. A queued load holds a permit until its caller
-    /// cancels it, so only cancelled loads can make the queue longer than the
-    /// permit count.
+    /// the queue on each pass. Each queued load carries its permit, so the
+    /// queue holds no more loads than the permit count.
     commands: Sender<Command<P>>,
     /// Completes when the poll thread ends. It yields `Ok` after a clean end
     /// and an error after a panic.

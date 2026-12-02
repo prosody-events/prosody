@@ -60,8 +60,12 @@ struct Harness {
     /// Holds the heartbeat of each poll thread while the thread runs, so it
     /// counts the threads that run.
     heartbeats: HeartbeatRegistry,
-    /// Whether each load waits for a permit, so that no load starts a thread.
-    starved: bool,
+    /// The permit count. With no permit, each load waits for one, so no load
+    /// starts a thread.
+    max_permits: usize,
+    /// How many permits the model expects the waiting loads to hold. A load
+    /// that the runtime drop cancels still holds its permit.
+    held: usize,
     /// Completes when the poll thread ends. It holds no command sender, so it
     /// never keeps the thread alive. `None` until the thread starts.
     thread_end: Option<Shared<oneshot::Receiver<()>>>,
@@ -109,7 +113,8 @@ impl Harness {
             handles: vec![loader],
             pending: Vec::new(),
             heartbeats,
-            starved,
+            max_permits,
+            held: 0,
             thread_end: None,
             started: false,
             ended: false,
@@ -176,17 +181,24 @@ impl Harness {
             waited &= first.is_pending();
             self.pending.push(self.runtime.spawn(load));
         }
-        if !self.starved && !self.started {
-            self.started = true;
-            self.thread_end = self.handles[from].thread_end();
+        if self.max_permits > 0 {
+            self.held += callers;
+            if !self.started {
+                self.started = true;
+                self.thread_end = self.handles[from].thread_end();
+            }
         }
         Ok(waited)
     }
 
     /// Returns whether the loader agrees with the model between steps: the
-    /// expected number of poll threads runs, and before the end the thread and
-    /// each pending load still wait.
+    /// expected number of poll threads runs, the waiting loads hold the
+    /// expected permits, and before the end the thread and each pending load
+    /// still wait.
     fn agrees(&self) -> bool {
+        let permits = self.handles.first().is_none_or(|handle| {
+            handle.semaphore.available_permits() + self.held == self.max_permits
+        });
         let threads = usize::from(self.started && !self.ended);
         let waits = self.ended
             || (self
@@ -194,7 +206,7 @@ impl Harness {
                 .as_ref()
                 .is_none_or(|end| end.clone().now_or_never().is_none())
                 && !self.pending.iter().any(JoinHandle::is_finished));
-        self.heartbeats.active_count() == threads && waits
+        self.heartbeats.active_count() == threads && permits && waits
     }
 
     /// Ends the model when no handle and no pending load remains, because then
@@ -212,6 +224,7 @@ impl Harness {
     /// failed with [`KafkaLoaderError::LoaderShutdown`].
     fn end(&mut self) -> Result<bool> {
         self.ended = true;
+        self.held = 0;
         let clean = match self.thread_end.clone() {
             Some(end) => within(&self.runtime, "the poll thread end", end)?.is_ok(),
             None => true,
@@ -307,8 +320,9 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
 /// agree with the model. No poll thread exists before the first load that
 /// misses the cache, and at most one ever runs. No runtime drop or shutdown
 /// hangs, and the poll thread always ends cleanly. After a shutdown, no thread
-/// runs and each load fails. This holds with a permit for each load and with
-/// no permit.
+/// runs and each load fails. Each waiting load holds its permit until the
+/// end, even after a runtime drop cancels it. This holds with a permit for
+/// each load and with no permit.
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {
     fn property((starved, steps): (bool, Vec<Step>)) -> Result<bool> {
