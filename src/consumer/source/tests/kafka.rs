@@ -99,7 +99,7 @@ fn topic_name(name: &str) -> String {
 }
 
 fn consumer() -> Result<Arc<BaseConsumer>> {
-    let consumer = base_config(BOOTSTRAP)
+    let consumer = base_config(BOOTSTRAP, None)
         .set("group.id", Uuid::new_v4().to_string())
         .set("enable.auto.commit", "false")
         .create()?;
@@ -115,7 +115,7 @@ fn assignment(topic: &str) -> Result<TopicPartitionList> {
 
 /// Sends [`RECORDS`] keyed records to partition 0 of `topic`, one at a time.
 async fn produce(topic: &str) -> Result<()> {
-    let producer: FutureProducer = base_config(BOOTSTRAP).create()?;
+    let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
     for _ in 0..RECORDS {
         let record = FutureRecord::to(topic)
             .partition(0)
