@@ -18,10 +18,10 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use slotmap::{DefaultKey, SlotMap};
-use std::env;
 use std::iter::once_with;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use std::{env, io};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
@@ -103,7 +103,7 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
 fn a_failed_start_is_transient() {
     let creation =
         KafkaLoaderError::ConsumerCreation(KafkaError::ClientCreation("no SSL context".to_owned()));
-    let thread = KafkaLoaderError::Thread(Arc::new(std::io::Error::other("no thread")));
+    let thread = KafkaLoaderError::Thread(Arc::new(io::Error::other("no thread")));
     assert_eq!(creation.classify_error(), ErrorCategory::Transient);
     assert_eq!(thread.classify_error(), ErrorCategory::Transient);
 }
