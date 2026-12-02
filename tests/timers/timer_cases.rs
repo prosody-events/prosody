@@ -352,13 +352,8 @@ async fn inline_replacement_fires_once_at_replacement_time() -> Result<()> {
     let client: CassandraHighLevelClient<InlineReplacementHandler> =
         build_inline_replacement_client(&source_topic, telemetry_topic.as_ref()).await?;
 
-    let outcome = with_client(client, async |client| {
-        timeout(
-            TIMER_TEST_TIMEOUT,
-            inline_replacement_scenario(client, source),
-        )
-        .await
-        .unwrap_or_else(|_| Err(eyre!("test timed out after {TIMER_TEST_TIMEOUT:?}")))
+    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+        inline_replacement_scenario(client, source).await
     })
     .await;
     admin.delete_topic(&source).await?;

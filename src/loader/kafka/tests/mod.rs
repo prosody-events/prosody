@@ -1,4 +1,4 @@
-use super::worker::command_wait;
+use super::worker::request_wait;
 use super::*;
 use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
@@ -65,7 +65,7 @@ fn an_idle_poll_loop_beats_before_a_stall() {
             active.insert((Topic::from("orders"), 0_i32), PartitionState::default());
         }
 
-        let wait = command_wait(&active, &heartbeat);
+        let wait = request_wait(&active, &heartbeat);
         if busy {
             wait.is_zero()
         } else {

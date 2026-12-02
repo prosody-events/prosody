@@ -137,23 +137,21 @@ struct Request<P> {
 ///
 /// The permit stays with the load until the poll thread answers it, or until
 /// the poll thread finds that the caller cancelled it. So the permit count
-/// bounds the command queue and the loads that wait in the poll thread.
+/// bounds the request queue and the loads that wait in the poll thread.
 struct Waiter<P> {
     tx: oneshot::Sender<Response<P>>,
     permit: OwnedSemaphorePermit,
 }
 
 impl<P> Waiter<P> {
-    /// Returns the permit to the load with the record. A cancelled load
-    /// releases the permit.
+    /// Returns the permit to the load with the record. A cancelled load has
+    /// no receiver, so its permit drops here.
     fn fulfill(self, record: DecodedRecord<P>) {
-        // A cancelled load has no receiver, and its permit drops here.
         let _ = self.tx.send(Ok((record, self.permit)));
     }
 
     /// Fails the load and releases its permit.
     fn fail(self, error: KafkaLoaderError) {
-        // A cancelled load has no receiver.
         let _ = self.tx.send(Err(error));
     }
 

@@ -38,7 +38,7 @@ use tracing::info;
 use uuid::Uuid;
 
 mod common;
-use common::client::with_client;
+use common::client::run_scenario;
 use common::handler::TestError;
 use common::kafka::ConsumerEnv;
 

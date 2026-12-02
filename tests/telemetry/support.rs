@@ -363,21 +363,6 @@ pub(super) async fn assert_no_telemetry_events(
     Ok(())
 }
 
-/// Runs `scenario` against `client` under `deadline`, then shuts the client
-/// down on every path. See [`with_client`].
-pub(super) async fn run_scenario<T: ClientHandler<Payload = Value>>(
-    client: CassandraHighLevelClient<T>,
-    deadline: Duration,
-    scenario: impl AsyncFnOnce(&CassandraHighLevelClient<T>) -> Result<()>,
-) -> Result<()> {
-    with_client(client, async |client| {
-        timeout(deadline, scenario(client))
-            .await
-            .unwrap_or_else(|_| Err(eyre!("test timed out after {deadline:?}")))
-    })
-    .await
-}
-
 /// Build a `HighLevelClient` in the given mode with a custom telemetry topic.
 pub(super) async fn build_client_with<T: ClientHandler<Payload = Value>>(
     mode: Mode,
