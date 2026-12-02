@@ -9,6 +9,7 @@ use futures::FutureExt;
 use futures::future::Shared;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::BaseConsumer;
+use rdkafka::error::KafkaError;
 use std::mem::replace;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -113,30 +114,40 @@ impl Start {
         }
     }
 
-    /// Creates the Kafka consumer, registers the heartbeat, and starts the
-    /// poll thread.
+    /// Starts the poll thread. The thread creates the Kafka consumer and
+    /// registers the heartbeat, and this call waits for the creation.
+    ///
+    /// The thread creates and drops the consumer, so a failed start never
+    /// drops it on an async worker. The start runs once for each loader,
+    /// under the lifecycle lock. It does no network I/O, so a concurrent first
+    /// load waits only for librdkafka to start.
     fn spawn<C>(&self) -> Result<Running<C::Payload>, KafkaLoaderError>
     where
         C: Codec,
         C::Payload: Clone,
     {
-        // The start runs once for each loader, under the lifecycle lock. It
-        // does no network I/O, so a concurrent first load waits only for
-        // librdkafka to start.
-        let consumer: BaseConsumer<LogContext> = self
-            .client
-            .create_with_context(LogContext)
-            .map_err(KafkaLoaderError::ConsumerCreation)?;
         let (requests, queue) = sync_channel(self.config.max_permits);
+        let (created, creation) = sync_channel(1);
         let (done, ended) = oneshot::channel();
-        let config = self.config.clone();
-        let heartbeat = self.heartbeats.register("kafka loader");
+        let (client, config, heartbeats) = (
+            self.client.clone(),
+            self.config.clone(),
+            self.heartbeats.clone(),
+        );
 
         // Do not use `spawn_blocking` here: a runtime drop waits for each
         // blocking task.
         thread::Builder::new()
             .name("prosody-loader".to_owned())
             .spawn(move || {
+                let started = client
+                    .create_with_context::<_, BaseConsumer<_>>(LogContext)
+                    .map(|consumer| (consumer, heartbeats.register("kafka loader")));
+                // The start waits for this reply, so the send cannot fail.
+                let _ = created.send(started.as_ref().map(drop).map_err(Clone::clone));
+                let Ok((consumer, heartbeat)) = started else {
+                    return;
+                };
                 poll_loop::<C>(&queue, &consumer, &config, &heartbeat);
                 // Release each resource before the signal, so that a stop
                 // returns after the release.
@@ -147,9 +158,17 @@ impl Start {
             })
             .map_err(|error| KafkaLoaderError::Thread(Arc::new(error)))?;
 
-        Ok(Running {
-            requests,
-            ended: ended.shared(),
-        })
+        match creation.recv() {
+            Ok(Ok(())) => Ok(Running {
+                requests,
+                ended: ended.shared(),
+            }),
+            Ok(Err(error)) => Err(KafkaLoaderError::ConsumerCreation(error)),
+            Err(_) => Err(KafkaLoaderError::ConsumerCreation(
+                KafkaError::ClientCreation(
+                    "the poll thread ended before it created its consumer".to_owned(),
+                ),
+            )),
+        }
     }
 }

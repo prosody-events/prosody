@@ -83,8 +83,8 @@ pub(super) fn poll_loop<C: Codec>(
             // split_off with an untrustworthy position would
             // misclassify pending offsets as deleted, which is data
             // corruption. Skip this iteration and retry the seek next
-            // time around. The seek_timeout provides implicit backoff
-            // (~5s) so this does not spin.
+            // time around. The seek timeout is the backoff, so this does
+            // not spin.
             continue;
         }
 

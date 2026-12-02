@@ -1,5 +1,6 @@
-//! The prune of cancelled loads in the poll thread.
+//! The cancelled loads in the poll thread: the prune and the admission.
 
+use super::request::handle_request;
 use super::worker::prune_cancelled;
 use super::*;
 use std::collections::BTreeSet;
@@ -65,4 +66,36 @@ fn a_prune_drops_exactly_the_cancelled_loads() {
             && no_empty_offset
     }
     QuickCheck::new().quickcheck(property as fn(Vec<Load>) -> bool);
+}
+
+/// The poll thread drops a request whose caller already cancelled it. It
+/// assigns no partition, and the permit returns.
+#[test]
+fn a_cancelled_request_is_not_admitted() -> color_eyre::Result<()> {
+    let consumer: BaseConsumer<LogContext> =
+        client_config(&loader_config(), "admission").create_with_context(LogContext)?;
+    let semaphore = Arc::new(Semaphore::new(1));
+    let (tx, rx) = oneshot::channel();
+    drop(rx);
+    let waiter = Waiter {
+        tx,
+        permit: semaphore.clone().try_acquire_owned()?,
+    };
+    let mut active = ActiveRequests::<()>::default();
+
+    handle_request(
+        Request {
+            topic: Topic::from("admission"),
+            partition: 0,
+            offset: 0,
+            waiter,
+        },
+        &mut active,
+        &consumer,
+    );
+
+    assert!(active.is_empty());
+    assert_eq!(consumer.assignment()?.count(), 0);
+    assert_eq!(semaphore.available_permits(), 1);
+    Ok(())
 }

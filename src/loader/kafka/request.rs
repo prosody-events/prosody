@@ -17,6 +17,11 @@ pub(super) fn handle_request<P>(
         waiter,
     } = request;
 
+    // The drop of a cancelled load returns its permit before any assignment.
+    if waiter.is_cancelled() {
+        return;
+    }
+
     debug!(
         topic = %topic,
         partition = partition,
