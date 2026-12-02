@@ -1,25 +1,77 @@
 use super::request::{handle_request, seek_to_first_active_offset, unassign_partition};
 use super::{
-    ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Duration, HashMap, Heartbeat,
-    KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset, Partition,
-    Receiver, RecordMeta, Request, Responses, Span, SpanRelation, TextMapCompositePropagator,
-    Timeout, Topic, debug, decode_record, error, new_propagator, related_span, warn,
+    ActiveRequests, Arc, BTreeMap, BaseConsumer, BorrowedMessage, ClientConfig, Codec, Duration,
+    HashMap, Heartbeat, HeartbeatRegistry, KafkaError, KafkaLoaderError, LoaderConfiguration,
+    LogContext, Message, Offset, Partition, RecordMeta, Request, Responses, Span, SpanRelation,
+    TextMapCompositePropagator, Timeout, Topic, debug, decode_record, error, new_propagator,
+    related_span, warn,
 };
 use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
-use std::sync::mpsc::RecvTimeoutError;
+use std::iter::once;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::thread;
 
-/// Serves `first` and then each request in `requests`, until every sender of
-/// `requests` drops. The last loader handle holds the last sender.
+/// The poll thread that every clone of one loader shares.
 ///
-/// Each pass takes the queued requests first. When the queue reports that
-/// its senders dropped, the loop returns before any further librdkafka call.
-/// The loader can no longer send a load then, and each queued load was
-/// cancelled.
-///
-/// The loop runs on its own thread and uses no Tokio resource. So a Tokio
-/// runtime can shut down at any time without a wait for this loop and without
-/// a wake into a stopped timer driver.
+/// Invariant: at most one poll thread of a loader holds a Kafka consumer.
+/// `requests` holds the only sender of the queue of the last thread, so that
+/// thread runs until the last loader handle drops. A load starts a new thread
+/// only when no queue exists or the thread failed to create its consumer. The
+/// lock on this state never covers the creation of the consumer.
+pub(super) struct Lifecycle<C: Codec> {
+    pub(super) client: ClientConfig,
+    pub(super) config: LoaderConfiguration,
+    pub(super) heartbeats: HeartbeatRegistry,
+    /// Each queued request holds a permit, and the queue has a slot for each
+    /// permit. So the queue is never full.
+    pub(super) requests: Option<SyncSender<Request<C::Payload>>>,
+}
+
+impl<C: Codec> Lifecycle<C>
+where
+    C::Payload: Clone,
+{
+    /// Sends `request` to the poll thread. Starts a thread when none runs.
+    pub(super) fn load(&mut self, request: Request<C::Payload>) -> Result<(), KafkaLoaderError> {
+        let request = match &self.requests {
+            Some(requests) => match requests.try_send(request) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(_)) => return Err(KafkaLoaderError::CapacityExhausted),
+                Err(TrySendError::Disconnected(request)) => request,
+            },
+            None => request,
+        };
+
+        let (requests, queue) = sync_channel(self.config.max_permits);
+        let (client, config) = (self.client.clone(), self.config.clone());
+        let heartbeats = self.heartbeats.clone();
+        // Do not use `spawn_blocking`: a runtime drop waits for each blocking task.
+        thread::Builder::new()
+            .name("prosody-loader".to_owned())
+            .spawn(move || match client.create_with_context(LogContext) {
+                Ok(consumer) => {
+                    let heartbeat = heartbeats.register("kafka loader");
+                    poll_loop::<C>(request, &queue, &consumer, &config, &heartbeat);
+                    // A live heartbeat shows each thread that holds a consumer.
+                    drop(consumer);
+                }
+                Err(error) => {
+                    let error = KafkaLoaderError::ConsumerCreation(error);
+                    for request in once(request).chain(queue.try_iter()) {
+                        request.waiter.fail(error.clone());
+                    }
+                }
+            })
+            .map_err(|error| KafkaLoaderError::Thread(Arc::new(error)))?;
+        self.requests = Some(requests);
+        Ok(())
+    }
+}
+
+/// Serves `first` and then each queued request until every sender of
+/// `requests` drops. The loop uses no Tokio resource, so a Tokio runtime can
+/// drop while it runs.
 pub(super) fn poll_loop<C: Codec>(
     first: Request<C::Payload>,
     requests: &Receiver<Request<C::Payload>>,
@@ -38,12 +90,21 @@ pub(super) fn poll_loop<C: Codec>(
 
     loop {
         heartbeat.beat();
-        if !take_requests(requests, &mut active, consumer, heartbeat) {
-            break;
+
+        // Drain all pending requests. Wait only for the first.
+        let mut wait = request_wait(&active, heartbeat);
+        loop {
+            match requests.recv_timeout(wait) {
+                Ok(request) => handle_request(request, &mut active, consumer),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    debug!("Message loader poll loop shutting down");
+                    return;
+                }
+            }
+            wait = Duration::ZERO;
         }
-        prune_cancelled(&mut active, |topic, partition| {
-            release(consumer, topic, partition)
-        });
+        prune(&mut active, consumer);
 
         if active.is_empty() {
             continue;
@@ -85,39 +146,13 @@ pub(super) fn poll_loop<C: Codec>(
             &propagator,
             &mut codec,
             &mut active,
-            consumer,
             config.responder.as_ref(),
         );
     }
-    debug!("Message loader poll loop ended because no loader handle remains");
 }
 
-/// Takes each queued request into `active`. Waits only for the first, for the
-/// time that [`request_wait`] returns.
-///
-/// Returns `false` when every sender dropped and the queue is empty.
-fn take_requests<P>(
-    requests: &Receiver<Request<P>>,
-    active: &mut ActiveRequests<P>,
-    consumer: &BaseConsumer<LogContext>,
-    heartbeat: &Heartbeat,
-) -> bool {
-    let mut wait = request_wait(active, heartbeat);
-    loop {
-        match requests.recv_timeout(wait) {
-            Ok(request) => handle_request(request, active, consumer),
-            Err(RecvTimeoutError::Timeout) => return true,
-            Err(RecvTimeoutError::Disconnected) => return false,
-        }
-        wait = Duration::ZERO;
-    }
-}
-
-/// Returns how long the poll loop waits for its first request on one pass.
-///
-/// An idle loop waits one heartbeat interval, so it beats again before its
-/// heartbeat stalls. A loop with active requests does not wait, because it
-/// must poll Kafka.
+/// Returns how long the poll loop waits for a request. An idle loop waits one
+/// heartbeat interval, so it beats before a stall. A busy loop polls Kafka.
 pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat) -> Duration {
     if active.is_empty() {
         heartbeat.interval()
@@ -126,56 +161,37 @@ pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
     }
 }
 
-/// Drops each waiting load that its caller cancelled, so its permit returns.
-/// Then passes each partition for which no load waits to `unassign`, and
-/// removes it when `unassign` returns `true`.
+/// Drops each load whose caller cancelled it, so its permit returns. Then
+/// unassigns and removes each partition for which no load waits.
 ///
-/// The poll loop calls it on each pass, so a cancelled load returns its permit
-/// within one pass. A pass can block in a seek for up to the seek timeout.
-/// Without the prune, an offset that never arrives keeps the permit of each
-/// cancelled load for it while the poll thread runs.
-pub(super) fn prune_cancelled<P>(
-    active: &mut ActiveRequests<P>,
-    mut unassign: impl FnMut(Topic, Partition) -> bool,
-) {
+/// Invariant: `active` holds each partition that the consumer holds. So a
+/// partition whose unassign fails stays, and the next pass tries again.
+pub(super) fn prune<P>(active: &mut ActiveRequests<P>, consumer: &BaseConsumer<LogContext>) {
     active.retain(|&(topic, partition), state| {
         state.offsets.retain(|_, waiters| {
             waiters.retain(|waiter| !waiter.is_cancelled());
             !waiters.is_empty()
         });
-        !state.offsets.is_empty() || !unassign(topic, partition)
+        !state.offsets.is_empty()
+            || unassign_partition(consumer, topic, partition)
+                .inspect_err(|error| {
+                    warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
+                        "Failed to unassign a partition without loads. The next pass tries again");
+                })
+                .is_err()
     });
-}
-
-/// Unassigns a partition for which no load waits. Returns whether the
-/// unassign succeeded.
-///
-/// Invariant: `active` holds each partition that the consumer holds. So the
-/// caller removes the partition from `active` only after a successful
-/// unassign. Then the next pass tries a failed unassign again, and
-/// [`handle_request`] does not assign the partition a second time.
-fn release(consumer: &BaseConsumer<LogContext>, topic: Topic, partition: Partition) -> bool {
-    match unassign_partition(consumer, topic, partition) {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
-                "Failed to unassign a partition without loads. The next pass tries again");
-            false
-        }
-    }
 }
 
 /// Processes a poll result and fulfills any matching active requests.
 ///
 /// Performs lazy validation to detect deleted offsets by comparing requested
 /// offsets against the received offset. Decodes the message once and answers
-/// each waiting load. Unassigns the partition if all requests are fulfilled.
+/// each waiting load.
 fn process_poll_result<C: Codec>(
     result: Result<BorrowedMessage, KafkaError>,
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
     active: &mut ActiveRequests<C::Payload>,
-    consumer: &BaseConsumer<LogContext>,
     responder: Option<&SubsystemName>,
 ) where
     C::Payload: Clone,
@@ -235,7 +251,6 @@ fn process_poll_result<C: Codec>(
     let Some(senders) = state.offsets.remove(&msg_offset) else {
         debug!(topic = %msg_topic, partition = msg_partition, offset = msg_offset,
             "Discarding intermediate message (not requested)");
-        cleanup_if_empty(active, consumer, msg_topic, msg_partition);
         return;
     };
 
@@ -247,8 +262,6 @@ fn process_poll_result<C: Codec>(
         msg_topic,
         responder,
     );
-
-    cleanup_if_empty(active, consumer, msg_topic, msg_partition);
 }
 
 /// Fails the loads of deleted offsets and logs warnings.
@@ -305,7 +318,7 @@ fn fulfill_requests<C: Codec>(
         debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
             "Message loaded successfully");
         for waiter in senders {
-            waiter.fulfill(decoded.clone());
+            let _ = waiter.tx.send(Ok((decoded.clone(), waiter.permit)));
         }
     } else {
         error!(topic = %topic, partition = partition, offset = offset,
@@ -314,21 +327,6 @@ fn fulfill_requests<C: Codec>(
         for waiter in senders {
             waiter.fail(error.clone());
         }
-    }
-}
-
-/// Unassigns the partition and removes it from `active` when no load waits
-/// for it. Keeps it when the unassign fails, as [`release`] states.
-pub(super) fn cleanup_if_empty<P>(
-    active: &mut ActiveRequests<P>,
-    consumer: &BaseConsumer<LogContext>,
-    topic: Topic,
-    partition: Partition,
-) {
-    let key = (topic, partition);
-    if active.get(&key).is_some_and(|s| s.offsets.is_empty()) && release(consumer, topic, partition)
-    {
-        active.remove(&key);
     }
 }
 

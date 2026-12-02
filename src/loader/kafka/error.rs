@@ -14,11 +14,8 @@ pub enum KafkaLoaderError {
     #[error("Failed to decode message {0}/{1}:{2}")]
     DecodeError(Topic, Partition, Offset),
 
-    /// The poll thread ended before it answered the load. This happens when
-    /// the load reaches the queue of a thread that failed to create its Kafka
-    /// consumer, or when the poll thread ends by a panic. The next load starts
-    /// a new thread. The loader also maps a closed permit semaphore to this
-    /// error, but the semaphore never closes.
+    /// The poll thread ended before it answered the load. The next load
+    /// starts a new thread.
     #[error("the poll thread of the Kafka loader ended before it answered the load")]
     Closed,
 
@@ -58,8 +55,7 @@ pub enum KafkaLoaderError {
         next_offset: Offset,
     },
 
-    /// Failed to create the Kafka consumer, or librdkafka rejected its
-    /// configuration.
+    /// Failed to create the Kafka consumer.
     #[error("Failed to create Kafka consumer: {0:#}")]
     ConsumerCreation(KafkaError),
 
@@ -82,8 +78,7 @@ impl ClassifyError for KafkaLoaderError {
             // Terminal errors - system cannot operate
             Self::Hostname(_) => ErrorCategory::Terminal,
 
-            // A failed start comes from a load, and the next load starts a new
-            // poll thread. The constructor already validated the configuration.
+            // The next load starts a new poll thread.
             Self::ConsumerCreation(_)
             | Self::Thread(_)
             | Self::Closed

@@ -69,10 +69,8 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
 }
 
 /// The validator accepts a millisecond setting exactly when it is at least one
-/// whole millisecond and at most the setting's maximum. For librdkafka, a
-/// shorter duration truncates to zero milliseconds, which has a special
-/// meaning. A shorter stall threshold makes each heartbeat loop spin, and a
-/// longer one overflows the deadline arithmetic of the consumer.
+/// whole millisecond and at most the setting's maximum. A shorter duration
+/// truncates to zero milliseconds, which has a special meaning.
 ///
 /// Falsify: move either bound in `validate_millis`, raise a maximum, or drop
 /// the validator of any setting.
@@ -100,23 +98,13 @@ fn prop_millisecond_settings_accept_only_their_range(
     Ok(true)
 }
 
-/// `max_uncommitted` is accepted exactly from 1 to [`MAX_UNCOMMITTED`]. The
-/// value lies near one bound, or anywhere when `exponent` is large.
+/// `max_uncommitted` is accepted exactly from 1 to [`MAX_UNCOMMITTED`].
 ///
 /// Falsify: widen the `max_uncommitted` range in [`ConsumerConfiguration`].
 #[quickcheck]
-fn prop_max_uncommitted_accepts_only_its_range(
-    upper: bool,
-    below: bool,
-    exponent: u8,
-) -> Result<bool> {
+fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result<bool> {
     let bound = if upper { MAX_UNCOMMITTED } else { 1 };
-    let offset = (1_usize << (exponent % 63)) - 1;
-    let value = if below {
-        bound.saturating_sub(offset)
-    } else {
-        bound.saturating_add(offset)
-    };
+    let value = bound.saturating_add_signed(isize::from(delta % 3));
     let config = required().max_uncommitted(value).build()?;
     Ok(config.validate().is_ok() == (1..=MAX_UNCOMMITTED).contains(&value))
 }

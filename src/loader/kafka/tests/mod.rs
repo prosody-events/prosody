@@ -20,32 +20,14 @@ use slotmap::{DefaultKey, SlotMap};
 use std::env;
 use std::iter::once_with;
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 mod result_request;
 
-/// Bounds each wait in the tests without a broker. A wait that reaches it is
-/// a hang, not a slow pass.
-const DEADLINE: Duration = Duration::from_secs(30);
-
 fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
-}
-
-/// Spins until `condition` holds. Returns `false` when it does not hold by
-/// [`DEADLINE`].
-fn eventually(condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + DEADLINE;
-    while !condition() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::yield_now();
-    }
-    true
 }
 
 fn loader_config() -> LoaderConfiguration {
@@ -87,24 +69,6 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
     .ok_or_else(|| color_eyre::eyre::eyre!("load must fail without capacity"))?;
     assert!(matches!(error, KafkaLoaderError::CapacityExhausted));
     assert_eq!(error.classify_error(), ErrorCategory::Transient);
-    Ok(())
-}
-
-/// A loader holds at most the permits of the largest `max_uncommitted`,
-/// whatever its configuration asks for.
-#[test]
-fn a_loader_holds_at_most_the_largest_permit_count() -> color_eyre::Result<()> {
-    for max_permits in [0, 1, MAX_PERMITS, MAX_PERMITS + 1, Semaphore::MAX_PERMITS] {
-        let config = LoaderConfiguration {
-            max_permits,
-            ..loader_config()
-        };
-        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
-        assert_eq!(
-            loader.semaphore.available_permits(),
-            max_permits.min(MAX_PERMITS)
-        );
-    }
     Ok(())
 }
 
@@ -235,7 +199,6 @@ mod lifecycle;
 /// Test: Request offset that was deleted before the request
 /// Expected: Should detect deleted offset via lazy validation
 mod loading;
-mod poll;
 mod prune;
 mod rack;
 mod seek_decision;

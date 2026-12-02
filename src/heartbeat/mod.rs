@@ -88,7 +88,6 @@ impl HeartbeatRegistry {
         stalled
     }
 
-    /// The number of registered heartbeats that still live.
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
         let mut heartbeats = self.heartbeats.lock();
@@ -203,8 +202,7 @@ impl Heartbeat {
         sleep(self.interval()).await;
     }
 
-    /// Returns the time between two heartbeat checks: the stall threshold
-    /// divided by `HEARTBEAT_MARGIN`.
+    /// Returns the time between two heartbeat checks.
     pub(crate) fn interval(&self) -> Duration {
         self.inner.stall_threshold / HEARTBEAT_MARGIN
     }

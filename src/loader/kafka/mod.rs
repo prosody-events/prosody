@@ -9,10 +9,8 @@
 //! - **Dedicated consumer**: Uses a separate [`BaseConsumer`] with manual
 //!   partition assignment to avoid interfering with the primary consumer's
 //!   group coordination
-//! - **Dedicated poll thread**: One thread polls Kafka and fulfills load
-//!   requests. The first load that misses the cache starts it, and it ends
-//!   after the last loader handle drops. [`worker::poll_loop`] states why a
-//!   Tokio runtime can drop while it runs.
+//! - **Background polling thread**: Single blocking thread polls Kafka and
+//!   fulfills load requests
 //! - **Backpressure**: Semaphore-based permits limit concurrent decoding
 //!   operations
 //! - **Lazy validation**: Detects deleted offsets by comparing requested vs
@@ -46,10 +44,9 @@
 //! queries) and lets rdkafka handle offset recovery automatically.
 
 use super::{MessageLoader, PermitMode};
-use crate::consumer::ConsumerConfiguration;
-use crate::consumer::MAX_UNCOMMITTED;
 use crate::consumer::decode::{DecodedRecord, RecordMeta, decode_record};
 use crate::consumer::message::ConsumerRecord;
+use crate::consumer::{ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
 use crate::kafka::{LogContext, base_config};
 use crate::propagator::new_propagator;
@@ -68,7 +65,6 @@ use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 use tracing::field::Empty;
@@ -84,10 +80,8 @@ use whoami::hostname;
 #[cfg(test)]
 mod tests;
 
-/// The most permits that one loader holds: the permits of the largest
-/// `max_uncommitted`. [`KafkaLoader::new`] limits each configuration to it, so
-/// the loader memory stays bounded on a path that does not validate the
-/// consumer configuration.
+/// The most permits that one loader holds, whatever its configuration: the
+/// permits of the largest `max_uncommitted`.
 const MAX_PERMITS: usize = MAX_UNCOMMITTED * RESOLVE_FANOUT;
 
 /// The loads that wait for one offset. The poll thread decodes the message
@@ -130,32 +124,15 @@ impl<P> Default for PartitionState<P> {
 /// a message on one partition does not clear the flag for another.
 type ActiveRequests<P> = HashMap<(Topic, Partition), PartitionState<P>>;
 
-/// A load request for a specific message offset.
-struct Request<P> {
-    topic: Topic,
-    partition: Partition,
-    offset: Offset,
-    waiter: Waiter<P>,
-}
-
-/// One load that waits for the poll thread: its response channel and its
-/// decode permit.
-///
-/// The permit stays with the load until the poll thread answers it, or until
-/// the poll thread finds that the caller cancelled it. So the permit count
-/// bounds the request queue and the loads that wait in the poll thread.
+/// One load that waits for the poll thread. It holds its decode permit until
+/// the poll thread answers it or drops it, so the permit count bounds the
+/// request queue and the loads that wait in the poll thread.
 struct Waiter<P> {
     tx: oneshot::Sender<Response<P>>,
     permit: OwnedSemaphorePermit,
 }
 
 impl<P> Waiter<P> {
-    /// Returns the permit to the load with the record. A cancelled load has
-    /// no receiver, so its permit drops here.
-    fn fulfill(self, record: DecodedRecord<P>) {
-        let _ = self.tx.send(Ok((record, self.permit)));
-    }
-
     /// Fails the load and releases its permit.
     fn fail(self, error: KafkaLoaderError) {
         let _ = self.tx.send(Err(error));
@@ -169,15 +146,13 @@ impl<P> Waiter<P> {
 
 mod config;
 mod error;
-mod lifecycle;
 mod request;
 mod worker;
 
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
-use lifecycle::Lifecycle;
-use worker::create_load_span;
+use worker::{Lifecycle, create_load_span};
 
 /// Cache key and decoded record storage for the shared loader.
 ///
@@ -189,14 +164,14 @@ type LoadedCache<P> = Arc<Cache<(Topic, Partition, Offset), DecodedRecord<P>>>;
 ///
 /// Uses a dedicated Kafka consumer with manual partition assignment to load
 /// specific messages without interfering with the primary consumer's group
-/// coordination. A dedicated poll thread fulfills load requests and
+/// coordination. A background polling thread fulfills load requests and
 /// semaphore-based permits provide backpressure. Messages are cached to avoid
 /// redundant Kafka reads.
 ///
 /// All clones share one poll thread. The first load that misses the cache
 /// starts it, and the thread ends after the last clone drops.
 pub struct KafkaLoader<C: Codec = JsonCodec> {
-    lifecycle: Arc<Mutex<Lifecycle<C::Payload>>>,
+    lifecycle: Arc<Mutex<Lifecycle<C>>>,
     semaphore: Arc<Semaphore>,
     cache: LoadedCache<C::Payload>,
     message_spans: SpanRelation,
@@ -245,11 +220,10 @@ where
 {
     /// Creates a new Kafka message loader.
     ///
-    /// The first load that misses the cache creates a dedicated `BaseConsumer`
-    /// and starts a poll thread that polls Kafka for requested messages. Until
-    /// then, the loader holds no Kafka client and no thread. The loader uses
-    /// manual partition assignment (`assign()`) and never commits offsets, so
-    /// it does not participate in consumer group coordination.
+    /// The loader creates its dedicated `BaseConsumer` at the first load that
+    /// misses the cache. It uses manual partition assignment (`assign()`) and
+    /// never commits offsets, so it does not participate in consumer group
+    /// coordination.
     ///
     /// The consumer is configured with:
     /// - `client.id`: hostname or UUID (unique per instance)
@@ -257,9 +231,6 @@ where
     /// - `auto.offset.reset=earliest` for recovery from deleted offsets
     /// - `enable.auto.commit=false` (manual offset management)
     /// - `enable.auto.offset.store=false` (manual seek/assign)
-    ///
-    /// The loader limits `max_permits` to the permits of the largest accepted
-    /// `max_uncommitted`.
     ///
     /// # Errors
     ///
@@ -281,11 +252,12 @@ where
             semaphore: Arc::new(Semaphore::new(config.max_permits)),
             cache: Arc::new(Cache::new(config.cache_size)),
             message_spans: config.message_spans,
-            lifecycle: Arc::new(Mutex::new(Lifecycle::new(
+            lifecycle: Arc::new(Mutex::new(Lifecycle {
                 client,
                 config,
-                heartbeats.clone(),
-            ))),
+                heartbeats: heartbeats.clone(),
+                requests: None,
+            })),
         })
     }
 
@@ -348,36 +320,33 @@ where
         let cache_key = (topic, partition, offset);
 
         // Get decoded message from cache or load from Kafka, tracking cache status
-        let (decoded_message, load_permit, cached) =
-            if let Some(cached) = self.cache.get(&cache_key) {
-                instrument_span.record("cached", true);
-                debug!(
-                    topic = %topic,
-                    partition = partition,
-                    offset = offset,
-                    "Loading message from cache"
-                );
-                (cached, load_permit, true)
-            } else {
-                instrument_span.record("cached", false);
-                let (decoded, load_permit) = self
-                    .load_from_kafka(topic, partition, offset, load_permit)
-                    .await?;
-                (decoded, load_permit, false)
-            };
+        let (decoded_message, permit, cached) = if let Some(cached) = self.cache.get(&cache_key) {
+            instrument_span.record("cached", true);
+            debug!(
+                topic = %topic,
+                partition = partition,
+                offset = offset,
+                "Loading message from cache"
+            );
+            (cached, load_permit, true)
+        } else {
+            instrument_span.record("cached", false);
+            let (decoded, permit) = self
+                .load_from_kafka(topic, partition, offset, load_permit)
+                .await?;
+            (decoded, permit, false)
+        };
 
-        Ok(decoded_message.into_record(load_permit, |meta| {
+        Ok(decoded_message.into_record(permit, |meta| {
             create_load_span(meta, cached, self.message_spans)
         }))
     }
 
     /// Loads a message from Kafka and caches the decoded result.
     ///
-    /// Sends a load request with its permit to the poll thread, which handles
-    /// Kafka polling and message decoding, and returns the permit with the
-    /// record. Starts the thread when it does not exist yet. The decoded
-    /// message is cached using `quick_cache`'s S3-FIFO eviction policy for
-    /// efficient repeated access.
+    /// Sends a load request with its permit to the poll thread, which polls
+    /// Kafka, decodes the message, and returns it with the permit. The decoded
+    /// message is cached using `quick_cache`'s S3-FIFO eviction policy.
     #[instrument(skip(self, permit), level = "debug", err(level = "warn"))]
     async fn load_from_kafka(
         &self,
@@ -396,9 +365,8 @@ where
         // Create response channel
         let (tx, rx) = oneshot::channel();
 
-        // Each load that misses the cache takes this lock, which covers only a
-        // `try_send`, or a thread spawn after `Disconnected`.
-        self.lifecycle.lock().load::<C>(Request {
+        // Send load request with decode permit
+        self.lifecycle.lock().load(Request {
             topic,
             partition,
             offset,
@@ -429,8 +397,15 @@ where
     }
 }
 
-/// The loader permits for `max_uncommitted`: one resolve batch for each
-/// uncommitted message.
+/// A load request for a specific message offset.
+struct Request<P> {
+    topic: Topic,
+    partition: Partition,
+    offset: Offset,
+    waiter: Waiter<P>,
+}
+
+/// The loader permits for `max_uncommitted`: one resolve batch per message.
 fn loader_capacity(max_uncommitted: usize) -> usize {
     max_uncommitted.saturating_mul(RESOLVE_FANOUT)
 }

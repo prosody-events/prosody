@@ -26,7 +26,8 @@ pub use modes::{
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";
 
-/// Longest commit or statistics interval librdkafka accepts.
+/// Longest commit or statistics interval that librdkafka accepts. It also
+/// limits the stall threshold, which the consumer adds to an instant.
 const MAX_INTERVAL: Duration = Duration::from_hours(24);
 
 /// Default prefetch of each partition. See
@@ -55,10 +56,6 @@ const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
 /// permits for each uncommitted message, so it holds at most
 /// `MAX_UNCOMMITTED * RESOLVE_FANOUT` permits.
 pub(crate) const MAX_UNCOMMITTED: usize = 1024;
-
-/// Longest stall threshold. The consumer adds the threshold to an instant and
-/// multiplies it, so a finite maximum prevents an overflow panic.
-const MAX_STALL_THRESHOLD: Duration = Duration::from_hours(24);
 
 /// Longest fetch wait. librdkafka warns unless the wait is at least one second
 /// below its socket timeout, which keeps the 60-second default.
@@ -257,7 +254,7 @@ pub struct ConsumerConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
-    #[validate(custom(function = "validate_stall_threshold"))]
+    #[validate(custom(function = "validate_interval"))]
     pub stall_threshold: Duration,
 
     /// Timeout for partition shutdown.
@@ -442,16 +439,10 @@ impl ConsumerConfigurationBuilder {
     }
 }
 
-/// Validates a commit or statistics interval. A zero interval stops commits or
-/// reports.
+/// Validates a commit or statistics interval, or the stall threshold. A zero
+/// interval stops commits or reports, and makes the heartbeat loops spin.
 fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
     validate_millis(*interval, MAX_INTERVAL)
-}
-
-/// Validates the stall threshold. Each heartbeat loop waits a fifth of it, so
-/// a shorter threshold makes those loops spin.
-fn validate_stall_threshold(threshold: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*threshold, MAX_STALL_THRESHOLD)
 }
 
 /// Validates the fetch wait. With a zero wait, an idle consumer sends fetch

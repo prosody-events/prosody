@@ -240,9 +240,7 @@ pub enum MemoryLoaderError {
     #[error("Message {0}/{1}:{2} not found in memory storage")]
     NotFound(Topic, Partition, Offset),
 
-    /// The permit semaphore of the loader closed. The semaphore never
-    /// closes, so no load fails with this error. It matches
-    /// [`KafkaLoaderError::Closed`](crate::loader::kafka::KafkaLoaderError::Closed).
+    /// The permit semaphore of the loader closed. It never closes.
     #[error("the memory loader closed")]
     Closed,
 
