@@ -12,12 +12,6 @@ use std::sync::LazyLock;
 /// The name of the memory tier.
 pub(super) const MEMORY: &str = "memory";
 
-pub(super) const HIT: &str = "hit";
-pub(super) const MISS: &str = "miss";
-pub(super) const STORED: &str = "stored";
-pub(super) const OVERSIZE: &str = "oversize";
-pub(super) const FAILED: &str = "failed";
-
 /// The duration of each load, by the tier that answered it.
 static LOAD_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     meter("prosody")
@@ -27,11 +21,11 @@ static LOAD_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-/// Durable tier reads and writes, by outcome.
+/// Durable tier read failures and writes, by outcome.
 static CACHE_OPERATIONS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_counter("prosody.loader.cache.operations")
-        .with_description("Durable message cache reads and writes by outcome")
+        .with_description("Durable message cache read failures and write outcomes")
         .with_unit("{operation}")
         .build()
 });
@@ -55,22 +49,12 @@ pub(super) fn load<T, E: ClassifyError>(
     );
 }
 
-/// Counts one durable tier read with outcome `hit`, `miss`, or `failed`.
-pub(super) fn read(tier: &'static str, outcome: &'static str) {
-    operation(tier, "read", outcome);
-}
-
-/// Counts one durable tier write with outcome `stored`, `oversize`, or
-/// `failed`.
-pub(super) fn write(tier: &'static str, outcome: &'static str) {
-    operation(tier, "write", outcome);
-}
-
-fn operation(tier: &'static str, operation: &'static str, outcome: &'static str) {
+/// Counts a durable tier `read` that `failed`, or a `write` that was
+/// `stored`, `oversize`, or `failed`. The load histogram shows hits and misses.
+pub(super) fn operation(operation: &'static str, outcome: &'static str) {
     CACHE_OPERATIONS.add(
         1,
         &[
-            KeyValue::new("tier", tier),
             KeyValue::new("operation", operation),
             KeyValue::new("outcome", outcome),
         ],

@@ -358,7 +358,7 @@ impl<P> ConsumerMessage<P> {
     /// `responder` is the subsystem the reader answers for. The message
     /// answers the record's request only when the record awaits `responder`.
     #[must_use]
-    pub fn from_decoded(
+    pub(crate) fn from_decoded(
         value: Arc<ConsumerMessageValue<P>>,
         responder: Option<&SubsystemName>,
         span: Span,

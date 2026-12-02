@@ -17,11 +17,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// The stored form of a [`RequestHeaders`]: the awaited names, the request
+/// id, the peer id, and the deadline. Cassandra has no unsigned integer, so
+/// the deadline holds the bits of the `u64`.
+pub(crate) type RequestColumn = (Vec<String>, Uuid, Uuid, i64);
+
 /// One cached record as the durable tier stores it.
 ///
 /// The coordinates and the codec format are the row's key, so the row omits
-/// them. A `None` payload marks an excise record. A `None` awaited list marks
-/// a record without a request.
+/// them. A `None` payload marks an excise record. A `None` request marks a
+/// record without a request.
 ///
 /// The row owns its fields, so one type serves the read and the write. A
 /// write therefore allocates the row once. Only a deferral, a message cell
@@ -32,10 +37,7 @@ pub(crate) struct MessageRow {
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) source_system: Option<String>,
     pub(crate) payload: Option<Bytes>,
-    pub(crate) awaited: Option<Vec<String>>,
-    pub(crate) request_id: Option<Uuid>,
-    pub(crate) request_peer: Option<Uuid>,
-    pub(crate) request_deadline: Option<i64>,
+    pub(crate) request: Option<RequestColumn>,
     pub(crate) span: Option<HashMap<String, String>>,
 }
 
@@ -59,7 +61,9 @@ impl MessageRow {
                 if buffer.len() > max_bytes {
                     return Ok(None);
                 }
-                // The driver needs owned bytes, so the payload is copied once.
+                // The row owns its payload, so one type serves the read, the
+                // write, and the test tier. The copy returns the pooled buffer
+                // to this thread before the write awaits.
                 let payload = Bytes::copy_from_slice(&buffer);
                 Ok(Some(Self::of(value, propagator, Some(payload))))
             }
@@ -116,42 +120,33 @@ impl MessageRow {
     ) -> Self {
         let mut span = HashMap::with_capacity(2);
         propagator.inject_context(&value.parent_context, &mut span);
-        let request = value.request.as_ref();
-        let result = request.map(RequestHeaders::request);
 
         Self {
             key: value.key.to_string(),
             timestamp: value.timestamp,
             source_system: value.source_system.as_ref().map(ToString::to_string),
             payload,
-            awaited: request.map(|request| {
-                request
-                    .awaited()
-                    .iter()
-                    .map(|name| name.as_str().to_owned())
-                    .collect()
+            request: value.request.as_ref().map(|headers| {
+                let request = headers.request();
+                (
+                    headers
+                        .awaited()
+                        .iter()
+                        .map(|name| name.as_str().to_owned())
+                        .collect(),
+                    Uuid::from_bytes(request.id().into_bytes()),
+                    Uuid::from_bytes(request.peer().into_bytes()),
+                    request.deadline().unix_micros().cast_signed(),
+                )
             }),
-            request_id: result.map(|result| Uuid::from_bytes(result.id().into_bytes())),
-            request_peer: result.map(|result| Uuid::from_bytes(result.peer().into_bytes())),
-            // Cassandra has no unsigned integer, so the column holds the bits
-            // of the `u64` deadline.
-            request_deadline: result.map(|result| result.deadline().unix_micros().cast_signed()),
             span: (!span.is_empty()).then_some(span),
         }
     }
 
-    /// Decodes the request columns. All four are present, or all are absent.
+    /// Decodes the request column.
     fn request<E>(&self) -> Result<Option<RequestHeaders>, CassandraTierError<E>> {
-        let columns = (
-            &self.awaited,
-            self.request_id,
-            self.request_peer,
-            self.request_deadline,
-        );
-        let (awaited, id, peer, deadline) = match columns {
-            (None, None, None, None) => return Ok(None),
-            (Some(awaited), Some(id), Some(peer), Some(deadline)) => (awaited, id, peer, deadline),
-            _ => return Err(CassandraTierError::Request),
+        let Some((awaited, id, peer, deadline)) = &self.request else {
+            return Ok(None);
         };
 
         let awaited = awaited

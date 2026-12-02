@@ -15,9 +15,9 @@
 //! unusable yields no request. A consumer that answers for a subsystem counts
 //! one rejection, and a consumer that answers for none counts nothing. It is
 //! never a failed event: asking for a response badly is not a reason to stop
-//! processing the message. The count is per decode, not per record. A poll, a deferred reload
-//! and a state read each decode the same record, so read the counter as a rate,
-//! never as a population.
+//! processing the message. Only the consumer's own poll counts a rejection,
+//! once each time it reads the record. A reload never counts, so read the
+//! counter as a rate, never as a population.
 //!
 //! [`ProsodyRequester`](crate::peer::requester::ProsodyRequester) writes these
 //! headers through the same names this module reserves, so the writer and this

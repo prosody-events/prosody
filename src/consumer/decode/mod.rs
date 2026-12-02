@@ -15,6 +15,7 @@
 //! record is invalid. A decoded record does not depend on the reader.
 
 use chrono::{MappedLocalTime, TimeZone, Utc};
+use educe::Educe;
 use internment::Intern;
 use opentelemetry::Context;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
@@ -43,7 +44,8 @@ mod tests;
 /// producer's trace context and the full validated request, so one decoded
 /// record serves every reader. Each reader builds its own span and derives its
 /// own request in [`Self::into_record`].
-#[derive(Debug)]
+#[derive(Debug, Educe)]
+#[educe(Clone(bound()))]
 pub enum DecodedRecord<P> {
     /// A record with a decoded payload.
     Message(Arc<ConsumerMessageValue<P>>),
@@ -89,15 +91,6 @@ impl<'a> RecordMeta<'a> {
             topic = %self.topic,
             key = %self.key,
         )
-    }
-}
-
-impl<P> Clone for DecodedRecord<P> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Message(value) => Self::Message(Arc::clone(value)),
-            Self::Excise(value) => Self::Excise(Arc::clone(value)),
-        }
     }
 }
 

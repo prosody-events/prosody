@@ -5,6 +5,7 @@ use super::super::{Backstop, Coordinates, RecordTier, TierWrite};
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::{ConsumerMessageValue, ConsumerRecord};
+use crate::consumer::middleware::tests::test_support::TestError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::cassandra::CassandraTierError;
 use crate::loader::cassandra::row::MessageRow;
@@ -28,7 +29,7 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::yield_now;
 
 /// The subsystem the loader under test answers for. Generated requests await
@@ -40,21 +41,21 @@ pub(crate) const RESPONDER: &str = "billing";
 pub(crate) struct NoTier;
 
 impl<P: Send + Sync + 'static> RecordTier<P> for NoTier {
-    type Error = Fault;
+    type Error = TestError;
 
     const NAME: &'static str = "none";
 
     fn get(
         &self,
         _coordinates: Coordinates,
-    ) -> impl Future<Output = Result<Option<DecodedRecord<P>>, Fault>> + Send {
+    ) -> impl Future<Output = Result<Option<DecodedRecord<P>>, TestError>> + Send {
         ready(Ok(None))
     }
 
     fn put(
         &self,
         _record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<TierWrite, Fault>> + Send {
+    ) -> impl Future<Output = Result<TierWrite, TestError>> + Send {
         ready(Ok(TierWrite::Oversize))
     }
 }
@@ -133,7 +134,7 @@ impl OracleBackstop {
 }
 
 impl Backstop for OracleBackstop {
-    type Error = FetchError;
+    type Error = TestError;
     type Payload = Value;
 
     const NAME: &'static str = "oracle";
@@ -142,18 +143,18 @@ impl Backstop for OracleBackstop {
         &self,
         (_, _, offset): Coordinates,
         permit: OwnedSemaphorePermit,
-    ) -> Result<(DecodedRecord<Value>, OwnedSemaphorePermit), FetchError> {
+    ) -> Result<(DecodedRecord<Value>, OwnedSemaphorePermit), TestError> {
         self.fetches.fetch_add(1, Ordering::Relaxed);
         // A concurrent load of the same record runs while this fetch waits.
         yield_now().await;
         let record = if self.fails.load(Ordering::Relaxed) {
-            Err(FetchError::Fault)
+            Err(TestError(ErrorCategory::Transient))
         } else {
             usize::try_from(offset)
                 .ok()
                 .and_then(|index| self.records.get(index))
                 .cloned()
-                .ok_or(FetchError::Missing)
+                .ok_or(TestError(ErrorCategory::Permanent))
         };
         record.map(|record| (record, permit))
     }
@@ -202,7 +203,7 @@ impl<T: RecordTier<Value>> RecordTier<Value> for Faulty<T> {
 
 /// One generated record. The pool of a trace places record `n` at offset `n`
 /// of one topic and partition.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ArbRecord {
     excise: bool,
     key: u8,
@@ -319,7 +320,7 @@ impl Arbitrary for ArbRecord {
                 simplest,
             ]
             .into_iter()
-            .filter(move |candidate| format!("{candidate:?}") != format!("{this:?}")),
+            .filter(move |candidate| *candidate != this),
         )
     }
 }
@@ -353,17 +354,6 @@ pub(crate) fn same(loaded: &ConsumerRecord<Value>, oracle: &DecodedRecord<Value>
     }
 }
 
-/// An injected failure.
-#[derive(Clone, Copy, Debug, Error)]
-#[error("injected fault")]
-pub(crate) struct Fault;
-
-impl ClassifyError for Fault {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Transient
-    }
-}
-
 /// A [`Faulty`] tier failure.
 #[derive(Debug, Error)]
 pub(crate) enum Faulted<E: StdError + 'static> {
@@ -378,32 +368,6 @@ impl<E: StdError + ClassifyError + 'static> ClassifyError for Faulted<E> {
         match self {
             Self::Fault => ErrorCategory::Transient,
             Self::Tier(error) => error.classify_error(),
-        }
-    }
-}
-
-/// An [`OracleBackstop`] failure.
-#[derive(Clone, Copy, Debug, Error)]
-pub(crate) enum FetchError {
-    #[error("injected fault")]
-    Fault,
-    #[error("the oracle holds no record at the offset")]
-    Missing,
-    #[error("no loader permit")]
-    Capacity,
-}
-
-impl From<TryAcquireError> for FetchError {
-    fn from(_: TryAcquireError) -> Self {
-        Self::Capacity
-    }
-}
-
-impl ClassifyError for FetchError {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Fault | Self::Capacity => ErrorCategory::Transient,
-            Self::Missing => ErrorCategory::Permanent,
         }
     }
 }

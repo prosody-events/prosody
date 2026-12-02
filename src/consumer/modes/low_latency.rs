@@ -180,8 +180,8 @@ where
         .layer(topic)
         .layer(retry);
         let managers: Arc<Managers> = Arc::default();
-        let (inner_provider, requests) = response.into_parts(handler);
-        let provider = middleware.with_provider(inner_provider);
+        let requests = response.request_subsystem().cloned();
+        let provider = middleware.with_provider(response.into_provider(handler));
         let providers = PartitionProviders {
             triggers: components.trigger,
             state: components.state,

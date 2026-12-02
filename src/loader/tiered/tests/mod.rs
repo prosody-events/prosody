@@ -1,7 +1,7 @@
 //! Properties of the tiered loader.
 //!
 //! [`run_trace`] drives a loader over an oracle backstop and a durable tier
-//! with injected faults. After every operation it checks three invariants:
+//! with injected faults. After every operation it checks four invariants:
 //!
 //! - every successful load answers the oracle's record, field for field;
 //! - a load fails only when it reached the failing backstop;
@@ -61,7 +61,7 @@ enum Op {
 }
 
 /// The faults injected during one operation.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct Faults {
     read: bool,
     write: bool,
@@ -77,6 +77,40 @@ impl Arbitrary for Faults {
             backstop: fault(),
         }
     }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        Box::new(
+            (self.read, self.write, self.backstop)
+                .shrink()
+                .map(|(read, write, backstop)| Self {
+                    read,
+                    write,
+                    backstop,
+                }),
+        )
+    }
+}
+
+impl Arbitrary for Op {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let index = usize::arbitrary(g);
+        if u8::arbitrary(g) % 3 == 0 {
+            Self::Cache(index, Faults::arbitrary(g))
+        } else {
+            Self::Load(index, Faults::arbitrary(g))
+        }
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        match *self {
+            Self::Load(index, faults) => {
+                Box::new((index, faults).shrink().map(|(i, f)| Self::Load(i, f)))
+            }
+            Self::Cache(index, faults) => {
+                Box::new((index, faults).shrink().map(|(i, f)| Self::Cache(i, f)))
+            }
+        }
+    }
 }
 
 impl Arbitrary for Trace {
@@ -85,14 +119,7 @@ impl Arbitrary for Trace {
             .map(|_| ArbRecord::arbitrary(g))
             .collect();
         let ops = (0..=usize::arbitrary(g) % 30)
-            .map(|_| {
-                let index = usize::arbitrary(g);
-                if u8::arbitrary(g) % 3 == 0 {
-                    Op::Cache(index, Faults::arbitrary(g))
-                } else {
-                    Op::Load(index, Faults::arbitrary(g))
-                }
-            })
+            .map(|_| Op::arbitrary(g))
             .collect();
         Self {
             records,
@@ -102,50 +129,15 @@ impl Arbitrary for Trace {
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let this = self.clone();
-        let without_ops = (0..self.ops.len()).map({
-            let this = this.clone();
-            move |skip| {
-                let mut trace = this.clone();
-                trace.ops.remove(skip);
-                trace
-            }
-        });
-        let without_faults = (0..self.ops.len()).filter_map({
-            let this = this.clone();
-            move |at| {
-                let mut trace = this.clone();
-                let (Op::Load(_, faults) | Op::Cache(_, faults)) = &mut trace.ops[at];
-                let faulted = *faults != Faults::default();
-                *faults = Faults::default();
-                faulted.then_some(trace)
-            }
-        });
-        let fewer_records = (self.records.len() > 1).then(|| {
-            let mut trace = this.clone();
-            trace.records.pop();
-            trace
-        });
-        let simpler_records = (0..self.records.len()).flat_map({
-            let this = this.clone();
-            move |at| {
-                let this = this.clone();
-                this.records[at].shrink().map(move |record| {
-                    let mut trace = this.clone();
-                    trace.records[at] = record;
-                    trace
-                })
-            }
-        });
         Box::new(
-            without_ops
-                .chain(without_faults)
-                .chain(fewer_records)
-                .chain(simpler_records)
-                .chain(self.oversize.then(|| Self {
-                    oversize: false,
-                    ..this.clone()
-                })),
+            (self.records.clone(), self.oversize, self.ops.clone())
+                .shrink()
+                .filter(|(records, ..)| !records.is_empty())
+                .map(|(records, oversize, ops)| Self {
+                    records,
+                    oversize,
+                    ops,
+                }),
         )
     }
 }

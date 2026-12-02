@@ -1,5 +1,6 @@
 use super::*;
 use std::future::ready;
+use tokio::sync::TryAcquireError;
 
 /// Test error carrying its classification. Display matches the per-file
 /// originals (`test error (Transient)`) so no assertion text changes.
@@ -10,6 +11,12 @@ pub struct TestError(pub ErrorCategory);
 impl ClassifyError for TestError {
     fn classify_error(&self) -> ErrorCategory {
         self.0
+    }
+}
+
+impl From<TryAcquireError> for TestError {
+    fn from(_: TryAcquireError) -> Self {
+        Self(ErrorCategory::Transient)
     }
 }
 

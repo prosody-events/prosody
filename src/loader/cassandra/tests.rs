@@ -1,7 +1,6 @@
 use super::CassandraTier;
 use super::row::MessageRow;
 use crate::Topic;
-use crate::cassandra::CassandraStore;
 use crate::codec::JsonCodec;
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
@@ -13,7 +12,7 @@ use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
 use crate::test_util::{
     ModelProperty, TEST_RUNTIME, integration_test_count, sampled_remote_context,
-    test_cassandra_config,
+    test_cassandra_store,
 };
 use bytes::Bytes;
 use chrono::DateTime;
@@ -22,7 +21,7 @@ use color_eyre::eyre::eyre;
 use quickcheck::QuickCheck;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -59,10 +58,12 @@ fn a_record_row_is_frozen() -> Result<()> {
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
         payload: Some(Bytes::from_static(br#"{"id":1}"#)),
-        awaited: Some(vec!["billing".to_owned(), "ledger".to_owned()]),
-        request_id: Some(Uuid::from_bytes([1; 16])),
-        request_peer: Some(Uuid::from_bytes([2; 16])),
-        request_deadline: Some(1_700_000_000_000_000),
+        request: Some((
+            vec!["billing".to_owned(), "ledger".to_owned()],
+            Uuid::from_bytes([1; 16]),
+            Uuid::from_bytes([2; 16]),
+            1_700_000_000_000_000,
+        )),
         span: Some(HashMap::from([
             (
                 "traceparent".to_owned(),
@@ -84,7 +85,7 @@ fn cassandra_tier_loads_match_the_oracle() {
         .quickcheck(ModelProperty(|trace: Trace| {
             TEST_RUNTIME.block_on(async {
                 let tier = CassandraTier::<JsonCodec>::new(
-                    store().await?,
+                    test_cassandra_store().await?.clone(),
                     Duration::from_hours(1),
                     trace.max_bytes(),
                 )
@@ -93,14 +94,4 @@ fn cassandra_tier_loads_match_the_oracle() {
                 run_trace(tier, topic, &trace).await
             })
         }));
-}
-
-/// One store for every case of the process.
-async fn store() -> Result<CassandraStore> {
-    static STORE: OnceLock<CassandraStore> = OnceLock::new();
-    if let Some(store) = STORE.get() {
-        return Ok(store.clone());
-    }
-    let store = CassandraStore::new(&test_cassandra_config()).await?;
-    Ok(STORE.get_or_init(|| store).clone())
 }

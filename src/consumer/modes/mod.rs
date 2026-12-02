@@ -50,7 +50,7 @@ where
         Handler: FallibleHandler<Payload = H::Payload> + SettlementHandler,
     >;
     fn request_subsystem(&self) -> Option<&SubsystemName>;
-    fn into_parts(self, handler: H) -> (Self::Provider, Option<SubsystemName>);
+    fn into_provider(self, handler: H) -> Self::Provider;
 }
 
 impl<H> ResponsePolicy<H> for NoResponses
@@ -63,8 +63,8 @@ where
         None
     }
 
-    fn into_parts(self, handler: H) -> (Self::Provider, Option<SubsystemName>) {
-        (FallibleCloneProvider::new(LeafHandler::new(handler)), None)
+    fn into_provider(self, handler: H) -> Self::Provider {
+        FallibleCloneProvider::new(LeafHandler::new(handler))
     }
 }
 
@@ -92,14 +92,8 @@ where
         Some(&self.subsystem)
     }
 
-    fn into_parts(self, handler: H) -> (Self::Provider, Option<SubsystemName>) {
-        let responder = Arc::new(Responder::new(
-            self.router.response(),
-            self.subsystem.clone(),
-        ));
-        (
-            FallibleCloneProvider::new(RespondHandler::new(LeafHandler::new(handler), responder)),
-            Some(self.subsystem),
-        )
+    fn into_provider(self, handler: H) -> Self::Provider {
+        let responder = Arc::new(Responder::new(self.router.response(), self.subsystem));
+        FallibleCloneProvider::new(RespondHandler::new(LeafHandler::new(handler), responder))
     }
 }

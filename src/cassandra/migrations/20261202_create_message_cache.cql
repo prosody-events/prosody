@@ -9,8 +9,10 @@
 --          A row holds the record's key, timestamp, and source system, the
 --          payload as the codec named in `format` encodes it, the producer's
 --          trace context, and the record's request for handler results. A
---          NULL payload marks an excise record. A NULL `awaited` list marks a
---          record without a request.
+--          NULL payload marks an excise record. A NULL `request` marks a
+--          record without a request. The request holds the awaited subsystem
+--          names, the request id, the peer id, and the deadline in Unix
+--          microseconds.
 --
 --          Every write carries a TTL, and Prosody issues no DELETE. The only
 --          tombstones come from TTL expiry, so a short gc_grace_seconds is
@@ -26,10 +28,7 @@ CREATE TABLE {{KEYSPACE}}.{{TABLE_MESSAGE_CACHE}} (
     source_system    text,
     format           text,
     payload          blob,
-    awaited          frozen<list<text>>,
-    request_id       uuid,
-    request_peer     uuid,
-    request_deadline bigint,
+    request          frozen<tuple<frozen<list<text>>, uuid, uuid, bigint>>,
     span             frozen<map<text, text>>,
     PRIMARY KEY ((topic, partition, offset), format)
 ) WITH compression = { 'class': 'ZstdCompressor' }

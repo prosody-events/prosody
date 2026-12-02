@@ -14,6 +14,7 @@ use crate::codec::Codec;
 use crate::consumer::decode::DecodedRecord;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::duration::CompactDuration;
+use educe::Educe;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,17 +36,15 @@ cassandra_queries! {
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
-            "SELECT key, timestamp, source_system, payload, awaited, request_id, \
-             request_peer, request_deadline, span FROM $keyspace.{} \
-             WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
+            "SELECT key, timestamp, source_system, payload, request, span \
+             FROM $keyspace.{} WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
             TABLE_MESSAGE_CACHE
         ),
         /// Writes one cached record with a TTL.
         insert: (
             "INSERT INTO $keyspace.{} (topic, partition, offset, key, timestamp, \
-             source_system, format, payload, awaited, request_id, request_peer, \
-             request_deadline, span) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             USING TTL ?",
+             source_system, format, payload, request, span) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_MESSAGE_CACHE
         ),
     }
@@ -54,24 +53,14 @@ cassandra_queries! {
 /// The durable tier of [`KafkaLoader`](crate::loader::KafkaLoader): a shared
 /// Cassandra table of cached records, encoded with codec `C`. It is public
 /// because the public `KafkaLoader` alias names it.
+#[derive(Educe)]
+#[educe(Clone(bound()))]
 pub struct CassandraTier<C> {
     store: CassandraStore,
     queries: Arc<MessageCacheQueries>,
     ttl: i32,
     max_bytes: usize,
     codec: PhantomData<fn() -> C>,
-}
-
-impl<C> Clone for CassandraTier<C> {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-            queries: Arc::clone(&self.queries),
-            ttl: self.ttl,
-            max_bytes: self.max_bytes,
-            codec: PhantomData,
-        }
-    }
 }
 
 impl<C: Codec> CassandraTier<C> {
@@ -116,10 +105,7 @@ impl<C: Codec> CassandraTier<C> {
                     &row.source_system,
                     C::FORMAT_ID,
                     &row.payload,
-                    &row.awaited,
-                    row.request_id,
-                    row.request_peer,
-                    row.request_deadline,
+                    &row.request,
                     &row.span,
                     self.ttl,
                 ),
@@ -191,8 +177,8 @@ pub enum CassandraTierError<E> {
     #[error("the cached payload does not decode: {0:#}")]
     Payload(#[source] E),
 
-    /// The cached request columns do not form a valid request.
-    #[error("the cached request columns do not form a valid request")]
+    /// The cached request does not form a valid request.
+    #[error("the cached request does not form a valid request")]
     Request,
 }
 

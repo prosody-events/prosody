@@ -162,19 +162,7 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
         offset: Offset,
         mode: PermitMode,
     ) -> Result<ConsumerRecord<P>, MemoryLoaderError> {
-        let semaphore = self.semaphore.clone();
-        let permit = match mode {
-            PermitMode::Wait => semaphore
-                .acquire_owned()
-                .await
-                .map_err(|_| MemoryLoaderError::Closed)?,
-            PermitMode::Available => {
-                semaphore.try_acquire_owned().map_err(|error| match error {
-                    TryAcquireError::Closed => MemoryLoaderError::Closed,
-                    TryAcquireError::NoPermits => MemoryLoaderError::CapacityExhausted,
-                })?
-            }
-        };
+        let permit = mode.acquire(&self.semaphore).await?;
         let record = self
             .messages
             .read()
@@ -239,6 +227,15 @@ pub enum MemoryLoaderError {
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
     CapacityExhausted,
+}
+
+impl From<TryAcquireError> for MemoryLoaderError {
+    fn from(error: TryAcquireError) -> Self {
+        match error {
+            TryAcquireError::Closed => Self::Closed,
+            TryAcquireError::NoPermits => Self::CapacityExhausted,
+        }
+    }
 }
 
 impl ClassifyError for MemoryLoaderError {

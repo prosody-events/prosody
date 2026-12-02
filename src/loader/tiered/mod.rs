@@ -24,6 +24,7 @@ use crate::error::{ClassifyError, ErrorCategory, log_at};
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
 use crate::{Offset, Partition, Topic};
+use educe::Educe;
 use quanta::Instant;
 use quick_cache::sync::Cache;
 use std::error::Error as StdError;
@@ -42,6 +43,10 @@ pub(crate) mod tests;
 pub(crate) type Coordinates = (Topic, Partition, Offset);
 
 /// A durable cache between the memory tier and the backstop.
+///
+/// The tier traits exist so the property tests run this loader over an
+/// in-memory tier and an oracle backstop. They stay two traits, because only
+/// the backstop owns the permit and the loader's error type.
 pub trait RecordTier<P>: Clone + Send + Sync + 'static {
     /// The tier's name in spans, logs, and metrics.
     const NAME: &'static str;
@@ -63,6 +68,7 @@ pub trait RecordTier<P>: Clone + Send + Sync + 'static {
 }
 
 /// The source of truth that a load reaches when no tier holds the record.
+/// See [`RecordTier`] for why these traits exist.
 pub trait Backstop: Clone + Send + Sync + 'static {
     /// The backstop's name in spans and metrics.
     const NAME: &'static str;
@@ -102,6 +108,8 @@ pub enum TierWrite {
 /// All clones share the memory tier, the permits, and the tiers' resources.
 /// The permits bound the loaded records that callers retain, whichever tier
 /// answered.
+#[derive(Educe)]
+#[educe(Clone(bound = "T: Clone"))]
 pub struct TieredLoader<T, B: Backstop> {
     memory: Arc<Cache<Coordinates, DecodedRecord<B::Payload>>>,
     tier: T,
@@ -109,19 +117,6 @@ pub struct TieredLoader<T, B: Backstop> {
     pub(in crate::loader) semaphore: Arc<Semaphore>,
     responder: Option<SubsystemName>,
     message_spans: SpanRelation,
-}
-
-impl<T: Clone, B: Backstop> Clone for TieredLoader<T, B> {
-    fn clone(&self) -> Self {
-        Self {
-            memory: Arc::clone(&self.memory),
-            tier: self.tier.clone(),
-            backstop: self.backstop.clone(),
-            semaphore: Arc::clone(&self.semaphore),
-            responder: self.responder.clone(),
-            message_spans: self.message_spans,
-        }
-    }
 }
 
 impl<T, B> TieredLoader<T, B>
@@ -162,14 +157,7 @@ where
         offset: Offset,
         mode: PermitMode,
     ) -> Result<ConsumerRecord<B::Payload>, B::Error> {
-        let permit = match mode {
-            // The semaphore never closes.
-            PermitMode::Wait => Arc::clone(&self.semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| TryAcquireError::Closed)?,
-            PermitMode::Available => Arc::clone(&self.semaphore).try_acquire_owned()?,
-        };
+        let permit = mode.acquire(&self.semaphore).await?;
 
         let started = Instant::now();
         let (tier, result) = self.read((topic, partition, offset), permit).await;
@@ -220,17 +208,11 @@ where
         &self,
         (topic, partition, offset): Coordinates,
     ) -> Option<DecodedRecord<B::Payload>> {
-        match self.tier.get((topic, partition, offset)).await {
-            Ok(Some(record)) => {
-                metrics::read(T::NAME, metrics::HIT);
-                Some(record)
-            }
-            Ok(None) => {
-                metrics::read(T::NAME, metrics::MISS);
-                None
-            }
-            Err(error) => {
-                metrics::read(T::NAME, metrics::FAILED);
+        self.tier
+            .get((topic, partition, offset))
+            .await
+            .unwrap_or_else(|error| {
+                metrics::operation("read", "failed");
                 log_at!(
                     level(&error),
                     topic = %topic,
@@ -242,16 +224,15 @@ where
                     B::NAME
                 );
                 None
-            }
-        }
+            })
     }
 
     /// Writes `record` to the durable tier. A failed write only logs, because a
     /// later load reads the backstop.
     async fn write_tier(&self, record: &DecodedRecord<B::Payload>) {
         let outcome = match self.tier.put(record).await {
-            Ok(TierWrite::Stored) => metrics::STORED,
-            Ok(TierWrite::Oversize) => metrics::OVERSIZE,
+            Ok(TierWrite::Stored) => "stored",
+            Ok(TierWrite::Oversize) => "oversize",
             Err(error) => {
                 let meta = record.meta();
                 log_at!(
@@ -264,10 +245,10 @@ where
                      reads {} instead.",
                     B::NAME
                 );
-                metrics::FAILED
+                "failed"
             }
         };
-        metrics::write(T::NAME, outcome);
+        metrics::operation("write", outcome);
     }
 }
 

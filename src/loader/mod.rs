@@ -35,6 +35,8 @@ use crate::otel::SpanRelation;
 use crate::{Offset, Partition, Topic, related_span};
 use std::error::Error as StdError;
 use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::Span;
 
 mod cassandra;
@@ -47,12 +49,30 @@ pub use kafka::{
     LoaderConfiguration,
 };
 pub use memory::{MemoryLoader, MemoryLoaderError};
-pub use tiered::TieredLoader;
 
 #[derive(Clone, Copy)]
 enum PermitMode {
     Wait,
     Available,
+}
+
+impl PermitMode {
+    /// Takes a permit of `semaphore`: waits for one, or fails when none is
+    /// free.
+    async fn acquire(
+        self,
+        semaphore: &Arc<Semaphore>,
+    ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        let semaphore = Arc::clone(semaphore);
+        match self {
+            // A loader's semaphore never closes.
+            Self::Wait => semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| TryAcquireError::Closed),
+            Self::Available => semaphore.try_acquire_owned(),
+        }
+    }
 }
 
 /// Loads messages by their exact offset coordinates.

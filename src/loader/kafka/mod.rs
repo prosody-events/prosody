@@ -55,6 +55,7 @@ use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
 use crate::{JsonCodec, Offset, Partition, Topic};
 use ahash::HashMap;
+use educe::Educe;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use parking_lot::Mutex;
 use rdkafka::config::ClientConfig;
@@ -154,16 +155,10 @@ pub type KafkaLoader<C = JsonCodec> = TieredLoader<CassandraTier<C>, KafkaFetche
 /// Uses a dedicated Kafka consumer with manual partition assignment to load
 /// specific messages without interfering with the primary consumer's group
 /// coordination. A background polling thread fulfills load requests.
+#[derive(Educe)]
+#[educe(Clone(bound()))]
 pub struct KafkaFetcher<C: Codec> {
     lifecycle: Arc<Mutex<Lifecycle<C>>>,
-}
-
-impl<C: Codec> Clone for KafkaFetcher<C> {
-    fn clone(&self) -> Self {
-        Self {
-            lifecycle: Arc::clone(&self.lifecycle),
-        }
-    }
 }
 
 impl<C: Codec> KafkaLoader<C> {

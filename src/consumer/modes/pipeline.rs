@@ -106,8 +106,8 @@ impl PipelineMiddlewareStack {
             .layer(message_defer_middleware)
             .layer(self.retry_middleware);
         let managers: Arc<Managers> = Arc::default();
-        let (inner_provider, requests) = response.into_parts(handler);
-        let provider = middleware.with_provider(inner_provider);
+        let requests = response.request_subsystem().cloned();
+        let provider = middleware.with_provider(response.into_provider(handler));
         let services = StartupServices {
             version,
             telemetry: &self.telemetry,
