@@ -344,17 +344,27 @@ fn every_lifecycle_ends_the_poll_thread() {
     QuickCheck::new().quickcheck(ModelProperty(property));
 }
 
-/// A cancelled load returns its permit within one poll pass. The poll thread
-/// does not wait for a heartbeat interval before the prune.
+/// A load that the poll thread admitted returns its permit within one pass
+/// after its cancel. The poll thread does not wait for a heartbeat interval
+/// before the prune.
+///
+/// The queue is FIFO. So when the cancelled second load returns its permit,
+/// the thread has admitted the first load, and only a prune can drop it.
 #[test]
 fn a_cancelled_load_returns_its_permit_at_the_next_pass() -> Result<()> {
-    let mut harness = Harness::start(1)?;
+    let mut harness = Harness::start(2)?;
     let load = Step::Load {
         from: 0,
         callers: 1,
     };
-    ensure!(harness.apply(load)?, "the load did not wait");
-    ensure!(harness.apply(Step::Cancel(0))?, "the cancel failed");
+    ensure!(harness.apply(load)?, "the first load did not wait");
+    ensure!(harness.apply(load)?, "the second load did not wait");
+    ensure!(harness.apply(Step::Cancel(1))?, "the second cancel failed");
+    ensure!(
+        harness.apply(Step::Prune)?,
+        "the thread did not take the second load"
+    );
+    ensure!(harness.apply(Step::Cancel(0))?, "the first cancel failed");
     ensure!(harness.apply(Step::Prune)?, "the permit did not return");
     ensure!(harness.finish()?, "the poll thread did not end");
     Ok(())
