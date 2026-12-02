@@ -221,11 +221,14 @@ pub struct ConsumerConfiguration {
     /// stalled. If message processing takes longer than this duration, the
     /// partition is considered stalled, and the liveness probe will report an
     /// unhealthy status.
+    ///
+    /// The minimum is 1 millisecond.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_STALL_THRESHOLD\", \
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(function = "validate_stall_threshold"))]
     pub stall_threshold: Duration,
 
     /// Timeout for partition shutdown.
@@ -414,6 +417,12 @@ impl ConsumerConfigurationBuilder {
 /// reports.
 fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
     validate_millis(*interval, MAX_INTERVAL)
+}
+
+/// Validates the stall threshold. Each heartbeat loop waits a fifth of it, so
+/// a shorter threshold makes those loops spin.
+fn validate_stall_threshold(threshold: &Duration) -> Result<(), ValidationError> {
+    validate_millis(*threshold, Duration::MAX)
 }
 
 /// Validates the fetch wait. With a zero wait, an idle consumer sends fetch

@@ -49,7 +49,7 @@ fn near_bound(max: Duration, anchor: u8, below: bool, exponent: u8) -> Duration 
     if below {
         bound.saturating_sub(offset)
     } else {
-        bound + offset
+        bound.saturating_add(offset)
     }
 }
 
@@ -84,24 +84,25 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
     Ok(config.validate().is_ok() == carried)
 }
 
-/// The validator accepts a millisecond setting exactly when librdkafka can
-/// carry it: at least one whole millisecond, and at most the setting's maximum.
-/// A shorter duration truncates to zero milliseconds, which has a special
-/// meaning.
+/// The validator accepts a millisecond setting exactly when it is at least one
+/// whole millisecond and at most the setting's maximum. For librdkafka, a
+/// shorter duration truncates to zero milliseconds, which has a special
+/// meaning. A shorter stall threshold makes each heartbeat loop spin.
 ///
 /// Falsify: move either bound in `validate_millis`, raise a maximum, or drop
 /// the validator of any setting.
 #[quickcheck]
-fn prop_millisecond_settings_accept_only_what_librdkafka_carries(
+fn prop_millisecond_settings_accept_only_their_range(
     anchor: u8,
     below: bool,
     exponent: u8,
 ) -> Result<bool> {
     let (day, wait_max) = (Duration::from_hours(24), Duration::from_secs(59));
-    let settings: [(Setter, Duration); 3] = [
+    let settings: [(Setter, Duration); 4] = [
         (ConsumerConfigurationBuilder::commit_interval, day),
         (ConsumerConfigurationBuilder::statistics_interval, day),
         (ConsumerConfigurationBuilder::fetch_wait, wait_max),
+        (ConsumerConfigurationBuilder::stall_threshold, Duration::MAX),
     ];
     for (set, max) in settings {
         let value = near_bound(max, anchor, below, exponent);
