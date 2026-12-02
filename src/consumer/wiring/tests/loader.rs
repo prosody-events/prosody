@@ -1,7 +1,8 @@
 //! What a consumer does with the Kafka loader that it owns.
 //!
 //! Each test keeps its own loader handle, so only an explicit stop can end the
-//! poll thread. The loader needs no broker to start and stop.
+//! poll thread. The loader needs no broker to start and stop. Each test stops
+//! its handle on every path after its checks.
 
 use super::{EventLog, consumer_config, start};
 use crate::JsonCodec;
@@ -26,17 +27,22 @@ async fn a_failed_build_stops_the_loader() -> Result<()> {
         message: "scripted build failure".to_owned(),
     };
 
-    let built = own_loader(Err(failure), loader).await;
+    let outcome: Result<()> = async {
+        let built = own_loader(Err(failure), loader).await;
 
-    ensure!(
-        matches!(built, Err(ConsumerError::MockCluster { .. })),
-        "the build failure did not reach the caller"
-    );
-    ensure!(
-        handle.has_stopped(),
-        "the failed build left the loader running"
-    );
-    Ok(())
+        ensure!(
+            matches!(built, Err(ConsumerError::MockCluster { .. })),
+            "the build failure did not reach the caller"
+        );
+        ensure!(
+            handle.has_stopped(),
+            "the failed build left the loader running"
+        );
+        Ok(())
+    }
+    .await;
+    handle.stop().await;
+    outcome
 }
 
 /// The teardown of a built consumer stops the loader that it owns.
@@ -47,13 +53,17 @@ async fn a_consumer_shutdown_stops_the_loader_that_it_owns() -> Result<()> {
     let loader = KafkaLoader::<JsonCodec>::for_consumer(&config, None, &heartbeats)?;
     let handle = loader.clone();
     let log: EventLog = Arc::new(Mutex::new(Vec::new()));
-    let consumer = start(&config, Arc::default(), heartbeats, log, IgnoreRequests).await?;
+    let outcome: Result<()> = async {
+        let consumer = start(&config, Arc::default(), heartbeats, log, IgnoreRequests).await?;
+        own_loader(Ok(consumer), loader).await?.shutdown().await;
 
-    own_loader(Ok(consumer), loader).await?.shutdown().await;
-
-    ensure!(
-        handle.has_stopped(),
-        "the consumer shutdown left the loader running"
-    );
-    Ok(())
+        ensure!(
+            handle.has_stopped(),
+            "the consumer shutdown left the loader running"
+        );
+        Ok(())
+    }
+    .await;
+    handle.stop().await;
+    outcome
 }

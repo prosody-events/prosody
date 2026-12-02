@@ -24,6 +24,7 @@ use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
 mod common;
+use common::client::with_client;
 
 #[derive(Clone)]
 struct MyHandler {
@@ -129,23 +130,28 @@ async fn quickstart() -> Result<()> {
     ))
     .await?;
 
-    client.subscribe(MyHandler { sender }).await?;
+    // Shut the client down on every path before the runtime drops.
+    let outcome = with_client(client, async |client| {
+        client.subscribe(MyHandler { sender }).await?;
 
-    client
-        .send(topic, "message-key", json!({"value": "Hello, Kafka!"}))
-        .await?;
+        client
+            .send(topic, "message-key", json!({"value": "Hello, Kafka!"}))
+            .await?;
 
-    // Hang-guard for the round-trip; sized generously so cluster slowness never
-    // trips it. Correctness is the `assert_eq!` on the key below, not the wait.
-    let message_key = timeout(Duration::from_mins(1), receiver.recv())
-        .await
-        .map_err(|_| eyre!("timed out waiting for message"))?
-        .ok_or_else(|| eyre!("channel closed before message arrived"))?;
+        // Hang-guard for the round-trip; sized generously so cluster slowness
+        // never trips it. Correctness is the `assert_eq!` on the key below,
+        // not the wait.
+        timeout(Duration::from_mins(1), receiver.recv())
+            .await
+            .map_err(|_| eyre!("timed out waiting for message"))?
+            .ok_or_else(|| eyre!("channel closed before message arrived"))
+    })
+    .await;
+
+    admin.delete_topic(&topic).await?;
+    let message_key = outcome?;
 
     assert_eq!(message_key, "message-key");
-
-    client.unsubscribe().await?;
-    admin.delete_topic(&topic).await?;
 
     Ok(())
 }

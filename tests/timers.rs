@@ -18,7 +18,7 @@ use prosody::producer::ProducerConfigurationBuilder;
 use prosody::telemetry::TelemetryEmitterConfiguration;
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec,
+    JsonCodec, Topic,
     consumer::ConsumerConfigurationBuilder,
     consumer::message::{ConsumerMessage, UncommittedMessage},
     consumer::middleware::{CloneProvider, FallibleHandler},
@@ -38,6 +38,7 @@ use tracing::info;
 use uuid::Uuid;
 
 mod common;
+use common::client::with_client;
 use common::handler::TestError;
 use common::kafka::ConsumerEnv;
 

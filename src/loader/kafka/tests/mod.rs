@@ -81,19 +81,32 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
         max_permits: 0,
         ..loader_config()
     };
-    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
-
-    let error = timeout(
-        Duration::from_millis(100),
-        loader.try_load_message(Topic::from("orders"), 0, 1),
-    )
+    with_loader(config, async |loader| {
+        let error = timeout(
+            Duration::from_millis(100),
+            loader.try_load_message(Topic::from("orders"), 0, 1),
+        )
+        .await
+        .map_err(|_| color_eyre::eyre::eyre!("non-waiting load waited for capacity"))?
+        .err()
+        .ok_or_else(|| color_eyre::eyre::eyre!("load must fail without capacity"))?;
+        assert!(matches!(error, KafkaLoaderError::CapacityExhausted));
+        assert_eq!(error.classify_error(), ErrorCategory::Transient);
+        Ok(())
+    })
     .await
-    .map_err(|_| color_eyre::eyre::eyre!("non-waiting load waited for capacity"))?
-    .err()
-    .ok_or_else(|| color_eyre::eyre::eyre!("load must fail without capacity"))?;
-    assert!(matches!(error, KafkaLoaderError::CapacityExhausted));
-    assert_eq!(error.classify_error(), ErrorCategory::Transient);
-    Ok(())
+}
+
+/// Builds a loader from `config` and runs `body` with it. Then it stops the
+/// loader on every path and returns the outcome of `body`.
+async fn with_loader<T>(
+    config: LoaderConfiguration,
+    body: impl AsyncFnOnce(&KafkaLoader<JsonCodec>) -> color_eyre::Result<T>,
+) -> color_eyre::Result<T> {
+    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+    let outcome = body(&loader).await;
+    loader.stop().await;
+    outcome
 }
 
 fn producer() -> color_eyre::Result<FutureProducer> {

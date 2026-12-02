@@ -233,6 +233,9 @@ struct Teardown<C: Codec> {
 ///
 /// The `C` type parameter is the [`Codec`] used to deserialize incoming
 /// payloads; the consumer's payload type is `C::Payload`.
+///
+/// Await [`shutdown`](Self::shutdown) before the Tokio runtime drops. A
+/// runtime drop does not stop the Kafka clients that the consumer owns.
 #[derive(Educe)]
 #[educe(Debug)]
 pub struct ProsodyConsumer<C: Codec = JsonCodec> {

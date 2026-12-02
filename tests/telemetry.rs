@@ -35,6 +35,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 mod common;
+use common::client::with_client;
 use common::handler::{FallibleTestHandler, TestError, TransientError};
 
 const BOOTSTRAP: &str = "localhost:9094";

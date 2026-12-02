@@ -12,6 +12,9 @@ use crate::subsystem::SubsystemName;
 /// snapshots supplied as dependencies. A producer or consumer can share those
 /// components. Every holder of the same dependencies shares one loader, so
 /// [`shutdown`](Self::shutdown) ends message loads for each of them.
+///
+/// Await `shutdown` before the Tokio runtime drops. A runtime drop does not
+/// stop the Kafka loader.
 pub struct StateReaderClient<C: Codec, B> {
     deps: StateReaderDependencies<C, B>,
 }
@@ -57,8 +60,6 @@ where
 
     /// Stops the shared message loader. See
     /// [`StateReaderDependencies::shutdown`].
-    ///
-    /// Await it before the Tokio runtime drops.
     pub async fn shutdown(&self) {
         self.deps.shutdown().await;
     }

@@ -6,6 +6,7 @@
 
 #![recursion_limit = "512"]
 
+use crate::common::client::with_client;
 use crate::common::handler::FallibleTestHandler;
 use crate::common::receive::collect_messages_with_timeout;
 use color_eyre::eyre::{Result, ensure};
@@ -234,23 +235,25 @@ async fn test_regex_topic_subscription() -> Result<()> {
 
     // Create and configure high-level client
     let client = create_high_level_client(regex_pattern, consumer_group).await?;
-    client
-        .subscribe(FallibleTestHandler { messages_tx })
-        .await?;
 
-    // Send test messages and get expected count
-    let expected_message_count = send_test_messages(&client, &topics).await?;
+    // Shut the client down before verification, also when a step fails.
+    let received_messages = with_client(client, async |client| {
+        client
+            .subscribe(FallibleTestHandler { messages_tx })
+            .await?;
 
-    // Collect messages with timeout
-    let received_messages = collect_messages_with_timeout(
-        &mut messages_rx,
-        expected_message_count,
-        MESSAGE_TIMEOUT_SECS,
-    )
+        // Send test messages and get expected count
+        let expected_message_count = send_test_messages(client, &topics).await?;
+
+        // Collect messages with timeout
+        collect_messages_with_timeout(
+            &mut messages_rx,
+            expected_message_count,
+            MESSAGE_TIMEOUT_SECS,
+        )
+        .await
+    })
     .await?;
-
-    // Cleanup consumer before verification
-    client.unsubscribe().await?;
 
     // Verify messages match expectations
     verify_messages(&received_messages, &topics)?;

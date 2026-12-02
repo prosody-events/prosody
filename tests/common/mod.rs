@@ -2,9 +2,8 @@
 //!
 //! This module owns the process-wide test settings — the pre-migrated keyspace,
 //! the shared runtime, the property-test iteration count — and the Cassandra
-//! configuration every test connects with. The Kafka fixtures, shared handlers,
-//! and channel helpers live in the child modules and are re-exported here, so
-//! callers reach everything as `common::<item>`.
+//! configuration every test connects with. The Kafka fixtures, the client
+//! lifecycle, shared handlers, and channel helpers live in the child modules.
 
 #![allow(
     dead_code,
@@ -12,9 +11,11 @@
               helper used by only some binaries is dead in the rest"
 )]
 
-// Reached as `common::handler::…`, `common::kafka::…`, `common::receive::…`.
+// Reached as `common::client::…`, `common::handler::…`, `common::kafka::…`,
+// `common::receive::…`.
 // The children are not re-exported here: each binary uses a different subset,
 // so a named or glob re-export warns as unused in the binaries that skip it.
+pub(crate) mod client;
 pub(crate) mod handler;
 pub(crate) mod kafka;
 pub(crate) mod receive;

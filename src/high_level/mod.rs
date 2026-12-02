@@ -57,6 +57,9 @@ type ClientStateReader<T, B, D> =
 mod tests;
 
 /// A combined client that manages both producer and consumer operations.
+///
+/// Await [`shutdown`](Self::shutdown) before the Tokio runtime drops. A
+/// runtime drop does not stop the Kafka clients that the client owns.
 #[derive(Educe)]
 #[educe(Debug)]
 pub struct HighLevelClient<T, B>

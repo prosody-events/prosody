@@ -58,7 +58,7 @@ const INTERLEAVED_PARTITION_COUNT: u16 = 16;
 
 /// Topics shared by all generated interleaving cases in this process.
 static INTERLEAVED_TOPICS: OnceLock<Vec<String>> = OnceLock::new();
-static INTERLEAVED_LOADER: OnceLock<Arc<KafkaLoader<JsonCodec>>> = OnceLock::new();
+static INTERLEAVED_LOADER: OnceLock<KafkaLoader<JsonCodec>> = OnceLock::new();
 static INTERLEAVED_PRODUCER: OnceLock<FutureProducer> = OnceLock::new();
 
 /// Replay `ops`, tracking unmatched Requests. Returns the pending map.
@@ -319,7 +319,7 @@ async fn run_interleaved_async(scenario: InterleavedScenario) -> color_eyre::Res
                 let topic: Topic = topics[t_idx];
                 let partition: Partition = p_idx as Partition;
                 let offset: Offset = offsets[t_idx][p_idx][o_idx];
-                let loader = Arc::clone(loader);
+                let loader = loader.clone();
                 let key = handles.insert(tokio::spawn(async move {
                     loader.load_message(topic, partition, offset).await
                 }));
@@ -447,41 +447,52 @@ fn prop_interleaved_requests() -> color_eyre::Result<()> {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(5);
-    let topic_names = TEST_RUNTIME.block_on(prepare_interleaved_topics())?;
-    if INTERLEAVED_TOPICS.set(topic_names.clone()).is_err() {
-        TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
+    let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+
+    let outcome = TEST_RUNTIME
+        .block_on(prepare_interleaved_topics())
+        .and_then(|topic_names| {
+            let outcome = check_interleavings(test_count, &topic_names, loader.clone());
+            let cleanup = TEST_RUNTIME.block_on(cleanup_topics(&topic_names));
+            match (outcome, cleanup) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(failure), Err(cleanup)) => Err(color_eyre::eyre::eyre!(
+                    "{failure:#}; cleanup failed: {cleanup:#}"
+                )),
+            }
+        });
+
+    // This property is the only user of the shared loader. It stops the loader
+    // after the last case.
+    TEST_RUNTIME.block_on(loader.stop());
+    outcome
+}
+
+/// Shares the topics, the loader, and a producer with each case. Then it runs
+/// the interleaving property.
+fn check_interleavings(
+    test_count: u64,
+    topic_names: &[String],
+    loader: KafkaLoader<JsonCodec>,
+) -> color_eyre::Result<()> {
+    if INTERLEAVED_TOPICS.set(topic_names.to_vec()).is_err() {
         color_eyre::eyre::bail!("the interleaving topics were already ready");
     }
-    let loader = {
-        let _runtime = TEST_RUNTIME.enter();
-        Arc::new(KafkaLoader::<JsonCodec>::new(
-            loader_config(),
-            &HeartbeatRegistry::test(),
-        )?)
-    };
     if INTERLEAVED_LOADER.set(loader).is_err() {
-        TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving loader was already ready");
     }
     if INTERLEAVED_PRODUCER.set(producer()?).is_err() {
-        TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving producer was already ready");
     }
 
-    let result = QuickCheck::new()
+    QuickCheck::new()
         .tests(test_count)
-        .quicktest(run_interleaved_scenario as fn(InterleavedScenario) -> TestResult);
-    let cleanup = TEST_RUNTIME.block_on(cleanup_topics(&topic_names));
-    match (result, cleanup) {
-        (Ok(_), Ok(())) => Ok(()),
-        (Err(failure), Ok(())) => Err(color_eyre::eyre::eyre!(
-            "the interleaving property failed: {failure:?}"
-        )),
-        (Ok(_), Err(cleanup)) => Err(cleanup),
-        (Err(failure), Err(cleanup)) => Err(color_eyre::eyre::eyre!(
-            "the interleaving property failed: {failure:?}; cleanup failed: {cleanup:#}"
-        )),
-    }
+        .quicktest(run_interleaved_scenario as fn(InterleavedScenario) -> TestResult)
+        .map_err(|failure| {
+            color_eyre::eyre::eyre!("the interleaving property failed: {failure:?}")
+        })?;
+    Ok(())
 }
 
 mod operations;

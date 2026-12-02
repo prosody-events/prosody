@@ -116,18 +116,21 @@ fn erased_reader_kinds_share_subsystem_validation() -> Result<()> {
 #[test]
 fn register_in_configured_state_binds() -> Result<()> {
     let client = create_test_client::<NoOpHandler>("register-configured", None)?;
-    let registered = TEST_RUNTIME.block_on(client.register(value_state::<JsonCodec>("cart")));
-    assert!(registered.is_ok(), "private registration must succeed");
+    with_client(client, async |client| {
+        let registered = client.register(value_state::<JsonCodec>("cart")).await;
+        assert!(registered.is_ok(), "private registration must succeed");
 
-    let published = TEST_RUNTIME
-        .block_on(client.register(value_state::<JsonCodec>("published").published(true)));
-    assert!(matches!(
-        published,
-        Err(HighLevelClientError::StateRegistration(
-            RegisterStateError::PublishedWithoutSubsystem { .. }
-        ))
-    ));
-    Ok(())
+        let published = client
+            .register(value_state::<JsonCodec>("published").published(true))
+            .await;
+        assert!(matches!(
+            published,
+            Err(HighLevelClientError::StateRegistration(
+                RegisterStateError::PublishedWithoutSubsystem { .. }
+            ))
+        ));
+        Ok(())
+    })
 }
 
 /// After `subscribe`, the registry is frozen: `register` returns
@@ -135,7 +138,7 @@ fn register_in_configured_state_binds() -> Result<()> {
 #[test]
 fn register_after_subscribe_is_rejected() -> Result<()> {
     let client = create_test_client::<NoOpHandler>("register-after-subscribe", None)?;
-    TEST_RUNTIME.block_on(async {
+    with_client(client, async |client| {
         client.subscribe(NoOpHandler).await?;
         let late = client.register(value_state::<JsonCodec>("late")).await;
         // Shut the consumer down *before* asserting: a failed assertion must
@@ -145,7 +148,7 @@ fn register_after_subscribe_is_rejected() -> Result<()> {
             matches!(late, Err(HighLevelClientError::AlreadySubscribed)),
             "register after subscribe must be AlreadySubscribed, got {late:?}"
         );
-        Result::<()>::Ok(())
+        Ok(())
     })
 }
 
@@ -156,7 +159,7 @@ fn register_after_subscribe_is_rejected() -> Result<()> {
 #[test]
 fn registrations_survive_resubscribe_cycle() -> Result<()> {
     let client = create_test_client::<NoOpHandler>("resubscribe-cycle", None)?;
-    TEST_RUNTIME.block_on(async {
+    with_client(client, async |client| {
         // Register, then run the full bidirectional cycle without
         // re-registering — a drained config would rebuild an empty registry,
         // but the intact config is moved back to `Configured` on unsubscribe.
@@ -173,7 +176,7 @@ fn registrations_survive_resubscribe_cycle() -> Result<()> {
             .await?;
         client.subscribe(NoOpHandler).await?;
         client.unsubscribe().await?;
-        Result::<()>::Ok(())
+        Ok(())
     })
 }
 
@@ -186,7 +189,7 @@ pub(super) fn subsystem(name: &str) -> Result<SubsystemName> {
 #[test]
 fn state_and_subscriptions_share_one_bundle() -> Result<()> {
     let client = create_test_client::<NoOpHandler>("share-one-bundle", None)?;
-    TEST_RUNTIME.block_on(async {
+    with_client(client, async |client| {
         let before = client
             .state(subsystem("carts")?, value_state::<JsonCodec>("cart"))
             .await?;
@@ -206,7 +209,7 @@ fn state_and_subscriptions_share_one_bundle() -> Result<()> {
 
         assert_eq!(running.deps_instance_id(), expected);
         assert_eq!(after.deps_instance_id(), expected);
-        Result::<()>::Ok(())
+        Ok(())
     })
 }
 
@@ -230,84 +233,76 @@ const GROUP: &str = "group-aaa";
 #[test]
 fn erased_reader_uses_payload_state_codec() -> Result<()> {
     let client = create_test_client::<BinaryHandler>("binary-state-reader", None)?;
-    TEST_RUNTIME.block_on(async {
+    with_client(client, async |client| {
         // Start the consumer so the retained bundle is the one it holds.
         client.subscribe(BinaryHandler).await?;
 
-        // Run the scenario in a block that returns Result, so shutdown below
-        // always runs, even if the scenario fails.
-        let outcome: Result<()> = async {
-            // The bundle the running consumer and the client's readers share.
-            let Some(deps) = client.retained_deps() else {
-                return Err(color_eyre::eyre::eyre!("reader dependencies are absent"));
-            };
-            let backend = deps.backend();
-            let cells = backend.cells();
-            let publications = backend.publications();
-            let identities = backend.identities();
+        // The bundle the running consumer and the client's readers share.
+        let Some(deps) = client.retained_deps() else {
+            return Err(color_eyre::eyre::eyre!("reader dependencies are absent"));
+        };
+        let backend = deps.backend();
+        let cells = backend.cells();
+        let publications = backend.publications();
+        let identities = backend.identities();
 
-            // Seed a committed `cart` value plus its published routing row and
-            // frozen identity into the shared stores — as the owning consumer
-            // would on a committed write.
-            let descriptor = value_state::<JsonBinaryCodec>("cart");
-            let sub = subsystem("carts")?;
-            let name = state_name("cart")?;
-            let orders = topic("orders");
-            let count = mock_count();
-            let key = Key::from("user-1");
-            let registry = registry_of(&descriptor, CollectionDef::new(None))?;
-            let state_key = source_state_key(orders, GROUP, &key, count)?;
-            publish_source(
-                (publications, identities),
-                &sub,
-                &name,
-                GROUP,
-                orders,
-                count,
-                &descriptor,
-            )
-            .await;
-            owner_commit(
-                cells,
-                &registry,
-                &state_key,
-                descriptor,
-                1,
-                |handle| async move {
-                    handle
-                        .set(BinaryPayload::new(
-                            br#"{"id":"state-cell","items":["apple"]}"#.to_vec(),
-                            None::<String>,
-                            None::<String>,
-                        ))
-                        .await
-                        .map_err(|e| eyre!("set: {e}"))?;
-                    Ok(())
-                },
-            )
-            .await?;
-
-            // A reader composed from the client reads the committed value from
-            // the shared cells.
-            let reader =
-                erased::value(&client, sub.to_string(), "cart", ErasedReadCache::Disabled).await?;
-            let observed = reader.get("user-1".to_owned()).await?;
-            let Some(observed) = observed else {
-                return Err(eyre!("erased reader observed no committed value"));
-            };
-            ensure!(
-                observed.event_id().is_none(),
-                "state decode added message metadata"
-            );
-            ensure!(
-                observed.bytes == br#"{"id":"state-cell","items":["apple"]}"#,
-                "state decode changed the stored bytes"
-            );
-            Ok(())
-        }
+        // Seed a committed `cart` value plus its published routing row and
+        // frozen identity into the shared stores — as the owning consumer
+        // would on a committed write.
+        let descriptor = value_state::<JsonBinaryCodec>("cart");
+        let sub = subsystem("carts")?;
+        let name = state_name("cart")?;
+        let orders = topic("orders");
+        let count = mock_count();
+        let key = Key::from("user-1");
+        let registry = registry_of(&descriptor, CollectionDef::new(None))?;
+        let state_key = source_state_key(orders, GROUP, &key, count)?;
+        publish_source(
+            (publications, identities),
+            &sub,
+            &name,
+            GROUP,
+            orders,
+            count,
+            &descriptor,
+        )
         .await;
+        owner_commit(
+            cells,
+            &registry,
+            &state_key,
+            descriptor,
+            1,
+            |handle| async move {
+                handle
+                    .set(BinaryPayload::new(
+                        br#"{"id":"state-cell","items":["apple"]}"#.to_vec(),
+                        None::<String>,
+                        None::<String>,
+                    ))
+                    .await
+                    .map_err(|e| eyre!("set: {e}"))?;
+                Ok(())
+            },
+        )
+        .await?;
 
-        client.shutdown().await?;
-        outcome
+        // A reader composed from the client reads the committed value from
+        // the shared cells.
+        let reader =
+            erased::value(client, sub.to_string(), "cart", ErasedReadCache::Disabled).await?;
+        let observed = reader.get("user-1".to_owned()).await?;
+        let Some(observed) = observed else {
+            return Err(eyre!("erased reader observed no committed value"));
+        };
+        ensure!(
+            observed.event_id().is_none(),
+            "state decode added message metadata"
+        );
+        ensure!(
+            observed.bytes == br#"{"id":"state-cell","items":["apple"]}"#,
+            "state decode changed the stored bytes"
+        );
+        Ok(())
     })
 }

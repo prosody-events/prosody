@@ -106,6 +106,12 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
         .group_id(Uuid::new_v4().to_string())
         .subscribed_topics(&[topic.to_string()])
         .build()?;
+    let producer_config = ProducerConfiguration::builder()
+        .bootstrap_servers(bootstrap.clone())
+        .source_system("test-partitioner")
+        .build()?;
+    let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
+
     let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
         &consumer_config,
         &common::create_cassandra_trigger_store_config(),
@@ -115,17 +121,11 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
     )
     .await?;
 
-    // Single consumer owns all partitions; wait before producing so no record
-    // is missed by an unassigned partition.
-    common::kafka::wait_for_assignment(&consumer, u32::from(PRIME_PARTITIONS)).await?;
-
-    let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
-        .source_system("test-partitioner")
-        .build()?;
-    let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
-
     let outcome: Result<()> = async {
+        // Single consumer owns all partitions; wait before producing so no
+        // record is missed by an unassigned partition.
+        common::kafka::wait_for_assignment(&consumer, u32::from(PRIME_PARTITIONS)).await?;
+
         let n = usize::try_from(common::integration_test_count())?;
         let mut expected: HashMap<String, Partition> = HashMap::with_capacity(n);
         for _ in 0..n {

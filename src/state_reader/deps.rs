@@ -39,6 +39,9 @@ fn next_instance_id() -> u64 {
 }
 
 /// One backend family, cache, and heartbeat registry shared by every reader.
+///
+/// Await [`shutdown`](Self::shutdown) before the Tokio runtime drops. A
+/// runtime drop does not stop the Kafka loader.
 pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
     backend: Arc<B>,
     codec: PhantomData<fn() -> C>,

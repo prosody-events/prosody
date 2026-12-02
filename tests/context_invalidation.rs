@@ -114,26 +114,29 @@ async fn test_context_invalidation_prevents_cloned_usage() -> Result<()> {
     })
     .await?;
 
-    // Send a test message
-    let test_payload = json!({ "test": "context_invalidation" });
-    env.send_message("test-key", test_payload).await?;
+    let received: Result<_> = async {
+        // Send a test message
+        let test_payload = json!({ "test": "context_invalidation" });
+        env.send_message("test-key", test_payload).await?;
 
-    info!("Sent test message, waiting for cloned context...");
+        info!("Sent test message, waiting for cloned context...");
 
-    // Wait for the handler to send us the cloned context
-    let cloned_context = context_rx
-        .recv()
-        .await
-        .ok_or_else(|| eyre!("Handler did not send cloned context"))?;
-
-    info!("Received cloned context, handler should have completed and invalidated context");
+        // Wait for the handler to send us the cloned context
+        context_rx
+            .recv()
+            .await
+            .ok_or_else(|| eyre!("Handler did not send cloned context"))
+    }
+    .await;
 
     // Join the partition task before probing: `env.shutdown()` drives the
     // consumer down and joins its task, so the hoisted `invalidate()` at the
-    // end of the message arm has provably run. This also satisfies the rdkafka
-    // teardown rule (shut down before propagating any failure); no early `?`
-    // sits between the message send and here.
+    // end of the message arm has provably run. The shutdown also runs before
+    // a failure above propagates.
     env.shutdown().await;
+    let cloned_context = received?;
+
+    info!("Received cloned context, handler should have completed and invalidated context");
 
     // Now try to use the cloned context - this should fail with InvalidContext
     let future_time = CompactDateTime::now()?.add_duration(CompactDuration::new(60))?;

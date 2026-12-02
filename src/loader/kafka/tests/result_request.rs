@@ -5,8 +5,8 @@
 //! whole of "the result request round-trips message defer".
 
 use super::{
-    HeartbeatRegistry, JsonCodec, KafkaLoader, LoaderConfiguration, Offset, Topic, loader_config,
-    producer, with_topic,
+    JsonCodec, KafkaLoader, LoaderConfiguration, Offset, Topic, loader_config, producer,
+    with_loader, with_topic,
 };
 use crate::consumer::decode::DecodedRecord;
 use crate::peer::response::RequestId;
@@ -86,34 +86,35 @@ async fn a_reloaded_record_carries_its_result_request() -> color_eyre::Result<()
             responder: Some(SubsystemName::try_new(RESPONDER)?),
             ..loader_config()
         };
-        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
         let topic = Topic::from(topic_name);
-
-        assert_eq!(
-            load(&loader, topic, requested_offset).await?,
-            Some(ResultRequest::new(
-                id,
-                peer,
-                RequestDeadline::from_unix_micros(1_700_000_000_000_000),
-            )),
-            "the reloaded record lost the destination its headers named"
-        );
-        // The negative control: without it, a loader that reported the same request
-        // for every record would satisfy the assertion above.
-        assert_eq!(
-            load(&loader, topic, plain_offset).await?,
-            None,
-            "a record that asked for no response must carry no destination"
-        );
-        // Asking for a response badly costs the request its destination, never
-        // the record its reload: a decode that discarded it would fail this
-        // load.
-        assert_eq!(
-            load(&loader, topic, malformed_offset).await?,
-            None,
-            "a record with unusable response headers must still reload"
-        );
-        Ok(())
+        with_loader(config, async |loader| {
+            assert_eq!(
+                load(loader, topic, requested_offset).await?,
+                Some(ResultRequest::new(
+                    id,
+                    peer,
+                    RequestDeadline::from_unix_micros(1_700_000_000_000_000),
+                )),
+                "the reloaded record lost the destination its headers named"
+            );
+            // The negative control: without it, a loader that reported the same request
+            // for every record would satisfy the assertion above.
+            assert_eq!(
+                load(loader, topic, plain_offset).await?,
+                None,
+                "a record that asked for no response must carry no destination"
+            );
+            // Asking for a response badly costs the request its destination, never
+            // the record its reload: a decode that discarded it would fail this
+            // load.
+            assert_eq!(
+                load(loader, topic, malformed_offset).await?,
+                None,
+                "a record with unusable response headers must still reload"
+            );
+            Ok(())
+        })
+        .await
     })
     .await
 }
