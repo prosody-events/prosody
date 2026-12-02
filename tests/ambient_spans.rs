@@ -30,7 +30,6 @@ use tracing::subscriber::set_global_default;
 use uuid::Uuid;
 
 mod common;
-use common::client::with_client;
 
 /// Reports whether the handler's ambient span is exactly the event's span.
 #[derive(Clone)]
@@ -153,14 +152,14 @@ async fn handlers_run_inside_their_event_spans() -> Result<()> {
     ))
     .await?;
 
-    // Collect all reports before asserting: the client must shut down before
-    // a failure propagates, or lingering rdkafka threads hang the test.
-    let outcome = with_client(client, async |client| {
-        let fire_at = CompactDateTime::now()?.add_duration(CompactDuration::new(2))?;
-        client.subscribe(AmbientProbe { sender, fire_at }).await?;
-        client.send(topic, "ambient-key", json!({})).await?;
+    let fire_at = CompactDateTime::now()?.add_duration(CompactDuration::new(2))?;
+    client.subscribe(AmbientProbe { sender, fire_at }).await?;
+    client.send(topic, "ambient-key", json!({})).await?;
 
-        let mut reports = Vec::with_capacity(3);
+    // Collect all reports before asserting: the consumer must be shut down
+    // before a failure propagates, or lingering rdkafka threads hang the test.
+    let mut reports = Vec::with_capacity(3);
+    let outcome: Result<()> = async {
         while reports.len() < 3 {
             // Hang-guard only; correctness is the per-site assert below.
             let report = timeout(Duration::from_mins(1), receiver.recv())
@@ -169,13 +168,13 @@ async fn handlers_run_inside_their_event_spans() -> Result<()> {
                 .ok_or_else(|| eyre!("probe channel closed early"))?;
             reports.push(report);
         }
-        Ok(reports)
-    })
+        Ok(())
+    }
     .await;
 
-    let deleted = admin.delete_topic(&topic).await;
-    let reports = outcome?;
-    deleted?;
+    client.unsubscribe().await?;
+    admin.delete_topic(&topic).await?;
+    outcome?;
 
     for (site, ok) in reports {
         assert!(ok, "{site} must succeed inside its event span");

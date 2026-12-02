@@ -18,7 +18,7 @@ use prosody::producer::ProducerConfigurationBuilder;
 use prosody::telemetry::TelemetryEmitterConfiguration;
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec, Topic,
+    JsonCodec,
     consumer::ConsumerConfigurationBuilder,
     consumer::message::{ConsumerMessage, UncommittedMessage},
     consumer::middleware::{CloneProvider, FallibleHandler},
@@ -33,12 +33,11 @@ use serde_json::{Value, json};
 use std::future::{Future, ready};
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 use tracing::info;
 use uuid::Uuid;
 
 mod common;
-use common::client::run_scenario;
 use common::handler::TestError;
 use common::kafka::ConsumerEnv;
 

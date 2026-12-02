@@ -1,26 +1,20 @@
 use super::*;
 
-/// Runs `test_fn` against a fresh environment. One test timeout bounds the
-/// environment construction and `test_fn`.
-///
-/// The environment shuts down on every path, also when `test_fn` fails or
-/// times out.
-async fn run_test<F>(test_name: &str, test_fn: F) -> Result<()>
+async fn run_test<F, Fut>(test_name: &str, test_fn: F) -> Result<()>
 where
-    F: AsyncFnOnce(&mut TestEnvironment) -> Result<()>,
+    F: FnOnce(TestEnvironment) -> Fut,
+    Fut: Future<Output = Result<()>>,
 {
     init_test_logging();
 
-    let expired = || eyre!("Test '{test_name}' timed out after {TIMER_TEST_TIMEOUT:?}");
-    let end = Instant::now() + TIMER_TEST_TIMEOUT;
-    let mut env = timeout_at(end, TestEnvironment::new(test_name))
-        .await
-        .map_err(|_| expired())??;
-    let outcome = timeout_at(end, test_fn(&mut env))
-        .await
-        .unwrap_or_else(|_| Err(expired()));
-    env.cleanup().await;
-    outcome
+    let result = timeout(TIMER_TEST_TIMEOUT, async {
+        let env = TestEnvironment::new(test_name).await?;
+
+        test_fn(env).await
+    })
+    .await;
+
+    result.map_err(|_| eyre!("Test '{test_name}' timed out after {TIMER_TEST_TIMEOUT:?}"))?
 }
 
 /// Build a `HighLevelClient` for the inline-replacement test — the one test
@@ -68,7 +62,7 @@ async fn build_inline_replacement_client(
 /// Tests basic timer scheduling and triggering functionality.
 #[tokio::test]
 async fn test_timer_scheduling_and_triggering() -> Result<()> {
-    run_test("timer-test", async |env| {
+    run_test("timer-test", |mut env| async move {
         let key = "test-key";
         let delay_secs = 1u32;
         let schedule_message = json!({
@@ -87,6 +81,8 @@ async fn test_timer_scheduling_and_triggering() -> Result<()> {
         let timer_event = env.expect_timer().await?;
         TestEnvironment::verify_timer_event(&timer_event, key)?;
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -95,7 +91,7 @@ async fn test_timer_scheduling_and_triggering() -> Result<()> {
 /// Tests edge case: scheduling multiple timers for the same key.
 #[tokio::test]
 async fn test_same_key_multiple_timers() -> Result<()> {
-    run_test("timer-same-key-test", async |env| {
+    run_test("timer-same-key-test", |mut env| async move {
         let key = "same-key";
         let delays = vec![1u32, 2u32, 3u32];
 
@@ -122,6 +118,8 @@ async fn test_same_key_multiple_timers() -> Result<()> {
         // Verify timers triggered in chronological order
         TestEnvironment::verify_timer_order(&received_timers)?;
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -130,7 +128,7 @@ async fn test_same_key_multiple_timers() -> Result<()> {
 /// Tests immediate timer scheduling (1 second delay).
 #[tokio::test]
 async fn test_immediate_timer() -> Result<()> {
-    run_test("timer-immediate-test", async |env| {
+    run_test("timer-immediate-test", |mut env| async move {
         let key = "immediate-key";
         let delay_secs = 1u32;
 
@@ -155,6 +153,8 @@ async fn test_immediate_timer() -> Result<()> {
             elapsed
         );
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -162,7 +162,7 @@ async fn test_immediate_timer() -> Result<()> {
 
 #[tokio::test]
 async fn test_timer_scheduled_time_accuracy() -> Result<()> {
-    run_test("timer-accuracy-test", async |env| {
+    run_test("timer-accuracy-test", |mut env| async move {
         let key = "accuracy-key";
 
         // Calculate a specific target time (2 seconds from now)
@@ -218,6 +218,8 @@ async fn test_timer_scheduled_time_accuracy() -> Result<()> {
             expected_time, timer_event.time
         );
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -226,7 +228,7 @@ async fn test_timer_scheduled_time_accuracy() -> Result<()> {
 /// Tests timer cancellation functionality.
 #[tokio::test]
 async fn test_timer_cancellation() -> Result<()> {
-    run_test("timer-cancellation-test", async |env| {
+    run_test("timer-cancellation-test", |mut env| async move {
         let key = "cancellation-key";
         let delay_secs = 3u32;
 
@@ -258,6 +260,8 @@ async fn test_timer_cancellation() -> Result<()> {
         // Verify no timer fires (wait longer than the original delay)
         env.expect_no_timer(delay_secs + 2).await?;
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -266,7 +270,7 @@ async fn test_timer_cancellation() -> Result<()> {
 /// Tests multiple timers with different keys and timing.
 #[tokio::test]
 async fn test_multiple_timers() -> Result<()> {
-    run_test("timer-multiple-test", async |env| {
+    run_test("timer-multiple-test", |mut env| async move {
         // Schedule multiple timers with staggered delays
         let timers_data = vec![("key1", 1u32), ("key2", 2u32), ("key3", 3u32)];
 
@@ -300,6 +304,8 @@ async fn test_multiple_timers() -> Result<()> {
             );
         }
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -308,7 +314,7 @@ async fn test_multiple_timers() -> Result<()> {
 /// Tests timer behavior for different keys.
 #[tokio::test]
 async fn test_timer_different_keys() -> Result<()> {
-    run_test("timer-keys-test", async |env| {
+    run_test("timer-keys-test", |mut env| async move {
         // Schedule timers for different keys
         let timers = vec!["key-a", "key-b"];
         let delay_secs = 2u32;
@@ -334,6 +340,8 @@ async fn test_timer_different_keys() -> Result<()> {
         let expected_keys: HashSet<String> = timers.iter().map(|k| (*k).to_owned()).collect();
         TestEnvironment::verify_timer_keys(&received_timers, &expected_keys)?;
 
+        // Clean up
+        env.cleanup().await;
         Ok(())
     })
     .await
@@ -344,69 +352,66 @@ async fn test_timer_different_keys() -> Result<()> {
 /// exactly one timer firing at the replacement time.
 #[tokio::test(flavor = "multi_thread")]
 async fn inline_replacement_fires_once_at_replacement_time() -> Result<()> {
-    init_test_logging();
+    timeout(TIMER_TEST_TIMEOUT, async {
+        init_test_logging();
 
-    let (source, admin) = common::kafka::create_topic_with_partitions(1).await?;
-    let (telemetry_topic, _) = common::kafka::create_topic_with_partitions(1).await?;
-    let source_topic = source.to_string();
+        let (source, admin) = common::kafka::create_topic_with_partitions(1).await?;
+        let (telemetry_topic, _) = common::kafka::create_topic_with_partitions(1).await?;
+        let source_topic = source.to_string();
 
-    let setup = build_inline_replacement_client(&source_topic, telemetry_topic.as_ref());
-    let topics = [source_topic.as_str(), telemetry_topic.as_ref()];
-    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
-        inline_replacement_scenario(client, source).await
-    });
-    Box::pin(scenario).await
-}
+        let client: CassandraHighLevelClient<InlineReplacementHandler> =
+            build_inline_replacement_client(&source_topic, telemetry_topic.as_ref()).await?;
 
-/// Schedules a timer, replaces it, and checks that only the replacement fires.
-async fn inline_replacement_scenario(
-    client: &CassandraHighLevelClient<InlineReplacementHandler>,
-    source: Topic,
-) -> Result<()> {
-    let (messages, mut msg_rx) = channel(16);
-    let (replacement_time, mut replacement_time_rx) = channel(16);
-    let (timer_fired, mut timer_rx) = channel(16);
-    client
-        .subscribe(InlineReplacementHandler {
-            messages,
-            replacement_time,
-            timer_fired,
-        })
-        .await?;
+        let (messages, mut msg_rx) = channel(16);
+        let (replacement_time, mut replacement_time_rx) = channel(16);
+        let (timer_fired, mut timer_rx) = channel(16);
+        client
+            .subscribe(InlineReplacementHandler {
+                messages,
+                replacement_time,
+                timer_fired,
+            })
+            .await?;
 
-    // Step 1: schedule at t+3s
-    client
-        .send(source, "replace-key", json!({"step": 1_i32}))
-        .await?;
-    let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
+        // Step 1: schedule at t+3s
+        client
+            .send(source, "replace-key", json!({"step": 1_i32}))
+            .await?;
+        let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
-    // Step 2: clear_and_schedule at t+5s (replaces the original)
-    client
-        .send(source, "replace-key", json!({"step": 2_i32}))
-        .await?;
-    let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
+        // Step 2: clear_and_schedule at t+5s (replaces the original)
+        client
+            .send(source, "replace-key", json!({"step": 2_i32}))
+            .await?;
+        let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
-    // Capture the replacement time the handler recorded
-    let replacement_time = timeout(RECEIVE_TIMEOUT, replacement_time_rx.recv())
-        .await
-        .map_err(|_| eyre!("timeout waiting for replacement time"))?
-        .ok_or_else(|| eyre!("replacement_time channel closed"))?;
+        // Capture the replacement time the handler recorded
+        let replacement_time = timeout(RECEIVE_TIMEOUT, replacement_time_rx.recv())
+            .await
+            .map_err(|_| eyre!("timeout waiting for replacement time"))?
+            .ok_or_else(|| eyre!("replacement_time channel closed"))?;
 
-    // Wait for the timer to fire (should be ~5s from step 2)
-    let trigger_time = timeout(RECEIVE_TIMEOUT, timer_rx.recv())
-        .await
-        .map_err(|_| eyre!("timeout waiting for on_timer — timer never fired"))?
-        .ok_or_else(|| eyre!("timer_fired channel closed"))?;
+        // Wait for the timer to fire (should be ~5s from step 2)
+        let trigger_time = timeout(RECEIVE_TIMEOUT, timer_rx.recv())
+            .await
+            .map_err(|_| eyre!("timeout waiting for on_timer — timer never fired"))?
+            .ok_or_else(|| eyre!("timer_fired channel closed"))?;
 
-    // The timer must fire at the replacement time, not the original
-    ensure!(
-        trigger_time == replacement_time,
-        "timer fired at {trigger_time:?} but expected replacement time {replacement_time:?}"
-    );
+        // The timer must fire at the replacement time, not the original
+        ensure!(
+            trigger_time == replacement_time,
+            "timer fired at {trigger_time:?} but expected replacement time {replacement_time:?}"
+        );
 
-    // Verify no second timer fires (the original t+3s was replaced)
-    let second = timeout(Duration::from_secs(5), timer_rx.recv()).await;
-    ensure!(second.is_err(), "expected no second timer but received one");
+        // Verify no second timer fires (the original t+3s was replaced)
+        let second = timeout(Duration::from_secs(5), timer_rx.recv()).await;
+        ensure!(second.is_err(), "expected no second timer but received one");
 
-    Ok(())
+        client.unsubscribe().await?;
+        admin.delete_topic(&source).await?;
+        admin.delete_topic(&telemetry_topic).await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| eyre!("test timed out after {TIMER_TEST_TIMEOUT:?}"))?
 }

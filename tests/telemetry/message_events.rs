@@ -2,14 +2,14 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn message_lifecycle_events_on_kafka() -> Result<()> {
-    init_test_logging();
+    timeout(TEST_TIMEOUT, async {
+        init_test_logging();
 
-    let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
-    let source: Topic = source_topic.as_str().into();
+        let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
+        let source: Topic = source_topic.as_str().into();
 
-    let setup = build_client(&source_topic, &telemetry_topic, true);
-    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
-    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
+        let client = build_client(&source_topic, &telemetry_topic, true).await?;
+
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -31,21 +31,25 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
         )
         .await?;
         assert_message_two_event_invariant(&events, true)?;
+
+        client.unsubscribe().await?;
+        admin.delete_topic(&source_topic).await?;
+        admin.delete_topic(&telemetry_topic).await?;
         Ok(())
-    });
-    Box::pin(scenario).await
+    })
+    .await
+    .map_err(|_| eyre!("test timed out after {TEST_TIMEOUT:?}"))?
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_message_sent_on_kafka() -> Result<()> {
-    init_test_logging();
+    timeout(TEST_TIMEOUT, async {
+        init_test_logging();
 
-    let (admin, telemetry_topic, dest_topic) = create_telemetry_topics().await?;
-    let dest: Topic = dest_topic.as_str().into();
+        let (admin, telemetry_topic, dest_topic) = create_telemetry_topics().await?;
+        let dest: Topic = dest_topic.as_str().into();
 
-    let setup = build_client(&dest_topic, &telemetry_topic, true);
-    let topics = [dest_topic.as_str(), telemetry_topic.as_str()];
-    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
+        let client = build_client(&dest_topic, &telemetry_topic, true).await?;
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client.send(dest, "sent-key", json!({"v": 1_i32})).await?;
@@ -57,21 +61,16 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
         )
         .await?;
 
-        ensure!(
-            sent.get("type").and_then(Value::as_str) == Some("prosody.message.sent"),
-            "sent: type mismatch: got {:?}",
-            sent.get("type").and_then(Value::as_str)
+        assert_eq!(
+            sent.get("type").and_then(Value::as_str),
+            Some("prosody.message.sent")
         );
-        ensure!(
-            sent.get("key").and_then(Value::as_str) == Some("sent-key"),
-            "sent: key mismatch: got {:?}",
-            sent.get("key").and_then(Value::as_str)
-        );
-        ensure!(
+        assert_eq!(sent.get("key").and_then(Value::as_str), Some("sent-key"));
+        assert!(
             sent.get("offset").and_then(Value::as_i64).is_some(),
             "sent event should have offset"
         );
-        ensure!(
+        assert!(
             sent.get("source").and_then(Value::as_str).is_some(),
             "sent event should have source"
         );
@@ -100,21 +99,25 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
                 .is_some_and(|s| !s.is_empty()),
             "sent: hostname should be non-empty"
         );
+
+        admin.delete_topic(&dest_topic).await?;
+        admin.delete_topic(&telemetry_topic).await?;
         Ok(())
-    });
-    Box::pin(scenario).await
+    })
+    .await
+    .map_err(|_| eyre!("test timed out after {TEST_TIMEOUT:?}"))?
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn emitter_disabled_no_events() -> Result<()> {
-    init_test_logging();
+    timeout(TEST_TIMEOUT, async {
+        init_test_logging();
 
-    let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
-    let source: Topic = source_topic.as_str().into();
+        let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
+        let source: Topic = source_topic.as_str().into();
 
-    let setup = build_client(&source_topic, &telemetry_topic, false);
-    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
-    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
+        let client = build_client(&source_topic, &telemetry_topic, false).await?;
+
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -130,21 +133,26 @@ async fn emitter_disabled_no_events() -> Result<()> {
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         assert_no_telemetry_events(&telemetry_consumer, Duration::from_secs(5)).await?;
+
+        client.unsubscribe().await?;
+        admin.delete_topic(&source_topic).await?;
+        admin.delete_topic(&telemetry_topic).await?;
         Ok(())
-    });
-    Box::pin(scenario).await
+    })
+    .await
+    .map_err(|_| eyre!("test timed out after {TEST_TIMEOUT:?}"))?
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn json_payload_contract_validation() -> Result<()> {
-    init_test_logging();
+    timeout(TEST_TIMEOUT, async {
+        init_test_logging();
 
-    let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
-    let source: Topic = source_topic.as_str().into();
+        let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
+        let source: Topic = source_topic.as_str().into();
 
-    let setup = build_client(&source_topic, &telemetry_topic, true);
-    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
-    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
+        let client = build_client(&source_topic, &telemetry_topic, true).await?;
+
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -167,10 +175,10 @@ async fn json_payload_contract_validation() -> Result<()> {
         .await?;
 
         // type
-        ensure!(
-            event.get("type").and_then(Value::as_str) == Some("prosody.message.dispatched"),
-            "type field mismatch: got {:?}",
-            event.get("type").and_then(Value::as_str)
+        assert_eq!(
+            event.get("type").and_then(Value::as_str),
+            Some("prosody.message.dispatched"),
+            "type field mismatch"
         );
 
         // eventTime (RFC 3339)
@@ -202,10 +210,10 @@ async fn json_payload_contract_validation() -> Result<()> {
         );
 
         // key
-        ensure!(
-            event.get("key").and_then(Value::as_str) == Some("contract-key"),
-            "key field mismatch: got {:?}",
-            event.get("key").and_then(Value::as_str)
+        assert_eq!(
+            event.get("key").and_then(Value::as_str),
+            Some("contract-key"),
+            "key field mismatch"
         );
 
         // source (non-empty string)
@@ -250,8 +258,13 @@ async fn json_payload_contract_validation() -> Result<()> {
         )
         .await?;
         assert_succeeded_contract(&succeeded, "contract-key")?;
+
+        client.unsubscribe().await?;
+        admin.delete_topic(&source_topic).await?;
+        admin.delete_topic(&telemetry_topic).await?;
         Ok(())
-    });
-    Box::pin(scenario).await
+    })
+    .await
+    .map_err(|_| eyre!("test timed out after {TEST_TIMEOUT:?}"))?
 }
 mod timer_events;

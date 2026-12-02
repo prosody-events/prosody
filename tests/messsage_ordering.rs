@@ -206,27 +206,12 @@ async fn run_test(input: TestInput) -> Result<()> {
         &messages_tx,
         &shutdown_rx,
     );
-    spawn_message_verifier(
-        &mut tasks,
-        messages_rx,
-        shutdown_tx.clone(),
-        input.messages,
-        run_id,
-    );
-    // The verifier ends when every consumer drops its sender.
-    drop(messages_tx);
+    spawn_message_verifier(&mut tasks, messages_rx, shutdown_tx, input.messages, run_id);
 
-    // Join every task, so that each consumer shuts down before the runtime
-    // drops. A failed task stops the consumers, and the first error returns.
-    let mut outcome = Ok(());
-    while let Some(joined) = tasks.join_next().await {
-        let result = joined.map_err(Into::into).and_then(|result| result);
-        if result.is_err() {
-            shutdown_tx.send_replace(true);
-        }
-        outcome = outcome.and(result);
+    // Wait for all tasks to complete
+    while let Some(result) = tasks.join_next().await {
+        result??;
     }
-    outcome?;
 
     info!("test passed");
 
@@ -365,14 +350,8 @@ fn spawn_consumers(
                 Telemetry::new(),
             )
             .await?;
-            // Wait for the shutdown signal, then shut the consumer down on
-            // every path.
-            let signal = shutdown_rx
-                .wait_for(|is_shutdown| *is_shutdown)
-                .await
-                .map(drop);
-            consumer.shutdown().await;
-            signal?;
+            shutdown_rx.wait_for(|is_shutdown| *is_shutdown).await?; // Wait for shutdown signal
+            consumer.shutdown().await; // Shut down consumer gracefully
             Ok(())
         });
     }

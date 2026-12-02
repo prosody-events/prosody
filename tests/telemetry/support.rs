@@ -65,10 +65,10 @@ pub(super) async fn consume_telemetry_event_by_type(
 
 /// Validates the field contract for a `prosody.message.succeeded` event.
 pub(super) fn assert_succeeded_contract(succeeded: &Value, expected_key: &str) -> Result<()> {
-    ensure!(
-        succeeded.get("type").and_then(Value::as_str) == Some("prosody.message.succeeded"),
-        "succeeded type mismatch: got {:?}",
-        succeeded.get("type").and_then(Value::as_str)
+    assert_eq!(
+        succeeded.get("type").and_then(Value::as_str),
+        Some("prosody.message.succeeded"),
+        "succeeded type mismatch"
     );
     let event_time = succeeded
         .get("eventTime")
@@ -90,10 +90,10 @@ pub(super) fn assert_succeeded_contract(succeeded: &Value, expected_key: &str) -
         succeeded.get("partition").and_then(Value::as_i64).is_some(),
         "succeeded: partition should be an integer"
     );
-    ensure!(
-        succeeded.get("key").and_then(Value::as_str) == Some(expected_key),
-        "succeeded: key mismatch: got {:?}",
-        succeeded.get("key").and_then(Value::as_str)
+    assert_eq!(
+        succeeded.get("key").and_then(Value::as_str),
+        Some(expected_key),
+        "succeeded: key mismatch"
     );
     ensure!(
         succeeded
@@ -258,10 +258,10 @@ pub(super) fn assert_timer_three_event_invariant(
 
 /// Validates the JSON field contract for a `prosody.timer.cancelled` event.
 pub(super) fn assert_timer_cancelled_contract(event: &Value, expected_key: &str) -> Result<()> {
-    ensure!(
-        event.get("type").and_then(Value::as_str) == Some("prosody.timer.cancelled"),
-        "cancelled type mismatch: got {:?}",
-        event.get("type").and_then(Value::as_str)
+    assert_eq!(
+        event.get("type").and_then(Value::as_str),
+        Some("prosody.timer.cancelled"),
+        "cancelled type mismatch"
     );
     let event_time = event
         .get("eventTime")
@@ -286,10 +286,10 @@ pub(super) fn assert_timer_cancelled_contract(event: &Value, expected_key: &str)
             .is_some_and(|s| !s.is_empty()),
         "cancelled: timerType should be non-empty"
     );
-    ensure!(
-        event.get("key").and_then(Value::as_str) == Some(expected_key),
-        "cancelled: key mismatch: got {:?}",
-        event.get("key").and_then(Value::as_str)
+    assert_eq!(
+        event.get("key").and_then(Value::as_str),
+        Some(expected_key),
+        "cancelled: key mismatch"
     );
     ensure!(
         event

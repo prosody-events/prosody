@@ -100,25 +100,6 @@ where
     ))?)
 }
 
-/// Runs `body` with `client`. Then it shuts the client down on every path and
-/// returns the outcome of `body`.
-fn with_client<T>(
-    client: MemoryHighLevelClient<T>,
-    body: impl AsyncFnOnce(&MemoryHighLevelClient<T>) -> Result<()>,
-) -> Result<()>
-where
-    T: ClientHandler,
-    T::Payload: EventIdentity + Clone,
-{
-    TEST_RUNTIME.block_on(async {
-        let outcome = body(&client).await;
-        let shutdown = client.shutdown().await;
-        outcome?;
-        shutdown?;
-        Ok(())
-    })
-}
-
 #[derive(Clone)]
 struct EchoHandler;
 
@@ -175,37 +156,42 @@ impl ClientHandler for EchoHandler {
 fn a_mock_client_round_trips_one_peer_request() -> Result<()> {
     init_test_logging();
     let client = create_peer_test_client::<EchoHandler>("peer-round-trip")?;
-    with_client(client, async |client| {
+    TEST_RUNTIME.block_on(async {
         client.subscribe(EchoHandler).await?;
-        let state = client.consumer_state().await;
-        let ConsumerState::Running { consumer, .. } = &*state else {
-            return Err(eyre!("the subscribed client is not running"));
-        };
-        let assigned = timeout(
-            Duration::from_secs(10),
-            consumer.wait_for_assigned_partitions(3),
-        )
-        .await
-        .map_err(|_| eyre!("the mock consumer did not receive its partition"))?;
-        ensure!(
-            assigned == 3,
-            "the mock consumer does not own all partitions"
-        );
-        drop(state);
-        let payload = json!({"answer": 42_i32});
-        let subsystem = SubsystemName::try_new("echo")?;
-        let outcomes = client
-            .request(
-                [],
-                Topic::from("test-topic"),
-                "key",
-                payload.clone(),
-                from_ref(&subsystem),
-                Duration::from_secs(1),
+        let outcome: Result<()> = async {
+            let state = client.consumer_state().await;
+            let ConsumerState::Running { consumer, .. } = &*state else {
+                return Err(eyre!("the subscribed client is not running"));
+            };
+            let assigned = timeout(
+                Duration::from_secs(10),
+                consumer.wait_for_assigned_partitions(3),
             )
-            .await?;
-        assert_eq!(outcomes.get(&subsystem), Some(&Ok(payload)));
-        Ok(())
+            .await
+            .map_err(|_| eyre!("the mock consumer did not receive its partition"))?;
+            ensure!(
+                assigned == 3,
+                "the mock consumer does not own all partitions"
+            );
+            drop(state);
+            let payload = json!({"answer": 42_i32});
+            let subsystem = SubsystemName::try_new("echo")?;
+            let outcomes = client
+                .request(
+                    [],
+                    Topic::from("test-topic"),
+                    "key",
+                    payload.clone(),
+                    from_ref(&subsystem),
+                    Duration::from_secs(1),
+                )
+                .await?;
+            assert_eq!(outcomes.get(&subsystem), Some(&Ok(payload)));
+            Ok(())
+        }
+        .await;
+        client.unsubscribe().await?;
+        outcome
     })
 }
 
@@ -213,23 +199,20 @@ fn a_mock_client_round_trips_one_peer_request() -> Result<()> {
 #[test]
 fn a_request_does_not_require_subscription() -> Result<()> {
     let client = create_peer_test_client::<EchoHandler>("peer-before-subscribe")?;
-    with_client(client, async |client| {
-        let subsystems = [];
-        let error = client
-            .request(
-                [],
-                Topic::from("test-topic"),
-                "key",
-                Value::Null,
-                &subsystems,
-                Duration::from_secs(1),
-            )
-            .await
-            .err()
-            .ok_or_else(|| eyre!("the request accepted an empty subsystem list"))?;
-        assert!(matches!(error, RequestError::NoSubsystems));
-        Ok(())
-    })
+    let subsystems = [];
+    let error = TEST_RUNTIME
+        .block_on(client.request(
+            [],
+            Topic::from("test-topic"),
+            "key",
+            Value::Null,
+            &subsystems,
+            Duration::from_secs(1),
+        ))
+        .err()
+        .ok_or_else(|| eyre!("the request accepted an empty subsystem list"))?;
+    assert!(matches!(error, RequestError::NoSubsystems));
+    Ok(())
 }
 
 #[test]
@@ -238,11 +221,8 @@ fn source_system_uses_the_explicit_value_or_consumer_group() -> Result<()> {
     let explicit_source = "my-explicit-source";
     for (configured, expected) in [(None, group_id), (Some(explicit_source), explicit_source)] {
         let client = create_test_client::<NoOpHandler>(group_id, configured)?;
-        with_client(client, async |client| {
-            assert_eq!(client.source_system(), expected);
-            assert!(client.producer_config().mock);
-            Ok(())
-        })?;
+        assert_eq!(client.source_system(), expected);
+        assert!(client.producer_config().mock);
     }
     Ok(())
 }

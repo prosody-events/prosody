@@ -46,7 +46,7 @@ use prosody::consumer::middleware::{FallibleHandler, HandlerMiddleware};
 use prosody::consumer::{DemandType, Keyed};
 use prosody::error::{ClassifyError, ErrorCategory};
 use prosody::heartbeat::HeartbeatRegistry;
-use prosody::loader::{KafkaLoader, MessageLoader};
+use prosody::loader::KafkaLoader;
 use prosody::telemetry::Telemetry;
 use prosody::timers::Trigger;
 use prosody::tracing::init_test_logging;
@@ -269,8 +269,6 @@ impl FallibleHandler for PermanentErrorHandler {
 /// uses keys and values no other iteration touches.
 struct DeferTestEnvironment {
     env: ConsumerEnv,
-    /// The defer middleware's message loader. The consumer does not stop it.
-    loader: Option<KafkaLoader<JsonCodec>>,
     event_rx: Receiver<HandlerEvent>,
     handler: DeferTestHandler,
 }
@@ -297,8 +295,7 @@ impl DeferTestEnvironment {
             permanent_value,
         };
 
-        let mut loader = None;
-        let built = ConsumerEnv::new("defer-test", async |consumer_config| {
+        let env = ConsumerEnv::new("defer-test", async move |consumer_config| {
             let defer_config = DeferConfiguration::builder()
                 .base(Duration::from_secs(1))
                 .failure_threshold(1.0_f64) // Never disable deferral in tests
@@ -333,15 +330,14 @@ impl DeferTestEnvironment {
                 &telemetry,
                 &heartbeats,
             );
-            let kafka_loader =
+            let loader =
                 KafkaLoader::<JsonCodec>::for_consumer(consumer_config, None, &heartbeats)?;
-            loader = Some(kafka_loader.clone());
             let defer_middleware = MessageDeferMiddleware::new(
                 defer_config,
                 consumer_config,
                 message_provider,
                 failure_tracker,
-                kafka_loader,
+                loader,
                 DEFAULT_IDEMPOTENCE_VERSION,
                 &telemetry,
             )?;
@@ -350,21 +346,10 @@ impl DeferTestEnvironment {
                 .layer(LogMiddleware::new())
                 .into_provider(leaf))
         })
-        .await;
-
-        let env = match built {
-            Ok(env) => env,
-            Err(error) => {
-                if let Some(loader) = loader {
-                    loader.shutdown().await;
-                }
-                return Err(error);
-            }
-        };
+        .await?;
 
         Ok(Self {
             env,
-            loader,
             event_rx,
             handler,
         })
@@ -404,12 +389,9 @@ impl DeferTestEnvironment {
         self.handler.fail_budget.lock().insert(value, times);
     }
 
-    /// Shut down the consumer, delete the test topic, and stop the loader.
+    /// Shut down the consumer and delete the test topic.
     async fn shutdown(self) {
         self.env.shutdown().await;
-        if let Some(loader) = self.loader {
-            loader.shutdown().await;
-        }
     }
 }
 
