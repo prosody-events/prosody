@@ -166,10 +166,10 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
             PermitMode::Wait => semaphore
                 .acquire_owned()
                 .await
-                .map_err(|_| MemoryLoaderError::LoaderShutdown)?,
+                .map_err(|_| MemoryLoaderError::Closed)?,
             PermitMode::Available => {
                 semaphore.try_acquire_owned().map_err(|error| match error {
-                    TryAcquireError::Closed => MemoryLoaderError::LoaderShutdown,
+                    TryAcquireError::Closed => MemoryLoaderError::Closed,
                     TryAcquireError::NoPermits => MemoryLoaderError::CapacityExhausted,
                 })?
             }
@@ -240,9 +240,11 @@ pub enum MemoryLoaderError {
     #[error("Message {0}/{1}:{2} not found in memory storage")]
     NotFound(Topic, Partition, Offset),
 
-    /// The loader has been shut down and cannot process requests.
-    #[error("Loader has shut down")]
-    LoaderShutdown,
+    /// The permit semaphore of the loader closed. The semaphore never
+    /// closes, so no load fails with this error. It matches
+    /// [`KafkaLoaderError::Closed`](crate::loader::kafka::KafkaLoaderError::Closed).
+    #[error("the memory loader closed")]
+    Closed,
 
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
@@ -252,10 +254,7 @@ pub enum MemoryLoaderError {
 impl ClassifyError for MemoryLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Terminal - loader cannot operate
-            Self::LoaderShutdown => ErrorCategory::Terminal,
-
-            Self::CapacityExhausted => ErrorCategory::Transient,
+            Self::Closed | Self::CapacityExhausted => ErrorCategory::Transient,
 
             // Permanent - message doesn't exist
             Self::NotFound(..) => ErrorCategory::Permanent,

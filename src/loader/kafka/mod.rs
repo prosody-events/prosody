@@ -84,6 +84,12 @@ use whoami::hostname;
 #[cfg(test)]
 mod tests;
 
+/// The most permits that one loader holds: the permits of the largest
+/// `max_uncommitted`. [`KafkaLoader::new`] limits each configuration to it, so
+/// the loader memory stays bounded on a path that does not validate the
+/// consumer configuration.
+const MAX_PERMITS: usize = MAX_UNCOMMITTED * RESOLVE_FANOUT;
+
 /// The loads that wait for one offset. The poll thread decodes the message
 /// once and answers each load with a clone.
 type Responses<P> = SmallVec<[Waiter<P>; 1]>;
@@ -172,12 +178,6 @@ pub use error::KafkaLoaderError;
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
 use lifecycle::Lifecycle;
 use worker::create_load_span;
-
-/// The most permits that one loader holds: the permits of the largest
-/// `max_uncommitted`. [`KafkaLoader::new`] limits each configuration to it, so
-/// the loader memory stays bounded on a path that does not validate the
-/// consumer configuration.
-const MAX_PERMITS: usize = MAX_UNCOMMITTED * RESOLVE_FANOUT;
 
 /// Cache key and decoded record storage for the shared loader.
 ///
@@ -396,6 +396,8 @@ where
         // Create response channel
         let (tx, rx) = oneshot::channel();
 
+        // Each load that misses the cache takes this lock, which covers only a
+        // `try_send`, or a thread spawn after `Disconnected`.
         self.lifecycle.lock().load::<C>(Request {
             topic,
             partition,

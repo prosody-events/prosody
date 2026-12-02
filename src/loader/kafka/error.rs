@@ -16,7 +16,9 @@ pub enum KafkaLoaderError {
 
     /// The poll thread ended before it answered the load. This happens when
     /// the load reaches the queue of a thread that failed to create its Kafka
-    /// consumer. The next load starts a new thread.
+    /// consumer, or when the poll thread ends by a panic. The next load starts
+    /// a new thread. The loader also maps a closed permit semaphore to this
+    /// error, but the semaphore never closes.
     #[error("the poll thread of the Kafka loader ended before it answered the load")]
     Closed,
 
