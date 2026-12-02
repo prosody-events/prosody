@@ -12,7 +12,7 @@ use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic
 use crate::tracing::init_test_logging;
 use crate::{Offset, Partition, Topic};
 use ahash::AHashMap;
-use futures::future::join_all;
+use futures::future::{Shared, join_all};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::OwnedHeaders;
@@ -32,10 +32,18 @@ fn test_topic(name: &str) -> String {
 }
 
 impl<C: Codec> KafkaLoader<C> {
-    /// Whether the poll thread ended cleanly. A clean end follows the drop of
-    /// the command queue and of the Kafka consumer.
+    /// Whether the loader stopped. Then no poll thread runs, and none can
+    /// start.
     pub(crate) fn has_stopped(&self) -> bool {
-        matches!(self.stopped.clone().now_or_never(), Some(Ok(())))
+        matches!(*self.lifecycle.lock(), Lifecycle::Stopped)
+    }
+
+    /// The end signal of the poll thread, or `None` when no thread runs.
+    fn thread_end(&self) -> Option<Shared<oneshot::Receiver<()>>> {
+        match &*self.lifecycle.lock() {
+            Lifecycle::Running(running) => Some(running.ended.clone()),
+            Lifecycle::Idle(_) | Lifecycle::Stopped => None,
+        }
     }
 }
 
@@ -69,15 +77,11 @@ fn an_idle_poll_loop_beats_before_a_stall() {
 
 #[tokio::test]
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
-    let (commands, _queue) = channel();
-    let (_done, stopped) = oneshot::channel();
-    let loader = KafkaLoader::<JsonCodec> {
-        commands,
-        semaphore: Arc::new(Semaphore::new(0)),
-        cache: Arc::new(Cache::new(1)),
-        message_spans: SpanRelation::default(),
-        stopped: stopped.shared(),
+    let config = LoaderConfiguration {
+        max_permits: 0,
+        ..loader_config()
     };
+    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
 
     let error = timeout(
         Duration::from_millis(100),

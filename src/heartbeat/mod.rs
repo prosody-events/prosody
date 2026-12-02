@@ -88,8 +88,9 @@ impl HeartbeatRegistry {
         stalled
     }
 
+    /// The number of registered heartbeats that still live.
     #[cfg(test)]
-    fn active_count(&self) -> usize {
+    pub(crate) fn active_count(&self) -> usize {
         let mut heartbeats = self.heartbeats.lock();
         heartbeats.retain(|entry| entry.strong_count() > 0);
         heartbeats.len()
