@@ -9,7 +9,6 @@ use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
 use std::sync::Weak;
 use std::sync::mpsc::SyncSender;
-use std::time::Instant;
 
 /// Serves load requests until a stop. A stop drops the only sender of
 /// `requests`, and so does the drop of the last loader handle.
@@ -35,22 +34,17 @@ pub(super) fn poll_loop<C: Codec>(
     let mut active: ActiveRequests<C::Payload> = HashMap::default();
     let propagator = new_propagator();
     let mut codec = C::default();
-    let mut pruned = Instant::now();
 
     debug!("Message loader poll loop started");
 
     loop {
         heartbeat.beat();
-
-        if pruned.elapsed() >= heartbeat.interval() {
-            prune_cancelled(&mut active, |topic, partition| {
-                if let Err(error) = unassign_partition(consumer, topic, partition) {
-                    warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
-                        "Failed to unassign partition after its loads were cancelled");
-                }
-            });
-            pruned = Instant::now();
-        }
+        prune_cancelled(&mut active, |topic, partition| {
+            if let Err(error) = unassign_partition(consumer, topic, partition) {
+                warn!(topic = %topic, partition = partition, error = %format_args!("{error:#}"),
+                    "Failed to unassign partition after its loads were cancelled");
+            }
+        });
 
         // Take each queued request. Wait only for the first.
         let mut wait = request_wait(&active, heartbeat);
@@ -131,8 +125,9 @@ pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
 /// Then removes each partition for which no load waits, and passes it to
 /// `unassign`.
 ///
-/// Without this, an offset that never arrives keeps the permit of each
-/// cancelled load for it until the loader stops.
+/// The poll loop calls it on each pass, so a cancelled load returns its permit
+/// within one pass. Without it, an offset that never arrives keeps the permit
+/// of each cancelled load for it until the loader stops.
 pub(super) fn prune_cancelled<P>(
     active: &mut ActiveRequests<P>,
     mut unassign: impl FnMut(Topic, Partition),

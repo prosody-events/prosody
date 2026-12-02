@@ -121,9 +121,9 @@ impl Harness {
             seek_timeout: Duration::from_millis(1),
             ..loader_config()
         };
-        // The poll thread prunes cancelled loads once per heartbeat interval.
-        // This stall threshold gives a prune every 5 ms.
-        let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_millis(25));
+        // The poll thread prunes cancelled loads on each pass. A prune that
+        // waits for a heartbeat interval of this threshold misses the deadline.
+        let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
         let loader = KafkaLoader::<JsonCodec>::new(config, &heartbeats)?;
         Ok(Self {
             runtime: runtime()?,
@@ -404,6 +404,22 @@ fn every_lifecycle_ends_the_poll_thread_cleanly() {
         harness.finish()
     }
     QuickCheck::new().quickcheck(ModelProperty(property));
+}
+
+/// A cancelled load returns its permit within one poll pass. The poll thread
+/// does not wait for a heartbeat interval before the prune.
+#[test]
+fn a_cancelled_load_returns_its_permit_at_the_next_pass() -> Result<()> {
+    let mut harness = Harness::start(1)?;
+    let load = Step::Load {
+        from: 0,
+        callers: 1,
+    };
+    ensure!(harness.apply(load)?, "the load did not wait");
+    ensure!(harness.apply(Step::Cancel(0))?, "the cancel failed");
+    ensure!(harness.apply(Step::Prune)?, "the permit did not return");
+    ensure!(harness.finish()?, "the poll thread did not end cleanly");
+    Ok(())
 }
 
 /// The defect that this module guards: a runtime drops while a clone and a
