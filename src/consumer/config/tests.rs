@@ -1,6 +1,6 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::{ConsumerConfiguration, ConsumerConfigurationBuilder};
+use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
 use crate::ByteSize;
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
@@ -113,6 +113,27 @@ fn prop_millisecond_settings_accept_only_their_range(
         }
     }
     Ok(true)
+}
+
+/// `max_uncommitted` is accepted exactly from 1 to [`MAX_UNCOMMITTED`]. The
+/// value lies near one bound, or anywhere when `exponent` is large.
+///
+/// Falsify: widen the `max_uncommitted` range in [`ConsumerConfiguration`].
+#[quickcheck]
+fn prop_max_uncommitted_accepts_only_its_range(
+    upper: bool,
+    below: bool,
+    exponent: u8,
+) -> Result<bool> {
+    let bound = if upper { MAX_UNCOMMITTED } else { 1 };
+    let offset = (1_usize << (exponent % 63)) - 1;
+    let value = if below {
+        bound.saturating_sub(offset)
+    } else {
+        bound.saturating_add(offset)
+    };
+    let config = required().max_uncommitted(value).build()?;
+    Ok(config.validate().is_ok() == (1..=MAX_UNCOMMITTED).contains(&value))
 }
 
 /// The defaults survive their own validation, so a consumer that configures

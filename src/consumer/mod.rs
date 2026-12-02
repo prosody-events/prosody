@@ -125,12 +125,12 @@
 //! - **Low latency processing**: Failed messages are sent to a failure topic
 //! - **Best effort processing**: Failed messages are logged and discarded
 
-pub(crate) use crate::consumer::config::TypedConsumerSetup;
 pub use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     MockConfigurationError, PipelineMiddlewareConfiguration,
 };
+pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup};
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
 };

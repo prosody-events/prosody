@@ -97,10 +97,9 @@ impl Arbitrary for Step {
 }
 
 impl Harness {
-    /// Builds one loader. Without a permit, each load waits for one. With
-    /// permits, each load waits for the poll thread.
-    fn start(starved: bool) -> Result<Self> {
-        let max_permits = if starved { 0 } else { Semaphore::MAX_PERMITS };
+    /// Builds one loader with `max_permits` permits. Without a permit, each
+    /// load waits for one. With permits, each load waits for the poll thread.
+    fn start(max_permits: usize) -> Result<Self> {
         let config = LoaderConfiguration {
             max_permits,
             // A short seek, so each pass of a busy poll thread ends soon.
@@ -337,7 +336,10 @@ fn drop_runtime(runtime: Runtime) -> Result<()> {
 #[test]
 fn every_lifecycle_ends_the_poll_thread_cleanly() {
     fn property((starved, steps): (bool, Vec<Step>)) -> Result<bool> {
-        let mut harness = Harness::start(starved)?;
+        // Each step loads at most 3 times, so no load waits for a permit
+        // unless the loader is starved.
+        let max_permits = if starved { 0 } else { 3 * steps.len() + 1 };
+        let mut harness = Harness::start(max_permits)?;
         for step in steps {
             if !harness.apply(step)? {
                 return Ok(false);
@@ -354,7 +356,7 @@ fn every_lifecycle_ends_the_poll_thread_cleanly() {
 /// request.
 #[test]
 fn runtime_drop_with_a_live_loader_neither_hangs_nor_panics() -> Result<()> {
-    let mut harness = Harness::start(false)?;
+    let mut harness = Harness::start(1)?;
     let load = Step::Load {
         from: 0,
         callers: 1,

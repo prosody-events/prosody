@@ -97,6 +97,24 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
     .await
 }
 
+/// A loader holds at most the permits of the largest `max_uncommitted`,
+/// whatever its configuration asks for.
+#[test]
+fn a_loader_holds_at_most_the_largest_permit_count() -> color_eyre::Result<()> {
+    for max_permits in [0, 1, MAX_PERMITS, MAX_PERMITS + 1, Semaphore::MAX_PERMITS] {
+        let config = LoaderConfiguration {
+            max_permits,
+            ..loader_config()
+        };
+        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+        assert_eq!(
+            loader.semaphore.available_permits(),
+            max_permits.min(MAX_PERMITS)
+        );
+    }
+    Ok(())
+}
+
 /// A failed start of the poll thread is transient, because the next load
 /// starts it again.
 #[test]

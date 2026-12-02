@@ -47,6 +47,7 @@
 
 use super::{MessageLoader, PermitMode};
 use crate::consumer::ConsumerConfiguration;
+use crate::consumer::MAX_UNCOMMITTED;
 use crate::consumer::decode::{DecodedRecord, RecordMeta, decode_record};
 use crate::consumer::message::ConsumerRecord;
 use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
@@ -174,6 +175,12 @@ pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuild
 use lifecycle::{Lifecycle, Start};
 use worker::create_load_span;
 
+/// The most permits that one loader holds: the permits of the largest
+/// `max_uncommitted`. [`KafkaLoader::new`] limits each configuration to it, so
+/// the loader memory stays bounded on a path that does not validate the
+/// consumer configuration.
+const MAX_PERMITS: usize = MAX_UNCOMMITTED * RESOLVE_FANOUT;
+
 /// Cache key and decoded record storage for the shared loader.
 ///
 /// The topic, partition, and offset prevent collisions across partitions in
@@ -256,18 +263,22 @@ impl<C: Codec> KafkaLoader<C> {
     /// - `enable.auto.commit=false` (manual offset management)
     /// - `enable.auto.offset.store=false` (manual seek/assign)
     ///
+    /// The loader limits `max_permits` to the permits of the largest accepted
+    /// `max_uncommitted`.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The hostname for the client id is unavailable
     /// - librdkafka rejects the consumer configuration
     pub fn new(
-        config: LoaderConfiguration,
+        mut config: LoaderConfiguration,
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError>
     where
         C::Payload: Clone,
     {
+        config.max_permits = config.max_permits.min(MAX_PERMITS);
         let client_id = hostname().map_err(|error| KafkaLoaderError::Hostname(Arc::new(error)))?;
         let client = client_config(&config, &client_id);
         client
@@ -454,11 +465,10 @@ impl<C: Codec> KafkaLoader<C> {
     }
 }
 
-/// Bounds loader permits to the maximum semaphore capacity.
+/// The loader permits for `max_uncommitted`: one resolve batch for each
+/// uncommitted message.
 fn loader_capacity(max_uncommitted: usize) -> usize {
-    max_uncommitted
-        .saturating_mul(RESOLVE_FANOUT)
-        .min(Semaphore::MAX_PERMITS)
+    max_uncommitted.saturating_mul(RESOLVE_FANOUT)
 }
 
 /// The loader consumer's librdkafka configuration. It joins the group
