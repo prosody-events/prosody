@@ -120,7 +120,7 @@ where
     C: Codec,
     C::Payload: Clone,
 {
-    Ok(StateReaderDependencies::cassandra_with_loader(
+    Ok(StateReaderDependencies::cassandra_with_loader_config(
         config,
         LoaderConfiguration::for_consumer(setup.consumer, responder),
         setup.common.keyed_state.reader_cache_size(),
