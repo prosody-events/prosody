@@ -18,7 +18,6 @@ use prosody::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerSetup, KeyedStateConfiguration,
     PipelineMiddlewareConfiguration, ProsodyConsumer,
 };
-use prosody::peer::{LocalRouter, Router};
 use prosody::producer::{ProducerConfiguration, ProsodyProducer};
 use prosody::telemetry::Telemetry;
 use prosody::tracing::init_test_logging;
@@ -90,7 +89,6 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
         dedup: DeduplicationConfigurationBuilder::default().build()?,
         keyed_state: KeyedStateConfiguration::builder().build()?,
     };
-    let router = LocalRouter::new().await?;
 
     let consumer = ProsodyConsumer::<JsonCodec>::pipeline_consumer(
         ConsumerSetup {
@@ -110,14 +108,14 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
     let payload = json!({ "id": event_id, "value": "first message" });
     let payload_duplicate = json!({ "id": event_id, "value": "duplicate message" });
 
-    producer.send([], topic, key, payload.clone()).await?;
-    producer.send([], topic, key, payload_duplicate).await?;
-
     // Always shut the consumer down and delete the topic before propagating a
     // failure. An early return would leave the consumer's client threads alive
     // and hang the test binary, and it would leak the UUID-named topic in the
     // shared cluster.
     let outcome = async {
+        producer.send([], topic, key, payload.clone()).await?;
+        producer.send([], topic, key, payload_duplicate).await?;
+
         // Only the first message should be processed.
         let received = collect_messages_with_timeout(&mut messages_rx, 1_usize, 30_u64).await?;
         ensure!(
@@ -132,8 +130,8 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
     }
     .await;
     consumer.shutdown().await;
-    let router_shutdown = router.shutdown().await;
-    admin_client.delete_topic(&topic).await?;
-    router_shutdown?;
-    outcome
+    let deleted = admin_client.delete_topic(&topic).await;
+    outcome?;
+    deleted?;
+    Ok(())
 }

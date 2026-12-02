@@ -53,13 +53,11 @@ fn consumer_capacity_provisions_one_resolve_batch_per_event() {
 
 #[tokio::test]
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
-    let (tx, _rx) = mpsc::channel(1);
-    let loader = KafkaLoader::<JsonCodec> {
-        tx,
-        semaphore: Arc::new(Semaphore::new(0)),
-        cache: Arc::new(Cache::new(1)),
-        message_spans: SpanRelation::default(),
+    let config = LoaderConfiguration {
+        max_permits: 0,
+        ..loader_config()
     };
+    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
 
     let error = timeout(
         Duration::from_millis(100),
@@ -197,9 +195,11 @@ async fn wait_for_lso(
 }
 
 mod interleaved;
+mod lifecycle;
 /// Test: Request offset that was deleted before the request
 /// Expected: Should detect deleted offset via lazy validation
 mod loading;
+mod prune;
 mod rack;
 mod seek_decision;
 /// Unit tests proving `create_load_span` wires the "load" span to the

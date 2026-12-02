@@ -89,7 +89,7 @@ impl HeartbeatRegistry {
     }
 
     #[cfg(test)]
-    fn active_count(&self) -> usize {
+    pub(crate) fn active_count(&self) -> usize {
         let mut heartbeats = self.heartbeats.lock();
         heartbeats.retain(|entry| entry.strong_count() > 0);
         heartbeats.len()
@@ -199,7 +199,12 @@ impl Heartbeat {
     /// This method sleeps for a duration calculated as the stall threshold
     /// divided by `HEARTBEAT_MARGIN`.
     pub async fn next(&self) {
-        sleep(self.inner.stall_threshold / HEARTBEAT_MARGIN).await;
+        sleep(self.interval()).await;
+    }
+
+    /// Returns the time between two heartbeat checks.
+    pub(crate) fn interval(&self) -> Duration {
+        self.inner.stall_threshold / HEARTBEAT_MARGIN
     }
 
     /// Returns `true` if the time since the last heartbeat exceeds the

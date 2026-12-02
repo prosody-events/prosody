@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use rdkafka::error::KafkaError;
@@ -13,9 +14,10 @@ pub enum KafkaLoaderError {
     #[error("Failed to decode message {0}/{1}:{2}")]
     DecodeError(Topic, Partition, Offset),
 
-    /// The loader has been shut down and cannot process requests.
-    #[error("Loader has shut down")]
-    LoaderShutdown,
+    /// The poll thread ended before it answered the load. The next load
+    /// starts a new thread.
+    #[error("the poll thread of the Kafka loader ended before it answered the load")]
+    Closed,
 
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
@@ -64,17 +66,23 @@ pub enum KafkaLoaderError {
     /// Failed to retrieve the hostname for the consumer client ID.
     #[error("failed to get hostname: {0:#}")]
     Hostname(Arc<whoami::Error>),
+
+    /// Failed to start the poll thread.
+    #[error("failed to start the poll thread of the Kafka loader: {0:#}")]
+    Thread(Arc<io::Error>),
 }
 
 impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::LoaderShutdown | Self::ConsumerCreation(_) | Self::Hostname(_) => {
-                ErrorCategory::Terminal
-            }
+            Self::Hostname(_) => ErrorCategory::Terminal,
 
-            Self::CapacityExhausted => ErrorCategory::Transient,
+            // The next load starts a new poll thread.
+            Self::ConsumerCreation(_)
+            | Self::Thread(_)
+            | Self::Closed
+            | Self::CapacityExhausted => ErrorCategory::Transient,
 
             // Classify Kafka operation errors using shared implementation
             Self::Kafka(kafka_error) => kafka_error.classify_error(),

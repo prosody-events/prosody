@@ -146,9 +146,10 @@ async fn load(
     topic: Topic,
     offset: Offset,
 ) -> color_eyre::Result<Option<ResultRequest>> {
-    let decoded = timeout(
+    let permit = loader.semaphore.clone().acquire_owned().await?;
+    let (decoded, _permit) = timeout(
         Duration::from_mins(1),
-        loader.load_from_kafka(topic, 0, offset),
+        loader.load_from_kafka(topic, 0, offset, permit),
     )
     .await??;
     Ok(match decoded {

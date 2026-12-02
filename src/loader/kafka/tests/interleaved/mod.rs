@@ -452,13 +452,10 @@ fn prop_interleaved_requests() -> color_eyre::Result<()> {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving topics were already ready");
     }
-    let loader = {
-        let _runtime = TEST_RUNTIME.enter();
-        Arc::new(KafkaLoader::<JsonCodec>::new(
-            loader_config(),
-            &HeartbeatRegistry::test(),
-        )?)
-    };
+    let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
+        loader_config(),
+        &HeartbeatRegistry::test(),
+    )?);
     if INTERLEAVED_LOADER.set(loader).is_err() {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving loader was already ready");

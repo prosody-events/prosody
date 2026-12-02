@@ -1,6 +1,6 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::{ConsumerConfiguration, ConsumerConfigurationBuilder};
+use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
 use crate::ByteSize;
 use crate::test_util::kafka::near_bound;
 use color_eyre::Result;
@@ -68,24 +68,24 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
     Ok(config.validate().is_ok() == carried)
 }
 
-/// The validator accepts a millisecond setting exactly when librdkafka can
-/// carry it: at least one whole millisecond, and at most the setting's maximum.
-/// A shorter duration truncates to zero milliseconds, which has a special
-/// meaning.
+/// The validator accepts a millisecond setting exactly when it is at least one
+/// whole millisecond and at most the setting's maximum. A shorter duration
+/// truncates to zero milliseconds, which has a special meaning.
 ///
 /// Falsify: move either bound in `validate_millis`, raise a maximum, or drop
 /// the validator of any setting.
 #[quickcheck]
-fn prop_millisecond_settings_accept_only_what_librdkafka_carries(
+fn prop_millisecond_settings_accept_only_their_range(
     anchor: u8,
     below: bool,
     exponent: u8,
 ) -> Result<bool> {
     let (day, wait_max) = (Duration::from_hours(24), Duration::from_secs(59));
-    let settings: [(Setter, Duration); 3] = [
+    let settings: [(Setter, Duration); 4] = [
         (ConsumerConfigurationBuilder::commit_interval, day),
         (ConsumerConfigurationBuilder::statistics_interval, day),
         (ConsumerConfigurationBuilder::fetch_wait, wait_max),
+        (ConsumerConfigurationBuilder::stall_threshold, day),
     ];
     for (set, max) in settings {
         let value = near_bound(Duration::from_millis(1), max, anchor, below, exponent);
@@ -96,6 +96,17 @@ fn prop_millisecond_settings_accept_only_what_librdkafka_carries(
         }
     }
     Ok(true)
+}
+
+/// `max_uncommitted` is accepted exactly from 1 to [`MAX_UNCOMMITTED`].
+///
+/// Falsify: widen the `max_uncommitted` range in [`ConsumerConfiguration`].
+#[quickcheck]
+fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result<bool> {
+    let bound = if upper { MAX_UNCOMMITTED } else { 1 };
+    let value = bound.saturating_add_signed(isize::from(delta % 3));
+    let config = required().max_uncommitted(value).build()?;
+    Ok(config.validate().is_ok() == (1..=MAX_UNCOMMITTED).contains(&value))
 }
 
 /// The defaults survive their own validation, so a consumer that configures

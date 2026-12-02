@@ -260,7 +260,7 @@ fn settlement_classification_table() {
         ),
         (
             "Loader rescue failure is Bypassed",
-            Err(DeferError::Loader(MemoryLoaderError::LoaderShutdown)),
+            Err(DeferError::Loader(MemoryLoaderError::Closed)),
             Settlement::Bypassed,
         ),
         (

@@ -26,7 +26,8 @@ pub use modes::{
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";
 
-/// Longest commit or statistics interval librdkafka accepts.
+/// Longest commit or statistics interval that librdkafka accepts. It also
+/// limits the stall threshold, which the consumer adds to an instant.
 const MAX_INTERVAL: Duration = Duration::from_hours(24);
 
 /// Default prefetch of each partition. See
@@ -50,6 +51,11 @@ const MIN_FETCH_MAX_BYTES: u64 = 1_000_000;
 /// Largest fetch response limit librdkafka accepts: the response also needs
 /// 512 bytes of framing inside a 32-bit size.
 const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
+
+/// Largest `max_uncommitted`. The Kafka loader holds one resolve batch of
+/// permits for each uncommitted message, so it holds at most
+/// `MAX_UNCOMMITTED * RESOLVE_FANOUT` permits.
+pub(crate) const MAX_UNCOMMITTED: usize = 1024;
 
 /// Longest fetch wait. librdkafka warns unless the wait is at least one second
 /// below its socket timeout, which keeps the 60-second default.
@@ -154,11 +160,13 @@ pub struct ConsumerConfiguration {
     /// commits. At the limit, partitions stop reading, and their fetched
     /// records wait in librdkafka. See
     /// [`partition_prefetch`](Self::partition_prefetch).
+    ///
+    /// The accepted range is 1 to 1,024.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_UNCOMMITTED\", 64)?",
         setter(into)
     )]
-    #[validate(range(min = 1_usize))]
+    #[validate(range(min = 1_usize, max = MAX_UNCOMMITTED))]
     pub max_uncommitted: usize,
 
     /// The bytes that each assigned partition fetches ahead of its handlers.
@@ -239,11 +247,14 @@ pub struct ConsumerConfiguration {
     /// stalled. If message processing takes longer than this duration, the
     /// partition is considered stalled, and the liveness probe will report an
     /// unhealthy status.
+    ///
+    /// The accepted range is 1 millisecond to 24 hours.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_STALL_THRESHOLD\", \
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(function = "validate_interval"))]
     pub stall_threshold: Duration,
 
     /// Timeout for partition shutdown.
@@ -428,8 +439,8 @@ impl ConsumerConfigurationBuilder {
     }
 }
 
-/// Validates a commit or statistics interval. A zero interval stops commits or
-/// reports.
+/// Validates a commit or statistics interval, or the stall threshold. A zero
+/// interval stops commits or reports, and makes the heartbeat loops spin.
 fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
     validate_millis(*interval, MAX_INTERVAL)
 }

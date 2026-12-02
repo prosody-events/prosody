@@ -14,8 +14,13 @@ pub(super) fn handle_request<P>(
         topic,
         partition,
         offset,
-        tx,
+        waiter,
     } = request;
+
+    // The drop of a cancelled load returns its permit before any assignment.
+    if waiter.is_cancelled() {
+        return;
+    }
 
     debug!(
         topic = %topic,
@@ -26,7 +31,7 @@ pub(super) fn handle_request<P>(
 
     if let Err(error) = assign_if_needed(active, consumer, topic, partition, offset) {
         // The caller logs the error it receives.
-        let _ = tx.send(Err(KafkaLoaderError::Kafka(error)));
+        waiter.fail(KafkaLoaderError::Kafka(error));
         return;
     }
 
@@ -41,9 +46,9 @@ pub(super) fn handle_request<P>(
                 offset = offset,
                 "First request for offset, will decode when polled"
             );
-            let mut senders = SmallVec::new();
-            senders.push(tx);
-            entry.insert(senders);
+            let mut waiters = SmallVec::new();
+            waiters.push(waiter);
+            entry.insert(waiters);
         }
         Entry::Occupied(mut entry) => {
             // Subsequent request - coalesce with existing
@@ -54,7 +59,7 @@ pub(super) fn handle_request<P>(
                 coalesced_count = entry.get().len() + 1,
                 "Coalescing with existing request for same offset"
             );
-            entry.get_mut().push(tx);
+            entry.get_mut().push(waiter);
         }
     }
 }
