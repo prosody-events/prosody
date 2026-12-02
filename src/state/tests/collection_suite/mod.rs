@@ -241,7 +241,7 @@ async fn resolve_event(
     // rollback delete the marker; admission resolves it), so no settlement
     // residue may remain — checked raw, before the resolving read-back below
     // heals a skipped settle to identical bytes and masks it.
-    assert_no_settlement_residue(cells, collection_ref.id())?;
+    assert_no_settlement_residue(cells, collection_ref.id()).await?;
     Ok(true)
 }
 
@@ -272,7 +272,7 @@ where
         ) {
             bail!("promote incomplete on a healthy store");
         }
-        assert_no_settlement_residue(cells, collection)?;
+        assert_no_settlement_residue(cells, collection).await?;
     }
     Ok(())
 }
@@ -284,7 +284,7 @@ where
 /// on which the query's `Absent → Empty` fast path rests. An empty model is
 /// vacuously true (the converse is not an invariant: a present keyset over an
 /// empty map is legal).
-fn assert_keyset_present(
+async fn assert_keyset_present(
     cells: &MemoryCells,
     state_key: &StateKey,
     model: &BTreeMap<i64, Value>,
@@ -297,7 +297,7 @@ fn assert_keyset_present(
         StateType::Application,
         StateName::try_new("mp")?,
     );
-    Ok(cells.stored_coordinates(&id).contains(&keyset_cell()))
+    Ok(cells.stored_coordinates(&id).await.contains(&keyset_cell()))
 }
 
 /// Asserts a deque handle equals the model: `len`, `is_empty`, both stream

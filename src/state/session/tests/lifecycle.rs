@@ -263,7 +263,7 @@ async fn apply_value_op(
 /// receipt/durable-marker CONSISTENCY (both sides freeze through
 /// [`EventMarker::frozen`]); survivor semantics are owned by the
 /// crash-equivalence suite's clears dimension in `state::tests::cell_suite`.
-fn finalize_matches_model(
+async fn finalize_matches_model(
     fx: &Fixture,
     event: EventRef,
     finalized: &Finalized<TestStore, ()>,
@@ -288,7 +288,7 @@ fn finalize_matches_model(
                     stage: collection.stage.marker().stage(),
                 },
             );
-            (fx.cells.unsettled_marker_of(&fx.value_id()) != Some(expected))
+            (fx.cells.unsettled_marker_of(&fx.value_id()).await != Some(expected))
                 .then_some("the receipt's frozen records diverge from the durable event marker")
         }
     }
@@ -305,7 +305,7 @@ async fn checked_finalize(
     buffered: bool,
 ) -> Result<Finalized<TestStore, ()>> {
     let finalized = session.finalize().await?;
-    if let Some(reason) = finalize_matches_model(fx, event, &finalized, buffered) {
+    if let Some(reason) = finalize_matches_model(fx, event, &finalized, buffered).await {
         bail!("{reason}");
     }
     if !matches!(session.finalize().await?, Finalized::Clean) {
@@ -390,7 +390,7 @@ async fn run(trace: Trace) -> Result<()> {
                         // rollback that skipped its store call would be healed
                         // to identical bytes by the loop-tail resolving reads
                         // and masked.
-                        assert_no_settlement_residue(&fx.cells, &fx.value_id())?;
+                        assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
                     }
                     // Post-commit ops roll back to their `prev`, which
                     // finalize captured *after* the `commit()` landed — the

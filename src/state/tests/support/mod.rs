@@ -370,11 +370,14 @@ pub(crate) fn probe(n: u128) -> EventRef {
 /// Raw reads also detect clears-only residue, which has no provisional cells.
 /// Do not call this after an interrupted settlement; admission owns that
 /// residue.
-pub(crate) fn assert_no_settlement_residue(cells: &MemoryCells, id: &CollectionId) -> Result<()> {
-    if !cells.provisional_coordinates(id).is_empty() {
+pub(crate) async fn assert_no_settlement_residue(
+    cells: &MemoryCells,
+    id: &CollectionId,
+) -> Result<()> {
+    if !cells.provisional_coordinates(id).await.is_empty() {
         bail!("settlement left a provisional cell unsettled");
     }
-    if cells.unsettled_marker_of(id).is_some() {
+    if cells.unsettled_marker_of(id).await.is_some() {
         bail!("settlement left an event marker unsettled");
     }
     Ok(())
