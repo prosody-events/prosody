@@ -171,7 +171,7 @@ mod worker;
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
-use lifecycle::{Command, Lifecycle, Start};
+use lifecycle::{Lifecycle, Start};
 use worker::create_load_span;
 
 /// Cache key and decoded record storage for the shared loader.
@@ -324,7 +324,6 @@ impl<C: Codec> KafkaLoader<C> {
                  loads failed. Report this defect."
             );
         }
-        *self.lifecycle.lock() = Lifecycle::Stopped;
     }
 
     /// Loads a specific message from Kafka by offset.

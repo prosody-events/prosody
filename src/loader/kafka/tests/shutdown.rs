@@ -37,7 +37,8 @@ enum Step {
     Clone(usize),
     /// Drops a handle.
     Drop(usize),
-    /// Shuts down through `callers` handles at once, from handle `from`.
+    /// Shuts down through `callers` handles at once, from handle `from`. Each
+    /// shutdown returns only after the poll thread ends.
     Shutdown { from: usize, callers: usize },
     /// Loads through `callers` handles at once, from handle `from`.
     Load { from: usize, callers: usize },
@@ -152,10 +153,18 @@ impl Harness {
             }
             Step::Shutdown { from, callers } => {
                 let from = from % live;
-                let calls =
-                    (from..from + callers).map(|index| self.handles[index % live].shutdown());
-                within(&self.runtime, "a shutdown", join_all(calls))?;
-                Ok(self.handles[from].has_stopped() && self.end()?)
+                let calls = (from..from + callers).map(|index| {
+                    let shutdown = self.handles[index % live].shutdown();
+                    let end = self.thread_end.clone();
+                    async move {
+                        shutdown.await;
+                        end.is_none_or(|end| end.now_or_never().is_some())
+                    }
+                });
+                let each_waited = within(&self.runtime, "a shutdown", join_all(calls))?;
+                Ok(each_waited.into_iter().all(|waited| waited)
+                    && self.handles[from].has_stopped()
+                    && self.end()?)
             }
             Step::Load { from, callers } => self.load(from % live, callers),
         }

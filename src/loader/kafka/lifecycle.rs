@@ -9,34 +9,32 @@ use futures::FutureExt;
 use futures::future::Shared;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::BaseConsumer;
+use std::mem::replace;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use tokio::sync::oneshot;
 use tracing::debug;
 
-/// One message to the poll thread.
-pub(super) enum Command<P> {
-    /// Load one message.
-    Load(Request<P>),
-    /// End the thread. Its pending loads fail with
-    /// [`KafkaLoaderError::LoaderShutdown`].
-    Stop,
-}
+/// Completes when the poll thread ends. It yields `Ok` after a clean end and
+/// an error after a panic.
+pub(super) type Ended = Shared<oneshot::Receiver<()>>;
 
 /// The state of the poll thread that every clone of one loader shares.
 ///
 /// The state moves only forward: `Idle` → `Running` → `Stopped`, or `Idle` →
 /// `Stopped`. So at most one poll thread starts for each loader, and no thread
-/// starts after a stop. A failed start leaves the state `Idle`. A stop keeps
-/// `Running` until the thread ends, so each concurrent stop waits for the end.
+/// starts after a stop. A failed start leaves the state `Idle`. Only `Running`
+/// holds the sender of the request queue, so the move to `Stopped` drops it
+/// and ends the thread.
 pub(super) enum Lifecycle<P> {
     /// No poll thread exists yet.
     Idle(Box<Start>),
     /// The poll thread serves loads.
     Running(Running<P>),
-    /// No poll thread runs, and none can start.
-    Stopped,
+    /// No poll thread runs, and none can start. It keeps the end signal of the
+    /// thread that ran, if one ran, so that each later stop waits for the end.
+    Stopped(Option<Ended>),
 }
 
 /// The settings that the poll thread needs to start.
@@ -49,14 +47,12 @@ pub(super) struct Start {
 
 /// A poll thread that runs.
 pub(super) struct Running<P> {
-    /// Commands to the poll thread. The queue has no fixed capacity, and it
-    /// allocates its slots in blocks as commands arrive. The thread empties
-    /// the queue on each pass. Each queued load carries its permit, so the
-    /// queue holds no more loads than the permit count.
-    commands: Sender<Command<P>>,
-    /// Completes when the poll thread ends. It yields `Ok` after a clean end
-    /// and an error after a panic.
-    pub(super) ended: Shared<oneshot::Receiver<()>>,
+    /// Load requests to the poll thread. The queue has no fixed capacity, and
+    /// it allocates its slots in blocks as requests arrive. The thread empties
+    /// the queue on each pass. Each queued request carries its permit, so the
+    /// queue holds no more requests than the permit count.
+    requests: Sender<Request<P>>,
+    pub(super) ended: Ended,
 }
 
 impl<P> Lifecycle<P> {
@@ -78,26 +74,24 @@ impl<P> Lifecycle<P> {
             return Err(KafkaLoaderError::LoaderShutdown);
         };
         running
-            .commands
-            .send(Command::Load(request))
+            .requests
+            .send(request)
             .map_err(|_| KafkaLoaderError::LoaderShutdown)
     }
 
-    /// Asks the poll thread to end. Returns the signal of its end, or `None`
-    /// after it moves the state to `Stopped` because no thread runs.
-    pub(super) fn stop(&mut self) -> Option<Shared<oneshot::Receiver<()>>> {
-        match self {
-            Self::Running(running) => {
-                if running.commands.send(Command::Stop).is_err() {
-                    debug!("The poll thread of the Kafka loader already stopped");
-                }
-                Some(running.ended.clone())
-            }
-            Self::Idle(_) | Self::Stopped => {
-                *self = Self::Stopped;
-                None
-            }
-        }
+    /// Moves the state to `Stopped`. Returns the end signal of the poll
+    /// thread, or `None` when no thread ever ran.
+    ///
+    /// The move drops the sender of the request queue. The thread then serves
+    /// each queued request and ends.
+    pub(super) fn stop(&mut self) -> Option<Ended> {
+        let ended = match replace(self, Self::Stopped(None)) {
+            Self::Idle(_) => None,
+            Self::Running(running) => Some(running.ended),
+            Self::Stopped(ended) => ended,
+        };
+        *self = Self::Stopped(ended.clone());
+        ended
     }
 }
 
@@ -128,7 +122,7 @@ impl Start {
             .client
             .create_with_context(LogContext)
             .map_err(KafkaLoaderError::ConsumerCreation)?;
-        let (commands, queue) = channel();
+        let (requests, queue) = channel();
         let (done, ended) = oneshot::channel();
         let config = self.config.clone();
         let heartbeat = self.heartbeats.register("kafka loader");
@@ -149,7 +143,7 @@ impl Start {
             .map_err(|error| KafkaLoaderError::Thread(Arc::new(error)))?;
 
         Ok(Running {
-            commands,
+            requests,
             ended: ended.shared(),
         })
     }

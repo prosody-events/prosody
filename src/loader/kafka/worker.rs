@@ -1,8 +1,8 @@
 use super::request::{handle_request, seek_to_first_active_offset, unassign_partition};
 use super::{
-    ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Command, Duration, HashMap,
-    Heartbeat, KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset,
-    Partition, Receiver, RecordMeta, RecvTimeoutError, Responses, Span, SpanRelation,
+    ActiveRequests, BTreeMap, BaseConsumer, BorrowedMessage, Codec, Duration, HashMap, Heartbeat,
+    KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message, Offset, Partition,
+    Receiver, RecordMeta, RecvTimeoutError, Request, Responses, Span, SpanRelation,
     TextMapCompositePropagator, Timeout, Topic, debug, decode_record, error, new_propagator,
     related_span, warn,
 };
@@ -10,14 +10,14 @@ use crate::kafka::log_error;
 use crate::subsystem::SubsystemName;
 use std::time::Instant;
 
-/// Serves load requests until a [`Command::Stop`] arrives or every sender
-/// drops.
+/// Serves load requests until the sender of the request queue drops. A stop
+/// drops it, and so does the drop of the last loader handle.
 ///
 /// The loop runs on its own thread and uses no Tokio resource. So a Tokio
 /// runtime can shut down at any time without a wait for this loop and without
 /// a wake into a stopped timer driver.
 pub(super) fn poll_loop<C: Codec>(
-    commands: &Receiver<Command<C::Payload>>,
+    requests: &Receiver<Request<C::Payload>>,
     consumer: &BaseConsumer<LogContext>,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
@@ -46,9 +46,9 @@ pub(super) fn poll_loop<C: Codec>(
 
         let mut wait = command_wait(&active, heartbeat);
         loop {
-            match commands.recv_timeout(wait) {
-                Ok(Command::Load(request)) => handle_request(request, &mut active, consumer),
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
+            match requests.recv_timeout(wait) {
+                Ok(request) => handle_request(request, &mut active, consumer),
+                Err(RecvTimeoutError::Disconnected) => {
                     debug!("Message loader poll loop shutting down");
                     return;
                 }

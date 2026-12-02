@@ -35,14 +35,14 @@ impl<C: Codec> KafkaLoader<C> {
     /// Whether the loader stopped. Then no poll thread runs, and none can
     /// start.
     pub(crate) fn has_stopped(&self) -> bool {
-        matches!(*self.lifecycle.lock(), Lifecycle::Stopped)
+        matches!(*self.lifecycle.lock(), Lifecycle::Stopped(_))
     }
 
     /// The end signal of the poll thread, or `None` when no thread runs.
     fn thread_end(&self) -> Option<Shared<oneshot::Receiver<()>>> {
         match &*self.lifecycle.lock() {
             Lifecycle::Running(running) => Some(running.ended.clone()),
-            Lifecycle::Idle(_) | Lifecycle::Stopped => None,
+            Lifecycle::Idle(_) | Lifecycle::Stopped(_) => None,
         }
     }
 }
