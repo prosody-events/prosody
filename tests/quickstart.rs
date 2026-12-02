@@ -148,8 +148,9 @@ async fn quickstart() -> Result<()> {
     })
     .await;
 
-    admin.delete_topic(&topic).await?;
+    let deleted = admin.delete_topic(&topic).await;
     let message_key = outcome?;
+    deleted?;
 
     assert_eq!(message_key, "message-key");
 

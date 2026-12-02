@@ -7,9 +7,8 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client = build_client(&source_topic, &telemetry_topic, true).await?;
-
-    let outcome = run_scenario(client, TEST_TIMEOUT, async |client| {
+    let setup = build_client(&source_topic, &telemetry_topic, true);
+    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -34,9 +33,12 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -46,9 +48,8 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, dest_topic) = create_telemetry_topics().await?;
     let dest: Topic = dest_topic.as_str().into();
 
-    let client = build_client(&dest_topic, &telemetry_topic, true).await?;
-
-    let outcome = run_scenario(client, TEST_TIMEOUT, async |client| {
+    let setup = build_client(&dest_topic, &telemetry_topic, true);
+    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client.send(dest, "sent-key", json!({"v": 1_i32})).await?;
@@ -106,9 +107,12 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&dest_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let dest_deleted = admin.delete_topic(&dest_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    dest_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -118,9 +122,8 @@ async fn emitter_disabled_no_events() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client = build_client(&source_topic, &telemetry_topic, false).await?;
-
-    let outcome = run_scenario(client, TEST_TIMEOUT, async |client| {
+    let setup = build_client(&source_topic, &telemetry_topic, false);
+    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -139,9 +142,12 @@ async fn emitter_disabled_no_events() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -151,9 +157,8 @@ async fn json_payload_contract_validation() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client = build_client(&source_topic, &telemetry_topic, true).await?;
-
-    let outcome = run_scenario(client, TEST_TIMEOUT, async |client| {
+    let setup = build_client(&source_topic, &telemetry_topic, true);
+    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -262,8 +267,11 @@ async fn json_payload_contract_validation() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 mod timer_events;

@@ -130,6 +130,8 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
     }
     .await;
     consumer.shutdown().await;
-    admin_client.delete_topic(&topic).await?;
-    outcome
+    let deleted = admin_client.delete_topic(&topic).await;
+    outcome?;
+    deleted?;
+    Ok(())
 }

@@ -112,8 +112,10 @@ where
 {
     TEST_RUNTIME.block_on(async {
         let outcome = body(&client).await;
-        client.shutdown().await?;
-        outcome
+        let shutdown = client.shutdown().await;
+        outcome?;
+        shutdown?;
+        Ok(())
     })
 }
 

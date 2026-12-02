@@ -7,10 +7,8 @@ async fn message_failed_event_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client: CassandraHighLevelClient<FailingHandler> =
-        build_typed_client(&source_topic, &telemetry_topic).await?;
-
-    let outcome = run_scenario(client, TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client::<FailingHandler>(&source_topic, &telemetry_topic);
+    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
         let (fail_tx, mut fail_rx) = channel(16);
         client.subscribe(FailingHandler { tx: fail_tx }).await?;
 
@@ -31,9 +29,12 @@ async fn message_failed_event_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -43,10 +44,8 @@ async fn timer_lifecycle_events_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client: CassandraHighLevelClient<TimerSchedulingHandler> =
-        build_typed_client(&source_topic, &telemetry_topic).await?;
-
-    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client::<TimerSchedulingHandler>(&source_topic, &telemetry_topic);
+    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (timer_tx, mut timer_rx) = channel(16);
         client
@@ -81,9 +80,12 @@ async fn timer_lifecycle_events_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -93,10 +95,8 @@ async fn timer_failed_event_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client: CassandraHighLevelClient<TimerFailingHandler> =
-        build_typed_client(&source_topic, &telemetry_topic).await?;
-
-    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client::<TimerFailingHandler>(&source_topic, &telemetry_topic);
+    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (timer_tx, mut timer_rx) = channel(16);
         client
@@ -131,9 +131,12 @@ async fn timer_failed_event_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -145,10 +148,12 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
 
     let mut defer = DeferConfigurationBuilder::default();
     defer.failure_threshold(1.0_f64);
-    let client: CassandraHighLevelClient<TransientMessageHandler> =
-        build_typed_client_with_defer(&source_topic, &telemetry_topic, defer).await?;
-
-    let outcome = run_scenario(client, DEFER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client_with_defer::<TransientMessageHandler>(
+        &source_topic,
+        &telemetry_topic,
+        defer,
+    );
+    let outcome = run_scenario(setup, DEFER_TEST_TIMEOUT, async |client| {
         let (done_tx, mut done_rx) = channel(16);
         client
             .subscribe(TransientMessageHandler { done_tx })
@@ -190,9 +195,12 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -204,10 +212,12 @@ async fn deferred_timer_timer_three_event_invariant() -> Result<()> {
 
     let mut defer = DeferConfigurationBuilder::default();
     defer.failure_threshold(1.0_f64);
-    let client: CassandraHighLevelClient<TransientTimerHandler> =
-        build_typed_client_with_defer(&source_topic, &telemetry_topic, defer).await?;
-
-    let outcome = run_scenario(client, DEFER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client_with_defer::<TransientTimerHandler>(
+        &source_topic,
+        &telemetry_topic,
+        defer,
+    );
+    let outcome = run_scenario(setup, DEFER_TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (done_tx, mut done_rx) = channel(16);
         client
@@ -256,9 +266,12 @@ async fn deferred_timer_timer_three_event_invariant() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -268,10 +281,8 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client: CassandraHighLevelClient<TimerCancellingHandler> =
-        build_typed_client(&source_topic, &telemetry_topic).await?;
-
-    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client::<TimerCancellingHandler>(&source_topic, &telemetry_topic);
+    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client.subscribe(TimerCancellingHandler { msg_tx }).await?;
 
@@ -323,9 +334,12 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -335,10 +349,8 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
     let (admin, telemetry_topic, source_topic) = create_telemetry_topics().await?;
     let source: Topic = source_topic.as_str().into();
 
-    let client: CassandraHighLevelClient<ClearAndScheduleHandler> =
-        build_typed_client(&source_topic, &telemetry_topic).await?;
-
-    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+    let setup = build_typed_client::<ClearAndScheduleHandler>(&source_topic, &telemetry_topic);
+    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client.subscribe(ClearAndScheduleHandler { msg_tx }).await?;
 
@@ -396,7 +408,10 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
         Ok(())
     })
     .await;
-    admin.delete_topic(&source_topic).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source_topic).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }

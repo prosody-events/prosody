@@ -153,6 +153,8 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
     .await;
 
     consumer.shutdown().await;
-    admin.delete_topic(&topic).await?;
-    outcome
+    let deleted = admin.delete_topic(&topic).await;
+    outcome?;
+    deleted?;
+    Ok(())
 }

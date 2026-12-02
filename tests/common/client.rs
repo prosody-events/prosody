@@ -4,7 +4,7 @@ use color_eyre::eyre::{Result, eyre};
 use prosody::high_level::{CassandraHighLevelClient, ClientHandler};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 /// Runs `scenario` against `client`, then shuts the client down.
 ///
@@ -30,17 +30,21 @@ where
     Ok(value)
 }
 
-/// Runs `scenario` against `client` under `deadline`, then shuts the client
-/// down on every path. See [`with_client`].
+/// Builds a client with `setup` and runs `scenario` against it. Then shuts the
+/// client down on every path. One deadline bounds the setup and the scenario.
+/// See [`with_client`].
 pub(crate) async fn run_scenario<T: ClientHandler<Payload = Value>>(
-    client: CassandraHighLevelClient<T>,
+    setup: impl Future<Output = Result<CassandraHighLevelClient<T>>>,
     deadline: Duration,
     scenario: impl AsyncFnOnce(&CassandraHighLevelClient<T>) -> Result<()>,
 ) -> Result<()> {
+    let expired = || eyre!("test timed out after {deadline:?}");
+    let end = Instant::now() + deadline;
+    let client = timeout_at(end, setup).await.map_err(|_| expired())??;
     with_client(client, async |client| {
-        timeout(deadline, scenario(client))
+        timeout_at(end, scenario(client))
             .await
-            .unwrap_or_else(|_| Err(eyre!("test timed out after {deadline:?}")))
+            .unwrap_or_else(|_| Err(expired()))
     })
     .await
 }

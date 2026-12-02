@@ -173,8 +173,9 @@ async fn handlers_run_inside_their_event_spans() -> Result<()> {
     })
     .await;
 
-    admin.delete_topic(&topic).await?;
+    let deleted = admin.delete_topic(&topic).await;
     let reports = outcome?;
+    deleted?;
 
     for (site, ok) in reports {
         assert!(ok, "{site} must succeed inside its event span");

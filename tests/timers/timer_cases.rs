@@ -1,6 +1,7 @@
 use super::*;
 
-/// Runs `test_fn` against a fresh environment under the test timeout.
+/// Runs `test_fn` against a fresh environment. One test timeout bounds the
+/// environment construction and `test_fn`.
 ///
 /// The environment shuts down on every path, also when `test_fn` fails or
 /// times out.
@@ -10,14 +11,14 @@ where
 {
     init_test_logging();
 
-    let mut env = TestEnvironment::new(test_name).await?;
-    let outcome = timeout(TIMER_TEST_TIMEOUT, test_fn(&mut env))
+    let expired = || eyre!("Test '{test_name}' timed out after {TIMER_TEST_TIMEOUT:?}");
+    let end = Instant::now() + TIMER_TEST_TIMEOUT;
+    let mut env = timeout_at(end, TestEnvironment::new(test_name))
         .await
-        .unwrap_or_else(|_| {
-            Err(eyre!(
-                "Test '{test_name}' timed out after {TIMER_TEST_TIMEOUT:?}"
-            ))
-        });
+        .map_err(|_| expired())??;
+    let outcome = timeout_at(end, test_fn(&mut env))
+        .await
+        .unwrap_or_else(|_| Err(expired()));
     env.cleanup().await;
     outcome
 }
@@ -349,16 +350,17 @@ async fn inline_replacement_fires_once_at_replacement_time() -> Result<()> {
     let (telemetry_topic, _) = common::kafka::create_topic_with_partitions(1).await?;
     let source_topic = source.to_string();
 
-    let client: CassandraHighLevelClient<InlineReplacementHandler> =
-        build_inline_replacement_client(&source_topic, telemetry_topic.as_ref()).await?;
-
-    let outcome = run_scenario(client, TIMER_TEST_TIMEOUT, async |client| {
+    let setup = build_inline_replacement_client(&source_topic, telemetry_topic.as_ref());
+    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
         inline_replacement_scenario(client, source).await
     })
     .await;
-    admin.delete_topic(&source).await?;
-    admin.delete_topic(&telemetry_topic).await?;
-    outcome
+    let source_deleted = admin.delete_topic(&source).await;
+    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
+    outcome?;
+    source_deleted?;
+    telemetry_deleted?;
+    Ok(())
 }
 
 /// Schedules a timer, replaces it, and checks that only the replacement fires.
