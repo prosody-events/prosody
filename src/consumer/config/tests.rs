@@ -2,6 +2,7 @@
 
 use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
 use crate::ByteSize;
+use crate::test_util::kafka::near_bound;
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
 use std::num::NonZeroU64;
@@ -34,23 +35,6 @@ fn required() -> ConsumerConfigurationBuilder {
         .bootstrap_servers(vec!["kafka:9092".to_owned()])
         .group_id("configuration");
     builder
-}
-
-/// A duration near one bound of a millisecond setting: zero, one millisecond,
-/// or `max`. It lies zero to about one second below or above that bound, so the
-/// bound itself and its nearest neighbors stay reachable.
-fn near_bound(max: Duration, anchor: u8, below: bool, exponent: u8) -> Duration {
-    let bound = match anchor % 3 {
-        0 => Duration::ZERO,
-        1 => Duration::from_millis(1),
-        _ => max,
-    };
-    let offset = Duration::from_nanos((1 << (exponent % 31)) - 1);
-    if below {
-        bound.saturating_sub(offset)
-    } else {
-        bound.saturating_add(offset)
-    }
 }
 
 /// A partition prefetch is accepted exactly when librdkafka can carry it as a
@@ -106,7 +90,7 @@ fn prop_millisecond_settings_accept_only_their_range(
         (ConsumerConfigurationBuilder::stall_threshold, day),
     ];
     for (set, max) in settings {
-        let value = near_bound(max, anchor, below, exponent);
+        let value = near_bound(Duration::from_millis(1), max, anchor, below, exponent);
         let config = set(&mut required(), value).build()?;
         let carried = value.as_millis() >= 1 && value <= max;
         if config.validate().is_ok() != carried {

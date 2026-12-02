@@ -140,7 +140,7 @@ pub(super) fn map_first_set_writes_keyset() -> Result<()> {
         Ok::<_, color_eyre::Report>(())
     })?;
     assert!(
-        cells.stored_coordinates(id).contains(&keyset_cell()),
+        block_on(cells.stored_coordinates(id)).contains(&keyset_cell()),
         "the first committed set writes a physical keyset cell"
     );
 

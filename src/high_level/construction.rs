@@ -57,6 +57,7 @@ where
     spawn_telemetry_emitter(
         &consumer_builders.emitter,
         &producer_config.bootstrap_servers,
+        producer_config.connections_max_idle,
         &telemetry,
         producer_config.mock,
     )?;

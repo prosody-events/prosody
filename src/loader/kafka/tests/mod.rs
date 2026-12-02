@@ -53,6 +53,7 @@ fn loader_config() -> LoaderConfiguration {
         bootstrap_servers: vec![BOOTSTRAP.to_owned()],
         group_id: "prosody-test".to_owned(),
         rack: None,
+        connections_max_idle: None,
         max_permits: 10,
         cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
         poll_interval: Duration::from_millis(1),
@@ -108,7 +109,7 @@ fn a_loader_holds_at_most_the_largest_permit_count() -> color_eyre::Result<()> {
 }
 
 fn producer() -> color_eyre::Result<FutureProducer> {
-    let producer: FutureProducer = base_config(BOOTSTRAP).create()?;
+    let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
     Ok(producer)
 }
 
@@ -187,7 +188,7 @@ async fn delete_records_multi(
 
 fn watermark_consumer() -> color_eyre::Result<Arc<BaseConsumer>> {
     Ok(Arc::new(
-        base_config(BOOTSTRAP)
+        base_config(BOOTSTRAP, None)
             .set("group.id", "prosody-test-setup")
             .create()?,
     ))

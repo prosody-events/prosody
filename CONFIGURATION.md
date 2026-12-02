@@ -10,6 +10,7 @@ environment variables for unset fields, so you can mix both approaches.
 | `PROSODY_BOOTSTRAP_SERVERS` | Kafka servers to connect to                        | -            | ✓        | ✓        |
 | `PROSODY_GROUP_ID`          | Consumer group name                                | -            | ✓        |          |
 | `PROSODY_KAFKA_RACK`        | Fetch from a replica in this rack (see [Rack affinity](#rack-affinity)) | - | ✓ |          |
+| `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE` | Close a broker connection after this long without traffic (see [Idle broker connections](#idle-broker-connections)) | - | ✓ | ✓ |
 | `PROSODY_SUBSCRIBED_TOPICS` | Topics to read from                                | -            | ✓        |          |
 | `PROSODY_ALLOWED_EVENTS`    | Only process events matching these prefixes        | (all)        | ✓        |          |
 | `PROSODY_SOURCE_SYSTEM`     | Tag for outgoing messages (prevents reprocessing)  | `<group id>` |          | ✓        |
@@ -182,6 +183,30 @@ Each rack setting also has a `_FILE` form, for example `PROSODY_KAFKA_RACK_FILE`
 file that holds the value, which Prosody reads once at startup. Use it when a setup step finds
 the rack after the process environment is fixed. The plain variable has priority over the file.
 Prosody trims the value from either source. A blank value or `none` means no rack.
+
+## Idle broker connections
+
+Some networks drop an idle TCP flow without notice. EC2 connection tracking on Nitro v6
+instances, NAT gateways, and Network Load Balancers drop it after 350 seconds. Azure drops it
+after 240 seconds. A request on a dropped flow gets no reply. librdkafka waits for
+`socket.timeout.ms`, 60 seconds by default, and then connects again. A producer send that waits
+for delivery waits the same time.
+
+Prosody turns on TCP keep-alive for every broker connection. The host kernel sends the probes,
+at the interval in its `net.ipv4.tcp_keepalive_time`, `tcp_keepalive_intvl`, and
+`tcp_keepalive_probes` settings. librdkafka cannot set that interval. A probe interval below the
+network's drop time keeps each flow open. Kubernetes can set these values for each pod with
+`securityContext.sysctls`. At the Linux default of 2 hours, keep-alive has no effect.
+
+When you cannot tune keep-alive, set `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE`. The client then
+closes a broker connection after that long without traffic, and connects again when it needs
+that broker. Set it below the network's drop time, for example `230s` for a 350-second or a
+240-second limit. The value must be between 62s and about 24 days. A shorter limit can close a
+connection that waits for a reply.
+
+The consumer, the producer, and each client that they create use the limit. An admin client
+uses it only when the admin configuration comes from its builder. `AdminConfiguration::new`
+sets no limit.
 
 ## Telemetry
 
