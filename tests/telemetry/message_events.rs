@@ -8,7 +8,8 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_client(&source_topic, &telemetry_topic, true);
-    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -31,14 +32,8 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
         .await?;
         assert_message_two_event_invariant(&events, true)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -49,7 +44,8 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
     let dest: Topic = dest_topic.as_str().into();
 
     let setup = build_client(&dest_topic, &telemetry_topic, true);
-    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
+    let topics = [dest_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client.send(dest, "sent-key", json!({"v": 1_i32})).await?;
@@ -105,14 +101,8 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
             "sent: hostname should be non-empty"
         );
         Ok(())
-    })
-    .await;
-    let dest_deleted = admin.delete_topic(&dest_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    dest_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -123,7 +113,8 @@ async fn emitter_disabled_no_events() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_client(&source_topic, &telemetry_topic, false);
-    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -140,14 +131,8 @@ async fn emitter_disabled_no_events() -> Result<()> {
 
         assert_no_telemetry_events(&telemetry_consumer, Duration::from_secs(5)).await?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -158,7 +143,8 @@ async fn json_payload_contract_validation() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_client(&source_topic, &telemetry_topic, true);
-    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client
             .subscribe(FallibleTestHandler {
@@ -265,13 +251,7 @@ async fn json_payload_contract_validation() -> Result<()> {
         .await?;
         assert_succeeded_contract(&succeeded, "contract-key")?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 mod timer_events;

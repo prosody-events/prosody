@@ -8,7 +8,8 @@ async fn message_failed_event_on_kafka() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_typed_client::<FailingHandler>(&source_topic, &telemetry_topic);
-    let outcome = run_scenario(setup, TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TEST_TIMEOUT, admin, &topics, async |client| {
         let (fail_tx, mut fail_rx) = channel(16);
         client.subscribe(FailingHandler { tx: fail_tx }).await?;
 
@@ -27,14 +28,8 @@ async fn message_failed_event_on_kafka() -> Result<()> {
         .await?;
         assert_message_two_event_invariant(&events, false)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -45,7 +40,8 @@ async fn timer_lifecycle_events_on_kafka() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_typed_client::<TimerSchedulingHandler>(&source_topic, &telemetry_topic);
-    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (timer_tx, mut timer_rx) = channel(16);
         client
@@ -78,14 +74,8 @@ async fn timer_lifecycle_events_on_kafka() -> Result<()> {
         .await?;
         assert_timer_three_event_invariant(&events, "application", true)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -96,7 +86,8 @@ async fn timer_failed_event_on_kafka() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_typed_client::<TimerFailingHandler>(&source_topic, &telemetry_topic);
-    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (timer_tx, mut timer_rx) = channel(16);
         client
@@ -129,14 +120,8 @@ async fn timer_failed_event_on_kafka() -> Result<()> {
         .await?;
         assert_timer_three_event_invariant(&events, "application", false)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -153,7 +138,8 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
         &telemetry_topic,
         defer,
     );
-    let outcome = run_scenario(setup, DEFER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, DEFER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (done_tx, mut done_rx) = channel(16);
         client
             .subscribe(TransientMessageHandler { done_tx })
@@ -193,14 +179,8 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
         .await?;
         assert_timer_three_event_invariant(&events, "deferredMessage", true)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,7 +197,8 @@ async fn deferred_timer_timer_three_event_invariant() -> Result<()> {
         &telemetry_topic,
         defer,
     );
-    let outcome = run_scenario(setup, DEFER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, DEFER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         let (done_tx, mut done_rx) = channel(16);
         client
@@ -264,14 +245,8 @@ async fn deferred_timer_timer_three_event_invariant() -> Result<()> {
         // The deferredTimer retry timer must also have its three events.
         assert_timer_three_event_invariant(&all_events, "deferredTimer", true)?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -282,7 +257,8 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_typed_client::<TimerCancellingHandler>(&source_topic, &telemetry_topic);
-    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client.subscribe(TimerCancellingHandler { msg_tx }).await?;
 
@@ -332,14 +308,8 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
             .ok_or_else(|| eyre!("cancelled event not found"))?;
         assert_timer_cancelled_contract(cancelled, "cancel-key")?;
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -350,7 +320,8 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
     let source: Topic = source_topic.as_str().into();
 
     let setup = build_typed_client::<ClearAndScheduleHandler>(&source_topic, &telemetry_topic);
-    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_str()];
+    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
         let (msg_tx, mut msg_rx) = channel(16);
         client.subscribe(ClearAndScheduleHandler { msg_tx }).await?;
 
@@ -406,12 +377,6 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
              types: {types:?}"
         );
         Ok(())
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source_topic).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }

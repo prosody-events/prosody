@@ -351,16 +351,11 @@ async fn inline_replacement_fires_once_at_replacement_time() -> Result<()> {
     let source_topic = source.to_string();
 
     let setup = build_inline_replacement_client(&source_topic, telemetry_topic.as_ref());
-    let outcome = run_scenario(setup, TIMER_TEST_TIMEOUT, async |client| {
+    let topics = [source_topic.as_str(), telemetry_topic.as_ref()];
+    let scenario = run_scenario(setup, TIMER_TEST_TIMEOUT, admin, &topics, async |client| {
         inline_replacement_scenario(client, source).await
-    })
-    .await;
-    let source_deleted = admin.delete_topic(&source).await;
-    let telemetry_deleted = admin.delete_topic(&telemetry_topic).await;
-    outcome?;
-    source_deleted?;
-    telemetry_deleted?;
-    Ok(())
+    });
+    Box::pin(scenario).await
 }
 
 /// Schedules a timer, replaces it, and checks that only the replacement fires.
