@@ -88,10 +88,10 @@ where
     /// Builds a reader over the shared `deps` bundle for `descriptor`, routed
     /// under `subsystem`.
     ///
-    /// The heavy handles (backend stores, message loader, byte-budgeted cache)
-    /// are cloned from `deps`, so composing one bundle and building several
-    /// readers shares one session and cache. The effective read-cache TTL and
-    /// collection name are validated here.
+    /// The reader clones its stores, its loader if the family has one, and its
+    /// byte-budgeted cache from `deps`. Several readers built from one bundle
+    /// share one session and one cache. This function validates the effective
+    /// read-cache TTL and the collection name.
     ///
     /// # Errors
     ///
