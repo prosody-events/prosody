@@ -147,6 +147,7 @@ async fn retry_refinalize_overwrites_the_same_event_marker() -> Result<()> {
     let marker = fx
         .cells
         .unsettled_marker_of(&fx.value_id())
+        .await
         .ok_or_else(|| eyre!("no unsettled marker after the re-stage"))?;
     assert_eq!(marker.event(), event, "the marker stays the same event's");
     assert_eq!(
@@ -175,7 +176,7 @@ async fn retry_refinalize_overwrites_the_same_event_marker() -> Result<()> {
         "the retry's extra cell commits with the rest of its stage"
     );
     assert!(
-        fx.cells.unsettled_marker_of(&fx.value_id()).is_none(),
+        fx.cells.unsettled_marker_of(&fx.value_id()).await.is_none(),
         "the settle deleted the single (overwritten) event marker"
     );
     Ok(())

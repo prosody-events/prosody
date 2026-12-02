@@ -263,7 +263,7 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
         "after_abort reads the promoted value",
     );
     assert!(
-        cells.provisional_coordinates(&cart_id).is_empty(),
+        cells.provisional_coordinates(&cart_id).await.is_empty(),
         "the promote completed before the dedup write",
     );
     Ok(())
@@ -363,11 +363,11 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
     );
     // Both collections have resolved state before the hook returns.
     assert!(
-        cells.provisional_coordinates(&cart_id).is_empty(),
+        cells.provisional_coordinates(&cart_id).await.is_empty(),
         "rollback removed the rejected stage",
     );
     assert!(
-        cells.provisional_coordinates(&wishlist_id).is_empty(),
+        cells.provisional_coordinates(&wishlist_id).await.is_empty(),
         "wishlist promoted clean",
     );
     Ok(())

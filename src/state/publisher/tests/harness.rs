@@ -217,7 +217,8 @@ impl Harness {
             .await?
             .0
             .into_inner();
-        let durable = committed.is_some() || !self.cells.provisional_coordinates(&id).is_empty();
+        let durable =
+            committed.is_some() || !self.cells.provisional_coordinates(&id).await.is_empty();
         Ok((result, durable))
     }
 
