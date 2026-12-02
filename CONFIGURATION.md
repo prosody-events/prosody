@@ -34,7 +34,7 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 | `PROSODY_COMMIT_INTERVAL`        | How often to save progress to Kafka; must be between 1ms and 24h | 1s |
 | `PROSODY_POLL_INTERVAL`          | How often to serve Kafka events and store offsets    | 100ms                  |
 | `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget; handlers complete freely before cancellation fires near the deadline | 30s |
-| `PROSODY_STALL_THRESHOLD`        | Report unhealthy if no progress for this long        | 5m                     |
+| `PROSODY_STALL_THRESHOLD`        | Report unhealthy if no progress for this long (1ms to 24h) | 5m               |
 | `PROSODY_STATISTICS_INTERVAL`    | How often librdkafka reports client statistics; must be between 1ms and 24h | 5s |
 | `PROSODY_PROBE_PORT`             | HTTP port for health checks ('none' to disable)      | 8000                   |
 | `PROSODY_FAILURE_TOPIC`          | Send unprocessable messages here (dead letter queue) | -                      |

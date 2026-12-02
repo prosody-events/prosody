@@ -56,6 +56,10 @@ const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
 /// consumers use 256 or less.
 pub(crate) const MAX_UNCOMMITTED: usize = 1024;
 
+/// Longest stall threshold. The consumer adds the threshold to an instant and
+/// multiplies it, so a finite maximum prevents an overflow panic.
+const MAX_STALL_THRESHOLD: Duration = Duration::from_hours(24);
+
 /// Longest fetch wait. librdkafka warns unless the wait is at least one second
 /// below its socket timeout, which keeps the 60-second default.
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
@@ -230,7 +234,7 @@ pub struct ConsumerConfiguration {
     /// partition is considered stalled, and the liveness probe will report an
     /// unhealthy status.
     ///
-    /// The minimum is 1 millisecond.
+    /// The accepted range is 1 millisecond to 24 hours.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_STALL_THRESHOLD\", \
                    Duration::from_mins(5))?",
@@ -430,7 +434,7 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// Validates the stall threshold. Each heartbeat loop waits a fifth of it, so
 /// a shorter threshold makes those loops spin.
 fn validate_stall_threshold(threshold: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*threshold, Duration::MAX)
+    validate_millis(*threshold, MAX_STALL_THRESHOLD)
 }
 
 /// Validates the fetch wait. With a zero wait, an idle consumer sends fetch

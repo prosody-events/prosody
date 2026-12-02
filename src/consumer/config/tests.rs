@@ -87,7 +87,8 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
 /// The validator accepts a millisecond setting exactly when it is at least one
 /// whole millisecond and at most the setting's maximum. For librdkafka, a
 /// shorter duration truncates to zero milliseconds, which has a special
-/// meaning. A shorter stall threshold makes each heartbeat loop spin.
+/// meaning. A shorter stall threshold makes each heartbeat loop spin, and a
+/// longer one overflows the deadline arithmetic of the consumer.
 ///
 /// Falsify: move either bound in `validate_millis`, raise a maximum, or drop
 /// the validator of any setting.
@@ -102,7 +103,7 @@ fn prop_millisecond_settings_accept_only_their_range(
         (ConsumerConfigurationBuilder::commit_interval, day),
         (ConsumerConfigurationBuilder::statistics_interval, day),
         (ConsumerConfigurationBuilder::fetch_wait, wait_max),
-        (ConsumerConfigurationBuilder::stall_threshold, Duration::MAX),
+        (ConsumerConfigurationBuilder::stall_threshold, day),
     ];
     for (set, max) in settings {
         let value = near_bound(max, anchor, below, exponent);
