@@ -224,7 +224,7 @@ fn scan_resolution_is_read_only() -> Result<()> {
             .await?;
         seed_commit_evidence(&lower, &cref).await?;
         assert_eq!(
-            cells.provisional_coordinates(&id),
+            cells.provisional_coordinates(&id).await,
             vec![cell_at(4)],
             "the prior event committed provisional is seeded"
         );
@@ -238,7 +238,7 @@ fn scan_resolution_is_read_only() -> Result<()> {
             "the committed clear resolves to absent, so the scan yields nothing"
         );
         assert_eq!(
-            cells.provisional_coordinates(&id),
+            cells.provisional_coordinates(&id).await,
             vec![cell_at(4)],
             "the scan must not durably resolve the prior event provisional (read-only): a scan \
              write-back could clobber a newer commit of the same cell"

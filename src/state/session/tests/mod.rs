@@ -332,8 +332,8 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
             .into_inner(),
         Some(Bytes::from_static(b"V")),
     );
-    assert_eq!(fx.cells.provisional_coordinates(&cart_id), []);
-    assert!(fx.cells.unsettled_marker_of(&cart_id).is_none());
+    assert_eq!(fx.cells.provisional_coordinates(&cart_id).await, []);
+    assert!(fx.cells.unsettled_marker_of(&cart_id).await.is_none());
 
     // Sibling isolation: the rollback drained only cart; wishlist stands.
     let touched = fx.dirty.touched(&fx.state_key.key);
@@ -424,7 +424,7 @@ async fn promote_receipt(
         _ => bail!("unexpected promote result"),
     }
     fx.set_poison(None);
-    assert_no_settlement_residue(&fx.cells, &fx.value_id())?;
+    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
     Ok(())
 }
 

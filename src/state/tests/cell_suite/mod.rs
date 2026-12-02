@@ -37,7 +37,6 @@ use futures::{Stream, StreamExt};
 use quickcheck::{Arbitrary, Gen};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::future::{Future, ready};
 use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
@@ -238,37 +237,30 @@ pub(crate) trait ShapeProbe {
 pub(crate) struct MemoryShapeProbe(pub(crate) MemoryCells);
 
 impl ShapeProbe for MemoryShapeProbe {
-    fn cell_rows<'a, 'b>(
-        &'a self,
-        id: &'b CollectionId,
-    ) -> impl Future<Output = Result<RowKeys>> + use<'a, 'b> {
-        ready(Ok(self
+    async fn cell_rows(&self, id: &CollectionId) -> Result<RowKeys> {
+        Ok(self
             .0
             .stored_coordinates(id)
+            .await
             .into_iter()
             .map(|cell| row_key(&cell))
-            .collect()))
+            .collect())
     }
 
-    fn unsettled_marker<'a, 'b>(
-        &'a self,
-        id: &'b CollectionId,
-    ) -> impl Future<Output = Result<Option<ProbedMarker>>> + use<'a, 'b> {
-        ready(Ok(self.0.unsettled_marker_of(id).map(|marker| {
+    async fn unsettled_marker(&self, id: &CollectionId) -> Result<Option<ProbedMarker>> {
+        Ok(self.0.unsettled_marker_of(id).await.map(|marker| {
             let (staged, clears) = probed_parts(&marker);
             (marker.event(), staged, clears)
-        })))
+        }))
     }
 
-    fn provisional_rows<'a, 'b>(
-        &'a self,
-        id: &'b CollectionId,
-    ) -> impl Future<Output = Result<RowKeys>> + use<'a, 'b> {
-        ready(Ok(self
+    async fn provisional_rows(&self, id: &CollectionId) -> Result<RowKeys> {
+        Ok(self
             .0
             .provisional_coordinates(id)
+            .await
             .iter()
             .map(row_key)
-            .collect()))
+            .collect())
     }
 }

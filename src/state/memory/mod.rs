@@ -1,7 +1,7 @@
 //! In-memory keyed-state stores.
 
 use super::cell::{Cell, Committed, Projection, ProvisionalCell, ProvisionalWrite};
-use super::cell_key::{CellKey, Coordinate, Direction, Scan, Section};
+use super::cell_key::{CellKey, Coordinate, Scan, Section};
 use super::marker::{EventMarker, MarkerState, SectionClear};
 use super::resolve::{EvidenceLookup, ResolveCellError};
 use super::store::{
@@ -18,7 +18,7 @@ use futures::Stream;
 use scc::hash_map::Entry;
 use smallvec::SmallVec;
 use std::convert::Infallible;
-use std::future::{Future, ready};
+use std::future::Future;
 use tokio::task::coop::cooperative;
 
 mod cells;
@@ -45,8 +45,8 @@ impl MemoryCellStore {
 
     /// Returns the raw cell through [`MemoryCells::read_committed_cell`].
     /// A missing row represents committed absence.
-    fn read_raw(&self, collection: &CollectionId, cell: CellRef<'_>) -> Cell {
-        self.cells.read_committed_cell(collection, cell)
+    async fn read_raw(&self, collection: &CollectionId, cell: CellRef<'_>) -> Cell {
+        self.cells.read_committed_cell(collection, cell).await
     }
 
     /// The shared cell map.
@@ -56,21 +56,13 @@ impl MemoryCellStore {
 
     /// Deletes cells outside the frozen survivors of a section clear.
     async fn erase_clear(&self, collection: &CollectionId, clear: &SectionClear) {
-        let mut removed: Vec<CellKey> = Vec::new();
-        self.map().iter_sync(|(id, cell), _stored| {
-            if id == collection
-                && cell.section == clear.section()
-                && clear.survivors().binary_search(&cell.coordinate).is_err()
-            {
-                removed.push(cell.clone());
-            }
-            true
-        });
-        for cell in removed {
-            self.map()
-                .remove_async(&(collection.clone(), cell.clone()))
-                .await;
-        }
+        self.map()
+            .retain_async(|(id, cell), _stored| {
+                id != collection
+                    || cell.section != clear.section()
+                    || clear.survivors().binary_search(&cell.coordinate).is_ok()
+            })
+            .await;
     }
 
     /// Applies resolved values without marker resolution.
@@ -121,9 +113,8 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
         collection: &'a CollectionId,
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
-        let committed = EvidenceLookup::new(self, collection)
-            .resolve(self.read_raw(collection, cell))
-            .await?;
+        let raw = self.read_raw(collection, cell).await;
+        let committed = EvidenceLookup::new(self, collection).resolve(raw).await?;
         Ok((
             Committed::new(committed.into_inner().map(P::from_value)),
             None,
@@ -136,17 +127,15 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
         section: Section,
         batch: &'a ReadBatch<'_>,
     ) -> Result<CacheBatch<P>, Self::Error> {
-        let lookup = EvidenceLookup::new(self, collection);
+        let lookup = &EvidenceLookup::new(self, collection);
         batch
             .read(|coordinate| {
-                let raw = self.read_raw(
-                    collection,
-                    CellRef {
+                cooperative(async move {
+                    let cell = CellRef {
                         section,
                         coordinate,
-                    },
-                );
-                cooperative(async {
+                    };
+                    let raw = self.read_raw(collection, cell).await;
                     let committed = lookup.resolve(raw).await?;
                     Ok((
                         Committed::new(committed.into_inner().map(P::from_value)),
@@ -163,24 +152,11 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
         scan: Scan<'a>,
     ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         try_stream! {
-            // Snapshot the matching raw cells synchronously (scc holds no
-            // borrowing iterator across an await), then resolve each lazily.
-            let mut raw: Vec<(CellKey, Cell)> = Vec::new();
-            self.map().iter_sync(|(id, cell), stored| {
-                if id == collection && cell.section == scan.section && scan.contains(&cell.coordinate) {
-                    raw.push((cell.clone(), stored.to_cell()));
-                }
-                true
-            });
-            raw.sort_by(|(a, _), (b, _)| a.coordinate.cmp(&b.coordinate));
-            if scan.dir == Direction::Backward {
-                raw.reverse();
-            }
             // The resolved fast path touches no tokio leaf, so a large in-memory
             // scan would drain in one poll; a per-item `cooperative` yield point
             // fires every ~128 items.
             let lookup = EvidenceLookup::new(self, collection);
-            for (cell, stored) in raw {
+            for (cell, stored) in self.cells.snapshot(collection, scan).await {
                 let committed =
                     cooperative(lookup.resolve(stored)).await?;
                 if let Some(bytes) = committed.into_inner() {
@@ -192,15 +168,15 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
 }
 
 impl CellStore for MemoryCellStore {
-    fn provisional_cell_at<'a>(
+    async fn provisional_cell_at<'a>(
         &'a self,
         collection: &'a CollectionId,
         cell: &'a CellKey,
-    ) -> impl Future<Output = Result<Option<ProvisionalCell>, Self::Error>> + Send + use<'a> {
-        ready(Ok(match self.read_raw(collection, cell.as_ref()) {
+    ) -> Result<Option<ProvisionalCell>, Self::Error> {
+        Ok(match self.read_raw(collection, cell.as_ref()).await {
             Cell::Provisional(provisional) => Some(provisional),
             Cell::Resolved(_) => None,
-        }))
+        })
     }
 
     fn provisional_many<'a>(
@@ -279,12 +255,7 @@ impl CellStore for MemoryCellStore {
         &'a self,
         collection: &'a CollectionId,
     ) -> Result<MarkerState, Self::Error> {
-        Ok(self
-            .cells
-            .markers
-            .read_async(collection, |_, state| state.clone())
-            .await
-            .unwrap_or_default())
+        Ok(self.cells.marker_state(collection).await)
     }
 
     async fn commit_provisional<'a>(
@@ -362,3 +333,6 @@ impl CellStore for MemoryCellStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
