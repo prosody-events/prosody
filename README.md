@@ -377,6 +377,8 @@ let value = reader.get("customer-123").await?; // committed value from the ownin
 
 A reader observes only **committed** state — never an in-flight value and never
 the reader's own writes — read from a single publication source per operation.
+There is no ordering guarantee across sources.
+
 Reads are cached for 5 seconds by default. Override the default per process
 with `PROSODY_STATE_READ_CACHE_TTL` (`none` disables caching), or per
 collection with `.read_cache(...)`, which always wins over the process
@@ -386,15 +388,20 @@ the read cache uses `PROSODY_STATE_OWNED_CACHE_SIZE` when set, or 1 MiB when
 both size variables are unset. Pass
 `ReadCachePolicy::Disabled` to `.read_cache(...)` when one
 collection must always read the store despite an enabled process default. A
-cached value was the store's committed answer within the last cache TTL. There
-is no ordering guarantee across sources. The two TTLs never interact: `.ttl`
-bounds how long the owner's written state is **retained** (Cassandra `USING
-TTL`, seconds granularity); `.read_cache` bounds how **stale** this read-only
-client tolerates a cached value (sub-second `Duration`s are fine). A process
-with no consumer of its own can build `StateReaderDependencies::cassandra`,
-then pass it to `StateReaderClient::new`. The high-level client shares one
-dependency family across its consumer and all readers, so composing a reader
-never opens a second Cassandra session, Kafka loader, or cache.
+cached value was the store's committed answer within the last cache TTL. The
+two TTLs never interact: `.ttl` bounds how long the owner's written state is
+**retained** (Cassandra `USING TTL`, seconds granularity); `.read_cache` bounds
+how **stale** this read-only client tolerates a cached value (sub-second
+`Duration`s are fine).
+
+**Standalone readers.** A process with no consumer of its own can build
+`StateReaderDependencies::cassandra`, then pass it to `StateReaderClient::new`.
+These dependencies start no Kafka client, and a reader over them cannot read a
+Kafka message reference. Dependencies from
+`StateReaderDependencies::cassandra_with_loader` read every cell type. The
+high-level client shares one dependency family across its consumer and all
+readers. A new reader thus never opens a second Cassandra session, Kafka
+loader, or cache.
 
 **Routing rows.** A reader finds the state of a collection through routing
 rows. A consumer writes the row of a topic just before a handler for that topic

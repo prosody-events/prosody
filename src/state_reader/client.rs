@@ -2,15 +2,16 @@
 
 use crate::codec::Codec;
 use crate::state::descriptor::StateDescriptor;
-use crate::state_reader::backend::{CassandraReaderBackend, ReaderBackend};
+use crate::state_reader::backend::ReaderBackend;
 use crate::state_reader::{StateReader, StateReaderDependencies, StateReaderError};
 use crate::subsystem::SubsystemName;
 
 /// A standalone client for published keyed-state reads.
 ///
-/// It retains the Cassandra session, Kafka message loader, caches, and source
-/// snapshots supplied as dependencies. Those components can be shared with a
-/// producer or consumer, while this client's lifecycle remains independent.
+/// It retains the stores, the message loader if the family has one, the
+/// caches, and the source snapshots supplied as dependencies. Those components
+/// can be shared with a producer or consumer, while this client's lifecycle
+/// remains independent.
 pub struct StateReaderClient<C: Codec, B> {
     deps: StateReaderDependencies<C, B>,
 }
@@ -58,7 +59,3 @@ where
         self.deps.clone()
     }
 }
-
-/// Standalone reader client backed by Cassandra and Kafka.
-pub type CassandraStateReaderClient<C = crate::JsonCodec> =
-    StateReaderClient<C, CassandraReaderBackend<C>>;
