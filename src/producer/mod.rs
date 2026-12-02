@@ -4,8 +4,7 @@
 //! Kafka topics. It handles configuration, message serialization, and injection
 //! of OpenTelemetry context for distributed tracing.
 
-use crate::kafka::{LogContext, base_config};
-use derive_builder::Builder;
+use crate::kafka::LogContext;
 use educe::Educe;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use quick_cache::sync::Cache;
@@ -14,7 +13,6 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
-use std::env::var;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -28,101 +26,20 @@ use crate::codec::{JsonCodec, SerializeBufGuard};
 use crate::producer::injector::RecordInjector;
 use crate::propagator::new_propagator;
 use crate::telemetry::sender::TelemetrySender;
-use crate::util::{
-    DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_env, from_env_with_fallback,
-    from_option_duration_env_with_fallback, from_vec_env,
-};
-use crate::{Codec, EventIdentity, Key, SOURCE_SYSTEM_HEADER, Topic, mock_cluster_bootstrap};
+use crate::{Codec, EventIdentity, Key, SOURCE_SYSTEM_HEADER, Topic};
 use std::marker::PhantomData;
 use tracing::field::debug;
 use tracing::info;
-use whoami::hostname;
 
+mod config;
 mod error;
 mod injector;
 
+use config::client_config;
+pub use config::{
+    ProducerConfiguration, ProducerConfigurationBuilder, ProducerConfigurationBuilderError,
+};
 pub use error::ProducerError;
-
-/// Environment variable name for the source system identifier.
-const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
-
-/// Configuration for the Kafka producer.
-///
-/// This struct holds all the necessary configuration options for creating a
-/// Kafka producer. It uses the Builder pattern for flexible initialization and
-/// supports loading values from environment variables.
-#[derive(Builder, Clone, Debug, Validate)]
-pub struct ProducerConfiguration {
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub bootstrap_servers: Vec<String>,
-
-    /// Timeout for send operations.
-    ///
-    /// Environment variable: `PROSODY_SEND_TIMEOUT`
-    /// Default: 1 second
-    ///
-    /// If set to `None`, the sender will retry indefinitely.
-    #[builder(
-        default = "from_option_duration_env_with_fallback(\"PROSODY_SEND_TIMEOUT\", \
-                   Duration::from_secs(1))?",
-        setter(into)
-    )]
-    pub send_timeout: Option<Duration>,
-
-    /// Idempotence cache size.
-    ///
-    /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
-    /// Default: 8192
-    ///
-    /// Set to 0 to disable the producer idempotence cache.
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_IDEMPOTENCE_CACHE_SIZE\", \
-                   DEFAULT_IDEMPOTENCE_CACHE_SIZE)?",
-        setter(into)
-    )]
-    pub idempotence_cache_size: usize,
-
-    /// Name of producing system.
-    ///
-    /// Environment variable: `PROSODY_SOURCE_SYSTEM`
-    /// Default: None (must be specified)
-    #[builder(default = "from_env(PROSODY_SOURCE_SYSTEM)?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub source_system: String,
-
-    /// Use a mock producer for testing purposes.
-    ///
-    /// Environment variable: `PROSODY_MOCK`
-    /// Default: false
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
-        setter(into)
-    )]
-    pub mock: bool,
-}
-
-impl ProducerConfigurationBuilder {
-    /// Currently configured source system, if any.
-    #[must_use]
-    pub(crate) fn configured_source_system(&self) -> Option<String> {
-        self.source_system
-            .clone()
-            .or_else(|| var(PROSODY_SOURCE_SYSTEM).ok())
-    }
-}
-
-impl ProducerConfiguration {
-    /// Creates a new `ProducerConfigurationBuilder`.
-    #[must_use]
-    pub fn builder() -> ProducerConfigurationBuilder {
-        ProducerConfigurationBuilder::default()
-    }
-}
 
 /// High-level Kafka producer implementation.
 ///
@@ -193,30 +110,13 @@ impl<C: Codec> ProsodyProducer<C> {
 
         let send_timeout = config.send_timeout.map_or(Timeout::Never, Timeout::After);
 
-        let bootstrap = if config.mock {
-            mock_cluster_bootstrap()
-        } else {
-            config.bootstrap_servers.join(",")
-        };
-
-        let mut client_config = base_config(bootstrap);
-        client_config
-            .set("client.id", hostname()?)
-            .set("compression.codec", "lz4")
-            .set("enable.idempotence", "true")
-            // Set the partitioner explicitly so it matches librdkafka's current
-            // default. The reader's `partition_for_key` computes crc32(key) % count.
-            // Setting it here keeps produced messages on the same partition even if a
-            // future librdkafka release changes its default partitioner.
-            .set("partitioner", "consistent_random");
-
         let idempotence_cache = NonZeroUsize::new(config.idempotence_cache_size)
             .map(|size| Arc::new(Cache::new(size.into())));
 
         Ok(Self {
             send_timeout,
             source_system: config.source_system.clone().into_boxed_str(),
-            producer: client_config.create_with_context(LogContext)?,
+            producer: client_config(config)?.create_with_context(LogContext)?,
             idempotence_cache,
             propagator: new_propagator(),
             telemetry,
