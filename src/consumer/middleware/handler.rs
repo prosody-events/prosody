@@ -3,7 +3,7 @@ use std::future::Future;
 
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::error::ClassifyError;
 use crate::timers::Trigger;
 
@@ -399,6 +399,9 @@ where
     ) -> impl Future<Output = Result<H::Output, H::Error>> + Send
     where
         C: EventContext<Payload = H::Payload>;
+
+    /// Wraps `message` as the record kind this method handles.
+    fn record(message: ConsumerMessage<Self::MessagePayload>) -> ConsumerRecord<H::Payload>;
 }
 
 pub(crate) struct OnMessage;
@@ -420,6 +423,10 @@ where
     {
         handler.on_message(context, message, demand_type)
     }
+
+    fn record(message: ConsumerMessage<H::Payload>) -> ConsumerRecord<H::Payload> {
+        ConsumerRecord::Message(message)
+    }
 }
 
 pub(crate) struct OnExcise;
@@ -440,5 +447,9 @@ where
         C: EventContext<Payload = H::Payload>,
     {
         handler.on_excise(context, message, demand_type)
+    }
+
+    fn record(message: ConsumerMessage<()>) -> ConsumerRecord<H::Payload> {
+        ConsumerRecord::Excise(message)
     }
 }

@@ -9,13 +9,14 @@
 //! `response-awaited` repeats rather than comma-separating because a comma is a
 //! legal character in a [`SubsystemName`].
 //!
-//! A record whose reserved headers are unusable yields no request and one
-//! counted rejection, on a consumer configured to answer for a subsystem. A
-//! consumer that answers for none never reads the headers, so it counts
-//! nothing. It is never a failed event: asking for a response badly is not a
-//! reason to stop processing the message. The count is per decode, not per
-//! record — a poll, a deferred reload and a state read each decode the same
-//! record — so read the counter as a rate, never as a population.
+//! Every decode reads the headers into one [`RequestHeaders`] value, whatever
+//! subsystem the consumer answers for. Each reader then derives its own
+//! [`ResultRequest`] from that value. A record whose reserved headers are
+//! unusable yields no request and one counted rejection. It is never a failed
+//! event: asking for a response badly is not a reason to stop processing the
+//! message. The count is per decode, not per record. A poll, a deferred reload
+//! and a state read each decode the same record, so read the counter as a rate,
+//! never as a population.
 //!
 //! [`ProsodyRequester`](crate::peer::requester::ProsodyRequester) writes these
 //! headers through the same names this module reserves, so the writer and this
@@ -28,6 +29,7 @@ use crate::subsystem::SubsystemName;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
+use smallvec::SmallVec;
 use std::str;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,6 +88,21 @@ pub(crate) struct ResultRequest {
     deadline: RequestDeadline,
 }
 
+/// The subsystems that one record awaits. One or two names stay inline.
+pub(crate) type Awaited = SmallVec<[SubsystemName; 2]>;
+
+/// A record's validated request for handler results, for every subsystem it
+/// awaits.
+///
+/// The value does not depend on the reader, so one stored copy serves every
+/// reader. Each reader derives its own [`ResultRequest`] through
+/// [`Self::addressed_to`]. Invariant: `awaited` is never empty.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RequestHeaders {
+    request: ResultRequest,
+    awaited: Awaited,
+}
+
 /// One request deadline in wire time and local runtime time.
 ///
 /// A requester creates both values together. The registry and Kafka header
@@ -118,6 +135,39 @@ impl ResultRequest {
     /// Returns the deadline that a remote response must put on gRPC.
     pub(crate) const fn deadline(self) -> RequestDeadline {
         self.deadline
+    }
+
+    /// Returns the id of the request.
+    pub(crate) const fn id(self) -> RequestId {
+        self.id
+    }
+
+    /// Returns the peer that awaits the result.
+    pub(crate) const fn peer(self) -> PeerId {
+        self.peer
+    }
+}
+
+impl RequestHeaders {
+    /// Pairs a request with the subsystems it awaits. Returns `None` when
+    /// `awaited` is empty, because a request must await a subsystem.
+    pub(crate) fn new(request: ResultRequest, awaited: Awaited) -> Option<Self> {
+        (!awaited.is_empty()).then_some(Self { request, awaited })
+    }
+
+    /// Returns the request when `responder` is one of the awaited subsystems.
+    pub(crate) fn addressed_to(&self, responder: &SubsystemName) -> Option<ResultRequest> {
+        self.awaited.contains(responder).then_some(self.request)
+    }
+
+    /// Returns the request without its awaited subsystems.
+    pub(crate) const fn request(&self) -> ResultRequest {
+        self.request
+    }
+
+    /// Returns the awaited subsystems in header order.
+    pub(crate) fn awaited(&self) -> &[SubsystemName] {
+        &self.awaited
     }
 }
 
@@ -154,6 +204,11 @@ impl RequestDeadline {
         })
     }
 
+    /// Returns the deadline in Unix microseconds.
+    pub(crate) const fn unix_micros(self) -> u64 {
+        self.unix_micros
+    }
+
     /// Writes the canonical decimal header value without allocation.
     pub(crate) fn text(self, buffer: &mut itoa::Buffer) -> &str {
         buffer.format(self.unix_micros)
@@ -172,18 +227,16 @@ impl PartialEq for RequestDeadline {
 
 impl Eq for RequestDeadline {}
 
-/// Reads one record's reserved headers, for the subsystem this consumer answers
-/// for.
+/// Reads one record's reserved headers.
 ///
-/// * `Ok(None)` — the record reserves no header, or awaits only other
-///   subsystems. Ordinary traffic; nothing is counted.
-/// * `Ok(Some(request))` — every header is present, singular, and in bounds.
-///   The `responder` is among the awaited subsystems.
+/// * `Ok(None)` — the record reserves no header. Ordinary traffic; nothing is
+///   counted.
+/// * `Ok(Some(headers))` — every header is present, singular, and in bounds.
 /// * `Err(rejection)` — a reserved header is present but unusable. The caller
 ///   counts it and drops the request; the event still processes normally.
 ///
-/// Validation precedes the awaited match, so a malformed request is counted by
-/// every responder that reads it rather than only by the one it meant to reach.
+/// The parse does not depend on the reader, so every reader counts a malformed
+/// request, not only the one it meant to reach.
 ///
 /// **Which of the three answers a header set gets does not depend on the order
 /// the producer wrote it in.** Only the rejection *reason* does, and only for a
@@ -191,34 +244,29 @@ impl Eq for RequestDeadline {}
 /// Reporting all of them would mean scanning past a defect the parse has
 /// already refused to trust.
 ///
-/// The parse allocates nothing — a handful of stack scalars and two 16-byte ids
-/// out — and is linear in the record's header count, which the broker's own
-/// record-size limit bounds.
+/// The parse is linear in the record's header count, which the broker's own
+/// record-size limit bounds. It allocates only for a record that awaits more
+/// than two subsystems or a name longer than the inline capacity of
+/// [`SubsystemName`].
 pub(crate) fn parse_result_request<'h, H>(
     headers: H,
-    responder: &SubsystemName,
-) -> Result<Option<ResultRequest>, HeaderRejection>
+) -> Result<Option<RequestHeaders>, HeaderRejection>
 where
     H: IntoIterator<Item = (&'h str, Option<&'h [u8]>)>,
 {
     let mut id = None;
     let mut peer = None;
     let mut deadline = None;
-    let mut awaited = 0_usize;
-    let mut addressed = false;
+    let mut awaited = Awaited::new();
 
     for (key, value) in headers {
         match key {
             RESPONSE_AWAITED_HEADER => {
-                awaited += 1;
-                // Every name is validated even after a match is found: stopping
-                // early would make a later name's validity depend on where the
-                // producer put the match.
                 let bytes = value.ok_or(HeaderRejection::MalformedAwaited)?;
                 let name = str::from_utf8(bytes).map_err(|_| HeaderRejection::MalformedAwaited)?;
-                addressed |= responder
-                    .matches(name)
-                    .map_err(|_| HeaderRejection::MalformedAwaited)?;
+                awaited.push(
+                    SubsystemName::try_new(name).map_err(|_| HeaderRejection::MalformedAwaited)?,
+                );
             }
             RESPONSE_REQUEST_ID_HEADER => {
                 set_once(&mut id, || parse_id(value).map(RequestId::from_bytes))?;
@@ -235,17 +283,16 @@ where
     }
 
     // No reserved header at all, so this record asks for nothing.
-    if id.is_none() && peer.is_none() && deadline.is_none() && awaited == 0 {
+    if id.is_none() && peer.is_none() && deadline.is_none() && awaited.is_empty() {
         return Ok(None);
     }
     let (Some(id), Some(peer), Some(deadline)) = (id, peer, deadline) else {
         return Err(HeaderRejection::MissingSingleton);
     };
-    if awaited == 0 {
-        return Err(HeaderRejection::MissingSingleton);
-    }
 
-    Ok(addressed.then_some(ResultRequest::new(id, peer, deadline)))
+    RequestHeaders::new(ResultRequest::new(id, peer, deadline), awaited)
+        .map(Some)
+        .ok_or(HeaderRejection::MissingSingleton)
 }
 
 fn set_once<T>(

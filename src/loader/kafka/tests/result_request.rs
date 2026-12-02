@@ -5,10 +5,11 @@
 //! whole of "the result request round-trips message defer".
 
 use super::{
-    HeartbeatRegistry, JsonCodec, KafkaLoader, LoaderConfiguration, Offset, Topic, loader_config,
-    producer, with_topic,
+    HeartbeatRegistry, LoaderConfiguration, Offset, TestLoader, Topic, loader_config, producer,
+    test_loader, with_topic,
 };
-use crate::consumer::decode::DecodedRecord;
+use crate::consumer::message::ConsumerRecord;
+use crate::loader::MessageLoader;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{
     RESPONSE_AWAITED_HEADER, RESPONSE_DEADLINE_HEADER, RESPONSE_PEER_HEADER,
@@ -86,7 +87,7 @@ async fn a_reloaded_record_carries_its_result_request() -> color_eyre::Result<()
             responder: Some(SubsystemName::try_new(RESPONDER)?),
             ..loader_config()
         };
-        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+        let loader = test_loader(config, &HeartbeatRegistry::test())?;
         let topic = Topic::from(topic_name);
 
         assert_eq!(
@@ -139,21 +140,20 @@ async fn produce(
     Ok(delivery.offset)
 }
 
-/// Reads one offset back through the loader's own decode. The deadline is a
-/// hang guard, never the assertion.
+/// Reads one offset back through the loader and returns the request it
+/// derived. The deadline is a hang guard, never the assertion.
 async fn load(
-    loader: &KafkaLoader<JsonCodec>,
+    loader: &TestLoader,
     topic: Topic,
     offset: Offset,
 ) -> color_eyre::Result<Option<ResultRequest>> {
-    let permit = loader.semaphore.clone().acquire_owned().await?;
-    let (decoded, _permit) = timeout(
+    let record = timeout(
         Duration::from_mins(1),
-        loader.load_from_kafka(topic, 0, offset, permit),
+        loader.load_message(topic, 0, offset),
     )
     .await??;
-    Ok(match decoded {
-        DecodedRecord::Message(message) => message.value.request,
-        DecodedRecord::Excise(message) => message.value.request,
+    Ok(match record {
+        ConsumerRecord::Message(message) => message.request(),
+        ConsumerRecord::Excise(message) => message.request(),
     })
 }

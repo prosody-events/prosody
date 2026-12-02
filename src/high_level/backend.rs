@@ -47,9 +47,11 @@ where
     ) -> impl Future<Output = Result<Self::Router, ConsumerError>> + Send + use<'a, Self, C>;
 }
 
-/// In-memory high-level client backend.
+/// In-memory high-level client backend, for tests and mock mode only.
 ///
 /// The backend constructs one store family shared by readers and consumers.
+/// Its stores and its [`MemoryLoader`] keep everything in unbounded maps and
+/// need no external service, so it never serves production traffic.
 pub struct MemoryClientBackend<C: Codec> {
     cells: MemoryCells,
     publications: MemoryPublicationStore,

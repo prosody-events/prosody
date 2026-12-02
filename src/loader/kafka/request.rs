@@ -1,15 +1,20 @@
 use super::{
-    ActiveRequests, BaseConsumer, Consumer, Duration, KafkaLoaderError, KafkaResult, LogContext,
-    Offset, Partition, Request, SmallVec, Timeout, Topic, TopicPartitionList, debug, warn,
+    ActiveRequests, BTreeMap, BaseConsumer, Consumer, Duration, KafkaLoaderError, KafkaResult,
+    LogContext, Offset, Partition, PartitionState, Request, Timeout, Topic, TopicPartitionList,
+    debug, warn,
 };
+use std::collections::hash_map::Entry;
 
+/// Adds one load to the waiters of its partition.
+///
+/// The first load of a partition assigns the partition at the load's offset.
+/// An assignment positions the consumer as a seek does, so the offset becomes
+/// the partition's `pending_seek` and no second seek follows.
 pub(super) fn handle_request<P>(
     request: Request<P>,
     active: &mut ActiveRequests<P>,
     consumer: &BaseConsumer<LogContext>,
 ) {
-    use std::collections::btree_map::Entry;
-
     let Request {
         topic,
         partition,
@@ -22,46 +27,30 @@ pub(super) fn handle_request<P>(
         return;
     }
 
+    let state = match active.entry((topic, partition)) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            if let Err(error) = assign_partition(consumer, topic, partition, offset) {
+                // The caller logs the error it receives.
+                waiter.fail(KafkaLoaderError::Kafka(error));
+                return;
+            }
+            entry.insert(PartitionState {
+                offsets: BTreeMap::new(),
+                pending_seek: Some(offset),
+            })
+        }
+    };
+
+    let waiters = state.offsets.entry(offset).or_default();
+    waiters.push(waiter);
     debug!(
         topic = %topic,
         partition = partition,
         offset = offset,
-        "Processing message load request"
+        waiters = waiters.len(),
+        "Queued a message load"
     );
-
-    if let Err(error) = assign_if_needed(active, consumer, topic, partition, offset) {
-        // The caller logs the error it receives.
-        waiter.fail(KafkaLoaderError::Kafka(error));
-        return;
-    }
-
-    let state = active.entry((topic, partition)).or_default();
-
-    match state.offsets.entry(offset) {
-        Entry::Vacant(entry) => {
-            // First request for this offset
-            debug!(
-                topic = %topic,
-                partition = partition,
-                offset = offset,
-                "First request for offset, will decode when polled"
-            );
-            let mut waiters = SmallVec::new();
-            waiters.push(waiter);
-            entry.insert(waiters);
-        }
-        Entry::Occupied(mut entry) => {
-            // Subsequent request - coalesce with existing
-            debug!(
-                topic = %topic,
-                partition = partition,
-                offset = offset,
-                coalesced_count = entry.get().len() + 1,
-                "Coalescing with existing request for same offset"
-            );
-            entry.get_mut().push(waiter);
-        }
-    }
 }
 
 /// Seeks partitions to their first active offset when beneficial.
@@ -202,36 +191,20 @@ pub(super) fn seek_to_first_active_offset<P>(
     Ok(())
 }
 
-/// Assigns a partition at the requested offset if not already assigned.
+/// Assigns a partition at the requested offset.
 ///
-/// Uses manual partition assignment with the exact offset. If the offset has
-/// been deleted, rdkafka auto-positions at the Log Start Offset (LSO). Lazy
-/// validation in [`process_poll_result`] detects this case by comparing
-/// requested vs received offsets.
-fn assign_if_needed<P>(
-    active: &ActiveRequests<P>,
+/// If the offset has been deleted, rdkafka positions the consumer at the Log
+/// Start Offset (LSO). Lazy validation in [`process_poll_result`] detects this
+/// case by comparing requested and received offsets.
+///
+/// `incremental_assign` adds to the existing assignments. It pairs with the
+/// `incremental_unassign` in [`unassign_partition`].
+fn assign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
     partition: Partition,
     offset: Offset,
 ) -> KafkaResult<()> {
-    if active.contains_key(&(topic, partition)) {
-        debug!(
-            topic = %topic,
-            partition = partition,
-            offset = offset,
-            "Partition already assigned, skipping assignment"
-        );
-        return Ok(());
-    }
-
-    // Incrementally assign partition at requested offset.
-    // Must use incremental_assign() to ADD to existing assignments, not replace
-    // them. This pairs with incremental_unassign() used when partitions are
-    // fulfilled.
-    //
-    // Note: incremental_assign() with deleted offset auto-resets to LSO cleanly.
-    // Lazy validation in process_poll_result detects when received != requested.
     let mut to_assign = TopicPartitionList::new();
     to_assign.add_partition_offset(topic.as_ref(), partition, rdkafka::Offset::Offset(offset))?;
     consumer.incremental_assign(&to_assign)?;

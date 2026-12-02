@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use rdkafka::error::KafkaError;
 use thiserror::Error;
+use tokio::sync::TryAcquireError;
 
+use crate::cassandra::errors::CassandraStoreError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::{Offset, Partition, Topic};
 
@@ -70,6 +72,25 @@ pub enum KafkaLoaderError {
     /// Failed to start the poll thread.
     #[error("failed to start the poll thread of the Kafka loader: {0:#}")]
     Thread(Arc<io::Error>),
+
+    /// The Cassandra tier did not prepare its statements.
+    #[error("failed to prepare the Cassandra message cache: {0:#}")]
+    Cache(Arc<CassandraStoreError>),
+}
+
+impl From<CassandraStoreError> for KafkaLoaderError {
+    fn from(error: CassandraStoreError) -> Self {
+        Self::Cache(Arc::new(error))
+    }
+}
+
+impl From<TryAcquireError> for KafkaLoaderError {
+    fn from(error: TryAcquireError) -> Self {
+        match error {
+            TryAcquireError::Closed => Self::Closed,
+            TryAcquireError::NoPermits => Self::CapacityExhausted,
+        }
+    }
 }
 
 impl ClassifyError for KafkaLoaderError {
@@ -86,6 +107,7 @@ impl ClassifyError for KafkaLoaderError {
 
             // Classify Kafka operation errors using shared implementation
             Self::Kafka(kafka_error) => kafka_error.classify_error(),
+            Self::Cache(error) => error.classify_error(),
 
             // Permanent errors - data issues that won't resolve
             Self::DecodeError(..) | Self::OffsetDeleted { .. } => ErrorCategory::Permanent,

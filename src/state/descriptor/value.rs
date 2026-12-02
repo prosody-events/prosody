@@ -160,7 +160,7 @@ where
     /// Returns a codec error (Permanent) when the cell fails to encode, or
     /// an access error from the session.
     #[instrument(name = "value.set", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
-    #[write(op)]
+    #[write(op, retain(value: T))]
     pub async fn set(
         &self,
         value: WriteOf<'_, T>,

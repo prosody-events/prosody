@@ -315,16 +315,19 @@ fn run_headers(trace: HeaderTrace) -> Result<()> {
         .map(|header| (header.key, header.value))
         .collect();
     let expected = ResultRequest::new(id, PEER, deadline);
+    let request = parse_result_request(wire.iter().copied())?;
     for name in &awaited {
         assert_eq!(
-            parse_result_request(wire.iter().copied(), name)?,
+            request
+                .as_ref()
+                .and_then(|request| request.addressed_to(name)),
             Some(expected),
             "the awaited subsystem {name} did not read its own request"
         );
     }
     let stranger = SubsystemName::try_new(STRANGER)?;
     assert_eq!(
-        parse_result_request(wire.iter().copied(), &stranger)?,
+        request.and_then(|request| request.addressed_to(&stranger)),
         None,
         "a subsystem the request never named read a result request"
     );

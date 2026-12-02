@@ -46,7 +46,7 @@ pub(crate) struct Reader<C, R> {
     /// Limits the records in flight across all partitions.
     permits: Arc<Semaphore>,
 
-    /// Reads the result-request headers that this consumer answers.
+    /// Names the subsystem that this consumer answers result requests for.
     requests: R,
 
     /// How a receive span relates to the producer's trace context.
@@ -104,11 +104,12 @@ where
                     }
                 };
 
-                let decoded = C::with_cached_local(|codec| {
-                    decode_record(&mut message, &propagator, codec, &requests)
-                });
+                let decoded =
+                    C::with_cached_local(|codec| decode_record(&mut message, &propagator, codec));
                 if let Some(decoded) = decoded {
-                    yield decoded.into_record(permit, |meta| meta.receive_span(spans));
+                    yield decoded.into_record(permit, requests.responder(), |meta| {
+                        meta.receive_span(spans)
+                    });
                 }
             }
         }

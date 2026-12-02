@@ -120,6 +120,16 @@ impl<L: MessageLoader + 'static> CellResolver for MessageResolver<L> {
     fn stored_from(write: Self::Write<'_>) -> MessageRef {
         MessageRef::from(write)
     }
+
+    /// Writes the message through the loader's cache tiers, so a later
+    /// resolve does not need to read Kafka.
+    fn retain<'c>(
+        loader: Self::Context<'c>,
+        message: &Self::Write<'_>,
+    ) -> impl Future<Output = ()> + Send + use<'c, L> {
+        let record = ConsumerRecord::Message((*message).clone());
+        async move { loader.cache_record(&record).await }
+    }
 }
 
 /// The Kafka-message [`CellType`](crate::state::descriptor::CellType):

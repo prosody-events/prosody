@@ -26,6 +26,8 @@ use std::future::Future;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
+use validator::ValidationError;
 
 pub mod config;
 pub mod errors;
@@ -90,8 +92,32 @@ pub const TABLE_KEYED_STATE_PUBLICATION: &str = "keyed_state_publication";
 /// Rows carry a TTL. Each process refreshes its own row inside that TTL.
 pub const TABLE_PEER_DIRECTORY: &str = "peer_directory";
 
+/// Table holding cached Kafka records for the message loader. Rows carry a
+/// TTL and Prosody never deletes them.
+pub const TABLE_MESSAGE_CACHE: &str = "message_cache";
+
 /// Cassandra's maximum TTL in seconds (~20 years).
 pub const MAX_CASSANDRA_TTL_SECS: i64 = 630_720_000;
+
+/// The shortest TTL a TTL setting accepts. A shorter TTL risks expiry before a
+/// consumer rebalance completes.
+const MIN_TTL: Duration = Duration::from_mins(1);
+
+/// Validates a TTL setting: at least one minute and at most
+/// [`MAX_CASSANDRA_TTL_SECS`].
+///
+/// # Errors
+///
+/// Returns a validation error for a TTL outside that range.
+pub(crate) fn validate_ttl(ttl: &Duration) -> Result<(), ValidationError> {
+    if *ttl < MIN_TTL {
+        return Err(ValidationError::new("ttl_below_minimum"));
+    }
+    if ttl.as_secs() > MAX_CASSANDRA_TTL_SECS as u64 {
+        return Err(ValidationError::new("ttl_exceeds_cassandra_max"));
+    }
+    Ok(())
+}
 
 /// Binds whole seconds within Cassandra's ceiling. No expiry and larger TTLs
 /// bind 0.

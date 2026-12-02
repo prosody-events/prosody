@@ -9,14 +9,13 @@ use opentelemetry::Context;
 use opentelemetry::trace::TraceContextExt as _;
 use std::sync::Arc;
 
-/// A `DecodedMessage` carrying `context` as its `parent_context`, the same
-/// shape `decode_message` produces after extracting headers via the
-/// propagator.
-fn decoded_message(context: Context) -> DecodedMessage<serde_json::Value> {
-    DecodedMessage {
-        value: Arc::new(ConsumerMessageValue::default()),
+/// A decoded record carrying `context` as its producer context, the same shape
+/// `decode_record` produces after extracting headers via the propagator.
+fn decoded_record(context: Context) -> DecodedRecord<serde_json::Value> {
+    DecodedRecord::Message(Arc::new(ConsumerMessageValue {
         parent_context: context,
-    }
+        ..ConsumerMessageValue::default()
+    }))
 }
 
 /// The "receive" span parents on the producer-propagated context under child-of
@@ -27,7 +26,7 @@ fn receive_span_connects_to_producer_context() -> Result<()> {
     let target = context.span().span_context().clone();
 
     for relation in [SpanRelation::Child, SpanRelation::FollowsFrom] {
-        let decoded = decoded_message(context.clone());
+        let decoded = decoded_record(context.clone());
         let spans = captured_spans(move || {
             let _span = decoded.meta().receive_span(relation);
         });

@@ -14,13 +14,15 @@
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Utc};
 use educe::Educe;
+use opentelemetry::Context;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{Span, debug};
 
 use crate::consumer::partition::offsets::UncommittedOffset;
 use crate::consumer::{Keyed, Uncommitted};
-use crate::peer::response::headers::ResultRequest;
+use crate::peer::response::headers::{RequestHeaders, ResultRequest};
+use crate::subsystem::SubsystemName;
 use crate::timers::PendingTimer;
 use crate::timers::store::TriggerStore;
 use crate::{EventIdentity, Key, Offset, Partition, ProcessScope, SourceSystem, Topic};
@@ -255,6 +257,11 @@ impl<P: Send + 'static> ProcessScope for UncommittedMessage<P> {
 #[educe(Clone, Debug(bound = ""))]
 pub struct ConsumerMessage<P> {
     value: Arc<ConsumerMessageValue<P>>,
+
+    /// The request this consumer answers, derived from the record's request
+    /// for the subsystem the reader answers for.
+    request: Option<ResultRequest>,
+
     processing_state: Arc<ArcSwapOption<ProcessingState>>,
 }
 
@@ -297,12 +304,18 @@ pub struct ConsumerMessageValue<P> {
     #[educe(Debug(ignore))]
     pub payload: P,
 
-    /// Where a response to this message must go, when the record asked for one
-    /// and this consumer answers for one of the subsystems it awaits.
+    /// The record's validated request for handler results, for every
+    /// subsystem it awaits. Each reader derives its own [`ResultRequest`] from
+    /// it when it builds a [`ConsumerMessage`].
     ///
     /// Crate-internal deliberately: it is framework routing, not something
     /// every cross-language binding has to express.
-    pub(crate) request: Option<ResultRequest>,
+    pub(crate) request: Option<RequestHeaders>,
+
+    /// The producer's trace context from the record headers. It holds only
+    /// remote trace identifiers and baggage, never a local span, so it is safe
+    /// to cache and store.
+    pub(crate) parent_context: Context,
 }
 
 #[cfg(test)]
@@ -317,6 +330,7 @@ impl<P: Default> Default for ConsumerMessageValue<P> {
             timestamp: Utc::now(),
             payload: P::default(),
             request: None,
+            parent_context: Context::new(),
         }
     }
 }
@@ -325,41 +339,36 @@ impl<P> ConsumerMessage<P> {
     /// Reports whether this consumer must respond to the message.
     #[must_use]
     pub fn response_requested(&self) -> bool {
-        self.value.request.is_some()
+        self.request.is_some()
     }
 
     /// Where a response to this message must go, when the record asked for one.
     pub(crate) fn request(&self) -> Option<ResultRequest> {
-        self.value.request
+        self.request
     }
 
-    /// Create a new `ConsumerMessage` from a message value and processing state
-    /// components.
+    /// Create a new `ConsumerMessage` that answers no request.
     #[must_use]
     pub fn new(value: ConsumerMessageValue<P>, span: Span, permit: OwnedSemaphorePermit) -> Self {
-        let value = Arc::new(value);
-        let processing_state = ArcSwapOption::from_pointee(ProcessingState {
-            span,
-            _permit: permit,
-        })
-        .into();
-
-        Self {
-            value,
-            processing_state,
-        }
+        Self::from_decoded(Arc::new(value), None, span, permit)
     }
 
     /// Create a `ConsumerMessage` from a decoded message with processing state.
     ///
-    /// This is used after `decode_message` returns a `DecodedMessage` to
-    /// attach the semaphore permit and span for the processing phase.
+    /// `responder` is the subsystem the reader answers for. The message
+    /// answers the record's request only when the record awaits `responder`.
     #[must_use]
     pub fn from_decoded(
         value: Arc<ConsumerMessageValue<P>>,
+        responder: Option<&SubsystemName>,
         span: Span,
         permit: OwnedSemaphorePermit,
     ) -> Self {
+        let request = value
+            .request
+            .as_ref()
+            .zip(responder)
+            .and_then(|(request, responder)| request.addressed_to(responder));
         let processing_state = ArcSwapOption::from_pointee(ProcessingState {
             span,
             _permit: permit,
@@ -368,8 +377,14 @@ impl<P> ConsumerMessage<P> {
 
         Self {
             value,
+            request,
             processing_state,
         }
+    }
+
+    /// Returns the shared message data, so a loader can cache the record.
+    pub(crate) fn value(&self) -> &Arc<ConsumerMessageValue<P>> {
+        &self.value
     }
 
     /// Returns the optional source system identifier.
@@ -464,6 +479,7 @@ impl<P> ConsumerMessage<P> {
                 timestamp: Utc::now(),
                 payload,
                 request: None,
+                parent_context: Context::new(),
             },
             Span::current(),
             permit,

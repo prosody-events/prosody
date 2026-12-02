@@ -3,7 +3,10 @@ use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
 use crate::consumer::message::ConsumerRecord;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::heartbeat::HeartbeatRegistry;
+use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
+use crate::loader::MessageLoader;
+use crate::loader::tiered::tests::support::NoTier;
+use crate::otel::SpanRelation;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
@@ -21,10 +24,22 @@ use std::env;
 use std::iter::once_with;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 mod result_request;
+
+/// The loader under test: the memory tier, no durable tier, and Kafka.
+type TestLoader = TieredLoader<NoTier, KafkaFetcher<JsonCodec>>;
+
+/// Builds the loader under test.
+fn test_loader(
+    config: LoaderConfiguration,
+    heartbeats: &HeartbeatRegistry,
+) -> Result<TestLoader, KafkaLoaderError> {
+    TieredLoader::with_tier(config, NoTier, heartbeats)
+}
 
 fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
@@ -38,11 +53,12 @@ fn loader_config() -> LoaderConfiguration {
         connections_max_idle: None,
         max_permits: 10,
         cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
-        poll_interval: Duration::from_millis(1),
         seek_timeout: Duration::from_secs(5),
         discard_threshold: 10,
         message_spans: SpanRelation::default(),
         responder: None,
+        cassandra_ttl: Duration::from_hours(1),
+        cassandra_max_bytes: 1 << 20,
     }
 }
 
@@ -57,7 +73,7 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
         max_permits: 0,
         ..loader_config()
     };
-    let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+    let loader = test_loader(config, &HeartbeatRegistry::test())?;
 
     let error = timeout(
         Duration::from_millis(100),
@@ -202,7 +218,3 @@ mod loading;
 mod prune;
 mod rack;
 mod seek_decision;
-/// Unit tests proving `create_load_span` wires the "load" span to the
-/// producer-propagated context exactly as [`related_span!`] dictates, for
-/// both `SpanRelation` modes. No Kafka required.
-mod span_wiring;

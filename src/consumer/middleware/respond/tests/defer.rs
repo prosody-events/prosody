@@ -285,6 +285,9 @@ impl MessageLoader for RequestLoader {
     ) -> Result<ConsumerRecord<Value>, RequestLoaderError> {
         self.load_message(topic, partition, offset).await
     }
+
+    /// This double rebuilds one fixed record, so it caches nothing.
+    async fn cache_record(&self, _record: &ConsumerRecord<Value>) {}
 }
 
 impl ClassifyError for RequestLoaderError {

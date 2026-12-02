@@ -1,3 +1,4 @@
+use tokio::join;
 use tracing::{Instrument, debug, error, info, warn};
 
 use super::{MessageDeferHandler, MessageDeferOutput};
@@ -105,13 +106,14 @@ where
     pub(super) async fn append_to_deferred_queue<C>(
         &self,
         context: &C,
-        message_key: &Key,
-        offset: Offset,
+        record: &ConsumerRecord<T::Payload>,
         retry_count: u32,
     ) -> DeferResult<MessageDeferOutput<T::Output, T::Error>, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let message_key = record.key();
+        let offset = record.offset();
         let scheduled = context
             .scheduled(TimerType::DeferredMessage)
             .await
@@ -129,10 +131,11 @@ where
             );
         }
 
-        self.store
-            .defer_additional_message(message_key, offset)
-            .await
-            .map_err(DeferError::Store)?;
+        let (appended, ()) = join!(
+            self.store.defer_additional_message(message_key, offset),
+            self.loader.cache_record(record),
+        );
+        appended.map_err(DeferError::Store)?;
 
         debug!(
             key = %message_key,
@@ -178,8 +181,7 @@ where
     pub(super) async fn handle_retry_failure<C>(
         &self,
         context: &C,
-        message_key: &Key,
-        offset: Offset,
+        record: &ConsumerRecord<T::Payload>,
         retry_count: u32,
         demand: DemandType,
         error: T::Error,
@@ -187,6 +189,8 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let message_key = record.key();
+        let offset = record.offset();
         let error_category = error.classify_error();
         let exception = format!("{error:?}").into_boxed_str();
 
@@ -198,7 +202,11 @@ where
                 // the inner sees `after_abort(Err(error))` (its attempt is
                 // being rolled back; a retry is coming via the rescheduled
                 // timer).
-                let new_retry_count = self.re_defer(context, message_key, retry_count).await?;
+                let new_retry_count = join!(
+                    self.re_defer(context, message_key, retry_count),
+                    self.loader.cache_record(record),
+                )
+                .0?;
 
                 self.sender.message_failed(
                     message_key.clone(),
@@ -372,23 +380,26 @@ where
     pub(super) async fn defer_message<C>(
         &self,
         context: C,
-        message_key: &Key,
-        offset: Offset,
+        record: &ConsumerRecord<T::Payload>,
         inner_error: T::Error,
     ) -> DeferResult<MessageDeferOutput<T::Output, T::Error>, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(&context, 0).await?;
+        join!(
+            self.schedule_retry_timer(&context, 0),
+            self.loader.cache_record(record),
+        )
+        .0?;
 
         self.store
-            .defer_first_message(message_key, offset)
+            .defer_first_message(record.key(), record.offset())
             .await
             .map_err(DeferError::Store)?;
 
         info!(
-            key = %message_key,
-            offset = offset,
+            key = %record.key(),
+            offset = record.offset(),
             topic = %self.topic,
             partition = self.partition,
             "Prosody deferred the message and retries it later"
@@ -435,6 +446,7 @@ where
         // Instrument with the reload span so the retried handler runs inside
         // it ambiently, mirroring the partition dispatch arms.
         let load_span = message.span();
+        let record = H::record(message.clone());
         match H::call(&self.handler, context.clone(), message, demand)
             .instrument(load_span)
             .await
@@ -479,7 +491,7 @@ where
                     trigger.timer_type,
                     self.source.clone(),
                 );
-                self.handle_retry_failure(&context, message_key, offset, retry_count, demand, error)
+                self.handle_retry_failure(&context, &record, retry_count, demand, error)
                     .await
             }
         }

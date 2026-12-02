@@ -106,6 +106,10 @@ impl MessageLoader for FailableLoader {
             .await
             .map_err(FailableLoaderError::Inner)
     }
+
+    async fn cache_record(&self, record: &ConsumerRecord<Value>) {
+        self.inner.cache_record(record).await;
+    }
 }
 
 // ============================================================================

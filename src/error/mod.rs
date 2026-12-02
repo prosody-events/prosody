@@ -48,6 +48,17 @@ pub enum ErrorCategory {
     Terminal,
 }
 
+impl ErrorCategory {
+    /// The category's fixed metric label.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Permanent => "permanent",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 /// Defines methods for classifying errors.
 pub trait ClassifyError {
     /// Classifies the error into a specific `ErrorCategory`.
