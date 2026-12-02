@@ -5,6 +5,7 @@
 //!
 //! - every successful load answers the oracle's record, field for field;
 //! - a load fails only when it reached the failing backstop;
+//! - two concurrent loads of one record share one healthy backstop fetch;
 //! - a healthy durable tier that holds a record keeps the load away from the
 //!   backstop, and it holds exactly the records the model says it holds.
 //!
@@ -28,6 +29,7 @@ use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::join;
 use tokio::sync::Semaphore;
 use tracing::Span;
 
@@ -172,7 +174,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         backstop.clone(),
         1,
         4,
-        Some(responder),
+        Some(responder.clone()),
         SpanRelation::default(),
     );
     let permits = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
@@ -189,18 +191,22 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         let before = backstop.fetches.load(Ordering::Relaxed);
 
         if let Op::Load(..) = op {
-            let result = loader.load_message(topic, 0, offset).await;
+            let results = join!(
+                loader.load_message(topic, 0, offset),
+                loader.load_message(topic, 0, offset),
+            );
             let fetched = backstop.fetches.load(Ordering::Relaxed) - before;
-            if fetched > 1 || (durable[at] && !faults.read && fetched > 0) {
+            if (fetched > 1 && !faults.backstop) || (durable[at] && !faults.read && fetched > 0) {
                 return Ok(false);
             }
-            match result {
-                Ok(answer) if same(&answer, &records[at]) => {
-                    durable[at] |= fetched == 1 && !faults.write && fits(at);
+            for result in [results.0, results.1] {
+                match result {
+                    Ok(answer) if same(&answer, &records[at]) => {}
+                    Err(_) if fetched > 0 && faults.backstop => {}
+                    _ => return Ok(false),
                 }
-                Err(_) if fetched == 1 && faults.backstop => {}
-                _ => return Ok(false),
             }
+            durable[at] |= fetched == 1 && !faults.backstop && !faults.write && fits(at);
         } else {
             let record = records[at].clone().into_record(
                 Arc::clone(&permits).acquire_owned().await?,
@@ -219,11 +225,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
                 None => !durable[at],
                 Some(stored) => {
                     let permit = Arc::clone(&permits).acquire_owned().await?;
-                    let stored = stored.into_record(
-                        permit,
-                        Some(&SubsystemName::try_new(RESPONDER)?),
-                        |_| Span::none(),
-                    );
+                    let stored = stored.into_record(permit, Some(&responder), |_| Span::none());
                     durable[at] && same(&stored, record)
                 }
             };

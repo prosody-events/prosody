@@ -13,6 +13,9 @@
 //! The tiers are caches, never sources of truth. A tier failure only costs a
 //! backstop load, so it never fails a load or a write. The loader's error type
 //! is the backstop's, so the type system enforces this rule.
+//!
+//! The traits and types here are public only because the public
+//! [`KafkaLoader`](super::KafkaLoader) alias names them.
 
 use super::{MessageLoader, PermitMode, load_span};
 use crate::consumer::decode::DecodedRecord;
@@ -189,18 +192,25 @@ where
         &'static str,
         Result<(DecodedRecord<B::Payload>, OwnedSemaphorePermit), B::Error>,
     ) {
-        if let Some(record) = self.memory.get(&coordinates) {
-            return (metrics::MEMORY, Ok((record, permit)));
-        }
+        // Concurrent loads of the same coordinates wait on this guard, so only
+        // one of them reads the durable tier and the backstop. A placeholder
+        // never evicts. A guard dropped without a value wakes the next load.
+        let guard = match self.memory.get_value_or_guard_async(&coordinates).await {
+            Ok(record) => return (metrics::MEMORY, Ok((record, permit))),
+            Err(guard) => guard,
+        };
 
         if let Some(record) = self.read_tier(coordinates).await {
-            self.memory.insert(coordinates, record.clone());
+            drop(guard.insert(record.clone()));
             return (T::NAME, Ok((record, permit)));
         }
 
         let result = self.backstop.fetch(coordinates, permit).await;
         if let Ok((record, _)) = &result {
-            self.store(record).await;
+            drop(guard.insert(record.clone()));
+            // The load awaits this write. It costs one tier write, so that the
+            // next load on any process finds the record.
+            self.write_tier(record).await;
         }
         (B::NAME, result)
     }
@@ -236,17 +246,14 @@ where
         }
     }
 
-    /// Puts `record` in the memory tier and writes it to the durable tier. A
-    /// failed write only logs, because a later load reads the backstop.
-    async fn store(&self, record: &DecodedRecord<B::Payload>) {
-        let meta = record.meta();
-        self.memory
-            .insert((meta.topic, meta.partition, meta.offset), record.clone());
-
+    /// Writes `record` to the durable tier. A failed write only logs, because a
+    /// later load reads the backstop.
+    async fn write_tier(&self, record: &DecodedRecord<B::Payload>) {
         let outcome = match self.tier.put(record).await {
             Ok(TierWrite::Stored) => metrics::STORED,
             Ok(TierWrite::Oversize) => metrics::OVERSIZE,
             Err(error) => {
+                let meta = record.meta();
                 log_at!(
                     level(&error),
                     topic = %meta.topic,
@@ -291,7 +298,11 @@ where
     }
 
     async fn cache_record(&self, record: &ConsumerRecord<B::Payload>) {
-        self.store(&DecodedRecord::from(record)).await;
+        let record = DecodedRecord::from(record);
+        let meta = record.meta();
+        self.memory
+            .insert((meta.topic, meta.partition, meta.offset), record.clone());
+        self.write_tier(&record).await;
     }
 }
 

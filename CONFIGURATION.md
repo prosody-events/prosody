@@ -117,7 +117,7 @@ message in both caches.
 |--------------------------------------|---------------------------------------------------------------------|---------|
 | `PROSODY_LOADER_CACHE_SIZE`          | Decoded Kafka messages in the in-memory cache                       | 1024    |
 | `PROSODY_LOADER_CASSANDRA_TTL`       | How long the Cassandra cache keeps a message. At least 1 minute.    | 7d      |
-| `PROSODY_LOADER_CASSANDRA_MAX_BYTES` | Largest encoded payload the Cassandra cache keeps (1 B to 16 MiB)   | 1 MiB   |
+| `PROSODY_LOADER_CASSANDRA_MAX_BYTES` | Largest encoded payload the Cassandra cache keeps (1 B to 8 MiB)    | 1 MiB   |
 | `PROSODY_LOADER_SEEK_TIMEOUT`        | Timeout for Kafka seek operations when loading                      | 30s     |
 | `PROSODY_LOADER_DISCARD_THRESHOLD`   | Sequential reads before seeking (rarely needs changing)             | 100     |
 

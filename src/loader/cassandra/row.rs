@@ -3,7 +3,7 @@
 use crate::codec::{Codec, SerializeBufGuard};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::loader::cassandra::CassandraTierError;
 use crate::loader::tiered::Coordinates;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
@@ -14,17 +14,14 @@ use chrono::{DateTime, Utc};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use scylla::DeserializeRow;
 use std::collections::HashMap;
-use std::error::Error as StdError;
 use std::sync::Arc;
-use thiserror::Error;
 use uuid::Uuid;
 
 /// One cached record as the durable tier stores it.
 ///
-/// The coordinates are the row's key, so the row omits them. A `None` payload
-/// marks an excise record. A `None` awaited list marks a record without a
-/// request. The payload holds the bytes that the codec named by `format`
-/// writes, so a reader with another codec treats the row as a miss.
+/// The coordinates and the codec format are the row's key, so the row omits
+/// them. A `None` payload marks an excise record. A `None` awaited list marks
+/// a record without a request.
 ///
 /// The row owns its fields, so one type serves the read and the write. A
 /// write therefore allocates the row once. Only a deferral, a message cell
@@ -34,7 +31,6 @@ pub(crate) struct MessageRow {
     pub(crate) key: String,
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) source_system: Option<String>,
-    pub(crate) format: String,
     pub(crate) payload: Option<Bytes>,
     pub(crate) awaited: Option<Vec<String>>,
     pub(crate) request_id: Option<Uuid>,
@@ -49,59 +45,56 @@ impl MessageRow {
     ///
     /// # Errors
     ///
-    /// Returns the codec's error when the payload does not encode.
+    /// Returns [`CassandraTierError::Encode`] when the payload does not encode.
     pub(crate) fn encode<C: Codec>(
         record: &DecodedRecord<C::Payload>,
         propagator: &TextMapCompositePropagator,
         max_bytes: usize,
-    ) -> Result<Option<Self>, C::Error> {
+    ) -> Result<Option<Self>, CassandraTierError<C::Error>> {
         match record {
             DecodedRecord::Message(value) => {
                 let mut buffer = SerializeBufGuard::acquire();
-                C::with_cached_local(|codec| codec.serialize_ref(&value.payload, &mut buffer))?;
+                C::with_cached_local(|codec| codec.serialize_ref(&value.payload, &mut buffer))
+                    .map_err(CassandraTierError::Encode)?;
                 if buffer.len() > max_bytes {
                     return Ok(None);
                 }
                 // The driver needs owned bytes, so the payload is copied once.
                 let payload = Bytes::copy_from_slice(&buffer);
-                Ok(Some(Self::of::<C, _>(value, propagator, Some(payload))))
+                Ok(Some(Self::of(value, propagator, Some(payload))))
             }
-            DecodedRecord::Excise(value) => Ok(Some(Self::of::<C, _>(value, propagator, None))),
+            DecodedRecord::Excise(value) => Ok(Some(Self::of(value, propagator, None))),
         }
     }
 
-    /// Decodes the row stored at `coordinates` with codec `C`. Returns
-    /// `Ok(None)` for a row that another codec wrote.
+    /// Decodes the row stored at `coordinates` with codec `C`.
     ///
     /// # Errors
     ///
-    /// Returns [`RowError`] when the payload or the request does not decode.
+    /// Returns [`CassandraTierError`] when the payload or the request does not
+    /// decode.
     pub(crate) fn decode<C: Codec>(
         mut self,
         coordinates: Coordinates,
         propagator: &TextMapCompositePropagator,
-    ) -> Result<Option<DecodedRecord<C::Payload>>, RowError<C::Error>> {
-        if self.format != C::FORMAT_ID {
-            return Ok(None);
-        }
-
-        Ok(Some(match self.payload.take() {
+    ) -> Result<DecodedRecord<C::Payload>, CassandraTierError<C::Error>> {
+        Ok(match self.payload.take() {
             Some(bytes) => {
                 let payload = C::with_cached_local(|codec| codec.deserialize_bytes(bytes))
-                    .map_err(RowError::Payload)?;
+                    .map_err(CassandraTierError::Payload)?;
                 DecodedRecord::Message(Arc::new(self.value(coordinates, propagator, payload)?))
             }
             None => DecodedRecord::Excise(Arc::new(self.value(coordinates, propagator, ())?)),
-        }))
+        })
     }
 
     /// Builds the record value at `coordinates` with a decoded `payload`.
-    fn value<P>(
+    fn value<P, E>(
         self,
         (topic, partition, offset): Coordinates,
         propagator: &TextMapCompositePropagator,
         payload: P,
-    ) -> Result<ConsumerMessageValue<P>, InvalidRequest> {
+    ) -> Result<ConsumerMessageValue<P>, CassandraTierError<E>> {
         Ok(ConsumerMessageValue {
             request: self.request()?,
             parent_context: propagator.extract(&self.span.unwrap_or_default()),
@@ -116,7 +109,7 @@ impl MessageRow {
     }
 
     /// Builds the row of `value`, with `payload` already encoded.
-    fn of<C: Codec, P>(
+    fn of<P>(
         value: &ConsumerMessageValue<P>,
         propagator: &TextMapCompositePropagator,
         payload: Option<Bytes>,
@@ -130,7 +123,6 @@ impl MessageRow {
             key: value.key.to_string(),
             timestamp: value.timestamp,
             source_system: value.source_system.as_ref().map(ToString::to_string),
-            format: C::FORMAT_ID.to_owned(),
             payload,
             awaited: request.map(|request| {
                 request
@@ -149,29 +141,24 @@ impl MessageRow {
     }
 
     /// Decodes the request columns. All four are present, or all are absent.
-    fn request(&self) -> Result<Option<RequestHeaders>, InvalidRequest> {
-        let (Some(awaited), Some(id), Some(peer), Some(deadline)) = (
+    fn request<E>(&self) -> Result<Option<RequestHeaders>, CassandraTierError<E>> {
+        let columns = (
             &self.awaited,
             self.request_id,
             self.request_peer,
             self.request_deadline,
-        ) else {
-            return if self.awaited.is_none()
-                && self.request_id.is_none()
-                && self.request_peer.is_none()
-                && self.request_deadline.is_none()
-            {
-                Ok(None)
-            } else {
-                Err(InvalidRequest)
-            };
+        );
+        let (awaited, id, peer, deadline) = match columns {
+            (None, None, None, None) => return Ok(None),
+            (Some(awaited), Some(id), Some(peer), Some(deadline)) => (awaited, id, peer, deadline),
+            _ => return Err(CassandraTierError::Request),
         };
 
         let awaited = awaited
             .iter()
             .map(SubsystemName::try_new)
             .collect::<Result<_, _>>()
-            .map_err(|_| InvalidRequest)?;
+            .map_err(|_| CassandraTierError::Request)?;
         let request = ResultRequest::new(
             RequestId::from_bytes(id.into_bytes()),
             PeerId::from_bytes(peer.into_bytes()),
@@ -179,29 +166,6 @@ impl MessageRow {
         );
         RequestHeaders::new(request, awaited)
             .map(Some)
-            .ok_or(InvalidRequest)
-    }
-}
-
-/// A stored row that does not decode.
-#[derive(Debug, Error)]
-pub enum RowError<E: StdError + 'static> {
-    /// The payload does not decode with the row's codec.
-    #[error("the cached payload does not decode: {0:#}")]
-    Payload(#[source] E),
-
-    /// The request columns do not form a valid request.
-    #[error(transparent)]
-    Request(#[from] InvalidRequest),
-}
-
-/// The request columns of a row do not form a valid request.
-#[derive(Clone, Copy, Debug, Error)]
-#[error("the cached request columns do not form a valid request")]
-pub struct InvalidRequest;
-
-impl<E: StdError + 'static> ClassifyError for RowError<E> {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
+            .ok_or(CassandraTierError::Request)
     }
 }

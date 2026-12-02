@@ -141,18 +141,6 @@ impl<P> From<&ConsumerRecord<P>> for DecodedRecord<P> {
     }
 }
 
-/// Reads the subsystem that a consumer answers result requests for.
-///
-/// Every partition reads through its own clone of one reader.
-pub(crate) trait ResultRequestReader: Clone + Send + Sync {
-    /// The subsystem this consumer answers for, or `None` when it answers none.
-    fn responder(&self) -> Option<&SubsystemName>;
-}
-
-/// Answers no result request.
-#[derive(Clone, Copy)]
-pub(crate) struct IgnoreRequests;
-
 /// Decodes and validates a Kafka message.
 ///
 /// `message` is taken as `&mut` so the codec can parse the payload in place
@@ -162,6 +150,7 @@ fn decode_message<C: Codec>(
     message: &mut BorrowedMessage,
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
+    responder: Option<&SubsystemName>,
 ) -> Option<Arc<ConsumerMessageValue<C::Payload>>> {
     // SAFETY: librdkafka does not formally promise the payload is mutable,
     // but on the consumer poll path:
@@ -186,20 +175,24 @@ fn decode_message<C: Codec>(
         }
     };
 
-    decode_value(message, propagator, payload)
+    decode_value(message, propagator, payload, responder)
 }
 
 /// Decodes a message or excise record, and selects the record type from
 /// payload presence. Returns `None` for a record that does not validate.
+///
+/// `responder` is the subsystem the reader answers requests for. A reader
+/// without one does not count a request header that it cannot read.
 pub(crate) fn decode_record<C: Codec>(
     message: &mut BorrowedMessage,
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
+    responder: Option<&SubsystemName>,
 ) -> Option<DecodedRecord<C::Payload>> {
     if message.payload().is_some() {
-        decode_message(message, propagator, codec).map(DecodedRecord::Message)
+        decode_message(message, propagator, codec, responder).map(DecodedRecord::Message)
     } else {
-        decode_value(message, propagator, ()).map(DecodedRecord::Excise)
+        decode_value(message, propagator, (), responder).map(DecodedRecord::Excise)
     }
 }
 
@@ -207,6 +200,7 @@ fn decode_value<P>(
     message: &BorrowedMessage,
     propagator: &TextMapCompositePropagator,
     payload: P,
+    responder: Option<&SubsystemName>,
 ) -> Option<Arc<ConsumerMessageValue<P>>> {
     let topic: Topic = Intern::from(message.topic());
     let partition = message.partition();
@@ -215,7 +209,7 @@ fn decode_value<P>(
     let parent_context = propagator.extract(&MessageExtractor::new(message));
 
     let source_system = extract_source_system(message);
-    let request = read_request(message);
+    let request = read_request(message, responder);
     let timestamp = resolve_timestamp(message);
 
     let Some(key_data) = message.key() else {
@@ -277,29 +271,23 @@ fn extract_source_system(message: &BorrowedMessage) -> Option<SourceSystem> {
 
 /// Reads the reserved response headers.
 ///
-/// An unusable header set is counted and dropped, never failed.
+/// An unusable header set is dropped, never failed. A reader with a
+/// `responder` counts it.
 /// [`HeaderRejection`](crate::peer::response::headers::HeaderRejection) states
 /// why.
-fn read_request(message: &BorrowedMessage) -> Option<RequestHeaders> {
+fn read_request(
+    message: &BorrowedMessage,
+    responder: Option<&SubsystemName>,
+) -> Option<RequestHeaders> {
     let headers = message.headers()?;
     parse_result_request(headers.iter().map(|header| (header.key, header.value))).unwrap_or_else(
         |rejection| {
-            rejection.record();
+            if responder.is_some() {
+                rejection.record();
+            }
             None
         },
     )
-}
-
-impl ResultRequestReader for IgnoreRequests {
-    fn responder(&self) -> Option<&SubsystemName> {
-        None
-    }
-}
-
-impl ResultRequestReader for SubsystemName {
-    fn responder(&self) -> Option<&SubsystemName> {
-        Some(self)
-    }
 }
 
 /// Resolves the message timestamp from Kafka metadata.

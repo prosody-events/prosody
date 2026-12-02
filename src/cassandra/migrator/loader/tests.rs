@@ -65,7 +65,7 @@ fn checksums_match_baseline() -> Result<()> {
         ),
         (
             "20261202_create_message_cache.cql",
-            "e44c8cb128317d889552e12a9321a5696d27b16efb59d26617caf681bbf3d3e8",
+            "10c86fc5306f0fc374282c12e55d0012b4ac81a73361bee17433e477062fea5b",
         ),
     ]
     .into();

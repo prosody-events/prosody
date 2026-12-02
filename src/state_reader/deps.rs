@@ -272,9 +272,10 @@ where
     }
 }
 
-/// Prepares the reader queries over `store`, then builds the loader.
+/// Prepares the reader queries over `store` and builds the loader
+/// concurrently.
 ///
-/// A Cassandra failure returns before `loader` runs, so it starts no loader.
+/// A failure in either drops the other, together with any loader it started.
 async fn cassandra_components<C, L>(
     store: CassandraStore,
     loader: impl Future<Output = Result<L, StateReaderError>>,

@@ -193,13 +193,7 @@ where
             managers: Arc::clone(&managers),
             owned: keyed_state.owned.clone(),
         };
-        initialize_consumer::<_, _, _, C, _>(
-            setup.consumer,
-            provider,
-            providers,
-            services,
-            requests,
-        )
-        .await
+        initialize_consumer::<_, _, _, C>(setup.consumer, provider, providers, services, requests)
+            .await
     }
 }

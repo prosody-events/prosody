@@ -18,9 +18,10 @@ use crate::loader::MemoryLoader;
 use crate::telemetry::Telemetry;
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{bail, eyre};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::debug;
 
@@ -275,7 +276,16 @@ impl TestHarness {
 
         let trigger = Trigger::for_testing(key.clone(), trigger_time, TimerType::DeferredMessage);
 
+        let writes = self.loader.writes.load(Ordering::SeqCst);
         let result = self.handler.on_timer(key_context, trigger, demand).await;
+
+        // A re-deferred message must stay loadable after the memory tier
+        // evicts it, so the retry writes it through again.
+        if matches!(event.outcome, TimerOutcome::Transient { .. })
+            && self.loader.writes.load(Ordering::SeqCst) == writes
+        {
+            bail!("A transient retry did not write its message through");
+        }
 
         match &event.outcome {
             TimerOutcome::Success

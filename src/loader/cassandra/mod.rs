@@ -2,8 +2,9 @@
 //!
 //! Every process of a consumer group reads and writes the same rows, so a
 //! record that one process cached serves a load on any process, also after a
-//! rebalance. Each row is one partition keyed by the record's coordinates.
-//! Every write carries a TTL, and the tier never deletes a row.
+//! rebalance. The record's coordinates are the partition key, and the codec
+//! format is the clustering key. Every write carries a TTL, and the tier
+//! never deletes a row.
 
 use super::tiered::{Coordinates, RecordTier, TierWrite};
 use crate::cassandra::errors::CassandraStoreError;
@@ -13,7 +14,6 @@ use crate::codec::Codec;
 use crate::consumer::decode::DecodedRecord;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::duration::CompactDuration;
-use std::error::Error as StdError;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,19 +26,18 @@ pub(crate) mod row;
 mod tests;
 
 use row::MessageRow;
-pub use row::RowError;
 
 cassandra_queries! {
     /// Prepared statements for the message cache table.
     ///
-    /// Each statement addresses one single-row partition. The session's
+    /// Each statement addresses one row. The session's
     /// monotonic generator stamps every write, and no statement deletes.
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
-            "SELECT key, timestamp, source_system, format, payload, awaited, request_id, \
+            "SELECT key, timestamp, source_system, payload, awaited, request_id, \
              request_peer, request_deadline, span FROM $keyspace.{} \
-             WHERE topic = ? AND partition = ? AND offset = ?",
+             WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
             TABLE_MESSAGE_CACHE
         ),
         /// Writes one cached record with a TTL.
@@ -53,7 +52,8 @@ cassandra_queries! {
 }
 
 /// The durable tier of [`KafkaLoader`](crate::loader::KafkaLoader): a shared
-/// Cassandra table of cached records, encoded with codec `C`.
+/// Cassandra table of cached records, encoded with codec `C`. It is public
+/// because the public `KafkaLoader` alias names it.
 pub struct CassandraTier<C> {
     store: CassandraStore,
     queries: Arc<MessageCacheQueries>,
@@ -114,7 +114,7 @@ impl<C: Codec> CassandraTier<C> {
                     &row.key,
                     row.timestamp,
                     &row.source_system,
-                    &row.format,
+                    C::FORMAT_ID,
                     &row.payload,
                     &row.awaited,
                     row.request_id,
@@ -136,7 +136,10 @@ impl<C: Codec> CassandraTier<C> {
         Ok(self
             .store
             .session()
-            .execute_unpaged(&self.queries.select, (topic.as_ref(), partition, offset))
+            .execute_unpaged(
+                &self.queries.select,
+                (topic.as_ref(), partition, offset, C::FORMAT_ID),
+            )
             .await?
             .into_rows_result()?
             .maybe_first_row::<MessageRow>()?)
@@ -156,14 +159,13 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
         let Some(row) = self.read(coordinates).await? else {
             return Ok(None);
         };
-        Ok(row.decode::<C>(coordinates, self.store.propagator())?)
+        Ok(Some(row.decode::<C>(coordinates, self.store.propagator())?))
     }
 
     #[instrument(level = "debug", skip_all, err(level = "warn"))]
     async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<TierWrite, Self::Error> {
         let meta = record.meta();
-        let Some(row) = MessageRow::encode::<C>(record, self.store.propagator(), self.max_bytes)
-            .map_err(CassandraTierError::Encode)?
+        let Some(row) = MessageRow::encode::<C>(record, self.store.propagator(), self.max_bytes)?
         else {
             return Ok(TierWrite::Oversize);
         };
@@ -173,9 +175,10 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
     }
 }
 
-/// A Cassandra tier operation that failed.
+/// A Cassandra tier operation that failed. It is public because it is the
+/// public tier's [`RecordTier::Error`].
 #[derive(Debug, Error)]
-pub enum CassandraTierError<E: StdError + 'static> {
+pub enum CassandraTierError<E> {
     /// The Cassandra statement failed.
     #[error(transparent)]
     Store(#[from] CassandraStoreError),
@@ -184,17 +187,20 @@ pub enum CassandraTierError<E: StdError + 'static> {
     #[error("the payload does not encode: {0:#}")]
     Encode(#[source] E),
 
-    /// The stored row does not decode.
-    #[error(transparent)]
-    Row(#[from] RowError<E>),
+    /// The cached payload does not decode.
+    #[error("the cached payload does not decode: {0:#}")]
+    Payload(#[source] E),
+
+    /// The cached request columns do not form a valid request.
+    #[error("the cached request columns do not form a valid request")]
+    Request,
 }
 
-impl<E: StdError + 'static> ClassifyError for CassandraTierError<E> {
+impl<E> ClassifyError for CassandraTierError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Store(error) => error.classify_error(),
-            Self::Encode(_) => ErrorCategory::Permanent,
-            Self::Row(error) => error.classify_error(),
+            Self::Encode(_) | Self::Payload(_) | Self::Request => ErrorCategory::Permanent,
         }
     }
 }

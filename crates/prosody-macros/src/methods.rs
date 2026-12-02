@@ -329,10 +329,13 @@ fn lower(
         Scope::Read => quote_spanned!(at => self.#field.read(async move |#op| #body)),
         Scope::Write => quote_spanned!(at => self.#field.write(async move |#op| #body)),
     };
-    let retain = marker.retain.as_ref().map(
-        |(value, cell)| quote_spanned!(at => self.#field.retain::<#cell>(&#value).await;),
-    );
-    function.block = syn::parse2(quote_spanned!(at => { #retain #call.await }))?;
+    // A retain takes no session gate, so it runs concurrently with the write.
+    let block = if let Some((value, retained)) = &marker.retain {
+        quote_spanned!(at => { ::tokio::join!(self.#field.retain::<#retained>(&#value), #call).1 })
+    } else {
+        quote_spanned!(at => { #call.await })
+    };
+    function.block = syn::parse2(block)?;
 
     // Bounds are the macro's own tokens, not the author's: emitting them at
     // the attribute (rather than at the authored block) keeps a bound-level

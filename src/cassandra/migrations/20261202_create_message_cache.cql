@@ -2,8 +2,9 @@
 -- Timestamp: 20261202
 -- Purpose: Provision the shared cache of Kafka records that the message
 --          loader reads before it reads Kafka. {{TABLE_MESSAGE_CACHE}} holds
---          one row per record, keyed by its topic, partition, and offset, so
---          every read is a single-partition point read.
+--          one row per record and codec format. The record's topic,
+--          partition, and offset are the partition key, so every read is a
+--          single-row point read.
 --
 --          A row holds the record's key, timestamp, and source system, the
 --          payload as the codec named in `format` encodes it, the producer's
@@ -30,7 +31,7 @@ CREATE TABLE {{KEYSPACE}}.{{TABLE_MESSAGE_CACHE}} (
     request_peer     uuid,
     request_deadline bigint,
     span             frozen<map<text, text>>,
-    PRIMARY KEY ((topic, partition, offset))
+    PRIMARY KEY ((topic, partition, offset), format)
 ) WITH compression = { 'class': 'ZstdCompressor' }
    AND compaction = {
         'class': 'UnifiedCompactionStrategy',

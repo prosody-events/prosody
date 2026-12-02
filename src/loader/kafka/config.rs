@@ -141,7 +141,8 @@ pub struct KafkaLoaderConfiguration {
     pub cassandra_ttl: Duration,
 
     /// The largest encoded payload the Cassandra tier stores. A larger record
-    /// stays in the memory tier only.
+    /// stays in the memory tier only. Cassandra rejects a mutation larger than
+    /// half its commit log segment, so the 8 MiB maximum fits a 16 MiB segment.
     ///
     /// Environment variable: `PROSODY_LOADER_CASSANDRA_MAX_BYTES`
     /// Default: 1,048,576 (1 MiB)
@@ -149,7 +150,7 @@ pub struct KafkaLoaderConfiguration {
         default = "from_env_with_fallback(\"PROSODY_LOADER_CASSANDRA_MAX_BYTES\", 1_048_576)?",
         setter(into)
     )]
-    #[validate(range(min = 1_usize, max = 16_777_216_usize))]
+    #[validate(range(min = 1_usize, max = 8_388_608_usize))]
     pub cassandra_max_bytes: usize,
 
     /// Timeout for Kafka seek operations.

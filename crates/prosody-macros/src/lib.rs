@@ -112,8 +112,8 @@ pub fn collection_layout(input: TokenStream) -> TokenStream {
 /// constructed elsewhere, name it explicitly with `#[read(op, resolve(T))]`.
 ///
 /// `#[write(op, retain(value: T))]` hands the argument `value` to the
-/// resolver of cell type `T` before the write scope opens. A message cell
-/// uses this step to cache its message.
+/// resolver of cell type `T`, concurrently with the write scope. A message
+/// cell uses this step to cache its message.
 ///
 /// A marked body may not name `self`: recursive acquisition of the admission
 /// the body already holds is made unexpressible rather than checked at

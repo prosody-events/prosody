@@ -6,7 +6,8 @@ use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::{ConsumerMessageValue, ConsumerRecord};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::loader::cassandra::row::{MessageRow, RowError};
+use crate::loader::cassandra::CassandraTierError;
+use crate::loader::cassandra::row::MessageRow;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
 use crate::peer::router::PeerId;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
+use tokio::task::yield_now;
 
 /// The subsystem the loader under test answers for. Generated requests await
 /// it, another subsystem, or both.
@@ -77,7 +79,7 @@ impl MemoryTier {
 }
 
 impl RecordTier<Value> for MemoryTier {
-    type Error = MemoryTierError;
+    type Error = CassandraTierError<JsonCodecError>;
 
     const NAME: &'static str = "memory-test";
 
@@ -92,12 +94,13 @@ impl RecordTier<Value> for MemoryTier {
         else {
             return Ok(None);
         };
-        Ok(row.decode::<JsonCodec>(coordinates, &self.propagator)?)
+        Ok(Some(
+            row.decode::<JsonCodec>(coordinates, &self.propagator)?,
+        ))
     }
 
     async fn put(&self, record: &DecodedRecord<Value>) -> Result<TierWrite, Self::Error> {
-        let Some(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator, self.max_bytes)
-            .map_err(MemoryTierError::Encode)?
+        let Some(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator, self.max_bytes)?
         else {
             return Ok(TierWrite::Oversize);
         };
@@ -135,13 +138,14 @@ impl Backstop for OracleBackstop {
 
     const NAME: &'static str = "oracle";
 
-    fn fetch(
+    async fn fetch(
         &self,
         (_, _, offset): Coordinates,
         permit: OwnedSemaphorePermit,
-    ) -> impl Future<Output = Result<(DecodedRecord<Value>, OwnedSemaphorePermit), FetchError>> + Send
-    {
+    ) -> Result<(DecodedRecord<Value>, OwnedSemaphorePermit), FetchError> {
         self.fetches.fetch_add(1, Ordering::Relaxed);
+        // A concurrent load of the same record runs while this fetch waits.
+        yield_now().await;
         let record = if self.fails.load(Ordering::Relaxed) {
             Err(FetchError::Fault)
         } else {
@@ -151,7 +155,7 @@ impl Backstop for OracleBackstop {
                 .cloned()
                 .ok_or(FetchError::Missing)
         };
-        ready(record.map(|record| (record, permit)))
+        record.map(|record| (record, permit))
     }
 }
 
@@ -374,24 +378,6 @@ impl<E: StdError + ClassifyError + 'static> ClassifyError for Faulted<E> {
         match self {
             Self::Fault => ErrorCategory::Transient,
             Self::Tier(error) => error.classify_error(),
-        }
-    }
-}
-
-/// A [`MemoryTier`] failure.
-#[derive(Debug, Error)]
-pub(crate) enum MemoryTierError {
-    #[error("encode failed: {0}")]
-    Encode(#[source] JsonCodecError),
-    #[error(transparent)]
-    Row(#[from] RowError<JsonCodecError>),
-}
-
-impl ClassifyError for MemoryTierError {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Encode(_) => ErrorCategory::Permanent,
-            Self::Row(error) => error.classify_error(),
         }
     }
 }

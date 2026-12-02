@@ -294,8 +294,9 @@ impl<S: StateSession, L> Collection<S, L> {
         })
     }
 
-    /// Hands `value` to its resolver's [`CellResolver::retain`] before a write
-    /// stages it. It runs before the write scope takes the session gate.
+    /// Hands `value` to its resolver's [`CellResolver::retain`]. The future
+    /// takes no session gate and does not borrow `value`, so it runs
+    /// concurrently with the write that stages `value`.
     pub(crate) fn retain<'a, T>(
         &'a self,
         value: &WriteOf<'_, T>,

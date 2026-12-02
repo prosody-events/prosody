@@ -385,10 +385,10 @@ impl Handle {
     Ok(())
 }
 
-/// `retain(value: T)` retains the argument before the write scope opens, and
-/// attaches the resolver context bound of `T`.
+/// `retain(value: T)` retains the argument concurrently with the write scope,
+/// and attaches the resolver context bound of `T`.
 #[test]
-fn retain_runs_before_the_write_scope() -> Result<(), Error> {
+fn retain_joins_the_write_scope() -> Result<(), Error> {
     const RETAINING: &str = "\
 impl Handle {
     #[write(op, retain(value: T))]
@@ -398,11 +398,11 @@ impl Handle {
 }
 ";
     let rendered = expand_methods(ARGS, RETAINING)?.to_string();
-    let retain = rendered.find("self . cells . retain :: < T > (& value) . await ;");
-    let write = rendered.find("self . cells . write");
     assert!(
-        matches!((retain, write), (Some(retain), Some(write)) if retain < write),
-        "the retain must run before the write scope: {rendered}"
+        rendered.contains(
+            ":: tokio :: join ! (self . cells . retain :: < T > (& value) , self . cells . write"
+        ),
+        "the retain must join the write scope: {rendered}"
     );
     assert!(
         rendered.contains("ContextOf < '__ctx , T >"),

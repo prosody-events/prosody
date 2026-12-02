@@ -117,7 +117,7 @@ impl PipelineMiddlewareStack {
         };
         // Preparation is the last fallible step of this mode: no `?` after it
         // could drop a served listener.
-        initialize_consumer::<_, _, _, C, _>(
+        initialize_consumer::<_, _, _, C>(
             &self.consumer_config,
             provider,
             partition_providers,

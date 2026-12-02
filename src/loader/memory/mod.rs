@@ -30,9 +30,11 @@ type MessageStorage<P> = HashMap<(Topic, Partition, Offset), DecodedRecord<P>>;
 ///
 /// Stores records in a shared `HashMap` and loads them by exact offset
 /// coordinates. A record must be stored via [`MemoryLoader::store_message`] or
-/// [`MessageLoader::cache_record`] before it can be loaded. The map has no
-/// bound and no external dependency, so this loader never serves production
-/// traffic.
+/// [`MessageLoader::cache_record`] before it can be loaded.
+///
+/// The map has no bound and no eviction by design, because this loader never
+/// serves production traffic. An entry stays until [`MemoryLoader::clear`]
+/// removes it.
 ///
 /// # Example
 ///

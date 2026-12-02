@@ -58,7 +58,6 @@ fn a_record_row_is_frozen() -> Result<()> {
         timestamp: DateTime::from_timestamp_millis(1_700_000_000_123)
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
-        format: "json".to_owned(),
         payload: Some(Bytes::from_static(br#"{"id":1}"#)),
         awaited: Some(vec!["billing".to_owned(), "ledger".to_owned()]),
         request_id: Some(Uuid::from_bytes([1; 16])),

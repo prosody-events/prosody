@@ -23,11 +23,12 @@ use rdkafka::consumer::base_consumer::PartitionQueue;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::Codec;
-use crate::consumer::decode::{ResultRequestReader, decode_record};
+use crate::consumer::decode::decode_record;
 use crate::consumer::message::ConsumerRecord;
 use crate::kafka::log_error;
 use crate::otel::SpanRelation;
 use crate::propagator::new_propagator;
+use crate::subsystem::SubsystemName;
 
 #[cfg(test)]
 mod tests;
@@ -41,13 +42,13 @@ mod tests;
 /// the permit until it completes. So the consumer holds at most
 /// `max_uncommitted` decoded records, across all partitions.
 #[derive(Educe)]
-#[educe(Clone(bound(R: Clone)))]
-pub(crate) struct Reader<C, R> {
+#[educe(Clone)]
+pub(crate) struct Reader<C> {
     /// Limits the records in flight across all partitions.
     permits: Arc<Semaphore>,
 
     /// Names the subsystem that this consumer answers result requests for.
-    requests: R,
+    responder: Option<SubsystemName>,
 
     /// How a receive span relates to the producer's trace context.
     spans: SpanRelation,
@@ -55,16 +56,16 @@ pub(crate) struct Reader<C, R> {
     _codec: PhantomData<fn() -> C>,
 }
 
-impl<C, R> Reader<C, R>
-where
-    C: Codec,
-    R: ResultRequestReader + 'static,
-{
+impl<C: Codec> Reader<C> {
     /// Creates a reader that allows `max_in_flight` records in flight.
-    pub(crate) fn new(max_in_flight: usize, requests: R, spans: SpanRelation) -> Self {
+    pub(crate) fn new(
+        max_in_flight: usize,
+        responder: Option<SubsystemName>,
+        spans: SpanRelation,
+    ) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_in_flight)),
-            requests,
+            responder,
             spans,
             _codec: PhantomData,
         }
@@ -78,14 +79,14 @@ where
     pub(crate) fn read<Ctx: ConsumerContext>(
         &self,
         mut queue: PartitionQueue<Ctx>,
-    ) -> impl Stream<Item = ConsumerRecord<C::Payload>> + Send + use<Ctx, C, R> {
+    ) -> impl Stream<Item = ConsumerRecord<C::Payload>> + Send + use<Ctx, C> {
         let ready = Arc::new(Notify::new());
         let notify = Arc::clone(&ready);
         queue.set_nonempty_callback(move || notify.notify_one());
 
         let Self {
             permits,
-            requests,
+            responder,
             spans,
             ..
         } = self.clone();
@@ -104,10 +105,11 @@ where
                     }
                 };
 
-                let decoded =
-                    C::with_cached_local(|codec| decode_record(&mut message, &propagator, codec));
+                let decoded = C::with_cached_local(|codec| {
+                    decode_record(&mut message, &propagator, codec, responder.as_ref())
+                });
                 if let Some(decoded) = decoded {
-                    yield decoded.into_record(permit, requests.responder(), |meta| {
+                    yield decoded.into_record(permit, responder.as_ref(), |meta| {
                         meta.receive_span(spans)
                     });
                 }

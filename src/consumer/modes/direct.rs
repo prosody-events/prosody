@@ -5,7 +5,6 @@
 use crate::cassandra::CassandraStore;
 use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::ConsumerConfiguration;
-use crate::consumer::decode::IgnoreRequests;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
@@ -153,7 +152,7 @@ where
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    initialize_consumer::<_, _, _, C, _>(
+    initialize_consumer::<_, _, _, C>(
         consumer,
         handler,
         PartitionProviders {
@@ -161,7 +160,7 @@ where
             state,
         },
         services,
-        IgnoreRequests,
+        None,
     )
     .await
 }

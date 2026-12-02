@@ -12,9 +12,10 @@
 //! Every decode reads the headers into one [`RequestHeaders`] value, whatever
 //! subsystem the consumer answers for. Each reader then derives its own
 //! [`ResultRequest`] from that value. A record whose reserved headers are
-//! unusable yields no request and one counted rejection. It is never a failed
-//! event: asking for a response badly is not a reason to stop processing the
-//! message. The count is per decode, not per record. A poll, a deferred reload
+//! unusable yields no request. A consumer that answers for a subsystem counts
+//! one rejection, and a consumer that answers for none counts nothing. It is
+//! never a failed event: asking for a response badly is not a reason to stop
+//! processing the message. The count is per decode, not per record. A poll, a deferred reload
 //! and a state read each decode the same record, so read the counter as a rate,
 //! never as a population.
 //!
@@ -235,8 +236,8 @@ impl Eq for RequestDeadline {}
 /// * `Err(rejection)` — a reserved header is present but unusable. The caller
 ///   counts it and drops the request; the event still processes normally.
 ///
-/// The parse does not depend on the reader, so every reader counts a malformed
-/// request, not only the one it meant to reach.
+/// The parse does not depend on the reader, so every responder counts a
+/// malformed request, not only the one it meant to reach.
 ///
 /// **Which of the three answers a header set gets does not depend on the order
 /// the producer wrote it in.** Only the rejection *reason* does, and only for a
