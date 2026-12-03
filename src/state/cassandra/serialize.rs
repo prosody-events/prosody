@@ -21,7 +21,6 @@
 
 use crate::state::StateType;
 use crate::state::cassandra::cell::CellKind;
-use crate::state::cassandra::cell::Encoding;
 use crate::state::cell_key::Coordinate;
 use crate::state_reader::PartitionCount;
 use scylla::_macro_internal::{CellWriter, ColumnType, WrittenCellProof};
@@ -45,16 +44,6 @@ impl SerializeValue for StateType {
         writer: CellWriter<'b>,
     ) -> Result<WrittenCellProof<'b>, SerializationError> {
         i8::from(*self).serialize(typ, writer)
-    }
-}
-
-impl SerializeValue for Encoding {
-    fn serialize<'b>(
-        &self,
-        typ: &ColumnType,
-        writer: CellWriter<'b>,
-    ) -> Result<WrittenCellProof<'b>, SerializationError> {
-        i16::from(*self).serialize(typ, writer)
     }
 }
 

@@ -49,8 +49,8 @@ pub(super) fn load<T, E: ClassifyError>(
     );
 }
 
-/// Counts a durable tier `read` that `failed`, or a `write` that was
-/// `stored`, `oversize`, or `failed`. The load histogram shows hits and misses.
+/// Counts a durable tier `read` that `failed`, or a `write` that was `stored`
+/// or `failed`. The load histogram shows hits and misses.
 pub(super) fn operation(operation: &'static str, outcome: &'static str) {
     CACHE_OPERATIONS.add(
         1,

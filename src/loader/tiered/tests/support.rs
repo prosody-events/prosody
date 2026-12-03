@@ -1,7 +1,8 @@
 //! Test tiers, an oracle backstop, and the record generator for the tiered
 //! loader properties.
 
-use super::super::{Backstop, Coordinates, RecordTier, TierWrite};
+use super::super::{Backstop, Coordinates, RecordTier};
+use crate::cassandra::encoding::CASSANDRA_COMPRESSION_BLOCK_BYTES;
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::{ConsumerMessageValue, ConsumerRecord};
@@ -55,8 +56,8 @@ impl<P: Send + Sync + 'static> RecordTier<P> for NoTier {
     fn put(
         &self,
         _record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<TierWrite, TestError>> + Send {
-        ready(Ok(TierWrite::Oversize))
+    ) -> impl Future<Output = Result<(), TestError>> + Send {
+        ready(Ok(()))
     }
 }
 
@@ -66,15 +67,13 @@ impl<P: Send + Sync + 'static> RecordTier<P> for NoTier {
 pub(crate) struct MemoryTier {
     rows: Arc<scc::HashMap<Coordinates, MessageRow>>,
     propagator: Arc<TextMapCompositePropagator>,
-    max_bytes: usize,
 }
 
 impl MemoryTier {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             rows: Arc::default(),
             propagator: Arc::new(new_propagator()),
-            max_bytes,
         }
     }
 }
@@ -100,16 +99,13 @@ impl RecordTier<Value> for MemoryTier {
         ))
     }
 
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<TierWrite, Self::Error> {
-        let Some(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator, self.max_bytes)?
-        else {
-            return Ok(TierWrite::Oversize);
-        };
+    async fn put(&self, record: &DecodedRecord<Value>) -> Result<(), Self::Error> {
+        let row = MessageRow::encode::<JsonCodec>(record, &self.propagator)?;
         let meta = record.meta();
         self.rows
             .upsert_async((meta.topic, meta.partition, meta.offset), row)
             .await;
-        Ok(TierWrite::Stored)
+        Ok(())
     }
 }
 
@@ -193,7 +189,7 @@ impl<T: RecordTier<Value>> RecordTier<Value> for Faulty<T> {
         self.tier.get(coordinates).await.map_err(Faulted::Tier)
     }
 
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<TierWrite, Self::Error> {
+    async fn put(&self, record: &DecodedRecord<Value>) -> Result<(), Self::Error> {
         if self.write.load(Ordering::Relaxed) {
             return Err(Faulted::Fault);
         }
@@ -275,7 +271,11 @@ impl Arbitrary for ArbRecord {
             // Kafka and Cassandra both keep millisecond timestamps.
             millis: i64::from(u32::arbitrary(g)) * 1_000 + i64::from(u16::arbitrary(g) % 1_000),
             source_system: Option::arbitrary(g),
-            payload: ArbJson::arbitrary(g),
+            payload: if u8::arbitrary(g) % 8 == 0 {
+                large_json(g)
+            } else {
+                ArbJson::arbitrary(g)
+            },
             request: bool::arbitrary(g).then(|| {
                 (
                     u128::arbitrary(g),
@@ -323,6 +323,15 @@ impl Arbitrary for ArbRecord {
             .filter(move |candidate| *candidate != this),
         )
     }
+}
+
+/// A JSON string longer than Cassandra's compression block, so its row takes
+/// the Zstd encoding.
+fn large_json(g: &mut Gen) -> ArbJson {
+    let len = CASSANDRA_COMPRESSION_BLOCK_BYTES + usize::arbitrary(g) % 1_024;
+    ArbJson(Value::String(
+        (0..len).map(|_| char::arbitrary(g)).collect(),
+    ))
 }
 
 /// Reports whether a loaded record is the oracle record, field by field. The

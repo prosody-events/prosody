@@ -41,15 +41,7 @@ use support::{ArbRecord, Faulty, MemoryTier, OracleBackstop, RESPONDER, same};
 #[derive(Clone, Debug)]
 pub(crate) struct Trace {
     records: Vec<ArbRecord>,
-    oversize: bool,
     ops: Vec<Op>,
-}
-
-impl Trace {
-    /// The durable tier's payload limit: zero skips every message.
-    pub(crate) fn max_bytes(&self) -> usize {
-        if self.oversize { 0 } else { 1 << 20 }
-    }
 }
 
 /// One loader call. An index wraps around the pool, so every shrink stays
@@ -121,30 +113,22 @@ impl Arbitrary for Trace {
         let ops = (0..=usize::arbitrary(g) % 30)
             .map(|_| Op::arbitrary(g))
             .collect();
-        Self {
-            records,
-            oversize: u8::arbitrary(g) % 4 == 0,
-            ops,
-        }
+        Self { records, ops }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         Box::new(
-            (self.records.clone(), self.oversize, self.ops.clone())
+            (self.records.clone(), self.ops.clone())
                 .shrink()
-                .filter(|(records, ..)| !records.is_empty())
-                .map(|(records, oversize, ops)| Self {
-                    records,
-                    oversize,
-                    ops,
-                }),
+                .filter(|(records, _)| !records.is_empty())
+                .map(|(records, ops)| Self { records, ops }),
         )
     }
 }
 
 /// Runs `trace` against a loader over `tier` and checks it against the
 /// oracle and the model after every operation. `topic` must hold no rows in
-/// `tier`, and `tier` must skip payloads larger than [`Trace::max_bytes`].
+/// `tier`.
 ///
 /// # Errors
 ///
@@ -170,7 +154,6 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         SpanRelation::default(),
     );
     let permits = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let fits = |at: usize| matches!(records[at], DecodedRecord::Excise(_)) || !trace.oversize;
     let mut durable = vec![false; records.len()];
 
     for op in &trace.ops {
@@ -198,7 +181,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
                     _ => return Ok(false),
                 }
             }
-            durable[at] |= fetched == 1 && !faults.backstop && !faults.write && fits(at);
+            durable[at] |= fetched == 1 && !faults.backstop && !faults.write;
         } else {
             let record = records[at].clone().into_record(
                 Arc::clone(&permits).acquire_owned().await?,
@@ -206,7 +189,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
                 |_| Span::none(),
             );
             loader.cache_record(&record).await;
-            durable[at] |= !faults.write && fits(at);
+            durable[at] |= !faults.write;
         }
 
         tier.read.store(false, Ordering::Relaxed);
@@ -233,11 +216,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
 #[test]
 fn memory_tier_loads_match_the_oracle() {
     QuickCheck::new().quickcheck(ModelProperty(|trace: Trace| {
-        TEST_RUNTIME.block_on(run_trace(
-            MemoryTier::new(trace.max_bytes()),
-            Topic::from("orders"),
-            &trace,
-        ))
+        TEST_RUNTIME.block_on(run_trace(MemoryTier::new(), Topic::from("orders"), &trace))
     }));
 }
 

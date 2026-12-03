@@ -1,4 +1,5 @@
-//! Payload-cell encoding for keyed-state collections.
+//! Payload encoding for Cassandra blobs. Keyed-state cells and the message
+//! cache store their payloads in this encoding.
 //!
 //! New rows use raw bytes through 16 KiB and Zstd above that size. The reader
 //! supports both forms and Zstd values from earlier versions.
@@ -6,6 +7,9 @@
 use crate::codec::SerializeBufGuard;
 use crate::error::{ClassifyError, ErrorCategory};
 use bytes::Bytes;
+use scylla::_macro_internal::{CellWriter, ColumnType, WrittenCellProof};
+use scylla::serialize::SerializationError;
+use scylla::serialize::value::SerializeValue;
 use std::cell::RefCell;
 use std::io;
 use thiserror::Error;
@@ -15,7 +19,7 @@ use zstd::zstd_safe::{self, DCtx, ResetDirective};
 const ZSTD_LEVEL: i32 = 0;
 const ZSTD_BLOCK_HEADER_BYTES: usize = 3;
 const ZSTD_MAX_BLOCK_BYTES: usize = 128 * 1_024;
-pub(super) const CASSANDRA_COMPRESSION_BLOCK_BYTES: usize = 16 * 1024;
+pub(crate) const CASSANDRA_COMPRESSION_BLOCK_BYTES: usize = 16 * 1024;
 
 thread_local! {
     static ZSTD_CONTEXTS: RefCell<Option<ZstdContexts>> = const { RefCell::new(None) };
@@ -28,14 +32,21 @@ struct ZstdContexts {
 }
 
 /// Encoded bytes paired with their durable discriminator.
-pub(super) struct EncodedBlob {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EncodedBlob {
     bytes: Bytes,
     encoding: Encoding,
 }
 
 impl EncodedBlob {
+    /// Pairs stored `bytes` with the `encoding` that their row records.
     #[must_use]
-    pub(super) const fn encoding(&self) -> Encoding {
+    pub(crate) const fn new(bytes: Bytes, encoding: Encoding) -> Self {
+        Self { bytes, encoding }
+    }
+
+    #[must_use]
+    pub(crate) const fn encoding(&self) -> Encoding {
         self.encoding
     }
 }
@@ -59,6 +70,9 @@ impl ZstdContexts {
 ///
 /// Value 4 identifies the released Zstd format. Value 0 stays invalid. No
 /// released build persisted value 1 in `keyed_state_cell`, so Raw can use it.
+///
+/// The scylla serde is serialize-only. A reader validates the raw `i16`
+/// through `TryFrom`, so an unknown value is `Permanent`, not `Terminal`.
 #[repr(i16)]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Encoding {
@@ -86,9 +100,19 @@ impl TryFrom<i16> for Encoding {
     }
 }
 
+impl SerializeValue for Encoding {
+    fn serialize<'b>(
+        &self,
+        typ: &ColumnType,
+        writer: CellWriter<'b>,
+    ) -> Result<WrittenCellProof<'b>, SerializationError> {
+        i16::from(*self).serialize(typ, writer)
+    }
+}
+
 /// Selects one durable encoding for all present blobs in a row.
 #[must_use]
-pub(super) fn select_encoding(payload_len: usize) -> Encoding {
+pub(crate) fn select_encoding(payload_len: usize) -> Encoding {
     if payload_len > CASSANDRA_COMPRESSION_BLOCK_BYTES {
         Encoding::Zstd
     } else {
@@ -97,10 +121,7 @@ pub(super) fn select_encoding(payload_len: usize) -> Encoding {
 }
 
 /// Encodes raw codec bytes with the selected durable encoding.
-pub(in crate::state::cassandra) fn encode_payload(
-    payload: &Bytes,
-    encoding: Encoding,
-) -> Result<Bytes, EncodingError> {
+pub(crate) fn encode_payload(payload: &Bytes, encoding: Encoding) -> Result<Bytes, EncodingError> {
     match encoding {
         Encoding::Raw => Ok(payload.clone()),
         Encoding::Zstd => compress(payload),
@@ -108,16 +129,13 @@ pub(in crate::state::cassandra) fn encode_payload(
 }
 
 /// Selects an encoding and returns it with the matching encoded bytes.
-pub(super) fn encode(payload: &Bytes) -> Result<EncodedBlob, EncodingError> {
+pub(crate) fn encode(payload: &Bytes) -> Result<EncodedBlob, EncodingError> {
     let encoding = select_encoding(payload.len());
-    encode_payload(payload, encoding).map(|bytes| EncodedBlob { bytes, encoding })
+    encode_payload(payload, encoding).map(|bytes| EncodedBlob::new(bytes, encoding))
 }
 
 /// Decodes durable payload bytes into a compact owned value.
-pub(in crate::state::cassandra) fn decode_payload(
-    bytes: &[u8],
-    encoding: Encoding,
-) -> Result<Bytes, EncodingError> {
+pub(crate) fn decode_payload(bytes: &[u8], encoding: Encoding) -> Result<Bytes, EncodingError> {
     match encoding {
         Encoding::Raw => Ok(Bytes::copy_from_slice(bytes)),
         Encoding::Zstd => decompress(bytes),
@@ -163,7 +181,7 @@ fn validated_decompression_bound(bytes: &[u8]) -> Result<usize, EncodingError> {
     validate_decompression_bound(bytes.len(), bound)
 }
 
-pub(super) fn validate_decompression_bound(
+pub(crate) fn validate_decompression_bound(
     compressed_len: usize,
     bound: u64,
 ) -> Result<usize, EncodingError> {
@@ -205,13 +223,13 @@ fn zstd_error(code: usize) -> EncodingError {
 }
 
 #[cfg(test)]
-pub(super) fn reset_encoding_state() {
+pub(crate) fn reset_encoding_state() {
     ZSTD_CONTEXTS.with(|slot| *slot.borrow_mut() = None);
     SerializeBufGuard::reset();
 }
 
 #[cfg(test)]
-pub(super) fn decode_scratch() -> (usize, usize) {
+pub(crate) fn decode_scratch() -> (usize, usize) {
     SerializeBufGuard::allocation()
 }
 

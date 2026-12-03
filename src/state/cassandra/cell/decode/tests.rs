@@ -1,12 +1,12 @@
 //! Cell rows decode valid shapes and reject corrupt metadata.
 
-use super::super::encoding::{
-    CASSANDRA_COMPRESSION_BLOCK_BYTES, Encoding, EncodingError, decode_payload, decode_scratch,
-    encode_payload, reset_encoding_state, select_encoding, validate_decompression_bound,
-};
 use super::{
     Body, CellCorruptReason, PointRow, blob_ttl, decode_body, decode_marker_row,
     try_decode_provisional_cell_ttl,
+};
+use crate::cassandra::encoding::{
+    CASSANDRA_COMPRESSION_BLOCK_BYTES, Encoding, EncodingError, decode_payload, decode_scratch,
+    encode_payload, reset_encoding_state, select_encoding, validate_decompression_bound,
 };
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::EventRef;

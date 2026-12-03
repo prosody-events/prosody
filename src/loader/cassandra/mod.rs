@@ -6,7 +6,8 @@
 //! format is the clustering key. Every write carries a TTL, and the tier
 //! never deletes a row.
 
-use super::tiered::{Coordinates, RecordTier, TierWrite};
+use super::tiered::{Coordinates, RecordTier};
+use crate::cassandra::encoding::{EncodedBlob, EncodingError};
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_MESSAGE_CACHE, bind_ttl};
 use crate::cassandra_queries;
@@ -26,7 +27,7 @@ pub(crate) mod row;
 #[cfg(test)]
 mod tests;
 
-use row::MessageRow;
+use row::{MAX_PAYLOAD_BYTES, MessageRow, StoredRow};
 
 cassandra_queries! {
     /// Prepared statements for the message cache table.
@@ -36,15 +37,15 @@ cassandra_queries! {
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
-            "SELECT key, timestamp, source_system, payload, request, span \
+            "SELECT key, timestamp, source_system, payload, encoding, request, span \
              FROM $keyspace.{} WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
             TABLE_MESSAGE_CACHE
         ),
         /// Writes one cached record with a TTL.
         insert: (
             "INSERT INTO $keyspace.{} (topic, partition, offset, key, timestamp, \
-             source_system, format, payload, request, span) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+             source_system, format, payload, encoding, request, span) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_MESSAGE_CACHE
         ),
     }
@@ -59,13 +60,11 @@ pub struct CassandraTier<C> {
     store: CassandraStore,
     queries: Arc<MessageCacheQueries>,
     ttl: i32,
-    max_bytes: usize,
     codec: PhantomData<fn() -> C>,
 }
 
 impl<C: Codec> CassandraTier<C> {
-    /// Prepares the tier's statements. Each row lives for `ttl`, and the tier
-    /// skips a payload larger than `max_bytes`.
+    /// Prepares the tier's statements. Each row lives for `ttl`.
     ///
     /// # Errors
     ///
@@ -74,14 +73,12 @@ impl<C: Codec> CassandraTier<C> {
     pub(crate) async fn new(
         store: CassandraStore,
         ttl: Duration,
-        max_bytes: usize,
     ) -> Result<Self, CassandraStoreError> {
         let queries = MessageCacheQueries::new(store.session(), store.keyspace()).await?;
         Ok(Self {
             ttl: bind_ttl(Some(CompactDuration::try_from(ttl)?)),
             store,
             queries: Arc::new(queries),
-            max_bytes,
             codec: PhantomData,
         })
     }
@@ -104,7 +101,8 @@ impl<C: Codec> CassandraTier<C> {
                     row.timestamp,
                     &row.source_system,
                     C::FORMAT_ID,
-                    &row.payload,
+                    row.payload.as_ref().map(AsRef::<[u8]>::as_ref),
+                    row.payload.as_ref().map(EncodedBlob::encoding),
                     &row.request,
                     &row.span,
                     self.ttl,
@@ -118,7 +116,7 @@ impl<C: Codec> CassandraTier<C> {
     async fn read(
         &self,
         (topic, partition, offset): Coordinates,
-    ) -> Result<Option<MessageRow>, CassandraStoreError> {
+    ) -> Result<Option<StoredRow>, CassandraStoreError> {
         Ok(self
             .store
             .session()
@@ -128,7 +126,7 @@ impl<C: Codec> CassandraTier<C> {
             )
             .await?
             .into_rows_result()?
-            .maybe_first_row::<MessageRow>()?)
+            .maybe_first_row::<StoredRow>()?)
     }
 }
 
@@ -145,19 +143,18 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
         let Some(row) = self.read(coordinates).await? else {
             return Ok(None);
         };
-        Ok(Some(row.decode::<C>(coordinates, self.store.propagator())?))
+        Ok(Some(
+            MessageRow::stored(row)?.decode::<C>(coordinates, self.store.propagator())?,
+        ))
     }
 
     #[instrument(level = "debug", skip_all, err(level = "warn"))]
-    async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<TierWrite, Self::Error> {
+    async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<(), Self::Error> {
         let meta = record.meta();
-        let Some(row) = MessageRow::encode::<C>(record, self.store.propagator(), self.max_bytes)?
-        else {
-            return Ok(TierWrite::Oversize);
-        };
+        let row = MessageRow::encode::<C>(record, self.store.propagator())?;
         self.write((meta.topic, meta.partition, meta.offset), &row)
             .await?;
-        Ok(TierWrite::Stored)
+        Ok(())
     }
 }
 
@@ -173,6 +170,18 @@ pub enum CassandraTierError<E> {
     #[error("the payload does not encode: {0:#}")]
     Encode(#[source] E),
 
+    /// The encoded payload is larger than the tier stores.
+    #[error("the encoded payload has {0} bytes, more than the limit of {MAX_PAYLOAD_BYTES}")]
+    Oversize(usize),
+
+    /// The payload does not encode or decode with its cell encoding.
+    #[error(transparent)]
+    Encoding(#[from] EncodingError),
+
+    /// The cached payload has no encoding.
+    #[error("the cached payload has no encoding")]
+    Unencoded,
+
     /// The cached payload does not decode.
     #[error("the cached payload does not decode: {0:#}")]
     Payload(#[source] E),
@@ -186,7 +195,12 @@ impl<E> ClassifyError for CassandraTierError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Store(error) => error.classify_error(),
-            Self::Encode(_) | Self::Payload(_) | Self::Request => ErrorCategory::Permanent,
+            Self::Encoding(error) => error.classify_error(),
+            Self::Encode(_)
+            | Self::Oversize(_)
+            | Self::Unencoded
+            | Self::Payload(_)
+            | Self::Request => ErrorCategory::Permanent,
         }
     }
 }

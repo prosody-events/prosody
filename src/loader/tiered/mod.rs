@@ -60,11 +60,11 @@ pub trait RecordTier<P>: Clone + Send + Sync + 'static {
         coordinates: Coordinates,
     ) -> impl Future<Output = Result<Option<DecodedRecord<P>>, Self::Error>> + Send;
 
-    /// Writes `record`, or skips a record that the tier does not hold.
+    /// Writes `record`.
     fn put(
         &self,
         record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<TierWrite, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// The source of truth that a load reaches when no tier holds the record.
@@ -91,15 +91,6 @@ pub trait Backstop: Clone + Send + Sync + 'static {
     ) -> impl Future<
         Output = Result<(DecodedRecord<Self::Payload>, OwnedSemaphorePermit), Self::Error>,
     > + Send;
-}
-
-/// What a durable tier did with a written record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TierWrite {
-    /// The tier holds the record.
-    Stored,
-    /// The record exceeds the tier's size limit, so the tier skipped it.
-    Oversize,
 }
 
 /// A [`MessageLoader`] over a memory tier, the durable tier `T`, and the
@@ -231,8 +222,7 @@ where
     /// later load reads the backstop.
     async fn write_tier(&self, record: &DecodedRecord<B::Payload>) {
         let outcome = match self.tier.put(record).await {
-            Ok(TierWrite::Stored) => "stored",
-            Ok(TierWrite::Oversize) => "oversize",
+            Ok(()) => "stored",
             Err(error) => {
                 let meta = record.meta();
                 log_at!(

@@ -176,8 +176,7 @@ impl<C: Codec> KafkaLoader<C> {
         store: CassandraStore,
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
-        let tier =
-            CassandraTier::new(store, config.cassandra_ttl, config.cassandra_max_bytes).await?;
+        let tier = CassandraTier::new(store, config.cassandra_ttl).await?;
         Self::with_tier(config, tier, heartbeats)
     }
 

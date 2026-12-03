@@ -48,8 +48,8 @@
 //! UDT classifiable as `Permanent` (skip the row) instead of `Terminal` (tear
 //! the partition down).
 
-use super::encoding::{Encoding, decode_payload};
 use super::projection::CassandraProjection;
+use crate::cassandra::encoding::{Encoding, decode_payload};
 use crate::state::cassandra::cell::INITIAL_VERSION;
 use crate::state::cassandra::error::CassandraCellStoreError;
 use crate::state::cassandra::udt::RawEventRef;

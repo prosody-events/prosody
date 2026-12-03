@@ -53,8 +53,8 @@ async fn seed_prev_without_event_and_blob_without_encoding(
     session: &Session,
     id: &CollectionId,
 ) -> Result<(CellKey, CellKey)> {
-    use super::encoding::{Encoding, encode_payload};
     use crate::cassandra::TABLE_KEYED_STATE_CELL;
+    use crate::cassandra::encoding::{Encoding, encode_payload};
 
     let cell_a = cell_in(0, 0x01);
     let cell_b = cell_in(0, 0xFE);

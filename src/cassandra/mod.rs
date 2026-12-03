@@ -30,6 +30,7 @@ use std::time::Duration;
 use validator::ValidationError;
 
 pub mod config;
+pub(crate) mod encoding;
 pub mod errors;
 pub mod macros;
 pub mod migrator;

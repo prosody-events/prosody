@@ -58,7 +58,6 @@ fn loader_config() -> LoaderConfiguration {
         message_spans: SpanRelation::default(),
         responder: None,
         cassandra_ttl: Duration::from_hours(1),
-        cassandra_max_bytes: 1 << 20,
     }
 }
 

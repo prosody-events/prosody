@@ -43,10 +43,6 @@ pub struct LoaderConfiguration {
     /// [`KafkaLoaderConfiguration::cassandra_ttl`].
     pub cassandra_ttl: Duration,
 
-    /// The largest encoded payload the Cassandra tier stores. See
-    /// [`KafkaLoaderConfiguration::cassandra_max_bytes`].
-    pub cassandra_max_bytes: usize,
-
     /// Timeout for seek operations.
     ///
     /// How long to wait for a seek operation to complete before failing.
@@ -92,7 +88,6 @@ impl LoaderConfiguration {
             max_permits: loader_capacity(consumer_config.max_uncommitted),
             cache_size: consumer_config.loader.cache_size,
             cassandra_ttl: consumer_config.loader.cassandra_ttl,
-            cassandra_max_bytes: consumer_config.loader.cassandra_max_bytes,
             seek_timeout: consumer_config.loader.seek_timeout,
             discard_threshold: consumer_config.loader.discard_threshold,
             message_spans: consumer_config.message_spans,
@@ -139,19 +134,6 @@ pub struct KafkaLoaderConfiguration {
     )]
     #[validate(custom(function = "validate_ttl"))]
     pub cassandra_ttl: Duration,
-
-    /// The largest encoded payload the Cassandra tier stores. A larger record
-    /// stays in the memory tier only. Cassandra rejects a mutation larger than
-    /// half its commit log segment, so the 8 MiB maximum fits a 16 MiB segment.
-    ///
-    /// Environment variable: `PROSODY_LOADER_CASSANDRA_MAX_BYTES`
-    /// Default: 1,048,576 (1 MiB)
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_LOADER_CASSANDRA_MAX_BYTES\", 1_048_576)?",
-        setter(into)
-    )]
-    #[validate(range(min = 1_usize, max = 8_388_608_usize))]
-    pub cassandra_max_bytes: usize,
 
     /// Timeout for Kafka seek operations.
     ///

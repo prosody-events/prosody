@@ -14,6 +14,7 @@ use crate::otel::SpanRelation;
 use crate::{Key, Offset, Partition, Topic};
 use ahash::HashMap;
 use chrono::Utc;
+use educe::Educe;
 use parking_lot::RwLock;
 use std::future::Future;
 use std::sync::Arc;
@@ -54,20 +55,12 @@ type MessageStorage<P> = HashMap<(Topic, Partition, Offset), DecodedRecord<P>>;
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Educe)]
+#[educe(Clone(bound()))]
 pub struct MemoryLoader<P> {
     messages: Arc<RwLock<MessageStorage<P>>>,
     semaphore: Arc<Semaphore>,
     message_spans: SpanRelation,
-}
-
-impl<P> Clone for MemoryLoader<P> {
-    fn clone(&self) -> Self {
-        Self {
-            messages: self.messages.clone(),
-            semaphore: self.semaphore.clone(),
-            message_spans: self.message_spans,
-        }
-    }
 }
 
 impl<P: Send + Sync + 'static> MemoryLoader<P> {
