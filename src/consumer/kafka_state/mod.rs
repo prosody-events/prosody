@@ -23,6 +23,7 @@
 //! bind. Handlers pin it by annotating the descriptor or aliasing
 //! `MessageCell<MyLoader>` once.
 
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::StateAccessError;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::loader::MessageLoader;
@@ -33,6 +34,7 @@ use crate::state::order_codec::OrderedKeyCodec;
 use crate::{Offset, Partition, Topic};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 mod codec;
 mod erased;
@@ -127,8 +129,7 @@ impl<L: MessageLoader + 'static> CellResolver for MessageResolver<L> {
         loader: Self::Context<'c>,
         message: &Self::Write<'_>,
     ) -> impl Future<Output = ()> + Send + use<'c, L> {
-        let record = ConsumerRecord::Message((*message).clone());
-        async move { loader.cache_record(&record).await }
+        loader.cache_record(DecodedRecord::Message(Arc::clone(message.value())))
     }
 }
 

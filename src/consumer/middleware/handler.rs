@@ -1,9 +1,11 @@
 use std::error::Error as StdError;
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::consumer::DemandType;
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
+use crate::consumer::message::ConsumerMessage;
 use crate::error::ClassifyError;
 use crate::timers::Trigger;
 
@@ -400,8 +402,9 @@ where
     where
         C: EventContext<Payload = H::Payload>;
 
-    /// Wraps `message` as the record kind this method handles.
-    fn record(message: ConsumerMessage<Self::MessagePayload>) -> ConsumerRecord<H::Payload>;
+    /// Shares the decoded record of `message` as the record kind this method
+    /// handles.
+    fn decoded(message: &ConsumerMessage<Self::MessagePayload>) -> DecodedRecord<H::Payload>;
 }
 
 pub(crate) struct OnMessage;
@@ -424,8 +427,8 @@ where
         handler.on_message(context, message, demand_type)
     }
 
-    fn record(message: ConsumerMessage<H::Payload>) -> ConsumerRecord<H::Payload> {
-        ConsumerRecord::Message(message)
+    fn decoded(message: &ConsumerMessage<H::Payload>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Message(Arc::clone(message.value()))
     }
 }
 
@@ -449,7 +452,7 @@ where
         handler.on_excise(context, message, demand_type)
     }
 
-    fn record(message: ConsumerMessage<()>) -> ConsumerRecord<H::Payload> {
-        ConsumerRecord::Excise(message)
+    fn decoded(message: &ConsumerMessage<()>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Excise(Arc::clone(message.value()))
     }
 }

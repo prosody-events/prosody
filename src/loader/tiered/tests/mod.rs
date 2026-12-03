@@ -3,9 +3,11 @@
 //! [`run_trace`] drives a loader over an oracle backstop and a durable tier
 //! with injected faults. After every operation it checks four invariants:
 //!
-//! - every successful load answers the oracle's record, field for field;
+//! - every successful load answers the oracle's record, field for field, with
+//!   the request that its reader answers;
 //! - a load fails only when it reached the failing backstop;
-//! - two concurrent loads of one record share one healthy backstop fetch;
+//! - two concurrent loads of one record share one backstop fetch, whether it
+//!   succeeds or fails;
 //! - a healthy durable tier that holds a record keeps the load away from the
 //!   backstop, and it holds exactly the records the model says it holds.
 //!
@@ -37,6 +39,10 @@ pub(crate) mod support;
 
 use support::{ArbRecord, Faulty, MemoryTier, OracleBackstop, RESPONDER, same};
 
+/// The subsystems of the loaders under test. One row serves each of them, and
+/// a loader that answers no subsystem receives no request.
+const READERS: [Option<&str>; 3] = [None, Some(RESPONDER), Some("ledger")];
+
 /// A pool of records at offsets `0..n` and the operations over them.
 #[derive(Clone, Debug)]
 pub(crate) struct Trace {
@@ -44,11 +50,11 @@ pub(crate) struct Trace {
     ops: Vec<Op>,
 }
 
-/// One loader call. An index wraps around the pool, so every shrink stays
-/// valid.
+/// One loader call. An index wraps around the pool, and a reader index wraps
+/// around [`READERS`], so every shrink stays valid.
 #[derive(Clone, Copy, Debug)]
 enum Op {
-    Load(usize, Faults),
+    Load(usize, usize, Faults),
     Cache(usize, Faults),
 }
 
@@ -89,15 +95,17 @@ impl Arbitrary for Op {
         if u8::arbitrary(g) % 3 == 0 {
             Self::Cache(index, Faults::arbitrary(g))
         } else {
-            Self::Load(index, Faults::arbitrary(g))
+            Self::Load(index, usize::arbitrary(g), Faults::arbitrary(g))
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         match *self {
-            Self::Load(index, faults) => {
-                Box::new((index, faults).shrink().map(|(i, f)| Self::Load(i, f)))
-            }
+            Self::Load(index, reader, faults) => Box::new(
+                (index, reader, faults)
+                    .shrink()
+                    .map(|(i, r, f)| Self::Load(i, r, f)),
+            ),
             Self::Cache(index, faults) => {
                 Box::new((index, faults).shrink().map(|(i, f)| Self::Cache(i, f)))
             }
@@ -144,20 +152,29 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         .collect();
     let backstop = OracleBackstop::new(records.clone());
     let tier = Faulty::new(tier);
+    let responders = READERS
+        .iter()
+        .map(|name| name.map(SubsystemName::try_new).transpose())
+        .collect::<Result<Vec<_>, _>>()?;
+    let loaders: Vec<_> = responders
+        .iter()
+        .map(|responder| {
+            TieredLoader::from_parts(
+                tier.clone(),
+                backstop.clone(),
+                1,
+                4,
+                responder.clone(),
+                SpanRelation::default(),
+            )
+        })
+        .collect();
     let responder = SubsystemName::try_new(RESPONDER)?;
-    let loader = TieredLoader::from_parts(
-        tier.clone(),
-        backstop.clone(),
-        1,
-        4,
-        Some(responder.clone()),
-        SpanRelation::default(),
-    );
     let permits = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
     let mut durable = vec![false; records.len()];
 
     for op in &trace.ops {
-        let (Op::Load(index, faults) | Op::Cache(index, faults)) = *op;
+        let (Op::Load(index, _, faults) | Op::Cache(index, faults)) = *op;
         let at = index % records.len();
         let offset = Offset::try_from(at)?;
         tier.read.store(faults.read, Ordering::Relaxed);
@@ -165,30 +182,29 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         backstop.fails.store(faults.backstop, Ordering::Relaxed);
         let before = backstop.fetches.load(Ordering::Relaxed);
 
-        if let Op::Load(..) = op {
+        if let Op::Load(_, reader, _) = *op {
+            let (loader, reader) = (
+                &loaders[reader % READERS.len()],
+                &responders[reader % READERS.len()],
+            );
             let results = join!(
                 loader.load_message(topic, 0, offset),
                 loader.load_message(topic, 0, offset),
             );
             let fetched = backstop.fetches.load(Ordering::Relaxed) - before;
-            if (fetched > 1 && !faults.backstop) || (durable[at] && !faults.read && fetched > 0) {
+            if fetched > 1 || (durable[at] && !faults.read && fetched > 0) {
                 return Ok(false);
             }
             for result in [results.0, results.1] {
                 match result {
-                    Ok(answer) if same(&answer, &records[at]) => {}
+                    Ok(answer) if same(&answer, &records[at], reader.as_ref()) => {}
                     Err(_) if fetched > 0 && faults.backstop => {}
                     _ => return Ok(false),
                 }
             }
             durable[at] |= fetched == 1 && !faults.backstop && !faults.write;
         } else {
-            let record = records[at].clone().into_record(
-                Arc::clone(&permits).acquire_owned().await?,
-                None,
-                |_| Span::none(),
-            );
-            loader.cache_record(&record).await;
+            loaders[0].cache_record(records[at].clone()).await;
             durable[at] |= !faults.write;
         }
 
@@ -201,7 +217,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
                 Some(stored) => {
                     let permit = Arc::clone(&permits).acquire_owned().await?;
                     let stored = stored.into_record(permit, Some(&responder), |_| Span::none());
-                    durable[at] && same(&stored, record)
+                    durable[at] && same(&stored, record, Some(&responder))
                 }
             };
             if !matches {

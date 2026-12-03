@@ -1,10 +1,12 @@
+use super::CassandraTier;
 use super::row::{MAX_PAYLOAD_BYTES, MessageRow};
-use super::{CassandraTier, CassandraTierError};
 use crate::Topic;
+use crate::cassandra::TABLE_MESSAGE_CACHE;
 use crate::cassandra::encoding::Encoding;
-use crate::codec::JsonCodec;
+use crate::codec::{Codec, JsonCodec};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
+use crate::loader::tiered::RecordTier;
 use crate::loader::tiered::tests::{Trace, run_trace};
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
@@ -12,13 +14,13 @@ use crate::peer::router::PeerId;
 use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
 use crate::test_util::{
-    ModelProperty, TEST_RUNTIME, integration_test_count, sampled_remote_context,
+    ModelProperty, TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, sampled_remote_context,
     test_cassandra_store,
 };
 use bytes::Bytes;
 use chrono::DateTime;
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{ensure, eyre};
 use quickcheck::{Gen, QuickCheck};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -61,7 +63,7 @@ fn a_record_row_is_frozen() -> Result<()> {
         timestamp: DateTime::from_timestamp_millis(1_700_000_000_123)
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
-        payload: Some((i16::from(Encoding::Raw), Bytes::from_static(br#"{"id":1}"#))),
+        payload: Some((Encoding::Raw, Bytes::from_static(br#"{"id":1}"#))),
         request: Some((
             vec!["billing".to_owned(), "ledger".to_owned()],
             Uuid::from_bytes([1; 16]),
@@ -76,15 +78,15 @@ fn a_record_row_is_frozen() -> Result<()> {
             ("tracestate".to_owned(), String::new()),
         ])),
     };
-    assert_eq!(row, expected);
+    assert_eq!(row, Some(expected));
     Ok(())
 }
 
-/// A payload whose encoded size exceeds [`MAX_PAYLOAD_BYTES`] does not
-/// encode, so the tier never sends a mutation that Cassandra rejects. Zstd
-/// cannot shrink random [`ALPHABET`] text below three quarters of its size.
+/// A payload whose encoded size exceeds [`MAX_PAYLOAD_BYTES`] has no row, so
+/// the tier never sends a mutation that Cassandra rejects. Zstd cannot shrink
+/// random [`ALPHABET`] text below three quarters of its size.
 #[test]
-fn an_oversize_payload_does_not_encode() {
+fn an_oversize_payload_has_no_row() -> Result<()> {
     let mut g = Gen::new(64);
     let text: String = (0..MAX_PAYLOAD_BYTES * 2)
         .map(|_| char::from(*g.choose(ALPHABET).unwrap_or(&b'a')))
@@ -94,8 +96,11 @@ fn an_oversize_payload_does_not_encode() {
         ..ConsumerMessageValue::default()
     }));
 
-    let row = MessageRow::encode::<JsonCodec>(&record, &new_propagator());
-    assert!(matches!(row, Err(CassandraTierError::Oversize(size)) if size > MAX_PAYLOAD_BYTES));
+    assert_eq!(
+        MessageRow::encode::<JsonCodec>(&record, &new_propagator())?,
+        None
+    );
+    Ok(())
 }
 
 /// The Cassandra tier satisfies every invariant of the tiered loader trace.
@@ -115,4 +120,40 @@ fn cassandra_tier_loads_match_the_oracle() {
                 run_trace(tier, topic, &trace).await
             })
         }));
+}
+
+/// A written row expires within the configured TTL.
+#[test]
+fn a_written_row_carries_the_ttl() -> Result<()> {
+    let ttl = Duration::from_hours(1);
+    TEST_RUNTIME.block_on(async {
+        let store = test_cassandra_store().await?;
+        let tier = CassandraTier::<JsonCodec>::new(store.clone(), ttl).await?;
+        let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
+        let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
+            topic,
+            payload: json!({"id": 1_i32}),
+            ..ConsumerMessageValue::default()
+        }));
+        ensure!(tier.put(&record).await?, "the tier skipped the record");
+
+        let (remaining,) = store
+            .session()
+            .query_unpaged(
+                format!(
+                    "SELECT TTL(key) FROM {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} WHERE topic = ? \
+                     AND partition = ? AND offset = ? AND format = ?"
+                ),
+                (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
+            )
+            .await?
+            .into_rows_result()?
+            .single_row::<(Option<i32>,)>()?;
+        let remaining = remaining.ok_or_else(|| eyre!("the row has no TTL"))?;
+        ensure!(
+            remaining > 0_i32 && u64::try_from(remaining)? <= ttl.as_secs(),
+            "the row has {remaining} s left of a {ttl:?} TTL"
+        );
+        Ok(())
+    })
 }

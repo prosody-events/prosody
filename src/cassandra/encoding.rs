@@ -32,19 +32,12 @@ struct ZstdContexts {
 }
 
 /// Encoded bytes paired with their durable discriminator.
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EncodedBlob {
     bytes: Bytes,
     encoding: Encoding,
 }
 
 impl EncodedBlob {
-    /// Pairs stored `bytes` with the `encoding` that their row records.
-    #[must_use]
-    pub(crate) const fn new(bytes: Bytes, encoding: Encoding) -> Self {
-        Self { bytes, encoding }
-    }
-
     #[must_use]
     pub(crate) const fn encoding(&self) -> Encoding {
         self.encoding
@@ -131,7 +124,7 @@ pub(crate) fn encode_payload(payload: &Bytes, encoding: Encoding) -> Result<Byte
 /// Selects an encoding and returns it with the matching encoded bytes.
 pub(crate) fn encode(payload: &Bytes) -> Result<EncodedBlob, EncodingError> {
     let encoding = select_encoding(payload.len());
-    encode_payload(payload, encoding).map(|bytes| EncodedBlob::new(bytes, encoding))
+    encode_payload(payload, encoding).map(|bytes| EncodedBlob { bytes, encoding })
 }
 
 /// Decodes durable payload bytes into a compact owned value.

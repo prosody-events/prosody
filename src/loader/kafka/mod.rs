@@ -95,11 +95,11 @@ type Response<P> = Result<(DecodedRecord<P>, OwnedSemaphorePermit), KafkaLoaderE
 /// scoped to the same partition and dropped together when the partition is
 /// removed from `active`.
 ///
-/// `pending_seek` holds the offset we last sought to. It is `Some` while we
-/// are waiting for the broker to deliver a message at or past that offset, and
-/// `None` once the seek has materialised. A new seek is issued (replacing the
-/// stored value) whenever `min_offset < pending_seek`, which handles the case
-/// where a lower-offset request arrives after the seek was already dispatched.
+/// `pending_seek` holds the offset of the last seek or of the assignment,
+/// which positions the consumer as a seek does. It is `Some` while the loader
+/// waits for the broker to deliver a message at or past that offset, and
+/// `None` after that message arrives. A request below `pending_seek` causes a
+/// new seek, which replaces the stored value.
 struct PartitionState<P> {
     offsets: BTreeMap<Offset, Responses<P>>,
     pending_seek: Option<Offset>,

@@ -56,8 +56,8 @@ impl<P: Send + Sync + 'static> RecordTier<P> for NoTier {
     fn put(
         &self,
         _record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<(), TestError>> + Send {
-        ready(Ok(()))
+    ) -> impl Future<Output = Result<bool, TestError>> + Send {
+        ready(Ok(false))
     }
 }
 
@@ -99,13 +99,15 @@ impl RecordTier<Value> for MemoryTier {
         ))
     }
 
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<(), Self::Error> {
-        let row = MessageRow::encode::<JsonCodec>(record, &self.propagator)?;
+    async fn put(&self, record: &DecodedRecord<Value>) -> Result<bool, Self::Error> {
+        let Some(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator)? else {
+            return Ok(false);
+        };
         let meta = record.meta();
         self.rows
             .upsert_async((meta.topic, meta.partition, meta.offset), row)
             .await;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -189,7 +191,7 @@ impl<T: RecordTier<Value>> RecordTier<Value> for Faulty<T> {
         self.tier.get(coordinates).await.map_err(Faulted::Tier)
     }
 
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<(), Self::Error> {
+    async fn put(&self, record: &DecodedRecord<Value>) -> Result<bool, Self::Error> {
         if self.write.load(Ordering::Relaxed) {
             return Err(Faulted::Fault);
         }
@@ -334,9 +336,14 @@ fn large_json(g: &mut Gen) -> ArbJson {
     ))
 }
 
-/// Reports whether a loaded record is the oracle record, field by field. The
-/// trace context compares by its span context, which is all a row keeps.
-pub(crate) fn same(loaded: &ConsumerRecord<Value>, oracle: &DecodedRecord<Value>) -> bool {
+/// Reports whether a loaded record is the oracle record, field by field, with
+/// the request that `responder` answers. The trace context compares by its
+/// span context, which is all a row keeps.
+pub(crate) fn same(
+    loaded: &ConsumerRecord<Value>,
+    oracle: &DecodedRecord<Value>,
+    responder: Option<&SubsystemName>,
+) -> bool {
     fn fields<P: PartialEq>(a: &ConsumerMessageValue<P>, b: &ConsumerMessageValue<P>) -> bool {
         a.source_system == b.source_system
             && (a.topic, a.partition, a.offset) == (b.topic, b.partition, b.offset)
@@ -346,10 +353,9 @@ pub(crate) fn same(loaded: &ConsumerRecord<Value>, oracle: &DecodedRecord<Value>
             && a.request == b.request
             && a.parent_context.span().span_context() == b.parent_context.span().span_context()
     }
-    let responder = SubsystemName::try_new(RESPONDER).ok();
     let derived = |value: Option<&RequestHeaders>| {
         value
-            .zip(responder.as_ref())
+            .zip(responder)
             .and_then(|(request, name)| request.addressed_to(name))
     };
     match (loaded, oracle) {

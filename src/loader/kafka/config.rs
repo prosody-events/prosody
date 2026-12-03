@@ -121,9 +121,10 @@ pub struct KafkaLoaderConfiguration {
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
 
-    /// How long the Cassandra tier keeps a record. Each deferral writes the
-    /// record again, so a message that stays deferred stays cached. Must be at
-    /// least 1 minute and must not exceed Cassandra's maximum TTL.
+    /// How long the Cassandra tier keeps a record. A row that expires while
+    /// its message stays deferred costs one Kafka load, which writes the row
+    /// again. Must be at least 1 minute and must not exceed Cassandra's
+    /// maximum TTL.
     ///
     /// Environment variable: `PROSODY_LOADER_CASSANDRA_TTL`
     /// Default: 7 days

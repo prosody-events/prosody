@@ -9,6 +9,7 @@ use super::super::RespondHandler;
 use super::{
     Fixture, ResultProbeCodec, offset_tracker, requesting, requesting_under, serialize_count,
 };
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::FallibleEventHandler;
 use crate::consumer::middleware::defer::DeferConfiguration;
@@ -287,7 +288,7 @@ impl MessageLoader for RequestLoader {
     }
 
     /// This double rebuilds one fixed record, so it caches nothing.
-    async fn cache_record(&self, _record: &ConsumerRecord<Value>) {}
+    async fn cache_record(&self, _record: DecodedRecord<Value>) {}
 }
 
 impl ClassifyError for RequestLoaderError {

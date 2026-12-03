@@ -3,6 +3,7 @@
 //! Wraps [`MemoryLoader`] and allows single-shot failure injection
 //! based on trace specifications.
 
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerRecord;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{MemoryLoader, MemoryLoaderError, MessageLoader};
@@ -10,7 +11,6 @@ use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 // ============================================================================
@@ -30,8 +30,7 @@ pub enum LoaderFailureType {
 // FailableLoader
 // ============================================================================
 
-/// Wrapper that injects failures into loader operations and counts the
-/// records written through it.
+/// Wrapper that injects failures into loader operations.
 ///
 /// Wraps a [`MemoryLoader`] and allows single-shot failure injection.
 /// After a failure is returned, the failure mode is cleared (single-shot
@@ -40,7 +39,6 @@ pub enum LoaderFailureType {
 pub struct FailableLoader {
     inner: MemoryLoader<Value>,
     next_failure: Arc<Mutex<Option<LoaderFailureType>>>,
-    pub(super) writes: Arc<AtomicUsize>,
 }
 
 impl FailableLoader {
@@ -50,7 +48,6 @@ impl FailableLoader {
         Self {
             inner,
             next_failure: Arc::new(Mutex::new(None)),
-            writes: Arc::default(),
         }
     }
 
@@ -111,9 +108,8 @@ impl MessageLoader for FailableLoader {
             .map_err(FailableLoaderError::Inner)
     }
 
-    async fn cache_record(&self, record: &ConsumerRecord<Value>) {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.cache_record(record).await;
+    fn cache_record(&self, record: DecodedRecord<Value>) -> impl Future<Output = ()> + Send {
+        self.inner.cache_record(record)
     }
 }
 

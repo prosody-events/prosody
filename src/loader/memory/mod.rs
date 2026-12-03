@@ -198,8 +198,7 @@ impl<P: Send + Sync + 'static> MessageLoader for MemoryLoader<P> {
         self.load_message_impl(topic, partition, offset, PermitMode::Available)
     }
 
-    async fn cache_record(&self, record: &ConsumerRecord<Self::Payload>) {
-        let record = DecodedRecord::from(record);
+    async fn cache_record(&self, record: DecodedRecord<Self::Payload>) {
         let meta = record.meta();
         let coordinates = (meta.topic, meta.partition, meta.offset);
         self.messages.write().insert(coordinates, record);

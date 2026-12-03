@@ -1,8 +1,7 @@
 //! Decoding and validation of Kafka messages.
 //!
-//! This module provides functionality for converting rdkafka's
-//! `BorrowedMessage` into Prosody's [`DecodedMessage`] type. The decoding
-//! process includes:
+//! This module converts rdkafka's `BorrowedMessage` into Prosody's
+//! [`DecodedRecord`] type. The decoding process includes:
 //!
 //! - Distributed tracing context extraction
 //! - Message header parsing (source system, and the reserved response headers)
@@ -125,15 +124,6 @@ impl<P> DecodedRecord<P> {
     }
 }
 
-impl<P> From<&ConsumerRecord<P>> for DecodedRecord<P> {
-    fn from(record: &ConsumerRecord<P>) -> Self {
-        match record {
-            ConsumerRecord::Message(message) => Self::Message(Arc::clone(message.value())),
-            ConsumerRecord::Excise(message) => Self::Excise(Arc::clone(message.value())),
-        }
-    }
-}
-
 /// Decodes and validates a Kafka message.
 ///
 /// `message` is taken as `&mut` so the codec can parse the payload in place
@@ -202,7 +192,7 @@ fn decode_value<P>(
     let parent_context = propagator.extract(&MessageExtractor::new(message));
 
     let source_system = extract_source_system(message);
-    let request = read_request(message, responder);
+    let request = read_request(message.headers(), responder);
     let timestamp = resolve_timestamp(message);
 
     let Some(key_data) = message.key() else {
@@ -269,11 +259,10 @@ fn extract_source_system(message: &BorrowedMessage) -> Option<SourceSystem> {
 /// [`HeaderRejection`](crate::peer::response::headers::HeaderRejection) states
 /// why.
 fn read_request(
-    message: &BorrowedMessage,
+    headers: Option<&impl Headers>,
     responder: Option<&SubsystemName>,
 ) -> Option<RequestHeaders> {
-    let headers = message.headers()?;
-    parse_result_request(headers.iter().map(|header| (header.key, header.value))).unwrap_or_else(
+    parse_result_request(headers?.iter().map(|header| (header.key, header.value))).unwrap_or_else(
         |rejection| {
             if responder.is_some() {
                 rejection.record();

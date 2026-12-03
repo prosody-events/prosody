@@ -20,14 +20,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tracing::instrument;
+use tracing::{debug, instrument};
 
 pub(crate) mod row;
 
 #[cfg(test)]
 mod tests;
 
-use row::{MAX_PAYLOAD_BYTES, MessageRow};
+use row::{MAX_PAYLOAD_BYTES, MessageRow, StoredRow};
 
 cassandra_queries! {
     /// Prepared statements for the message cache table.
@@ -115,7 +115,7 @@ impl<C: Codec> CassandraTier<C> {
     async fn read(
         &self,
         (topic, partition, offset): Coordinates,
-    ) -> Result<Option<MessageRow>, CassandraStoreError> {
+    ) -> Result<Option<StoredRow>, CassandraStoreError> {
         Ok(self
             .store
             .session()
@@ -125,7 +125,7 @@ impl<C: Codec> CassandraTier<C> {
             )
             .await?
             .into_rows_result()?
-            .maybe_first_row::<MessageRow>()?)
+            .maybe_first_row::<StoredRow>()?)
     }
 }
 
@@ -134,7 +134,7 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
 
     const NAME: &'static str = "cassandra";
 
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
+    #[instrument(level = "debug", skip(self), err(level = "debug"))]
     async fn get(
         &self,
         coordinates: Coordinates,
@@ -142,16 +142,26 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
         let Some(row) = self.read(coordinates).await? else {
             return Ok(None);
         };
+        let row = MessageRow::try_from(row)?;
         Ok(Some(row.decode::<C>(coordinates, self.store.propagator())?))
     }
 
-    #[instrument(level = "debug", skip_all, err(level = "warn"))]
-    async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<(), Self::Error> {
+    #[instrument(level = "debug", skip_all, err(level = "debug"))]
+    async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<bool, Self::Error> {
         let meta = record.meta();
-        let row = MessageRow::encode::<C>(record, self.store.propagator())?;
+        let Some(row) = MessageRow::encode::<C>(record, self.store.propagator())? else {
+            debug!(
+                topic = %meta.topic,
+                partition = meta.partition,
+                offset = meta.offset,
+                "Prosody does not cache a message whose encoded payload is larger than \
+                 {MAX_PAYLOAD_BYTES} bytes. A load of the message reads Kafka."
+            );
+            return Ok(false);
+        };
         self.write((meta.topic, meta.partition, meta.offset), &row)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -166,10 +176,6 @@ pub enum CassandraTierError<E> {
     /// The payload does not encode.
     #[error("the payload does not encode: {0:#}")]
     Encode(#[source] E),
-
-    /// The encoded payload is larger than the tier stores.
-    #[error("the encoded payload has {0} bytes, more than the limit of {MAX_PAYLOAD_BYTES}")]
-    Oversize(usize),
 
     /// The payload does not encode or decode with its cell encoding.
     #[error(transparent)]
@@ -189,9 +195,7 @@ impl<E> ClassifyError for CassandraTierError<E> {
         match self {
             Self::Store(error) => error.classify_error(),
             Self::Encoding(error) => error.classify_error(),
-            Self::Encode(_) | Self::Oversize(_) | Self::Payload(_) | Self::Request => {
-                ErrorCategory::Permanent
-            }
+            Self::Encode(_) | Self::Payload(_) | Self::Request => ErrorCategory::Permanent,
         }
     }
 }

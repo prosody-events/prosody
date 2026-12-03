@@ -28,7 +28,7 @@
 //! makes deferred offsets and message cells point at the wrong records, and the
 //! cache tiers do not change that.
 
-use crate::consumer::decode::RecordMeta;
+use crate::consumer::decode::{DecodedRecord, RecordMeta};
 use crate::consumer::message::ConsumerRecord;
 use crate::error::ClassifyError;
 use crate::otel::SpanRelation;
@@ -120,12 +120,10 @@ pub trait MessageLoader: Send + Sync + Clone {
     /// Writes a record through every cache tier, so that a later load of its
     /// coordinates does not need the source of truth.
     ///
-    /// The write never fails the caller. A tier that rejects the write logs a
-    /// warning and counts it. A later load then reads the next tier.
-    fn cache_record(
-        &self,
-        record: &ConsumerRecord<Self::Payload>,
-    ) -> impl Future<Output = ()> + Send;
+    /// The write never fails the caller. A tier that rejects or skips the
+    /// write counts it, and a later load then reads the next tier.
+    fn cache_record(&self, record: DecodedRecord<Self::Payload>)
+    -> impl Future<Output = ()> + Send;
 }
 
 /// Starts the "load" span of a loaded record and relates it to the producer's

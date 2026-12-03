@@ -113,11 +113,11 @@ pub(super) fn seek_to_first_active_offset<P>(
         // Seek (~10-100ms) vs sequential read of N messages (~1-10ms):
         // - Don't seek: within threshold and before target (sequential read cheaper)
         // - Seek: past target (backward), too far behind
-        // - Seek: unknown position (Invalid) — position() returns Invalid after
-        //   incremental_assign() until the first message is consumed. assign_if_needed
-        //   only assigns on the first request; concurrent lower-offset requests skip
-        //   re-assignment, so the consumer may be anchored above min_offset. Always
-        //   seek when Invalid to land at the correct starting point.
+        // - Seek: unknown position (Invalid). position() returns Invalid after
+        //   incremental_assign() until the first message arrives.
+        //   assign_partition records the assigned offset as pending_seek, so
+        //   this case occurs only when a lower-offset request arrives before
+        //   that message.
         let should_seek = match current_position {
             None => true,
             Some(position) => {
