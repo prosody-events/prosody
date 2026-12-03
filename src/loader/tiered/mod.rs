@@ -24,15 +24,13 @@ use crate::error::{ClassifyError, ErrorCategory, log_at};
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
 use crate::{Offset, Partition, Topic};
-use ahash::RandomState;
 use educe::Educe;
 use quanta::Instant;
 use quick_cache::sync::Cache;
-use scc::hash_map::Entry;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::field::Empty;
 use tracing::{Level, Span, instrument};
 
@@ -43,28 +41,6 @@ pub(crate) mod tests;
 
 /// The topic, partition, and offset of one Kafka record.
 pub(crate) type Coordinates = (Topic, Partition, Offset);
-
-/// The name of the tier that answered a load, with its answer.
-type Answer<B> = (
-    &'static str,
-    Result<
-        (
-            DecodedRecord<<B as Backstop>::Payload>,
-            OwnedSemaphorePermit,
-        ),
-        <B as Backstop>::Error,
-    >,
-);
-
-/// The answer of one flight, as each of its loads receives it.
-type Shared<B> = (
-    &'static str,
-    Result<DecodedRecord<<B as Backstop>::Payload>, <B as Backstop>::Error>,
-);
-
-/// The flights in progress, by coordinates. A flight is the set of
-/// concurrent loads of one record that read past the memory tier.
-type Flights<B> = scc::HashMap<Coordinates, watch::Receiver<Option<Shared<B>>>, RandomState>;
 
 /// A durable cache between the memory tier and the backstop.
 ///
@@ -102,9 +78,8 @@ pub trait Backstop: Clone + Send + Sync + 'static {
     type Payload: Send + Sync + 'static;
 
     /// Error type for fetches. It is also the loader's error type, so it
-    /// reports exhausted loader capacity too. Each load of a flight receives a
-    /// clone of its error.
-    type Error: StdError + ClassifyError + From<TryAcquireError> + Clone + Send + Sync + 'static;
+    /// reports exhausted loader capacity too.
+    type Error: StdError + ClassifyError + From<TryAcquireError> + Send + Sync + 'static;
 
     /// Fetches the record at `coordinates`.
     ///
@@ -122,30 +97,18 @@ pub trait Backstop: Clone + Send + Sync + 'static {
 /// A [`MessageLoader`] over a memory tier, the durable tier `T`, and the
 /// backstop `B`.
 ///
-/// All clones share the memory tier, the flights, the permits, and the tiers'
-/// resources. The permits bound the loaded records that callers retain,
-/// whichever tier answered.
+/// All clones share the memory tier, the permits, and the tiers' resources.
+/// The permits bound the loaded records that callers retain, whichever tier
+/// answered.
 #[derive(Educe)]
 #[educe(Clone(bound = "T: Clone"))]
 pub struct TieredLoader<T, B: Backstop> {
     memory: Arc<Cache<Coordinates, DecodedRecord<B::Payload>>>,
-    flights: Arc<Flights<B>>,
     tier: T,
     pub(in crate::loader) backstop: B,
     pub(in crate::loader) semaphore: Arc<Semaphore>,
     responder: Option<SubsystemName>,
     message_spans: SpanRelation,
-}
-
-/// Removes a flight from [`Flights`] when its leader returns or drops. So
-/// each flight leaves the map, and the permits bound the map, because the
-/// leader of each flight holds a permit.
-struct Landing<'a, B: Backstop>(&'a Flights<B>, Coordinates);
-
-impl<B: Backstop> Drop for Landing<'_, B> {
-    fn drop(&mut self) {
-        self.0.remove_sync(&self.1);
-    }
 }
 
 impl<T, B> TieredLoader<T, B>
@@ -169,7 +132,6 @@ where
     ) -> Self {
         Self {
             memory: Arc::new(Cache::new(cache_size)),
-            flights: Arc::default(),
             tier,
             backstop,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -202,82 +164,34 @@ where
 
     /// Reads the memory tier, then the durable tier, then the backstop.
     /// Returns the name of the tier that answered with its answer.
-    async fn read(&self, coordinates: Coordinates, permit: OwnedSemaphorePermit) -> Answer<B> {
-        loop {
-            if let Some(record) = self.memory.get(&coordinates) {
-                return (metrics::MEMORY, Ok((record, permit)));
-            }
-
-            // Concurrent loads of one record share one flight. Its leader reads
-            // the durable tier and the backstop once, and every load receives
-            // its answer. A cache placeholder shares only a value: after a
-            // failure it gives the read to one waiter at a time.
-            let mut flight = match self.flights.entry_async(coordinates).await {
-                Entry::Occupied(entry) => entry.get().clone(),
-                Entry::Vacant(entry) => {
-                    let (sender, receiver) = watch::channel(None);
-                    drop(entry.insert_entry(receiver));
-                    let _landing = Landing::<B>(&self.flights, coordinates);
-                    return self.lead(coordinates, permit, &sender).await;
-                }
-            };
-
-            // An error means that the leader dropped without an answer, so
-            // this load tries again.
-            if let Ok(answer) = flight.wait_for(Option::is_some).await
-                && let Some((tier, result)) = &*answer
-            {
-                return (*tier, result.clone().map(|record| (record, permit)));
-            }
-        }
-    }
-
-    /// Answers the loads of one flight: from the memory tier, which an earlier
-    /// flight can fill, or from the durable tier, or from the backstop.
-    async fn lead(
+    ///
+    /// Concurrent misses of one record each read the durable tier and the
+    /// backstop. They are rare, because one handler per key runs the loads of
+    /// a record one at a time.
+    async fn read(
         &self,
         coordinates: Coordinates,
         permit: OwnedSemaphorePermit,
-        flight: &watch::Sender<Option<Shared<B>>>,
-    ) -> Answer<B> {
+    ) -> (
+        &'static str,
+        Result<(DecodedRecord<B::Payload>, OwnedSemaphorePermit), B::Error>,
+    ) {
         if let Some(record) = self.memory.get(&coordinates) {
             return (metrics::MEMORY, Ok((record, permit)));
         }
         if let Some(record) = self.read_tier(coordinates).await {
-            return self.land(coordinates, flight, (T::NAME, Ok((record, permit))));
+            self.memory.insert(coordinates, record.clone());
+            return (T::NAME, Ok((record, permit)));
         }
 
-        let answer = self.land(
-            coordinates,
-            flight,
-            (B::NAME, self.backstop.fetch(coordinates, permit).await),
-        );
-        if let (_, Ok((record, _))) = &answer {
+        let result = self.backstop.fetch(coordinates, permit).await;
+        if let Ok((record, _)) = &result {
+            self.memory.insert(coordinates, record.clone());
             // The load awaits this write. It costs one tier write, so that the
             // next load on any process finds the record.
             self.write_tier(record).await;
         }
-        answer
-    }
-
-    /// Puts a found record in the memory tier and sends a copy of `answer` to
-    /// the loads that wait on `flight`.
-    fn land(
-        &self,
-        coordinates: Coordinates,
-        flight: &watch::Sender<Option<Shared<B>>>,
-        answer: Answer<B>,
-    ) -> Answer<B> {
-        let (tier, result) = &answer;
-        let shared = match result {
-            Ok((record, _)) => {
-                self.memory.insert(coordinates, record.clone());
-                Ok(record.clone())
-            }
-            Err(error) => Err(error.clone()),
-        };
-        flight.send_replace(Some((*tier, shared)));
-        answer
+        (B::NAME, result)
     }
 
     /// Reads the durable tier. A failure is a miss.

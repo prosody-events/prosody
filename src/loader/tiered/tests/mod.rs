@@ -5,9 +5,8 @@
 //!
 //! - every successful load answers the oracle's record, field for field, with
 //!   the request that its reader answers;
+//! - each load fetches from the backstop at most once;
 //! - a load fails only when it reached the failing backstop;
-//! - two concurrent loads of one record share one backstop fetch, whether it
-//!   succeeds or fails;
 //! - a healthy durable tier that holds a record keeps the load away from the
 //!   backstop, and it holds exactly the records the model says it holds.
 //!
@@ -187,22 +186,26 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
                 &loaders[reader % READERS.len()],
                 &responders[reader % READERS.len()],
             );
-            let results = join!(
+            let (first, second) = join!(
                 loader.load_message(topic, 0, offset),
                 loader.load_message(topic, 0, offset),
             );
+            let results = [first, second];
             let fetched = backstop.fetches.load(Ordering::Relaxed) - before;
-            if fetched > 1 || (durable[at] && !faults.read && fetched > 0) {
+            let failed = results.iter().filter(|result| result.is_err()).count();
+            if fetched > results.len()
+                || failed > fetched
+                || (failed > 0 && !faults.backstop)
+                || (durable[at] && !faults.read && fetched > 0)
+            {
                 return Ok(false);
             }
-            for result in [results.0, results.1] {
-                match result {
-                    Ok(answer) if same(&answer, &records[at], reader.as_ref()) => {}
-                    Err(_) if fetched > 0 && faults.backstop => {}
-                    _ => return Ok(false),
+            for answer in results.iter().flatten() {
+                if !same(answer, &records[at], reader.as_ref()) {
+                    return Ok(false);
                 }
             }
-            durable[at] |= fetched == 1 && !faults.backstop && !faults.write;
+            durable[at] |= fetched > 0 && !faults.backstop && !faults.write;
         } else {
             loaders[0].cache_record(records[at].clone()).await;
             durable[at] |= !faults.write;
