@@ -1,6 +1,6 @@
 //! The stored form of one cached record.
 
-use crate::cassandra::encoding::{EncodedBlob, Encoding, decode_payload, encode};
+use crate::cassandra::encoding::{Encoding, decode_payload, encode_payload, select_encoding};
 use crate::codec::{Codec, SerializeBufGuard};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
@@ -13,6 +13,7 @@ use crate::subsystem::SubsystemName;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
+use scylla::DeserializeRow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -28,17 +29,10 @@ pub(crate) const MAX_PAYLOAD_BYTES: usize = 4 << 20;
 /// the deadline holds the bits of the `u64`.
 pub(crate) type RequestColumn = (Vec<String>, Uuid, Uuid, i64);
 
-/// The columns that the select reads. [`MessageRow::stored`] checks the raw
-/// encoding and pairs it with the payload.
-pub(crate) type StoredRow = (
-    String,
-    DateTime<Utc>,
-    Option<String>,
-    Option<Bytes>,
-    Option<i16>,
-    Option<RequestColumn>,
-    Option<HashMap<String, String>>,
-);
+/// The stored form of an encoded payload: the [`Encoding`] discriminant and
+/// the encoded bytes. One column holds both, so a payload always has its
+/// encoding.
+pub(crate) type PayloadColumn = (i16, Bytes);
 
 /// One cached record as the durable tier stores it.
 ///
@@ -50,12 +44,12 @@ pub(crate) type StoredRow = (
 /// The row owns its fields, so one type serves the read and the write. A
 /// write therefore allocates the row once. Only a deferral, a message cell
 /// write, or a Kafka load writes a row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, DeserializeRow, PartialEq)]
 pub(crate) struct MessageRow {
     pub(crate) key: String,
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) source_system: Option<String>,
-    pub(crate) payload: Option<EncodedBlob>,
+    pub(crate) payload: Option<PayloadColumn>,
     pub(crate) request: Option<RequestColumn>,
     pub(crate) span: Option<HashMap<String, String>>,
 }
@@ -85,39 +79,16 @@ impl MessageRow {
                 .map_err(CassandraTierError::Encode)?;
             Bytes::copy_from_slice(&buffer)
         };
-        let payload = encode(&raw)?;
-        let size = payload.as_ref().len();
-        if size > MAX_PAYLOAD_BYTES {
-            return Err(CassandraTierError::Oversize(size));
+        let encoding = select_encoding(raw.len());
+        let payload = encode_payload(&raw, encoding)?;
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(CassandraTierError::Oversize(payload.len()));
         }
-        Ok(Self::of(value, propagator, Some(payload)))
-    }
-
-    /// Builds the row from the columns that the select read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CassandraTierError::Unencoded`] when a payload has no
-    /// encoding, and [`CassandraTierError::Encoding`] when its encoding is
-    /// unknown.
-    pub(crate) fn stored<E>(
-        (key, timestamp, source_system, payload, encoding, request, span): StoredRow,
-    ) -> Result<Self, CassandraTierError<E>> {
-        let payload = match (payload, encoding) {
-            (None, _) => None,
-            (Some(bytes), Some(encoding)) => {
-                Some(EncodedBlob::new(bytes, Encoding::try_from(encoding)?))
-            }
-            (Some(_), None) => return Err(CassandraTierError::Unencoded),
-        };
-        Ok(Self {
-            key,
-            timestamp,
-            source_system,
-            payload,
-            request,
-            span,
-        })
+        Ok(Self::of(
+            value,
+            propagator,
+            Some((i16::from(encoding), payload)),
+        ))
     }
 
     /// Decodes the row stored at `coordinates` with codec `C`.
@@ -125,15 +96,16 @@ impl MessageRow {
     /// # Errors
     ///
     /// Returns [`CassandraTierError`] when the payload or the request does not
-    /// decode.
+    /// decode, and [`CassandraTierError::Encoding`] when the stored encoding is
+    /// unknown.
     pub(crate) fn decode<C: Codec>(
         mut self,
         coordinates: Coordinates,
         propagator: &TextMapCompositePropagator,
     ) -> Result<DecodedRecord<C::Payload>, CassandraTierError<C::Error>> {
         Ok(match self.payload.take() {
-            Some(blob) => {
-                let bytes = decode_payload(blob.as_ref(), blob.encoding())?;
+            Some((encoding, bytes)) => {
+                let bytes = decode_payload(&bytes, Encoding::try_from(encoding)?)?;
                 let payload = C::with_cached_local(|codec| codec.deserialize_bytes(bytes))
                     .map_err(CassandraTierError::Payload)?;
                 DecodedRecord::Message(Arc::new(self.value(coordinates, propagator, payload)?))
@@ -166,7 +138,7 @@ impl MessageRow {
     fn of<P>(
         value: &ConsumerMessageValue<P>,
         propagator: &TextMapCompositePropagator,
-        payload: Option<EncodedBlob>,
+        payload: Option<PayloadColumn>,
     ) -> Self {
         let mut span = HashMap::with_capacity(2);
         propagator.inject_context(&value.parent_context, &mut span);

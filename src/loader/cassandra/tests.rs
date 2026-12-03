@@ -1,7 +1,7 @@
 use super::row::{MAX_PAYLOAD_BYTES, MessageRow};
 use super::{CassandraTier, CassandraTierError};
 use crate::Topic;
-use crate::cassandra::encoding::{EncodedBlob, Encoding};
+use crate::cassandra::encoding::Encoding;
 use crate::codec::JsonCodec;
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
@@ -61,10 +61,7 @@ fn a_record_row_is_frozen() -> Result<()> {
         timestamp: DateTime::from_timestamp_millis(1_700_000_000_123)
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
-        payload: Some(EncodedBlob::new(
-            Bytes::from_static(br#"{"id":1}"#),
-            Encoding::Raw,
-        )),
+        payload: Some((i16::from(Encoding::Raw), Bytes::from_static(br#"{"id":1}"#))),
         request: Some((
             vec!["billing".to_owned(), "ledger".to_owned()],
             Uuid::from_bytes([1; 16]),
