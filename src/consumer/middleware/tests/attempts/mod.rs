@@ -2,8 +2,8 @@
 //! attempt.
 //!
 //! The stack is retry, then a layer that can change the leaf result, then the
-//! leaf adapter. Each attempt writes its number to two collections. The
-//! state at rest must equal a model with one attempt per event.
+//! leaf adapter. Each attempt writes its number to two collections, or writes
+//! nothing. The state at rest must equal a model with one attempt per event.
 
 use super::*;
 use crate::codec::JsonCodec;
@@ -41,8 +41,9 @@ mod script;
 /// The collections that each attempt writes.
 const NAMES: [&str; 2] = ["cart", "wishlist"];
 
-/// The leaf: writes the attempt number to each collection, starts shutdown
-/// on its scripted attempt, and returns its scripted result.
+/// The leaf: writes the attempt number to each collection when its step
+/// writes, starts shutdown on its scripted attempt, and returns its scripted
+/// result.
 #[derive(Clone)]
 struct Scripted {
     script: Arc<Script>,
@@ -54,7 +55,9 @@ struct Scripted {
 impl Scripted {
     async fn run<C: EventContext<Payload = Value>>(&self, context: C) -> Result<(), TestError> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        for name in NAMES {
+        let step = self.script.step(attempt);
+        let names: &[&str] = if step.writes { &NAMES } else { &[] };
+        for name in names {
             context
                 .state(Registered::new(value_state::<JsonCodec>(name)))
                 .map_err(|_| TestError(ErrorCategory::Terminal, "bind"))?
@@ -66,7 +69,7 @@ impl Scripted {
             self.partition.request_shutdown();
             self.session.send_replace(ShutdownPhase::Cancelling);
         }
-        match self.script.step(attempt).leaf {
+        match step.leaf {
             Some(category) => Err(TestError(category, "leaf")),
             None => Ok(()),
         }
@@ -192,8 +195,9 @@ impl SettlementHandler for AfterLeaf {
 }
 
 /// The settled state matches the one-attempt model for every event kind.
-/// Retry, bypass, permanent and terminal results, store faults, and
-/// shutdown all leave no stage result and no residue. Each case runs on its
+/// Retry, bypass, permanent and terminal results, attempts that write
+/// nothing, store faults, and shutdown all leave no stage result and no
+/// residue. Each case runs on its
 /// own paused runtime, so each one-second retry delay costs nothing.
 #[test]
 fn prop_attempt_stage_equivalence() {

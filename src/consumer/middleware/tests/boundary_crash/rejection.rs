@@ -2,6 +2,7 @@
 //! promote repeats until it succeeds or shutdown stops it.
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 use tokio::join;
 use tokio::runtime::Builder;
 use tokio::time::sleep;
@@ -10,23 +11,26 @@ use tokio::time::sleep;
 /// exceeds three retry delays, so modes 1 and 2 finish before it.
 const STOP_AFTER: Duration = Duration::from_secs(10);
 
-/// Fails every proof removal. A failed removal must not change the settled
-/// outcome.
-#[derive(Clone)]
-struct RejectedUnmark;
+/// Holds the admission proof of the one key. Each removal clears the proof
+/// and then fails, as the contract of a failed removal allows. A failed
+/// removal must not change the settled outcome.
+#[derive(Clone, Default)]
+struct RejectedUnmark(Arc<AtomicBool>);
 
 impl AdmissionChecks for RejectedUnmark {
     type Error = TestError;
 
     fn contains(&self, _key: &crate::Key) -> impl Future<Output = Result<bool, Self::Error>> {
-        ready(Ok(false))
+        ready(Ok(self.0.load(Ordering::SeqCst)))
     }
 
     fn mark(&self, _key: &crate::Key) -> impl Future<Output = Result<(), Self::Error>> {
+        self.0.store(true, Ordering::SeqCst);
         ready(Ok(()))
     }
 
     fn unmark(&self, _key: &crate::Key) -> impl Future<Output = Result<(), Self::Error>> {
+        self.0.store(false, Ordering::SeqCst);
         ready(Err(TestError(ErrorCategory::Transient, "unmark")))
     }
 }
@@ -71,8 +75,10 @@ async fn check_outcome(
 ///
 /// Modes: 0 rejects the stage; 1 rejects the promote of the only collection
 /// a few times; 2 does the same beside a healthy sibling; 3 rejects the
-/// promote until shutdown, beside a healthy sibling. Each case runs on its
-/// own paused runtime, so each one-second retry delay costs nothing.
+/// promote until shutdown, beside a healthy sibling. The key is admitted
+/// before the event, so admission after the event runs only if settle removed
+/// the proof. Each case runs on its own paused runtime, so each one-second
+/// retry delay costs nothing.
 #[test]
 fn prop_boundary_permanent_rejection() {
     async fn run(mode: u8, value: u8) -> Result<bool> {
@@ -93,15 +99,22 @@ fn prop_boundary_permanent_rejection() {
             )?;
         }
         let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
+        let checks = RejectedUnmark::default();
         let manager = test_manager(
             cell.clone(),
             dedup.clone(),
             Arc::new(registry),
             key.segment_id,
-            RejectedUnmark,
+            checks.clone(),
             MemoryLoader::<Value>::new(),
         );
         let (_stream, timers, shutdown) = setup_timer_manager().await?;
+        let stopping = shutdown.subscribe();
+        let admit = || manager.admit(key.key.clone(), &timers, &stopping);
+        ensure!(
+            admit().await == Admission::Fresh && checks.0.load(Ordering::SeqCst),
+            "admission must record the proof before the event"
+        );
         let (_cancel, cancel) = channel(false);
         let (stop, stopped) = channel(ShutdownPhase::default());
         let id = Uuid::new_v4();
@@ -158,12 +171,7 @@ fn prop_boundary_permanent_rejection() {
         }
 
         cell.set_poison(None);
-        ensure!(
-            manager
-                .admit(key.key.clone(), &timers, &shutdown.subscribe())
-                .await
-                == Admission::Fresh
-        );
+        ensure!(admit().await == Admission::Fresh);
         check_outcome(&raw, &dedup, &key, id, &names[..count], mode != 0).await?;
         shutdown.send_replace(ShutdownPhase::Cancelling);
         Ok(true)

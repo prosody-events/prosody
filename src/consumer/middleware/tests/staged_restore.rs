@@ -11,12 +11,14 @@ use serde_json::json;
 use std::future::ready;
 use uuid::Uuid;
 
-/// Records whether its `after_commit` typed-handle read answered or hit the
-/// stale-pin fence — witnessing that the permanent-`Skip` arm re-stamps
-/// the hook context.
+/// The value the hook read, or why the read failed.
+type HookRead = Result<Option<serde_json::Value>, String>;
+
+/// Records what its `after_commit` read returned, or the fence error. It
+/// shows that the rejected-stage arm stamps the hook context.
 #[derive(Clone)]
 struct SkipReadProbe {
-    read: Arc<Mutex<Option<Result<(), String>>>>,
+    read: Arc<Mutex<Option<HookRead>>>,
 }
 
 impl FallibleHandler for SkipReadProbe {
@@ -65,7 +67,7 @@ impl FallibleHandler for SkipReadProbe {
         C: EventContext<Payload = Self::Payload>,
     {
         let outcome = match context.state(Registered::new(cart())) {
-            Ok(handle) => handle.get().await.map(|_| ()).map_err(|e| e.to_string()),
+            Ok(handle) => handle.get().await.map_err(|e| e.to_string()),
             Err(e) => Err(format!("bind: {e}")),
         };
         *self.read.lock() = Some(outcome);
@@ -86,13 +88,11 @@ impl SettlementHandler for SkipReadProbe {
     }
 }
 
-/// The rejected-stage arm must fire `after_commit` through
-/// `fire_apply_hook`, not a direct call: a settle context left STALE by a
-/// nested retry's epoch bump is re-stamped current before the hook reads.
-/// Without the stamp the hook's typed read errors `Terminated` — the one
-/// hook-fire site that used to bypass the stamp. Red-proven by reverting
-/// the arm to `handler.after_commit(context, result)`: the read then
-/// reports `Terminated`.
+/// The rejected-stage arm fires `after_commit` through `fire_apply_hook`. A
+/// nested retry's epoch bump leaves the settle context stale, and the stamp
+/// makes it current before the hook reads. Without the stamp, the hook's read
+/// fails `Terminated`. The read must also return the committed base, not the
+/// rejected write.
 #[tokio::test]
 async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     use crate::consumer::middleware::tests::test_support::RecordingDedup;
@@ -165,7 +165,8 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
         "the permanent-skip arm still commits",
     );
     match read.lock().clone() {
-        Some(Ok(())) => {}
+        Some(Ok(None)) => {}
+        Some(Ok(Some(value))) => bail!("the hook read {value}, not the committed base"),
         Some(Err(e)) => bail!("the Skip-arm hook read was fenced: {e}"),
         None => bail!("after_commit never fired"),
     }

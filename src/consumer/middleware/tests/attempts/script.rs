@@ -32,15 +32,18 @@ pub(super) enum After {
     Bypass,
 }
 
-/// One scripted attempt: the leaf result, then the layer above it.
+/// One scripted attempt: whether the leaf writes, the leaf result, then the
+/// layer above it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Step {
+    pub(super) writes: bool,
     pub(super) leaf: Option<ErrorCategory>,
     pub(super) after: After,
 }
 
 /// The step after the script ends.
 const SUCCESS: Step = Step {
+    writes: true,
     leaf: None,
     after: After::Keep,
 };
@@ -80,6 +83,7 @@ impl Arbitrary for Script {
         let category = |g: &mut Gen| CATEGORIES[usize::arbitrary(g) % CATEGORIES.len()];
         let steps: Vec<_> = (0..=usize::arbitrary(g) % MAX_STEPS)
             .map(|_| Step {
+                writes: u8::arbitrary(g) % 4 != 0,
                 leaf: bool::arbitrary(g).then(|| category(g)),
                 after: match u8::arbitrary(g) % 4 {
                     0 => After::Fail(category(g)),
@@ -134,7 +138,8 @@ impl Script {
     }
 
     /// The model: retry repeats each transient result. A permanent stage
-    /// fault rejects the stage of each sealed attempt until it disarms.
+    /// fault rejects the stage of each sealed attempt that writes, until the
+    /// fault disarms. An attempt that writes nothing stages nothing.
     pub(super) fn expect(&self) -> Expect {
         let mut rejections = match self.fault {
             Some(Fault::Stage(ErrorCategory::Permanent, count)) => count,
@@ -143,16 +148,25 @@ impl Script {
         let records = self.kind != Kind::Timer;
         for attempt in 1..=self.steps.len() + 1 {
             let step = self.step(attempt);
-            let rejected = step.leaf.is_none() && rejections > 0;
-            rejections = rejections.saturating_sub(u32::from(step.leaf.is_none()));
-            if self.stop == Some(attempt) {
-                return Expect::Abort;
-            }
+            let stages = step.leaf.is_none() && step.writes;
+            let rejected = stages && rejections > 0;
+            rejections = rejections.saturating_sub(u32::from(stages));
             let result = match (step.leaf, step.after) {
                 (Some(category), _) | (None, After::Fail(category)) => Err(category),
                 (None, After::Bypass) => Ok(false),
                 (None, After::Keep) => Ok(true),
             };
+            if self.stop == Some(attempt) {
+                // Shutdown stops each stage and each dedup record. A success
+                // that needs neither still commits.
+                return match result {
+                    Ok(keep) if !(step.writes || (keep && records)) => Expect::Commit {
+                        value: 0,
+                        dedup: false,
+                    },
+                    _ => Expect::Abort,
+                };
+            }
             return match result {
                 Err(ErrorCategory::Transient) => continue,
                 Err(ErrorCategory::Terminal) => Expect::Abort,
@@ -160,8 +174,12 @@ impl Script {
                     value: 0,
                     dedup: records,
                 },
-                Ok(final_result) if final_result && !rejected => Expect::Commit {
-                    value: u8::try_from(attempt).unwrap_or(u8::MAX),
+                Ok(true) if !rejected => Expect::Commit {
+                    value: if step.writes {
+                        u8::try_from(attempt).unwrap_or(u8::MAX)
+                    } else {
+                        0
+                    },
                     dedup: records,
                 },
                 Ok(_) => Expect::Commit {
