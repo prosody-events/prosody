@@ -6,6 +6,7 @@
 //! middleware stack and starts the consumer: Kafka client, subscription, and
 //! poll loop.
 
+use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::consumer::config::TypedConsumerSetup;
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
@@ -18,7 +19,9 @@ use crate::consumer::middleware::scheduler::SchedulerMiddleware;
 use crate::consumer::middleware::telemetry::TelemetryMiddleware;
 use crate::consumer::middleware::timeout::TimeoutMiddleware;
 use crate::consumer::middleware::{ComposedMiddleware, HandlerMiddleware};
-use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
+use crate::consumer::storage::{
+    ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs, StoreCreationError,
+};
 use crate::consumer::wiring::state::KeyedStateInputs;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
@@ -71,17 +74,18 @@ where
     keyed_state_config.validate()?;
     let dedup = setup.common.dedup.clone();
     let heartbeats = setup.deps.heartbeats().clone();
+    let dedup_ttl = Ttl::try_from(dedup.ttl).map_err(StoreCreationError::DeduplicationTtl)?;
     let keyed_state = KeyedStateInputs::new(
         keyed_state_config,
         setup.consumer,
         &dedup.version,
-        dedup.ttl,
+        dedup_ttl,
     )?;
     let components = setup
         .deps
         .build_consumer_components(
             ConsumerStorageInputs {
-                dedup_ttl: dedup.ttl,
+                dedup_ttl,
                 dedup_cache_capacity: dedup.cache_capacity,
                 timer_spans: setup.consumer.timer_spans,
             },

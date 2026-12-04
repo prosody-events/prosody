@@ -110,7 +110,7 @@ where
         let store = CassandraStore::new(cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
-        let backend = cassandra_components(store, || Ok(())).await?;
+        let backend = cassandra_components(store, async { Ok(()) }).await?;
 
         // No heartbeat can register on this family (see `heartbeats`), so the
         // name and the threshold have no effect.
@@ -170,8 +170,11 @@ where
         stall_threshold: Duration,
     ) -> Result<Self, StateReaderError> {
         let heartbeats = HeartbeatRegistry::new(loader.group_id.clone(), stall_threshold);
-        let backend = cassandra_components(store, || {
-            KafkaLoader::new(loader, &heartbeats).map_err(|error| StateReaderError::store(&error))
+        let loader = KafkaLoader::new(loader, store.clone(), &heartbeats);
+        let backend = cassandra_components(store, async {
+            loader
+                .await
+                .map_err(|error| StateReaderError::store(&error))
         })
         .await?;
         Ok(Self::build(
@@ -269,21 +272,24 @@ where
     }
 }
 
-/// Prepares the reader queries over `store`, then builds the loader.
+/// Prepares the reader queries over `store` and builds the loader
+/// concurrently.
 ///
-/// A Cassandra failure returns before `loader` runs, so it starts no loader.
+/// A failure in either drops the other, together with any loader it started.
 async fn cassandra_components<C, L>(
     store: CassandraStore,
-    loader: impl FnOnce() -> Result<L, StateReaderError>,
+    loader: impl Future<Output = Result<L, StateReaderError>>,
 ) -> Result<CassandraReaderBackend<C, L>, StateReaderError> {
     let keyspace = store.keyspace();
-    let (cells, identities, publications) = try_join!(
-        CellQueries::new(store.session(), keyspace),
-        IdentityQueries::new(store.session(), keyspace),
-        PublicationQueries::new(store.session(), keyspace),
-    )
-    .map_err(|error| StateReaderError::store(&error))?;
-    let loader = loader()?;
+    let queries = async {
+        try_join!(
+            CellQueries::new(store.session(), keyspace),
+            IdentityQueries::new(store.session(), keyspace),
+            PublicationQueries::new(store.session(), keyspace),
+        )
+        .map_err(|error| StateReaderError::store(&error))
+    };
+    let ((cells, identities, publications), loader) = try_join!(queries, loader)?;
     Ok(ReaderComponents::new(
         CassandraCellResources::new(store.clone(), Arc::new(cells)),
         CassandraPublicationStore::new(store.clone(), Arc::new(publications)),

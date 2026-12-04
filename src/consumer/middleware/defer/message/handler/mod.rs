@@ -103,7 +103,7 @@ where
     /// [`FailureTracker`] decider.
     ///
     /// Callers pick the loader: [`KafkaLoader`] for production (see
-    /// [`KafkaLoader::for_consumer`]) or [`MemoryLoader`] for mock mode,
+    /// `KafkaLoader::for_consumer`) or [`MemoryLoader`] for mock mode,
     /// where connecting to real Kafka is not permitted.
     ///
     /// `dedup_version` is the deduplication hash version: the reload path
@@ -111,7 +111,6 @@ where
     /// override) with it, so it must match the version the partition loop
     /// derives message `EventRef`s with.
     ///
-    /// [`KafkaLoader::for_consumer`]: crate::loader::KafkaLoader::for_consumer
     /// [`MemoryLoader`]: crate::loader::MemoryLoader
     ///
     /// # Errors

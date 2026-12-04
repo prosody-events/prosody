@@ -17,7 +17,7 @@ use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider, Hand
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{EventHandler, Partition, Topic};
 use crate::peer::response::RequestId;
-use crate::peer::response::headers::{RequestDeadline, ResultRequest};
+use crate::peer::response::headers::{Awaited, RequestDeadline, RequestHeaders, ResultRequest};
 use crate::peer::router::loopback::{Delivery, TestRouter, collect_deliveries, peer};
 use crate::subsystem::SubsystemName;
 use color_eyre::Result;
@@ -225,15 +225,20 @@ fn create_message_with_payload<P: Default + Send + Sync + 'static>(
 ) -> Result<ConsumerMessage<P>> {
     let semaphore = Arc::new(Semaphore::new(1));
     let permit = semaphore.try_acquire_owned()?;
-    Ok(ConsumerMessage::new(
-        ConsumerMessageValue {
+    // The record awaits only this reader, so the reader answers `request`.
+    let reader = SubsystemName::try_new("reader")?;
+    let request = request
+        .and_then(|request| RequestHeaders::new(request, Awaited::from_iter([reader.clone()])));
+    Ok(ConsumerMessage::from_decoded(
+        Arc::new(ConsumerMessageValue {
             key: key.into(),
             topic: Topic::from(TOPIC),
             partition: PARTITION,
             payload,
             request,
             ..Default::default()
-        },
+        }),
+        Some(&reader),
         span,
         permit,
     ))

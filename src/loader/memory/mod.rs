@@ -1,20 +1,18 @@
-//! In-memory [`MessageLoader`] implementation, used for tests and the
-//! mock-mode consumer path — wherever a
-//! [`MessageLoader`] is needed without touching Kafka.
+//! In-memory [`MessageLoader`] implementation.
 //!
-//! [`MemoryLoader`] loads messages by exact offset coordinates. Unlike the
-//! Kafka loader, it requires explicit message storage via
-//! [`MemoryLoader::store_message`].
+//! [`MemoryLoader`] loads messages by exact offset coordinates. It holds only
+//! the records stored through [`MemoryLoader::store_message`] or written
+//! through [`MessageLoader::cache_record`].
 
-use super::{MessageLoader, PermitMode};
-use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
+use super::{MessageLoader, PermitMode, load_span};
+use crate::consumer::decode::DecodedRecord;
+use crate::consumer::message::{ConsumerMessageValue, ConsumerRecord};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::SpanRelation;
-use crate::related_span;
 use crate::{Key, Offset, Partition, Topic};
 use ahash::HashMap;
 use chrono::Utc;
-use opentelemetry::Context;
+use educe::Educe;
 use parking_lot::RwLock;
 use std::future::Future;
 use std::sync::Arc;
@@ -23,17 +21,19 @@ use tokio::sync::{Semaphore, TryAcquireError};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-/// Type alias for the message storage map: each stored message keeps the
-/// storer's trace context so reloads can relate their `load` span to it,
-/// mirroring the Kafka loader's persisted-context reconstruction.
-type MessageStorage<P> =
-    HashMap<(Topic, Partition, Offset), (Arc<ConsumerMessageValue<P>>, Context)>;
+/// The record storage map. Each record keeps its producer's trace context, so a
+/// reload relates its `load` span to it as the Kafka loader does.
+type MessageStorage<P> = HashMap<(Topic, Partition, Offset), DecodedRecord<P>>;
 
-/// In-memory message loader for testing.
+/// In-memory message loader for tests and the mock-mode consumer only.
 ///
-/// Stores messages in a shared `HashMap` and loads them by exact offset
-/// coordinates. Messages must be explicitly stored via
-/// [`MemoryLoader::store_message`] before they can be loaded.
+/// Stores records in a shared `HashMap` and loads them by exact offset
+/// coordinates. A record must be stored via [`MemoryLoader::store_message`] or
+/// [`MessageLoader::cache_record`] before it can be loaded.
+///
+/// The map has no bound and no eviction by design, because this loader never
+/// serves production traffic. An entry stays until [`MemoryLoader::clear`]
+/// removes it.
 ///
 /// # Example
 ///
@@ -53,20 +53,12 @@ type MessageStorage<P> =
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Educe)]
+#[educe(Clone(bound()))]
 pub struct MemoryLoader<P> {
     messages: Arc<RwLock<MessageStorage<P>>>,
     semaphore: Arc<Semaphore>,
     message_spans: SpanRelation,
-}
-
-impl<P> Clone for MemoryLoader<P> {
-    fn clone(&self) -> Self {
-        Self {
-            messages: self.messages.clone(),
-            semaphore: self.semaphore.clone(),
-            message_spans: self.message_spans,
-        }
-    }
 }
 
 impl<P: Send + Sync + 'static> MemoryLoader<P> {
@@ -110,7 +102,7 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
         key: Key,
         payload: P,
     ) {
-        let message_value = Arc::new(ConsumerMessageValue {
+        let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
             source_system: None,
             topic,
             partition,
@@ -121,11 +113,11 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
             // This loader serves messages it was handed, not Kafka records, so
             // there are no headers to read a result request from.
             request: None,
-        });
-        let context = Span::current().context();
+            parent_context: Span::current().context(),
+        }));
         self.messages
             .write()
-            .insert((topic, partition, offset), (message_value, context));
+            .insert((topic, partition, offset), record);
     }
 
     /// Removes a message from storage.
@@ -161,46 +153,18 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
         offset: Offset,
         mode: PermitMode,
     ) -> Result<ConsumerRecord<P>, MemoryLoaderError> {
-        let semaphore = self.semaphore.clone();
-        let permit = match mode {
-            PermitMode::Wait => semaphore
-                .acquire_owned()
-                .await
-                .map_err(|_| MemoryLoaderError::Closed)?,
-            PermitMode::Available => {
-                semaphore.try_acquire_owned().map_err(|error| match error {
-                    TryAcquireError::Closed => MemoryLoaderError::Closed,
-                    TryAcquireError::NoPermits => MemoryLoaderError::CapacityExhausted,
-                })?
-            }
-        };
-        // Look up the message
-        let messages = self.messages.read();
-        let (message_value, context) = messages
+        let permit = mode.acquire(&self.semaphore).await?;
+        let record = self
+            .messages
+            .read()
             .get(&(topic, partition, offset))
-            .ok_or(MemoryLoaderError::NotFound(topic, partition, offset))?
-            .clone();
-        drop(messages);
+            .cloned()
+            .ok_or(MemoryLoaderError::NotFound(topic, partition, offset))?;
 
-        // Reload span related to the storer's context, the memory twin of
-        // the Kafka loader's create_load_span. `cached` is hardcoded `false`
-        // (this loader has no cache) so the two twins export identical
-        // attribute sets.
-        let span = related_span!(
-            self.message_spans,
-            context,
-            "load",
-            partition = partition,
-            offset = offset,
-            topic = %topic,
-            key = %message_value.key,
-            cached = false,
-        );
-        Ok(ConsumerRecord::Message(ConsumerMessage::from_decoded(
-            message_value,
-            span,
-            permit,
-        )))
+        // This loader answers no request, as a mock consumer answers none.
+        Ok(record.into_record(permit, None, |meta| {
+            load_span(meta, "memory", self.message_spans)
+        }))
     }
 }
 
@@ -210,7 +174,7 @@ impl<P: Send + Sync + 'static> Default for MemoryLoader<P> {
     }
 }
 
-impl<P: Clone + Send + Sync + 'static> MessageLoader for MemoryLoader<P> {
+impl<P: Send + Sync + 'static> MessageLoader for MemoryLoader<P> {
     type Error = MemoryLoaderError;
     type Payload = P;
 
@@ -231,6 +195,12 @@ impl<P: Clone + Send + Sync + 'static> MessageLoader for MemoryLoader<P> {
     ) -> impl Future<Output = Result<ConsumerRecord<Self::Payload>, Self::Error>> + Send {
         self.load_message_impl(topic, partition, offset, PermitMode::Available)
     }
+
+    async fn cache_record(&self, record: DecodedRecord<Self::Payload>) {
+        let meta = record.meta();
+        let coordinates = (meta.topic, meta.partition, meta.offset);
+        self.messages.write().insert(coordinates, record);
+    }
 }
 
 /// Errors that can occur during in-memory message loading.
@@ -247,6 +217,15 @@ pub enum MemoryLoaderError {
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
     CapacityExhausted,
+}
+
+impl From<TryAcquireError> for MemoryLoaderError {
+    fn from(error: TryAcquireError) -> Self {
+        match error {
+            TryAcquireError::Closed => Self::Closed,
+            TryAcquireError::NoPermits => Self::CapacityExhausted,
+        }
+    }
 }
 
 impl ClassifyError for MemoryLoaderError {

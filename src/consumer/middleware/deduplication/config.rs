@@ -3,9 +3,9 @@
 use derive_builder::Builder;
 use std::num::NonZeroUsize;
 use std::time::Duration;
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
-use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
+use crate::cassandra::validate_ttl;
 use crate::util::{
     DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_duration_env_with_fallback, from_env_with_fallback,
 };
@@ -67,7 +67,7 @@ pub struct DeduplicationConfiguration {
         default = "from_duration_env_with_fallback(\"PROSODY_IDEMPOTENCE_TTL\", \
                    Duration::from_hours(7 * 24))?"
     )]
-    #[validate(custom(function = "validate_dedup_ttl"))]
+    #[validate(custom(function = "validate_ttl"))]
     pub ttl: Duration,
 }
 
@@ -77,18 +77,4 @@ impl DeduplicationConfiguration {
     pub fn builder() -> DeduplicationConfigurationBuilder {
         DeduplicationConfigurationBuilder::default()
     }
-}
-
-/// Minimum deduplication TTL (1 minute). Shorter TTLs risk records expiring
-/// before a consumer rebalance completes.
-const MIN_DEDUP_TTL: Duration = Duration::from_mins(1);
-
-fn validate_dedup_ttl(ttl: &Duration) -> Result<(), ValidationError> {
-    if *ttl < MIN_DEDUP_TTL {
-        return Err(ValidationError::new("ttl_below_minimum"));
-    }
-    if ttl.as_secs() > MAX_CASSANDRA_TTL_SECS as u64 {
-        return Err(ValidationError::new("ttl_exceeds_cassandra_max"));
-    }
-    Ok(())
 }

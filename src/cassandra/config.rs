@@ -1,12 +1,12 @@
 //! Configuration for Cassandra connectivity.
 
+use crate::cassandra::validate_ttl;
 use crate::util::{
     from_duration_env_with_fallback, from_env_with_fallback, from_option_env,
     from_option_env_or_file, from_vec_env,
 };
 use derive_builder::Builder;
 use educe::Educe;
-use humantime::format_duration;
 use std::time::Duration;
 use validator::Validate;
 
@@ -86,31 +86,15 @@ pub struct CassandraConfiguration {
     ///
     /// Environment variable: `PROSODY_CASSANDRA_RETENTION`
     /// Default: 1 year
-    /// Maximum: ~20 years (Cassandra's TTL limit of 630,720,000 seconds)
+    /// Range: 1 minute to ~20 years (Cassandra's TTL limit of 630,720,000
+    /// seconds)
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_CASSANDRA_RETENTION\", \
                    Duration::from_hours(365 * 24))?",
         setter(into)
     )]
-    #[validate(custom(function = "validate_retention_ttl"))]
+    #[validate(custom(function = "validate_ttl"))]
     pub retention: Duration,
-}
-
-fn validate_retention_ttl(retention: &Duration) -> Result<(), validator::ValidationError> {
-    if retention.as_secs() > super::MAX_CASSANDRA_TTL_SECS as u64 {
-        let max_ttl = Duration::from_secs(super::MAX_CASSANDRA_TTL_SECS as u64);
-        let mut err = validator::ValidationError::new("retention_exceeds_max_ttl");
-        err.message = Some(
-            format!(
-                "retention {} exceeds Cassandra's maximum TTL of {}",
-                format_duration(*retention),
-                format_duration(max_ttl)
-            )
-            .into(),
-        );
-        return Err(err);
-    }
-    Ok(())
 }
 
 impl CassandraConfiguration {

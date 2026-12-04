@@ -14,10 +14,9 @@ fn should_seek(current_position: Option<i64>, min_offset: i64, discard_threshold
 
 #[test]
 fn invalid_position_always_seeks() {
-    // After incremental_assign() but before first poll(), position() returns
-    // Invalid (None). assign_if_needed only assigns on the first request;
-    // concurrent lower-offset requests skip re-assignment, so the consumer may
-    // be anchored above min_offset. Always seek when Invalid.
+    // After incremental_assign() but before the first message, position()
+    // returns Invalid (None). A request below the assigned offset then needs a
+    // seek, because assign_partition assigns only at the first request.
     assert!(should_seek(None, 70, 5));
     assert!(should_seek(None, 0, 10));
     assert!(should_seek(None, 1000, 100));

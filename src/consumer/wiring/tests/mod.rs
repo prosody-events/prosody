@@ -3,7 +3,7 @@
 
 use super::runtime::{StartupServices, initialize_consumer};
 use super::state::{KeyedStateInputs, memory_state_provider};
-use crate::consumer::decode::ResultRequestReader;
+use crate::cassandra::Ttl;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Uncommitted};
 use crate::consumer::kafka_context::PartitionProviders;
@@ -320,7 +320,7 @@ fn retain_manager(
         KeyedStateConfiguration::builder().build()?,
         config,
         DEFAULT_IDEMPOTENCE_VERSION,
-        Duration::from_secs(30),
+        Ttl::MIN,
     )?;
     let partition_config = PartitionConfiguration {
         group_id: Arc::from(config.group_id.as_str()),
@@ -396,19 +396,18 @@ fn recording_memory_deps(
     StateReaderDependencies::from_parts(backend, deps.cache().clone())
 }
 
-async fn start<R: ResultRequestReader + 'static>(
+async fn start(
     config: &ConsumerConfiguration,
     managers: Arc<Managers>,
     heartbeats: HeartbeatRegistry,
     log: EventLog,
-    requests: R,
 ) -> Result<ProsodyConsumer<JsonCodec>, ConsumerError> {
     let telemetry = Telemetry::new();
     let keyed_state = KeyedStateInputs::new(
         KeyedStateConfiguration::builder().build()?,
         config,
         DEFAULT_IDEMPOTENCE_VERSION,
-        Duration::from_secs(30),
+        Ttl::MIN,
     )?;
     let state = memory_state_provider::<JsonCodec>(
         &keyed_state,
@@ -418,7 +417,7 @@ async fn start<R: ResultRequestReader + 'static>(
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
+    Box::pin(initialize_consumer::<_, _, _, JsonCodec>(
         config,
         RecordingProvider::new(log),
         PartitionProviders {
@@ -432,7 +431,7 @@ async fn start<R: ResultRequestReader + 'static>(
             managers,
             owned: keyed_state.owned.clone(),
         },
-        requests,
+        None,
     ))
     .await
 }

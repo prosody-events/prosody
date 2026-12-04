@@ -35,7 +35,6 @@ use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
-use crate::consumer::decode::ResultRequestReader;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
 use crate::consumer::source::Reader;
 use crate::consumer::statistics::KafkaMetrics;
@@ -94,7 +93,7 @@ pub(super) trait MakeManager: Send + Sync + 'static {
 
 /// The [`MakeManager`] of a running consumer. It holds the provider types, so
 /// they never surface on the [`Context`].
-struct ManagerFactory<T, S, SP, C: Codec, R> {
+struct ManagerFactory<T, S, SP, C: Codec> {
     /// Builds the handler of each partition.
     handler_provider: T,
 
@@ -102,10 +101,10 @@ struct ManagerFactory<T, S, SP, C: Codec, R> {
     config: PartitionConfiguration<S, SP, C::Payload>,
 
     /// Reads each partition queue into the record stream of its manager.
-    reader: Reader<C, R>,
+    reader: Reader<C>,
 }
 
-impl<T, S, SP, C, R> MakeManager for ManagerFactory<T, S, SP, C, R>
+impl<T, S, SP, C> MakeManager for ManagerFactory<T, S, SP, C>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
@@ -115,7 +114,6 @@ where
         EventSession<Loader: MessageLoader<Payload = C::Payload>>,
     C: Codec,
     C::Payload: Clone + EventType + EventIdentity,
-    R: ResultRequestReader + 'static,
 {
     fn make<Ctx: ConsumerContext + 'static>(
         &self,
@@ -194,15 +192,15 @@ pub(super) struct Context<F: MakeManager> {
 /// [`ContextError`] when the configured `allowed_events` prefixes cannot be
 /// compiled into a filter automaton, or `slab_size` is outside
 /// [`CompactDuration`]'s range.
-pub(super) fn new_context<T, P, SP, C, R>(
+pub(super) fn new_context<T, P, SP, C>(
     config: &ConsumerConfiguration,
     handler_provider: T,
     providers: PartitionProviders<P, SP>,
-    reader: Reader<C, R>,
+    reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
     shared: ContextHandles,
     version: Arc<str>,
-) -> Result<Context<impl MakeManager + use<T, P, SP, C, R>>, ContextError>
+) -> Result<Context<impl MakeManager + use<T, P, SP, C>>, ContextError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
@@ -212,7 +210,6 @@ where
         EventSession<Loader: MessageLoader<Payload = C::Payload>>,
     C: Codec,
     C::Payload: Clone + EventType + EventIdentity,
-    R: ResultRequestReader + 'static,
 {
     // Compile the event-type filter automaton from the configured
     // prefixes; payloads supply their event type via [`EventType`].

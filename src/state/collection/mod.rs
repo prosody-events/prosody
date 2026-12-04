@@ -60,7 +60,7 @@ use crate::state::access::StateAccessError;
 use crate::state::cell_key::Section;
 use crate::state::descriptor::{
     CellCodecError, CellResolver, CellStateError, CellType, CollectionSpec, ContextOf, FanoutOf,
-    FromSession, ResolvedOf, StructuralIdentity,
+    FromSession, ResolvedOf, StructuralIdentity, WriteOf,
 };
 use crate::state::fanout::Fanout;
 use crate::state::registry::CollectionDef;
@@ -292,6 +292,21 @@ impl<S: StateSession, L> Collection<S, L> {
             def,
             _layout: PhantomData,
         })
+    }
+
+    /// Hands `value` to its resolver's [`CellResolver::retain`]. The future
+    /// takes no session gate and does not borrow `value`, so it runs
+    /// concurrently with the write that stages `value`.
+    pub(crate) fn retain<'a, T>(
+        &'a self,
+        value: &WriteOf<'_, T>,
+    ) -> impl Future<Output = ()> + Send + use<'a, S, L, T>
+    where
+        T: CellType,
+        for<'s> ContextOf<'s, T>: FromSession<'s, S>,
+    {
+        let ctx = <ContextOf<'a, T> as FromSession<'a, S>>::from_session(&self.session);
+        <T::Resolver as CellResolver>::retain(ctx, value)
     }
 
     /// Runs `f` as one scoped read invocation.

@@ -41,15 +41,13 @@ where
             .await
             .map_err(DeferError::Store)?
         {
-            let offset = message.offset();
             return self
-                .append_to_deferred_queue(&context, message.key(), offset, retry_count)
+                .append_to_deferred_queue(&context, H::decoded(&message), retry_count)
                 .await;
         }
 
-        let message_key = message.key().clone();
-        let offset = message.offset();
         // Not deferred: call the handler. Defer a transient failure when enabled.
+        let record = H::decoded(&message);
         let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
             Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
             Err(error) => error,
@@ -62,8 +60,8 @@ where
         // Gate only the initial deferral. Always defer later transient failures again.
         if !self.config.enabled {
             debug!(
-                key = %message_key,
-                offset,
+                key = %record.meta().key,
+                offset = record.meta().offset,
                 topic = %self.topic,
                 partition = self.partition,
                 "Prosody does not defer the message, because deferral is off"
@@ -73,8 +71,8 @@ where
 
         if !self.decider.should_defer() {
             debug!(
-                key = %message_key,
-                offset,
+                key = %record.meta().key,
+                offset = record.meta().offset,
                 topic = %self.topic,
                 partition = self.partition,
                 "Prosody does not defer the message, because the deferral policy did not select it"
@@ -82,8 +80,7 @@ where
             return Err(DeferError::Handler(error));
         }
 
-        self.defer_message(context, &message_key, offset, error)
-            .await
+        self.defer_message(context, record, error).await
     }
 }
 

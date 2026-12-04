@@ -3,7 +3,6 @@
 //! changes the behavior fails them.
 
 use crate::codec::JsonCodec;
-use crate::consumer::decode::IgnoreRequests;
 use crate::consumer::source::Reader;
 use crate::kafka::base_config;
 use crate::otel::SpanRelation;
@@ -72,7 +71,7 @@ fn reader_wakes_for_each_arrival() -> Result<()> {
             .ok_or_eyre("no partition queue")?;
         consumer.incremental_assign(&assignment(topic)?)?;
 
-        let reader = Reader::<JsonCodec, _>::new(1, IgnoreRequests, SpanRelation::default());
+        let reader = Reader::<JsonCodec>::new(1, None, SpanRelation::default());
         let offsets = reader
             .read(queue)
             .map(|record| record.offset())

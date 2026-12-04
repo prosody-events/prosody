@@ -1,16 +1,19 @@
 use super::request::{handle_request, seek_to_first_active_offset, unassign_partition};
 use super::{
     ActiveRequests, Arc, BTreeMap, BaseConsumer, BorrowedMessage, ClientConfig, Codec, Duration,
-    HashMap, Heartbeat, HeartbeatRegistry, KafkaError, KafkaLoaderError, LoaderConfiguration,
-    LogContext, Message, Offset, Partition, RecordMeta, Request, Responses, Span, SpanRelation,
-    TextMapCompositePropagator, Timeout, Topic, debug, decode_record, error, new_propagator,
-    related_span, warn,
+    HashMap, HeartbeatRegistry, KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext,
+    Message, Offset, Partition, Request, Responses, TextMapCompositePropagator, Timeout, Topic,
+    debug, decode_record, error, new_propagator, warn,
 };
+use crate::heartbeat::Heartbeat;
 use crate::kafka::log_error;
-use crate::subsystem::SubsystemName;
 use std::iter::once;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
+
+/// How long one poll waits for a message. A new request waits at most this
+/// long for the poll thread, which wakes this often only while loads wait.
+const POLL_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// The poll thread that every clone of one loader shares.
 ///
@@ -28,10 +31,7 @@ pub(super) struct Lifecycle<C: Codec> {
     pub(super) requests: Option<SyncSender<Request<C::Payload>>>,
 }
 
-impl<C: Codec> Lifecycle<C>
-where
-    C::Payload: Clone,
-{
+impl<C: Codec> Lifecycle<C> {
     /// Sends `request` to the poll thread. Starts a thread when none runs.
     pub(super) fn load(&mut self, request: Request<C::Payload>) -> Result<(), KafkaLoaderError> {
         let request = match &self.requests {
@@ -78,9 +78,7 @@ pub(super) fn poll_loop<C: Codec>(
     consumer: &BaseConsumer<LogContext>,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
-) where
-    C::Payload: Clone,
-{
+) {
     let mut active: ActiveRequests<C::Payload> = HashMap::default();
     let propagator = new_propagator();
     let mut codec = C::default();
@@ -136,18 +134,12 @@ pub(super) fn poll_loop<C: Codec>(
             continue;
         }
 
-        let Some(result) = consumer.poll(Timeout::After(config.poll_interval)) else {
+        let Some(result) = consumer.poll(Timeout::After(POLL_TIMEOUT)) else {
             debug!("Poll returned no message");
             continue;
         };
 
-        process_poll_result::<C>(
-            result,
-            &propagator,
-            &mut codec,
-            &mut active,
-            config.responder.as_ref(),
-        );
+        process_poll_result::<C>(result, &propagator, &mut codec, &mut active);
     }
 }
 
@@ -192,10 +184,7 @@ fn process_poll_result<C: Codec>(
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
     active: &mut ActiveRequests<C::Payload>,
-    responder: Option<&SubsystemName>,
-) where
-    C::Payload: Clone,
-{
+) {
     let mut message = match result {
         Ok(message) => message,
         Err(error) => {
@@ -254,14 +243,7 @@ fn process_poll_result<C: Codec>(
         return;
     };
 
-    fulfill_requests::<C>(
-        senders,
-        &mut message,
-        propagator,
-        codec,
-        msg_topic,
-        responder,
-    );
+    fulfill_requests::<C>(senders, &mut message, propagator, codec, msg_topic);
 }
 
 /// Fails the loads of deleted offsets and logs warnings.
@@ -299,10 +281,7 @@ fn fulfill_requests<C: Codec>(
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
     topic: Topic,
-    responder: Option<&SubsystemName>,
-) where
-    C::Payload: Clone,
-{
+) {
     // Read before the `&mut` borrow the decode takes; the caller already
     // matched this message to these loads by both coordinates.
     let partition = message.partition();
@@ -312,7 +291,7 @@ fn fulfill_requests<C: Codec>(
     debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
         "Fulfilling active requests for message");
 
-    let decoded_message = decode_record(message, propagator, codec, &responder);
+    let decoded_message = decode_record(message, propagator, codec, None);
 
     if let Some(decoded) = decoded_message {
         debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
@@ -328,21 +307,4 @@ fn fulfill_requests<C: Codec>(
             waiter.fail(error.clone());
         }
     }
-}
-
-/// Creates a load span with the decoded record's upstream context.
-///
-/// The span lifecycle does not depend on cache eviction.
-pub(super) fn create_load_span(meta: RecordMeta<'_>, cached: bool, relation: SpanRelation) -> Span {
-    related_span!(
-        relation,
-        meta.parent_context.clone(),
-        "load",
-        messaging.system = "kafka",
-        partition = meta.partition,
-        offset = meta.offset,
-        topic = %meta.topic,
-        key = %meta.key,
-        cached = cached,
-    )
 }
