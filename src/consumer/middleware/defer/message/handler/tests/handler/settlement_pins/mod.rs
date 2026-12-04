@@ -347,9 +347,7 @@ async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     fx.seed_message(0);
     let (timer_session, ..) = fx.session(timer_event())?;
     let timer_scope = EventStateScope::new(timer_session);
-    let timer_context = MockEventContext::new()
-        .with_session(timer_scope.handle())
-        .with_timer_tracking();
+    let timer_context = MockEventContext::new().with_session(timer_scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
     EventHandler::on_timer(&fx.handler, timer_context, timer, DemandType::Normal).await;
     assert_eq!(
@@ -374,9 +372,7 @@ async fn reload_records_the_reloaded_marker_and_redelivery_filters() -> Result<(
 
     let (session, cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     EventHandler::on_timer(&fx.handler, context, timer, DemandType::Normal).await;

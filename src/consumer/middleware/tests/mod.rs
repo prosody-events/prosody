@@ -458,13 +458,13 @@ async fn pass_through_middleware_forwards_after_abort_on_terminal() -> color_eyr
 }
 
 /// A permanent stage failure preserves committed state for the apply hook.
-mod staged_rollback;
+mod staged_restore;
 
 /// Post-settle hook visibility. The apply hooks read the lower store, where
 /// an own-event provisional cell answers its committed base `prev`. They
 /// never read the dirty overlay of the event. One test covers each window:
-/// the shutdown rollback, the ambiguous dedup record, and a rejected promote
-/// that repeats until it completes.
+/// a dedup record that shutdown stops, and a rejected promote that repeats
+/// until it completes.
 mod hook_visibility;
 mod marker_record_must_succeed;
 mod settled_view;

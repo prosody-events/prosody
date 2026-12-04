@@ -13,9 +13,7 @@ async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
 
     let (session, cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     fx.leaf.fail_next(ErrorCategory::Permanent);
@@ -62,7 +60,6 @@ async fn retry_redispatch_reloads_the_unchanged_head() -> Result<()> {
     // advance. The outer retry re-dispatches and attempt 2 reloads M1.
     let context = MockEventContext::new()
         .with_session(scope.handle())
-        .with_timer_tracking()
         .with_timer_failures(1, ErrorCategory::Transient);
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
@@ -108,9 +105,7 @@ async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
 
     let (session, _cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     // Poison the retry-count reset, which runs after the schedule and after

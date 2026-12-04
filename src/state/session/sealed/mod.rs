@@ -56,6 +56,9 @@ pub struct StagedCollection {
 /// The result of one attempt's stage.
 ///
 /// Every stage result is promoted or restored once, or left to admission.
+/// A result that a panic or a dropped dispatch discards keeps the admission
+/// proof. That is safe only because both exits end the partition task, and
+/// the next owner starts with an empty check set.
 /// The session holds at most one result at a time. Only the seal at the end
 /// of an attempt fills the slot, and it checks first that the slot is empty.
 /// Settle, the attempt reset, and an abandon each take the result out.
@@ -93,8 +96,11 @@ pub struct Rejection<S: CellStore> {
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
     /// Restores the committed state of each collection that the stage
-    /// touched. Returns `false` when the restore is incomplete. Admission
-    /// then resolves the residue.
+    /// touched. Returns `false` when shutdown stopped the restore. Admission
+    /// then resolves the residue. A `true` result does not prove that no
+    /// residue exists: a failed stage write can land after the restore. Such
+    /// a write carries a stage id that no `Committed` row certifies.
+    #[must_use]
     pub(crate) async fn restore(
         self,
         alert: &RetryAlert,
@@ -138,6 +144,7 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
     /// and the cells that the stage wrote, so it repeats each failure until
     /// the store accepts it. Returns `false` when shutdown stopped it, after
     /// it removes the admission proof.
+    #[must_use]
     pub(crate) async fn promote(
         self,
         alert: &RetryAlert,
@@ -190,13 +197,15 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// buffered changes under a new stage id, then stores the
     /// [`StageResult`] for [`Self::take_stage`]. `ReadCommitted` collections
     /// stage provisional cells. `ReadUncommitted` collections write resolved
-    /// values. Transient and terminal failures repeat until shutdown. A successful stage
-    /// drains the dirty buffer. A failed stage leaves the buffer whole, so a
-    /// repeat stages the same changes.
+    /// values. An attempt that buffered nothing stores `Clean` with no store
+    /// call, also during shutdown. Transient and terminal failures repeat
+    /// until shutdown. A successful stage drains the dirty buffer. A failed
+    /// stage leaves the buffer whole, so a repeat stages the same changes.
     fn seal(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// Takes the stage result of the current attempt and leaves the slot
-    /// empty. The permit proves that the caller holds the gate.
+    /// empty. The permit proves that the caller holds a session gate.
+    #[must_use]
     fn take_stage(&self, permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, Self::Checks>>;
 
     /// Records the message dedup id with an idempotent upsert.

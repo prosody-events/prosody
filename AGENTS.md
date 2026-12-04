@@ -484,7 +484,7 @@ The collection's `Committed` row supplies positive evidence. It certifies a `Sta
 Each attempt mints its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
 The promote writes evidence before cell changes. Each stage chunk writes its discovery row atomically with its cells.
 Admission runs before the key's first dispatch. It resolves residue and retires committed sources.
-The disk-backed check set records complete admission. Failed stages and interrupted promotes remove that proof.
+The disk-backed check set records complete admission. A failed stage, a restore, an abandon, and a promote that shutdown stops remove that proof.
 Permanent admission errors receive local repair and do not block dispatch.
 A permanent stage rejection restores the touched collections before the source commits.
 Promote repeats every failure until it succeeds or shutdown stops it.

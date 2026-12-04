@@ -252,3 +252,60 @@ pub(crate) type DequeTrace = Trace<DequeOp>;
 
 /// A map trace.
 pub(crate) type MapTrace = Trace<MapOp>;
+
+/// Promotes the event or runs admission after a rollback or crash.
+/// Returns `false` if admission fails or leaves residue.
+async fn resolve_event(
+    session: SuiteSession,
+    stage: StageResult<MemoryCellStore, ()>,
+    outcome: Outcome,
+    cells: &MemoryCells,
+    dedup: &MemoryDeduplicationStore,
+    collection_ref: &CollectionRef,
+) -> Result<bool> {
+    ensure!(
+        !matches!(stage, StageResult::Rejected(_) | StageResult::Abandoned),
+        "the seal failed on a healthy store"
+    );
+    match outcome {
+        Outcome::Commit => {
+            if let StageResult::Staged(staged) = stage
+                && !staged.promote(&RetryAlert::default(), || false).await
+            {
+                return Err(eyre!("promote incomplete on a healthy store"));
+            }
+        }
+        Outcome::Abort => {
+            if let StageResult::Staged(staged) = stage {
+                drop(staged);
+                admit_collection(&MemoryCellStore::new(cells.clone()), dedup, collection_ref)
+                    .await?;
+            }
+        }
+        Outcome::CrashCommitted | Outcome::CrashAborted => {
+            // Dropping the stage result (and session) IS the crash: the durable
+            // staged cells and the dedup store survive; the in-memory record
+            // dies.
+            if matches!(outcome, Outcome::CrashCommitted) && matches!(stage, StageResult::Staged(_))
+            {
+                seed_commit_evidence(&MemoryCellStore::new(cells.clone()), collection_ref).await?;
+            }
+            drop(stage);
+            drop(session);
+            // A cold store over the same warm backing — exactly a restart.
+            let store = MemoryCellStore::new(cells.clone());
+            if !admit_collection(&store, dedup, collection_ref)
+                .await
+                .map_err(|e| eyre!("admission: {e}"))?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    // Every outcome in this runner's alphabet settles fully (promote and
+    // rollback delete the marker; admission resolves it), so no settlement
+    // residue may remain — checked raw, before the resolving read-back below
+    // heals a skipped settle to identical bytes and masks it.
+    assert_no_settlement_residue(cells, collection_ref.id()).await?;
+    Ok(true)
+}

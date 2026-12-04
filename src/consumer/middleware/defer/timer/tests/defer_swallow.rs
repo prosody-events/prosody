@@ -87,9 +87,7 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     let store = MemoryTimerDeferStore::new(SpanRelation::default());
     let handler = defer_handler(inner.clone(), store.clone(), topic, partition)?;
 
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, aborted) = RecordingTimer::new(Trigger::new(
         key.clone(),
         CompactDateTime::from(1000_u32),

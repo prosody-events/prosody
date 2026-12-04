@@ -61,9 +61,17 @@ where
             return;
         }
 
+        let names = inner
+            .overlay
+            .dirty()
+            .touched_collections(&inner.state_key.key);
+        if names.is_empty() {
+            *inner.stage.lock() = Some(StageResult::Clean);
+            return;
+        }
         let stage = StageId::new();
         let dedup = self.message_marker().map(MessageMarker::into_uuid);
-        let touched = committed_touched(inner);
+        let touched = committed_touched(&inner.registry, names);
         let step = Step {
             action: "stage the changes of the event",
             key: None,
@@ -135,7 +143,7 @@ where
         if let Some(stage) = self.take_stage(&permit) {
             // An incomplete restore needs no other action: the restore
             // removed the admission proof, so admission resolves the residue.
-            stage
+            let _ = stage
                 .restore(&RetryAlert::default(), || {
                     self.inner.termination.is_shutdown()
                 })

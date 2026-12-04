@@ -7,7 +7,9 @@ use crate::state::CommitDecision;
 use crate::state::access::StateAccessError;
 use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
-use crate::state::dirty::{CellSnapshot, ClearedSections, DirtyVal, ResolvedCells};
+use crate::state::dirty::{
+    CellSnapshot, ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames,
+};
 use crate::state::identity::{CollectionId, CollectionRef};
 use crate::state::marker::{EventEvidence, FrozenStage, SectionClear, StageId};
 use crate::state::publication::PublicationStore;
@@ -27,8 +29,8 @@ use std::sync::Arc;
 use tokio::task::coop::cooperative;
 use uuid::Uuid;
 
-/// What a rejected rollback costs.
-const STAGED_CELLS_STAY: &str = "The store rejected the rollback. The staged changes stay until \
+/// What a rejected restore costs.
+const STAGED_CELLS_STAY: &str = "The store rejected the restore. The staged changes stay until \
                                  admission resolves them before the next event for the key.";
 
 /// One batch-read unit of a `ReadCommitted` stage: a section's contiguous
@@ -209,20 +211,14 @@ pub(super) async fn write_direct<S: CellStore, P: PublicationStore>(
     Ok(true)
 }
 
-/// The sorted `ReadCommitted` collections that this attempt's dirty buffer
-/// touched. The stage evidence lists them, and a rejected stage restores
-/// them. A failed stage leaves the buffer whole, so the list stays valid
-/// across repeats.
-pub(super) fn committed_touched<B: StateBackend, L>(
-    session: &SessionInner<B, L>,
+/// The sorted `ReadCommitted` collections among the `names` that this
+/// attempt's dirty buffer touched. The stage evidence lists them, and a
+/// rejected stage restores them. A failed stage leaves the buffer whole, so
+/// the list stays valid across repeats.
+pub(super) fn committed_touched(
+    registry: &CollectionDefRegistry,
+    mut names: TouchedCollectionNames,
 ) -> Arc<[(StateType, StateName)]> {
-    let SessionInner {
-        overlay,
-        registry,
-        state_key,
-        ..
-    } = session;
-    let mut names = overlay.dirty().touched_collections(&state_key.key);
     names.retain(|(kind, name)| registry.commit_mode_for(*kind, name) == CommitMode::ReadCommitted);
     names.sort_unstable();
     Arc::from(&names[..])
@@ -230,11 +226,13 @@ pub(super) fn committed_touched<B: StateBackend, L>(
 
 /// Stages one attempt's buffered changes under `stage`.
 ///
-/// Every collection stages concurrently. Each stage call returns before this
-/// function returns, so no stage write of this call is still in flight when
-/// a restore reads the markers. Success drains the dirty buffer and returns
-/// `None` when no `ReadCommitted` collection staged. Failure removes the
-/// admission proof and leaves the dirty buffer whole for a repeat.
+/// Every collection stages concurrently, and each stage call returns before
+/// this function returns. A chunk write that failed or timed out can still
+/// land after a restore reads the markers. Such a write carries this
+/// attempt's stage id, which no `Committed` row certifies. Success drains
+/// the dirty buffer and returns `None` when no `ReadCommitted` collection
+/// staged. Failure removes the admission proof and leaves the dirty buffer
+/// whole for a repeat.
 pub(super) async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     stage: StageId,
@@ -262,9 +260,10 @@ pub(super) async fn stage_event<B: StateBackend, L>(
             cooperative(stage_collection(session, id, cleared, cells, &evidence))
         })
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)
-        // Fold without a short circuit: every stage call must return before
-        // a restore reads the markers. A `try_fold` would drop stage writes
-        // in flight, and they could land after the restore.
+        // Fold without a short circuit, so every stage call returns before a
+        // restore reads the markers. A `try_fold` would drop the stage calls
+        // of other collections, and more late writes would land after the
+        // restore.
         .fold(Ok(Vec::with_capacity(capacity)), |acc, staged| async move {
             match (acc, staged) {
                 (Ok(mut acc), Ok(staged)) => {
@@ -292,7 +291,7 @@ pub(super) async fn stage_event<B: StateBackend, L>(
 }
 
 /// Restores stage residue after every concurrent stage call has returned.
-/// Returns `false` when shutdown stopped a rollback.
+/// Returns `false` when shutdown stopped a restore.
 pub(super) async fn abort_stages<S: CellStore>(
     store: &S,
     registry: &CollectionDefRegistry,
@@ -310,7 +309,7 @@ pub(super) async fn abort_stages<S: CellStore>(
                     registry.ttl_for(*kind, name),
                 );
                 let step = Step {
-                    action: "roll back the changes of a rejected stage",
+                    action: "restore the collections of a rejected stage",
                     key: None,
                     collection: Some(name.as_str()),
                     on_rejection: STAGED_CELLS_STAY,
@@ -372,8 +371,8 @@ pub(super) async fn resolve_collections<S: CellStore>(
         .await
 }
 
-/// Rolls back every staged collection concurrently. Returns `false` when
-/// shutdown abandoned a rollback.
+/// Restores every staged collection concurrently. Returns `false` when
+/// shutdown stopped a restore.
 pub(super) async fn abort_collections<S: CellStore>(
     store: &S,
     collections: &[StagedCollection],
@@ -386,7 +385,7 @@ pub(super) async fn abort_collections<S: CellStore>(
             let staged = &collections[index];
             cooperative(async move {
                 let step = Step {
-                    action: "roll back the staged changes",
+                    action: "restore the staged changes",
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: STAGED_CELLS_STAY,

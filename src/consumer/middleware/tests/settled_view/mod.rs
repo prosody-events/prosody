@@ -417,9 +417,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
         routes: TopicRoutes::Unpublished,
         termination: TerminationWatch::new(shutdown_rx, cancel_rx),
     });
-    let context = MockEventContext::new()
-        .with_session(session)
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(session);
 
     // FLOOR: durable commit-now floor. PENDING: buffered, to be discarded.
     let floor: ValueHandle<RejectingSession, JsonCodec> = context
