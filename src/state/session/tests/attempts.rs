@@ -5,7 +5,7 @@
 //! cells. Attempt 2 stages with a new stage id. Readers, owner reads, and
 //! admission must then project each late cell to its committed base.
 
-use super::{Fixture, Session, message, promote_receipt, seal};
+use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::error::RetryAlert;
 use crate::state::cell::{Committed, ProvisionalWrite, Values};
@@ -14,7 +14,9 @@ use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::{CellRead, CellStore};
 use crate::state::tests::cell_suite::{bytes, cell_in};
-use crate::state::tests::support::{admit_registered, listed, seed_commit_evidence};
+use crate::state::tests::support::{
+    admit_collection, admit_registered, listed, seed_commit_evidence,
+};
 use crate::state::{CollectionId, CollectionRef, StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
@@ -37,7 +39,8 @@ enum Cut {
     /// No collection has a Committed row for attempt 2.
     StagedOnly,
     /// One collection that attempt 2 staged has its Committed row. The index
-    /// selects that collection.
+    /// selects that collection. That row also certifies the Staged rows of
+    /// the other collections of the attempt.
     Evidence(usize),
     /// The promote of attempt 2 completed.
     Promoted,
@@ -184,7 +187,7 @@ async fn run(trace: LateTrace) -> Result<()> {
         let session = scope.handle();
         write(&session, &names, &trace.base).await;
         if let StageResult::Staged(staged) = seal(&session).await? {
-            promote_receipt(&fx, staged).await?;
+            promote_staged(&fx, staged).await?;
         }
     }
 
@@ -253,6 +256,53 @@ async fn run(trace: LateTrace) -> Result<()> {
         ensure!(fx.cells.unsettled_marker_of(id).await.is_none());
         ensure!(fx.cells.provisional_coordinates(id).await == trace.residue(collection));
     }
+    Ok(())
+}
+
+/// A second seal without a reset is a defect. It abandons the first stage
+/// and stores `Abandoned`, so the first stage never commits and admission
+/// restores the base.
+#[tokio::test(start_paused = true)]
+async fn second_seal_abandons_the_event() -> Result<()> {
+    let fx = Fixture::with_collections(&COLLECTIONS[..1])?;
+    let names = [StateName::try_new(COLLECTIONS[0])?];
+    let id = CollectionId::new(
+        fx.state_key.clone(),
+        StateType::Application,
+        names[0].clone(),
+    );
+    let store = fx.cell_store();
+    let cell = (0, 0);
+
+    let base = fx.session(message(1).0);
+    write(&base.handle(), &names, &BTreeMap::from([(cell, 1)])).await;
+    let StageResult::Staged(staged) = seal(&base.handle()).await? else {
+        bail!("the base event must stage");
+    };
+    promote_staged(&fx, staged).await?;
+
+    let scope = fx.session(message(2).0);
+    let session = scope.handle();
+    write(&session, &names, &BTreeMap::from([(cell, 7)])).await;
+    session.seal().await;
+    ensure!(
+        matches!(seal(&session).await?, StageResult::Abandoned),
+        "the second seal must store an abandoned stage result"
+    );
+
+    let collection = CollectionRef::new(id.clone(), None);
+    ensure!(
+        admit_collection(&store, &fx.dedup, &collection).await?,
+        "admission must finish"
+    );
+    let committed = CellRead::<Values>::read(&store, &id, cell_in(0, 0).as_ref())
+        .await?
+        .0
+        .into_inner();
+    ensure!(
+        committed == Some(bytes(1)),
+        "the first stage committed {committed:?}"
+    );
     Ok(())
 }
 

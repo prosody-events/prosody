@@ -281,7 +281,7 @@ async fn legacy_deregistration(value: u8) -> Result<()> {
 
 /// A rejected stage and a promote that shutdown stops remove the admission
 /// proof. A complete promote keeps it.
-async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
+async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::registry::CollectionDef;
     use crate::state::session::StageResult;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
@@ -290,6 +290,7 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
 
+    let outcome = mode % 3;
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     let checks = cold_marker_checks()?;
@@ -333,7 +334,7 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
                 .seed(StateType::Application, name, &value_cell(), Some(&[value]))
                 .await;
         }
-        let rejected = mode.is_multiple_of(3);
+        let rejected = outcome == 0;
         if rejected {
             cell.set_poison(Some(Poison::WriteProvisional(
                 names[0].clone(),
@@ -349,12 +350,12 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
             let StageResult::Staged(staged) = stage else {
                 return Ok(false);
             };
-            ensure!(staged.promote(&alert, || mode % 3 == 1).await == (mode % 3 == 2));
+            ensure!(staged.promote(&alert, || outcome == 1).await == (outcome == 2));
         }
         cell.set_poison(None);
         ensure!(
-            checks.contains(&key.key).await? == (mode % 3 == 2),
-            "a failed settle retained its admission proof"
+            checks.contains(&key.key).await? == (outcome == 2),
+            "a stage result that did not promote kept its admission proof"
         );
         ensure!(
             manager
@@ -372,9 +373,9 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
 }
 
 #[test]
-fn prop_settle_preserves_admission_proof() {
+fn prop_only_a_complete_promote_keeps_admission_proof() {
     fn property(mode: u8, value: u8) -> Result<bool> {
-        TEST_RUNTIME.block_on(run_settle_proof(mode, value))
+        TEST_RUNTIME.block_on(run_admission_proof(mode, value))
     }
     QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<bool>);
 }

@@ -9,8 +9,9 @@ use crate::timers::UncommittedTimer;
 
 /// Runs a fallible handler through the shared settlement boundary.
 /// Each invocation produces one result and one apply hook.
-/// Successful final results stage cells, promote, record dedup, then commit the
-/// source. Bypassed results commit the source without state writes.
+/// The leaf stages each successful attempt. A successful final result promotes
+/// that stage, records dedup, then commits the source. A bypassed result
+/// restores the stage and commits the source without dedup.
 /// Permanent errors record dedup best-effort; transient errors commit without
 /// it. Terminal errors abort the source.
 /// [`RetryHandler`](crate::consumer::middleware::retry::RetryHandler) uses the
@@ -39,7 +40,7 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         // Invoke the inner FallibleHandler EXACTLY ONCE, then hand its single
-        // result to the shared durability sequence. `settle` fires EXACTLY
+        // result to the shared settle boundary. `settle` fires EXACTLY
         // ONE apply hook, so the per-invocation invariant holds.
         let (inner_message, uncommitted_offset) = message.into_inner();
         let result =

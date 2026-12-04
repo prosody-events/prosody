@@ -8,8 +8,9 @@
 //! The seal at the end of each successful attempt closes the gate and stages
 //! each `ReadCommitted` collection under a stage id of that attempt.
 //! `ReadUncommitted` collections write resolved values during the seal. The
-//! session holds the stage result until the settle boundary promotes it
-//! before it records dedup evidence and commits the source.
+//! session holds the stage result until settle takes it. Settle promotes a
+//! successful stage, then records dedup evidence and commits the source.
+//! Settle restores every other stage first.
 //!
 //! `EventSession` bundles the writable session with sealed lifecycle and marker
 //! interfaces. Downstream code cannot implement those interfaces. Retry resets
@@ -87,8 +88,8 @@ impl TerminationWatch {
         self.is_shutdown() || *self.cancel.borrow()
     }
 
-    /// `true` once the partition is `Cancelling` or later. The stage and its
-    /// restore stop only on this signal, never on the event's cancel flag.
+    /// `true` once the partition is `Cancelling` or later.
+    #[must_use]
     pub(crate) fn is_shutdown(&self) -> bool {
         *self.shutdown.borrow() >= ShutdownPhase::Cancelling
     }
@@ -173,8 +174,7 @@ where
     registry: Arc<CollectionDefRegistry>,
     state_key: StateKey,
     event: EventRef,
-    /// The stage result of the current attempt. The seal fills it; reset,
-    /// settle, and abandon take it. See [`StageResult`] for the invariant.
+    /// The stage result of the current attempt. See [`StageResult`].
     stage: SyncMutex<Option<StageResult<B::Cell, B::Checks>>>,
     dedup_ttl: CompactDuration,
     checks: B::Checks,

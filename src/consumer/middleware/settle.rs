@@ -4,8 +4,10 @@
 //! retry. The boundary closes the session gate after the middleware stack
 //! returns, and takes that stage result. A successful final result promotes
 //! the stage, records the message dedup id, and commits the source. Every
-//! other result restores the stage before the source commits. The blanket
-//! `EventHandler` implementation and `RetryHandler` use this same boundary.
+//! other non-terminal result restores the stage before the source commits. A
+//! terminal result abandons the source and leaves the stage to admission. The
+//! blanket `EventHandler` implementation and `RetryHandler` use this same
+//! boundary.
 //!
 //! A rejected stage records no dedup id. The source commits only after state
 //! resolution.
@@ -29,12 +31,12 @@ use crate::state::session::{LifecycleAccess, OpPermit, StageResult};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
-const RECORD: Step<'static> = Step {
+const RECORD_REQUIRED: Step<'static> = Step {
     action: "record the message ID for deduplication",
     key: None,
     collection: None,
     on_rejection: "The store rejected the record. The event cannot finish until the store accepts \
-                   it, so Prosody retries every second.",
+                   it, so Prosody retries every second. Find why the store rejects this write.",
 };
 
 /// The dedup record of a permanent failure. A rejection skips it.
@@ -214,7 +216,7 @@ pub(crate) async fn settle<T, C, G>(
     let record = match (
         T::settlement(result.as_ref()),
         category,
-        lifecycle.take_stage(),
+        lifecycle.take_stage(&permit),
     ) {
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => staged
@@ -252,10 +254,7 @@ pub(crate) async fn settle<T, C, G>(
         let write = || lifecycle.record_marker(marker, MarkerWrite(()));
         match record {
             Record::Required => {
-                if retry_until_done(&alert, shutdown, RECORD, write)
-                    .await
-                    .is_none()
-                {
+                if !retry_until_done(&alert, shutdown, RECORD_REQUIRED, write).await {
                     // Admission completes any residue after source redelivery.
                     abandon_closed(handler, context, guard, result, &lifecycle, permit).await;
                     return;
@@ -318,7 +317,7 @@ async fn abandon_closed<'a, T, C, G>(
     C: EventContext<Payload = T::Payload>,
     G: Uncommitted + Send,
 {
-    if let Some(stage) = lifecycle.take_stage() {
+    if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }
     guard.abort().await;

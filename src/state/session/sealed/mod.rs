@@ -5,11 +5,11 @@ use crate::error::RetryAlert;
 use crate::state::StateKey;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
-use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::FrozenStage;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
+use crate::state::{StateName, StateType};
 use std::future::Future;
 use std::sync::Arc;
 use tracing::warn;
@@ -39,15 +39,15 @@ impl MessageMarker {
     }
 }
 
-/// One collection's staged cells and frozen marker, retained for promote.
-/// Only `ReadCommitted` collections enter this receipt. A clear-only
-/// collection has no cell writes. The durable marker stores
-/// coordinates. This receipt retains values so promote needs no cell
+/// One collection's staged cells and frozen marker, retained for promote or
+/// restore. Only `ReadCommitted` collections enter the stage result. A
+/// clear-only collection has no cell writes. The durable marker stores
+/// coordinates. The stage result retains values so promote needs no cell
 /// reload.
-// `Vec`, not `SmallVec`, deliberately: the receipt is held across the
-// settle boundary's awaits, so inline entries bloat every such future past
-// clippy's `large_futures` bound. The `with_capacity` folds at the build
-// sites already bound the allocation.
+// `Vec`, not `SmallVec`: four inline entries make `Staged` 408 bytes, and
+// clippy's `large_enum_variant` then fires on `StageResult`. A boxed variant
+// would allocate once per staged event, as the `Vec` does. The fold at the
+// build site sizes the `Vec` once.
 pub struct StagedCollection {
     pub(super) collection: CollectionRef,
     pub(super) stage: FrozenStage,
@@ -88,12 +88,13 @@ pub struct Rejection<S: CellStore> {
     pub(super) store: S,
     pub(super) registry: Arc<CollectionDefRegistry>,
     pub(super) key: StateKey,
-    pub(super) touched: TouchedCollectionNames,
+    pub(super) touched: Arc<[(StateType, StateName)]>,
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
     /// Restores the committed state of each collection that the stage
-    /// touched. Returns `false` when shutdown stopped the restore.
+    /// touched. Returns `false` when the restore is incomplete. Admission
+    /// then resolves the residue.
     pub(crate) async fn restore(
         self,
         alert: &RetryAlert,
@@ -104,17 +105,19 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
             Self::Staged(staged) => {
                 let complete =
                     abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
-                staged.unmark().await;
+                unmark(&staged.checks, &staged.key).await;
                 complete
             }
             Self::Rejected(rejection) => {
-                let Rejection {
-                    store,
-                    registry,
-                    key,
-                    touched,
-                } = &rejection;
-                abort_stages(store, registry, key, touched, alert, shutdown).await
+                abort_stages(
+                    &rejection.store,
+                    &rejection.registry,
+                    &rejection.key,
+                    &rejection.touched,
+                    alert,
+                    &shutdown,
+                )
+                .await
             }
             Self::Abandoned => false,
         }
@@ -125,7 +128,7 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
     /// key. A failed stage removed the proof already.
     pub(crate) async fn abandon(self) {
         if let Self::Staged(staged) = self {
-            staged.unmark().await;
+            unmark(&staged.checks, &staged.key).await;
         }
     }
 }
@@ -143,21 +146,26 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
         if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
             return true;
         }
-        self.unmark().await;
+        unmark(&self.checks, &self.key).await;
         false
     }
+}
 
-    /// Removes the admission proof of the key.
-    async fn unmark(&self) {
-        if let Err(error) = self.checks.unmark(&self.key).await {
-            warn!(%error, key = %self.key, "cannot remove admission proof");
-        }
+/// Removes the admission proof of the key. A failed removal still disables
+/// the proof, so this function only logs.
+pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
+    if let Err(error) = checks.unmark(key).await {
+        warn!(
+            %error,
+            key = %key,
+            "Prosody cannot remove the admission proof of the key. Admission still runs before \
+             the next event for the key."
+        );
     }
 }
 
 /// Framework-only lifecycle over a per-event session: the attempt seal, the
-/// settle boundary's promote and record moves, and the attempt and teardown
-/// verbs.
+/// stage-result take, the marker record, and the attempt and teardown verbs.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -173,23 +181,23 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// framework plumbing, never a handler surface.
     fn gate(&self) -> &SessionGate;
 
-    /// Closes the session's gate — one acquire, phase `Closed`, permit
-    /// returned — tagging the wait warnings with this session's event and
-    /// key. See [`SessionGate::close`].
+    /// Closes the session's gate with one acquire and returns the permit. The
+    /// gate phase becomes `Closed`. The wait warnings name this session's
+    /// event and key. See [`SessionGate::close`].
     fn close_gate(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
 
     /// Ends a successful attempt. Closes the gate and stages the attempt's
     /// buffered changes under a new stage id, then stores the
     /// [`StageResult`] for [`Self::take_stage`]. `ReadCommitted` collections
     /// stage provisional cells. `ReadUncommitted` collections write resolved
-    /// values. Transient failures repeat until shutdown. A successful stage
+    /// values. Transient and terminal failures repeat until shutdown. A successful stage
     /// drains the dirty buffer. A failed stage leaves the buffer whole, so a
     /// repeat stages the same changes.
     fn seal(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// Takes the stage result of the current attempt and leaves the slot
-    /// empty.
-    fn take_stage(&self) -> Option<StageResult<Self::Cell, Self::Checks>>;
+    /// empty. The permit proves that the caller holds the gate.
+    fn take_stage(&self, permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, Self::Checks>>;
 
     /// Records the message dedup id with an idempotent upsert.
     /// The boundary retries failures before it commits the source.

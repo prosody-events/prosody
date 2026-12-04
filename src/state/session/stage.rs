@@ -1,11 +1,10 @@
 //! Staging, abort, and resolution of a session's collections.
 
 use super::SessionInner;
-use super::sealed::{Rejection, Staged, StagedCollection};
+use super::sealed::{Staged, StagedCollection, unmark};
 use crate::error::RetryAlert;
 use crate::state::CommitDecision;
 use crate::state::access::StateAccessError;
-use crate::state::backend::AdmissionChecks;
 use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::dirty::{CellSnapshot, ClearedSections, DirtyVal, ResolvedCells};
@@ -26,7 +25,6 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use std::iter::from_fn;
 use std::sync::Arc;
 use tokio::task::coop::cooperative;
-use tracing::warn;
 use uuid::Uuid;
 
 /// What a rejected rollback costs.
@@ -75,7 +73,7 @@ fn stage_chunks<I: Iterator<Item = (CellKey, Option<Bytes>)>>(
 }
 
 /// Stages one collection's touched cells and returns the frozen
-/// [`StagedCollection`] record that the receipt promotes or rolls back.
+/// [`StagedCollection`] record that the stage result promotes or restores.
 /// Returns `None` when there is nothing to stage, and for a `ReadUncommitted`
 /// collection, which writes resolved values at stage time.
 /// A `Cleared` cell in a cleared section is dropped on both arms. The clear's
@@ -211,6 +209,25 @@ pub(super) async fn write_direct<S: CellStore, P: PublicationStore>(
     Ok(true)
 }
 
+/// The sorted `ReadCommitted` collections that this attempt's dirty buffer
+/// touched. The stage evidence lists them, and a rejected stage restores
+/// them. A failed stage leaves the buffer whole, so the list stays valid
+/// across repeats.
+pub(super) fn committed_touched<B: StateBackend, L>(
+    session: &SessionInner<B, L>,
+) -> Arc<[(StateType, StateName)]> {
+    let SessionInner {
+        overlay,
+        registry,
+        state_key,
+        ..
+    } = session;
+    let mut names = overlay.dirty().touched_collections(&state_key.key);
+    names.retain(|(kind, name)| registry.commit_mode_for(*kind, name) == CommitMode::ReadCommitted);
+    names.sort_unstable();
+    Arc::from(&names[..])
+}
+
 /// Stages one attempt's buffered changes under `stage`.
 ///
 /// Every collection stages concurrently. Each stage call returns before this
@@ -222,32 +239,24 @@ pub(super) async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     stage: StageId,
     dedup: Option<Uuid>,
+    touched: &Arc<[(StateType, StateName)]>,
 ) -> Result<Option<Staged<B::Cell, B::Checks>>, StateAccessError> {
     let SessionInner {
         overlay,
-        registry,
         state_key,
         dedup_ttl,
         checks,
         ..
     } = session;
-    let touched = overlay.dirty().touched(&state_key.key);
-    let mut marker_touched = Vec::with_capacity(touched.len());
-    for ((state_type, name), ..) in &touched {
-        if registry.commit_mode_for(*state_type, name) == CommitMode::ReadCommitted {
-            marker_touched.push((*state_type, name.clone()));
-        }
-    }
-    marker_touched.sort_unstable();
-    marker_touched.dedup();
     let evidence = EventEvidence {
         stage,
-        touched: marker_touched.into(),
+        touched: Arc::clone(touched),
         evidence_ttl: *dedup_ttl,
         dedup,
     };
-    let capacity = touched.len();
-    let collections = stream::iter(touched)
+    let collections = overlay.dirty().touched(&state_key.key);
+    let capacity = collections.len();
+    let collections = stream::iter(collections)
         .map(|((state_type, name), cleared, cells)| {
             let id = CollectionId::new(state_key.clone(), state_type, name);
             cooperative(stage_collection(session, id, cleared, cells, &evidence))
@@ -269,10 +278,7 @@ pub(super) async fn stage_event<B: StateBackend, L>(
     let collections = match collections {
         Ok(collections) => collections,
         Err(error) => {
-            if let Err(unmark_error) = checks.unmark(&state_key.key).await {
-                warn!(error = %unmark_error, key = %state_key.key,
-                    "cannot remove admission proof after stage failure");
-            }
+            unmark(checks, &state_key.key).await;
             return Err(error);
         }
     };
@@ -285,26 +291,6 @@ pub(super) async fn stage_event<B: StateBackend, L>(
     }))
 }
 
-/// The `ReadCommitted` collections that a rejected stage touched. A failed
-/// stage leaves the dirty buffer whole, so the buffer still names them.
-pub(super) fn rejection<B: StateBackend, L>(session: &SessionInner<B, L>) -> Rejection<B::Cell> {
-    let SessionInner {
-        overlay,
-        registry,
-        state_key,
-        ..
-    } = session;
-    let mut touched = overlay.dirty().touched_collections(&state_key.key);
-    touched
-        .retain(|(kind, name)| registry.commit_mode_for(*kind, name) == CommitMode::ReadCommitted);
-    Rejection {
-        store: overlay.lower().clone(),
-        registry: Arc::clone(registry),
-        key: state_key.clone(),
-        touched,
-    }
-}
-
 /// Restores stage residue after every concurrent stage call has returned.
 /// Returns `false` when shutdown stopped a rollback.
 pub(super) async fn abort_stages<S: CellStore>(
@@ -313,12 +299,11 @@ pub(super) async fn abort_stages<S: CellStore>(
     key: &StateKey,
     touched: &[(StateType, StateName)],
     alert: &RetryAlert,
-    shutdown: impl Fn() -> bool + Sync,
+    shutdown: &(impl Fn() -> bool + Sync),
 ) -> bool {
     stream::iter(0..touched.len())
         .map(|index| {
             let (kind, name) = &touched[index];
-            let shutdown = &shutdown;
             cooperative(async move {
                 let collection = CollectionRef::new(
                     CollectionId::new(key.clone(), *kind, name.clone()),
@@ -369,7 +354,8 @@ pub(super) async fn resolve_collections<S: CellStore>(
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: "The store rejected the changes. The event cannot finish until \
-                                   the store accepts them, so Prosody retries every second.",
+                                   the store accepts them, so Prosody retries every second. Find \
+                                   why the store rejects this write.",
                 };
                 retry_until_done(alert, shutdown, step, || {
                     store.commit_provisional(
@@ -379,7 +365,6 @@ pub(super) async fn resolve_collections<S: CellStore>(
                     )
                 })
                 .await
-                .is_some()
             })
         })
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)

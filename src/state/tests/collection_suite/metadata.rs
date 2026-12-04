@@ -1,7 +1,6 @@
 //! Deque metadata and index window invariants.
 
 use super::*;
-use crate::test_util::TEST_RUNTIME;
 
 /// Durable meta-frame golden (Deque): after real pushes `commit()`, the raw
 /// bounds cell sits at its frozen address — `Meta` section, *empty*
@@ -39,14 +38,7 @@ pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
         StateType::Application,
         StateName::try_new("dq")?,
     );
-    let Some(bytes) = TEST_RUNTIME
-        .block_on(async {
-            CellRead::<Values>::read(&store, &id, meta_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-    else {
+    let Some(bytes) = committed_bytes(&store, &id, meta_cell().as_ref())? else {
         bail!("bounds cell missing at the frozen address");
     };
     assert_eq!(
@@ -74,7 +66,6 @@ pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
 #[test]
 pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     use crate::state::descriptor::deque::{entry_cell_for, meta_cell};
-    use bytes::Bytes;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -111,14 +102,7 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     })?;
 
     let store = MemoryCellStore::new(cells.clone());
-    let Some(bytes) = TEST_RUNTIME
-        .block_on(async {
-            CellRead::<Values>::read(&store, id, meta_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-    else {
+    let Some(bytes) = committed_bytes(&store, id, meta_cell().as_ref())? else {
         bail!("bounds cell missing after the committed clear-then-push");
     };
     assert_eq!(
@@ -132,25 +116,13 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     // the leak the API can never surface.
     let stale = entry_cell_for(&I64KeyCodec::encode(&1));
     assert_eq!(
-        TEST_RUNTIME
-            .block_on(async {
-                CellRead::<Values>::read(&store, id, stale.as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner(),
+        committed_bytes(&store, id, stale.as_ref())?,
         None,
         "the committed clear must physically erase the out-of-window row"
     );
     let reused = entry_cell_for(&I64KeyCodec::encode(&0));
     assert_eq!(
-        TEST_RUNTIME
-            .block_on(async {
-                CellRead::<Values>::read(&store, id, reused.as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner(),
+        committed_bytes(&store, id, reused.as_ref())?,
         Some(Bytes::from(serde_json::to_vec(&Value::from(9_u8))?)),
         "the reused index holds exactly the post-clear push"
     );
@@ -166,7 +138,6 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
 #[test]
 pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
     use crate::state::descriptor::deque::{DequeStateError, MetaDecodeError, meta_cell};
-    use bytes::Bytes;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -225,7 +196,6 @@ pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
 #[test]
 pub(super) fn deque_push_on_an_over_wide_window_succeeds() -> Result<()> {
     use crate::state::descriptor::deque::meta_cell;
-    use bytes::Bytes;
 
     /// Seeds `[i64::MIN, 0)`, runs one `push_back` under `cap`, commits, and
     /// asserts the committed bounds are exactly `(want_head, want_tail)`.
@@ -267,14 +237,7 @@ pub(super) fn deque_push_on_an_over_wide_window_succeeds() -> Result<()> {
             Ok::<_, color_eyre::Report>(())
         })?;
 
-        let Some(bounds) = TEST_RUNTIME
-            .block_on(async {
-                CellRead::<Values>::read(&store, id, meta_cell().as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner()
-        else {
+        let Some(bounds) = committed_bytes(&store, id, meta_cell().as_ref())? else {
             bail!("bounds cell missing after the over-wide push");
         };
         let head = i64::from_be_bytes(bounds[0..8].try_into()?);

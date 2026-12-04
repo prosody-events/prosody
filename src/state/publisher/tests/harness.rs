@@ -205,7 +205,11 @@ impl Harness {
                 sleep(STOP_AFTER).await;
                 stop.send_replace(ShutdownPhase::Cancelling);
             });
-            match session.take_stage() {
+            let stage = {
+                let permit = session.close_gate().await;
+                session.take_stage(&permit)
+            };
+            match stage {
                 Some(StageResult::Clean) => Ok(false),
                 Some(StageResult::Staged(staged)) => {
                     let promoted = staged.promote(&RetryAlert::default(), || false).await;

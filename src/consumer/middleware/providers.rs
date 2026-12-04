@@ -40,21 +40,18 @@ use crate::timers::Trigger;
 
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler, end_attempt};
 
-/// The chain terminator [`into_provider`] mints around the user's leaf
-/// handler. It stages keyed state at the end of each successful call, before
-/// the result leaves the attempt. Its crate-internal settlement
-/// classification is final on both sides — the leaf's result is the event's
-/// own outcome, by definition. Minting it here (instead of a blanket
-/// classification over all handlers) keeps the classification an explicit,
-/// per-wrapper obligation inside the framework while leaving public leaf
-/// handlers untouched.
+/// The chain terminator that [`into_provider`] mints around the user's
+/// handler. It stages keyed state at the end of each successful call. Its
+/// settlement classification is final on both sides, because the leaf result
+/// is the event's own outcome. Each framework wrapper then classifies its own
+/// results explicitly.
 ///
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
 #[derive(Clone, Debug)]
 pub struct LeafHandler<H>(H);
 
 impl<H> LeafHandler<H> {
-    /// Wraps the user's leaf handler; called only by
+    /// Wraps the user's leaf handler. The only production caller is
     /// [`into_provider`](super::HandlerMiddleware::into_provider).
     pub(crate) fn new(handler: H) -> Self {
         Self(handler)

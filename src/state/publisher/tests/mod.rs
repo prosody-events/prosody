@@ -223,7 +223,7 @@ async fn run_writes(
     let upserts = harness.publications.upserts();
     let outcomes = match racer {
         Some(racer) => {
-            let (one, two) = tokio::join!(harness.write(first, n), harness.write(racer, n + 1));
+            let (one, two) = join!(harness.write(first, n), harness.write(racer, n + 1));
             vec![(first, one?), (racer, two?)]
         }
         None => vec![(first, harness.write(first, n).await?)],
@@ -238,8 +238,8 @@ async fn run_writes(
             write.seeded && published(write.collection) && !model.latched.contains(&route);
         if let (true, Some(category)) = (needs_upsert, failure) {
             // The route is not durable, so no cell can be durable. A routing
-            // failure is never Permanent, so settle retries the event. The
-            // seal repeats the failure until the harness stops it.
+            // failure is never Permanent. The seal repeats the failure until
+            // the harness stops it.
             let expected = match category {
                 _ if !write.commit => ErrorCategory::Terminal,
                 ErrorCategory::Terminal => ErrorCategory::Terminal,

@@ -30,7 +30,7 @@ use crate::timers::test_support::setup_timer_manager;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
-use script::{After, Expect, Fault, Script};
+use script::{After, Expect, Fault, Kind, Script};
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
 use tokio::sync::watch;
@@ -237,12 +237,12 @@ async fn run(script: Script) -> Result<()> {
 
     let id = Uuid::new_v4();
     let event = match script.kind {
-        2 => EventRef::Timer(TimerEventRef::new(
+        Kind::Message | Kind::Excise => EventRef::Message { dedup_id: id },
+        Kind::Timer => EventRef::Timer(TimerEventRef::new(
             TimerType::Application,
             CompactDateTime::from(1000_u32),
             0,
         )),
-        _ => EventRef::Message { dedup_id: id },
     };
     let (_cancel, cancel) = watch::channel(false);
     let (stop, stopped) = watch::channel(ShutdownPhase::default());
@@ -273,10 +273,13 @@ async fn run(script: Script) -> Result<()> {
         committed != matches!(expect, Expect::Abort),
         "the source committed {committed}, expected {expect:?}"
     );
+    let session = scope.handle();
+    let permit = session.close_gate().await;
     ensure!(
-        scope.handle().take_stage().is_none(),
+        session.take_stage(&permit).is_none(),
         "a stage result survived the event"
     );
+    drop(permit);
 
     cell.set_poison(None);
     if !committed {
@@ -327,36 +330,35 @@ async fn seed_base(raw: &MemoryCellStore, key: &StateKey) -> Result<Vec<Collecti
 
 /// Dispatches one event of `kind` through `handler`. Returns whether the
 /// source committed.
-async fn dispatch<C>(handler: &RetryHandler<AfterLeaf>, context: C, kind: u8) -> Result<bool>
+async fn dispatch<C>(handler: &RetryHandler<AfterLeaf>, context: C, kind: Kind) -> Result<bool>
 where
     C: EventContext<Payload = Value>,
 {
-    if kind == 2 {
-        let (timer, committed, aborted) = RecordingTimer::new(create_test_trigger());
-        EventHandler::on_timer(handler, context, timer, DemandType::Normal).await;
-        let committed = committed.load(Ordering::SeqCst);
-        ensure!(committed + aborted.load(Ordering::SeqCst) == 1);
-        return Ok(committed == 1);
+    match kind {
+        Kind::Message => {
+            let tracker = make_offset_tracker();
+            let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
+            EventHandler::on_message(handler, context, message, DemandType::Normal).await;
+            Ok(tracker.shutdown().await == Some(0))
+        }
+        Kind::Excise => {
+            let tracker = make_offset_tracker();
+            let message = create_test_message_from(ConsumerMessageValue {
+                payload: (),
+                ..Default::default()
+            })?
+            .into_uncommitted(tracker.take(0).await?);
+            EventHandler::on_excise(handler, context, message, DemandType::Normal).await;
+            Ok(tracker.shutdown().await == Some(0))
+        }
+        Kind::Timer => {
+            let (timer, committed, aborted) = RecordingTimer::new(create_test_trigger());
+            EventHandler::on_timer(handler, context, timer, DemandType::Normal).await;
+            let committed = committed.load(Ordering::SeqCst);
+            ensure!(committed + aborted.load(Ordering::SeqCst) == 1);
+            Ok(committed == 1)
+        }
     }
-    let tracker = make_offset_tracker();
-    let offset = tracker.take(0).await?;
-    if kind == 1 {
-        let message = create_test_message_from(ConsumerMessageValue {
-            payload: (),
-            ..Default::default()
-        })?;
-        EventHandler::on_excise(
-            handler,
-            context,
-            message.into_uncommitted(offset),
-            DemandType::Normal,
-        )
-        .await;
-    } else {
-        let message = create_test_message()?.into_uncommitted(offset);
-        EventHandler::on_message(handler, context, message, DemandType::Normal).await;
-    }
-    Ok(tracker.shutdown().await == Some(0))
 }
 
 /// Settle abandons a final success that has no stage result, because the

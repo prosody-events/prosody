@@ -74,17 +74,7 @@ where
                 .await
                 .map_err(|e| eyre!("marker: {e}"))?;
         }
-        if !resolve_event(
-            session,
-            stage,
-            ev.outcome,
-            &cells,
-            &dedup,
-            &registry,
-            &collection_ref,
-        )
-        .await?
-        {
+        if !resolve_event(session, stage, ev.outcome, &cells, &dedup, &collection_ref).await? {
             return Ok(false);
         }
         model = if commit_mode == CommitMode::ReadUncommitted || ev.outcome.commits() {

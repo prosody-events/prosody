@@ -1,7 +1,7 @@
 //! A failed stage keeps the dirty buffer whole, so the seal's repeat stages
 //! the same changes.
 
-use super::{Fixture, message, promote_receipt, seal};
+use super::{Fixture, message, promote_staged, seal};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::error::ErrorCategory;
 use crate::state::cell::Values;
@@ -51,7 +51,7 @@ async fn failed_stage_repeats_with_the_buffer_whole() -> Result<()> {
         bail!("the repeated stage must stage from the intact buffer");
     };
     fx.dedup.insert(dedup_id).await?;
-    promote_receipt(&fx, staged).await?;
+    promote_staged(&fx, staged).await?;
     for (name, expected) in [(&cart, b"c1"), (&wishlist, b"w1")] {
         let id = CollectionId::new(fx.state_key.clone(), StateType::Application, name.clone());
         assert_eq!(

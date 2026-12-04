@@ -178,14 +178,14 @@ impl<P: CassandraProjection> CellRead<P> for CassandraStore {
         batch
             .read(|coordinate| {
                 let row = take_row(&mut rows, coordinate);
-                let key = CellRef {
-                    section,
-                    coordinate,
-                };
                 async move {
                     let (raw, ttl) = match row {
                         Some(row) => decode_point::<P>(row).map_err(ResolveCellError::Store)?,
                         None => (Cell::Resolved(Committed::new(None)), None),
+                    };
+                    let key = CellRef {
+                        section,
+                        coordinate,
                     };
                     Ok((
                         lookup.resolve(key, raw).await?,

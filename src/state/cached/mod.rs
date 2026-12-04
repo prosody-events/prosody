@@ -204,7 +204,7 @@ async fn publish_written<T>(
     let expiry = expiry_at(stamped_at, collection.ttl());
     // Project each touched cell and publish atomically, streaming the batch
     // input straight into `put_batch` (no intermediate collect): a multi-cell
-    // update is never torn, and the whole settle is one blocking thread-hop
+    // update is never torn, and the whole publish is one blocking thread-hop
     // instead of N.
     let projected = cells
         .iter()

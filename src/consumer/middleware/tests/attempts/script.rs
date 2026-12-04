@@ -13,6 +13,17 @@ const CATEGORIES: [ErrorCategory; 3] = [
     ErrorCategory::Terminal,
 ];
 
+/// The event kinds, in generator order.
+const KINDS: [Kind; 3] = [Kind::Message, Kind::Excise, Kind::Timer];
+
+/// The kind of the scripted event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Message,
+    Excise,
+    Timer,
+}
+
 /// What the layer above the leaf does with a leaf success.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum After {
@@ -39,7 +50,8 @@ const SUCCESS: Step = Step {
 pub(super) enum Fault {
     /// Rejects this many stage writes.
     Stage(ErrorCategory, u32),
-    /// Rejects this many promote writes.
+    /// Rejects this many promote writes. Every category repeats until the
+    /// fault disarms.
     Promote(ErrorCategory, u32),
 }
 
@@ -47,8 +59,7 @@ pub(super) enum Fault {
 /// shutdown.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
-    /// 0 is a message, 1 an excise, and 2 a timer.
-    pub(super) kind: u8,
+    pub(super) kind: Kind,
     steps: Vec<Step>,
     pub(super) fault: Option<Fault>,
     pub(super) stop: Option<usize>,
@@ -57,8 +68,8 @@ pub(super) struct Script {
 /// The settled outcome of one event.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Expect {
-    /// The source commits with this committed attempt number, and the dedup
-    /// id is recorded when `dedup` is set.
+    /// The source commits with the attempt number whose cells committed, or
+    /// 0 for the base state. The dedup id is recorded when `dedup` is set.
     Commit { value: u8, dedup: bool },
     /// The source aborts. Admission leaves the base state.
     Abort,
@@ -85,7 +96,7 @@ impl Arbitrary for Script {
         };
         let stop = (u8::arbitrary(g) % 4 == 0).then(|| 1 + usize::arbitrary(g) % steps.len());
         Self {
-            kind: u8::arbitrary(g) % 3,
+            kind: KINDS[usize::arbitrary(g) % KINDS.len()],
             steps,
             fault,
             stop,
@@ -129,7 +140,7 @@ impl Script {
             Some(Fault::Stage(ErrorCategory::Permanent, count)) => count,
             _ => 0,
         };
-        let records = self.kind != 2;
+        let records = self.kind != Kind::Timer;
         for attempt in 1..=self.steps.len() + 1 {
             let step = self.step(attempt);
             let rejected = step.leaf.is_none() && rejections > 0;

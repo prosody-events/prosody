@@ -156,7 +156,8 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// Repairs the key's durable state before its first dispatch.
     ///
     /// An interrupted event leaves a Staged row and provisional cells in each
-    /// collection that its last stage touched. Admission reads the marker rows
+    /// collection that one of its stages touched and that no promote or
+    /// restore resolved. Admission reads the marker rows
     /// of every discovered collection and decides each Staged row. A Committed
     /// row with the same stage id certifies a version 2 row. The old commit
     /// point certifies a version 1 row.

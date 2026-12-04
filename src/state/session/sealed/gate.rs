@@ -62,8 +62,8 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 ///
 /// A mutator that races a live stream (`join!`, or a handler that mutates
 /// its own collection between stream items) waits at most one chunk fetch
-/// and resolve, never a whole materialization. Settle's closure acquire
-/// queues FIFO the same way.
+/// and resolve, never a whole materialization. A close queues FIFO the same
+/// way.
 ///
 /// **The gate also closes the session lifecycle**: the seal at the end of
 /// a successful attempt acquires it via [`close`](Self::close), marks the
@@ -201,9 +201,8 @@ impl SessionGate {
 pub struct OpPermit<'a>(MutexGuard<'a, SessionPhase>);
 
 impl OpPermit<'_> {
-    /// Whether the settle boundary has closed the session — consulted by
-    /// the session's `rollback`, whose infallible contract answers a closed
-    /// session with `NoOp` instead of an error.
+    /// Whether the seal or settle closed the session. Write admission reads
+    /// it.
     pub(crate) fn is_closed(&self) -> bool {
         matches!(*self.0, SessionPhase::Closed)
     }

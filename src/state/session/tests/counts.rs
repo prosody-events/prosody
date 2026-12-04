@@ -7,7 +7,7 @@
 //! abort, so a reversed pairing diverges.
 
 use super::stage::{StageOp, apply_stage_ops, cell_in, replay_dirty, touched_cells};
-use super::{Fixture, message, promote_receipt, seal};
+use super::{Fixture, message, promote_staged, seal};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
@@ -372,7 +372,7 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
         bail!("the seeding event must stage");
     };
     fx.dedup.insert(dedup).await?;
-    promote_receipt(&fx, staged).await?;
+    promote_staged(&fx, staged).await?;
 
     // Overwrite both, then abort: each cell rolls back to its own base.
     let (event, _dedup) = message(2);

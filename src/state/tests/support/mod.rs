@@ -288,7 +288,7 @@ where
         ready(())
     }
 
-    fn take_stage(&self) -> Option<StageResult<Self::Cell, ()>> {
+    fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
         // Stateless: every attempt is clean, so settle records and commits.
         Some(StageResult::Clean)
     }
@@ -390,8 +390,9 @@ pub(crate) async fn seal_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
     session.seal().await;
+    let permit = session.close_gate().await;
     session
-        .take_stage()
+        .take_stage(&permit)
         .ok_or_else(|| eyre!("the seal stored no stage result"))
 }
 

@@ -1,11 +1,17 @@
-//! Permanent rejections restore state before the source commits.
+//! A rejected stage restores state before the source commits. A rejected
+//! promote repeats until it succeeds or shutdown stops it.
 
 use super::*;
 use tokio::join;
 use tokio::runtime::Builder;
 use tokio::time::sleep;
 
-/// Rejects proof removal so the stage error must retain its classification.
+/// The paused time after which mode 3 stops a promote that never heals. It
+/// exceeds three retry delays, so modes 1 and 2 finish before it.
+const STOP_AFTER: Duration = Duration::from_secs(10);
+
+/// Fails every proof removal. A failed removal must not change the settled
+/// outcome.
 #[derive(Clone)]
 struct RejectedUnmark;
 
@@ -56,9 +62,6 @@ async fn check_outcome(
     }
     Ok(())
 }
-
-/// The paused time after which mode 3 stops a promote that never heals.
-const STOP_AFTER: Duration = Duration::from_secs(10);
 
 /// A rejected stage restores its collections, commits the source, and records
 /// no dedup id. A rejected promote repeats until the store accepts it, then

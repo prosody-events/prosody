@@ -243,20 +243,13 @@ impl<T> RetryHandler<T> {
                     {
                         return (Resolution::Abort(error), current);
                     }
-                    // Attempt boundary, verb-then-hook ordering: clone the
-                    // stale view, run `next_attempt` (which restores this
-                    // attempt's stage, discards its dirty overlay, and bumps
-                    // the epoch under the gate, then returns the re-pinned N+1
-                    // view), THEN fire the
-                    // intermediate `after_abort` with the now-EXPIRED clone.
-                    // The expired clone is pinned at attempt N while the epoch
-                    // is now N+1, so it is state-dead by construction: a
-                    // mid-loop `commit()` of the failed attempt's overlay from
-                    // that hook errors `Terminated` rather than landing. Per
-                    // the per-invocation apply-hook contract this attempt was
-                    // non-final, so `after_abort` is the matching hook (message
-                    // cancellation is treated as transient — we retry either
-                    // way).
+                    // Clone the stale view. `next_attempt` then restores the
+                    // stage, discards the dirty overlay, bumps the epoch, and
+                    // returns the view of attempt N+1. The hook gets the
+                    // expired clone, so a `commit()` from it fails
+                    // `Terminated`. This attempt was not final, so
+                    // `after_abort` is the matching hook. Message cancellation
+                    // counts as transient.
                     let expired = current.clone();
                     current = current.next_attempt().await;
                     apply_abort(expired, error).await;

@@ -1,6 +1,6 @@
 //! Process-shared in-memory cells and committed reader projections.
 
-use crate::state::cell::{Cell, Committed, Projection, ProvisionalCell, resolve_for_reader};
+use crate::state::cell::{Cell, Committed, Projection, ProvisionalCell, resolve_outside};
 use crate::state::cell_key::{CellKey, CellRef, Direction, Scan, Section};
 #[cfg(test)]
 use crate::state::marker::EventMarker;
@@ -167,10 +167,7 @@ impl MemoryCells {
         cell: CellRef<'_>,
     ) -> Option<Bytes> {
         let evidence = self.reader_evidence(collection).await;
-        if !evidence.survives(cell) {
-            return None;
-        }
-        resolve_for_reader(
+        resolve_outside(
             cell,
             &self.read_committed_cell(collection, cell).await,
             &evidence,
@@ -192,11 +189,8 @@ impl MemoryCells {
                         section,
                         coordinate,
                     };
-                    if !evidence.survives(key) {
-                        return Ok(None);
-                    }
                     let stored = self.read_committed_cell(collection, key).await;
-                    Ok(resolve_for_reader(key, &stored, evidence)
+                    Ok(resolve_outside(key, &stored, evidence)
                         .cloned()
                         .map(P::from_value))
                 })
@@ -212,9 +206,8 @@ impl MemoryCells {
         try_stream! {
             let evidence = self.reader_evidence(collection).await;
             for (cell, stored) in self.snapshot(collection, scan).await {
-                if !evidence.survives(cell.as_ref()) { continue; }
                 if let Some(bytes) =
-                    cooperative(async { resolve_for_reader(cell.as_ref(), &stored, &evidence).cloned() }).await
+                    cooperative(async { resolve_outside(cell.as_ref(), &stored, &evidence).cloned() }).await
                 {
                     yield (cell, bytes);
                 }

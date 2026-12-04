@@ -11,9 +11,7 @@ pub(crate) enum Poison {
     Collection(StateName, ErrorCategory),
     /// Rejects stage writes for one collection with the given error category.
     WriteProvisional(StateName, ErrorCategory),
-    /// Direct-apply path: `write_resolved` fails with the given category for
-    /// one named collection — the establish-then-publish test's lower-write
-    /// fault (a failed lower write must leave the cache untouched).
+    /// Rejects direct writes for one collection with the given error category.
     WriteResolved(StateName, ErrorCategory),
     /// Rejects selected coordinates during projected reads.
     /// The default batch read propagates the first coordinate error and
@@ -54,8 +52,7 @@ impl Poison {
 }
 
 /// A runtime-armable poison slot shared by a [`FailingCellStore`], its
-/// clones, and the trace runner (which arms a settle failure for exactly one
-/// settle and disarms after): `None` delegates cleanly.
+/// clones, and the trace runner: `None` delegates cleanly.
 pub(crate) type PoisonHandle = Arc<parking_lot::Mutex<Option<Poison>>>;
 
 /// Rejects selected stage, promote, direct-write, or read operations.
@@ -124,8 +121,8 @@ pub(crate) enum FailCellError<E>
 where
     E: Error + 'static,
 {
-    /// `mark_resolved` or `write_provisional` touched a poisoned target; the
-    /// category is what the wrapper was asked to inject.
+    /// An armed poison targeted the operation. The category is the one the
+    /// wrapper injects.
     #[error("cell-store poison ({0:?})")]
     Poison(ErrorCategory),
 

@@ -149,10 +149,10 @@ impl FallibleHandler for AttemptAwareHandler {
     async fn shutdown(self) {}
 }
 
-/// Retry over a real session: attempt 1 stages `cart` then fails
+/// Retry over a real session: attempt 1 buffers `cart` then fails
 /// Transient; the `next_attempt` verb's `reset` discards it (and bumps the
-/// epoch); attempt 2 stages `wishlist` and succeeds; `settle` then
-/// certifies only attempt 2's work and records the event's marker
+/// epoch); attempt 2 stages `wishlist` and succeeds; the leaf stages only
+/// attempt 2's work, and `settle` promotes it and records the event's marker
 /// **exactly once** (a retried event yields one marker — the final
 /// attempt's). The committed state must show `wishlist` present and
 /// `cart` **absent**.
@@ -368,9 +368,8 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
 
 /// Final hook reads settled state — nested: an inner retry bumps the epoch
 /// during the outer attempt, leaving the outer's final context pinned
-/// stale; the settle
-/// stamp re-pins it current so `after_commit`'s read still sees the
-/// settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hook`
+/// stale; the settle stamp re-pins it current so `after_commit`'s read still
+/// sees the settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hook`
 /// makes this read `Terminated` (the stale pin no longer matches the
 /// inner-bumped epoch).
 #[tokio::test]

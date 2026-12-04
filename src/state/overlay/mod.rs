@@ -46,7 +46,7 @@ impl<L> Overlay<L> {
 
     /// The lower committed store (the session reads the committed base and
     /// stages through it at the seal; the stage result holds a clone of it for
-    /// promote/rollback).
+    /// promote or restore).
     #[must_use]
     pub fn lower(&self) -> &L {
         &self.lower

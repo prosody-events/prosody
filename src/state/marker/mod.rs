@@ -1,5 +1,6 @@
 //! A collection stores two marker rows. `Staged` lists the residue: the
-//! provisional cells that an attempt staged and that no settle resolved.
+//! provisional cells that an attempt staged and that no promote or restore
+//! resolved.
 //! `Committed` carries positive commit evidence. Only a promote writes
 //! evidence.
 //!
@@ -121,44 +122,39 @@ impl ReaderEvidence {
     /// Whether a reader takes the staged data of the provisional `cell` of
     /// `event`. It does so only when a certified Staged row of the event lists
     /// the cell. A late stage write of an earlier attempt can name the same
-    /// event, but that row does not list it, so the reader projects the
-    /// committed value.
+    /// event, but the certified Staged row does not list it, so the reader
+    /// projects the committed value.
     pub(crate) fn accepts(&self, cell: CellRef<'_>, event: EventRef) -> bool {
-        self.committed(event)
-            && self
-                .state
-                .staged
-                .as_ref()
-                .is_some_and(|marker| marker.lists(cell))
+        self.certified()
+            .is_some_and(|staged| staged.event() == event && staged.lists(cell))
     }
 
-    fn committed(&self, event: EventRef) -> bool {
-        self.state.staged.as_ref().is_some_and(|staged| {
-            staged.event() == event
-                && (self.staged_committed
-                    || self
-                        .state
-                        .committed
-                        .as_ref()
-                        .is_some_and(|marker| marker.certifies(staged)))
+    /// Whether `cell` survives the clears of the certified Staged row.
+    pub(crate) fn survives(&self, cell: CellRef<'_>) -> bool {
+        self.certified().is_none_or(|marker| {
+            marker
+                .clears()
+                .iter()
+                .filter(|clear| clear.section() == cell.section)
+                .all(|clear| {
+                    clear
+                        .survivors()
+                        .binary_search_by(|coordinate| coordinate.as_bytes().cmp(cell.coordinate))
+                        .is_ok()
+                })
         })
     }
 
-    pub(crate) fn survives(&self, cell: CellRef<'_>) -> bool {
-        self.state.staged.as_ref().is_none_or(|marker| {
-            !self.committed(marker.event())
-                || marker
-                    .clears()
-                    .iter()
-                    .filter(|clear| clear.section() == cell.section)
-                    .all(|clear| {
-                        clear
-                            .survivors()
-                            .binary_search_by(|coordinate| {
-                                coordinate.as_bytes().cmp(cell.coordinate)
-                            })
-                            .is_ok()
-                    })
+    /// The Staged row, when a sibling or the collection's own Committed row
+    /// certifies it.
+    fn certified(&self) -> Option<&EventMarker> {
+        self.state.staged.as_ref().filter(|staged| {
+            self.staged_committed
+                || self
+                    .state
+                    .committed
+                    .as_ref()
+                    .is_some_and(|marker| marker.certifies(staged))
         })
     }
 }
@@ -384,7 +380,7 @@ impl EventMarker {
     }
 }
 
-/// Fields shared by all collection stages of one event.
+/// Fields shared by all collection stages of one attempt.
 /// Committed evidence uses the finite dedup TTL, regardless of collection TTLs.
 /// Interrupted settlement leaves the source uncommitted, so redelivery runs
 /// admission. The dedup TTL bounds that redelivery window.

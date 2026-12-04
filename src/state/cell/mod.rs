@@ -235,6 +235,16 @@ pub(crate) fn resolve_for_reader<'a, P: Projection>(
     }
 }
 
+/// Resolves one read from outside the owner. A cell outside the survivors of
+/// a certified clear reads as absent.
+pub(crate) fn resolve_outside<'a, P: Projection>(
+    key: CellRef<'_>,
+    cell: &'a Cell<P>,
+    evidence: &ReaderEvidence,
+) -> Option<&'a P::Payload> {
+    resolve_for_reader(key, cell, evidence).filter(|_| evidence.survives(key))
+}
+
 /// A staged-but-unresolved cell: the event's outcome (`data`), the committed
 /// value it superseded (`prev`), and the owning event.
 #[derive(Clone, Debug, PartialEq, Eq)]

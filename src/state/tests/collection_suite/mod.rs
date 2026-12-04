@@ -39,6 +39,7 @@ use crate::error::RetryAlert;
 use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
+use crate::state::cell_key::CellRef;
 use crate::state::collection::StateSession;
 use crate::state::descriptor::map::{entry_cell_for, keyset_cell};
 use crate::state::descriptor::{
@@ -58,8 +59,10 @@ use crate::state::{
     CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
     StateName, StateType,
 };
+use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
-use color_eyre::eyre::{Result, bail, eyre};
+use bytes::Bytes;
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::{Stream, StreamExt, TryStreamExt};
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
@@ -195,9 +198,12 @@ async fn resolve_event(
     outcome: Outcome,
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
-    _registry: &Arc<CollectionDefRegistry>,
     collection_ref: &CollectionRef,
 ) -> Result<bool> {
+    ensure!(
+        !matches!(stage, StageResult::Rejected(_) | StageResult::Abandoned),
+        "the seal failed on a healthy store"
+    );
     match outcome {
         Outcome::Commit => {
             if let StageResult::Staged(staged) = stage
@@ -214,7 +220,7 @@ async fn resolve_event(
             }
         }
         Outcome::CrashCommitted | Outcome::CrashAborted => {
-            // Dropping the receipt (and session) IS the crash: the durable
+            // Dropping the stage result (and session) IS the crash: the durable
             // staged cells and the dedup store survive; the in-memory record
             // dies.
             if matches!(outcome, Outcome::CrashCommitted) && matches!(stage, StageResult::Staged(_))
@@ -293,6 +299,16 @@ async fn assert_keyset_present(
         StateName::try_new("mp")?,
     );
     Ok(cells.stored_coordinates(&id).await.contains(&keyset_cell()))
+}
+
+/// Reads the committed bytes of one cell on the shared test runtime.
+fn committed_bytes(
+    store: &MemoryCellStore,
+    id: &CollectionId,
+    cell: CellRef<'_>,
+) -> Result<Option<Bytes>> {
+    let (committed, _) = TEST_RUNTIME.block_on(CellRead::<Values>::read(store, id, cell))?;
+    Ok(committed.into_inner())
 }
 
 /// Asserts a deque handle equals the model: `len`, `is_empty`, both stream

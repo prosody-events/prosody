@@ -79,22 +79,22 @@ where
 }
 
 /// Repeats `operation` until it succeeds or shutdown stops it. A permanent
-/// rejection waits one retry delay and repeats. Returns `None` at shutdown.
+/// rejection waits one retry delay and repeats. Returns `false` at shutdown.
 pub(crate) async fn retry_until_done<R, E, Fut>(
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool,
     step: Step<'_>,
     mut operation: impl FnMut() -> Fut,
-) -> Option<R>
+) -> bool
 where
     Fut: Future<Output = Result<R, E>>,
     E: ClassifyError + Error,
 {
     loop {
         match retry_step(alert, &shutdown, step, &mut operation).await {
-            StepOutcome::Done(value) => return Some(value),
+            StepOutcome::Done(_) => return true,
             StepOutcome::Skip => sleep(DURABILITY_RETRY_DELAY).await,
-            StepOutcome::Abandon => return None,
+            StepOutcome::Abandon => return false,
         }
     }
 }

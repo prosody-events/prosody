@@ -1,7 +1,6 @@
 //! Tracked keyset limits, repair, and removal.
 
 use super::*;
-use crate::test_util::TEST_RUNTIME;
 
 /// On a **TTL'd** map every set rewrites the keyset with its current contents
 /// (not `Overflowed`): two committed sets under the limit leave the exact
@@ -41,14 +40,7 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        TEST_RUNTIME
-            .block_on(async {
-                CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner()
-            .map(|b| b.to_vec()),
+        committed_bytes(&store, id, keyset_cell().as_ref())?.map(|b| b.to_vec()),
         Some(tracked_frame(&[1, 2])),
         "a TTL'd map keeps a Tracked keyset, never collapses to Overflowed"
     );
@@ -68,14 +60,7 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        TEST_RUNTIME
-            .block_on(async {
-                CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner()
-            .map(|b| b.to_vec()),
+        committed_bytes(&store, id, keyset_cell().as_ref())?.map(|b| b.to_vec()),
         Some(tracked_frame(&[1, 2])),
         "re-setting a tracked key on a TTL'd map keeps the Tracked frame, never Overflowed"
     );
@@ -86,8 +71,6 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
 /// errors) and is healed by the next set (which writes `Overflowed`).
 #[test]
 pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
-    use bytes::Bytes;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -139,14 +122,7 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
         stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = TEST_RUNTIME
-        .block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-    else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the healing set must have written a keyset cell");
     };
     assert_eq!(
@@ -165,8 +141,6 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
 /// directions of the same `is_oversized` boundary.
 #[test]
 pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<()> {
-    use bytes::Bytes;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -221,14 +195,7 @@ pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<
         stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = TEST_RUNTIME
-        .block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-    else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the set must have written a keyset cell");
     };
     assert_eq!(
@@ -268,14 +235,7 @@ pub(super) fn map_keyset_byte_ceiling_overflows() -> Result<()> {
         stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = TEST_RUNTIME
-        .block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-    else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the sets must have written a keyset cell");
     };
     assert_eq!(

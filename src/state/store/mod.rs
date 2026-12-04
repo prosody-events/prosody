@@ -180,10 +180,10 @@ pub trait CellStore: CellRead<Values> + CellRead<Presence> {
     /// [`ProvisionalStage`] guarantees that the marker lists every write.
     /// Split stages send the full marker with every chunk, so admission can
     /// find every provisional coordinate.
-    /// The seal freezes the payload once per collection. A later attempt of
-    /// the same event replaces the Staged row with its own stage id.
+    /// The seal freezes the payload once per collection.
     ///
-    /// This verb overwrites any Staged row. Admission resolves prior residue
+    /// This verb overwrites any Staged row, including one of an earlier
+    /// attempt of the same event. Admission resolves prior residue
     /// before dispatch. A clears-only stage supplies a payload with empty
     /// `staged()` and non-empty `clears()`, and it still writes Staged.
     ///

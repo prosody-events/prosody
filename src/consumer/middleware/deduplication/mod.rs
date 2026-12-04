@@ -12,11 +12,11 @@
 //! `build_common_middleware`), just outside `cancellation`. It is a
 //! **stateless duplicate filter**: a dedup hit short-circuits before the
 //! inner runs. The marker it checks is the boundary-readable message
-//! identity (`message_marker()` — the session `EventRef`'s dedup id, or the
-//! deferred-reload override), and the marker **write** belongs to the
-//! `settle` durability boundary, strictly after the promote — filter and
-//! record read the same accessor, so they cannot disagree, and the commit
-//! marker can never precede the durable state it certifies. Deduplication is
+//! identity: the session `EventRef`'s dedup id, or the deferred-reload
+//! override (`message_marker()`). The marker **write** belongs to the
+//! `settle` boundary, after settle resolves the stage. The filter and the
+//! record read the same accessor, so they cannot disagree. The commit marker
+//! can never precede the durable state it certifies. Deduplication is
 //! mandatory; there is no disabled variant.
 //!
 //! # Apply hooks
@@ -357,8 +357,9 @@ where
         // correct. `Store(_)` is classified Transient (see `ClassifyError`
         // below), so the outer retry layer redrives the whole stack and the
         // inner sees a fresh invocation. (The marker is never written here;
-        // the `settle` boundary records it after the promote.) Apply hooks
-        // are best-effort by design — see `FallibleHandler::after_commit`.
+        // the `settle` boundary records it after settle resolves the stage.)
+        // Apply hooks are best-effort by design — see
+        // `FallibleHandler::after_commit`.
         match result {
             Ok(Some(output)) => self.inner.after_commit(context, Ok(output)).await,
             Ok(None) | Err(DeduplicationError::Store(_)) => {}

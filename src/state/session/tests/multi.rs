@@ -2,7 +2,7 @@
 //! an independent model.
 
 use super::stage::{StageOp, cell_in};
-use super::{Fixture, Session, message, promote_receipt, seal};
+use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 enum MultiOutcome {
     /// Seal and promote.
     Commit,
-    /// Stage then roll back — the committed projection is unchanged.
+    /// Seal and drop the stage. Admission resolves it.
     Abort,
     /// Seal, reset, then re-apply on the next attempt and commit — the
     /// retry stages over the base that the reset restored.
@@ -220,21 +220,11 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                     let stage = seal(&session).await?;
                     fx.dedup.insert(dedup).await?;
                     if let StageResult::Staged(staged) = stage {
-                        promote_receipt(&fx, staged).await?;
+                        promote_staged(&fx, staged).await?;
                     }
                     commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }
-                MultiOutcome::Abort => {
-                    if let StageResult::Staged(staged) = seal(&session).await? {
-                        drop(staged);
-                        admit_collection(
-                            &fx.cell_store(),
-                            &fx.dedup,
-                            &CollectionRef::new(fx.value_id(), None),
-                        )
-                        .await?;
-                    }
-                }
+                MultiOutcome::Abort => drop(seal(&session).await?),
                 MultiOutcome::Retry => {
                     session.seal().await;
                     session.reset(RepinProof::for_test()).await;
@@ -243,7 +233,7 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                     let stage = seal(&next).await?;
                     fx.dedup.insert(dedup).await?;
                     if let StageResult::Staged(staged) = stage {
-                        promote_receipt(&fx, staged).await?;
+                        promote_staged(&fx, staged).await?;
                     }
                     commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }

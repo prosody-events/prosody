@@ -53,9 +53,9 @@
 //! # Usage
 //!
 //! Compose middleware with [`HandlerMiddleware::layer`] — each call adds a new
-//! **outermost** layer — and terminate the chain with
-//! [`HandlerMiddleware::into_provider`], which terminates the chain with the
-//! handler as the **innermost** component. Retry belongs outermost, since it
+//! **outermost** layer — and finish with
+//! [`HandlerMiddleware::into_provider`], which places the handler as the
+//! **innermost** component. Retry belongs outermost, since it
 //! re-drives the whole stack:
 //!
 //! ```rust,no_run

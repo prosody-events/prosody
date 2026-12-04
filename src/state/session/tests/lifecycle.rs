@@ -1,7 +1,7 @@
 //! The value lifecycle property: session operations across successive
 //! events match an independent value model.
 
-use super::{Fixture, Session, TestStore, message, promote_receipt, seal};
+use super::{Fixture, Session, TestStore, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
@@ -294,9 +294,11 @@ async fn checked_seal(
     if let Some(reason) = stage_matches_model(fx, event, &stage, buffered).await {
         bail!("{reason}");
     }
-    if session.take_stage().is_some() {
+    let permit = session.close_gate().await;
+    if session.take_stage(&permit).is_some() {
         bail!("the slot kept a stage result after the take");
     }
+    drop(permit);
     Ok(stage)
 }
 
@@ -351,7 +353,7 @@ async fn run(trace: Trace) -> Result<()> {
                     // one is settlement-module-private).
                     fx.dedup.insert(dedup_id).await?;
                     if let StageResult::Staged(staged) = stage {
-                        promote_receipt(&fx, staged).await?;
+                        promote_staged(&fx, staged).await?;
                     }
                     // Commit advances the model (last-writer-wins).
                     model = ev_model.scratch;

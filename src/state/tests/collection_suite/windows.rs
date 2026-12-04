@@ -13,8 +13,6 @@ pub(super) async fn seed_deque_window<S: CellStore>(
     head: i64,
     cells: &[Option<u8>],
 ) -> Result<()> {
-    use bytes::Bytes;
-
     let tail = head + cells.len() as i64;
     store
         .write_resolved(

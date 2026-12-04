@@ -2,9 +2,9 @@
 
 use super::KeyedStateSession;
 use super::sealed::{
-    MarkerIdentity, MessageMarker, OpPermit, SessionGate, StageResult, StateLifecycle,
+    MarkerIdentity, MessageMarker, OpPermit, Rejection, SessionGate, StageResult, StateLifecycle,
 };
-use super::stage::{rejection, stage_event};
+use super::stage::{committed_touched, stage_event};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
@@ -12,6 +12,7 @@ use crate::state::access::StateAccessError;
 use crate::state::marker::StageId;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 
@@ -45,10 +46,11 @@ where
     }
 
     async fn seal(&self) {
-        let _permit = self.close_gate().await;
+        let permit = self.close_gate().await;
         let inner = &*self.inner;
-        if let Some(earlier) = self.take_stage() {
+        if let Some(earlier) = self.take_stage(&permit) {
             error!(
+                event = ?inner.event,
                 key = %inner.state_key.key,
                 "Prosody tried to end one attempt two times. This is a defect. Prosody abandons \
                  the event, and admission resolves its staged changes before the next event for \
@@ -61,6 +63,7 @@ where
 
         let stage = StageId::new();
         let dedup = self.message_marker().map(MessageMarker::into_uuid);
+        let touched = committed_touched(inner);
         let step = Step {
             action: "stage the changes of the event",
             key: None,
@@ -72,19 +75,24 @@ where
             &RetryAlert::default(),
             || inner.termination.is_shutdown(),
             step,
-            || stage_event(inner, stage, dedup),
+            || stage_event(inner, stage, dedup, &touched),
         )
         .await;
         let result = match outcome {
             StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
             StepOutcome::Done(None) => StageResult::Clean,
-            StepOutcome::Skip => StageResult::Rejected(rejection(inner)),
+            StepOutcome::Skip => StageResult::Rejected(Rejection {
+                store: inner.overlay.lower().clone(),
+                registry: Arc::clone(&inner.registry),
+                key: inner.state_key.clone(),
+                touched,
+            }),
             StepOutcome::Abandon => StageResult::Abandoned,
         };
         *inner.stage.lock() = Some(result);
     }
 
-    fn take_stage(&self) -> Option<StageResult<B::Cell, B::Checks>> {
+    fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<B::Cell, B::Checks>> {
         self.inner.stage.lock().take()
     }
 
@@ -101,16 +109,12 @@ where
     }
 
     fn discard_dirty(&self) {
-        // Sync and ungated (Drop paths cannot await). Every caller either holds
-        // the gate — seal, settle, and unwind under the closed-gate permit, or
-        // `reset` under its reopen permit, which waits out any in-flight
-        // session op before clearing — or is the ungated
-        // `EventStateScope::Drop` teardown, whose already-admitted-op residual
-        // is documented on that type. A clone detached past its attempt does
-        // not survive into the next attempt: `reset` bumps the epoch under the
-        // same hold (see `AttemptEpoch`), so the stale write errors
-        // `Terminated`. Keep session ops inside the owning handler future all
-        // the same.
+        // Sync and ungated, because Drop paths cannot await. Reset calls it
+        // under its reopen permit. Settle, `abandon_closed`, and the panic
+        // unwind call it under the closed permit. The ungated caller is the
+        // `Drop` of `EventStateScope`. A clone that outlives its attempt cannot
+        // write into the next attempt: `reset` bumps the epoch under the same
+        // hold, so the stale write fails `Terminated`.
         self.inner
             .overlay
             .dirty()
@@ -127,8 +131,8 @@ where
         // under the old epoch, and survive into attempt N+1. Holding the gate
         // here also waits out any in-flight session op (the no-un-polled-op
         // contract still applies), so the discard sees a quiescent dirty range.
-        let _permit = self.inner.gate.open(&proof).await;
-        if let Some(stage) = self.take_stage() {
+        let permit = self.inner.gate.open(&proof).await;
+        if let Some(stage) = self.take_stage(&permit) {
             // An incomplete restore needs no other action: the restore
             // removed the admission proof, so admission resolves the residue.
             stage

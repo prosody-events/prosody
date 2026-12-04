@@ -14,7 +14,7 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, PoisonHandle, value_cell};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
@@ -287,9 +287,8 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
     let dedup = RecordingDedup::new();
     let recorded = dedup.recorded();
     let cells = MemoryCells::new();
-    // Reject the promote of cart twice. The stage and the seeding writes
-    // stay healthy.
-    let store = FailingCellStore::with_handle(MemoryCellStore::new(cells.clone()), Arc::default());
+    let poison = PoisonHandle::default();
+    let store = FailingCellStore::with_handle(MemoryCellStore::new(cells.clone()), poison.clone());
     let state_key = StateKey::new(Uuid::from_u128(0xF2), Arc::from("user-1"));
     let cart_id = CollectionId::new(state_key.clone(), StateType::Application, cart.clone());
     let wishlist_id =
@@ -335,6 +334,8 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
         )
         .await;
     let context = MockEventContext::new().with_session(session);
+    // Reject the promote of cart twice. The stage and the seeding writes
+    // stay healthy.
     store.set_poison(Some(Poison::Limited(
         Box::new(Poison::Collection(cart.clone(), ErrorCategory::Permanent)),
         2,
@@ -346,6 +347,7 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
     end_attempt(&context).await;
     settle(&handler, context, guard, Ok(0)).await;
 
+    assert!(poison.lock().is_none(), "both promote rejections fired");
     assert_eq!(committed.load(Ordering::SeqCst), 1, "the event committed");
     assert_eq!(aborted.load(Ordering::SeqCst), 0);
     assert_eq!(

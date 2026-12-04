@@ -328,15 +328,17 @@ fn assert_arm(
     Ok(())
 }
 
-/// Unstaged arms — no aborted-overlay residue and the apply-hook
-/// contract, over final Permanent, final Transient,
-/// `Bypassed`, and the direct `abandon` (Terminal). Each fires its hook
-/// after the boundary discards the uncommitted overlay, so the hook sees
-/// `pending == None` (base, residue gone) and `floor == "floor"`
-/// (commit-now floor survived); a hook mutation is fenced `SessionClosed`
-/// and `rollback()` is a `NoOp`; and `pending` is not durable while `floor`
-/// is. Falsify by deleting the `discard_dirty` line in `settle` or in
-/// `abandon_closed`: `pending` then reads the buffered `"pending"`.
+/// Arms that settle without a promote — no aborted-overlay residue and the
+/// apply-hook contract, over final Permanent, final Transient, and the
+/// direct `abandon` (Terminal). The bypassed arm stages first, so it covers
+/// the restore of a staged result. Each fires its hook after the boundary
+/// discards the uncommitted overlay, so the hook sees `pending == None`
+/// (base, residue gone) and `floor == "floor"` (commit-now floor survived);
+/// a hook mutation is fenced `SessionClosed` and `rollback()` is a `NoOp`;
+/// and `pending` is not durable while `floor` is. Falsify the final
+/// Permanent, final Transient, and terminal arms by deleting the
+/// `discard_dirty` line in `settle` or in `abandon_closed`: `pending` then
+/// reads the buffered `"pending"`.
 #[tokio::test]
 async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
     // Final Permanent, final Transient, and Bypassed all commit the guard;
@@ -382,9 +384,9 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     use crate::timers::duration::CompactDuration;
     use tokio::sync::watch;
 
-    type SkipStore = FailingCellStore<MemoryCellStore>;
-    type SkipBackend = MemoryBackend<RecordingDedup, SkipStore>;
-    type SkipSession = KeyedStateSession<SkipBackend, MemoryLoader<Value>>;
+    type RejectingStore = FailingCellStore<MemoryCellStore>;
+    type RejectingBackend = MemoryBackend<RecordingDedup, RejectingStore>;
+    type RejectingSession = KeyedStateSession<RejectingBackend, MemoryLoader<Value>>;
 
     let mut registry = CollectionDefRegistry::default();
     registry.register(&value_state::<JsonCodec>(FLOOR), CollectionDef::new(None))?;
@@ -400,7 +402,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     );
     let (_s, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let (_c, cancel_rx) = watch::channel(false);
-    let session: SkipSession = KeyedStateSession::new(SessionParts {
+    let session: RejectingSession = KeyedStateSession::new(SessionParts {
         cell: cell_store,
         dirty: Arc::new(DirtyStore::new()),
         dedup,
@@ -420,7 +422,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
         .with_timer_tracking();
 
     // FLOOR: durable commit-now floor. PENDING: buffered, to be discarded.
-    let floor: ValueHandle<SkipSession, JsonCodec> = context
+    let floor: ValueHandle<RejectingSession, JsonCodec> = context
         .state(Registered::new(value_state::<JsonCodec>(FLOOR)))
         .map_err(|e| eyre!("bind floor: {e}"))?;
     floor.set(json!("floor")).await?;

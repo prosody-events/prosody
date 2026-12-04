@@ -106,8 +106,8 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     use crate::timers::duration::CompactDuration;
     use tokio::sync::watch;
 
-    type SkipStore = FailingCellStore<MemoryCellStore>;
-    type SkipBackend = MemoryBackend<RecordingDedup, SkipStore>;
+    type RejectingStore = FailingCellStore<MemoryCellStore>;
+    type RejectingBackend = MemoryBackend<RecordingDedup, RejectingStore>;
 
     let mut registry = CollectionDefRegistry::default();
     registry.register(&cart(), CollectionDef::new(None))?;
@@ -121,7 +121,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     );
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let session: KeyedStateSession<SkipBackend, MemoryLoader<serde_json::Value>> =
+    let session: KeyedStateSession<RejectingBackend, MemoryLoader<serde_json::Value>> =
         KeyedStateSession::new(SessionParts {
             cell: cell_store,
             dirty: Arc::new(DirtyStore::new()),

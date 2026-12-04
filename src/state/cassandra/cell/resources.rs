@@ -4,7 +4,7 @@ use super::{
     Arc, CassandraCellResources, CassandraCellStoreError, CassandraSession, CellKey, CellQueries,
     CollectionId, Scan, Section, Stream, TryStreamExt, distinct, pin_mut, try_stream,
 };
-use crate::state::cell::resolve_for_reader;
+use crate::state::cell::resolve_outside;
 use crate::state::cell_key::CellRef;
 use crate::state::marker::ReaderEvidence;
 use crate::state::resolve::sibling_committed;
@@ -56,9 +56,7 @@ impl CassandraCellResources {
             .map(decode_point::<P>)
             .transpose()?
             .map(|(cell, _)| cell);
-        Ok(value
-            .filter(|_| evidence.survives(cell))
-            .and_then(|value| resolve_for_reader(cell, &value, &evidence).cloned()))
+        Ok(value.and_then(|value| resolve_outside(cell, &value, &evidence).cloned()))
     }
 
     /// Reads one section's coordinates and returns answers in input order.
@@ -83,10 +81,7 @@ impl CassandraCellResources {
                     .map(decode_point::<P>)
                     .transpose()
                     .map(|cell| {
-                        cell.filter(|_| evidence.survives(key))
-                            .and_then(|(cell, _)| {
-                                resolve_for_reader(key, &cell, &evidence).cloned()
-                            })
+                        cell.and_then(|(cell, _)| resolve_outside(key, &cell, &evidence).cloned())
                     });
                 ready(answer)
             })
@@ -106,7 +101,7 @@ impl CassandraCellResources {
             pin_mut!(pages);
             let (evidence, mut row) = try_join!(self.reader_evidence(id), pages.try_next())?;
             while let Some((key, cell)) = row {
-                if evidence.survives(key.as_ref()) && let Some(bytes) = resolve_for_reader(key.as_ref(), &cell, &evidence).cloned() {
+                if let Some(bytes) = resolve_outside(key.as_ref(), &cell, &evidence).cloned() {
                     yield (key, bytes);
                 }
                 row = pages.try_next().await?;
