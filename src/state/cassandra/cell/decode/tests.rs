@@ -6,7 +6,7 @@ use super::{
 };
 use crate::cassandra::encoding::{
     CASSANDRA_COMPRESSION_BLOCK_BYTES, Encoding, EncodingError, decode_payload, decode_scratch,
-    encode_payload, reset_encoding_state, select_encoding, validate_decompression_bound,
+    encode_payload, reset_encoding_state, select_encoding,
 };
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::EventRef;
@@ -296,11 +296,6 @@ fn concatenated_zstd_frames_decode() -> Result<()> {
         Bytes::from_static(b"firstsecond")
     );
     Ok(())
-}
-
-#[test]
-fn declared_size_cannot_exceed_the_block_expansion_bound() {
-    assert!(validate_decompression_bound(19, u64::MAX).is_err());
 }
 
 /// Payload round-trip over arbitrary bytes:

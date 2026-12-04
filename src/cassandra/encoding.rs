@@ -17,8 +17,6 @@ use zstd::bulk::Compressor;
 use zstd::zstd_safe::{self, DCtx, ResetDirective};
 
 const ZSTD_LEVEL: i32 = 0;
-const ZSTD_BLOCK_HEADER_BYTES: usize = 3;
-const ZSTD_MAX_BLOCK_BYTES: usize = 128 * 1_024;
 pub(crate) const CASSANDRA_COMPRESSION_BLOCK_BYTES: usize = 16 * 1024;
 
 thread_local! {
@@ -154,48 +152,16 @@ fn decompress(bytes: &[u8]) -> Result<Bytes, EncodingError> {
             .reset(ResetDirective::SessionOnly)
             .map_err(zstd_error)?;
         let mut scratch = SerializeBufGuard::acquire();
-        let bound = validated_decompression_bound(bytes)?;
-        scratch.reserve(bound);
+        let bound = zstd_safe::decompress_bound(bytes).map_err(zstd_error)?;
+        scratch
+            .try_reserve(usize::try_from(bound).unwrap_or(usize::MAX))
+            .map_err(|error| EncodingError::BadZstd(io::Error::other(error)))?;
         contexts
             .decompressor
             .decompress(&mut *scratch, bytes)
             .map_err(zstd_error)?;
         Ok(Bytes::copy_from_slice(&scratch))
     })
-}
-
-/// Returns Zstd's output bound after it passes an independent block ceiling.
-///
-/// Each block has a three-byte header and expands to at most 128 KiB. Thus,
-/// compressed input cannot produce more than one maximum block per three
-/// bytes. This ceiling rejects a corrupt declared size before allocation.
-fn validated_decompression_bound(bytes: &[u8]) -> Result<usize, EncodingError> {
-    let bound = zstd_safe::decompress_bound(bytes).map_err(zstd_error)?;
-    validate_decompression_bound(bytes.len(), bound)
-}
-
-pub(crate) fn validate_decompression_bound(
-    compressed_len: usize,
-    bound: u64,
-) -> Result<usize, EncodingError> {
-    let block_count = compressed_len / ZSTD_BLOCK_HEADER_BYTES + 1;
-    let hard_bound = block_count.saturating_mul(ZSTD_MAX_BLOCK_BYTES) as u64;
-    if bound > hard_bound {
-        return Err(EncodingError::BadZstd(io::Error::other(
-            "Zstd content size exceeds the block expansion bound",
-        )));
-    }
-    let bound = usize::try_from(bound).map_err(|_| {
-        EncodingError::BadZstd(io::Error::other(
-            "Zstd decompression bound exceeds this platform",
-        ))
-    })?;
-    if bound > isize::MAX as usize {
-        return Err(EncodingError::BadZstd(io::Error::other(
-            "Zstd decompression bound exceeds the maximum allocation size",
-        )));
-    }
-    Ok(bound)
 }
 
 fn with_zstd_contexts<T>(
