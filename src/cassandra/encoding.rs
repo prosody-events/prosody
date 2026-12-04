@@ -153,9 +153,10 @@ fn decompress(bytes: &[u8]) -> Result<Bytes, EncodingError> {
             .map_err(zstd_error)?;
         let mut scratch = SerializeBufGuard::acquire();
         let bound = zstd_safe::decompress_bound(bytes).map_err(zstd_error)?;
-        scratch
-            .try_reserve(usize::try_from(bound).unwrap_or(usize::MAX))
-            .map_err(|error| EncodingError::BadZstd(io::Error::other(error)))?;
+        scratch.reserve(
+            usize::try_from(bound)
+                .map_err(|error| EncodingError::BadZstd(io::Error::other(error)))?,
+        );
         contexts
             .decompressor
             .decompress(&mut *scratch, bytes)
