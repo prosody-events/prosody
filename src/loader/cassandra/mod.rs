@@ -12,26 +12,23 @@ use crate::cassandra::{CassandraStore, TABLE_MESSAGE_CACHE, Ttl};
 use crate::cassandra_queries;
 use crate::codec::Codec;
 use crate::consumer::decode::DecodedRecord;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, log_at};
 use educe::Educe;
 use scylla::value::MaybeUnset;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{debug, instrument};
+use tracing::{Level, instrument};
 
 pub(crate) mod row;
 
 #[cfg(test)]
 mod tests;
 
-use row::{MAX_PAYLOAD_BYTES, MessageRow, StoredRow};
+use row::{MessageRow, StoredRow};
 
 cassandra_queries! {
     /// Prepared statements for the message cache table.
-    ///
-    /// Each statement addresses one row. The session's
-    /// monotonic generator stamps every write, and no statement deletes.
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
@@ -50,8 +47,7 @@ cassandra_queries! {
 }
 
 /// The durable tier of [`KafkaLoader`](crate::loader::KafkaLoader): a shared
-/// Cassandra table of cached records, encoded with codec `C`. It is public
-/// because the public `KafkaLoader` alias names it.
+/// Cassandra table of cached records, encoded with codec `C`.
 #[derive(Educe)]
 #[educe(Clone(bound()))]
 pub struct CassandraTier<C> {
@@ -77,24 +73,21 @@ impl<C: Codec> CassandraTier<C> {
         })
     }
 
-    /// Writes one row as it is.
-    ///
-    /// Each column describes the same Kafka record, so an absent column never
-    /// hides the value of a different record. An absent column binds unset, so
-    /// it writes no tombstone.
+    /// Writes the row of `record`. An absent column binds unset.
     async fn write(
         &self,
-        (topic, partition, offset): Coordinates,
-        row: &MessageRow,
-    ) -> Result<(), CassandraStoreError> {
+        record: &DecodedRecord<C::Payload>,
+    ) -> Result<(), CassandraTierError<C::Error>> {
+        let meta = record.meta();
+        let row = MessageRow::encode::<C>(record, self.store.propagator())?;
         self.store
             .session()
             .execute_unpaged(
                 &self.queries.insert,
                 (
-                    topic.as_ref(),
-                    partition,
-                    offset,
+                    meta.topic.as_ref(),
+                    meta.partition,
+                    meta.offset,
                     &row.key,
                     row.timestamp,
                     MaybeUnset::from_option(row.source_system.as_deref()),
@@ -105,12 +98,13 @@ impl<C: Codec> CassandraTier<C> {
                     self.ttl.seconds(),
                 ),
             )
-            .await?;
+            .await
+            .map_err(CassandraStoreError::from)?;
         Ok(())
     }
 
-    /// Reads one row as it is.
-    async fn read(
+    /// Reads the row at `coordinates` as it is.
+    async fn read_row(
         &self,
         (topic, partition, offset): Coordinates,
     ) -> Result<Option<StoredRow>, CassandraStoreError> {
@@ -125,63 +119,76 @@ impl<C: Codec> CassandraTier<C> {
             .into_rows_result()?
             .maybe_first_row::<StoredRow>()?)
     }
-}
 
-impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
-    type Error = CassandraTierError<C::Error>;
-
-    const NAME: &'static str = "cassandra";
-
-    #[instrument(level = "debug", skip(self), err(level = "debug"))]
-    async fn get(
+    /// Reads and decodes the record at `coordinates`.
+    async fn read(
         &self,
         coordinates: Coordinates,
-    ) -> Result<Option<DecodedRecord<C::Payload>>, Self::Error> {
-        let Some(row) = self.read(coordinates).await? else {
+    ) -> Result<Option<DecodedRecord<C::Payload>>, CassandraTierError<C::Error>> {
+        let Some(row) = self.read_row(coordinates).await? else {
             return Ok(None);
         };
         let row = MessageRow::try_from(row)?;
         Ok(Some(row.decode::<C>(coordinates, self.store.propagator())?))
     }
+}
 
-    #[instrument(level = "debug", skip_all, err(level = "debug"))]
-    async fn put(&self, record: &DecodedRecord<C::Payload>) -> Result<bool, Self::Error> {
-        let meta = record.meta();
-        let Some(row) = MessageRow::encode::<C>(record, self.store.propagator())? else {
-            debug!(
+impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
+    #[instrument(level = "debug", skip(self))]
+    async fn get(&self, coordinates: Coordinates) -> Option<DecodedRecord<C::Payload>> {
+        self.read(coordinates).await.unwrap_or_else(|error| {
+            let (topic, partition, offset) = coordinates;
+            log_at!(
+                level(&error),
+                topic = %topic,
+                partition = partition,
+                offset = offset,
+                "Prosody cannot read a cached message: {error:#}. Prosody loads the message \
+                 from Kafka instead."
+            );
+            None
+        })
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn put(&self, record: &DecodedRecord<C::Payload>) {
+        if let Err(error) = self.write(record).await {
+            let meta = record.meta();
+            log_at!(
+                level(&error),
                 topic = %meta.topic,
                 partition = meta.partition,
                 offset = meta.offset,
-                "Prosody does not cache a message whose encoded payload is larger than \
-                 {MAX_PAYLOAD_BYTES} bytes. A load of the message reads Kafka."
+                "Prosody cannot cache a message: {error:#}. A later load of the message reads \
+                 Kafka instead."
             );
-            return Ok(false);
-        };
-        self.write((meta.topic, meta.partition, meta.offset), &row)
-            .await?;
-        Ok(true)
+        }
     }
 }
 
-/// A Cassandra tier operation that failed. It is public because it is the
-/// public tier's [`RecordTier::Error`].
+/// The level of a tier failure log. A terminal failure happens at shutdown,
+/// where it is routine.
+fn level<E>(error: &CassandraTierError<E>) -> Level {
+    match error.classify_error() {
+        ErrorCategory::Terminal => Level::DEBUG,
+        ErrorCategory::Transient | ErrorCategory::Permanent => Level::WARN,
+    }
+}
+
+/// A Cassandra tier operation that failed.
 #[derive(Debug, Error)]
-pub enum CassandraTierError<E> {
+pub(crate) enum CassandraTierError<E> {
     /// The Cassandra statement failed.
     #[error(transparent)]
     Store(#[from] CassandraStoreError),
 
-    /// The payload does not encode.
-    #[error("the payload does not encode: {0:#}")]
-    Encode(#[source] E),
+    /// The payload does not encode or decode with codec `C`.
+    #[error("the payload does not encode or decode: {0:#}")]
+    Codec(#[source] E),
 
     /// The payload does not encode or decode with its cell encoding.
     #[error(transparent)]
     Encoding(#[from] EncodingError),
-
-    /// The cached payload does not decode.
-    #[error("the cached payload does not decode: {0:#}")]
-    Payload(#[source] E),
 
     /// The cached request does not form a valid request.
     #[error("the cached request does not form a valid request")]
@@ -193,7 +200,7 @@ impl<E> ClassifyError for CassandraTierError<E> {
         match self {
             Self::Store(error) => error.classify_error(),
             Self::Encoding(error) => error.classify_error(),
-            Self::Encode(_) | Self::Payload(_) | Self::Request => ErrorCategory::Permanent,
+            Self::Codec(_) | Self::Request => ErrorCategory::Permanent,
         }
     }
 }

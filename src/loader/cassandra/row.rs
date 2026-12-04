@@ -8,38 +8,18 @@ use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
 use crate::loader::cassandra::CassandraTierError;
 use crate::loader::tiered::Coordinates;
-use crate::peer::response::RequestId;
-use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
-use crate::peer::router::PeerId;
-use crate::subsystem::SubsystemName;
+use crate::peer::response::headers::StoredRequest;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
 use std::sync::Arc;
-use uuid::Uuid;
-
-/// The largest encoded payload that the tier writes. Cassandra rejects a
-/// mutation over half its commit log segment, which is 16 MiB by default. This
-/// limit also fits a segment of half the default size, with room for the other
-/// columns.
-pub(crate) const MAX_PAYLOAD_BYTES: usize = 4 << 20;
-
-/// The stored form of a [`RequestHeaders`], as the `result_request` UDT holds
-/// it. Cassandra has no unsigned integer, so `deadline` holds the bits of the
-/// `u64` Unix microseconds. A read validates it into a [`RequestHeaders`].
-#[derive(Clone, Debug, DeserializeValue, PartialEq, SerializeValue)]
-pub(crate) struct StoredRequest {
-    pub(crate) awaited: Vec<String>,
-    pub(crate) id: Uuid,
-    pub(crate) peer: Uuid,
-    pub(crate) deadline: i64,
-}
 
 /// The columns of one row as a read returns them. The encoding is the raw
 /// `i16`, so the conversion to [`MessageRow`] classifies an unknown value as
-/// `Permanent`, not `Terminal`.
+/// `Permanent`, not `Terminal`. A write binds [`MessageRow`], whose
+/// [`Encoding`] has only a serialize impl, so the two directions keep two
+/// shapes.
 pub(crate) type StoredRow = (
     String,
     DateTime<Utc>,
@@ -56,10 +36,6 @@ pub(crate) type StoredRow = (
 /// with the [`Encoding`] in the same column, so a payload always has its
 /// encoding. A `None` payload marks an excise record. A `None` request marks
 /// a record without a request.
-///
-/// The row owns its fields. A write allocates the row once, and a read moves
-/// the [`StoredRow`] columns into it. Only a deferral, a message cell write,
-/// or a Kafka load writes a row.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MessageRow {
     pub(crate) key: String,
@@ -71,19 +47,18 @@ pub(crate) struct MessageRow {
 }
 
 impl MessageRow {
-    /// Encodes `record` with codec `C`, then with the cell encoding. Returns
-    /// `None` when the encoded payload is larger than [`MAX_PAYLOAD_BYTES`].
+    /// Encodes `record` with codec `C`, then with the cell encoding.
     ///
     /// # Errors
     ///
-    /// Returns [`CassandraTierError::Encode`] when the payload does not encode.
+    /// Returns [`CassandraTierError::Codec`] when the payload does not encode.
     pub(crate) fn encode<C: Codec>(
         record: &DecodedRecord<C::Payload>,
         propagator: &TextMapCompositePropagator,
-    ) -> Result<Option<Self>, CassandraTierError<C::Error>> {
+    ) -> Result<Self, CassandraTierError<C::Error>> {
         let value = match record {
             DecodedRecord::Message(value) => value,
-            DecodedRecord::Excise(value) => return Ok(Some(Self::of(value, propagator, None))),
+            DecodedRecord::Excise(value) => return Ok(Self::of(value, propagator, None)),
         };
 
         // The copy returns the pooled buffer to this thread, so the encoder
@@ -91,13 +66,12 @@ impl MessageRow {
         let raw = {
             let mut buffer = SerializeBufGuard::acquire();
             C::with_cached_local(|codec| codec.serialize_ref(&value.payload, &mut buffer))
-                .map_err(CassandraTierError::Encode)?;
+                .map_err(CassandraTierError::Codec)?;
             Bytes::copy_from_slice(&buffer)
         };
         let encoding = select_encoding(raw.len());
         let payload = encode_payload(&raw, encoding)?;
-        Ok((payload.len() <= MAX_PAYLOAD_BYTES)
-            .then(|| Self::of(value, propagator, Some((encoding, payload)))))
+        Ok(Self::of(value, propagator, Some((encoding, payload))))
     }
 
     /// Decodes the row stored at `coordinates` with codec `C`.
@@ -115,7 +89,7 @@ impl MessageRow {
             Some((encoding, bytes)) => {
                 let bytes = decode_payload(&bytes, encoding)?;
                 let payload = C::with_cached_local(|codec| codec.deserialize_bytes(bytes))
-                    .map_err(CassandraTierError::Payload)?;
+                    .map_err(CassandraTierError::Codec)?;
                 DecodedRecord::Message(Arc::new(self.value(coordinates, propagator, payload)?))
             }
             None => DecodedRecord::Excise(Arc::new(self.value(coordinates, propagator, ())?)),
@@ -130,7 +104,10 @@ impl MessageRow {
         payload: P,
     ) -> Result<ConsumerMessageValue<P>, CassandraTierError<E>> {
         Ok(ConsumerMessageValue {
-            request: self.request()?,
+            request: self
+                .request
+                .map(|request| request.to_headers().ok_or(CassandraTierError::Request))
+                .transpose()?,
             parent_context: propagator.extract(&self.span.unwrap_or_default()),
             source_system: self.source_system.as_deref().map(Into::into),
             topic,
@@ -158,49 +135,6 @@ impl MessageRow {
             payload,
             request: value.request.as_ref().map(StoredRequest::from),
             span: (!span.is_empty()).then_some(span),
-        }
-    }
-
-    /// Decodes the request column.
-    fn request<E>(&self) -> Result<Option<RequestHeaders>, CassandraTierError<E>> {
-        let Some(StoredRequest {
-            awaited,
-            id,
-            peer,
-            deadline,
-        }) = &self.request
-        else {
-            return Ok(None);
-        };
-
-        let awaited = awaited
-            .iter()
-            .map(SubsystemName::try_new)
-            .collect::<Result<_, _>>()
-            .map_err(|_| CassandraTierError::Request)?;
-        let request = ResultRequest::new(
-            RequestId::from_bytes(id.into_bytes()),
-            PeerId::from_bytes(peer.into_bytes()),
-            RequestDeadline::from_unix_micros(deadline.cast_unsigned()),
-        );
-        RequestHeaders::new(request, awaited)
-            .map(Some)
-            .ok_or(CassandraTierError::Request)
-    }
-}
-
-impl From<&RequestHeaders> for StoredRequest {
-    fn from(headers: &RequestHeaders) -> Self {
-        let request = headers.request();
-        Self {
-            awaited: headers
-                .awaited()
-                .iter()
-                .map(|name| name.as_str().to_owned())
-                .collect(),
-            id: Uuid::from_bytes(request.id().into_bytes()),
-            peer: Uuid::from_bytes(request.peer().into_bytes()),
-            deadline: request.deadline().unix_micros().cast_signed(),
         }
     }
 }

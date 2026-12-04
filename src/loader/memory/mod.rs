@@ -1,6 +1,4 @@
-//! In-memory [`MessageLoader`] implementation, for tests and the mock-mode
-//! consumer only — wherever a [`MessageLoader`] is needed without touching
-//! Kafka.
+//! In-memory [`MessageLoader`] implementation.
 //!
 //! [`MemoryLoader`] loads messages by exact offset coordinates. It holds only
 //! the records stored through [`MemoryLoader::store_message`] or written

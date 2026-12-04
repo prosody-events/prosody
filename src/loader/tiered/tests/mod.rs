@@ -12,8 +12,8 @@
 //! - a healthy durable tier that holds a record keeps the load away from the
 //!   backstop, and it holds exactly the records the model says it holds.
 //!
-//! The runner is generic over the durable tier. This module runs it on
-//! [`MemoryTier`]; the Cassandra tier's tests run it on Cassandra.
+//! The durable tier is [`MemoryTier`], which runs the Cassandra tier's row
+//! encoding. The Cassandra tier's tests prove that its rows round-trip.
 
 use super::super::load_span;
 use super::{RecordTier, TieredLoader};
@@ -33,12 +33,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::join;
-use tokio::sync::Semaphore;
-use tracing::Span;
 
 pub(crate) mod support;
 
-use support::{ArbRecord, Faulty, MemoryTier, OracleBackstop, RESPONDER, same};
+use support::{ArbRecord, MemoryTier, OracleBackstop, RESPONDER, same, same_stored};
 
 /// The subsystems of the loaders under test. One row serves each of them, and
 /// a loader that answers no subsystem receives no request.
@@ -50,7 +48,7 @@ const MEMORY_CAPACITY: usize = 64;
 
 /// A pool of records at offsets `0..n` and the operations over them.
 #[derive(Clone, Debug)]
-pub(crate) struct Trace {
+struct Trace {
     records: Vec<ArbRecord>,
     ops: Vec<Op>,
 }
@@ -139,24 +137,16 @@ impl Arbitrary for Trace {
     }
 }
 
-/// Runs `trace` against a loader over `tier` and checks it against the
-/// oracle and the model after every operation. `topic` must hold no rows in
-/// `tier`.
-///
-/// # Errors
-///
-/// Returns an error when the tier fails while no fault is injected.
-pub(crate) async fn run_trace<T: RecordTier<Value>>(
-    tier: T,
-    topic: Topic,
-    trace: &Trace,
-) -> Result<bool> {
+/// Runs `trace` against loaders over one [`MemoryTier`] and checks it against
+/// the oracle and the model after every operation.
+async fn run_trace(trace: &Trace) -> Result<bool> {
+    let topic = Topic::from("orders");
     let records: Vec<_> = (0..)
         .zip(&trace.records)
         .map(|(offset, record)| record.decoded(topic, offset))
         .collect();
     let backstop = OracleBackstop::new(records.clone());
-    let tier = Faulty::new(tier);
+    let tier = MemoryTier::new();
     let responders = READERS
         .iter()
         .map(|name| name.map(SubsystemName::try_new).transpose())
@@ -174,8 +164,6 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
             )
         })
         .collect();
-    let responder = SubsystemName::try_new(RESPONDER)?;
-    let permits = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
     let mut durable = vec![false; records.len()];
     let mut memory = vec![vec![false; records.len()]; READERS.len()];
 
@@ -225,14 +213,9 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         tier.read.store(false, Ordering::Relaxed);
         tier.write.store(false, Ordering::Relaxed);
         for ((at, record), offset) in records.iter().enumerate().zip(0..) {
-            let stored = tier.tier.get((topic, 0_i32, offset)).await?;
-            let matches = match stored {
+            let matches = match tier.get((topic, 0_i32, offset)).await {
                 None => !durable[at],
-                Some(stored) => {
-                    let permit = Arc::clone(&permits).acquire_owned().await?;
-                    let stored = stored.into_record(permit, Some(&responder), |_| Span::none());
-                    durable[at] && same(&stored, record, Some(&responder))
-                }
+                Some(stored) => durable[at] && same_stored(stored, record)?,
             };
             if !matches {
                 return Ok(false);
@@ -246,7 +229,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
 #[test]
 fn memory_tier_loads_match_the_oracle() {
     QuickCheck::new().quickcheck(ModelProperty(|trace: Trace| {
-        TEST_RUNTIME.block_on(run_trace(MemoryTier::new(), Topic::from("orders"), &trace))
+        TEST_RUNTIME.block_on(run_trace(&trace))
     }));
 }
 

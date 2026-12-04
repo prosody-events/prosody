@@ -8,9 +8,7 @@
 //! - **[`KafkaLoader`]**: Production loader. It reads a record through a
 //!   memory tier, a Cassandra tier, and then Kafka, which is the source of
 //!   truth.
-//! - **[`MemoryLoader`]**: Test and mock-mode loader that loads messages from
-//!   an unbounded in-memory map, enabling property-based tests without Kafka
-//!   infrastructure
+//! - **[`MemoryLoader`]**: Loads messages from an in-memory map.
 //!
 //! # Architecture
 //!
@@ -20,13 +18,6 @@
 //!
 //! Error types implement [`ClassifyError`] so each caller can apply its retry
 //! policy.
-//!
-//! # Coordinates
-//!
-//! A loader keys a record by its topic, partition, and offset. A recreated
-//! topic reuses these coordinates for other records. Topic recreation already
-//! makes deferred offsets and message cells point at the wrong records, and the
-//! cache tiers do not change that.
 
 use crate::consumer::decode::{DecodedRecord, RecordMeta};
 use crate::consumer::message::ConsumerRecord;
@@ -79,7 +70,7 @@ impl PermitMode {
 ///
 /// This trait abstracts message loading to enable different implementations:
 /// - [`KafkaLoader`] for production (loads through its cache tiers from Kafka)
-/// - [`MemoryLoader`] for tests and mock mode (loads from an in-memory map)
+/// - [`MemoryLoader`] (loads from an in-memory map)
 ///
 /// Deferral and keyed state share this interface.
 pub trait MessageLoader: Send + Sync + Clone {
@@ -120,8 +111,8 @@ pub trait MessageLoader: Send + Sync + Clone {
     /// Writes a record through every cache tier, so that a later load of its
     /// coordinates does not need the source of truth.
     ///
-    /// The write never fails the caller. A tier that rejects or skips the
-    /// write counts it, and a later load then reads the next tier.
+    /// The write never fails the caller. A tier that fails the write logs it,
+    /// and a later load then reads the next tier.
     fn cache_record(&self, record: DecodedRecord<Self::Payload>)
     -> impl Future<Output = ()> + Send;
 }

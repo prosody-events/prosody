@@ -1,5 +1,5 @@
 use super::CassandraTier;
-use super::row::{MAX_PAYLOAD_BYTES, MessageRow, StoredRequest};
+use super::row::MessageRow;
 use crate::Topic;
 use crate::cassandra::encoding::Encoding;
 use crate::cassandra::{TABLE_MESSAGE_CACHE, Ttl};
@@ -7,9 +7,11 @@ use crate::codec::{Codec, JsonCodec};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
 use crate::loader::tiered::RecordTier;
-use crate::loader::tiered::tests::{Trace, run_trace};
+use crate::loader::tiered::tests::support::{ArbRecord, same_stored};
 use crate::peer::response::RequestId;
-use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
+use crate::peer::response::headers::{
+    RequestDeadline, RequestHeaders, ResultRequest, StoredRequest,
+};
 use crate::peer::router::PeerId;
 use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
@@ -21,8 +23,8 @@ use bytes::Bytes;
 use chrono::DateTime;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
-use quickcheck::{Gen, QuickCheck};
-use serde_json::{Value, json};
+use quickcheck::QuickCheck;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,9 +32,6 @@ use uuid::Uuid;
 
 /// A fixed UUID literal for seeded CQL rows.
 const SEED_ID: &str = "00000000-0000-0000-0000-000000000001";
-
-/// Sixty-four symbols, so each generated character carries six bits.
-const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// The row of a fixed record. The table outlives every process that writes
 /// it, so a change to any column value breaks rows already stored.
@@ -81,38 +80,17 @@ fn a_record_row_is_frozen() -> Result<()> {
             ("tracestate".to_owned(), String::new()),
         ])),
     };
-    assert_eq!(row, Some(expected));
+    assert_eq!(row, expected);
     Ok(())
 }
 
-/// A payload whose encoded size exceeds [`MAX_PAYLOAD_BYTES`] has no row, so
-/// the tier never sends a mutation that Cassandra rejects. Zstd cannot shrink
-/// random [`ALPHABET`] text below three quarters of its size.
-#[test]
-fn an_oversize_payload_has_no_row() -> Result<()> {
-    let mut g = Gen::new(64);
-    let text: String = (0..MAX_PAYLOAD_BYTES * 2)
-        .map(|_| char::from(*g.choose(ALPHABET).unwrap_or(&b'a')))
-        .collect();
-    let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
-        payload: Value::String(text),
-        ..ConsumerMessageValue::default()
-    }));
-
-    assert_eq!(
-        MessageRow::encode::<JsonCodec>(&record, &new_propagator())?,
-        None
-    );
-    Ok(())
-}
-
-/// The Cassandra tier satisfies every invariant of the tiered loader trace.
+/// A record that the Cassandra tier writes reads back equal, field for field.
 /// Each case writes under its own topic, so cases never share a row.
 #[test]
-fn cassandra_tier_loads_match_the_oracle() {
+fn a_cassandra_row_round_trips() {
     QuickCheck::new()
         .tests(integration_test_count(25))
-        .quickcheck(ModelProperty(|trace: Trace| {
+        .quickcheck(ModelProperty(|record: ArbRecord| {
             TEST_RUNTIME.block_on(async {
                 let tier = CassandraTier::<JsonCodec>::new(
                     test_cassandra_store().await?.clone(),
@@ -120,7 +98,12 @@ fn cassandra_tier_loads_match_the_oracle() {
                 )
                 .await?;
                 let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
-                run_trace(tier, topic, &trace).await
+                let record = record.decoded(topic, 0);
+                tier.put(&record).await;
+                match tier.get((topic, 0_i32, 0_i64)).await {
+                    Some(stored) => same_stored(stored, &record),
+                    None => Ok(false),
+                }
             })
         }));
 }
@@ -138,7 +121,7 @@ fn a_written_row_carries_the_ttl() -> Result<()> {
             payload: json!({"id": 1_i32}),
             ..ConsumerMessageValue::default()
         }));
-        ensure!(tier.put(&record).await?, "the tier skipped the record");
+        tier.put(&record).await;
 
         let (remaining,) = store
             .session()
@@ -188,10 +171,10 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
             topic,
             ..ConsumerMessageValue::default()
         }));
-        ensure!(tier.put(&record).await?, "the tier skipped the record");
+        tier.put(&record).await;
 
         let (_, _, source_system, payload, request, span) = tier
-            .read((topic, 0_i32, 0_i64))
+            .read_row((topic, 0_i32, 0_i64))
             .await?
             .ok_or_else(|| eyre!("the row is missing"))?;
         ensure!(

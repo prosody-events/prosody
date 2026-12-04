@@ -273,8 +273,6 @@ impl<C: Codec> Backstop for KafkaFetcher<C> {
     type Error = KafkaLoaderError;
     type Payload = C::Payload;
 
-    const NAME: &'static str = "kafka";
-
     /// Sends a load request with its permit to the poll thread, which polls
     /// Kafka, decodes the message, and returns it with the permit.
     #[instrument(skip(self, permit), level = "debug", err(level = "warn"))]

@@ -111,8 +111,7 @@ The Kafka message loader is consumer-wide: it serves both deferred-message
 reloads and keyed-state message resolution. It reads a message from an
 in-memory cache first, then from a Cassandra cache that all consumers of the
 group share, and then from Kafka. A deferral or a message-cell write puts the
-message in both caches. The Cassandra cache does not keep a message whose
-encoded payload is larger than 4 MiB.
+message in both caches.
 
 | Environment Variable               | Description                                                         | Default |
 |------------------------------------|---------------------------------------------------------------------|---------|

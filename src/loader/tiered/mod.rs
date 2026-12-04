@@ -11,8 +11,9 @@
 //! ahead of a load through [`MessageLoader::cache_record`].
 //!
 //! The tiers are caches, never sources of truth. A tier failure only costs a
-//! backstop load, so it never fails a load or a write. The loader's error type
-//! is the backstop's, so the type system enforces this rule.
+//! backstop load, so it never fails a load or a write. A tier reports no error
+//! and the loader's error type is the backstop's, so the type system enforces
+//! this rule.
 //!
 //! The traits and types here are public only because the public
 //! [`KafkaLoader`](super::KafkaLoader) alias names them.
@@ -20,7 +21,7 @@
 use super::{MessageLoader, PermitMode, load_span};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerRecord;
-use crate::error::{ClassifyError, ErrorCategory, log_at};
+use crate::error::ClassifyError;
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
 use crate::{Offset, Partition, Topic};
@@ -31,8 +32,7 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
-use tracing::field::Empty;
-use tracing::{Level, Span, instrument};
+use tracing::instrument;
 
 mod metrics;
 
@@ -47,33 +47,23 @@ pub(crate) type Coordinates = (Topic, Partition, Offset);
 /// The tier traits exist so the property tests run this loader over an
 /// in-memory tier and an oracle backstop. They stay two traits, because only
 /// the backstop owns the permit and the loader's error type.
+///
+/// A tier logs its own failures. A failed read is a miss, and a failed write
+/// leaves the record to a later backstop load.
 pub trait RecordTier<P>: Clone + Send + Sync + 'static {
-    /// The tier's name in spans, logs, and metrics.
-    const NAME: &'static str;
-
-    /// Error type for tier operations.
-    type Error: StdError + ClassifyError + Send + Sync + 'static;
-
-    /// Reads the record at `coordinates`. `Ok(None)` is a miss.
+    /// Reads the record at `coordinates`. `None` is a miss.
     fn get(
         &self,
         coordinates: Coordinates,
-    ) -> impl Future<Output = Result<Option<DecodedRecord<P>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Option<DecodedRecord<P>>> + Send;
 
-    /// Writes `record`. Returns `false` when the tier skips a record that it
-    /// does not store, such as one too large for it.
-    fn put(
-        &self,
-        record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+    /// Writes `record`.
+    fn put(&self, record: &DecodedRecord<P>) -> impl Future<Output = ()> + Send;
 }
 
 /// The source of truth that a load reaches when no tier holds the record.
 /// See [`RecordTier`] for why these traits exist.
 pub trait Backstop: Clone + Send + Sync + 'static {
-    /// The backstop's name in spans and metrics.
-    const NAME: &'static str;
-
     /// The payload type of the records it holds.
     type Payload: Send + Sync + 'static;
 
@@ -141,7 +131,7 @@ where
     }
 
     /// Loads one record from the first tier that holds it.
-    #[instrument(level = "debug", skip(self, mode), fields(tier = Empty), err(level = "warn"))]
+    #[instrument(level = "debug", skip(self, mode), err(level = "warn"))]
     async fn load(
         &self,
         topic: Topic,
@@ -154,7 +144,6 @@ where
         let started = Instant::now();
         let (tier, result) = self.read((topic, partition, offset), permit).await;
         metrics::load(tier, started, &result);
-        Span::current().record("tier", tier);
 
         let (record, permit) = result?;
         Ok(record.into_record(permit, self.responder.as_ref(), |meta| {
@@ -180,9 +169,9 @@ where
         if let Some(record) = self.memory.get(&coordinates) {
             return (metrics::MEMORY, Ok((record, permit)));
         }
-        if let Some(record) = self.read_tier(coordinates).await {
+        if let Some(record) = self.tier.get(coordinates).await {
             self.memory.insert(coordinates, record.clone());
-            return (T::NAME, Ok((record, permit)));
+            return (metrics::CASSANDRA, Ok((record, permit)));
         }
 
         let result = self.backstop.fetch(coordinates, permit).await;
@@ -190,57 +179,9 @@ where
             self.memory.insert(coordinates, record.clone());
             // The load awaits this write. It costs one tier write, so that the
             // next load on any process finds the record.
-            self.write_tier(record).await;
+            self.tier.put(record).await;
         }
-        (B::NAME, result)
-    }
-
-    /// Reads the durable tier. A failure is a miss.
-    async fn read_tier(
-        &self,
-        (topic, partition, offset): Coordinates,
-    ) -> Option<DecodedRecord<B::Payload>> {
-        self.tier
-            .get((topic, partition, offset))
-            .await
-            .unwrap_or_else(|error| {
-                metrics::operation("read", "failed");
-                log_at!(
-                    level(&error),
-                    topic = %topic,
-                    partition = partition,
-                    offset = offset,
-                    tier = T::NAME,
-                    "Prosody cannot read a cached message: {error:#}. Prosody loads the message \
-                     from {} instead.",
-                    B::NAME
-                );
-                None
-            })
-    }
-
-    /// Writes `record` to the durable tier. A failed write only logs, because a
-    /// later load reads the backstop.
-    async fn write_tier(&self, record: &DecodedRecord<B::Payload>) {
-        let outcome = match self.tier.put(record).await {
-            Ok(true) => "stored",
-            Ok(false) => "skipped",
-            Err(error) => {
-                let meta = record.meta();
-                log_at!(
-                    level(&error),
-                    topic = %meta.topic,
-                    partition = meta.partition,
-                    offset = meta.offset,
-                    tier = T::NAME,
-                    "Prosody cannot cache a message: {error:#}. A later load of the message \
-                     reads {} instead.",
-                    B::NAME
-                );
-                "failed"
-            }
-        };
-        metrics::operation("write", outcome);
+        (metrics::KAFKA, result)
     }
 }
 
@@ -274,15 +215,6 @@ where
         let meta = record.meta();
         self.memory
             .insert((meta.topic, meta.partition, meta.offset), record.clone());
-        self.write_tier(&record).await;
-    }
-}
-
-/// The level of a tier failure log. A terminal failure happens at shutdown,
-/// where it is routine.
-fn level(error: &impl ClassifyError) -> Level {
-    match error.classify_error() {
-        ErrorCategory::Terminal => Level::DEBUG,
-        ErrorCategory::Transient | ErrorCategory::Permanent => Level::WARN,
+        self.tier.put(&record).await;
     }
 }

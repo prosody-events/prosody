@@ -3,35 +3,32 @@
 
 use super::super::{Backstop, Coordinates, RecordTier};
 use crate::cassandra::encoding::CASSANDRA_COMPRESSION_BLOCK_BYTES;
-use crate::codec::{JsonCodec, JsonCodecError};
+use crate::codec::JsonCodec;
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::{ConsumerMessageValue, ConsumerRecord};
 use crate::consumer::middleware::tests::test_support::TestError;
-use crate::error::{ClassifyError, ErrorCategory};
-use crate::loader::cassandra::CassandraTierError;
+use crate::error::ErrorCategory;
 use crate::loader::cassandra::row::MessageRow;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{RequestDeadline, RequestHeaders, ResultRequest};
 use crate::peer::router::PeerId;
 use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
-use crate::test_util::ArbJson;
+use crate::test_util::{ArbJson, sampled_remote_context};
 use crate::{Offset, Topic};
 use chrono::DateTime;
+use color_eyre::Result;
 use opentelemetry::Context;
 use opentelemetry::propagation::TextMapCompositePropagator;
-use opentelemetry::trace::{
-    SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
-};
+use opentelemetry::trace::TraceContextExt as _;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
-use std::error::Error as StdError;
 use std::future::{Future, ready};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use thiserror::Error;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::yield_now;
+use tracing::Span;
 
 /// The subsystem the loader under test answers for. Generated requests await
 /// it, another subsystem, or both.
@@ -42,31 +39,25 @@ pub(crate) const RESPONDER: &str = "billing";
 pub(crate) struct NoTier;
 
 impl<P: Send + Sync + 'static> RecordTier<P> for NoTier {
-    type Error = TestError;
-
-    const NAME: &'static str = "none";
-
-    fn get(
-        &self,
-        _coordinates: Coordinates,
-    ) -> impl Future<Output = Result<Option<DecodedRecord<P>>, TestError>> + Send {
-        ready(Ok(None))
+    fn get(&self, _coordinates: Coordinates) -> impl Future<Output = Option<DecodedRecord<P>>> {
+        ready(None)
     }
 
-    fn put(
-        &self,
-        _record: &DecodedRecord<P>,
-    ) -> impl Future<Output = Result<bool, TestError>> + Send {
-        ready(Ok(false))
+    fn put(&self, _record: &DecodedRecord<P>) -> impl Future<Output = ()> {
+        ready(())
     }
 }
 
 /// An in-memory durable tier. It stores each record as the Cassandra tier's
-/// row, so it runs the same row encoding.
+/// row, so it runs the same row encoding. Its reads and writes fail while a
+/// switch is on, and it counts the reads that the loader tries.
 #[derive(Clone)]
 pub(crate) struct MemoryTier {
     rows: Arc<scc::HashMap<Coordinates, MessageRow>>,
     propagator: Arc<TextMapCompositePropagator>,
+    pub(crate) read: Arc<AtomicBool>,
+    pub(crate) write: Arc<AtomicBool>,
+    pub(crate) reads: Arc<AtomicUsize>,
 }
 
 impl MemoryTier {
@@ -74,40 +65,41 @@ impl MemoryTier {
         Self {
             rows: Arc::default(),
             propagator: Arc::new(new_propagator()),
+            read: Arc::default(),
+            write: Arc::default(),
+            reads: Arc::default(),
         }
     }
 }
 
 impl RecordTier<Value> for MemoryTier {
-    type Error = CassandraTierError<JsonCodecError>;
-
-    const NAME: &'static str = "memory-test";
-
-    async fn get(
-        &self,
-        coordinates: Coordinates,
-    ) -> Result<Option<DecodedRecord<Value>>, Self::Error> {
-        let Some(row) = self
+    async fn get(&self, coordinates: Coordinates) -> Option<DecodedRecord<Value>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.read.load(Ordering::Relaxed) {
+            return None;
+        }
+        let row = self
             .rows
             .read_async(&coordinates, |_, row| row.clone())
-            .await
-        else {
-            return Ok(None);
+            .await?;
+        // A row that does not decode is a miss, so the trace finds it absent.
+        let Ok(record) = row.decode::<JsonCodec>(coordinates, &self.propagator) else {
+            return None;
         };
-        Ok(Some(
-            row.decode::<JsonCodec>(coordinates, &self.propagator)?,
-        ))
+        Some(record)
     }
 
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<bool, Self::Error> {
-        let Some(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator)? else {
-            return Ok(false);
+    async fn put(&self, record: &DecodedRecord<Value>) {
+        if self.write.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(row) = MessageRow::encode::<JsonCodec>(record, &self.propagator) else {
+            return;
         };
         let meta = record.meta();
         self.rows
             .upsert_async((meta.topic, meta.partition, meta.offset), row)
             .await;
-        Ok(true)
     }
 }
 
@@ -135,8 +127,6 @@ impl Backstop for OracleBackstop {
     type Error = TestError;
     type Payload = Value;
 
-    const NAME: &'static str = "oracle";
-
     async fn fetch(
         &self,
         (_, _, offset): Coordinates,
@@ -158,51 +148,6 @@ impl Backstop for OracleBackstop {
     }
 }
 
-/// A tier whose reads and writes fail while a switch is on. It counts the
-/// reads that the loader tries.
-#[derive(Clone)]
-pub(crate) struct Faulty<T> {
-    pub(crate) tier: T,
-    pub(crate) read: Arc<AtomicBool>,
-    pub(crate) write: Arc<AtomicBool>,
-    pub(crate) reads: Arc<AtomicUsize>,
-}
-
-impl<T> Faulty<T> {
-    pub(crate) fn new(tier: T) -> Self {
-        Self {
-            tier,
-            read: Arc::default(),
-            write: Arc::default(),
-            reads: Arc::default(),
-        }
-    }
-}
-
-impl<T: RecordTier<Value>> RecordTier<Value> for Faulty<T> {
-    type Error = Faulted<T::Error>;
-
-    const NAME: &'static str = T::NAME;
-
-    async fn get(
-        &self,
-        coordinates: Coordinates,
-    ) -> Result<Option<DecodedRecord<Value>>, Self::Error> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        if self.read.load(Ordering::Relaxed) {
-            return Err(Faulted::Fault);
-        }
-        self.tier.get(coordinates).await.map_err(Faulted::Tier)
-    }
-
-    async fn put(&self, record: &DecodedRecord<Value>) -> Result<bool, Self::Error> {
-        if self.write.load(Ordering::Relaxed) {
-            return Err(Faulted::Fault);
-        }
-        self.tier.put(record).await.map_err(Faulted::Tier)
-    }
-}
-
 /// One generated record. The pool of a trace places record `n` at offset `n`
 /// of one topic and partition.
 #[derive(Clone, Debug, PartialEq)]
@@ -213,7 +158,7 @@ pub(crate) struct ArbRecord {
     source_system: Option<u8>,
     payload: ArbJson,
     request: Option<(u128, u128, u64, Vec<bool>)>,
-    trace: Option<(u128, u64)>,
+    trace: bool,
 }
 
 impl ArbRecord {
@@ -253,15 +198,11 @@ impl ArbRecord {
                         names.collect::<Result<_, _>>().ok()?,
                     )
                 }),
-            parent_context: self.trace.map_or_else(Context::new, |(trace, span)| {
-                Context::new().with_remote_span_context(SpanContext::new(
-                    TraceId::from_bytes(trace.max(1).to_be_bytes()),
-                    SpanId::from_bytes(span.max(1).to_be_bytes()),
-                    TraceFlags::SAMPLED,
-                    true,
-                    TraceState::NONE,
-                ))
-            }),
+            parent_context: if self.trace {
+                sampled_remote_context()
+            } else {
+                Context::new()
+            },
         }
     }
 }
@@ -290,7 +231,7 @@ impl Arbitrary for ArbRecord {
                     awaited,
                 )
             }),
-            trace: Option::arbitrary(g),
+            trace: bool::arbitrary(g),
         }
     }
 
@@ -302,7 +243,7 @@ impl Arbitrary for ArbRecord {
             source_system: None,
             payload: ArbJson(Value::Null),
             request: None,
-            trace: None,
+            trace: false,
         };
         let this = self.clone();
         Box::new(
@@ -312,7 +253,7 @@ impl Arbitrary for ArbRecord {
                     ..this.clone()
                 },
                 Self {
-                    trace: None,
+                    trace: false,
                     ..this.clone()
                 },
                 Self {
@@ -373,20 +314,14 @@ pub(crate) fn same(
     }
 }
 
-/// A [`Faulty`] tier failure.
-#[derive(Debug, Error)]
-pub(crate) enum Faulted<E: StdError + 'static> {
-    #[error("injected fault")]
-    Fault,
-    #[error(transparent)]
-    Tier(E),
-}
-
-impl<E: StdError + ClassifyError + 'static> ClassifyError for Faulted<E> {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Fault => ErrorCategory::Transient,
-            Self::Tier(error) => error.classify_error(),
-        }
-    }
+/// Reports whether a record that a tier returned is the oracle record, with
+/// the request that [`RESPONDER`] answers.
+pub(crate) fn same_stored(
+    stored: DecodedRecord<Value>,
+    oracle: &DecodedRecord<Value>,
+) -> Result<bool> {
+    let responder = SubsystemName::try_new(RESPONDER)?;
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+    let stored = stored.into_record(permit, Some(&responder), |_| Span::none());
+    Ok(same(&stored, oracle, Some(&responder)))
 }

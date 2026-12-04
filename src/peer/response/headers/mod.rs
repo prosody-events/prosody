@@ -30,6 +30,7 @@ use crate::subsystem::SubsystemName;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
+use scylla::{DeserializeValue, SerializeValue};
 use smallvec::SmallVec;
 use std::str;
 use std::sync::LazyLock;
@@ -114,6 +115,17 @@ pub struct RequestDeadline {
     expires_at: Instant,
 }
 
+/// The stored form of a [`RequestHeaders`], as the message cache's
+/// `result_request` UDT holds it. Cassandra has no unsigned integer, so
+/// `deadline` holds the bits of the `u64` Unix microseconds.
+#[derive(Clone, Debug, DeserializeValue, PartialEq, SerializeValue)]
+pub(crate) struct StoredRequest {
+    pub(crate) awaited: Vec<String>,
+    pub(crate) id: Uuid,
+    pub(crate) peer: Uuid,
+    pub(crate) deadline: i64,
+}
+
 impl ResultRequest {
     /// Pairs a request with the peer that awaits its result.
     pub(crate) const fn new(id: RequestId, peer: PeerId, deadline: RequestDeadline) -> Self {
@@ -137,16 +149,6 @@ impl ResultRequest {
     pub(crate) const fn deadline(self) -> RequestDeadline {
         self.deadline
     }
-
-    /// Returns the id of the request.
-    pub(crate) const fn id(self) -> RequestId {
-        self.id
-    }
-
-    /// Returns the peer that awaits the result.
-    pub(crate) const fn peer(self) -> PeerId {
-        self.peer
-    }
 }
 
 impl RequestHeaders {
@@ -159,16 +161,6 @@ impl RequestHeaders {
     /// Returns the request when `responder` is one of the awaited subsystems.
     pub(crate) fn addressed_to(&self, responder: &SubsystemName) -> Option<ResultRequest> {
         self.awaited.contains(responder).then_some(self.request)
-    }
-
-    /// Returns the request without its awaited subsystems.
-    pub(crate) const fn request(&self) -> ResultRequest {
-        self.request
-    }
-
-    /// Returns the awaited subsystems in header order.
-    pub(crate) fn awaited(&self) -> &[SubsystemName] {
-        &self.awaited
     }
 }
 
@@ -205,11 +197,6 @@ impl RequestDeadline {
         })
     }
 
-    /// Returns the deadline in Unix microseconds.
-    pub(crate) const fn unix_micros(self) -> u64 {
-        self.unix_micros
-    }
-
     /// Writes the canonical decimal header value without allocation.
     pub(crate) fn text(self, buffer: &mut itoa::Buffer) -> &str {
         buffer.format(self.unix_micros)
@@ -227,6 +214,36 @@ impl PartialEq for RequestDeadline {
 }
 
 impl Eq for RequestDeadline {}
+
+impl StoredRequest {
+    /// Validates the stored form. Returns `None` when a name is not a
+    /// [`SubsystemName`] or the request awaits no subsystem.
+    pub(crate) fn to_headers(&self) -> Option<RequestHeaders> {
+        let Ok(awaited) = self.awaited.iter().map(SubsystemName::try_new).collect() else {
+            return None;
+        };
+        let request = ResultRequest::new(
+            RequestId::from_bytes(self.id.into_bytes()),
+            PeerId::from_bytes(self.peer.into_bytes()),
+            RequestDeadline::from_unix_micros(self.deadline.cast_unsigned()),
+        );
+        RequestHeaders::new(request, awaited)
+    }
+}
+
+impl From<&RequestHeaders> for StoredRequest {
+    fn from(RequestHeaders { request, awaited }: &RequestHeaders) -> Self {
+        Self {
+            awaited: awaited
+                .iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+            id: request.id.into(),
+            peer: request.peer.into(),
+            deadline: request.deadline.unix_micros.cast_signed(),
+        }
+    }
+}
 
 /// Reads one record's reserved headers.
 ///
