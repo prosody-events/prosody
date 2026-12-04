@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-macros-v0.9.0...prosody-macros-v0.10.0) (2026-12-04)
+
+
+### Features
+
+* **loader:** read deferred and stateful messages through memory, Cassandra, and Kafka tiers ([#151](https://github.com/prosody-events/prosody/issues/151)) ([31104d3](https://github.com/prosody-events/prosody/commit/31104d331830a87c7db55b5187111b2fe2bbf542))
+
 ## [0.9.0](https://github.com/prosody-events/prosody/compare/prosody-macros-v0.8.0...prosody-macros-v0.9.0) (2026-11-17)
 
 
