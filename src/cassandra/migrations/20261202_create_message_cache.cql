@@ -14,11 +14,6 @@
 --          awaited subsystem names, the request id, the peer id, and the
 --          deadline in Unix microseconds.
 --
---          The payload column holds a tuple of the cell encoding and the
---          encoded bytes, so a payload always has its encoding. Encoding 1
---          marks raw bytes, and 4 marks Zstd. Zstd starts above 16 KiB,
---          Cassandra's compression chunk.
---
 --          Every write carries a TTL, and Prosody issues no DELETE. A write
 --          leaves an absent column unset, so it writes no tombstone. The only
 --          tombstones come from TTL expiry, so a short gc_grace_seconds is
@@ -48,6 +43,8 @@ CREATE TABLE {{KEYSPACE}}.{{TABLE_MESSAGE_CACHE}} (
     key           text,
     timestamp     timestamp,
     source_system text,
+    -- (encoding, bytes). One column, so the bytes always have their
+    -- encoding: 1 is raw, 4 is Zstd, used above Cassandra's 16 KiB chunk.
     payload       tuple<smallint, blob>,
     request       frozen<result_request>,
     span          frozen<map<text, text>>,
