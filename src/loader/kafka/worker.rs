@@ -291,8 +291,6 @@ fn fulfill_requests<C: Codec>(
     debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
         "Fulfilling active requests for message");
 
-    // The consumer counted an unreadable request header when it first read
-    // the record, so a reload does not count it again.
     let decoded_message = decode_record(message, propagator, codec, None);
 
     if let Some(decoded) = decoded_message {

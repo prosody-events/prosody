@@ -115,7 +115,6 @@ where
     {
         let meta = record.meta();
         let (message_key, offset) = (meta.key.clone(), meta.offset);
-        let message_key = &message_key;
         let scheduled = context
             .scheduled(TimerType::DeferredMessage)
             .await
@@ -134,7 +133,7 @@ where
         }
 
         let (appended, ()) = join!(
-            self.store.defer_additional_message(message_key, offset),
+            self.store.defer_additional_message(&message_key, offset),
             self.loader.cache_record(record),
         );
         appended.map_err(DeferError::Store)?;

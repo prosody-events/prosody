@@ -164,8 +164,7 @@ fn decode_message<C: Codec>(
 /// Decodes a message or excise record, and selects the record type from
 /// payload presence. Returns `None` for a record that does not validate.
 ///
-/// `responder` is the subsystem the reader answers requests for. A reader
-/// without one does not count a request header that it cannot read.
+/// `responder` is the subsystem the reader answers requests for.
 pub(crate) fn decode_record<C: Codec>(
     message: &mut BorrowedMessage,
     propagator: &TextMapCompositePropagator,
@@ -253,11 +252,7 @@ fn extract_source_system(message: &BorrowedMessage) -> Option<SourceSystem> {
 }
 
 /// Reads the reserved response headers.
-///
-/// An unusable header set is dropped, never failed. A reader with a
-/// `responder` counts it.
-/// [`HeaderRejection`](crate::peer::response::headers::HeaderRejection) states
-/// why.
+/// [`headers`](crate::peer::response::headers) states when a rejection counts.
 fn read_request(
     headers: Option<&impl Headers>,
     responder: Option<&SubsystemName>,
