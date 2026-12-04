@@ -136,7 +136,7 @@ pub(super) async fn run_map_trace_inner(
     .await
 }
 
-/// Map TTL keyset-refresh (what `finalize` stages): on a collection **with a
+/// Map TTL keyset-refresh (what the seal stages): on a collection **with a
 /// TTL**, every `set` buffers the keyset cell — even a re-set of an
 /// already-tracked key, and even once the map has overflowed — so its TTL is
 /// refreshed and the keyset outlives every entry. Runs multiple committed
@@ -198,7 +198,7 @@ pub(crate) async fn run_map_ttl_keyset_refresh_trace(trace: MapTrace) -> Result<
                 }
             }
         }
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, &id).await?;
     }
     Ok(true)
 }
@@ -262,7 +262,7 @@ pub(crate) async fn run_map_keyset_exact_trace(trace: MapTrace) -> Result<bool> 
                 }
             }
         }
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
 
         // The committed keyset must be exactly the live key set: a present
         // frame must equal `tracked_frame(live)`; an absent keyset is the

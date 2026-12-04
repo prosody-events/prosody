@@ -53,7 +53,7 @@
 //! # Usage
 //!
 //! Compose middleware with [`HandlerMiddleware::layer`] — each call adds a new
-//! **outermost** layer — and finalize with
+//! **outermost** layer — and terminate the chain with
 //! [`HandlerMiddleware::into_provider`], which terminates the chain with the
 //! handler as the **innermost** component. Retry belongs outermost, since it
 //! re-drives the whole stack:
@@ -181,7 +181,9 @@ pub use boundary::FallibleEventHandler;
 pub use composition::{ComposedMiddleware, FallibleHandlerProvider, HandlerMiddleware};
 pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
-pub(crate) use settle::{MarkerWrite, NextAttempt, Settlement, SettlementHandler, abandon, settle};
+pub(crate) use settle::{
+    MarkerWrite, NextAttempt, Settlement, SettlementHandler, abandon, end_attempt, settle,
+};
 // `RepinProof` is named by the public `EventContext::redispatch` signature, so
 // it must be publicly reachable — its constructor stays module-private, so the
 // re-export exposes only an unconstructable token (the `MarkerWrite` idiom).

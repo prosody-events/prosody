@@ -18,7 +18,7 @@ pub(super) fn prop_deque_collection_lifecycle() {
     QuickCheck::new().quickcheck(property as fn(DequeTrace) -> Result<bool>);
 }
 
-/// The deque lifecycle property in `ReadUncommitted` mode: `finalize` commits
+/// The deque lifecycle property in `ReadUncommitted` mode: the seal commits
 /// everything, so every outcome that reaches it — including crash-abort —
 /// converges to the full scratch model.
 #[test]

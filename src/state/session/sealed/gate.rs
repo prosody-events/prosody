@@ -1,5 +1,6 @@
 //! The session gate and the permits that serialize session operations.
 
+use crate::consumer::middleware::RepinProof;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
 use std::ops::{Deref, DerefMut};
@@ -8,16 +9,16 @@ use std::time::Duration;
 use tokio::sync::{Mutex as TokioMutex, MutexGuard};
 use tokio::time::timeout;
 
-/// How long a settle-boundary gate acquire waits between rate-limited
-/// warnings while a still-running session op holds the gate.
+/// How long a gate close waits between rate-limited warnings while a
+/// still-running session op holds the gate.
 const GATE_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Settle-boundary gate waits that crossed a warn interval, bumped once per
-/// tick (see [`SessionGate::close`]).
+/// Gate close waits, at the seal or at settle, that crossed a warn interval,
+/// bumped once per tick (see [`SessionGate::close`]).
 static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_counter("prosody.state.settle_gate_waits")
-        .with_description("Settle-boundary session-gate waits past a warn interval")
+        .with_description("Session-gate close waits past a warn interval")
         .with_unit("{wait}")
         .build()
 });
@@ -64,15 +65,16 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// and resolve, never a whole materialization. Settle's closure acquire
 /// queues FIFO the same way.
 ///
-/// **The gate also closes the session lifecycle**: settle acquires it once
-/// via [`close`](Self::close) and marks the session `Closed`, holding
-/// the permit across the whole durability sequence. After closure,
-/// mutators error [`StateAccessError::SessionClosed`] (checked *after*
-/// acquiring, so an op parked behind the closing settle errors instead
-/// of mutating a session the boundary already snapshotted) while reads
-/// still proceed — they serialize after settle and observe
-/// fully-settled state, preserving the post-settle apply-hook read
-/// contract.
+/// **The gate also closes the session lifecycle**: the seal at the end of
+/// a successful attempt acquires it via [`close`](Self::close), marks the
+/// session `Closed`, and holds the permit across the stage. Settle closes
+/// it again and holds the permit across promote, the dedup record, and the
+/// source commit. After closure, mutators error
+/// [`StateAccessError::SessionClosed`] (checked *after* acquiring, so an op
+/// parked behind the close errors instead of mutating a session that the
+/// stage already read). Reads still proceed. A read between the seal and
+/// settle projects the committed value of each staged cell. A read after
+/// settle observes the settled state, as the apply hooks require.
 ///
 /// **The one forbidden pattern** (futurelock): never hold a session-op
 /// future alive but un-polled while issuing more session ops — drop it
@@ -80,22 +82,21 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// waiter leaves the FIFO queue; a granted-then-dropped guard
 /// releases), and is pinned by the cancel-safety test. An
 /// alive-but-un-polled future that was granted the gate wedges every
-/// later op, including settlement — settle warns loudly past
-/// [`GATE_WARN_INTERVAL`] but **never** proceeds without the gate (settling
+/// later op, including the seal and settlement — each warns loudly past
+/// [`GATE_WARN_INTERVAL`] but **never** proceeds without the gate (a stage
 /// around a still-executing op would snapshot a half-applied session).
 ///
 /// A second shape — **detaching** a session clone, handle, or scan stream
 /// into a task, an un-awaited future, or a foreign promise that outlives
 /// the handler attempt that spawned it — is an **enforced error on every
 /// op**, not a convention. Session handles are `Clone + 'static`, but the
-/// gate only serializes ops *within* one event's dispatch. Between retry
-/// attempts the gate is Open (closure happens only at settle), so a leaked
-/// clone's `set` after an attempt boundary could otherwise join the next
-/// attempt's transaction. The attempt boundary
-/// ([`StateLifecycle::reset`]) bumps the session epoch under this gate. A
-/// detached clone keeps its stale pin. The leak therefore errors at the
-/// point its op takes effect. This holds uniformly across the whole
-/// surface: `Terminated` on a crossed attempt boundary, and
+/// gate only serializes ops *within* one event's dispatch. The attempt
+/// boundary ([`StateLifecycle::reset`]) reopens the gate for the next
+/// attempt, so a leaked clone's `set` after that boundary could otherwise
+/// join the next attempt's transaction. `reset` bumps the session epoch
+/// under this gate. A detached clone keeps its stale pin. The leak therefore
+/// errors at the point its op takes effect. This holds uniformly across the
+/// whole surface: `Terminated` on a crossed attempt boundary, and
 /// `SessionClosed` in the post-settle hook window. Three seams enforce it:
 ///
 /// * **handle ops** (`get`/`set`/`clear`/…) — the pin compare in `ensure_live`
@@ -121,8 +122,8 @@ pub struct SessionGate {
 enum SessionPhase {
     /// The handler is (or may still be) running; all ops proceed.
     Open,
-    /// The settle boundary closed the session; mutators error, reads
-    /// proceed.
+    /// The seal or the settle boundary closed the session; mutators error,
+    /// reads proceed.
     Closed,
 }
 
@@ -135,26 +136,24 @@ impl SessionGate {
     }
 
     /// Acquires the gate for a read. No closure check: reads stay legal
-    /// after settlement closes the session (the apply hooks read
-    /// state through it), serializing after the settle so they
-    /// observe fully-settled state.
+    /// after the session closes (the apply hooks read state through it),
+    /// and they serialize after the seal or the settle that holds the gate.
     pub(crate) async fn read(&self) -> OpPermit<'_> {
         OpPermit(self.inner.lock().await)
     }
 
-    /// Closes the session for settlement: acquires the gate once, marks the
-    /// phase `Closed`, and returns the held permit — the settle boundary
-    /// retains it across the whole durability sequence and drops it just
-    /// before the apply hooks fire.
+    /// Closes the session: acquires the gate once, marks the phase `Closed`,
+    /// and returns the held permit. The seal holds it across the stage. The
+    /// settle boundary holds it until just before the apply hooks fire.
     ///
     /// Pins ONE lock future and warns against `&mut` of it per
     /// [`GATE_WARN_INTERVAL`] tick (`warn_tick` receives the seconds
     /// waited; the caller tags it with the event and key) —
     /// re-issuing `lock()` per tick would forfeit FIFO position and
-    /// could starve settlement. It never proceeds without the gate,
+    /// could starve the close. It never proceeds without the gate,
     /// whatever the wait: a diagnosable wedge beats snapshotting a
-    /// half-applied session. Idempotent: a second close (retry's
-    /// `abandon` after settle's own) re-acquires and re-marks `Closed`.
+    /// half-applied session. Idempotent: a second close (settle after the
+    /// seal) re-acquires and re-marks `Closed`.
     pub(crate) async fn close(&self, mut warn_tick: impl FnMut(u64)) -> OpPermit<'_> {
         let lock = self.inner.lock();
         tokio::pin!(lock);
@@ -170,6 +169,15 @@ impl SessionGate {
             }
         };
         *guard = SessionPhase::Closed;
+        OpPermit(guard)
+    }
+
+    /// Reopens the session for the next attempt: acquires the gate, marks
+    /// the phase `Open`, and returns the held permit. The [`RepinProof`]
+    /// limits it to the attempt reset.
+    pub(crate) async fn open(&self, _proof: &RepinProof) -> OpPermit<'_> {
+        let mut guard = self.inner.lock().await;
+        *guard = SessionPhase::Open;
         OpPermit(guard)
     }
 }

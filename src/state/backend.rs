@@ -178,9 +178,9 @@ where
 /// Stores admission proofs for one partition assignment.
 /// A checked key has completed admission, including local repairs for Permanent
 /// errors. Each later settle resolves its collections or removes the proof.
-/// Finalize removes it after a failed stage. Staged removes it when shutdown
-/// interrupts promotion or rollback. A failed unmark must disable the proof
-/// before it returns an error.
+/// The seal removes it after a failed stage. A stage result removes it when
+/// shutdown interrupts promotion or rollback, or when the event abandons. A
+/// failed unmark must disable the proof before it returns an error.
 pub trait AdmissionChecks: Clone + Send + Sync + 'static {
     /// The classified storage error.
     type Error: ClassifyError + Error + Send + Sync + 'static;

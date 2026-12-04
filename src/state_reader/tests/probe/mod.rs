@@ -33,9 +33,9 @@ use crate::state::descriptor::{
 use crate::state::order_codec::{I64KeyCodec, Utf8KeyCodec};
 use crate::state_reader::backend::ScriptedReaderBackend;
 use crate::state_reader::{StateReader, StateReaderError};
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::eyre::{Result, bail, eyre};
 use futures::StreamExt;
-use futures::executor::block_on;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::Value;
 use std::iter::{empty, once};
@@ -178,7 +178,7 @@ fn selection(script: &FaultScript) -> Selection {
 #[test]
 fn prop_probe_and_pin() {
     fn property(script: FaultScript) -> Result<bool> {
-        block_on(run_probe_and_pin(script))
+        TEST_RUNTIME.block_on(run_probe_and_pin(script))
     }
     QuickCheck::new().quickcheck(property as fn(FaultScript) -> Result<bool>);
 }
@@ -264,7 +264,7 @@ async fn assert_probe(reader: &DequeReader, key: &Key, selection: Selection) -> 
 #[test]
 fn prop_probe_and_pin_set() {
     fn property(script: FaultScript) -> Result<bool> {
-        block_on(run_probe_and_pin_set(script))
+        TEST_RUNTIME.block_on(run_probe_and_pin_set(script))
     }
     QuickCheck::new().quickcheck(property as fn(FaultScript) -> Result<bool>);
 }

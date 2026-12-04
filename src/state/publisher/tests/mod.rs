@@ -4,8 +4,8 @@
 //! owner process. Each process owns its routes and acquires its partitions
 //! through a real `StateManagerProvider`, all at the same time, as a rebalance
 //! does. Each acquisition is one partition assignment with its own latches.
-//! Writes use both durable write paths: the settle-time finalize and the
-//! mid-handler commit. A plain model holds the expected rows.
+//! Writes use both durable write paths: the stage at the end of an attempt
+//! and the mid-handler commit. A plain model holds the expected rows.
 
 use super::*;
 use crate::JsonCodec;
@@ -20,7 +20,7 @@ use crate::state::manager::{
 use crate::state::memory::{MemoryCellStore, MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::registry::{CollectionDef, CommitMode, StateVisibility};
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, Promoted, TerminationWatch};
+use crate::state::session::{StageResult, TerminationWatch};
 use crate::state::store::CellRead;
 use crate::state::tests::cell_suite::{MemoryDeduplicationStore, value_cell};
 use crate::state::tests::support::{ScriptedPublicationStore, probe};
@@ -28,13 +28,16 @@ use crate::state::{SharedStateBackend, StateKey, StoreOutcome};
 use crate::test_util::ModelProperty;
 use crate::timers::duration::CompactDuration;
 use crate::{Key, Partition};
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use strum::VariantArray;
+use tokio::join;
 use tokio::runtime::Builder;
 use tokio::sync::watch;
+use tokio::time::sleep;
 
 mod harness;
 
@@ -235,17 +238,19 @@ async fn run_writes(
             write.seeded && published(write.collection) && !model.latched.contains(&route);
         if let (true, Some(category)) = (needs_upsert, failure) {
             // The route is not durable, so no cell can be durable. A routing
-            // failure is never Permanent, so settle retries the event.
+            // failure is never Permanent, so settle retries the event. The
+            // seal repeats the failure until the harness stops it.
             let expected = match category {
+                _ if !write.commit => ErrorCategory::Terminal,
                 ErrorCategory::Terminal => ErrorCategory::Terminal,
                 ErrorCategory::Transient | ErrorCategory::Permanent => ErrorCategory::Transient,
             };
-            if !matches!(&result, Err(error) if error.classify_error() == expected) || durable {
+            if result != Err(expected) || durable {
                 return Ok(false);
             }
         } else {
             // An unseeded write writes nothing, and it never fails. A
-            // `ReadUncommitted` finalize writes its cells but stages nothing.
+            // `ReadUncommitted` seal writes its cells but stages nothing.
             let reported = write.seeded
                 && (write.commit || COLLECTIONS[write.collection].2 == CommitMode::ReadCommitted);
             if !matches!(result, Ok(staged) if staged == reported) || durable != write.seeded {
@@ -351,10 +356,12 @@ async fn run_trace(trace: Trace) -> Result<bool> {
 #[test]
 fn advertised_routes_equal_the_topics_that_wrote() {
     // A current-thread runtime defers each yield to the end of the poll, so a
-    // suspended store call lets the other acquisitions and writes run.
+    // suspended store call lets the other acquisitions and writes run. Paused
+    // time makes the seal's retry delays free.
     fn property(trace: Trace) -> Result<bool> {
         Builder::new_current_thread()
             .enable_all()
+            .start_paused(true)
             .build()?
             .block_on(run_trace(trace))
     }

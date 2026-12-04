@@ -461,10 +461,12 @@ terminates the chain with the handler as the **INNERMOST** component.
   `dedup → cancellation → scheduler → timeout → telemetry → handler`.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
-  dedup → (cancellation → scheduler → timeout → telemetry) → handler`.
+  dedup → (cancellation → scheduler → timeout → telemetry) → handler → stage`.
+  The leaf stages keyed state at the end of each successful attempt, inside
+  retry.
 
-**The keyed-state durability sequence is NOT in the stack.** It runs once
-after the stack returns, owned by the `settle` boundary in
+**Only the stage of the keyed-state durability sequence runs in the stack.**
+The rest runs once after the stack returns, owned by the `settle` boundary in
 `src/consumer/middleware/settle.rs` (called from the blanket
 `FallibleEventHandler → EventHandler` impl; `retry` routes its final outcome
 through the same `settle`/`abandon`). Whether a dispatch settles the event at
@@ -475,28 +477,33 @@ hardcoding `Final`) decides `Final` vs `Bypassed` before the error category is
 consulted; the message commit marker is read from the session's event identity
 (`message_marker()` — the message `EventRef`'s dedup id, or the
 deferred-reload's last-wins identity override), never deposited by middleware.
-The boundary stages cells, promotes them, records the message dedup id, and commits the source.
-Read `settle_committed`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
+The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
+Read `StateLifecycle::seal`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.
+Each attempt mints its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
 The promote writes evidence before cell changes. Each stage chunk writes its discovery row atomically with its cells.
 Admission runs before the key's first dispatch. It resolves residue and retires committed sources.
 The disk-backed check set records complete admission. Failed stages and interrupted promotes remove that proof.
 Permanent admission errors receive local repair and do not block dispatch.
-Permanent stage and promote rejections restore affected collections before the source commits.
+A permanent stage rejection restores the touched collections before the source commits.
+Promote repeats every failure until it succeeds or shutdown stops it.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 
 **No WAL.** Durable state consists of provisional cells and collection commit evidence.
 The shared in-memory `DirtyStore` is never a recovery source. Fjall holds the committed-value cache and admission checks.
-Store operations retry transient and terminal failures. Permanent data rejections can skip a step. Shutdown can stop the sequence.
+Store operations retry transient and terminal failures.
+A permanent rejection skips only a stage, a restore, or a best-effort dedup record.
+Promote and the dedup record of a success repeat every failure. Shutdown can stop the sequence.
 
 Two residual order facts govern middleware placement:
   - `retry` stays OUTERMOST so each attempt is a fresh dispatch, isolated by
-    the `next_attempt` verb between attempts: its `reset` transition discards
-    the failed attempt's dirty overlay and bumps the session's attempt epoch
-    under one gate hold, so a handle leaked past its attempt is fenced
-    (`Terminated`) instead of joining the next attempt's transaction.
+    the `next_attempt` verb between attempts: its `reset` transition restores
+    the failed attempt's stage, discards its dirty overlay, bumps the attempt
+    epoch, and reopens the gate under one gate hold. A handle leaked past its
+    attempt is fenced (`Terminated`) instead of joining the next attempt's
+    transaction. `ReadUncommitted` writes of a failed attempt stay.
   - The dedup filter sits INSIDE message-defer so a deferred reload's
     duplicate check sees the reload identity override. `dedup` is a stateless
     duplicate **filter** over the boundary-readable message marker; the settle

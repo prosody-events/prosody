@@ -3,7 +3,7 @@
 //! Every arm is deterministic. Committed state is seeded through the
 //! **real** owner
 //! [`KeyedStateSession`](crate::state::session::KeyedStateSession),
-//! using its set/finalize/promote calls. The reader then reads that state
+//! using its set, seal, and promote calls. The reader then reads that state
 //! back through the stores that read collection evidence. Time comes from a
 //! mocked [`quanta::Clock`], advanced explicitly, never a sleep.
 //!

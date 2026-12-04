@@ -19,7 +19,7 @@ use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{Finalized, MessageMarker, OpPermit, SessionGate};
+use crate::state::session::{MessageMarker, OpPermit, SessionGate, StageResult};
 use crate::state::store::{
     Answers, CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
     ReadBatch, provisional_point_loop,
@@ -284,11 +284,13 @@ where
         self.gate.close(|_waited_s| {}).await
     }
 
-    fn finalize(
-        &self,
-    ) -> impl Future<Output = Result<Finalized<Self::Cell, ()>, StateAccessError>> + use<'_, P>
-    {
-        ready(Ok(Finalized::Clean))
+    fn seal(&self) -> impl Future<Output = ()> + use<'_, P> {
+        ready(())
+    }
+
+    fn take_stage(&self) -> Option<StageResult<Self::Cell, ()>> {
+        // Stateless: every attempt is clean, so settle records and commits.
+        Some(StageResult::Clean)
     }
 
     fn record_marker(
@@ -381,6 +383,16 @@ pub(crate) async fn assert_no_settlement_residue(
         bail!("settlement left an event marker unsettled");
     }
     Ok(())
+}
+
+/// Seals the session and returns the stage result that the seal stored.
+pub(crate) async fn seal_attempt<L: StateLifecycle>(
+    session: &L,
+) -> Result<StageResult<L::Cell, L::Checks>> {
+    session.seal().await;
+    session
+        .take_stage()
+        .ok_or_else(|| eyre!("the seal stored no stage result"))
 }
 
 mod admission;

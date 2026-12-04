@@ -50,8 +50,7 @@ async fn finish<T, C, G>(
     match resolution {
         Resolution::Commit(result) => settle(handler, final_ctx, uncommitted, result).await,
         Resolution::Abort(error) => {
-            // Terminal abort: nothing staged (the receipt never minted),
-            // and abandon touches no state.
+            // Terminal abort: abandon leaves any stage result to admission.
             abandon(handler, final_ctx, uncommitted, Err(error)).await;
         }
     }

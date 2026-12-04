@@ -1,7 +1,7 @@
-//! Settled-view discard: on every settle path that did **not** successfully
-//! finalize, the boundary discards this event's uncommitted overlay under the
-//! held closed gate before the apply hook fires, so a hook read — and a leaked
-//! hook-window read — observes fully-settled committed truth with no
+//! Settled-view discard: on every settle path that did **not** stage
+//! successfully, the boundary discards this event's uncommitted overlay under
+//! the held closed gate before the apply hook fires. A hook read, and a leaked
+//! hook-window read, then observe settled committed state with no
 //! aborted-attempt residue, while an explicit mid-handler `commit()` floor
 //! survives. Also pins the apply-hook contract (a hook mutation errors
 //! `SessionClosed`, `rollback()` is an effectless `NoOp`), teardown fencing
@@ -258,11 +258,14 @@ async fn run_and_observe<M: Classify>(
     g: RecordingGuard,
     result: Result<u64, TestError>,
 ) -> Result<HookObservation> {
+    if result.is_ok() {
+        end_attempt(&context).await;
+    }
     settle(probe, context, g, result).await;
     probe.observation().ok_or_else(|| eyre!("a hook must fire"))
 }
 
-/// Drives one non-finalized arm end to end: buffers the floor+pending,
+/// Drives one unstaged arm end to end: buffers the floor+pending,
 /// settles the probe with `result`, and asserts the settled-view discard,
 /// the commit-now floor, and the apply-hook contract.
 async fn run_arm<M: Classify>(
@@ -325,17 +328,17 @@ fn assert_arm(
     Ok(())
 }
 
-/// Non-finalized arms — no aborted-overlay residue and the apply-hook
+/// Unstaged arms — no aborted-overlay residue and the apply-hook
 /// contract, over final Permanent, final Transient,
 /// `Bypassed`, and the direct `abandon` (Terminal). Each fires its hook
 /// after the boundary discards the uncommitted overlay, so the hook sees
 /// `pending == None` (base, residue gone) and `floor == "floor"`
 /// (commit-now floor survived); a hook mutation is fenced `SessionClosed`
 /// and `rollback()` is a `NoOp`; and `pending` is not durable while `floor`
-/// is. Falsify by deleting the `discard_uncommitted` line on the arm under
-/// test in `settle.rs`: `pending` then reads the buffered `"pending"`.
+/// is. Falsify by deleting the `discard_dirty` line in `settle` or in
+/// `abandon_closed`: `pending` then reads the buffered `"pending"`.
 #[tokio::test]
-async fn non_finalized_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
+async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
     // Final Permanent, final Transient, and Bypassed all commit the guard;
     // the direct abandon (Terminal) aborts it. Each fires a hook.
     run_arm::<AsFinal>(
@@ -360,16 +363,15 @@ async fn non_finalized_arms_discard_overlay_keeping_commit_floor() -> Result<()>
     Ok(())
 }
 
-/// The permanent finalize-**failure** arm (settled-view cleanup plus the
-/// commit-now floor): a Permanent stage
-/// failure hits `StepOutcome::Skip`, which commits defensively but is NOT a
-/// successful finalize — so `finalize` never drained the buffer and the
-/// boundary must discard it under the held permit before the hook. The hook
-/// then sees `pending == None` (residue gone) and the commit-now `floor`
-/// survives. Falsify by deleting the `discard_uncommitted` line in the Skip
-/// arm of `settle_committed`: `pending` reads the buffered `"pending"`.
+/// The rejected-stage arm (settled-view cleanup plus the commit-now floor).
+/// A Permanent stage rejection gives a rejected stage result. Settle restores
+/// it and commits, but the seal never drained the buffer, so the boundary
+/// must discard it under the held permit before the hook. The hook then sees
+/// `pending == None` (residue gone) and the commit-now `floor` survives.
+/// Falsify by deleting the `discard_dirty` line in `settle`: `pending` reads
+/// the buffered `"pending"`.
 #[tokio::test]
-async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<()> {
+async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     use crate::consumer::middleware::tests::test_support::RecordingDedup;
     use crate::consumer::partition::ShutdownPhase;
     use crate::state::MemoryBackend;
@@ -389,7 +391,7 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison PENDING's stage so `settle`'s own `finalize` hits Skip; FLOOR's
+    // Poison PENDING's stage so the seal gives a rejected stage; FLOOR's
     // mid-handler `commit()` uses `write_resolved` and is untouched.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
@@ -431,17 +433,12 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
 
     let (g, committed, aborted) = guard();
     let probe = ViewProbe::<AsFinal>::new();
+    end_attempt(&context).await;
     settle(&probe, context, g, Ok(0)).await;
 
     let obs = probe.observation().ok_or_else(|| eyre!("hook fires"))?;
-    // The permanent-skip arm commits defensively.
-    assert_arm(
-        "permanent-finalize-failure",
-        &obs,
-        &committed,
-        &aborted,
-        true,
-    )?;
+    // The rejected-stage arm restores and commits.
+    assert_arm("rejected-stage", &obs, &committed, &aborted, true)?;
     Ok(())
 }
 

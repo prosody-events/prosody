@@ -10,7 +10,6 @@ use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::marker::decode_marker_payload;
 use crate::state::marker::{EventMarker, MarkerVersion};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::session::Promoted;
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{MemoryDeduplicationStore, evidence, run_admit_soundness};
@@ -280,11 +279,13 @@ async fn legacy_deregistration(value: u8) -> Result<()> {
     Ok(())
 }
 
-/// Failed stages and repaired promotes remove the admission proof.
+/// A rejected stage and a promote that shutdown stops remove the admission
+/// proof. A complete promote keeps it.
 async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::registry::CollectionDef;
-    use crate::state::session::{Finalized, sealed::StateLifecycle};
+    use crate::state::session::StageResult;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
+    use crate::state::tests::support::seal_attempt;
     use crate::timers::test_support::setup_timer_manager;
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
@@ -332,39 +333,27 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
                 .seed(StateType::Application, name, &value_cell(), Some(&[value]))
                 .await;
         }
-        if mode.is_multiple_of(4) {
+        let rejected = mode.is_multiple_of(3);
+        if rejected {
             cell.set_poison(Some(Poison::WriteProvisional(
                 names[0].clone(),
                 ErrorCategory::Permanent,
             )));
         }
-        let finalized = session.finalize().await;
-        if mode.is_multiple_of(4) {
-            ensure!(finalized.is_err());
+        let alert = RetryAlert::default();
+        let stage = seal_attempt(&session).await?;
+        if rejected {
+            ensure!(matches!(stage, StageResult::Rejected(_)));
+            ensure!(stage.restore(&alert, || false).await);
         } else {
-            let Finalized::Staged(staged) = finalized? else {
+            let StageResult::Staged(staged) = stage else {
                 return Ok(false);
             };
-            if mode % 4 == 1 {
-                cell.set_poison(Some(Poison::Collection(
-                    names[0].clone(),
-                    ErrorCategory::Permanent,
-                )));
-            }
-            let alert = RetryAlert::default();
-            match staged.promote(&alert, || mode % 4 == 2).await {
-                Promoted::Complete => ensure!(mode % 4 == 3),
-                Promoted::Torn(rejected) => {
-                    ensure!(mode % 4 == 1);
-                    ensure!(rejected.abort(&alert, || false).await);
-                }
-                Promoted::Abandoned => ensure!(mode % 4 == 2),
-                Promoted::Rejected(_) => return Ok(false),
-            }
+            ensure!(staged.promote(&alert, || mode % 3 == 1).await == (mode % 3 == 2));
         }
         cell.set_poison(None);
         ensure!(
-            checks.contains(&key.key).await? == (mode % 4 == 3),
+            checks.contains(&key.key).await? == (mode % 3 == 2),
             "a failed settle retained its admission proof"
         );
         ensure!(

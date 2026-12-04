@@ -58,7 +58,7 @@ impl CassandraCellResources {
             .map(|(cell, _)| cell);
         Ok(value
             .filter(|_| evidence.survives(cell))
-            .and_then(|value| resolve_for_reader(&value, &evidence).cloned()))
+            .and_then(|value| resolve_for_reader(cell, &value, &evidence).cloned()))
     }
 
     /// Reads one section's coordinates and returns answers in input order.
@@ -84,7 +84,9 @@ impl CassandraCellResources {
                     .transpose()
                     .map(|cell| {
                         cell.filter(|_| evidence.survives(key))
-                            .and_then(|(cell, _)| resolve_for_reader(&cell, &evidence).cloned())
+                            .and_then(|(cell, _)| {
+                                resolve_for_reader(key, &cell, &evidence).cloned()
+                            })
                     });
                 ready(answer)
             })
@@ -104,7 +106,7 @@ impl CassandraCellResources {
             pin_mut!(pages);
             let (evidence, mut row) = try_join!(self.reader_evidence(id), pages.try_next())?;
             while let Some((key, cell)) = row {
-                if evidence.survives(key.as_ref()) && let Some(bytes) = resolve_for_reader(&cell, &evidence).cloned() {
+                if evidence.survives(key.as_ref()) && let Some(bytes) = resolve_for_reader(key.as_ref(), &cell, &evidence).cloned() {
                     yield (key, bytes);
                 }
                 row = pages.try_next().await?;

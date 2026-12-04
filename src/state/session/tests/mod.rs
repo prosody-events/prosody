@@ -1,9 +1,9 @@
 //! Session operations must match the value model.
 //!
 //! The property uses one shared dirty store across successive event scopes.
-//! It checks reads, collection drains, reset, finalize, and admission after
-//! failed promotion. Mid-handler commits form an irreversible committed base.
-//! A successful finalize drains the overlay and returns one frozen stage.
+//! It checks reads, collection drains, the seal, reset, and admission.
+//! Mid-handler commits form an irreversible committed base. A successful
+//! seal drains the overlay and stores one frozen stage.
 //!
 //! Focused tests cover collection isolation, terminated handles, stage retry,
 //! and the durable marker. Middleware tests exercise the settlement boundary.
@@ -11,7 +11,6 @@
 use super::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::codec::JsonCodec;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::ErrorCategory;
 use crate::error::RetryAlert;
 use crate::state::StateAccessError;
 use crate::state::StateBackend;
@@ -23,11 +22,11 @@ use crate::state::manager::EventStateScope;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
 use crate::state::store::CellRead;
 use crate::state::tests::cell_suite::{
     FailingCellStore, MemoryDeduplicationStore, Poison, PoisonHandle, value_cell,
 };
+pub(super) use crate::state::tests::support::seal_attempt as seal;
 use crate::state::tests::support::{assert_no_settlement_residue, probe};
 use crate::state::{
     CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType, StoreOutcome,
@@ -39,6 +38,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+mod attempts;
 mod counts;
 mod lifecycle;
 mod multi;
@@ -403,29 +403,12 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     Ok(())
 }
 
-/// A permanent promote failure restores the committed base.
-async fn promote_receipt(
-    fx: &Fixture,
-    staged: super::sealed::Staged<TestStore, ()>,
-    fail_promote: bool,
-) -> Result<()> {
-    if fail_promote {
-        fx.set_poison(Some(Poison::Collection(
-            fx.value_name.clone(),
-            ErrorCategory::Permanent,
-        )));
+/// Promotes a stage on a healthy store. No settlement residue may remain.
+async fn promote_receipt(fx: &Fixture, staged: super::sealed::Staged<TestStore, ()>) -> Result<()> {
+    if !staged.promote(&RetryAlert::default(), || false).await {
+        bail!("promote incomplete on a healthy store");
     }
-    match staged.promote(&RetryAlert::default(), || false).await {
-        Promoted::Complete => assert!(!fail_promote),
-        Promoted::Rejected(rejected) => {
-            assert!(fail_promote);
-            assert!(rejected.abort(&RetryAlert::default(), || false).await);
-        }
-        _ => bail!("unexpected promote result"),
-    }
-    fx.set_poison(None);
-    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
-    Ok(())
+    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await
 }
 
 /// Seeding and inspection seams for the suites, so a test can arrange overlay

@@ -15,9 +15,9 @@ pub(super) struct Backing<'a> {
 /// alphabet, the model, and the assertions, so everything else lives here once:
 /// bind a fresh session per event, apply each op (`apply_op`, which also
 /// asserts mid-trace `pop`/`get` returns and reports mid-handler commits),
-/// `finalize`, resolve along the event's outcome (promote / rollback / crash →
+/// seal, resolve along the event's outcome (promote / rollback / crash →
 /// admission), advance the model — the full scratch on a commit (or always, for
-/// a `ReadUncommitted` collection, whose `finalize` commits everything), the
+/// a `ReadUncommitted` collection, whose seal commits everything), the
 /// last `commit()`-landed snapshot otherwise — then assert the committed
 /// collection through a fresh read-back session (`assert`, which absorbs any
 /// kind-specific check such as Map's `KeysetPresence`).
@@ -67,10 +67,7 @@ where
             }
         }
 
-        let finalized = session
-            .finalize()
-            .await
-            .map_err(|e| eyre!("finalize: {e}"))?;
+        let stage = seal_attempt(&session).await?;
         if ev.outcome.commits() {
             dedup
                 .insert(event_dedup(event))
@@ -79,7 +76,7 @@ where
         }
         if !resolve_event(
             session,
-            finalized,
+            stage,
             ev.outcome,
             &cells,
             &dedup,
@@ -91,7 +88,7 @@ where
             return Ok(false);
         }
         model = if commit_mode == CommitMode::ReadUncommitted || ev.outcome.commits() {
-            // ReadUncommitted commits everything at `finalize` — any outcome
+            // ReadUncommitted commits everything at the seal — any outcome
             // that reached it takes the full scratch (nothing provisional
             // exists for admission to resolve).
             scratch

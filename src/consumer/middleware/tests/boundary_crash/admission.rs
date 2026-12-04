@@ -39,7 +39,9 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     };
     let id = dedup_uuid_for_message(identity, &message);
     let message = message.into_uncommitted(tracker.take(0).await?);
-    let handler = ProbeHandler::ok(0);
+    let probe = ProbeHandler::ok(0);
+    let log = probe.log.clone();
+    let handler = LeafHandler::new(probe);
     Box::pin(process_event(
         UncommittedEvent::Message(message),
         &handler,
@@ -50,10 +52,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         SpanRelation::default(),
     ))
     .await;
-    ensure!(
-        handler.log.lock().len() == 2,
-        "admission blocked the next event"
-    );
+    ensure!(log.lock().len() == 2, "admission blocked the next event");
     ensure!(dedup.exists(id).await?);
     ensure!(checks.contains(&key).await?);
     ensure!(

@@ -2,7 +2,7 @@
 //!
 //! Each runner drives a generated multi-event trace through the **real**
 //! [`KeyedStateSession`] lifecycle — handler ops buffer into the dirty overlay,
-//! `finalize` stages them in one co-stamped batch, then the event commits
+//! the seal stages them in one co-stamped batch, then the event commits
 //! (promote), aborts (rollback), or crashes (a fresh store over the same warm
 //! `MemoryCells` recovers through the admission). After every event the
 //! collection's observable state must equal a plain `VecDeque`/`BTreeMap` model
@@ -13,7 +13,7 @@
 //! emptiness, survivor repopulation, abort exactness), and the
 //! keyset-and-entries-promote-together crash atomicity. The lifecycle
 //! properties run in **both** commit modes: `ReadCommitted` settles along the
-//! outcome, `ReadUncommitted` commits everything at `finalize` regardless of
+//! outcome, `ReadUncommitted` commits everything at the seal regardless of
 //! the outcome.
 //!
 //! Both op alphabets include the mid-handler `Commit`: the runner
@@ -49,12 +49,11 @@ use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, KeyedStateSession, SessionParts, TerminationWatch};
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
-use crate::state::tests::support::admit_collection;
 use crate::state::tests::support::seed_commit_evidence;
+use crate::state::tests::support::{admit_collection, seal_attempt};
 use crate::state::{
     CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
     StateName, StateType,
@@ -138,7 +137,7 @@ fn make_session(
 
 /// [`make_session`] over a caller-owned dirty workspace, so a test can snapshot
 /// the per-event buffered cells (the Map TTL keyset-refresh property inspects
-/// what `finalize` will stage through it).
+/// what the seal will stage through it).
 fn make_session_with_dirty(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -192,7 +191,7 @@ where
 /// Returns `false` if admission fails or leaves residue.
 async fn resolve_event(
     session: SuiteSession,
-    finalized: Finalized<MemoryCellStore, ()>,
+    stage: StageResult<MemoryCellStore, ()>,
     outcome: Outcome,
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -201,17 +200,14 @@ async fn resolve_event(
 ) -> Result<bool> {
     match outcome {
         Outcome::Commit => {
-            if let Finalized::Staged(staged) = finalized
-                && !matches!(
-                    staged.promote(&RetryAlert::default(), || false).await,
-                    Promoted::Complete
-                )
+            if let StageResult::Staged(staged) = stage
+                && !staged.promote(&RetryAlert::default(), || false).await
             {
                 return Err(eyre!("promote incomplete on a healthy store"));
             }
         }
         Outcome::Abort => {
-            if let Finalized::Staged(staged) = finalized {
+            if let StageResult::Staged(staged) = stage {
                 drop(staged);
                 admit_collection(&MemoryCellStore::new(cells.clone()), dedup, collection_ref)
                     .await?;
@@ -219,13 +215,13 @@ async fn resolve_event(
         }
         Outcome::CrashCommitted | Outcome::CrashAborted => {
             // Dropping the receipt (and session) IS the crash: the durable
-            // staged cells and the dedup store survive; the in-memory record dies.
-            if matches!(outcome, Outcome::CrashCommitted)
-                && matches!(finalized, Finalized::Staged(_))
+            // staged cells and the dedup store survive; the in-memory record
+            // dies.
+            if matches!(outcome, Outcome::CrashCommitted) && matches!(stage, StageResult::Staged(_))
             {
                 seed_commit_evidence(&MemoryCellStore::new(cells.clone()), collection_ref).await?;
             }
-            drop(finalized);
+            drop(stage);
             drop(session);
             // A cold store over the same warm backing — exactly a restart.
             let store = MemoryCellStore::new(cells.clone());
@@ -245,9 +241,9 @@ async fn resolve_event(
     Ok(true)
 }
 
-/// Finalizes and promotes an event, then records its dedup id.
+/// Seals and promotes an event, then records its dedup id.
 /// The physical cells must contain no settlement residue afterward.
-pub(crate) async fn finalize_and_promote<L>(
+pub(crate) async fn stage_and_promote<L>(
     session: &L,
     dedup: &MemoryDeduplicationStore,
     dedup_id: Uuid,
@@ -257,24 +253,23 @@ pub(crate) async fn finalize_and_promote<L>(
 where
     L: StateLifecycle,
 {
-    let finalized = session
-        .finalize()
-        .await
-        .map_err(|e| eyre!("finalize: {e}"))?;
+    let stage = seal_attempt(session).await?;
     dedup
         .insert(dedup_id)
         .await
         .map_err(|e| eyre!("marker: {e}"))?;
-    if let Finalized::Staged(staged) = finalized {
-        if !matches!(
-            staged.promote(&RetryAlert::default(), || false).await,
-            Promoted::Complete
-        ) {
-            bail!("promote incomplete on a healthy store");
+    match stage {
+        StageResult::Staged(staged) => {
+            if !staged.promote(&RetryAlert::default(), || false).await {
+                bail!("promote incomplete on a healthy store");
+            }
+            assert_no_settlement_residue(cells, collection).await
         }
-        assert_no_settlement_residue(cells, collection).await?;
+        StageResult::Clean => Ok(()),
+        StageResult::Rejected(_) | StageResult::Abandoned => {
+            bail!("the seal failed on a healthy store")
+        }
     }
-    Ok(())
 }
 
 /// `KeysetPresence` (Map): whenever the map holds any live entry, the raw

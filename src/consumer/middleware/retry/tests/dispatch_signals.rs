@@ -484,7 +484,7 @@ async fn shutdown_during_sleep_does_not_double_fire_apply_hook() -> Result<()> {
 // the session gate) and bumps the attempt epoch before the next attempt runs.
 // Two things follow, both pinned here over a **real** session end to end
 // through `settle` (every other retry test drives the inert `UnavailableState`
-// session, whose `finalize` is always `Clean`):
+// session, whose stage result is always `Clean`):
 //
 //  * a later successful attempt stages only its own writes, and the boundary
 //    records the event's marker exactly once, for the final attempt (the

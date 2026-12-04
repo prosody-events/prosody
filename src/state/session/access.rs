@@ -75,7 +75,7 @@ impl StateDescriptor for LifecycleAccess {
 /// two marker methods — never the raw session, so it cannot reach the
 /// settlement surface. This is the tunnel-narrowing enforcement: dedup and
 /// defer-reload bind [`MarkerAccess`] and get one of these, so they cannot
-/// import `sealed::StateLifecycle` and call `close_gate` / `finalize`.
+/// import `sealed::StateLifecycle` and call `close_gate` / `seal`.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {

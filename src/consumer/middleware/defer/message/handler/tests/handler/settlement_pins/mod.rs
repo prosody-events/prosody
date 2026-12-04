@@ -14,6 +14,7 @@ use crate::consumer::middleware::defer::message::handler::{
 };
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     RecordingSession, RecordingTimer, StagingError, committed_json_value,
     recording_session_with_loader,
@@ -151,14 +152,8 @@ impl FallibleHandler for StagingLeaf {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for StagingLeaf {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 type PinStack = MessageDeferHandler<
-    DeduplicationHandler<StagingLeaf, MemoryDeduplicationStore>,
+    DeduplicationHandler<LeafHandler<StagingLeaf>, MemoryDeduplicationStore>,
     FailableStore<MemoryMessageDeferStore>,
     MemoryLoader<Value>,
     AlwaysDefer,
@@ -189,7 +184,7 @@ impl Fixture {
         let telemetry = Telemetry::new();
         let handler = MessageDeferHandler {
             handler: DeduplicationHandler {
-                inner: leaf.clone(),
+                inner: LeafHandler::new(leaf.clone()),
                 store: dedup_store.clone(),
             },
             loader: loader.clone(),

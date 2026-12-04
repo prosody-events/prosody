@@ -23,11 +23,11 @@ use self::cell_suite::{
 use self::cell_suite::{SECTIONS, bytes, cell_in};
 use self::collection_suite::{
     DequeCapacityShape, DequeConstraints, DequeHoles, DequeInterleave, DequeTrace, MapGetManyInput,
-    MapInterleave, MapKeyHoles, MapTrace, StreamConstraints, finalize_and_promote,
-    run_deque_capacity_convergence, run_deque_constraint_parity, run_deque_holes,
-    run_deque_stream_interleave, run_deque_trace, run_map_get_many_parity_trace,
-    run_map_key_scan_holes, run_map_keyset_exact_trace, run_map_query_trace,
-    run_map_stream_interleave, run_map_ttl_keyset_refresh_trace,
+    MapInterleave, MapKeyHoles, MapTrace, StreamConstraints, run_deque_capacity_convergence,
+    run_deque_constraint_parity, run_deque_holes, run_deque_stream_interleave, run_deque_trace,
+    run_map_get_many_parity_trace, run_map_key_scan_holes, run_map_keyset_exact_trace,
+    run_map_query_trace, run_map_stream_interleave, run_map_ttl_keyset_refresh_trace,
+    stage_and_promote,
 };
 use self::publication_suite::{PublicationTrace, run_publication_trace};
 use self::support::{CountingCellStore, CountingResolver, ResolveCounter, fresh_collection};

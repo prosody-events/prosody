@@ -35,7 +35,7 @@ use super::super::{
     StoreOutcome,
 };
 use super::cell_suite::{MemoryDeduplicationStore, value_cell};
-use super::collection_suite::finalize_and_promote;
+use super::collection_suite::stage_and_promote;
 use super::support::{CountingCellStore, HoldingCellStore, Holds, probe};
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::middleware::RepinProof;

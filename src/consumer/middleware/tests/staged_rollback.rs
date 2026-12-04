@@ -86,7 +86,7 @@ impl SettlementHandler for SkipReadProbe {
     }
 }
 
-/// The permanent-finalize-`Skip` arm must fire `after_commit` through
+/// The rejected-stage arm must fire `after_commit` through
 /// `fire_apply_hook`, not a direct call: a settle context left STALE by a
 /// nested retry's epoch bump is re-stamped current before the hook reads.
 /// Without the stamp the hook's typed read errors `Terminated` — the one
@@ -113,7 +113,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     registry.register(&cart(), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison the STAGE path so `settle`'s own `finalize` hits Skip.
+    // Poison the stage path so the seal gives a rejected stage.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
         StateName::try_new("cart")?,
@@ -141,7 +141,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     // A nested retry's epoch bump: `reset` discards the (empty) dirty and
     // bumps the shared epoch, leaving THIS clone pinned stale. Buffer the
     // poisoned write through a live re-pinned clone (shared dirty overlay),
-    // so `finalize` stages it and hits the poison — while the settle still
+    // so the seal stages it and hits the poison — while the settle still
     // receives the stale clone.
     session.reset(RepinProof::for_test()).await;
     let live = session.repin(RepinProof::for_test());
@@ -156,6 +156,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     let handler = SkipReadProbe { read: read.clone() };
     let (guard, committed, _aborted) = RecordingGuard::new();
 
+    end_attempt(&context).await;
     settle(&handler, context, guard, Ok(0)).await;
 
     assert_eq!(

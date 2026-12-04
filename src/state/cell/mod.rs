@@ -20,6 +20,7 @@
 //!   The disk cache relies on the session gate's exclusive hold (KV4 on
 //!   `Cached`); the reader cache checks under its own lock.
 
+use super::cell_key::CellRef;
 use super::event_ref::EventRef;
 use super::marker::ReaderEvidence;
 use super::store::CELL_BATCH;
@@ -215,18 +216,21 @@ impl<P: Projection> Cell<P> {
     }
 }
 
-/// Resolves one external read from positive evidence, without a durable write.
+/// Resolves one external read of the cell at `key` from positive evidence,
+/// without a durable write.
 pub(crate) fn resolve_for_reader<'a, P: Projection>(
+    key: CellRef<'_>,
     cell: &'a Cell<P>,
     evidence: &ReaderEvidence,
 ) -> Option<&'a P::Payload> {
     match cell {
-        Cell::Provisional(cell) if evidence.committed(cell.event()) => cell.data(),
-        // Legacy split stages and legacy residue orphaned by admit can leave cells without a Staged
-        // row. Concurrent V4 chunks and delayed retries can produce the same state within
-        // their arrival skew. Both cases project prev until the cells expire under their
-        // own TTL. The skew changes only TTL precision: those cells were already due to
-        // vanish within that interval. Cassandra resolves TTLs to one second.
+        Cell::Provisional(cell) if evidence.accepts(key, cell.event()) => cell.data(),
+        // Some provisional cells have no certified Staged row that lists them.
+        // Legacy split stages and legacy residue orphaned by admit leave such
+        // cells. So does a late stage write of an earlier attempt of the same
+        // event, and so do concurrent V4 chunks and delayed retries within
+        // their arrival skew. Each case projects prev until a later write
+        // replaces the cell or its TTL ends it.
         _ => cell.project_committed(),
     }
 }

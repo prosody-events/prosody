@@ -154,7 +154,7 @@ use crate::timers::Trigger;
 /// re-dispatch on the next poll, which produces a new invocation with
 /// its own apply hook). [`retry`] owns the only other `EventHandler`
 /// boundary; both route their final outcome through the shared `settle`
-/// durability sequence (see
+/// boundary (see
 /// [`crate::consumer::middleware::FallibleEventHandler`]).
 ///
 /// [`EventHandler`]: crate::consumer::EventHandler

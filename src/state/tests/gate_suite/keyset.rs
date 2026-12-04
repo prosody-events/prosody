@@ -43,7 +43,7 @@ pub(super) fn gate_serializes_racing_keyset_rmw() -> Result<()> {
             .map_err(|_| eyre!("set(9) hung"))??
             .map_err(|e| eyre!("set(9): {e}"))?;
 
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &fx.dedup,
             Uuid::from_u128(1),
@@ -171,7 +171,7 @@ pub(super) fn gate_overflows_keyset_at_the_limit() -> Result<()> {
             .map_err(|_| eyre!("set(4) hung"))??
             .map_err(|e| eyre!("set(4): {e}"))?;
 
-        finalize_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
+        stage_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
 
         // The serial second set exceeds the limit → Overflowed.
         let keyset = CellRead::<Values>::read(&fx.counting, &id, map::keyset_cell().as_ref())
@@ -240,7 +240,7 @@ pub(super) fn map_keyset_rotating_stays_tracked() -> Result<()> {
                 .set(&step, Value::from(step))
                 .await
                 .map_err(|e| eyre!("{e}"))?;
-            finalize_and_promote(&session, &fx.dedup, event, &fx.cells, &id).await?;
+            stage_and_promote(&session, &fx.dedup, event, &fx.cells, &id).await?;
         }
 
         // A fresh stream over the live window {3,4,5} takes the Tracked arm.
@@ -316,7 +316,7 @@ pub(super) fn map_keyset_removal_heals_oversized() -> Result<()> {
         let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
         handle.remove(&1).await.map_err(|e| eyre!("{e}"))?;
         handle.remove(&2).await.map_err(|e| eyre!("{e}"))?;
-        finalize_and_promote(&session, &fx.dedup, Uuid::from_u128(2), &fx.cells, &id).await?;
+        stage_and_promote(&session, &fx.dedup, Uuid::from_u128(2), &fx.cells, &id).await?;
 
         // The healed frame ({3,4,5}) takes the point-get arm — no scan.
         fx.counting.reset();

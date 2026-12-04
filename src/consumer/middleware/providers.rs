@@ -38,10 +38,11 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
-use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
+use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler, end_attempt};
 
 /// The chain terminator [`into_provider`] mints around the user's leaf
-/// handler. Its crate-internal settlement
+/// handler. It stages keyed state at the end of each successful call, before
+/// the result leaves the attempt. Its crate-internal settlement
 /// classification is final on both sides — the leaf's result is the event's
 /// own outcome, by definition. Minting it here (instead of a blanket
 /// classification over all handlers) keeps the classification an explicit,
@@ -58,6 +59,20 @@ impl<H> LeafHandler<H> {
     pub(crate) fn new(handler: H) -> Self {
         Self(handler)
     }
+}
+
+/// Runs one handler call. A successful call stages its keyed state before
+/// it returns. A failed call stages nothing.
+async fn attempt<C, T, E, F>(context: C, call: impl FnOnce(C) -> F) -> Result<T, E>
+where
+    C: EventContext,
+    F: Future<Output = Result<T, E>>,
+{
+    let result = call(context.clone()).await;
+    if result.is_ok() {
+        end_attempt(&context).await;
+    }
+    result
 }
 
 impl<H> FallibleHandler for LeafHandler<H>
@@ -77,7 +92,10 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.0.on_message(context, message, demand_type).await
+        attempt(context, |context| {
+            self.0.on_message(context, message, demand_type)
+        })
+        .await
     }
 
     async fn on_excise<C>(
@@ -89,19 +107,25 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.0.on_excise(context, message, demand_type).await
+        attempt(context, |context| {
+            self.0.on_excise(context, message, demand_type)
+        })
+        .await
     }
 
-    fn on_timer<C>(
+    async fn on_timer<C>(
         &self,
         context: C,
         trigger: Trigger,
         demand_type: DemandType,
-    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
+    ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.0.on_timer(context, trigger, demand_type)
+        attempt(context, |context| {
+            self.0.on_timer(context, trigger, demand_type)
+        })
+        .await
     }
 
     fn after_commit<C>(

@@ -159,7 +159,7 @@ impl<P: CassandraProjection> CellRead<P> for CassandraStore {
             Some(row) => decode_point::<P>(row).map_err(ResolveCellError::Store)?,
             None => (Cell::Resolved(Committed::new(None)), None),
         };
-        let committed = EvidenceLookup::new(self, id).resolve(raw).await?;
+        let committed = EvidenceLookup::new(self, id).resolve(cell, raw).await?;
         Ok((committed, ttl_seconds_to_duration(ttl)))
     }
 
@@ -178,12 +178,19 @@ impl<P: CassandraProjection> CellRead<P> for CassandraStore {
         batch
             .read(|coordinate| {
                 let row = take_row(&mut rows, coordinate);
+                let key = CellRef {
+                    section,
+                    coordinate,
+                };
                 async move {
                     let (raw, ttl) = match row {
                         Some(row) => decode_point::<P>(row).map_err(ResolveCellError::Store)?,
                         None => (Cell::Resolved(Committed::new(None)), None),
                     };
-                    Ok((lookup.resolve(raw).await?, ttl_seconds_to_duration(ttl)))
+                    Ok((
+                        lookup.resolve(key, raw).await?,
+                        ttl_seconds_to_duration(ttl),
+                    ))
                 }
             })
             .await
@@ -201,7 +208,7 @@ impl<P: CassandraProjection> CellRead<P> for CassandraStore {
 
             let lookup = EvidenceLookup::new(self, collection);
             while let Some((key, raw)) = pages.try_next().await.map_err(ResolveCellError::Store)? {
-                let committed = lookup.resolve(raw).await?;
+                let committed = lookup.resolve(key.as_ref(), raw).await?;
                 if let Some(bytes) = committed.into_inner() {
                     yield (key, bytes);
                 }

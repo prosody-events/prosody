@@ -2,7 +2,7 @@
 //!
 //! [`DirtyStore`] is the in-memory write buffer the [`Overlay`] reads and
 //! writes: handler `set`/`clear` ops land here as the latest staged outcome per
-//! cell, and `finalize` reads them back when it stages provisional cells. It
+//! cell, and the seal reads them back when it stages provisional cells. It
 //! holds, per cell, just [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`] —
 //! single-writer-per-key makes every cell last-writer-wins, so there is no op
 //! algebra and no compaction fold.
@@ -88,7 +88,7 @@ pub type TouchedCollection = ((StateType, StateName), ClearedSections, CellSnaps
 /// payloads; [`DirtyStore::touched_collections`] returns it.
 pub type TouchedCollectionNames = SmallVec<[(StateType, StateName); COLLECTIONS_INLINE]>;
 
-/// One event's touched collections — the `finalize` work-list, inline for the
+/// One event's touched collections — the seal work-list, inline for the
 /// common handful.
 pub type TouchedCollections = SmallVec<[TouchedCollection; COLLECTIONS_INLINE]>;
 
@@ -155,7 +155,7 @@ impl DirtyStore {
     /// last-writer-wins per cell plus the marker, no op algebra. Discarding
     /// buffered `Cleared` cells too is sound: under the marker they read
     /// identically (absent), and the durable clear's gap erase subsumes every
-    /// pre-marker outcome — `finalize` skips a `Cleared` cell in a cleared
+    /// pre-marker outcome — the seal skips a `Cleared` cell in a cleared
     /// section for the same reason. Race-free per key for the same reason as
     /// [`Self::clear_event`].
     pub fn clear_section(&self, collection: &CollectionId, section: Section) {
@@ -260,7 +260,7 @@ impl DirtyStore {
     }
 
     /// Groups this event's (one `key`) dirty state by collection — the
-    /// `finalize` work-list. Each entry pairs a `(state_type, name)` with its
+    /// seal work-list. Each entry pairs a `(state_type, name)` with its
     /// cleared sections (dirty clear markers) and its touched
     /// `(cell, outcome)` set; a marker-only collection appears with an empty
     /// cell set. The caller rebuilds the [`CollectionId`] from its own state

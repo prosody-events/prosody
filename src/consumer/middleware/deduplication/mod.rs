@@ -14,7 +14,7 @@
 //! inner runs. The marker it checks is the boundary-readable message
 //! identity (`message_marker()` — the session `EventRef`'s dedup id, or the
 //! deferred-reload override), and the marker **write** belongs to the
-//! `settle` durability boundary, strictly after the stage — filter and
+//! `settle` durability boundary, strictly after the promote — filter and
 //! record read the same accessor, so they cannot disagree, and the commit
 //! marker can never precede the durable state it certifies. Deduplication is
 //! mandatory; there is no disabled variant.
@@ -357,7 +357,7 @@ where
         // correct. `Store(_)` is classified Transient (see `ClassifyError`
         // below), so the outer retry layer redrives the whole stack and the
         // inner sees a fresh invocation. (The marker is never written here;
-        // the `settle` boundary records it after the stage.) Apply hooks
+        // the `settle` boundary records it after the promote.) Apply hooks
         // are best-effort by design — see `FallibleHandler::after_commit`.
         match result {
             Ok(Some(output)) => self.inner.after_commit(context, Ok(output)).await,

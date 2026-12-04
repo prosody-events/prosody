@@ -367,8 +367,8 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     /// It is still infallible, because it touches only the in-memory dirty
     /// buffer. Two sessions discard nothing and return
     /// [`StoreOutcome::NoOp`]: a terminated one (the partition shuts down, or
-    /// the event is cancelled) and a **closed** one (the settle boundary
-    /// already snapshotted it). That is the containment every other command
+    /// the event is cancelled) and a **closed** one (the seal or the settle
+    /// boundary closed it). That is the containment every other command
     /// gets from the live guard and the gate's closure check. The infallible
     /// signature cannot surface an error, so it reads as a `NoOp`. It stops a
     /// stale clone that outlived its event from draining a later same-key

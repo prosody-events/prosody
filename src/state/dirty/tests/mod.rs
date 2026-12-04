@@ -112,7 +112,7 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
 /// `range` seek through the strict-separator bounds ([`Edge`]) answered
 /// **empty** for the surviving sibling section — `section_snapshot` and
 /// `touched` both missed all seven cells while point `lookup`s still found
-/// them, so `finalize` would silently stage nothing: a lost write. The fix is
+/// them, so the seal would silently stage nothing: a lost write. The fix is
 /// [`remove_span`]'s snapshot-then-point-remove; this pin replays the shrunk
 /// trace that exposed it (from `prop_memory_cached_overlay_view`).
 #[test]
@@ -153,7 +153,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     store.clear_section(&c, Section::new(0));
 
     // Section 1's seven buffered cells survive the sibling sweep — for the
-    // scan leg (section_snapshot) and the finalize work-list (touched) alike.
+    // scan leg (section_snapshot) and the seal work-list (touched) alike.
     let survivors: Vec<u8> = store
         .section_snapshot(&c, Section::new(1))
         .iter()
@@ -177,7 +177,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     assert_eq!(
         staged,
         [0, 1, 2, 4, 5, 7, 9],
-        "the finalize work-list lost the sibling section's cells: {cells:?}"
+        "the seal work-list lost the sibling section's cells: {cells:?}"
     );
     Ok(())
 }

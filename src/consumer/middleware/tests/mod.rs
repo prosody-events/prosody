@@ -60,6 +60,9 @@ impl ClassifyError for TestError {
 
 impl FallibleEventHandler for ProbeHandler {}
 
+/// A probe behind the leaf adapter stages keyed state like a production leaf.
+impl FallibleEventHandler for LeafHandler<ProbeHandler> {}
+
 impl SettlementHandler for ProbeHandler {
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
         Settlement::Final
@@ -457,18 +460,15 @@ async fn pass_through_middleware_forwards_after_abort_on_terminal() -> color_eyr
 /// A permanent stage failure preserves committed state for the apply hook.
 mod staged_rollback;
 
-/// Post-settle hook visibility: `finalize` drains the event's dirty overlay
-/// on success, so the apply hooks read the **lower store** — the per-cell
-/// committed projection, where an own-event provisional cell answers its
-/// committed base `prev` — never the event's pre-settle overlay. One pin per
-/// ruled-on window: the arm-shutdown rollback's `after_abort` reads the
-/// restored committed base; the ambiguous marker-record shutdown's
-/// `after_abort` reads `prev` (staged cells deliberately left provisional);
-/// the `Incomplete`-promote `after_commit` reads the mixed per-cell view
-/// (promoted cells the new values, un-promoted cells `prev`).
+/// Post-settle hook visibility. The apply hooks read the lower store, where
+/// an own-event provisional cell answers its committed base `prev`. They
+/// never read the dirty overlay of the event. One test covers each window:
+/// the shutdown rollback, the ambiguous dedup record, and a rejected promote
+/// that repeats until it completes.
 mod hook_visibility;
 mod marker_record_must_succeed;
 mod settled_view;
 mod settlement_classification;
 
+mod attempts;
 mod boundary_crash;

@@ -11,6 +11,7 @@ async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Resul
 
     let probe = ViewProbe::<AsFinal>::new();
     // Graceful window read happens inside the probe's hook (floor == base).
+    end_attempt(&context).await;
     settle(&probe, context, g, Ok(0)).await;
     assert_eq!(committed.load(Ordering::SeqCst), 1);
     let obs = probe.observation().ok_or_else(|| eyre!("hook fires"))?;

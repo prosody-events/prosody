@@ -131,7 +131,7 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
             return Ok(false);
         }
 
-        finalize_and_promote(&session, &dedup, event_dedup(event), &store_cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &store_cells, id).await?;
 
         // Committed read-back: the span equals the model (holes included).
         let read = read_session(i + 1);

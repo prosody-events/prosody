@@ -187,7 +187,7 @@ where
                 };
                 if let Some(provisional) = store.provisional_cell_at(&id, cell).await? {
                     EvidenceLookup::new(&store, collection.id())
-                        .resolve(Provisional(provisional))
+                        .resolve(cell.as_ref(), Provisional(provisional))
                         .await?;
                 }
             }

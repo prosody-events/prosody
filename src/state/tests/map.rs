@@ -71,7 +71,7 @@ pub(super) fn map_stream_issues_no_scans() -> Result<()> {
             StateType::Application,
             StateName::try_new("mp")?,
         );
-        finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
         // Warm-Tracked arm: pure point gets in key order, both directions.
         for (n, (dir, expected)) in [
@@ -150,7 +150,7 @@ pub(super) fn map_overflowed_stream_issues_one_scan() -> Result<()> {
             StateType::Application,
             StateName::try_new("mp-of")?,
         );
-        finalize_and_promote(&session, &dedup, Uuid::from_u128(0), &cells, &of_id).await?;
+        stage_and_promote(&session, &dedup, Uuid::from_u128(0), &cells, &of_id).await?;
 
         counting.reset();
         let event = EventRef::Message {
@@ -183,7 +183,7 @@ pub(super) fn map_overflowed_stream_issues_one_scan() -> Result<()> {
         );
 
         handle.remove(&0).await?;
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &dedup,
             Uuid::from_u128(u128::MAX - 100),

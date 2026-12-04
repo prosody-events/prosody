@@ -5,21 +5,21 @@
 //! operations through the session gate. The gate serializes operations and
 //! fences stale attempt handles.
 //!
-//! The framework closes the gate after the handler returns. Finalize stages
-//! each `ReadCommitted` collection and returns a linear receipt.
-//! `ReadUncommitted` collections write resolved values during finalize. The
-//! boundary promotes the receipt before it records dedup evidence and commits
-//! the source.
+//! The seal at the end of each successful attempt closes the gate and stages
+//! each `ReadCommitted` collection under a stage id of that attempt.
+//! `ReadUncommitted` collections write resolved values during the seal. The
+//! session holds the stage result until the settle boundary promotes it
+//! before it records dedup evidence and commits the source.
 //!
 //! `EventSession` bundles the writable session with sealed lifecycle and marker
 //! interfaces. Downstream code cannot implement those interfaces. Retry resets
-//! the overlay and advances the attempt epoch. A deferred reload retains its
-//! last message identity across that reset.
+//! the session: it restores the stage, discards the overlay, and advances the
+//! attempt epoch. A deferred reload retains its last message identity across
+//! that reset.
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
-use crate::state::marker::StageId;
 use crate::state::overlay::Overlay;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
@@ -27,10 +27,10 @@ use crate::state::{EventRef, StateBackend, StateKey};
 use crate::timers::duration::CompactDuration;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 pub(in crate::state) use sealed::MutatePermit;
-pub(crate) use sealed::{Finalized, MessageMarker, OpPermit, Promoted, SessionGate};
 use sealed::{MarkerIdentity, StateLifecycle};
+pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 
 mod access;
@@ -84,7 +84,13 @@ impl TerminationWatch {
     /// been cancelled.
     #[must_use]
     pub fn is_terminated(&self) -> bool {
-        *self.shutdown.borrow() >= ShutdownPhase::Cancelling || *self.cancel.borrow()
+        self.is_shutdown() || *self.cancel.borrow()
+    }
+
+    /// `true` once the partition is `Cancelling` or later. The stage and its
+    /// restore stop only on this signal, never on the event's cancel flag.
+    pub(crate) fn is_shutdown(&self) -> bool {
+        *self.shutdown.borrow() >= ShutdownPhase::Cancelling
     }
 }
 
@@ -167,10 +173,9 @@ where
     registry: Arc<CollectionDefRegistry>,
     state_key: StateKey,
     event: EventRef,
-    /// One id for the whole session. It stays the same across `finalize`
-    /// retries, so each re-stage overwrites Staged under the same id and a
-    /// Committed row from an earlier promote still certifies it.
-    stage_id: OnceLock<StageId>,
+    /// The stage result of the current attempt. The seal fills it; reset,
+    /// settle, and abandon take it. See [`StageResult`] for the invariant.
+    stage: SyncMutex<Option<StageResult<B::Cell, B::Checks>>>,
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,

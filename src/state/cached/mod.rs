@@ -228,7 +228,7 @@ async fn publish_written<T>(
 /// harmlessly: the drop coincides with assignment revocation (the keyspace and
 /// any stale entry die with it) or with an idempotent admission that
 /// re-attempts the repair. The one **user-droppable** caller — mid-handler
-/// `commit()` / `ReadUncommitted` finalize via [`Cached::write_resolved`] — is
+/// `commit()` / `ReadUncommitted` seal via [`Cached::write_resolved`] — is
 /// not covered by that argument (nothing re-runs a marker-free direct write);
 /// it is made drop-safe instead by `write_resolved`'s pre-call delete of the
 /// written cells, so a drop leaves them cold rather than stale.

@@ -172,16 +172,16 @@ pub trait CellStore: CellRead<Values> + CellRead<Presence> {
     ///
     /// # Staged row lifecycle
     ///
-    /// This verb creates or replaces Staged. Settle and admission delete it
-    /// through [`Self::commit_provisional`] or [`Self::abort_provisional`].
-    /// [`Self::write_resolved`] and [`Self::mark_resolved`] never write Staged.
+    /// This verb creates or replaces Staged. Promote, restore, and admission
+    /// delete it through [`Self::commit_provisional`] or
+    /// [`Self::abort_provisional`]. [`Self::write_resolved`] and
+    /// [`Self::mark_resolved`] never write Staged.
     ///
     /// [`ProvisionalStage`] guarantees that the marker lists every write.
     /// Split stages send the full marker with every chunk, so admission can
     /// find every provisional coordinate.
-    /// The session freezes the payload once per collection at `finalize`.
-    /// A retry can replace the same event's Staged row; handlers must produce
-    /// the same result across retries.
+    /// The seal freezes the payload once per collection. A later attempt of
+    /// the same event replaces the Staged row with its own stage id.
     ///
     /// This verb overwrites any Staged row. Admission resolves prior residue
     /// before dispatch. A clears-only stage supplies a payload with empty

@@ -16,12 +16,10 @@ use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::MessageMarker;
-use crate::state::session::Promoted;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{EventSession, Finalized, TerminationWatch};
+use crate::state::session::sealed::MarkerIdentity;
+use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
 use crate::state::store::{CellRead, CellStore};
-use crate::state::tests::support::seed_commit_evidence;
+use crate::state::tests::support::{seal_attempt, seed_commit_evidence};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
@@ -163,23 +161,21 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
     match cut {
         0 => {}
         1..=3 => {
-            let finalized = session.finalize().await?;
+            let stage = seal_attempt(session).await?;
             if cut == 2 {
                 seed_commit_evidence(cell, collection).await?;
             }
             if cut == 3 {
-                let Finalized::Staged(staged) = finalized else {
+                let StageResult::Staged(staged) = stage else {
                     return Err(eyre!("the handler did not stage"));
                 };
-                ensure!(matches!(
-                    staged.promote(&RetryAlert::default(), || false).await,
-                    Promoted::Complete
-                ));
+                ensure!(staged.promote(&RetryAlert::default(), || false).await);
             }
         }
         4 => {
             let (guard, entered, _release, ..) = GatedGuard::new();
             let task = tokio::spawn(async move {
+                end_attempt(&context).await;
                 settle(&handler, context, guard, Ok(0)).await;
             });
             entered.await?;
@@ -188,6 +184,7 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         }
         _ => {
             let (guard, committed, _) = RecordingGuard::new();
+            end_attempt(&context).await;
             settle(&handler, context, guard, Ok(0)).await;
             ensure!(committed.load(Ordering::SeqCst) == 1);
         }
@@ -204,6 +201,7 @@ async fn write_value<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         .set(json!(value))
         .await?;
     let (guard, ..) = RecordingGuard::new();
+    end_attempt(&context).await;
     settle(&ProbeHandler::ok(0), context, guard, Ok(0)).await;
     Ok(())
 }
@@ -231,6 +229,7 @@ async fn replay<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
             .state(Registered::new(cart()))?
             .set(json!(value))
             .await?;
+        end_attempt(&context).await;
     }
     let (guard, ..) = RecordingGuard::new();
     settle(&filter, context, guard, result).await;

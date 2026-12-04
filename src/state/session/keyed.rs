@@ -17,8 +17,8 @@ use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// The real per-event session over a partition's cell store.
 ///
@@ -86,7 +86,7 @@ where
         } = parts;
         Self {
             inner: Arc::new(SessionInner {
-                stage_id: OnceLock::new(),
+                stage: SyncMutex::new(None),
                 overlay: Overlay::new(dirty, cell),
                 dedup,
                 loader,
@@ -427,7 +427,7 @@ where
         // handle path is a single delegating call): the drain must serialize
         // with commit()'s snapshot→write→drain (KV4), and rollback's
         // infallible contract needs the gate's phase — a CLOSED session (the
-        // settle boundary already snapshotted it) discards nothing, expressed
+        // seal or the settle boundary closed it) discards nothing, expressed
         // as a NoOp because the signature cannot surface `SessionClosed`.
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.

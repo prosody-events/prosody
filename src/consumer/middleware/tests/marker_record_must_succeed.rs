@@ -266,6 +266,9 @@ async fn pure_timer_never_records_a_message_marker() -> Result<()> {
         let handler = ProbeHandler::ok(0);
         let (guard, committed, aborted) = RecordingGuard::new();
 
+        if result.is_ok() {
+            end_attempt(&context).await;
+        }
         settle(&handler, context, guard, result).await;
 
         assert!(
@@ -315,6 +318,7 @@ fn prop_marker_record_self_heals_to_certified_commit() {
             let handler = ProbeHandler::ok(0);
             let (guard, committed, aborted) = RecordingGuard::new();
 
+            end_attempt(&context).await;
             settle(&handler, context, guard, Ok(0)).await;
 
             let committed = committed.load(Ordering::SeqCst);

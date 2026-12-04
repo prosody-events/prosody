@@ -136,7 +136,7 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
 
         // Settle the event; BOTH cells must be durable — the parked set was
         // buffered after the drain, not swallowed by it.
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &fx.dedup,
             Uuid::from_u128(1),
@@ -248,9 +248,9 @@ pub(super) fn gate_serializes_set_against_clear() -> Result<()> {
         }
 
         // Settle, then probe the physical state: no live entry may survive with
-        // an absent keyset. With the gate the outcome is set-then-clear (empty);
-        // the injected race strands entry 1 with a cleared keyset.
-        finalize_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
+        // an absent keyset. With the gate the outcome is set-then-clear
+        // (empty); the injected race strands entry 1 with a cleared keyset.
+        stage_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
         let verify = fx.session(2);
         let fresh = map_state::<I64KeyCodec, JsonCodec>("m")
             .bind(&verify)

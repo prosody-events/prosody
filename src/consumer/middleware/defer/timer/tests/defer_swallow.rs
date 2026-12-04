@@ -3,6 +3,7 @@ use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, MockEventContext, RecordingTimer, ScriptedHandler, StagingHook,
     StagingTransientHandler, TestError, committed_json_value, recording_session,
@@ -22,7 +23,7 @@ impl FallibleEventHandler
 }
 
 impl FallibleEventHandler
-    for TimerDeferHandler<ScriptedHandler, MemoryTimerDeferStore, AlwaysDefer>
+    for TimerDeferHandler<LeafHandler<ScriptedHandler>, MemoryTimerDeferStore, AlwaysDefer>
 {
 }
 
@@ -63,7 +64,7 @@ fn defer_handler<T>(
 /// into `Ok(Deferred)` arms NO recovery timer, stages nothing, records nothing,
 /// and commits the trigger; the dirty residue dies with the scope drop.
 /// Part B — the parity control: a clean success that staged nothing arms
-/// nothing either (`Finalized::Clean` never arms).
+/// nothing either (`StageResult::Clean` never arms).
 #[tokio::test]
 async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     use crate::state::manager::EventStateScope;
@@ -145,7 +146,7 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
         .with_session(clean_scope.handle())
         .with_timer_tracking();
     let clean_handler = defer_handler(
-        ScriptedHandler::success(),
+        LeafHandler::new(ScriptedHandler::success()),
         MemoryTimerDeferStore::new(SpanRelation::default()),
         topic,
         partition,

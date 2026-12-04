@@ -1,10 +1,10 @@
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::event_context::StateAccessError;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     RecordingSession, committed_json_value, recording_session,
 };
-use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::state::descriptor::{CellStateError, Registered, ValueDescriptor, value_state};
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
@@ -149,12 +149,6 @@ impl FallibleHandler for AttemptAwareHandler {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for AttemptAwareHandler {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 /// Retry over a real session: attempt 1 stages `cart` then fails
 /// Transient; the `next_attempt` verb's `reset` discards it (and bumps the
 /// epoch); attempt 2 stages `wishlist` and succeeds; `settle` then
@@ -164,7 +158,7 @@ impl SettlementHandler for AttemptAwareHandler {
 /// `cart` **absent**.
 ///
 /// Removing the reset's discard fails this: attempt 1's `cart` write would
-/// survive in the dirty overlay, `finalize` would stage it alongside
+/// survive in the dirty overlay, the seal would stage it alongside
 /// `wishlist`, and the read-back would find `cart` committed to attempt 1's
 /// value — precisely the leak the reset exists to prevent.
 #[tokio::test]
@@ -184,7 +178,7 @@ async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Resul
     let handler = AttemptAwareHandler {
         calls: calls.clone(),
     };
-    let retry_handler = create_retry_handler(handler, 10);
+    let retry_handler = create_retry_handler(LeafHandler::new(handler), 10);
     let context = MockEventContext::new().with_session(session);
 
     let tracker = create_offset_tracker();
@@ -315,12 +309,6 @@ impl FallibleHandler for FinalHookReadHandler {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for FinalHookReadHandler {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 /// Builds the recording-session fixture and mock context the hook-view
 /// pins share; returns the pieces they assert on.
 fn hook_fixture(
@@ -356,7 +344,7 @@ fn hook_fixture(
 async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
     let handler = FinalHookReadHandler { read: read.clone() };
-    let retry_handler = create_retry_handler(handler, 10);
+    let retry_handler = create_retry_handler(LeafHandler::new(handler), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;
 
@@ -392,7 +380,7 @@ async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     // Inner retry (FallibleHandler) drives the attempts and bumps the
     // shared epoch; the outer retry (EventHandler) settles on its own
     // attempt-1 context, now stale relative to the inner's bumps.
-    let nested = create_retry_handler(create_retry_handler(handler, 10), 10);
+    let nested = create_retry_handler(create_retry_handler(LeafHandler::new(handler), 10), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;
 

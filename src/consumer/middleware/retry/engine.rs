@@ -243,10 +243,11 @@ impl<T> RetryHandler<T> {
                     {
                         return (Resolution::Abort(error), current);
                     }
-                    // Attempt boundary, verb-then-hook ordering: clone the stale
-                    // view, run `next_attempt` (which discards this attempt's
-                    // dirty overlay + bumps the epoch under the gate, then
-                    // returns the re-pinned N+1 view), THEN fire the
+                    // Attempt boundary, verb-then-hook ordering: clone the
+                    // stale view, run `next_attempt` (which restores this
+                    // attempt's stage, discards its dirty overlay, and bumps
+                    // the epoch under the gate, then returns the re-pinned N+1
+                    // view), THEN fire the
                     // intermediate `after_abort` with the now-EXPIRED clone.
                     // The expired clone is pinned at attempt N while the epoch
                     // is now N+1, so it is state-dead by construction: a

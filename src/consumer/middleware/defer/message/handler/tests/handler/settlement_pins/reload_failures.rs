@@ -201,7 +201,7 @@ fn settlement_classification_table() {
     use crate::timers::datetime::CompactDateTimeError;
 
     type Subject = MessageDeferHandler<
-        DeduplicationHandler<StagingLeaf, MemoryDeduplicationStore>,
+        DeduplicationHandler<LeafHandler<StagingLeaf>, MemoryDeduplicationStore>,
         TableStore,
         MemoryLoader<Value>,
         AlwaysDefer,

@@ -10,11 +10,9 @@ use crate::state::identity::StateKey;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, KeyedStateSession, SessionParts, TerminationWatch};
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::support::{MemoryDeduplicationStore, probe};
+use crate::state::tests::support::{MemoryDeduplicationStore, probe, seal_attempt};
 use crate::state::{EventRef, MemoryBackend};
 use crate::state_reader::PartitionCount;
 use crate::state_reader::partition_for_key;
@@ -94,33 +92,24 @@ fn owner_session<C: CellStore>(
     })
 }
 
-/// Finalizes and promotes the event's staged cells.
+/// Seals and promotes the event's staged cells.
 /// An incomplete promote fails the seed on both memory and Cassandra.
 async fn promote<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
-    if let Finalized::Staged(staged) = session
-        .finalize()
-        .await
-        .map_err(|e| eyre!("finalize: {e}"))?
-        && !matches!(
-            staged.promote(&RetryAlert::default(), || false).await,
-            Promoted::Complete
-        )
+    if let StageResult::Staged(staged) = seal_attempt(&session).await?
+        && !staged.promote(&RetryAlert::default(), || false).await
     {
         bail!("promote incomplete on a healthy store");
     }
     Ok(())
 }
 
-/// Finalizes without promoting: the staged provisional cells are durable,
+/// Seals without promoting: the staged provisional cells are durable,
 /// but the committed value stays at its prior contents. This is the
 /// commit-to-promote window; a cross-group reader must read `prev` from it.
-/// Dropping the receipt leaves the write in the "committed step not yet
+/// Dropping the stage result leaves the write in the "committed step not yet
 /// applied" state.
 async fn stage_only<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
-    let _staged = session
-        .finalize()
-        .await
-        .map_err(|e| eyre!("finalize: {e}"))?;
+    let _staged = seal_attempt(&session).await?;
     Ok(())
 }
 

@@ -18,10 +18,10 @@
 //! - **Keyed state** ([`state`]) — typed Value/Map/Set/Deque collections over a
 //!   uniform cell store, registered per collection and bound by handlers
 //!   through the event context. Durability is one provisional cell per value
-//!   with no write-ahead log: after the middleware stack returns, a single
-//!   settle boundary stages and promotes the writes, records dedup, and commits
-//!   the source. Admission resolves residue through collection evidence before
-//!   dispatch.
+//!   with no write-ahead log. The leaf stages the writes at the end of each
+//!   successful attempt. After the middleware stack returns, a single settle
+//!   boundary promotes them, records dedup, and commits the source. Admission
+//!   resolves residue through collection evidence before dispatch.
 
 #![allow(
     clippy::multiple_crate_versions,

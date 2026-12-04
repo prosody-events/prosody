@@ -19,6 +19,38 @@ pub(crate) enum Poison {
     /// The default batch read propagates the first coordinate error and
     /// publishes nothing.
     Read(BTreeMap<u8, ErrorCategory>),
+    /// Fires the inner poison for this many matching operations, then
+    /// disarms the slot.
+    Limited(Box<Poison>, u32),
+}
+
+/// One operation that a [`Poison`] can reject.
+#[derive(Clone, Copy)]
+enum Op<'a> {
+    MarkerRead,
+    Promote(&'a StateName),
+    Stage(&'a StateName),
+    WriteResolved(&'a StateName),
+    Read(CellRef<'a>),
+}
+
+impl Poison {
+    /// The category this poison injects into `op`, if it targets it.
+    fn category(&self, op: Op<'_>) -> Option<ErrorCategory> {
+        match (self, op) {
+            (Self::MarkerRead(category), Op::MarkerRead) => Some(*category),
+            (Self::Collection(name, category), Op::Promote(target))
+            | (Self::WriteProvisional(name, category), Op::Stage(target))
+            | (Self::WriteResolved(name, category), Op::WriteResolved(target))
+                if name == target =>
+            {
+                Some(*category)
+            }
+            (Self::Read(targets), Op::Read(cell)) => targets.get(&cell.coordinate[0]).copied(),
+            (Self::Limited(inner, _), op) => inner.category(op),
+            _ => None,
+        }
+    }
 }
 
 /// A runtime-armable poison slot shared by a [`FailingCellStore`], its
@@ -35,17 +67,6 @@ pub(crate) struct FailingCellStore<S> {
 }
 
 impl<S> FailingCellStore<S> {
-    /// Wraps `inner`, poisoning `mark_resolved` `Permanent` for every cell of
-    /// the `poison` collection.
-    pub(crate) fn new(inner: S, poison: StateName) -> Self {
-        Self::new_with_category(inner, poison, ErrorCategory::Permanent)
-    }
-
-    /// Rejects promotes for `poison` with `category`.
-    pub(crate) fn new_with_category(inner: S, poison: StateName, category: ErrorCategory) -> Self {
-        Self::armed(inner, Poison::Collection(poison, category))
-    }
-
     /// Wraps `inner`, poisoning `write_provisional` with `category` for the
     /// `poison` collection — the stage path (`mark_resolved` stays healthy).
     pub(crate) fn failing_write_provisional(
@@ -79,38 +100,20 @@ impl<S> FailingCellStore<S> {
         *self.poison.lock() = poison;
     }
 
-    fn injected(&self, collection: &CollectionRef, _cells: &[CellKey]) -> Option<ErrorCategory> {
-        match &*self.poison.lock() {
-            Some(Poison::Collection(name, category)) if collection.id().name() == name => {
-                Some(*category)
+    /// Injects the armed poison into `op`. A limited poison counts each
+    /// injection and disarms after its last one.
+    fn fire<E: Error>(&self, op: Op<'_>) -> Result<(), FailCellError<E>> {
+        let mut slot = self.poison.lock();
+        let Some(category) = slot.as_ref().and_then(|poison| poison.category(op)) else {
+            return Ok(());
+        };
+        if let Some(Poison::Limited(_, remaining)) = slot.as_mut() {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                *slot = None;
             }
-            _ => None,
         }
-    }
-
-    fn injected_stage(&self, collection: &CollectionRef) -> Option<ErrorCategory> {
-        match &*self.poison.lock() {
-            Some(Poison::WriteProvisional(name, category)) if collection.id().name() == name => {
-                Some(*category)
-            }
-            _ => None,
-        }
-    }
-
-    fn injected_resolved(&self, collection: &CollectionRef) -> Option<ErrorCategory> {
-        match &*self.poison.lock() {
-            Some(Poison::WriteResolved(name, category)) if collection.id().name() == name => {
-                Some(*category)
-            }
-            _ => None,
-        }
-    }
-
-    fn injected_read(&self, cell: CellRef<'_>) -> Option<ErrorCategory> {
-        match &*self.poison.lock() {
-            Some(Poison::Read(targets)) => targets.get(&cell.coordinate[0]).copied(),
-            _ => None,
-        }
+        Err(FailCellError::Poison(category))
     }
 }
 
@@ -153,14 +156,10 @@ impl<S: CellRead<P>, P: Projection> CellRead<P> for FailingCellStore<S> {
         collection: &'a CollectionId,
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
-        {
-            if let Some(category) = self.injected_read(cell) {
-                return Err(FailCellError::Poison(category));
-            }
-            CellRead::<P>::read(&self.inner, collection, cell)
-                .await
-                .map_err(FailCellError::Inner)
-        }
+        self.fire(Op::Read(cell))?;
+        CellRead::<P>::read(&self.inner, collection, cell)
+            .await
+            .map_err(FailCellError::Inner)
     }
 
     fn scan<'a>(
@@ -206,9 +205,7 @@ where
         collection: &'a CollectionRef,
         stage: ProvisionalStage<'a>,
     ) -> Result<(), Self::Error> {
-        if let Some(category) = self.injected_stage(collection) {
-            return Err(FailCellError::Poison(category));
-        }
+        self.fire(Op::Stage(collection.id().name()))?;
         self.inner
             .write_provisional(collection, stage)
             .await
@@ -221,9 +218,7 @@ where
         cells: &'a [(CellKey, Option<Bytes>)],
         clears: &'a [SectionClear],
     ) -> Result<(), Self::Error> {
-        if let Some(category) = self.injected_resolved(collection) {
-            return Err(FailCellError::Poison(category));
-        }
+        self.fire(Op::WriteResolved(collection.id().name()))?;
         self.inner
             .write_resolved(collection, cells, clears)
             .await
@@ -235,9 +230,7 @@ where
         collection: &'a CollectionRef,
         cells: &'a [CellKey],
     ) -> Result<(), Self::Error> {
-        if let Some(category) = self.injected(collection, cells) {
-            return Err(FailCellError::Poison(category));
-        }
+        self.fire(Op::Promote(collection.id().name()))?;
         self.inner
             .mark_resolved(collection, cells)
             .await
@@ -248,9 +241,7 @@ where
         &'a self,
         collection: &'a CollectionId,
     ) -> Result<MarkerState, Self::Error> {
-        if let Some(Poison::MarkerRead(category)) = self.poison.lock().as_ref() {
-            return Err(FailCellError::Poison(*category));
-        }
+        self.fire(Op::MarkerRead)?;
         self.inner
             .marker_state(collection)
             .await
@@ -263,19 +254,11 @@ where
         marker: &'a EventMarker,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
-        // A settle arriving via the admission's marker leg routes through the inner
-        // store's `mark_resolved` on the *inner* store, bypassing the poison on
-        // this wrapper's `mark_resolved`. Re-check the poison here against the
-        // promoted (present-data) cells so a per-cell promote poison still fires
-        // on the batch settle.
-        let keeps: Vec<CellKey> = writes
-            .iter()
-            .filter(|(_, write)| write.data().is_some())
-            .map(|(cell, _)| cell.clone())
-            .collect();
-        if let Some(category) = self.injected(collection, &keeps) {
-            return Err(FailCellError::Poison(category));
-        }
+        // A settle arriving via the admission's marker leg routes through the
+        // inner store's `mark_resolved` on the *inner* store, bypassing the
+        // poison on this wrapper's `mark_resolved`. Re-check the poison here so
+        // a promote poison still fires on the batch settle.
+        self.fire(Op::Promote(collection.id().name()))?;
         self.inner
             .commit_provisional(collection, marker, writes)
             .await

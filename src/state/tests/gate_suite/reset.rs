@@ -19,7 +19,7 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
             .set(Value::from(7_i64))
             .await
             .map_err(|e| eyre!("set: {e}"))?;
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &fx.dedup,
             Uuid::from_u128(1),
@@ -93,7 +93,7 @@ pub(super) async fn settle_and_verify(
     expected: Option<Value>,
     msg: &str,
 ) -> Result<()> {
-    finalize_and_promote(
+    stage_and_promote(
         session,
         &fx.dedup,
         Uuid::from_u128(1),

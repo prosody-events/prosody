@@ -14,7 +14,7 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::cell_suite::{FailingCellStore, value_cell};
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
@@ -244,6 +244,7 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
     let handler = HookProbe::new(vec![cart]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
+    end_attempt(&context).await;
     settle(&handler, context, guard, Ok(0)).await;
 
     assert_eq!(
@@ -269,11 +270,10 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
     Ok(())
 }
 
-/// The commit hook reads repaired values after a torn promote.
-/// Rejected collections contain their previous committed values without
-/// residue.
-#[tokio::test]
-async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
+/// A rejected promote repeats until the store accepts it. The commit hook
+/// then reads the promoted value of each collection, and no residue stays.
+#[tokio::test(start_paused = true)]
+async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Result<()> {
     type SplitStore = FailingCellStore<MemoryCellStore>;
     type SplitBackend = MemoryBackend<RecordingDedup, SplitStore>;
 
@@ -287,9 +287,9 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
     let dedup = RecordingDedup::new();
     let recorded = dedup.recorded();
     let cells = MemoryCells::new();
-    // Poison cart's PROMOTE path only (`commit_provisional` fails
-    // Permanent); the stage and the seeding writes stay healthy.
-    let store = FailingCellStore::new(MemoryCellStore::new(cells.clone()), cart.clone());
+    // Reject the promote of cart twice. The stage and the seeding writes
+    // stay healthy.
+    let store = FailingCellStore::with_handle(MemoryCellStore::new(cells.clone()), Arc::default());
     let state_key = StateKey::new(Uuid::from_u128(0xF2), Arc::from("user-1"));
     let cart_id = CollectionId::new(state_key.clone(), StateType::Application, cart.clone());
     let wishlist_id =
@@ -309,7 +309,7 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let session: KeyedStateSession<SplitBackend, MemoryLoader<serde_json::Value>> =
         KeyedStateSession::new(SessionParts {
-            cell: store,
+            cell: store.clone(),
             dirty: Arc::new(DirtyStore::new()),
             dedup,
             loader: MemoryLoader::new(),
@@ -335,10 +335,15 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
         )
         .await;
     let context = MockEventContext::new().with_session(session);
+    store.set_poison(Some(Poison::Limited(
+        Box::new(Poison::Collection(cart.clone(), ErrorCategory::Permanent)),
+        2,
+    )));
 
     let handler = HookProbe::new(vec![cart, wishlist]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
+    end_attempt(&context).await;
     settle(&handler, context, guard, Ok(0)).await;
 
     assert_eq!(committed.load(Ordering::SeqCst), 1, "the event committed");
@@ -353,18 +358,15 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
         vec![(
             Hook::Commit,
             vec![
-                // Rejected: rollback restored the committed base.
-                Ok(Some(Bytes::from_static(b"A0"))),
-                // Promoted: the new committed value.
+                Ok(Some(Bytes::from_static(b"A1"))),
                 Ok(Some(Bytes::from_static(b"B1"))),
             ],
         )],
-        "after_commit reads the repaired and promoted values",
+        "after_commit reads the promoted values",
     );
-    // Both collections have resolved state before the hook returns.
     assert!(
         cells.provisional_coordinates(&cart_id).await.is_empty(),
-        "rollback removed the rejected stage",
+        "cart promoted after its rejections",
     );
     assert!(
         cells.provisional_coordinates(&wishlist_id).await.is_empty(),

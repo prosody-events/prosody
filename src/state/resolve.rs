@@ -5,7 +5,7 @@ use super::SHARD_FANOUT_CONCURRENCY;
 use super::cell::{
     Cell, Committed, Projection, ProvisionalCell, ProvisionalWrite, resolve_for_reader,
 };
-use super::cell_key::CellKey;
+use super::cell_key::{CellKey, CellRef};
 use super::identity::{CollectionId, CollectionRef};
 use super::marker::{EventMarker, MarkerState, ReaderEvidence};
 use super::store::{CellBuffer, CellStore, section_batches};
@@ -38,8 +38,10 @@ impl<'a, S: CellStore> EvidenceLookup<'a, S> {
         }
     }
 
+    /// Resolves the cell at `key` through the evidence snapshot.
     pub(crate) async fn resolve<P: Projection>(
         &self,
+        key: CellRef<'_>,
         raw: Cell<P>,
     ) -> Result<Committed<P>, S::Error> {
         if let Cell::Resolved(committed) = raw {
@@ -65,7 +67,9 @@ impl<'a, S: CellStore> EvidenceLookup<'a, S> {
                 })
             })
             .await?;
-        Ok(Committed::new(resolve_for_reader(&raw, evidence).cloned()))
+        Ok(Committed::new(
+            resolve_for_reader(key, &raw, evidence).cloned(),
+        ))
     }
 }
 

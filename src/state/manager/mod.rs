@@ -60,7 +60,7 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 /// outlives this scope finds `is_terminated() == true` and its ops error, and
 /// "clear the buffer when the event ends" is structural rather than a
 /// scattered manual call a new code path could forget. On the success path
-/// `finalize` has already drained the buffer (the sealed lifecycle's
+/// the seal has already drained the buffer (the sealed lifecycle's
 /// `discard_dirty` doc owns that invariant), so the Drop clear is a no-op
 /// there: the scope is the failure-path backstop.
 ///
@@ -155,11 +155,11 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 
     /// Repairs the key's durable state before its first dispatch.
     ///
-    /// An interrupted settle leaves a Staged row and provisional cells in each
-    /// collection it touched. Admission reads the marker rows of every
-    /// discovered collection and decides each Staged row. A Committed row with
-    /// the same stage id certifies a version 2 row. The old commit point
-    /// certifies a version 1 row.
+    /// An interrupted event leaves a Staged row and provisional cells in each
+    /// collection that its last stage touched. Admission reads the marker rows
+    /// of every discovered collection and decides each Staged row. A Committed
+    /// row with the same stage id certifies a version 2 row. The old commit
+    /// point certifies a version 1 row.
     ///
     /// - A certified row promotes, registered or not.
     /// - An uncertified row in a registered collection aborts with the registry

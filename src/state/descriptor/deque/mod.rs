@@ -36,8 +36,8 @@
 //!
 //! Co-stamping keeps the window move and its entry mutation together. One
 //! invocation stages both into one journal. They buffer as one op, and they
-//! stage under one settle marker with one write TS/TTL, applied by the
-//! session's settle-time `finalize`. Recovery therefore
+//! stage under one stage marker with one write TS/TTL, applied by the
+//! session's seal at the end of the attempt. Recovery therefore
 //! restores both together, whatever the batching does.
 //!
 //! A mid-handler [`DequeHandle::commit`] drains them resolved and marker-free,

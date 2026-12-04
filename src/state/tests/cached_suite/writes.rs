@@ -124,7 +124,7 @@ fn failed_lower_write_leaves_cache_serving_pre_write_value() -> Result<()> {
 }
 
 /// Drop-safety (F1): `write_resolved` is the one user-droppable write path
-/// (mid-handler `commit()` / `ReadUncommitted` finalize). If the future is
+/// (mid-handler `commit()` / `ReadUncommitted` seal). If the future is
 /// dropped between the durable write landing and the re-warming publish, the
 /// written cell's OLD entry must not survive as a stale warm hit (KV1) — the
 /// pre-call delete leaves it cold, so the next read falls through to the

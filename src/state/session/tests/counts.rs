@@ -7,7 +7,7 @@
 //! abort, so a reversed pairing diverges.
 
 use super::stage::{StageOp, apply_stage_ops, cell_in, replay_dirty, touched_cells};
-use super::{Fixture, message};
+use super::{Fixture, message, promote_receipt, seal};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
@@ -19,9 +19,7 @@ use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, KeyedStateSession, SessionParts, TerminationWatch};
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead};
 use crate::state::tests::cell_suite::{MemoryDeduplicationStore, cell_at};
 use crate::state::tests::support::{CountingCellStore, admit_collection};
@@ -49,7 +47,7 @@ type CountingSession = KeyedStateSession<CountingBackend, ()>;
 /// A single-collection session over a fresh key (row isolation) whose lower
 /// store counts every read the stage issues. Keeps the counting-store handle
 /// (shares the session's op counters), the shared dirty workspace (read for the
-/// stage's input truth before `finalize` drains it), the dedup store (records
+/// stage's input truth before the seal drains it), the dedup store (records
 /// the message marker so a promoted stage's committed projection resolves), and
 /// the collection id / name.
 struct CountingFixture {
@@ -127,7 +125,7 @@ impl CountingFixture {
     /// The `get_many` batches the RC stage will issue, derived the way
     /// `stage_collection` groups its input: survivors (dirty cells not subsumed
     /// by a section clear) per section, ceil-divided by `CELL_BATCH`. Zero when
-    /// nothing survives. Read from the live dirty store before `finalize`
+    /// nothing survives. Read from the live dirty store before the seal
     /// drains it, so it is the stage's input, never its output.
     fn expected_batches(&self) -> usize {
         let touched = self.dirty.touched(&self.state_key.key);
@@ -147,19 +145,24 @@ impl CountingFixture {
             .sum()
     }
 
-    /// Settles a finalized receipt so the committed projection is readable: a
-    /// `Staged` receipt records the message marker (the boundary's post-stage
+    /// Settles a stage result so the committed projection is readable: a
+    /// `Staged` result records the message marker (the boundary's post-stage
     /// order) then promotes. `Clean` (RU direct writes, or nothing staged)
     /// needs no settle.
-    async fn settle(&self, finalized: Finalized<CountingCell, ()>) -> Result<()> {
-        if let Finalized::Staged(staged) = finalized {
-            self.dedup.insert(self.dedup_id).await?;
-            assert!(matches!(
-                staged.promote(&RetryAlert::default(), || false).await,
-                Promoted::Complete
-            ));
+    async fn settle(&self, stage: StageResult<CountingCell, ()>) -> Result<()> {
+        match stage {
+            StageResult::Staged(staged) => {
+                self.dedup.insert(self.dedup_id).await?;
+                if !staged.promote(&RetryAlert::default(), || false).await {
+                    bail!("promote incomplete on a healthy store");
+                }
+                Ok(())
+            }
+            StageResult::Clean => Ok(()),
+            StageResult::Rejected(_) | StageResult::Abandoned => {
+                bail!("the seal failed on a healthy store")
+            }
         }
-        Ok(())
     }
 
     /// Returns the durable committed value of `cell`.
@@ -194,7 +197,7 @@ impl Arbitrary for StagePop {
     }
 }
 
-/// Drives one staging population through the real `finalize` and checks the
+/// Drives one staging population through the real seal and checks the
 /// query-count law plus the committed projection.
 async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     let fx = CountingFixture::new(pop.ru, "qc")?;
@@ -203,7 +206,7 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     // The expected batch count, derived from the stage's dirty input.
     let expected_batches = fx.expected_batches();
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = seal(&fx.session).await?;
 
     // Query-count law: never a visible point read; RC issues exactly the
     // per-section batch count, RU reads no bases at all.
@@ -224,7 +227,7 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     // Committed projection parity: settle, then every touched cell equals the
     // model's `into_data` (Set → its bytes, Clear / cleared-section / untouched
     // → absent).
-    fx.settle(finalized).await?;
+    fx.settle(stage).await?;
     let (cells, _cleared) = replay_dirty(&pop.ops);
     for cell in &touched_cells(&pop.ops) {
         let expected = match cells.get(cell) {
@@ -269,10 +272,10 @@ async fn stage_query_count_section_size(n: usize, expected_batches: usize) -> Re
             .await;
     }
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = seal(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(fx.counting.batch_reads(), expected_batches);
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 #[tokio::test]
@@ -312,14 +315,14 @@ async fn stage_query_count_splits_per_section() -> Result<()> {
             .await;
     }
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = seal(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(
         fx.counting.batch_reads(),
         3,
         "ceil(130/128) + ceil(5/128) = 2 + 1",
     );
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 /// A stage with no surviving cells builds no batch and issues no read: a
@@ -336,14 +339,14 @@ async fn stage_clears_only_issues_no_read() -> Result<()> {
         .seed(StateType::Application, &fx.name, &cell_in(0, 7), None)
         .await;
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = seal(&fx.session).await?;
     assert_eq!(
         fx.counting.batch_reads(),
         0,
         "a subsumed Cleared cell must build no batch",
     );
     assert_eq!(fx.counting.visible_point_reads(), 0);
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 /// Each staged cell pairs with its OWN committed base: two same-section cells
@@ -365,14 +368,11 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"B"))
         .await;
-    let Finalized::Staged(staged) = session.finalize().await? else {
+    let StageResult::Staged(staged) = seal(&session).await? else {
         bail!("the seeding event must stage");
     };
     fx.dedup.insert(dedup).await?;
-    assert!(matches!(
-        staged.promote(&RetryAlert::default(), || false).await,
-        Promoted::Complete
-    ));
+    promote_receipt(&fx, staged).await?;
 
     // Overwrite both, then abort: each cell rolls back to its own base.
     let (event, _dedup) = message(2);
@@ -383,7 +383,7 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"Y"))
         .await;
-    let Finalized::Staged(staged) = session.finalize().await? else {
+    let StageResult::Staged(staged) = seal(&session).await? else {
         bail!("the overwriting event must stage");
     };
     drop(staged);

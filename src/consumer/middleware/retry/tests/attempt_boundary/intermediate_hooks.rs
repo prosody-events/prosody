@@ -90,12 +90,6 @@ impl FallibleHandler for IntermediateHookHandler {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for IntermediateHookHandler {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 /// The intermediate hook is state-dead: the between-attempts `after_abort`
 /// holds the EXPIRED pre-verb context (pinned at the failed attempt, the
 /// epoch already bumped), so both its `get()` and its `commit()` error
@@ -115,7 +109,7 @@ async fn intermediate_hook_is_state_dead() -> Result<()> {
         reads: reads.clone(),
         commits: commits.clone(),
     };
-    let retry_handler = create_retry_handler(handler, 10);
+    let retry_handler = create_retry_handler(LeafHandler::new(handler), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&cart(), CollectionDef::new(None))?))?;
 

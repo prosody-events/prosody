@@ -365,7 +365,7 @@ where
 /// for the deleted crate-wide `lifecycle()`. Production enforcement holds — the
 /// settlement surface is reachable in shipping code only through settle's own
 /// private `SettlementAccess` — while tests that legitimately drive
-/// `finalize` and `get` through the event's own session
+/// `seal` and `get` through the event's own session
 /// keep a one-call binder. The North Star is production leak-fencing; tests are
 /// allowed broad access.
 pub trait TestLifecycleAccess: EventContext {

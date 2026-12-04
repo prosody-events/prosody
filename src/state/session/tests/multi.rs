@@ -2,13 +2,12 @@
 //! an independent model.
 
 use super::stage::{StageOp, cell_in};
-use super::{Fixture, Session, message, promote_receipt};
+use super::{Fixture, Session, message, promote_receipt, seal};
+use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::error::RetryAlert;
 use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
-use crate::state::session::Finalized;
-use crate::state::session::Promoted;
+use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::CellRead;
 use crate::state::tests::support::admit_collection;
@@ -22,26 +21,21 @@ use std::collections::{HashMap, HashSet};
 /// One event's outcome in the multi-section equivalence trace.
 #[derive(Clone, Copy, Debug)]
 enum MultiOutcome {
-    /// Commit and promote; `fail_promote` poisons the promote so it reports
-    /// `Incomplete` and the committed projection heals through the resolving
-    /// read window.
-    Commit { fail_promote: bool },
+    /// Seal and promote.
+    Commit,
     /// Stage then roll back — the committed projection is unchanged.
     Abort,
-    /// Drop the receipt, discard the dirty buffer, then re-apply and commit —
-    /// the retry re-stages over its own unsettled provisional cells' base.
+    /// Seal, reset, then re-apply on the next attempt and commit — the
+    /// retry stages over the base that the reset restored.
     Retry,
 }
 
 impl Arbitrary for MultiOutcome {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 4 {
+        match u8::arbitrary(g) % 3 {
             0 => Self::Abort,
             1 => Self::Retry,
-            2 => Self::Commit { fail_promote: true },
-            _ => Self::Commit {
-                fail_promote: false,
-            },
+            _ => Self::Commit,
         }
     }
 }
@@ -222,18 +216,16 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
             apply_concrete(&session, &name, &concrete).await;
 
             match ev.outcome {
-                MultiOutcome::Commit { fail_promote } => {
-                    let finalized = session.finalize().await?;
+                MultiOutcome::Commit => {
+                    let stage = seal(&session).await?;
                     fx.dedup.insert(dedup).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        promote_receipt(&fx, staged, fail_promote).await?;
+                    if let StageResult::Staged(staged) = stage {
+                        promote_receipt(&fx, staged).await?;
                     }
-                    if !fail_promote {
-                        commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
-                    }
+                    commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }
                 MultiOutcome::Abort => {
-                    if let Finalized::Staged(staged) = session.finalize().await? {
+                    if let StageResult::Staged(staged) = seal(&session).await? {
                         drop(staged);
                         admit_collection(
                             &fx.cell_store(),
@@ -244,22 +236,14 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                     }
                 }
                 MultiOutcome::Retry => {
-                    drop(session.finalize().await?);
-                    session.discard_dirty();
-                    admit_collection(
-                        &fx.cell_store(),
-                        &fx.dedup,
-                        &CollectionRef::new(fx.value_id(), None),
-                    )
-                    .await?;
-                    apply_concrete(&session, &name, &concrete).await;
-                    let finalized = session.finalize().await?;
+                    session.seal().await;
+                    session.reset(RepinProof::for_test()).await;
+                    let next = session.repin(RepinProof::for_test());
+                    apply_concrete(&next, &name, &concrete).await;
+                    let stage = seal(&next).await?;
                     fx.dedup.insert(dedup).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        assert!(matches!(
-                            staged.promote(&RetryAlert::default(), || false).await,
-                            Promoted::Complete
-                        ));
+                    if let StageResult::Staged(staged) = stage {
+                        promote_receipt(&fx, staged).await?;
                     }
                     commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }

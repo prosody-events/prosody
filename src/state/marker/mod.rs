@@ -1,6 +1,7 @@
 //! A collection stores two marker rows. `Staged` lists the residue: the
-//! provisional cells that an interrupted settle leaves behind. `Committed`
-//! carries positive commit evidence. Only a promote writes evidence.
+//! provisional cells that an attempt staged and that no settle resolved.
+//! `Committed` carries positive commit evidence. Only a promote writes
+//! evidence.
 //!
 //! The frozen payload lists staged coordinates, clear survivors, and touched
 //! collections. Version 2 adds touched collections, the shared evidence TTL,
@@ -37,9 +38,10 @@ pub(in crate::state) use payload::{
 pub(crate) use stage::FrozenStage;
 pub use stage::ProvisionalStage;
 
-/// Identifies one stage across all collections of one settle.
+/// Identifies one attempt's stage across all collections of that attempt.
 /// A Committed row certifies a Staged row exactly when their stage ids match.
-/// The event and touched list do not select this decision.
+/// The event and touched list do not select this decision. Each attempt
+/// mints its own id, so a Committed row certifies only its own attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageId(Uuid);
 
@@ -116,7 +118,21 @@ pub(crate) struct ReaderEvidence {
 }
 
 impl ReaderEvidence {
-    pub(crate) fn committed(&self, event: EventRef) -> bool {
+    /// Whether a reader takes the staged data of the provisional `cell` of
+    /// `event`. It does so only when a certified Staged row of the event lists
+    /// the cell. A late stage write of an earlier attempt can name the same
+    /// event, but that row does not list it, so the reader projects the
+    /// committed value.
+    pub(crate) fn accepts(&self, cell: CellRef<'_>, event: EventRef) -> bool {
+        self.committed(event)
+            && self
+                .state
+                .staged
+                .as_ref()
+                .is_some_and(|marker| marker.lists(cell))
+    }
+
+    fn committed(&self, event: EventRef) -> bool {
         self.state.staged.as_ref().is_some_and(|staged| {
             staged.event() == event
                 && (self.staged_committed
@@ -191,8 +207,8 @@ pub struct SectionClear {
 
 impl SectionClear {
     /// Freezes the ascending coordinates of `section`'s staged cells with
-    /// present data. The session's `finalize` derives survivors from its
-    /// staged record. The stage stores them unchanged; settle and admission
+    /// present data. The session's stage derives survivors from its staged
+    /// record. The stage stores them unchanged; settle and admission
     /// replay them unchanged.
     #[must_use]
     pub(in crate::state) fn frozen(
@@ -210,7 +226,7 @@ impl SectionClear {
     }
 
     /// [`Self::frozen`]'s resolved-shape twin for the direct-apply paths
-    /// (`ReadUncommitted` finalize, the mid-handler `commit()`): survivors are
+    /// (the `ReadUncommitted` stage, the mid-handler `commit()`): survivors are
     /// the section's present-data resolved cells. Shares the survivor
     /// definition with `frozen` — only the input shape differs.
     #[must_use]
@@ -341,6 +357,14 @@ impl EventMarker {
     #[must_use]
     pub fn staged(&self) -> &[CellKey] {
         &self.inner.staged
+    }
+
+    /// Whether this stage wrote `cell`.
+    pub(crate) fn lists(&self, cell: CellRef<'_>) -> bool {
+        self.inner
+            .staged
+            .binary_search_by(|staged| staged.as_ref().cmp(&cell))
+            .is_ok()
     }
 
     /// Each cleared section with its frozen survivors.
