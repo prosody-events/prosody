@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-v0.9.0...prosody-v0.10.0) (2026-12-04)
+
+
+### Features
+
+* keep Kafka broker connections alive ([#147](https://github.com/prosody-events/prosody/issues/147)) ([9186361](https://github.com/prosody-events/prosody/commit/918636135e8a9b78671e960303d58b321c6830f4))
+* **loader:** read deferred and stateful messages through memory, Cassandra, and Kafka tiers ([#151](https://github.com/prosody-events/prosody/issues/151)) ([31104d3](https://github.com/prosody-events/prosody/commit/31104d331830a87c7db55b5187111b2fe2bbf542))
+* **state_reader:** build Cassandra readers without a Kafka loader ([#149](https://github.com/prosody-events/prosody/issues/149)) ([508d382](https://github.com/prosody-events/prosody/commit/508d382f577350cd0870bc8dcd53c95c5cb96e2c))
+* **state:** make the memtable size a budget for all partitions ([#145](https://github.com/prosody-events/prosody/issues/145)) ([4a80b3f](https://github.com/prosody-events/prosody/commit/4a80b3f3c52badec46ee22611a830da1cd627f5e))
+
+
+### Bug Fixes
+
+* **loader:** run the Kafka loader on a plain thread that ends with its last handle ([#148](https://github.com/prosody-events/prosody/issues/148)) ([5c863ac](https://github.com/prosody-events/prosody/commit/5c863ac5fe02f0c299cd0769aa65f07c9712aea9))
+* **peer:** recover from a held or unspecified peer bind address ([#141](https://github.com/prosody-events/prosody/issues/141)) ([bd5c4ca](https://github.com/prosody-events/prosody/commit/bd5c4caeaff3273c7b604f820cdfb780147dcaa9))
+* **state:** use only async scc calls in the in-memory cell store ([#146](https://github.com/prosody-events/prosody/issues/146)) ([05798c8](https://github.com/prosody-events/prosody/commit/05798c868e8b49334e086a1e76005ead179bbd34))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.9.0 to 0.10.0
+
 ## [0.9.0](https://github.com/prosody-events/prosody/compare/prosody-v0.8.0...prosody-v0.9.0) (2026-11-17)
 
 
