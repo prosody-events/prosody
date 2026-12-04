@@ -46,7 +46,7 @@
 
 use super::cassandra::CassandraTier;
 use super::tiered::{Backstop, Coordinates, RecordTier, TieredLoader};
-use crate::cassandra::CassandraStore;
+use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::decode::{DecodedRecord, decode_record};
 use crate::consumer::{ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::heartbeat::HeartbeatRegistry;
@@ -170,13 +170,14 @@ impl<C: Codec> KafkaLoader<C> {
     /// Returns an error if:
     /// - The hostname for the client id is unavailable
     /// - librdkafka rejects the consumer configuration
+    /// - The Cassandra TTL is outside the range that [`Ttl`] accepts
     /// - The Cassandra tier does not prepare its statements
     pub async fn new(
         config: LoaderConfiguration,
         store: CassandraStore,
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
-        let tier = CassandraTier::new(store, config.cassandra_ttl).await?;
+        let tier = CassandraTier::new(store, Ttl::try_from(config.cassandra_ttl)?).await?;
         Self::with_tier(config, tier, heartbeats)
     }
 

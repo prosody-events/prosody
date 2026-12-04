@@ -11,9 +11,9 @@
 //! - **Transient**: Network, timeout, or cluster state issues that may resolve
 //!   on retry. Retry with backoff recommended.
 
+use crate::cassandra::TtlError;
 use crate::cassandra::migrator::MigrationError;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::timers::duration::CompactDurationError;
 use scylla::client::pager::NextPageError;
 use scylla::deserialize::TypeCheckError;
 use scylla::errors::{
@@ -45,9 +45,10 @@ pub enum CassandraStoreError {
     #[error("expected tinyint type")]
     TinyIntExpected,
 
-    /// Invalid duration
-    #[error("Invalid duration: {0:#}")]
-    Duration(#[from] CompactDurationError),
+    /// The retention is outside the range that
+    /// [`Ttl`](crate::cassandra::Ttl) accepts.
+    #[error("invalid retention: {0:#}")]
+    Retention(#[from] TtlError),
 
     /// Failed to create Cassandra session.
     #[error("Failed to create session: {0:#}")]
@@ -169,10 +170,11 @@ impl From<DeserializationError> for CassandraStoreError {
 impl ClassifyError for CassandraStoreError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Schema mismatch: code expects integer but database has different type
-            Self::IntExpected | Self::TinyIntExpected => ErrorCategory::Terminal,
-
-            Self::Duration(e) => e.classify_error(),
+            // Schema mismatch: code expects integer but database has different type.
+            // An invalid retention is a configuration error.
+            Self::IntExpected | Self::TinyIntExpected | Self::Retention(_) => {
+                ErrorCategory::Terminal
+            }
             Self::Session(e) => e.classify_error(),
             Self::Migration(e) => e.classify_error(),
             Self::UseKeyspace(e) => e.classify_error(),

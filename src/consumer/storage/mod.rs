@@ -14,7 +14,7 @@ use thiserror::Error;
 pub(crate) mod components;
 pub(crate) use components::{ComponentsOf, ConsumerStorageBackend};
 
-use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
+use crate::cassandra::TtlError;
 use crate::otel::SpanRelation;
 
 #[derive(Clone, Copy)]
@@ -22,21 +22,6 @@ pub(crate) struct ConsumerStorageInputs {
     pub(crate) dedup_ttl: Duration,
     pub(crate) dedup_cache_capacity: NonZeroUsize,
     pub(crate) timer_spans: SpanRelation,
-}
-
-/// Converts a deduplication TTL to Cassandra's `i32` seconds representation,
-/// rejecting anything past the `USING TTL` ceiling — an over-ceiling TTL would
-/// make every dedup-marker write fail at the coordinator, so we fail fast at
-/// store creation instead.
-pub(super) fn dedup_ttl_seconds(ttl: Duration) -> Result<i32, StoreCreationError> {
-    let seconds: i32 = ttl
-        .as_secs()
-        .try_into()
-        .map_err(|_| StoreCreationError::DeduplicationTtl(ttl.as_secs()))?;
-    if i64::from(seconds) > MAX_CASSANDRA_TTL_SECS {
-        return Err(StoreCreationError::DeduplicationTtl(ttl.as_secs()));
-    }
-    Ok(seconds)
 }
 
 /// Errors that can occur during consumer storage creation.
@@ -60,9 +45,10 @@ pub enum StoreCreationError {
     #[error("failed to create message loader: {0:#}")]
     Loader(#[from] KafkaLoaderError),
 
-    /// Deduplication TTL exceeds Cassandra's maximum.
-    #[error("deduplication TTL {0} seconds exceeds Cassandra maximum of 630,720,000 seconds")]
-    DeduplicationTtl(u64),
+    /// The deduplication TTL is outside the range that [`Ttl`](crate::cassandra::Ttl)
+    /// accepts.
+    #[error("invalid deduplication TTL: {0:#}")]
+    DeduplicationTtl(#[source] TtlError),
 }
 
 impl From<CassandraTriggerStoreError> for StoreCreationError {
@@ -82,6 +68,3 @@ impl From<CassandraDeferStoreError> for StoreCreationError {
         Self::SegmentStore(Box::new(e))
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -26,14 +26,13 @@ use std::future::Future;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
-use validator::ValidationError;
 
 pub mod config;
 pub(crate) mod encoding;
 pub mod errors;
 pub mod macros;
 pub mod migrator;
+mod ttl;
 mod value;
 
 #[cfg(test)]
@@ -42,6 +41,8 @@ mod tests;
 pub use config::CassandraConfiguration;
 use errors::CassandraStoreError;
 pub use migrator::CassandraMigrator;
+pub use ttl::{MAX_CASSANDRA_TTL_SECS, Ttl, TtlError};
+pub(crate) use ttl::{bind_ttl, validate_ttl};
 
 /// Table name for storing segment metadata and slab IDs.
 pub const TABLE_SEGMENTS: &str = "timer_segments";
@@ -97,38 +98,6 @@ pub const TABLE_PEER_DIRECTORY: &str = "peer_directory";
 /// TTL and Prosody never deletes them.
 pub const TABLE_MESSAGE_CACHE: &str = "message_cache";
 
-/// Cassandra's maximum TTL in seconds (~20 years).
-pub const MAX_CASSANDRA_TTL_SECS: i64 = 630_720_000;
-
-/// The shortest TTL a TTL setting accepts. A shorter TTL risks expiry before a
-/// consumer rebalance completes.
-const MIN_TTL: Duration = Duration::from_mins(1);
-
-/// Validates a TTL setting: at least one minute and at most
-/// [`MAX_CASSANDRA_TTL_SECS`].
-///
-/// # Errors
-///
-/// Returns a validation error for a TTL outside that range.
-pub(crate) fn validate_ttl(ttl: &Duration) -> Result<(), ValidationError> {
-    if *ttl < MIN_TTL {
-        return Err(ValidationError::new("ttl_below_minimum"));
-    }
-    if ttl.as_secs() > MAX_CASSANDRA_TTL_SECS as u64 {
-        return Err(ValidationError::new("ttl_exceeds_cassandra_max"));
-    }
-    Ok(())
-}
-
-/// Binds whole seconds within Cassandra's ceiling. No expiry and larger TTLs
-/// bind 0.
-pub(crate) fn bind_ttl(ttl: Option<CompactDuration>) -> i32 {
-    match ttl {
-        Some(ttl) if i64::from(ttl.seconds()) <= MAX_CASSANDRA_TTL_SECS => ttl.seconds() as i32,
-        _ => 0,
-    }
-}
-
 /// Unified Cassandra store providing session and infrastructure for all
 /// components.
 ///
@@ -166,7 +135,7 @@ impl CassandraStore {
         let migrator = CassandraMigrator::new(&session, &config.keyspace).await?;
         migrator.migrate().await?;
 
-        let base_ttl = config.retention.try_into()?;
+        let base_ttl = Ttl::try_from(config.retention)?.into();
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -204,7 +173,8 @@ impl CassandraStore {
     /// Returns the base TTL duration for this store.
     ///
     /// This is the retention period configured for the store, used as
-    /// the base for TTL calculations.
+    /// the base for TTL calculations. It is at least one minute, so it never
+    /// binds 0.
     #[must_use]
     pub fn base_ttl(&self) -> CompactDuration {
         self.inner.base_ttl

@@ -1,6 +1,7 @@
 use super::*;
 use crate::cassandra::CassandraConfiguration;
 use crate::test_util::TEST_KEYSPACE;
+use std::time::Duration;
 
 crate::dedup_store_tests!(async {
     let config = CassandraConfiguration::builder()
@@ -16,7 +17,7 @@ crate::dedup_store_tests!(async {
     Ok::<_, color_eyre::Report>(CassandraDeduplicationStore {
         store: cassandra_store,
         queries,
-        ttl: 3600_i32,
+        ttl: Ttl::try_from(Duration::from_hours(1))?,
         cache: Arc::new(Cache::new(128)),
     })
 });

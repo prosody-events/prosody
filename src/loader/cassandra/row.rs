@@ -15,6 +15,7 @@ use crate::subsystem::SubsystemName;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
+use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,10 +26,16 @@ use uuid::Uuid;
 /// columns.
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 4 << 20;
 
-/// The stored form of a [`RequestHeaders`]: the awaited names, the request
-/// id, the peer id, and the deadline. Cassandra has no unsigned integer, so
-/// the deadline holds the bits of the `u64`.
-pub(crate) type RequestColumn = (Vec<String>, Uuid, Uuid, i64);
+/// The stored form of a [`RequestHeaders`], as the `result_request` UDT holds
+/// it. Cassandra has no unsigned integer, so `deadline` holds the bits of the
+/// `u64` Unix microseconds. A read validates it into a [`RequestHeaders`].
+#[derive(Clone, Debug, DeserializeValue, PartialEq, SerializeValue)]
+pub(crate) struct StoredRequest {
+    pub(crate) awaited: Vec<String>,
+    pub(crate) id: Uuid,
+    pub(crate) peer: Uuid,
+    pub(crate) deadline: i64,
+}
 
 /// The columns of one row as a read returns them. The encoding is the raw
 /// `i16`, so the conversion to [`MessageRow`] classifies an unknown value as
@@ -38,7 +45,7 @@ pub(crate) type StoredRow = (
     DateTime<Utc>,
     Option<String>,
     Option<(i16, Bytes)>,
-    Option<RequestColumn>,
+    Option<StoredRequest>,
     Option<HashMap<String, String>>,
 );
 
@@ -59,7 +66,7 @@ pub(crate) struct MessageRow {
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) source_system: Option<String>,
     pub(crate) payload: Option<(Encoding, Bytes)>,
-    pub(crate) request: Option<RequestColumn>,
+    pub(crate) request: Option<StoredRequest>,
     pub(crate) span: Option<HashMap<String, String>>,
 }
 
@@ -149,26 +156,20 @@ impl MessageRow {
             timestamp: value.timestamp,
             source_system: value.source_system.as_ref().map(ToString::to_string),
             payload,
-            request: value.request.as_ref().map(|headers| {
-                let request = headers.request();
-                (
-                    headers
-                        .awaited()
-                        .iter()
-                        .map(|name| name.as_str().to_owned())
-                        .collect(),
-                    Uuid::from_bytes(request.id().into_bytes()),
-                    Uuid::from_bytes(request.peer().into_bytes()),
-                    request.deadline().unix_micros().cast_signed(),
-                )
-            }),
+            request: value.request.as_ref().map(StoredRequest::from),
             span: (!span.is_empty()).then_some(span),
         }
     }
 
     /// Decodes the request column.
     fn request<E>(&self) -> Result<Option<RequestHeaders>, CassandraTierError<E>> {
-        let Some((awaited, id, peer, deadline)) = &self.request else {
+        let Some(StoredRequest {
+            awaited,
+            id,
+            peer,
+            deadline,
+        }) = &self.request
+        else {
             return Ok(None);
         };
 
@@ -185,6 +186,22 @@ impl MessageRow {
         RequestHeaders::new(request, awaited)
             .map(Some)
             .ok_or(CassandraTierError::Request)
+    }
+}
+
+impl From<&RequestHeaders> for StoredRequest {
+    fn from(headers: &RequestHeaders) -> Self {
+        let request = headers.request();
+        Self {
+            awaited: headers
+                .awaited()
+                .iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+            id: Uuid::from_bytes(request.id().into_bytes()),
+            peer: Uuid::from_bytes(request.peer().into_bytes()),
+            deadline: request.deadline().unix_micros().cast_signed(),
+        }
     }
 }
 

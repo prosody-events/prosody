@@ -1,8 +1,8 @@
 use super::CassandraTier;
-use super::row::{MAX_PAYLOAD_BYTES, MessageRow};
+use super::row::{MAX_PAYLOAD_BYTES, MessageRow, StoredRequest};
 use crate::Topic;
-use crate::cassandra::TABLE_MESSAGE_CACHE;
 use crate::cassandra::encoding::Encoding;
+use crate::cassandra::{TABLE_MESSAGE_CACHE, Ttl};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerMessageValue;
@@ -27,6 +27,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// A fixed UUID literal for seeded CQL rows.
+const SEED_ID: &str = "00000000-0000-0000-0000-000000000001";
 
 /// Sixty-four symbols, so each generated character carries six bits.
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -64,12 +67,12 @@ fn a_record_row_is_frozen() -> Result<()> {
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
         payload: Some((Encoding::Raw, Bytes::from_static(br#"{"id":1}"#))),
-        request: Some((
-            vec!["billing".to_owned(), "ledger".to_owned()],
-            Uuid::from_bytes([1; 16]),
-            Uuid::from_bytes([2; 16]),
-            1_700_000_000_000_000,
-        )),
+        request: Some(StoredRequest {
+            awaited: vec!["billing".to_owned(), "ledger".to_owned()],
+            id: Uuid::from_bytes([1; 16]),
+            peer: Uuid::from_bytes([2; 16]),
+            deadline: 1_700_000_000_000_000,
+        }),
         span: Some(HashMap::from([
             (
                 "traceparent".to_owned(),
@@ -113,7 +116,7 @@ fn cassandra_tier_loads_match_the_oracle() {
             TEST_RUNTIME.block_on(async {
                 let tier = CassandraTier::<JsonCodec>::new(
                     test_cassandra_store().await?.clone(),
-                    Duration::from_hours(1),
+                    Ttl::try_from(Duration::from_hours(1))?,
                 )
                 .await?;
                 let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
@@ -128,7 +131,7 @@ fn a_written_row_carries_the_ttl() -> Result<()> {
     let ttl = Duration::from_hours(1);
     TEST_RUNTIME.block_on(async {
         let store = test_cassandra_store().await?;
-        let tier = CassandraTier::<JsonCodec>::new(store.clone(), ttl).await?;
+        let tier = CassandraTier::<JsonCodec>::new(store.clone(), Ttl::try_from(ttl)?).await?;
         let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
         let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
             topic,
@@ -153,6 +156,47 @@ fn a_written_row_carries_the_ttl() -> Result<()> {
         ensure!(
             remaining > 0_i32 && u64::try_from(remaining)? <= ttl.as_secs(),
             "the row has {remaining} s left of a {ttl:?} TTL"
+        );
+        Ok(())
+    })
+}
+
+/// A write leaves each absent column unset, so it writes no tombstone. A cell
+/// that an earlier write left in the column survives the write.
+#[test]
+fn an_absent_column_writes_no_tombstone() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let store = test_cassandra_store().await?;
+        let tier =
+            CassandraTier::<JsonCodec>::new(store.clone(), Ttl::try_from(Duration::from_hours(1))?)
+                .await?;
+        let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
+        store
+            .session()
+            .query_unpaged(
+                format!(
+                    "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET \
+                     source_system = 'seed', payload = (1, 0x00), request = {{awaited: [], id: \
+                     {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}} \
+                     WHERE topic = ? AND partition = ? AND offset = ? AND format = ?"
+                ),
+                (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
+            )
+            .await?;
+
+        let record = DecodedRecord::Excise(Arc::new(ConsumerMessageValue {
+            topic,
+            ..ConsumerMessageValue::default()
+        }));
+        ensure!(tier.put(&record).await?, "the tier skipped the record");
+
+        let (_, _, source_system, payload, request, span) = tier
+            .read((topic, 0_i32, 0_i64))
+            .await?
+            .ok_or_else(|| eyre!("the row is missing"))?;
+        ensure!(
+            source_system.is_some() && payload.is_some() && request.is_some() && span.is_some(),
+            "the write deleted a seeded cell"
         );
         Ok(())
     })

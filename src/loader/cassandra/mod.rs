@@ -2,23 +2,21 @@
 //!
 //! Every process of a consumer group reads and writes the same rows, so a
 //! record that one process cached serves a load on any process, also after a
-//! rebalance. The record's coordinates are the partition key, and the codec
-//! format is the clustering key. Every write carries a TTL, and the tier
-//! never deletes a row.
+//! rebalance. The record's coordinates and the codec format are the partition
+//! key. Every write carries a TTL, and the tier never deletes a row.
 
 use super::tiered::{Coordinates, RecordTier};
 use crate::cassandra::encoding::EncodingError;
 use crate::cassandra::errors::CassandraStoreError;
-use crate::cassandra::{CassandraStore, TABLE_MESSAGE_CACHE, bind_ttl};
+use crate::cassandra::{CassandraStore, TABLE_MESSAGE_CACHE, Ttl};
 use crate::cassandra_queries;
 use crate::codec::Codec;
 use crate::consumer::decode::DecodedRecord;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::timers::duration::CompactDuration;
 use educe::Educe;
+use scylla::value::MaybeUnset;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, instrument};
 
@@ -59,7 +57,7 @@ cassandra_queries! {
 pub struct CassandraTier<C> {
     store: CassandraStore,
     queries: Arc<MessageCacheQueries>,
-    ttl: i32,
+    ttl: Ttl,
     codec: PhantomData<fn() -> C>,
 }
 
@@ -68,15 +66,11 @@ impl<C: Codec> CassandraTier<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error when `ttl` does not convert or a statement does not
-    /// prepare.
-    pub(crate) async fn new(
-        store: CassandraStore,
-        ttl: Duration,
-    ) -> Result<Self, CassandraStoreError> {
+    /// Returns an error when a statement does not prepare.
+    pub(crate) async fn new(store: CassandraStore, ttl: Ttl) -> Result<Self, CassandraStoreError> {
         let queries = MessageCacheQueries::new(store.session(), store.keyspace()).await?;
         Ok(Self {
-            ttl: bind_ttl(Some(CompactDuration::try_from(ttl)?)),
+            ttl,
             store,
             queries: Arc::new(queries),
             codec: PhantomData,
@@ -84,6 +78,10 @@ impl<C: Codec> CassandraTier<C> {
     }
 
     /// Writes one row as it is.
+    ///
+    /// Each column is a function of the Kafka record and the codec, so every
+    /// write of a row binds the same values. An absent column binds unset: it
+    /// writes no tombstone, and no earlier write left a cell in it.
     async fn write(
         &self,
         (topic, partition, offset): Coordinates,
@@ -99,12 +97,12 @@ impl<C: Codec> CassandraTier<C> {
                     offset,
                     &row.key,
                     row.timestamp,
-                    &row.source_system,
+                    MaybeUnset::from_option(row.source_system.as_deref()),
                     C::FORMAT_ID,
-                    &row.payload,
-                    &row.request,
-                    &row.span,
-                    self.ttl,
+                    MaybeUnset::from_option(row.payload.as_ref()),
+                    MaybeUnset::from_option(row.request.as_ref()),
+                    MaybeUnset::from_option(row.span.as_ref()),
+                    self.ttl.seconds(),
                 ),
             )
             .await?;
