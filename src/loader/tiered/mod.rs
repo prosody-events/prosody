@@ -165,9 +165,10 @@ where
     /// Reads the memory tier, then the durable tier, then the backstop.
     /// Returns the name of the tier that answered with its answer.
     ///
-    /// Concurrent misses of one record each read the durable tier and the
-    /// backstop. They are rare, because one handler per key runs the loads of
-    /// a record one at a time.
+    /// State readers load records outside the `KeyManager`, so concurrent
+    /// misses of one record can occur. Each reads the durable tier and the
+    /// backstop, and each gets a correct record. The Kafka worker groups their
+    /// fetches of one offset.
     async fn read(
         &self,
         coordinates: Coordinates,

@@ -28,14 +28,14 @@
 --          Later changes must only add columns or `result_request` fields,
 --          and a reader must accept NULL in every added column or field.
 
-CREATE TYPE {{KEYSPACE}}.result_request (
+CREATE TYPE IF NOT EXISTS {{KEYSPACE}}.result_request (
     awaited  frozen<list<text>>,
     id       uuid,
     peer     uuid,
     deadline bigint
 );
 
-CREATE TABLE {{KEYSPACE}}.{{TABLE_MESSAGE_CACHE}} (
+CREATE TABLE IF NOT EXISTS {{KEYSPACE}}.{{TABLE_MESSAGE_CACHE}} (
     topic         text,
     partition     int,
     offset        bigint,

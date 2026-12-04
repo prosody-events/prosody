@@ -1,12 +1,14 @@
 //! Properties of the tiered loader.
 //!
 //! [`run_trace`] drives a loader over an oracle backstop and a durable tier
-//! with injected faults. After every operation it checks four invariants:
+//! with injected faults. After every operation it checks five invariants:
 //!
 //! - every successful load answers the oracle's record, field for field, with
 //!   the request that its reader answers;
 //! - each load fetches from the backstop at most once;
 //! - a load fails only when it reached the failing backstop;
+//! - a record in the loader's memory tier keeps the load away from the durable
+//!   tier and the backstop;
 //! - a healthy durable tier that holds a record keeps the load away from the
 //!   backstop, and it holds exactly the records the model says it holds.
 //!
@@ -41,6 +43,10 @@ use support::{ArbRecord, Faulty, MemoryTier, OracleBackstop, RESPONDER, same};
 /// The subsystems of the loaders under test. One row serves each of them, and
 /// a loader that answers no subsystem receives no request.
 const READERS: [Option<&str>; 3] = [None, Some(RESPONDER), Some("ledger")];
+
+/// The memory tier capacity of each loader. It is far above the largest pool,
+/// so the memory tier never evicts and the model knows what it holds.
+const MEMORY_CAPACITY: usize = 64;
 
 /// A pool of records at offsets `0..n` and the operations over them.
 #[derive(Clone, Debug)]
@@ -161,7 +167,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
             TieredLoader::from_parts(
                 tier.clone(),
                 backstop.clone(),
-                1,
+                MEMORY_CAPACITY,
                 4,
                 responder.clone(),
                 SpanRelation::default(),
@@ -171,6 +177,7 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
     let responder = SubsystemName::try_new(RESPONDER)?;
     let permits = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
     let mut durable = vec![false; records.len()];
+    let mut memory = vec![vec![false; records.len()]; READERS.len()];
 
     for op in &trace.ops {
         let (Op::Load(index, _, faults) | Op::Cache(index, faults)) = *op;
@@ -180,35 +187,39 @@ pub(crate) async fn run_trace<T: RecordTier<Value>>(
         tier.write.store(faults.write, Ordering::Relaxed);
         backstop.fails.store(faults.backstop, Ordering::Relaxed);
         let before = backstop.fetches.load(Ordering::Relaxed);
+        let reads_before = tier.reads.load(Ordering::Relaxed);
 
         if let Op::Load(_, reader, _) = *op {
-            let (loader, reader) = (
-                &loaders[reader % READERS.len()],
-                &responders[reader % READERS.len()],
-            );
+            let reader = reader % READERS.len();
+            let resident = memory[reader][at];
+            let (loader, reader_name) = (&loaders[reader], &responders[reader]);
             let (first, second) = join!(
                 loader.load_message(topic, 0, offset),
                 loader.load_message(topic, 0, offset),
             );
             let results = [first, second];
             let fetched = backstop.fetches.load(Ordering::Relaxed) - before;
+            let read = tier.reads.load(Ordering::Relaxed) - reads_before;
             let failed = results.iter().filter(|result| result.is_err()).count();
             if fetched > results.len()
                 || failed > fetched
                 || (failed > 0 && !faults.backstop)
                 || (durable[at] && !faults.read && fetched > 0)
+                || (resident && fetched + read > 0)
             {
                 return Ok(false);
             }
             for answer in results.iter().flatten() {
-                if !same(answer, &records[at], reader.as_ref()) {
+                if !same(answer, &records[at], reader_name.as_ref()) {
                     return Ok(false);
                 }
             }
             durable[at] |= fetched > 0 && !faults.backstop && !faults.write;
+            memory[reader][at] |= failed < results.len();
         } else {
             loaders[0].cache_record(records[at].clone()).await;
             durable[at] |= !faults.write;
+            memory[0][at] = true;
         }
 
         tier.read.store(false, Ordering::Relaxed);

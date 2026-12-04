@@ -12,6 +12,7 @@ use quickcheck_macros::quickcheck;
 use rdkafka::error::RDKafkaErrorCode::UnknownTopicOrPartition;
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
+use std::time::Duration;
 
 /// The topics the broker metadata test creates, with their partition counts.
 const BROKER_TOPICS: [(&str, i32); 2] = [("routes-three", 3_i32), ("routes-one", 1_i32)];
@@ -69,7 +70,7 @@ fn count_client_keeps_the_base(idle: Option<Duration>) -> Result<()> {
         .build()?;
     let state = KeyedStateConfiguration::builder().build()?;
 
-    let inputs = KeyedStateInputs::new(state, &consumer, "v1", Duration::from_secs(30))?;
+    let inputs = KeyedStateInputs::new(state, &consumer, "v1", Ttl::MIN)?;
     assert!(extends_base(&inputs.kafka, idle));
     Ok(())
 }
@@ -90,10 +91,8 @@ fn published_routes_need_literal_topics_and_mock_memory() -> Result<()> {
             .subscribed_topics(&[topic.to_owned()])
             .mock(mock)
             .build()?;
-        Ok(
-            KeyedStateInputs::new(state, &consumer, "v1", Duration::from_secs(30))
-                .and_then(|inputs| inputs.memory_routes(MemoryPublicationStore::new())),
-        )
+        Ok(KeyedStateInputs::new(state, &consumer, "v1", Ttl::MIN)
+            .and_then(|inputs| inputs.memory_routes(MemoryPublicationStore::new())))
     };
 
     ensure!(

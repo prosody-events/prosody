@@ -9,22 +9,28 @@ use std::time::Duration;
 use thiserror::Error;
 use validator::ValidationError;
 
+#[cfg(test)]
+mod tests;
+
 /// Cassandra's maximum TTL in seconds (~20 years).
 pub const MAX_CASSANDRA_TTL_SECS: i64 = 630_720_000;
-
-/// The shortest TTL a TTL setting accepts. A shorter TTL risks expiry before a
-/// consumer rebalance completes.
-const MIN_TTL: Duration = Duration::from_mins(1);
 
 /// A configured row TTL: whole seconds from one minute to
 /// [`MAX_CASSANDRA_TTL_SECS`].
 ///
 /// The only constructor checks the range, so a `Ttl` never binds 0 and a row
 /// that carries it always expires.
+///
+/// Do not merge this type with the peer `RegistrationTtl`. A lease has a lower
+/// minimum and rounds up to keep its refresh margin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ttl(NonZeroU32);
 
 impl Ttl {
+    /// The shortest TTL a TTL setting accepts: one minute. A shorter TTL risks
+    /// expiry before a consumer rebalance completes.
+    pub(crate) const MIN: Self = Self(NonZeroU32::MIN.saturating_add(59));
+
     /// The TTL in whole seconds, ready to bind to a `USING TTL` placeholder.
     pub(crate) fn seconds(self) -> i32 {
         self.0.get().cast_signed()
@@ -42,7 +48,7 @@ impl TryFrom<Duration> for Ttl {
 
     /// Truncates `ttl` to whole seconds.
     fn try_from(ttl: Duration) -> Result<Self, TtlError> {
-        if ttl < MIN_TTL {
+        if ttl.as_secs() < u64::from(Self::MIN.0.get()) {
             return Err(TtlError::BelowMinimum(ttl));
         }
         if ttl.as_secs() > MAX_CASSANDRA_TTL_SECS.cast_unsigned() {

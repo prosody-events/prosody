@@ -158,12 +158,14 @@ impl Backstop for OracleBackstop {
     }
 }
 
-/// A tier whose reads and writes fail while a switch is on.
+/// A tier whose reads and writes fail while a switch is on. It counts the
+/// reads that the loader tries.
 #[derive(Clone)]
 pub(crate) struct Faulty<T> {
     pub(crate) tier: T,
     pub(crate) read: Arc<AtomicBool>,
     pub(crate) write: Arc<AtomicBool>,
+    pub(crate) reads: Arc<AtomicUsize>,
 }
 
 impl<T> Faulty<T> {
@@ -172,6 +174,7 @@ impl<T> Faulty<T> {
             tier,
             read: Arc::default(),
             write: Arc::default(),
+            reads: Arc::default(),
         }
     }
 }
@@ -185,6 +188,7 @@ impl<T: RecordTier<Value>> RecordTier<Value> for Faulty<T> {
         &self,
         coordinates: Coordinates,
     ) -> Result<Option<DecodedRecord<Value>>, Self::Error> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         if self.read.load(Ordering::Relaxed) {
             return Err(Faulted::Fault);
         }

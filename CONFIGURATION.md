@@ -147,7 +147,7 @@ stale routing information, so readers may continue to discover the collection.
 |----------------------------------|-----------------------------------------------------|---------|
 | `PROSODY_IDEMPOTENCE_CACHE_SIZE` | Global shared cache capacity (must be at least 1)   | 8192    |
 | `PROSODY_IDEMPOTENCE_VERSION`    | Version string for cache-busting dedup hashes       | 1       |
-| `PROSODY_IDEMPOTENCE_TTL`        | TTL for dedup records in Cassandra                  | 7d      |
+| `PROSODY_IDEMPOTENCE_TTL`        | TTL for dedup records in Cassandra. At least 1 minute. | 7d |
 
 ## Cassandra
 

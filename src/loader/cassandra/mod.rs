@@ -79,9 +79,9 @@ impl<C: Codec> CassandraTier<C> {
 
     /// Writes one row as it is.
     ///
-    /// Each column is a function of the Kafka record and the codec, so every
-    /// write of a row binds the same values. An absent column binds unset: it
-    /// writes no tombstone, and no earlier write left a cell in it.
+    /// Each column describes the same Kafka record, so an absent column never
+    /// hides the value of a different record. An absent column binds unset, so
+    /// it writes no tombstone.
     async fn write(
         &self,
         (topic, partition, offset): Coordinates,

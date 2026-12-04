@@ -1,6 +1,7 @@
 //! Keyed-state wiring: the inputs every mode derives once, and the per-backend
 //! state providers built from them.
 
+use crate::cassandra::Ttl;
 use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
@@ -27,7 +28,6 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::metadata::Metadata;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::task::spawn_blocking;
 
 pub(crate) type MemoryStateProvider<P> = StateManagerProvider<
@@ -52,6 +52,7 @@ pub(crate) struct KeyedStateInputs {
     /// The base configuration of the client that fetches partition counts.
     kafka: ClientConfig,
     mock: bool,
+    /// The deduplication TTL, which is also the TTL of the commit evidence.
     dedup_ttl: CompactDuration,
 }
 
@@ -63,7 +64,7 @@ impl KeyedStateInputs {
         config: KeyedStateConfiguration,
         consumer_config: &ConsumerConfiguration,
         dedup_version: &str,
-        dedup_ttl: Duration,
+        dedup_ttl: Ttl,
     ) -> Result<Self, ConsumerError> {
         // Fail before backend I/O instead of waiting for the first rebalance.
         CompactDuration::try_from(consumer_config.slab_size)
@@ -91,7 +92,7 @@ impl KeyedStateInputs {
                 consumer_config.connections_max_idle,
             ),
             mock: consumer_config.mock,
-            dedup_ttl: CompactDuration::new(u32::try_from(dedup_ttl.as_secs()).unwrap_or(u32::MAX)),
+            dedup_ttl: CompactDuration::from(dedup_ttl),
         })
     }
 

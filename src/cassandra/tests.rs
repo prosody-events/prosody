@@ -1,6 +1,6 @@
 //! Offline unit/property tests for the Cassandra infrastructure module.
 //!
-//! These need no cluster: they pin the pure [`chunk_boundaries`] packer with
+//! These need no cluster: they check the pure [`chunk_boundaries`] packer with
 //! plain numbers. The live batch *execution* path is proven by the cell-store
 //! integration tests (one real batch) composed with this proof of the
 //! boundaries, so it needs no separate fixture.
@@ -9,47 +9,6 @@ use super::chunk_boundaries;
 use quickcheck::TestResult;
 use quickcheck_macros::quickcheck;
 use std::ops::Range;
-
-/// TTLs within the ceiling retain their seconds. Missing and larger TTLs bind
-/// 0.
-#[quickcheck]
-fn ttl_bindings_preserve_finite_retention(seconds: Option<u32>) -> bool {
-    use super::{MAX_CASSANDRA_TTL_SECS, bind_ttl};
-    use crate::timers::duration::CompactDuration;
-
-    let bound = i64::from(bind_ttl(seconds.map(CompactDuration::new)));
-    match seconds {
-        None => bound == 0,
-        Some(seconds) => {
-            if i64::from(seconds) <= MAX_CASSANDRA_TTL_SECS {
-                bound == i64::from(seconds)
-            } else {
-                bound == 0
-            }
-        }
-    }
-}
-
-/// A TTL is valid exactly from one minute to Cassandra's ceiling, and the
-/// setting validator agrees. A valid TTL binds its whole seconds, so it never
-/// binds 0. Each case lands near a range boundary or the `u32` limit.
-#[quickcheck]
-fn a_ttl_binds_its_seconds_only_within_the_range(anchor: u8, offset: i16, nanos: u32) -> bool {
-    use super::{MAX_CASSANDRA_TTL_SECS, Ttl, validate_ttl};
-    use std::time::Duration;
-
-    let anchor =
-        [0_i64, 60_i64, MAX_CASSANDRA_TTL_SECS, i64::from(u32::MAX)][usize::from(anchor % 4)];
-    let seconds = (anchor + i64::from(offset)).max(0).cast_unsigned();
-    let ttl = Duration::new(seconds, nanos % 1_000_000_000);
-    let valid = ttl >= Duration::from_mins(1) && seconds <= MAX_CASSANDRA_TTL_SECS.cast_unsigned();
-
-    validate_ttl(&ttl).is_ok() == valid
-        && match Ttl::try_from(ttl) {
-            Ok(bound) => valid && u64::from(bound.seconds().cast_unsigned()) == seconds,
-            Err(_) => !valid,
-        }
-}
 
 /// The packer yields the **fewest contiguous** chunks within both limits — the
 /// "as few batches as possible" invariant, proven offline.
@@ -114,7 +73,8 @@ fn chunk_boundaries_are_minimal_and_within_limits(
         let len = range.end - range.start;
         let sum = chunk_sum(range);
 
-        // Within limits — `len == 1` is the unavoidable oversized-row exception.
+        // Within limits — `len == 1` is the unavoidable oversized-row
+        // exception.
         if len > max_count || (sum > max_bytes && len != 1) {
             return TestResult::failed();
         }

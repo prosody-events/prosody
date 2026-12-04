@@ -8,18 +8,17 @@ use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::loader::KafkaLoaderError;
 use crate::timers::store::cassandra::CassandraTriggerStoreError;
 use std::num::NonZeroUsize;
-use std::time::Duration;
 use thiserror::Error;
 
 pub(crate) mod components;
 pub(crate) use components::{ComponentsOf, ConsumerStorageBackend};
 
-use crate::cassandra::TtlError;
+use crate::cassandra::{Ttl, TtlError};
 use crate::otel::SpanRelation;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ConsumerStorageInputs {
-    pub(crate) dedup_ttl: Duration,
+    pub(crate) dedup_ttl: Ttl,
     pub(crate) dedup_cache_capacity: NonZeroUsize,
     pub(crate) timer_spans: SpanRelation,
 }
@@ -45,8 +44,7 @@ pub enum StoreCreationError {
     #[error("failed to create message loader: {0:#}")]
     Loader(#[from] KafkaLoaderError),
 
-    /// The deduplication TTL is outside the range that [`Ttl`](crate::cassandra::Ttl)
-    /// accepts.
+    /// The deduplication TTL is outside the range that [`Ttl`] accepts.
     #[error("invalid deduplication TTL: {0:#}")]
     DeduplicationTtl(#[source] TtlError),
 }
