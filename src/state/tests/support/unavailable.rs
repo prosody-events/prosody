@@ -19,6 +19,7 @@ use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
+use parking_lot::Mutex;
 use std::fmt;
 use std::future::{Future, ready};
 use std::ops::{Deref, DerefMut};
@@ -39,6 +40,8 @@ pub struct UnavailableState<P> {
     hold: Arc<HoldGate>,
     /// The attempt epoch of this stub's view of the hold gate.
     pinned: AttemptEpoch,
+    /// The live epoch, which a next call of a run moves. Clones share it.
+    epoch: Arc<Mutex<AttemptEpoch>>,
     /// The vote that every seal returns.
     vote: StageVote,
     /// How long each seal takes.
@@ -59,6 +62,7 @@ where
             gate: Arc::new(SessionGate::new()),
             hold: Arc::new(HoldGate::default()),
             pinned: AttemptEpoch::INITIAL,
+            epoch: Arc::new(Mutex::new(AttemptEpoch::INITIAL)),
             vote: StageVote::Ready,
             stage: Duration::ZERO,
             sealed: Arc::new(AtomicBool::new(false)),
@@ -68,8 +72,10 @@ where
     /// A stub of the next attempt epoch on the same hold gate.
     #[must_use]
     pub fn next_attempt(&self) -> Self {
+        let pinned = self.pinned.next();
         Self {
-            pinned: self.pinned.next(),
+            pinned,
+            epoch: Arc::new(Mutex::new(pinned)),
             ..self.clone()
         }
     }
@@ -325,10 +331,21 @@ where
 
     async fn reset(&self, _proof: RepinProof) {}
 
-    async fn next_call(&self, _proof: RepinProof) {}
+    async fn next_call(&self, _proof: RepinProof) {
+        let permit = self.gate.read().await;
+        let next = {
+            let mut epoch = self.epoch.lock();
+            *epoch = epoch.next();
+            *epoch
+        };
+        self.hold.holds(next).next_call(&permit);
+    }
 
     fn repin(&self, _proof: RepinProof) -> Self {
-        self.clone()
+        Self {
+            pinned: *self.epoch.lock(),
+            ..self.clone()
+        }
     }
 }
 

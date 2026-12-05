@@ -46,7 +46,8 @@ struct Message {
 #[derive(Clone, Copy, Debug)]
 struct Limit(usize);
 
-/// Entries of [`KEYS`] keys, with unique ids.
+/// Entries of [`KEYS`] keys, with unique ids. A key mostly repeats, so a key
+/// often has a backlog.
 #[derive(Clone, Debug)]
 struct Entries(Vec<Entry>);
 
@@ -103,7 +104,14 @@ impl Arbitrary for Limit {
 impl Arbitrary for Entries {
     fn arbitrary(g: &mut Gen) -> Self {
         let len = usize::arbitrary(g) % 24;
-        Self((0_u16..).take(len).map(|id| entry(g, id)).collect())
+        let mut key = u8::arbitrary(g) % KEYS;
+        let next = |id| {
+            if u8::arbitrary(g) % 4 == 0 {
+                key = u8::arbitrary(g) % KEYS;
+            }
+            entry(g, key, id)
+        };
+        Self((0_u16..).take(len).map(next).collect())
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
@@ -116,17 +124,17 @@ impl Arbitrary for Entries {
     }
 }
 
-/// The run rules hold for every head, queue, and limit, with two keys in one
-/// queue as after a hash collision. `Singles` takes only the head. A cut at
-/// any count splits a run in order, and its rest is a run only when it holds
-/// two or more messages.
+/// The run rules hold for every queue and limit, with two keys in one queue as
+/// after a hash collision. The first entry is the head. `Singles` takes only
+/// the head. A cut at any count splits a run in order, and its rest is a run
+/// only when it holds two or more messages.
 #[test]
 fn prop_gather_takes_a_valid_prefix() {
-    fn property(head: Entries, queue: Entries, limit: Limit, cut: usize) -> Result<bool> {
-        let Some(head) = head.0.into_iter().next() else {
+    fn property(entries: Entries, limit: Limit, cut: usize) -> Result<bool> {
+        let mut original: VecDeque<Entry> = entries.0.into_iter().collect();
+        let Some(head) = original.pop_front() else {
             return Ok(true);
         };
-        let original: VecDeque<Entry> = queue.0.into_iter().collect();
 
         let mut queue = original.clone();
         ensure!(Singles.gather(head, &mut queue) == head && queue == original);
@@ -190,7 +198,7 @@ fn prop_gather_takes_a_valid_prefix() {
         );
         Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(Entries, Entries, Limit, usize) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Entries, Limit, usize) -> Result<bool>);
 }
 
 /// A key manager under `Runs` dispatches each key's entries in arrival order,
@@ -293,12 +301,11 @@ fn model(head: Entry, queue: &mut VecDeque<Entry>, limit: usize) -> Vec<Entry> {
     }
 }
 
-/// An entry of one of three keys: mostly messages, some with a request.
-fn entry(g: &mut Gen, id: u16) -> Entry {
-    let key = u8::arbitrary(g) % KEYS;
+/// An entry of `key`: mostly messages, some with a request.
+fn entry(g: &mut Gen, key: u8, id: u16) -> Entry {
     match u8::arbitrary(g) % 8 {
         0 => Entry::Other { key, id },
-        1 => Entry::Message(Message {
+        1 | 2 => Entry::Message(Message {
             key,
             id,
             request: true,

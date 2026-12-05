@@ -51,7 +51,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
         let (topic, partition) = ("test-topic".into(), Partition::from(0_i32));
         let handler = TimerDeferHandler {
             handler: DeduplicationHandler {
-                inner: LeafHandler::new(Leaf::new(Arc::new(script))),
+                inner: LeafHandler::new(Leaf::new(Arc::new(script), None)),
                 store: MemoryDeduplicationStore::new(),
             },
             store: store.clone(),

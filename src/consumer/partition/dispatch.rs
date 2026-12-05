@@ -88,7 +88,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     }
 }
 
-pub(super) async fn process_record<S, M, Q, F, Fut>(
+async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
     Services {

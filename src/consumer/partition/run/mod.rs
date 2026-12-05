@@ -18,18 +18,19 @@ use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, warn};
 
 use super::ShutdownPhase;
-use super::dispatch::{Services, guarded_dispatch, mark_queued, process_record};
+use super::dispatch::{Services, guarded_dispatch, mark_queued, process_event};
 use super::keyed::{Arrival, Rest, Run};
 use crate::consumer::event_context::{PartitionEventContext, TerminationSignals};
-use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
+use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
     Ran, RunHandler, RunIds, RunMessages, SplitCause, abandons,
 };
 use crate::consumer::middleware::{RunOutcome, settle_run};
-use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
+use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
+use crate::otel::SpanRelation;
 use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
@@ -100,7 +101,7 @@ pub(crate) async fn process_run<T, S, M, P>(
     }
 }
 
-/// Processes `message` alone, after the admission of its key.
+/// Processes `message` alone, on the single-event path.
 async fn replay<T, S, M, P>(
     message: UncommittedMessage<P>,
     handler: &T,
@@ -112,16 +113,13 @@ async fn replay<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let admission = admit(message.key(), services).await;
-    let dispatch =
-        |context, message| EventHandler::on_message(handler, context, message, DemandType::Normal);
-    process_record(
-        message,
-        dispatch,
+    process_event(
+        UncommittedEvent::Message(message),
+        Arrival::Queued,
+        handler,
         services,
         identity,
-        admission,
-        Arrival::Queued,
+        SpanRelation::default(),
     )
     .await;
 }

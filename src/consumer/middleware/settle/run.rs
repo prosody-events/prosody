@@ -98,6 +98,8 @@ where
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let records = match lifecycle.take_stage(&permit) {
+        // A promote fails only at shutdown, where the records stop too. The
+        // check keeps that rule visible here.
         Some(StageResult::Staged(staged)) => staged
             .promote(&alert, shutdown)
             .await
