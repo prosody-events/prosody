@@ -1,7 +1,7 @@
 //! The hold gate: which accesses it allows, and the keyed-state commit that
 //! a handler makes in the middle of its call.
 
-use super::{Call, Log, Make, ProbeError, Steps, apply, attempt, context, subscribe};
+use super::{Call, Log, Make, ProbeError, Steps, attempt, commit, context, subscribe};
 use crate::batch::{
     ApplyError, AttemptError, Factory, Flushed, HoldError, OpenError, PhaseFailure, batch_async,
     register,
@@ -200,7 +200,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
     let ((a, ..), tables) = subscribe(steps, &log);
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
-        Ok::<_, HoldError>(apply(&context).await)
+        Ok::<_, HoldError>(commit(&context).await)
     })
     .await;
     let Err(error) = result else {

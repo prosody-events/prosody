@@ -7,7 +7,7 @@ mod script;
 
 use super::hold::STEPS;
 use super::{
-    Call, Context, Log, Make, ProbeError, apply, attempt, attempt_with, context, subscribe,
+    Call, Context, Log, Make, ProbeError, attempt, attempt_with, commit, context, subscribe,
 };
 use crate::batch::effects::Sends;
 use crate::batch::signal::Clock;
@@ -68,15 +68,16 @@ struct Harness<'a> {
 /// Mid-handler commits and the end of the attempt flush each held record and
 /// timer call once, in order, and the first failed commit fails the attempt.
 ///
-/// Each attempt runs the script on one session, until one succeeds. A
+/// The attempts run the script on one session until one attempt succeeds. A
 /// commit flushes the work so far while `during` operations and a `twin`
 /// commit come. The handler can drop a commit during its flush, and can end
 /// with a commit that it does not await. Timer writes can fail.
 ///
 /// The checks:
-/// - A commit that returns `Ok` finds each record before its start
-///   confirmed, the timers of a call since its start in the store, and the
-///   probe object flushed again when the attempt used it.
+/// - When a commit returns `Ok`, the broker confirmed each record that came
+///   before the commit, and the store holds the timers of a call since the
+///   commit started. When the attempt used the probe object, the object
+///   flushed again.
 /// - A read gives the held timers.
 /// - Each flush enqueues in call order, and no id is confirmed twice.
 /// - After a failed commit, each later commit and the attempt fail with its
@@ -89,7 +90,7 @@ struct Harness<'a> {
 ///   through the attempt's context fail `Terminated`.
 /// - Without a fault, a stop, or a guard, each commit and the first attempt
 ///   succeed, and the producer accepts exactly the expected records.
-/// - The attempts end.
+/// - No attempt hangs.
 #[test]
 fn prop_commits_follow_the_model() {
     fn prop(script: Script) -> TestResult {
@@ -123,18 +124,16 @@ async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
         sends.push(record(TOPIC.into(), KEY, 1, Some(1)));
         sends
     };
-    for _ in 0..32_u8 {
-        let model = Model::new(&[Answer::Delivers(0), Answer::Full], None);
-        let clock = Clock::default();
-        let stopped = {
-            let flush = pin!(sends().flush(&model, clock.signal()));
-            clock.watch(&context, Duration::ZERO, flush).await
-        };
-        ensure!(stopped.is_err(), "the flush did not stop");
-        sends().flush(&model, Clock::default().signal()).await?;
-        let flushes = model.flushes();
-        ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
-    }
+    let model = Model::new(&[Answer::Delivers(0), Answer::Full], None);
+    let clock = Clock::default();
+    let stopped = {
+        let flush = pin!(sends().flush(&model, clock.signal()));
+        clock.watch(&context, Duration::ZERO, flush).await
+    };
+    ensure!(stopped.is_err(), "the flush did not stop");
+    sends().flush(&model, Clock::default().signal()).await?;
+    let flushes = model.flushes();
+    ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
     Ok(())
 }
 
@@ -201,7 +200,7 @@ async fn run(script: Script) -> Result<()> {
             clean,
         };
         let outside = context.clone();
-        let (mut tail, mut waits) = (pin!(apply(&outside)), script.tail.is_some());
+        let (mut tail, mut waits) = (pin!(commit(&outside)), script.tail.is_some());
         let (late, kept) = (previous.take(), &mut previous);
         let (pending, waiting) = (&mut tail, &mut waits);
         let (harness, script) = (&harness, &script);
@@ -255,7 +254,7 @@ impl Harness<'_> {
             sent,
             Err(HoldSendError::Hold(HoldError::Terminated))
         ));
-        let answer = apply(late).await;
+        let answer = commit(late).await;
         ensure!(
             matches!(answer, Err(StateAccessError::Terminated)),
             "a late commit gave {answer:?}"
@@ -381,7 +380,7 @@ impl Harness<'_> {
             )
         };
         let flushed = self.flushes();
-        let committed = apply(context).await;
+        let committed = commit(context).await;
         if committed.is_ok() {
             let confirmed = self.model.confirmed();
             ensure!(

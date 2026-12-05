@@ -55,8 +55,8 @@ impl Effects {
         self.owed.sends.push(record);
     }
 
-    /// Holds a timer call: `call` applies it to every call of the attempt
-    /// and to the calls that the next flush owes. Each change keeps its own
+    /// Holds a timer call. `call` adds it to the change of the attempt and to
+    /// the change that the next flush owes. Each change keeps its own
     /// entries. Most attempts hold one timer, so both stay inline.
     pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
         call(&mut self.seen);

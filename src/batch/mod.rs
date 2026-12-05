@@ -10,7 +10,8 @@
 //! first access in the attempt. Later accesses return the same object.
 //!
 //! The leaf also holds the handler's sends and application timer calls in
-//! Prosody's own batches, and flushes them at the end of the attempt.
+//! Prosody's own batches, and flushes them at each mid-handler commit and at
+//! the end of the attempt.
 //!
 //! # The end of an attempt
 //!

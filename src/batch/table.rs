@@ -81,7 +81,7 @@ impl Subscription {
             self.busy.once(),
             batch,
             "A batch access or a commit found the object in use by a guard or by a commit, so it \
-             failed. At a commit, the attempt fails with a transient error too. Drop each guard \
+             failed. At a commit, the attempt fails too, and Prosody retries it. Drop each guard \
              before the next access and before a commit. Do not cancel a commit before it ends."
         );
     }

@@ -8,7 +8,7 @@
 //! calls on a cancelled context, and calls through a context after its
 //! attempt write at once.
 
-use super::{AttemptError, apply, attempt};
+use super::{AttemptError, attempt, commit};
 use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::state::tests::support::UnavailableState;
@@ -167,7 +167,7 @@ async fn run(attempts: Attempts) -> Result<()> {
                                 During::Read | During::Nothing => Ok(()),
                             }
                         };
-                        let (applied, during) = join(apply(&context), during).await;
+                        let (applied, during) = join(commit(&context), during).await;
                         applied?;
                         during?;
                     }

@@ -67,8 +67,9 @@ pub enum OpenError<E> {
     Open(E),
 }
 
-/// A mid-handler `commit()` that could not flush the attempt's batch objects
-/// first. It wrote nothing, and the attempt fails with it.
+/// A mid-handler `commit()` that could not flush the attempt's batch work
+/// first. It wrote no keyed state, but some held work can already be written.
+/// The attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ApplyError {
     /// A guard of the batch is alive, so its object cannot flush. This is

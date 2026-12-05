@@ -73,8 +73,7 @@ impl<T: Tables> Drop for Lease<'_, T> {
 /// of either phase aborts each object whose flush did not return `Ok`, and
 /// returns the most severe failure with the call's output. A failed
 /// mid-handler commit, or a live guard at one, fails the attempt the same
-/// way: each object aborts, and the attempt returns the failure of the first
-/// serve that failed.
+/// way, with the failure that `serve` returns.
 ///
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
@@ -162,7 +161,8 @@ where
             output = &mut call => return (output, None),
             asked = gate.asked(|row, used| tables.lock(row, used)) => asked,
         };
-        // The serve owns the slot locks, so they end with it.
+        // The serve releases the slot locks before it answers, so a commit
+        // that returns finds its objects free.
         let mut flush = pin!(async move {
             let failure = if let Some(batch) = lent {
                 if let Some(subscription) = tables.subscription() {
@@ -177,6 +177,7 @@ where
                 apply::<T, _, _, _, _>(&mut held, owed, context, outbox, Duration::ZERO, stage)
                     .await
             };
+            drop(held);
             gate.served(ticket, failure.as_ref().map(PhaseFailure::applied));
             failure
         });

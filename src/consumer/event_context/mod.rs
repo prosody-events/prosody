@@ -75,7 +75,8 @@ impl<T> EventContextError for T where T: StdError + ClassifyError + Send + Sync 
 /// - Unschedule one or all existing timers for the key.
 /// - Clear any scheduled timers and reschedule a fresh one.
 /// - Inspect all scheduled timer execution times for the key.
-/// - Hold records to send at the end of the attempt.
+/// - Hold records to send at a mid-handler commit or at the end of the
+///   attempt.
 /// - Check synchronously if cancellation has been requested.
 pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// The message payload type events on this context carry.
@@ -125,10 +126,10 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Schedule a new timer at the given execution time for this key.
     ///
     /// In a handler call of a consumer, an application timer call changes the
-    /// attempt's held timers, and the change applies at the end of the
-    /// attempt. A store failure then fails the attempt, and a failed handler
-    /// call applies nothing. Other timer types, hooks, and direct mode write
-    /// at once.
+    /// attempt's held timers. The next mid-handler commit or the end of a
+    /// successful attempt applies the change, and a store failure then fails
+    /// the attempt. A failed handler call applies only the calls that no
+    /// commit applied. Other timer types, hooks, and direct mode write at once.
     ///
     /// # Errors
     ///
@@ -231,8 +232,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         Err(HoldError::Unregistered.into())
     }
 
-    /// Holds an excise record for `topic` and `key` until the end of the
-    /// attempt. See [`send`](Self::send).
+    /// Holds an excise record for `topic` and `key`, as [`send`](Self::send)
+    /// holds a record.
     ///
     /// # Errors
     ///

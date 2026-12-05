@@ -33,12 +33,11 @@ pub struct Record {
     context: Context,
 }
 
-/// The held records of one attempt, in call order.
+/// The held records since the last commit, in call order.
 ///
 /// A flush enqueues them in that order, so the producer keeps the order
-/// within each topic-partition. A flush takes the records by value, so no
-/// record flushes twice. The object holds at most one record for each event
-/// id, topic, and key.
+/// within each topic-partition. The object holds at most one record for each
+/// event id, topic, and key.
 #[derive(Default)]
 pub(crate) struct Sends(SmallVec<[Record; 1]>);
 
@@ -69,7 +68,8 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     fn excise(&self, topic: Topic, key: &str) -> Result<Record, HoldError>;
 
     /// Whether the producer already sent the record with duplicate hash `id`.
-    /// A producer without a duplicate cache knows no record.
+    /// It knows the id once the delivery of the record returns `Ok`. A
+    /// producer without a duplicate cache knows no record.
     fn sent(&self, id: u128) -> bool;
 
     /// The longest wait of one flush for room in the producer queue. `None`
@@ -175,8 +175,8 @@ impl Sends {
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
     /// waits for each delivery in flight. When the signal fires, the flush
-    /// completes each delivery that is ready, so its record enters the
-    /// duplicate cache, and stops.
+    /// completes each delivery that is ready, so `sent` knows its record, and
+    /// stops.
     ///
     /// # Errors
     ///

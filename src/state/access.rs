@@ -73,8 +73,8 @@ pub enum StateAccessError {
         category: ErrorCategory,
     },
 
-    /// A mid-handler `commit()` could not flush the attempt's batch objects
-    /// first, so it wrote nothing. The attempt fails too.
+    /// A mid-handler `commit()` could not flush the attempt's batch work
+    /// first. See [`ApplyError`].
     #[error(transparent)]
     Apply(#[from] ApplyError),
 }

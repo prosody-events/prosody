@@ -32,7 +32,7 @@ use tokio::sync::Notify;
 /// of the attempt fails with the same error. Two commits of one session never
 /// run together, because each holds an exclusive session-gate permit. A
 /// commit that drops cancels only its wait. Its serve still runs, and a later
-/// commit waits for it through its own, later ticket.
+/// commit waits for that serve.
 ///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
@@ -69,9 +69,9 @@ pub(super) struct Armed {
 #[derive(Default)]
 struct State {
     hold: Hold,
-    /// The held work of the open attempt. `arm` empties it, only a use in
-    /// the open attempt changes it, and a serve or `close` moves its work
-    /// out. It is not a field of `Armed`, because that variant then fails
+    /// The held work of the open attempt. Only a use in the open attempt
+    /// changes it. A serve moves its owed work out, and `close` empties it.
+    /// It is not a field of `Armed`, because that variant then fails
     /// the enum size lint, and a box costs an allocation in each attempt.
     effects: Effects,
 }
@@ -144,7 +144,7 @@ impl HoldGate {
     /// before it closes the gate, so the attempt is still open.
     pub(super) fn served(&self, ticket: u32, failed: Option<ApplyError>) {
         if let Hold::Open(armed) = &mut self.state.lock().hold {
-            armed.done = failed.map_or(Ok(ticket), Err);
+            armed.done = armed.done.and(failed.map_or(Ok(ticket), Err));
         }
         self.answered.notify_waiters();
     }
@@ -206,11 +206,11 @@ impl Holds<'_> {
 
     /// Flushes the held work and each object that the open attempt used so
     /// far, and waits until the flush ends. A mid-handler commit calls it
-    /// before it writes. The permit proves that the caller holds the session
-    /// gate, so no other branch of the handler can change keyed state between
-    /// the flush and the write. When no attempt armed the gate, or the open
-    /// attempt used no object, holds no work, and waits for no serve, it
-    /// returns at once.
+    /// before it writes. The caller passes the permit of this session's gate,
+    /// so no other branch of the handler can change keyed state between the
+    /// flush and the write. When no attempt armed the gate, it returns at once.
+    /// When the open attempt used no object and holds no work, the commit waits
+    /// only for the serve that is due.
     ///
     /// # Errors
     ///
@@ -233,16 +233,14 @@ impl Holds<'_> {
                     Hold::Open(_) | Hold::Closed => return Err(StateAccessError::Terminated),
                 };
                 let done = armed.done?;
-                match ticket {
-                    Some(ticket) if done >= ticket => return Ok(()),
-                    Some(_) => {}
-                    None if done == armed.asked && armed.used == 0 && state.effects.is_empty() => {
-                        return Ok(());
-                    }
-                    None => {
+                let ticket = *ticket.get_or_insert_with(|| {
+                    if armed.used != 0 || !state.effects.is_empty() {
                         armed.asked += 1;
-                        ticket = Some(armed.asked);
                     }
+                    armed.asked
+                });
+                if done >= ticket {
+                    return Ok(());
                 }
             }
             gate.asked.notify_waiters();
@@ -262,7 +260,6 @@ impl Holds<'_> {
             asked: 0,
             done: Ok(0),
         });
-        state.effects = Effects::default();
     }
 
     /// The gate.
