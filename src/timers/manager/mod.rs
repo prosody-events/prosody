@@ -35,6 +35,7 @@ use crate::timers::{
 use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
@@ -266,10 +267,27 @@ where
         key: &Key,
         timer_type: TimerType,
     ) -> Result<(), TimerManagerError<T::Error>> {
+        self.unschedule_except(key, timer_type, SmallVec::new())
+            .await
+    }
+
+    /// Cancels the timers of a key and type, except the timers at `kept`, as
+    /// [`unschedule_all`](Self::unschedule_all) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerManagerError`] if a storage operation fails or the
+    /// scheduler has shut down.
+    pub(crate) async fn unschedule_except(
+        &self,
+        key: &Key,
+        timer_type: TimerType,
+        kept: SmallVec<[CompactDateTime; 1]>,
+    ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
-        let (ticket, firing) = inner
+        let (ticket, spared) = inner
             .scheduler
-            .unschedule_all(key.clone(), timer_type)
+            .unschedule_all(key.clone(), timer_type, kept)
             .await?;
 
         // The read runs in the operation, so it sees the rows of the
@@ -280,7 +298,7 @@ where
                 .get_key_times(timer_type, key)
                 .try_collect()
                 .await?;
-            times.retain(|time| !firing.contains(time));
+            times.retain(|time| !spared.contains(time));
             stream::iter(times.iter().copied())
                 .map(|time| cooperative(inner.store.remove_trigger(key, time, timer_type)))
                 .buffer_unordered(DELETE_CONCURRENCY)

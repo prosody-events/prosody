@@ -53,14 +53,18 @@ pub(super) struct Armed {
     pub(super) row: Option<Row>,
     epoch: AttemptEpoch,
     pub(super) used: u8,
+    /// Whether a commit's flush runs. Its commit can drop first, and the
+    /// work that the flush took is then in neither `effects` nor a request.
+    serving: bool,
 }
 
 #[derive(Default)]
 struct State {
     hold: Hold,
-    /// The held work of the open attempt. Only a use in the open attempt
-    /// changes it, and the close takes it, so it is empty while no attempt
-    /// is open.
+    /// The held work of the open attempt. `arm` empties it, only a use in
+    /// the open attempt changes it, and `close` takes it. It is not a field
+    /// of `Armed`, because that variant then fails the enum size lint, and a
+    /// box costs an allocation in each attempt.
     effects: Effects,
     request: Request,
 }
@@ -134,11 +138,12 @@ impl HoldGate {
             {
                 let mut guard = self.state.lock();
                 let state = &mut *guard;
-                if let (Request::Asked, Hold::Open(armed)) = (&state.request, &state.hold) {
+                if let (Request::Asked, Hold::Open(armed)) = (&state.request, &mut state.hold) {
                     let held = armed
                         .row
                         .as_ref()
                         .map_or_else(R::default, |row| lock(row, armed.used));
+                    armed.serving = true;
                     let effects = state.effects.committed();
                     state.request = Request::Serving;
                     return (held, effects);
@@ -148,16 +153,20 @@ impl HoldGate {
         }
     }
 
-    /// Puts back the work of the commit's flush, and answers the request in
-    /// service, unless its commit dropped it.
+    /// Puts back the records that the commit's flush did not send, and
+    /// answers the request in service, unless its commit dropped it. The
+    /// attempt that the flush served is still open, because the leaf ends
+    /// each flush before it closes the gate.
     pub(super) fn answer(&self, result: Result<(), ApplyError>, flushed: Effects) {
-        let mut state = self.state.lock();
-        if let Hold::Open(_) = state.hold {
-            state.effects.restore(flushed, result.is_ok());
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        if let Hold::Open(armed) = &mut state.hold {
+            state.effects.sends.restore(flushed.sends);
+            armed.serving = false;
         }
         if matches!(state.request, Request::Serving) {
             state.request = Request::Answered(result.map_err(StateAccessError::Apply));
-            drop(state);
+            drop(guard);
             self.answered.notify_waiters();
         }
     }
@@ -221,9 +230,10 @@ impl Holds<'_> {
     /// so far and on its held work, and waits for the answer. A mid-handler
     /// commit calls it under the session gate, before it writes. So no other
     /// branch of the handler can change keyed state between the flush and the
-    /// write. It takes the turn first, so it sees the work that a commit in
-    /// service took. When no attempt armed the gate, or the open attempt used
-    /// no object and holds no work, it then returns.
+    /// write. It takes the turn first. When no attempt armed the gate, or the
+    /// open attempt used no object, holds no work, and runs no flush, it then
+    /// returns. So a commit after a dropped commit waits for the flush that
+    /// the dropped commit started.
     ///
     /// # Errors
     ///
@@ -256,11 +266,14 @@ impl Holds<'_> {
     /// the leaf calls it, at the start of an attempt. The leaf closes the
     /// gate on every exit, so no earlier attempt is open.
     pub(super) fn arm(&self, row: Option<Row>) {
-        self.gate.state.lock().hold = Hold::Open(Armed {
+        let mut state = self.gate.state.lock();
+        state.hold = Hold::Open(Armed {
             row,
             epoch: self.pinned,
             used: 0,
+            serving: false,
         });
+        state.effects = Effects::default();
     }
 
     /// The gate.
@@ -281,8 +294,8 @@ impl State {
         }
     }
 
-    /// Whether the attempt of `pinned` used an object or holds work. A gate
-    /// that no attempt armed has nothing to flush.
+    /// Whether the attempt of `pinned` used an object, holds work, or runs a
+    /// flush. A gate that no attempt armed has nothing to flush.
     ///
     /// # Errors
     ///
@@ -293,7 +306,7 @@ impl State {
         match &self.hold {
             Hold::Unarmed => Ok(false),
             Hold::Open(armed) if armed.epoch == pinned => {
-                Ok(armed.used != 0 || !self.effects.is_empty())
+                Ok(armed.used != 0 || armed.serving || !self.effects.is_empty())
             }
             Hold::Open(_) | Hold::Closed => Err(StateAccessError::Terminated),
         }

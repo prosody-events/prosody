@@ -195,7 +195,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Applies the held application timer calls of an attempt. Prosody builds
     /// the change and calls this method at the end of the attempt. The default
     /// replays the change through the timer calls of this context. A context
-    /// that wraps another forwards this method, `send`, and `excise`.
+    /// that wraps another forwards this method. The handler's own context
+    /// holds `send` and `excise`, so a wrapper below it keeps their defaults.
     ///
     /// # Errors
     ///
@@ -208,10 +209,11 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     }
 
     /// Holds a record for `topic` and `key` until the end of the attempt. The
-    /// payload serializes now. Prosody drops a record whose event id the
-    /// producer already sent, or the attempt already holds, for the topic and
-    /// key. The end of the attempt sends the held records in call order, and
-    /// a failed delivery fails the attempt.
+    /// payload serializes now. When the producer keeps a duplicate cache,
+    /// Prosody drops a record whose event id the producer already sent, or
+    /// the attempt already holds, for the topic and key. The end of the
+    /// attempt sends the held records in call order, and a failed delivery
+    /// fails the attempt.
     ///
     /// # Errors
     ///

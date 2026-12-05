@@ -7,7 +7,7 @@ use super::hold::STEPS;
 use super::{Call, Context, Log, ProbeError, apply, attempt, attempt_with, context, subscribe};
 use crate::batch::effects::Sends;
 use crate::batch::signal::Clock;
-use crate::batch::{AttemptError, HoldError, Holding, Outbox, PhaseFailure};
+use crate::batch::{AttemptError, HoldError, HoldSendError, Holding, Outbox, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::session::StageVote;
@@ -24,6 +24,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Builder;
+use tokio::select;
 use tokio::task::yield_now;
 use tokio::time::sleep;
 
@@ -54,6 +55,9 @@ struct Ledger {
 /// One step of a handler: a send with an optional event id, or a commit.
 /// The `during` sends and a `twin` commit come while the commit's flush
 /// runs. A `guarded` commit runs while a guard of the probe object is alive.
+/// The handler drops a `dropped` commit two yields after it starts. Only a
+/// commit with a `twin` drops, because the twin waits for the flush of the
+/// dropped commit, and a later access before that end fails `Busy`.
 #[derive(Clone, Debug)]
 enum Step {
     Send(Option<u8>),
@@ -61,6 +65,7 @@ enum Step {
         during: Vec<Option<u8>>,
         twin: bool,
         guarded: bool,
+        dropped: bool,
     },
 }
 
@@ -91,11 +96,12 @@ impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
         let id = |g: &mut Gen| bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS);
         if u8::arbitrary(g) % 4 == 0 {
-            let during = usize::arbitrary(g) % 3;
+            let (during, twin) = (usize::arbitrary(g) % 3, bool::arbitrary(g));
             Self::Commit {
                 during: (0..during).map(|_| id(g)).collect(),
-                twin: bool::arbitrary(g),
+                twin,
                 guarded: u8::arbitrary(g) % 4 == 0,
+                dropped: twin && bool::arbitrary(g),
             }
         } else {
             Self::Send(id(g))
@@ -143,7 +149,8 @@ impl Arbitrary for Script {
 /// The held sends reach the broker through the hold gate, each record once.
 ///
 /// Each attempt runs the script on one session. A commit flushes the records
-/// so far, while `during` sends and a `twin` commit come. The handler opens
+/// so far, while `during` sends and a `twin` commit come. The handler can
+/// drop the commit while its flush runs. The handler opens
 /// the probe object at its end, so its flush waits for the flush of the
 /// sends. The attempts repeat until one succeeds. Each attempt after the
 /// first sends through the context of the attempt before it, which fails.
@@ -232,7 +239,10 @@ async fn a_send_after_the_attempt_fails_terminated() -> Result<()> {
     let Some(context) = slot.lock().take() else {
         bail!("the handler kept no context");
     };
-    ensure!(send(&context, 0, None) == Err(HoldError::Terminated));
+    ensure!(matches!(
+        send(&context, 0, None),
+        Err(HoldSendError::Hold(HoldError::Terminated))
+    ));
     ensure!(
         model.flushes().is_empty(),
         "a late send reached the producer"
@@ -273,7 +283,10 @@ async fn flushes(script: Script) -> Result<()> {
         let steps = &script.steps;
         let handler = |context: Held| async move {
             if let Some(late) = late {
-                ensure!(send(&late, 0, None) == Err(HoldError::Terminated));
+                ensure!(matches!(
+                    send(&late, 0, None),
+                    Err(HoldSendError::Hold(HoldError::Terminated))
+                ));
             }
             *kept = Some(context.clone());
             for step in steps {
@@ -283,9 +296,11 @@ async fn flushes(script: Script) -> Result<()> {
                         during,
                         twin,
                         guarded,
+                        dropped,
                     } => {
                         let guard = guarded.then(|| context.batch(probe)).transpose()?;
-                        let committed = commits(&context, model, ledger, during, *twin).await?;
+                        let committed =
+                            commits(&context, model, ledger, during, *twin, *dropped).await?;
                         drop(guard);
                         ensure!(committed || !clean || *guarded, "a clean commit failed");
                     }
@@ -331,6 +346,7 @@ async fn flushes(script: Script) -> Result<()> {
 
 /// Runs a commit step through `context`. The `during` sends and the `twin`
 /// commit wait one yield, so they come while the first commit's flush runs.
+/// A `dropped` first commit ends after two yields, and then makes no claim.
 /// Returns whether each commit succeeded.
 async fn commits(
     context: &Held,
@@ -338,8 +354,19 @@ async fn commits(
     ledger: &RefCell<Ledger>,
     during: &[Option<u8>],
     twin: bool,
+    dropped: bool,
 ) -> Result<bool> {
-    let first = commit(context, model, ledger.borrow().expected.clone());
+    let first = async {
+        let commit = commit(context, model, ledger.borrow().expected.clone());
+        if !dropped {
+            return commit.await;
+        }
+        select! {
+            biased;
+            committed = commit => committed,
+            () = async { yield_now().await; yield_now().await } => Ok(true),
+        }
+    };
     let sends = async {
         yield_now().await;
         for id in during {

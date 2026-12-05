@@ -159,7 +159,8 @@ impl Sends {
     }
 
     /// Holds `record` after the others. Drops it when a held record has its
-    /// event id. The id's hash binds the topic and the key.
+    /// event id. The id's hash binds the topic and the key. The search is a
+    /// scan, because an attempt holds few records.
     pub(crate) fn push(&mut self, record: Record) {
         if record
             .id

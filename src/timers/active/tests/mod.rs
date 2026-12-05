@@ -164,7 +164,7 @@ impl Trace {
             }
             Op::UnscheduleAll(ty, outcome, during) => {
                 let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
-                let (change, firing) = self.timers.start_unschedule_all(key, TYPES[ty]);
+                let (change, firing) = self.timers.start_unschedule_all(key, TYPES[ty], &[]);
                 self.during(during);
                 for (time, row) in self.rows.iter_mut().enumerate() {
                     if !firing.contains(&time_of(time)) {

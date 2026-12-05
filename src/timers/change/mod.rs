@@ -195,14 +195,8 @@ pub(crate) async fn apply<T: TriggerStore>(
             for (time, context) in entries {
                 schedule(timers, key, *time, context).await?;
             }
-            for time in timers.scheduled_times(key, APPLICATION).await? {
-                if entries
-                    .binary_search_by_key(&time, |(time, _)| *time)
-                    .is_err()
-                {
-                    timers.unschedule(key, time, APPLICATION).await?;
-                }
-            }
+            let kept = entries.iter().map(|(time, _)| *time).collect();
+            timers.unschedule_except(key, APPLICATION, kept).await?;
         }
         Change::Replace {
             time,

@@ -1,7 +1,7 @@
 //! The model producer: an outbox that answers each enqueue from a script.
 
 use crate::Topic;
-use crate::batch::{Enqueue, HoldError, Outbox, Record};
+use crate::batch::{Enqueue, HoldError, HoldSendError, Outbox, Record};
 use crate::error::{ClassifyError, ErrorCategory};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
@@ -81,14 +81,23 @@ impl Model {
 
 impl Outbox<Value> for Model {
     type Error = ModelError;
-    type SendError = HoldError;
+    type SendError = HoldSendError<ModelError>;
 
-    fn hold(&self, topic: Topic, key: &str, payload: Value) -> Result<Option<Record>, HoldError> {
+    /// Holds a payload with a one-byte tag. Any other payload fails to
+    /// serialize.
+    fn hold(
+        &self,
+        topic: Topic,
+        key: &str,
+        payload: Value,
+    ) -> Result<Option<Record>, Self::SendError> {
         let tag = payload
             .get("tag")
             .and_then(Value::as_u64)
-            .and_then(|tag| u8::try_from(tag).ok())
-            .unwrap_or_default();
+            .map_or(Err(ModelError::Payload), |tag| {
+                u8::try_from(tag).map_err(|_| ModelError::Payload)
+            })
+            .map_err(HoldSendError::Serialization)?;
         let id = payload.get("id").and_then(Value::as_u64).map(u128::from);
         if id.is_some_and(|id| self.sent(id)) {
             return Ok(None);
@@ -176,13 +185,15 @@ pub(super) enum ModelError {
     Lost,
     #[error("the flush stopped")]
     Stopped,
+    #[error("the payload has no tag of one byte")]
+    Payload,
 }
 
 impl ClassifyError for ModelError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Full | Self::Lost | Self::Stopped => ErrorCategory::Transient,
-            Self::Failed => ErrorCategory::Permanent,
+            Self::Failed | Self::Payload => ErrorCategory::Permanent,
         }
     }
 }

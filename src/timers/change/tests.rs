@@ -6,23 +6,29 @@
 //! store, and one replays it through the calls of a context. After each call,
 //! the read through the change must equal the timers of the first key. After
 //! each attempt, the three keys must have equal timers. A repeat of the apply
-//! must change nothing.
+//! must change nothing. During each apply, the timer events must keep each
+//! timer that the apply keeps, so a crash between two writes loses none.
 
-use super::{APPLICATION, TimerChange, apply, replay, request};
+use super::{APPLICATION, Change, TimerChange, apply, replay, request};
 use crate::Key;
 use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::tests::support::UnavailableState;
+use crate::telemetry::Telemetry;
+use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::TimerManager;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::store::TriggerStore;
-use crate::timers::test_support::setup_timer_manager;
-use color_eyre::eyre::{Result, ensure};
+use crate::timers::store::memory::memory_store;
+use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
+use color_eyre::eyre::{Result, bail, ensure};
 use opentelemetry::Context;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::Value;
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::watch;
 use tracing::Span;
 use uuid::Uuid;
@@ -75,7 +81,7 @@ impl Arbitrary for Attempts {
 
 /// Runs `attempts` on three fresh keys of `timers`, and checks that the held
 /// keys read and end as the key that writes at once. The replayed key's
-/// context watches `shutdown`.
+/// context watches `shutdown`. `events` gets the manager's telemetry.
 ///
 /// # Errors
 ///
@@ -83,6 +89,7 @@ impl Arbitrary for Attempts {
 pub(crate) async fn held_matches_immediate<T: TriggerStore>(
     manager: &TimerManager<T>,
     shutdown: watch::Receiver<ShutdownPhase>,
+    mut events: Receiver<TelemetryEvent>,
     attempts: Attempts,
 ) -> Result<()> {
     let instants = instants()?;
@@ -114,12 +121,14 @@ pub(crate) async fn held_matches_immediate<T: TriggerStore>(
         let expected = scheduled(manager, &immediate).await?;
 
         for repeat in 0..2_u8 {
+            let before = scheduled(manager, &held).await?;
             apply(manager, &held, &change).await?;
             let applied = scheduled(manager, &held).await?;
             ensure!(
                 applied == expected,
                 "apply {repeat} gave {applied:?}, not {expected:?}"
             );
+            kept_throughout(&change, &held, &before, &applied, &mut events)?;
         }
         replay(&context, &change).await?;
         let replayed = scheduled(manager, &replayed).await?;
@@ -129,6 +138,51 @@ pub(crate) async fn held_matches_immediate<T: TriggerStore>(
         );
     }
     Ok(())
+}
+
+/// Checks that each timer in both `before` and `after` stays through each
+/// timer event of `key` that the apply caused. The schedules after a
+/// `clear_and_schedule` are the one exception, because only that call can
+/// delete them.
+fn kept_throughout(
+    change: &TimerChange,
+    key: &Key,
+    before: &[CompactDateTime],
+    after: &[CompactDateTime],
+    events: &mut Receiver<TelemetryEvent>,
+) -> Result<()> {
+    let exempt = |time: &CompactDateTime| match &change.0 {
+        Change::Replace { others, .. } => others.iter().any(|(other, _)| other == time),
+        Change::Keep(_) | Change::Scheduled(_) => false,
+    };
+    let mut present = before.to_vec();
+    loop {
+        let event = match events.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(error) => bail!("the telemetry receiver failed: {error}"),
+        };
+        let Data::Timer(timer) = &*event.data else {
+            continue;
+        };
+        if timer.key != *key {
+            continue;
+        }
+        match timer.event_type {
+            TimerEventType::Scheduled => present.push(timer.scheduled_time),
+            TimerEventType::Cancelled => present.retain(|time| *time != timer.scheduled_time),
+            _ => continue,
+        }
+        for time in before
+            .iter()
+            .filter(|time| after.contains(time) && !exempt(time))
+        {
+            ensure!(
+                present.contains(time),
+                "{change:?} removed {time} before it wrote the rest"
+            );
+        }
+    }
 }
 
 /// Distinct instants in the future, one minute apart.
@@ -190,8 +244,12 @@ async fn scheduled<T: TriggerStore>(
 fn prop_held_timers_match_immediate_calls() {
     fn prop(attempts: Attempts) -> TestResult {
         let result = TEST_RUNTIME.block_on(async {
-            let (_stream, manager, shutdown) = setup_timer_manager().await?;
-            held_matches_immediate(&manager, shutdown.subscribe(), attempts).await
+            let telemetry = Telemetry::new();
+            let store = memory_store(test_segment("test-segment", 300_u32));
+            let (_stream, manager, shutdown) =
+                setup_timer_manager_with_store(store, ShutdownPhase::default(), &telemetry).await?;
+            let (shutdown, events) = (shutdown.subscribe(), telemetry.subscribe());
+            held_matches_immediate(&manager, shutdown, events, attempts).await
         });
         match result {
             Ok(()) => TestResult::passed(),

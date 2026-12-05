@@ -54,10 +54,10 @@ pub(super) enum Rows {
     /// Deletes the row at this time. Only a commit deletes the row of a
     /// delivery that runs, so a done delete also ends that delivery.
     Remove(CompactDateTime),
-    /// Deletes every row whose delivery does not run. A slab load during the
-    /// change can add entries for the deleted rows, so the end of a done
-    /// change drops each of them.
-    RemoveAll,
+    /// Deletes every row whose delivery does not run, except the rows at
+    /// these times. A slab load during the change can add entries for the
+    /// deleted rows, so the end of a done change drops each of them.
+    RemoveAll(SmallVec<[CompactDateTime; 1]>),
 }
 
 impl Change {

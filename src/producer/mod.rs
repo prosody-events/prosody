@@ -16,6 +16,7 @@ use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{Span, info_span, instrument};
@@ -215,20 +216,10 @@ impl<C: Codec> ProsodyProducer<C> {
     where
         C::Payload: EventIdentity,
     {
-        let maybe_event_id = payload.event_id();
-        let key: Key = key.into();
-
-        // Handle idempotence cache logic if enabled
-        let dedup_hash = match (&self.idempotence_cache, maybe_event_id) {
-            (Some(_), Some(event_id)) => {
-                let hash = compute_dedup_hash(&topic, key.as_ref(), event_id);
-                if self.skips(hash, event_id) {
-                    return Ok(());
-                }
-                Some(hash)
-            }
-            _ => None,
+        let ControlFlow::Continue(dedup_hash) = self.dedup(&topic, key, payload.event_id()) else {
+            return Ok(());
         };
+        let key: Key = key.into();
 
         // Serialize the payload using a thread-local cached codec into a
         // thread-local buffer. The guard returns the buffer to the TLS slot on
@@ -313,20 +304,27 @@ impl<C: Codec> ProsodyProducer<C> {
         Ok(())
     }
 
-    /// Whether the duplicate cache knows `hash`, so the record with
-    /// `event_id` is skipped. Logs the skip.
-    fn skips(&self, hash: u128, event_id: &str) -> bool {
-        let known = self
-            .idempotence_cache
-            .as_ref()
-            .is_some_and(|cache| cache.get(&hash).is_some());
-        if known {
-            let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);
-            span.in_scope(|| {
-                info!("message with id {event_id} already produced; skipping");
-            });
+    /// The duplicate hash of a record with `event_id` for `topic` and `key`.
+    /// It is `None` without an event id or a duplicate cache. Breaks, and
+    /// logs the skip, when the cache knows the hash.
+    fn dedup(
+        &self,
+        topic: &Topic,
+        key: &str,
+        event_id: Option<&str>,
+    ) -> ControlFlow<(), Option<u128>> {
+        let (Some(cache), Some(event_id)) = (&self.idempotence_cache, event_id) else {
+            return ControlFlow::Continue(None);
+        };
+        let hash = compute_dedup_hash(topic, key, event_id);
+        if cache.get(&hash).is_none() {
+            return ControlFlow::Continue(Some(hash));
         }
-        known
+        let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);
+        span.in_scope(|| {
+            info!("message with id {event_id} already produced; skipping");
+        });
+        ControlFlow::Break(())
     }
 
     /// Builds a Kafka record with the source system header and the trace

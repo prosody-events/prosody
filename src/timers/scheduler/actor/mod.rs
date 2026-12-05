@@ -253,10 +253,11 @@ where
         Start::UnscheduleAll {
             key,
             timer_type,
+            kept,
             reply,
         } => {
-            let (change, firing) = timers.start_unschedule_all(key, timer_type);
-            reply.send((ticket(change), firing)).err().map(|(t, _)| t)
+            let (change, spared) = timers.start_unschedule_all(key, timer_type, &kept);
+            reply.send((ticket(change), spared)).err().map(|(t, _)| t)
         }
         Start::Complete { id, tag, reply } => {
             let change = timers.start_complete(id, tag);

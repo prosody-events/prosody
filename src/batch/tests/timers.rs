@@ -36,12 +36,20 @@ enum Step {
     Call(Call),
     /// A read of the application timers.
     Read,
-    /// A mid-handler commit, and a call that comes while its flush runs.
-    Commit(Option<Call>),
+    /// A mid-handler commit, and a step that comes while its flush runs.
+    Commit(During),
     /// A framework timer schedule at the time with this index.
     Framework(u8),
     /// A cancel of the context. Each later timer call fails.
     Cancel,
+}
+
+/// The step that comes while a commit's flush runs.
+#[derive(Clone, Copy, Debug)]
+enum During {
+    Nothing,
+    Call(Call),
+    Read,
 }
 
 /// The steps of one handler call, and whether the call fails at its end.
@@ -59,7 +67,11 @@ impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
         match u8::arbitrary(g) % 9 {
             0 => Self::Read,
-            1 => Self::Commit(bool::arbitrary(g).then(|| Call::arbitrary(g))),
+            1 => Self::Commit(match u8::arbitrary(g) % 3 {
+                0 => During::Nothing,
+                1 => During::Read,
+                _ => During::Call(Call::arbitrary(g)),
+            }),
             2 => Self::Framework(u8::arbitrary(g) % TIMES as u8),
             3 => Self::Cancel,
             _ => Self::Call(Call::arbitrary(g)),
@@ -142,20 +154,17 @@ async fn run(attempts: Attempts) -> Result<()> {
                     Step::Call(call) => make(&context, instants, held, call).await?,
                     Step::Cancel => context.cancel(),
                     Step::Read | Step::Framework(_) if context.should_cancel() => {}
-                    Step::Read => {
-                        let read = context.scheduled(TimerType::Application).await?;
-                        ensure!(
-                            read == times(held, instants),
-                            "read {read:?}, held {held:?}"
-                        );
-                    }
-                    Step::Commit(call) => {
+                    Step::Read => read(&context, instants, held).await?,
+                    Step::Commit(during) => {
                         committed.clone_from(held);
                         let during = async {
                             yield_now().await;
-                            match call {
-                                Some(call) => make(&context, instants, held, call).await,
-                                None => Ok(()),
+                            match during {
+                                During::Call(call) => make(&context, instants, held, call).await,
+                                During::Read if !context.should_cancel() => {
+                                    read(&context, instants, held).await
+                                }
+                                During::Read | During::Nothing => Ok(()),
                             }
                         };
                         let (applied, during) = join(apply(&context), during).await;
@@ -196,6 +205,24 @@ async fn run(attempts: Attempts) -> Result<()> {
         let expected = times(&stored, instants);
         ensure!(rows == expected, "stored {rows:?}, model {expected:?}");
     }
+    Ok(())
+}
+
+/// Reads the application timers through `context`, and checks them against
+/// the model set `held`.
+async fn read<C: EventContext>(
+    context: &C,
+    instants: &[CompactDateTime; TIMES],
+    held: &BTreeSet<u8>,
+) -> Result<()> {
+    let read = context
+        .scheduled(TimerType::Application)
+        .await
+        .map_err(|error| eyre!("{error}"))?;
+    ensure!(
+        read == times(held, instants),
+        "read {read:?}, held {held:?}"
+    );
     Ok(())
 }
 

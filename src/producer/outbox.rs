@@ -1,12 +1,13 @@
 //! The producer as the outbox of the sends that a handler holds.
 
-use super::{ProducerError, ProsodyProducer, compute_dedup_hash};
+use super::{ProducerError, ProsodyProducer};
 use crate::batch::{Enqueue, HoldError, HoldSendError, Outbox, Record};
 use crate::codec::SerializeBufGuard;
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::util::Timeout;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Span;
@@ -25,13 +26,9 @@ where
         key: &str,
         payload: C::Payload,
     ) -> Result<Option<Record>, Self::SendError> {
-        let event_id = payload.event_id();
-        let id = event_id.map(|event_id| compute_dedup_hash(&topic, key, event_id));
-        if let (Some(hash), Some(event_id)) = (id, event_id)
-            && self.skips(hash, event_id)
-        {
+        let ControlFlow::Continue(id) = self.dedup(&topic, key, payload.event_id()) else {
             return Ok(None);
-        }
+        };
 
         // The held record owns its serialized bytes, in one allocation of
         // their exact size.

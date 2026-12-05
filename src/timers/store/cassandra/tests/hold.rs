@@ -15,16 +15,12 @@ use quickcheck::{QuickCheck, TestResult};
 fn prop_held_timers_match_immediate_calls() {
     fn prop(attempts: Attempts) -> TestResult {
         let result = TEST_RUNTIME.block_on(async {
+            let telemetry = Telemetry::new();
             let store = cassandra_store(&test_cassandra_config(), test_segment("", 60_u32)).await?;
             let (_stream, manager, shutdown) =
-                setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
-                    .await?;
-            Box::pin(held_matches_immediate(
-                &manager,
-                shutdown.subscribe(),
-                attempts,
-            ))
-            .await
+                setup_timer_manager_with_store(store, ShutdownPhase::default(), &telemetry).await?;
+            let (shutdown, events) = (shutdown.subscribe(), telemetry.subscribe());
+            Box::pin(held_matches_immediate(&manager, shutdown, events, attempts)).await
         });
         match result {
             Ok(()) => TestResult::passed(),

@@ -47,7 +47,7 @@ impl<C: EventContext, O> Holding<C, O> {
                 .is_ok_and(|session| {
                     session
                         .holds()
-                        .effects(|effects| effects.hold_timer(change))
+                        .effects(|effects| change(&mut effects.timers))
                         .is_ok()
                 })
     }
