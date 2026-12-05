@@ -135,9 +135,9 @@ impl Timers {
         &mut self,
         key: Key,
         timer_type: TimerType,
-        kept: &[CompactDateTime],
+        kept: SmallVec<[CompactDateTime; 1]>,
     ) -> (Change, SmallVec<[CompactDateTime; 1]>) {
-        let mut spared = SmallVec::from_slice(kept);
+        let mut spared = kept.clone();
         spared.extend(
             self.entries
                 .get(&key)
@@ -150,7 +150,7 @@ impl Timers {
             restore: self.take_all(&key, timer_type, |time| !kept.contains(&time)),
             key,
             timer_type,
-            rows: Rows::RemoveAll(SmallVec::from_slice(kept)),
+            rows: Rows::RemoveAll(kept),
         };
         (change, spared)
     }

@@ -162,20 +162,7 @@ impl Trace {
                     self.kept_attempt(at, before, outcome)?;
                 }
             }
-            Op::UnscheduleAll(ty, outcome, during) => {
-                let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
-                let (change, firing) = self.timers.start_unschedule_all(key, TYPES[ty], &[]);
-                self.during(during);
-                for (time, row) in self.rows.iter_mut().enumerate() {
-                    if !firing.contains(&time_of(time)) {
-                        delete(&mut row[ty], outcome);
-                    }
-                }
-                self.end(change, outcome);
-                for (time, before) in before.into_iter().enumerate() {
-                    self.kept_attempt(At(time, ty), before, outcome)?;
-                }
-            }
+            Op::UnscheduleAll(ty, outcome, during) => self.unschedule_all(ty, outcome, during)?,
             // A delivery ends when its commit needs no delete or the delete is
             // done. A commit without its delivery changes nothing.
             Op::Complete(at @ At(time, ty), tag, outcome) => {
@@ -284,6 +271,26 @@ impl Trace {
             queued == self.timers.queue.len(),
             "the queue and the entries disagree"
         );
+        Ok(())
+    }
+
+    /// Removes every timer of type `ty`. A running delivery keeps its row
+    /// and loses only its waiting attempt.
+    fn unschedule_all(&mut self, ty: usize, outcome: Outcome, during: During) -> Result<()> {
+        let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
+        let (change, spared) = self
+            .timers
+            .start_unschedule_all(key(), TYPES[ty], SmallVec::new());
+        self.during(during);
+        for (time, row) in self.rows.iter_mut().enumerate() {
+            if !spared.contains(&time_of(time)) {
+                delete(&mut row[ty], outcome);
+            }
+        }
+        self.end(change, outcome);
+        for (time, before) in before.into_iter().enumerate() {
+            self.kept_attempt(At(time, ty), before, outcome)?;
+        }
         Ok(())
     }
 

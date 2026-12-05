@@ -47,7 +47,7 @@ impl<C: EventContext, O> Holding<C, O> {
                 .is_ok_and(|session| {
                     session
                         .holds()
-                        .effects(|effects| change(&mut effects.timers))
+                        .effects(|effects| effects.hold_timer(change))
                         .is_ok()
                 })
     }
@@ -155,7 +155,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
             if let Some(Ok(session)) = session {
                 let _closed = session
                     .holds()
-                    .effects(|effects| effects.timers.read(&mut times));
+                    .effects(|effects| effects.timers().read(&mut times));
             }
             Ok(times)
         }

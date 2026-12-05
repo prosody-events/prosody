@@ -69,11 +69,6 @@ impl Default for Change {
 }
 
 impl TimerChange {
-    /// Whether the change holds no call.
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(&self.0, Change::Keep(entries) if entries.is_empty())
-    }
-
     /// Adds a `schedule` at `time` with the call's trace context.
     pub(crate) fn schedule(&mut self, time: CompactDateTime, context: Context) {
         match &mut self.0 {

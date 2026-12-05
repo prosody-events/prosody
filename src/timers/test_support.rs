@@ -10,6 +10,7 @@ use crate::timers::active::Listed;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 pub(crate) use crate::timers::scheduler::tests::support::retirement_trace;
+use crate::timers::slab::Slab;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
 use crate::timers::store::{Segment, SegmentVersion, TriggerStore};
@@ -142,6 +143,24 @@ pub(crate) async fn setup_timer_manager_at(
 )> {
     let store = memory_store(test_segment("test-segment", 300_u32));
     setup_timer_manager_with_store(store, initial, &Telemetry::new()).await
+}
+
+/// Stores the segment of `store` with each past slab owned, so a manager
+/// that starts over it fires a past timer at once. Returns a time two slabs
+/// before now. Call it before the manager starts.
+///
+/// # Errors
+///
+/// Returns an error when a store write fails or the time is out of range.
+pub(crate) async fn own_past_slabs<T: TriggerStore>(store: &T) -> Result<CompactDateTime> {
+    let size = store.segment().slab_size;
+    let now = CompactDateTime::now()?;
+    store.insert_segment().await?;
+    let current = Slab::from_time(size, now).id();
+    store.set_slab_watermark(current.checked_sub(1)).await?;
+    Ok(CompactDateTime::from(
+        now.epoch_seconds().saturating_sub(2 * size.seconds()),
+    ))
 }
 
 /// Creates a manager over a store that the test can seed through table

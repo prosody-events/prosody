@@ -8,33 +8,45 @@
 //! each attempt, the three keys must have equal timers. A repeat of the apply
 //! must change nothing. During each apply, the timer events must keep each
 //! timer that the apply keeps, so a crash between two writes loses none.
+//!
+//! In some cases, a delivery of each key runs through all attempts. Then the
+//! held keys must store no row that the first key does not store. The first
+//! key can store one more row, at the firing time. After the deliveries
+//! commit, the three keys must store equal rows.
 
 use super::{APPLICATION, Change, TimerChange, apply, replay, request};
 use crate::Key;
+use crate::consumer::Uncommitted;
 use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::test_util::TEST_RUNTIME;
-use crate::timers::TimerManager;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
-use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
-use color_eyre::eyre::{Result, bail, ensure};
+use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
+use crate::timers::{FiringTimer, PendingTimer, TimerManager};
+use color_eyre::eyre::{OptionExt, Result, bail, ensure};
+use futures::{Stream, StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::Value;
+use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::watch;
+use tokio::time::timeout;
 use tracing::Span;
 use uuid::Uuid;
 
 /// The number of distinct times that the calls use.
 pub(crate) const TIMES: usize = 4;
+
+/// The longest wait for a due timer.
+const DUE: Duration = Duration::from_secs(10);
 
 /// One application timer call of a handler. The index names the time.
 #[derive(Clone, Copy, Debug)]
@@ -45,9 +57,13 @@ pub(crate) enum Call {
     Replace(u8),
 }
 
-/// The timer calls of each attempt, in order.
+/// The timer calls of each attempt, in order. With `firing`, the first time
+/// is past, and its delivery runs on each key through all attempts.
 #[derive(Clone, Debug)]
-pub(crate) struct Attempts(Vec<Vec<Call>>);
+pub(crate) struct Attempts {
+    firing: bool,
+    calls: Vec<Vec<Call>>,
+}
 
 impl Arbitrary for Call {
     fn arbitrary(g: &mut Gen) -> Self {
@@ -64,39 +80,59 @@ impl Arbitrary for Call {
 impl Arbitrary for Attempts {
     fn arbitrary(g: &mut Gen) -> Self {
         let attempts = 1 + usize::arbitrary(g) % 4;
-        Self(
-            (0..attempts)
+        Self {
+            firing: bool::arbitrary(g),
+            calls: (0..attempts)
                 .map(|_| {
                     let calls = usize::arbitrary(g) % 7;
                     (0..calls).map(|_| Call::arbitrary(g)).collect()
                 })
                 .collect(),
-        )
+        }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        Box::new(self.0.shrink().map(Self))
+        let shrunk = (self.firing, self.calls.clone()).shrink();
+        Box::new(shrunk.map(|(firing, calls)| Self { firing, calls }))
     }
 }
 
-/// Runs `attempts` on three fresh keys of `timers`, and checks that the held
-/// keys read and end as the key that writes at once. The replayed key's
-/// context watches `shutdown`. `events` gets the manager's telemetry.
+/// Runs `attempts` on three fresh keys of `manager`, and checks that the
+/// held keys read and end as the key that writes at once. `store` is the
+/// manager's store, and `stream` gives its due timers. [`own_past_slabs`]
+/// prepared the store and returned `past`. The replayed key's context
+/// watches `shutdown`. `events` gets the manager's telemetry.
 ///
 /// # Errors
 ///
 /// Returns an error when a timer operation fails or the keys differ.
-pub(crate) async fn held_matches_immediate<T: TriggerStore>(
+pub(crate) async fn held_matches_immediate<T, S>(
     manager: &TimerManager<T>,
+    store: &T,
+    stream: S,
+    past: CompactDateTime,
     shutdown: watch::Receiver<ShutdownPhase>,
     mut events: Receiver<TelemetryEvent>,
     attempts: Attempts,
-) -> Result<()> {
-    let instants = instants()?;
+) -> Result<()>
+where
+    T: TriggerStore,
+    S: Stream<Item = PendingTimer<T>>,
+{
+    let mut instants = instants()?;
     let id = Uuid::new_v4();
     let immediate = Key::from(format!("immediate-{id}"));
     let held = Key::from(format!("held-{id}"));
     let replayed = Key::from(format!("replayed-{id}"));
+    let keys = [&immediate, &held, &replayed];
+    pin_mut!(stream);
+    let (firing, deliveries) = if attempts.firing {
+        instants[0] = past;
+        let deliveries = deliver(manager, stream.as_mut(), keys, past).await?;
+        (Some(past), deliveries)
+    } else {
+        (None, Vec::new())
+    };
     let context = PartitionEventContext::new(
         replayed.clone(),
         shutdown,
@@ -105,7 +141,7 @@ pub(crate) async fn held_matches_immediate<T: TriggerStore>(
         UnavailableState::<Value>::new(),
     );
 
-    for calls in attempts.0 {
+    for calls in attempts.calls {
         let mut change = TimerChange::default();
         for call in calls {
             write(manager, &immediate, &instants, call).await?;
@@ -131,13 +167,68 @@ pub(crate) async fn held_matches_immediate<T: TriggerStore>(
             kept_throughout(&change, &held, &before, &applied, &mut events)?;
         }
         replay(&context, &change).await?;
-        let replayed = scheduled(manager, &replayed).await?;
+        let read = scheduled(manager, &replayed).await?;
         ensure!(
-            replayed == expected,
-            "the replay gave {replayed:?}, not {expected:?}"
+            read == expected,
+            "the replay gave {read:?}, not {expected:?}"
+        );
+        let rows = stored(store, &immediate).await?;
+        for key in [&held, &replayed] {
+            let theirs = stored(store, key).await?;
+            ensure!(
+                theirs.iter().all(|time| rows.contains(time))
+                    && rows
+                        .iter()
+                        .all(|time| theirs.contains(time) || Some(*time) == firing),
+                "{key} stores {theirs:?} after {change:?}, and {immediate} stores {rows:?}"
+            );
+        }
+    }
+
+    for delivery in deliveries {
+        delivery.commit().await;
+    }
+    let rows = stored(store, &immediate).await?;
+    for key in [&held, &replayed] {
+        let theirs = stored(store, key).await?;
+        ensure!(
+            theirs == rows,
+            "after the commits, {key} stores {theirs:?}, and {immediate} stores {rows:?}"
         );
     }
     Ok(())
+}
+
+/// Schedules a timer at the past `time` on each of `keys`, and starts each
+/// delivery.
+async fn deliver<T, S>(
+    manager: &TimerManager<T>,
+    mut stream: S,
+    keys: [&Key; 3],
+    time: CompactDateTime,
+) -> Result<Vec<FiringTimer<T>>>
+where
+    T: TriggerStore,
+    S: Stream<Item = PendingTimer<T>> + Unpin,
+{
+    for key in keys {
+        manager
+            .schedule(request(key, time, Span::none(), &Context::new()))
+            .await?;
+    }
+    let mut deliveries = Vec::with_capacity(keys.len());
+    for _ in keys {
+        let pending = timeout(DUE, stream.next())
+            .await?
+            .ok_or_eyre("the timer stream ended")?;
+        deliveries.push(
+            pending
+                .fire()
+                .await
+                .ok_or_eyre("a due timer did not fire")?,
+        );
+    }
+    Ok(deliveries)
 }
 
 /// Checks that each timer in both `before` and `after` stays through each
@@ -228,6 +319,13 @@ fn hold(change: &mut TimerChange, instants: &[CompactDateTime; TIMES], call: Cal
     }
 }
 
+/// The sorted application timer rows of `key` in `store`.
+async fn stored<T: TriggerStore>(store: &T, key: &Key) -> Result<Vec<CompactDateTime>> {
+    let mut sorted: Vec<_> = store.get_key_times(APPLICATION, key).try_collect().await?;
+    sorted.sort_unstable();
+    Ok(sorted)
+}
+
 /// The sorted application timers of `key`.
 async fn scheduled<T: TriggerStore>(
     manager: &TimerManager<T>,
@@ -246,10 +344,12 @@ fn prop_held_timers_match_immediate_calls() {
         let result = TEST_RUNTIME.block_on(async {
             let telemetry = Telemetry::new();
             let store = memory_store(test_segment("test-segment", 300_u32));
-            let (_stream, manager, shutdown) =
-                setup_timer_manager_with_store(store, ShutdownPhase::default(), &telemetry).await?;
+            let past = own_past_slabs(&store).await?;
+            let (stream, manager, shutdown) =
+                setup_timer_manager_with_store(store.clone(), ShutdownPhase::default(), &telemetry)
+                    .await?;
             let (shutdown, events) = (shutdown.subscribe(), telemetry.subscribe());
-            held_matches_immediate(&manager, shutdown, events, attempts).await
+            held_matches_immediate(&manager, &store, stream, past, shutdown, events, attempts).await
         });
         match result {
             Ok(()) => TestResult::passed(),

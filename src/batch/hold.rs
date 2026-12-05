@@ -55,6 +55,8 @@ pub(super) struct Armed {
     pub(super) used: u8,
     /// Whether a commit's flush runs. Its commit can drop first, and the
     /// work that the flush took is then in neither `effects` nor a request.
+    /// It is not a variant of `Request`, because a second commit can ask
+    /// while the flush of a dropped commit runs.
     serving: bool,
 }
 
@@ -153,15 +155,15 @@ impl HoldGate {
         }
     }
 
-    /// Puts back the records that the commit's flush did not send, and
-    /// answers the request in service, unless its commit dropped it. The
-    /// attempt that the flush served is still open, because the leaf ends
-    /// each flush before it closes the gate.
+    /// Puts back the work that the commit's flush did not apply (see
+    /// `Effects::restore`), and answers the request in service, unless its
+    /// commit dropped it. The attempt that the flush served is still open,
+    /// because the leaf ends each flush before it closes the gate.
     pub(super) fn answer(&self, result: Result<(), ApplyError>, flushed: Effects) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
         if let Hold::Open(armed) = &mut state.hold {
-            state.effects.sends.restore(flushed.sends);
+            state.effects.restore(flushed, result.is_err());
             armed.serving = false;
         }
         if matches!(state.request, Request::Serving) {
