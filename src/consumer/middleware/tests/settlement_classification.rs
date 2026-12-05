@@ -64,7 +64,7 @@ fn passthrough_wrappers_delegate_settlement() {
 #[test]
 fn leaf_handler_is_final_on_both_sides() {
     type Subject = LeafHandler<ScriptedHandler>;
-    let ok: Result<_, AttemptError<SupportError, (), Infallible>> = Ok(Flushed::new((), ()));
+    let ok: Result<_, AttemptError<SupportError, (), Infallible>> = Ok(Flushed::default());
     let err: Result<Flushed<(), ()>, _> = Err(AttemptError::<_, (), Infallible>::Handler(
         SupportError(ErrorCategory::Permanent),
     ));

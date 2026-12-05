@@ -105,7 +105,7 @@ fn settlement_delegates_both_result_arms() {
     type Bypassed = BypassedHandler<Flushed<(), ()>>;
     type Settled = LeafHandler<ScriptedHandler>;
     let output = Responded {
-        inner: Flushed::new((), ()),
+        inner: Flushed::default(),
         meta: None,
     };
     let failure = Responded {

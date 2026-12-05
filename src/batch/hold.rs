@@ -24,14 +24,16 @@ use tokio::sync::{Mutex, Notify};
 /// after the close, no new guard can appear, and the leaf sees each live
 /// guard.
 ///
-/// The gate mutex guards only plain data. It never awaits, logs, or runs a
-/// hook or foreign code, because clients call it on a foreign event loop or
-/// with an interpreter lock held.
+/// The gate mutex guards only plain data. It never awaits, logs, wakes a
+/// task, or runs a hook or foreign code, because clients call it on a foreign
+/// event loop or with an interpreter lock held.
 #[derive(Default)]
 pub(crate) struct HoldGate {
     state: SyncMutex<State>,
     asked: Notify,
     answered: Notify,
+    /// Admits one commit at a time. A keyed-state commit also holds the
+    /// session gate, but `apply` does not require it, so `turn` stays.
     turn: Mutex<()>,
 }
 
@@ -43,7 +45,7 @@ pub struct Holds<'a> {
 }
 
 /// The row of the open attempt and the definitions that it used.
-pub(crate) struct Armed {
+pub(super) struct Armed {
     row: Row,
     epoch: AttemptEpoch,
     used: u8,
@@ -88,13 +90,19 @@ impl HoldGate {
 
     /// Closes the gate and returns the attempt's row. Only the leaf calls it.
     /// A commit that still waits gets `Terminated`.
-    pub(crate) fn close(&self) -> Option<Armed> {
-        let mut state = self.state.lock();
-        if matches!(state.request, Request::Asked | Request::Serving) {
-            state.request = Request::Answered(Err(StateAccessError::Terminated));
+    pub(super) fn close(&self) -> Option<Armed> {
+        let (hold, waits) = {
+            let mut state = self.state.lock();
+            let waits = matches!(state.request, Request::Asked | Request::Serving);
+            if waits {
+                state.request = Request::Answered(Err(StateAccessError::Terminated));
+            }
+            (replace(&mut state.hold, Hold::Closed), waits)
+        };
+        if waits {
             self.answered.notify_waiters();
         }
-        match replace(&mut state.hold, Hold::Closed) {
+        match hold {
             Hold::Open(armed) => Some(armed),
             Hold::Unarmed | Hold::Closed => None,
         }
@@ -102,7 +110,7 @@ impl HoldGate {
 
     /// Waits for a commit's request. Then, under the gate mutex, takes the
     /// request and locks the used slots of the open row with `lock`.
-    pub(crate) async fn asked<R, L>(&self, lock: L) -> R
+    pub(super) async fn asked<R, L>(&self, lock: L) -> R
     where
         L: Fn(&Row, u8) -> R,
     {
@@ -122,10 +130,11 @@ impl HoldGate {
     }
 
     /// Answers the request in service, unless its commit dropped it.
-    pub(crate) fn answer(&self, result: Result<(), ApplyError>) {
+    pub(super) fn answer(&self, result: Result<(), ApplyError>) {
         let mut state = self.state.lock();
         if matches!(state.request, Request::Serving) {
             state.request = Request::Answered(result.map_err(StateAccessError::Apply));
+            drop(state);
             self.answered.notify_waiters();
         }
     }
@@ -140,7 +149,7 @@ impl Holds<'_> {
     /// `Unregistered` for a gate that no attempt of `subscription` armed,
     /// `Terminated` for a use outside the open attempt, and `Busy` when `lock`
     /// fails because the slot is locked.
-    pub(crate) fn lock<R, E, L>(
+    pub(super) fn lock<R, E, L>(
         &self,
         subscription: &Arc<Subscription>,
         bit: u8,
@@ -167,9 +176,11 @@ impl Holds<'_> {
     }
 
     /// Asks the open attempt to run both phases on each object that it used
-    /// so far, and waits for the answer. A mid-handler commit calls it before
-    /// it writes. When the attempt of this view is not open or used no
-    /// object, it returns at once, and the commit's own gate decides.
+    /// so far, and waits for the answer. A mid-handler commit calls it under
+    /// the session gate, before it writes. So no other branch of the handler
+    /// can change keyed state between the flush and the write. When the
+    /// attempt of this view is not open or used no object, it returns at
+    /// once.
     ///
     /// # Errors
     ///
@@ -203,7 +214,7 @@ impl Holds<'_> {
     /// Opens the gate for this view's attempt with its claimed `row`. Only
     /// the leaf calls it, at the start of an attempt. The leaf closes the
     /// gate on every exit, so no earlier attempt is open.
-    pub(crate) fn arm(&self, row: Row) {
+    pub(super) fn arm(&self, row: Row) {
         self.gate.state.lock().hold = Hold::Open(Armed {
             row,
             epoch: self.pinned,
@@ -212,19 +223,19 @@ impl Holds<'_> {
     }
 
     /// The gate.
-    pub(crate) fn gate(&self) -> &HoldGate {
+    pub(super) fn gate(&self) -> &HoldGate {
         self.gate
     }
 }
 
 impl Armed {
     /// The row of the attempt.
-    pub(crate) fn row(&self) -> &Row {
+    pub(super) fn row(&self) -> &Row {
         &self.row
     }
 
     /// The bits of the definitions that the attempt used.
-    pub(crate) fn used(&self) -> u8 {
+    pub(super) fn used(&self) -> u8 {
         self.used
     }
 }

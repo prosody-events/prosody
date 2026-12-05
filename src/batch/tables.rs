@@ -1,10 +1,11 @@
 //! The definitions of one subscription as a typed list, and the steps of the
 //! phases over the objects of one attempt.
 
-use super::error::{BatchFailure, Cause, Method};
+use super::error::{BatchFailure, Cause, Method, PhaseFailure};
 use super::table::{Row, Subscription, Table};
 use super::{Batch, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::session::StageVote;
 use futures::future::{OptionFuture, join};
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
@@ -107,28 +108,16 @@ pub struct Tally {
 }
 
 /// Proof that every phase-1 step of a run succeeded. Phase 2 takes it, and
-/// only [`Ready::join`] makes it, so a prepared object flushes only after
-/// every other step of phase 1 succeeded.
+/// only [`phases`] makes it, from the votes of the same run. So a prepared
+/// object flushes only after every other step of phase 1 succeeded.
 pub struct Ready(());
 
 impl Tally {
-    /// Whether an object of the run has a prepare.
-    pub(crate) fn prepared(self) -> bool {
-        self.prepared
-    }
-
     fn with(self, other: Self) -> Self {
         Self {
             prepared: self.prepared || other.prepared,
             failed: self.failed || other.failed,
         }
-    }
-}
-
-impl Ready {
-    /// Joins the votes of phase 1. `staged` is the vote of keyed state.
-    pub(crate) fn join(staged: bool, tally: Tally) -> Option<Self> {
-        (staged && !tally.failed).then_some(Self(()))
     }
 }
 
@@ -315,6 +304,32 @@ where
     async fn post_flush((head, tail): Self::Objects) {
         let head = head.map(|batch| release::<B, _>("post_flush", batch.post_flush()));
         join(OptionFuture::from(head), T::post_flush(tail)).await;
+    }
+}
+
+/// Runs phase 1 on `held` concurrently with the stage that `stage` starts,
+/// then phase 2 when every step of phase 1 succeeded and keyed state voted
+/// `Ready`. Returns the failure of the stage. A rejected stage is a failure
+/// only when an object of the run prepares. The stage starts inside, so its
+/// future takes space in the attempt's future only once.
+pub(super) async fn phases<T, S, F>(
+    held: &mut T::Held,
+    signal: Signal<'_>,
+    stage: S,
+) -> Option<PhaseFailure<T::Error>>
+where
+    T: Tables,
+    S: FnOnce() -> F,
+    F: Future<Output = StageVote>,
+{
+    let (vote, tally) = join(stage(), T::phase_one(held, signal)).await;
+    if vote == StageVote::Ready && !tally.failed {
+        T::phase_two(held, &Ready(()), signal).await;
+    }
+    match vote {
+        StageVote::Ready => None,
+        StageVote::Rejected => tally.prepared.then_some(PhaseFailure::StageRejected),
+        StageVote::Abandoned => Some(PhaseFailure::StageAbandoned),
     }
 }
 

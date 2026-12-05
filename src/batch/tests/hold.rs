@@ -19,6 +19,7 @@ use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
+use futures::future::join;
 use futures::poll;
 use serde_json::json;
 use std::future::ready;
@@ -35,6 +36,7 @@ const PLAIN: Steps = Steps {
     prepares: false,
     prepare: None,
     flush: None,
+    late: false,
 };
 
 /// An object without a prepare, and an object with one.
@@ -136,6 +138,51 @@ async fn keyed_state_commit_flushes_first() -> Result<()> {
             ensure!(stored == Some(json!(1_u8)), "the commit wrote {stored:?}");
         }
     }
+    Ok(())
+}
+
+/// A keyed-state `commit()` holds the session gate from its flush to its
+/// write. A change that another branch makes after the flush waits for the
+/// write. So the commit never writes a change whose batch work did not flush.
+#[tokio::test]
+async fn commit_writes_no_change_after_its_flush() -> Result<()> {
+    let log = Log::default();
+    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(&cart(), CollectionDef::new(None))?;
+    let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
+    let event = EventRef::Message {
+        dedup_id: Uuid::new_v4(),
+    };
+    let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
+    let (view, stored) = (&log, &cells);
+    let context = MockEventContext::new().with_session(session);
+    let result = Box::pin(run(&tables, context, |context| async move {
+        let cart = context.state(Registered::new(cart()))?;
+        let later = async {
+            while !view.calls(0).contains(&Call::Flush) {
+                yield_now().await;
+            }
+            while context.batch(&a).map(drop).is_err() {
+                yield_now().await;
+            }
+            cart.set(json!(2_u8)).await
+        };
+        let first = async {
+            drop(context.batch(&a)?);
+            cart.set(json!(1_u8)).await?;
+            cart.commit().await?;
+            Ok::<_, color_eyre::Report>(())
+        };
+        let (later, first) = join(later, first).await;
+        later?;
+        first?;
+        committed_json_value(stored, key, "cart").await
+    }))
+    .await;
+
+    let written = output(result)?;
+    ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
     Ok(())
 }
 

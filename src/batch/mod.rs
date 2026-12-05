@@ -295,7 +295,7 @@ impl<O: Default, P: Default> Default for Flushed<O, P> {
 }
 
 impl<O, P> Flushed<O, P> {
-    pub(crate) fn new(output: O, objects: P) -> Self {
+    fn new(output: O, objects: P) -> Self {
         Self { output, objects }
     }
 

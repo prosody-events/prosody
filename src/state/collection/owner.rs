@@ -187,9 +187,11 @@ where
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
         // The attempt's batch objects flush first, so a commit never makes
-        // keyed state durable ahead of the work that the handler batched.
-        session.holds().apply().await?;
+        // keyed state durable ahead of the work that the handler batched. The
+        // permit is held across the flush, so no keyed-state change can come
+        // between the flush and the write.
         let permit = session.mutate_permit().await?;
+        session.holds().apply().await?;
         session.commit(&permit, state_type, name).await
     }
 

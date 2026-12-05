@@ -28,7 +28,8 @@ pub enum HoldError {
     /// A guard of the attempt is alive. The call fails at once, because the
     /// task would wait for itself. During a mid-handler `commit()`, a call
     /// from another branch of the handler to a batch that the commit flushes
-    /// also fails with it.
+    /// also fails with it. A commit that the handler dropped still flushes to
+    /// its end, and an access to its objects fails until then.
     #[error(
         "a guard of the batch is still alive in this attempt. Drop the guard before the next \
          access."
@@ -54,7 +55,9 @@ pub enum OpenError<E> {
 /// first. It wrote nothing.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ApplyError {
-    /// A guard of the batch is alive, so its object cannot flush.
+    /// A guard of the batch is alive, so its object cannot flush. This is
+    /// the commit's form of [`HoldError::Busy`]. It names the batch, because
+    /// a commit flushes all the objects of the attempt.
     #[error("a guard of batch {batch} is still alive, so the commit cannot flush it")]
     Busy {
         /// The batch type.

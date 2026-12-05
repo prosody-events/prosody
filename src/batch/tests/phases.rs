@@ -17,7 +17,8 @@ use std::task::Poll;
 use tokio::runtime::Builder;
 
 /// One attempt: the steps of each object, the definitions that the handler
-/// uses, the handler's result, and the vote of keyed state.
+/// uses, the handler's result, and the vote of keyed state. When the steps
+/// are late, the handler cancels the attempt before it returns.
 #[derive(Clone, Copy, Debug)]
 struct Script {
     steps: [Steps; OBJECTS],
@@ -43,6 +44,22 @@ enum Outcome {
 struct Attempts(Vec<(Script, Option<u8>)>);
 
 impl Script {
+    /// Whether the steps return only after the cancel signal fired.
+    fn late(&self) -> bool {
+        self.steps.iter().any(|steps| steps.late)
+    }
+
+    /// The category of a failed step. A late error classifies `Transient`.
+    fn failure(&self, category: Option<ErrorCategory>) -> Option<ErrorCategory> {
+        category.map(|category| {
+            if self.late() {
+                ErrorCategory::Transient
+            } else {
+                category
+            }
+        })
+    }
+
     /// The model: the outcome of the attempt, and the calls on each object.
     fn model(&self) -> (Outcome, [Vec<Call>; OBJECTS]) {
         let mut calls: [Vec<Call>; OBJECTS] = Default::default();
@@ -71,7 +88,7 @@ impl Script {
             } else {
                 Call::Flush
             });
-            failures.extend(result);
+            failures.extend(self.failure(result));
             flushed[id] = !steps.prepares && result.is_none();
         }
         let prepared = (0..OBJECTS).any(|id| used(id) && self.steps[id].prepares);
@@ -83,7 +100,7 @@ impl Script {
         if stage.is_none() && failures.is_empty() {
             for id in (0..OBJECTS).filter(|&id| used(id) && self.steps[id].prepares) {
                 calls[id].push(Call::Flush);
-                failures.extend(self.steps[id].flush);
+                failures.extend(self.failure(self.steps[id].flush));
                 flushed[id] = self.steps[id].flush.is_none();
             }
         }
@@ -115,8 +132,12 @@ impl Script {
 
 impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
+        let late = u8::arbitrary(g) % 4 == 0;
         Self {
-            steps: [(); OBJECTS].map(|()| Steps::arbitrary(g)),
+            steps: [(); OBJECTS].map(|()| Steps {
+                late,
+                ..Steps::arbitrary(g)
+            }),
             used: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             handler: outcome(g),
             vote: vote(g),
@@ -150,7 +171,8 @@ impl Arbitrary for Attempts {
 /// The attempt's outcome matches the model, and each object gets the calls
 /// that the model gives it. A prepared object flushes only after every step
 /// of phase 1 returned. The most severe failure decides the category, and the
-/// attempt's error classifies as the model's category.
+/// attempt's error classifies as the model's category. An error after the
+/// cancel signal fired classifies `Transient`.
 #[test]
 fn prop_batch_attempt_equivalence() {
     fn property(script: Script) -> TestResult {
@@ -210,6 +232,9 @@ fn prop_batch_lifecycle() {
         };
         let (handles, tables) = subscribe(steps, &log);
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
+            // The objects take their steps from the first script, so the
+            // handler cancels the attempt when those steps are late.
+            let script = Script { steps, ..script };
             log.clear();
             let context = context(script.vote);
             let ended = runtime.block_on(async {
@@ -280,6 +305,9 @@ async fn attempt(
                     .await
                     .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
             );
+        }
+        if script.late() {
+            context.cancel();
         }
         script
             .handler

@@ -61,6 +61,8 @@ struct Steps {
     prepares: bool,
     prepare: Option<ErrorCategory>,
     flush: Option<ErrorCategory>,
+    /// Whether each step returns only after the cancel signal fired.
+    late: bool,
 }
 
 /// A batch object that logs each call and returns its scripted results.
@@ -132,18 +134,18 @@ impl Log {
 impl Batch for Probe {
     type Error = ProbeError;
 
-    async fn flush(&mut self, _signal: Signal<'_>) -> Result<(), ProbeError> {
+    async fn flush(&mut self, signal: Signal<'_>) -> Result<(), ProbeError> {
         self.log.push(self.id, Call::Flush);
-        step(self.steps.flush).await
+        step(self.steps.late.then_some(signal), self.steps.flush).await
     }
 
     fn pre_flush(
         &mut self,
-        _signal: Signal<'_>,
+        signal: Signal<'_>,
     ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
         self.steps.prepares.then(|| {
             self.log.push(self.id, Call::PreFlush);
-            step(self.steps.prepare)
+            step(self.steps.late.then_some(signal), self.steps.prepare)
         })
     }
 
@@ -191,6 +193,7 @@ impl Arbitrary for Steps {
             prepares: bool::arbitrary(g),
             prepare: outcome(g),
             flush: outcome(g),
+            late: false,
         }
     }
 }
@@ -233,8 +236,12 @@ fn vote(g: &mut Gen) -> StageVote {
     .unwrap_or(&StageVote::Ready)
 }
 
-/// Yields once, then returns the scripted result.
-async fn step(result: Option<ErrorCategory>) -> Result<(), ProbeError> {
+/// Yields once, waits for the signal of a late step, then returns the
+/// scripted result.
+async fn step(late: Option<Signal<'_>>, result: Option<ErrorCategory>) -> Result<(), ProbeError> {
     yield_now().await;
+    if let Some(signal) = late {
+        signal.on_cancel().await;
+    }
     result.map_or(Ok(()), |category| Err(ProbeError(category)))
 }

@@ -210,7 +210,7 @@ fn settlement_classification_table() {
     let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
         (
             "Inner(Some) delegates through dedup to the leaf's Final",
-            Ok(MessageDeferOutput::Inner(Some(Flushed::new((), ())))),
+            Ok(MessageDeferOutput::Inner(Some(Flushed::default()))),
             Settlement::Final,
         ),
         (

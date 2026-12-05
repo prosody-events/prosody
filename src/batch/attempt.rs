@@ -6,14 +6,14 @@ use super::error::{ApplyError, AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate};
 use super::signal::Clock;
 use super::table::Subscription;
-use super::tables::{Ready, Tables};
+use super::tables::{Tables, phases};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
-use futures::future::join;
+use std::future::ready;
 use std::pin::pin;
 use std::time::Duration;
 use tokio::select;
@@ -110,17 +110,13 @@ where
     }
 
     let clock = Clock::default();
-    let signal = clock.signal();
     let floor = subscription.map_or(Duration::ZERO, |subscription| subscription.floor());
     let stage = clock
-        .watch(&context, floor, async {
-            let (vote, tally) = join(end_attempt(&context), T::phase_one(&mut held, signal)).await;
-            let stage = stage_failure(vote, tally.prepared());
-            if let Some(ready) = Ready::join(stage.is_none(), tally) {
-                T::phase_two(&mut held, &ready, signal).await;
-            }
-            stage
-        })
+        .watch(
+            &context,
+            floor,
+            phases::<T, _, _>(&mut held, clock.signal(), || end_attempt(&context)),
+        )
         .await;
 
     // The stage comes last, so it wins a tie of severity.
@@ -181,23 +177,23 @@ where
     }
 }
 
-/// Runs both phases on the objects of a mid-handler commit. The objects stay
-/// in their slots, so the end of the attempt flushes them again. The phases
-/// of a commit run inside the handler's budget, so their signal fires at the
-/// attempt's cancel.
+/// Runs both phases on the objects of a mid-handler commit. Keyed state has
+/// no stage there, so it votes `Ready`. The objects stay in their slots, so
+/// the end of the attempt flushes them again. The phases of a commit run
+/// inside the handler's budget, so their signal fires at the attempt's
+/// cancel.
 async fn apply<T: Tables, C: EventContext>(
     mut held: T::Held,
     context: &C,
 ) -> Result<(), ApplyError> {
     let clock = Clock::default();
-    let signal = clock.signal();
+    let stage = || ready(StageVote::Ready);
     clock
-        .watch(context, Duration::ZERO, async {
-            let tally = T::phase_one(&mut held, signal).await;
-            if let Some(ready) = Ready::join(true, tally) {
-                T::phase_two(&mut held, &ready, signal).await;
-            }
-        })
+        .watch(
+            context,
+            Duration::ZERO,
+            phases::<T, _, _>(&mut held, clock.signal(), stage),
+        )
         .await;
     T::worst(&mut held).map_or(Ok(()), |failure| {
         Err(ApplyError::Batch {
@@ -205,14 +201,4 @@ async fn apply<T: Tables, C: EventContext>(
             category: failure.category,
         })
     })
-}
-
-/// The failure that a stage vote adds to the phases. A rejected stage is a
-/// failure only when an object of the attempt prepares.
-fn stage_failure<F>(vote: StageVote, prepared: bool) -> Option<PhaseFailure<F>> {
-    match vote {
-        StageVote::Ready => None,
-        StageVote::Rejected => prepared.then_some(PhaseFailure::StageRejected),
-        StageVote::Abandoned => Some(PhaseFailure::StageAbandoned),
-    }
 }

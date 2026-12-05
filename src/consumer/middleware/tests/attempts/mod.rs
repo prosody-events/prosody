@@ -1,12 +1,13 @@
-//! Each attempt stages its own changes, and the event settles exactly one
-//! attempt.
+//! Each attempt stages its own changes and flushes its batch object, and the
+//! event settles exactly one attempt.
 //!
 //! The stack is retry, then a layer that can change the leaf result, then the
 //! leaf adapter. Each attempt writes its number to two collections, or writes
-//! nothing. The state at rest must equal a model with one attempt per event.
+//! nothing, and can use one batch object. The state at rest and the ends of
+//! the objects must equal a model with one attempt per event.
 
 use super::*;
-use crate::batch::{AttemptError, Flushed};
+use crate::batch::{AttemptError, Flushed, Handle, HoldError, Tables, batch, register};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::retry::RetryHandler;
@@ -28,35 +29,53 @@ use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
 use crate::timers::test_support::setup_timer_manager;
+use after::AfterLeaf;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
-use script::{After, Expect, Fault, Kind, Script};
+use rows::{Ends, Make};
+use script::{After, Expect, Fault, Kind, Model, Script};
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+mod after;
+mod rows;
 mod script;
 
 /// The collections that each attempt writes.
 const NAMES: [&str; 2] = ["cart", "wishlist"];
 
-/// The leaf: writes the attempt number to each collection when its step
-/// writes, starts shutdown on its scripted attempt, and returns its scripted
-/// result.
+/// The leaf: uses its batch object when its step has work, writes the
+/// attempt number to each collection when its step writes, starts shutdown
+/// on its scripted attempt, and returns its scripted result. Each hook
+/// records its attempt, its kind, and a batch access from the hook.
 #[derive(Clone)]
 struct Scripted {
     script: Arc<Script>,
     calls: Arc<AtomicUsize>,
     partition: MockEventContext,
     session: Arc<watch::Sender<ShutdownPhase>>,
+    handle: Handle<Make>,
+    hooks: Arc<Mutex<Vec<Hook>>>,
 }
+
+/// One hook call: the attempt, whether it is `after_commit`, whether its
+/// result is `Ok`, and the result of a batch access in the hook.
+type Hook = (usize, bool, bool, Result<(), HoldError>);
 
 impl Scripted {
     async fn run<C: EventContext<Payload = Value>>(&self, context: C) -> Result<(), TestError> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let step = self.script.step(attempt);
+        if step.work.is_some() {
+            drop(
+                context
+                    .batch(&self.handle)
+                    .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?,
+            );
+        }
         let names: &[&str] = if step.writes { &NAMES } else { &[] };
         for name in names {
             context
@@ -74,6 +93,12 @@ impl Scripted {
             Some(category) => Err(TestError(category, "leaf")),
             None => Ok(()),
         }
+    }
+
+    fn hook<C: EventContext>(&self, context: &C, commit: bool, ok: bool) {
+        let access = context.batch(&self.handle).map(drop);
+        let attempt = self.calls.load(Ordering::SeqCst);
+        self.hooks.lock().push((attempt, commit, ok, access));
     }
 }
 
@@ -118,92 +143,32 @@ impl FallibleHandler for Scripted {
         self.run(context).await
     }
 
-    async fn shutdown(self) {}
-}
-
-/// Changes a leaf success into a failure or a bypass, as its script says.
-#[derive(Clone)]
-struct AfterLeaf {
-    inner: LeafHandler<Scripted>,
-    script: Arc<Script>,
-    calls: Arc<AtomicUsize>,
-}
-
-impl AfterLeaf {
-    fn apply<O, P, F>(
-        &self,
-        result: Result<Flushed<O, P>, AttemptError<TestError, O, F>>,
-    ) -> Result<bool, TestError> {
-        result.map_err(|error| match error {
-            AttemptError::Handler(error) => error,
-            AttemptError::Phase { failure, .. } => TestError(failure.classify_error(), "phase"),
-        })?;
-        match self.script.step(self.calls.load(Ordering::SeqCst)).after {
-            After::Keep => Ok(true),
-            After::Fail(category) => Err(TestError(category, "after")),
-            After::Bypass => Ok(false),
-        }
-    }
-}
-
-impl FallibleHandler for AfterLeaf {
-    type Error = TestError;
-    /// `false` is a bypass.
-    type Output = bool;
-    type Payload = Value;
-
-    async fn on_message<C>(
-        &self,
-        context: C,
-        message: ConsumerMessage<Value>,
-        demand_type: DemandType,
-    ) -> Result<bool, TestError>
+    async fn after_commit<C>(&self, context: C, result: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.apply(self.inner.on_message(context, message, demand_type).await)
+        self.hook(&context, true, result.is_ok());
     }
 
-    async fn on_excise<C>(
-        &self,
-        context: C,
-        message: ConsumerMessage<()>,
-        demand_type: DemandType,
-    ) -> Result<bool, TestError>
+    async fn after_abort<C>(&self, context: C, result: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.apply(self.inner.on_excise(context, message, demand_type).await)
-    }
-
-    async fn on_timer<C>(
-        &self,
-        context: C,
-        trigger: Trigger,
-        demand_type: DemandType,
-    ) -> Result<bool, TestError>
-    where
-        C: EventContext<Payload = Value>,
-    {
-        self.apply(self.inner.on_timer(context, trigger, demand_type).await)
+        self.hook(&context, false, result.is_ok());
     }
 
     async fn shutdown(self) {}
-}
-
-impl SettlementHandler for AfterLeaf {
-    fn settlement(result: Result<&bool, &TestError>) -> Settlement {
-        match result {
-            Ok(false) => Settlement::Bypassed,
-            Ok(true) | Err(_) => LeafHandler::<Scripted>::settlement(Ok(&Flushed::new((), ()))),
-        }
-    }
 }
 
 /// The settled state matches the one-attempt model for every event kind.
 /// Retry, bypass, permanent and terminal results, attempts that write
 /// nothing, store faults, and shutdown all leave no stage result and no
-/// residue. Each case runs on its
+/// residue. A failed step of a batch phase fails the attempt with its
+/// category, and a rejected stage fails an attempt whose object prepares
+/// `Permanent`. Each object of a failed attempt aborts unless it flushed.
+/// Only the object of the settled success reaches `post_flush`. A hook of an
+/// attempt whose phases failed gets the handler's success in `after_abort`,
+/// and a batch access from a hook fails `Terminated`. Each case runs on its
 /// own paused runtime, so each one-second retry delay costs nothing.
 #[test]
 fn prop_attempt_stage_equivalence() {
@@ -263,22 +228,13 @@ async fn run(script: Script) -> Result<()> {
     );
     let partition = MockEventContext::new();
     let context = partition.clone().with_session(scope.handle());
-    let calls = Arc::new(AtomicUsize::new(0));
     let script = Arc::new(script);
-    let leaf = Scripted {
-        script: script.clone(),
-        calls: calls.clone(),
-        partition,
-        session: Arc::new(stop),
-    };
-    let handler = retry(AfterLeaf {
-        inner: LeafHandler::new(leaf),
-        script: script.clone(),
-        calls,
-    })?;
+    let (ends, hooks) = (Arc::default(), Arc::default());
+    let handler = stack(&script, partition, stop, &ends, &hooks)?;
 
     let committed = dispatch(&handler, context, script.kind).await?;
-    let expect = script.expect();
+    let model = script.model();
+    let expect = model.expect;
     ensure!(
         committed != matches!(expect, Expect::Abort),
         "the source committed {committed}, expected {expect:?}"
@@ -307,12 +263,73 @@ async fn run(script: Script) -> Result<()> {
         dedup.exists(id).await? == recorded,
         "the dedup record differs from {expect:?}"
     );
+    check_objects(&model, &ends, &hooks.lock())?;
     for (name, id) in NAMES.iter().zip(&ids) {
         ensure!(
             committed_json_value(&raw, key.clone(), name).await? == Some(json!(value)),
             "{name} differs from {expect:?}"
         );
         ensure!(raw.marker_state(id).await?.staged.is_none());
+    }
+    Ok(())
+}
+
+/// Builds the stack around the scripted leaf. Its batch objects count their
+/// ends in `ends`, and its hooks log to `hooks`.
+fn stack(
+    script: &Arc<Script>,
+    partition: MockEventContext,
+    stop: watch::Sender<ShutdownPhase>,
+    ends: &Arc<Ends>,
+    hooks: &Arc<Mutex<Vec<Hook>>>,
+) -> Result<RetryHandler<AfterLeaf<impl Tables>>> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let make = Make {
+        script: script.clone(),
+        calls: calls.clone(),
+        ends: ends.clone(),
+    };
+    let (handle, tables) = register(batch(make), 1, Duration::ZERO);
+    let leaf = Scripted {
+        script: script.clone(),
+        calls: calls.clone(),
+        partition,
+        session: Arc::new(stop),
+        handle,
+        hooks: hooks.clone(),
+    };
+    retry(AfterLeaf {
+        inner: LeafHandler::with_tables(leaf, tables),
+        script: script.clone(),
+        calls,
+    })
+}
+
+/// Compares the ends of the batch objects and the hooks with the model. A
+/// batch access from a hook fails `Terminated`. Each attempt whose phases
+/// failed gets one `after_abort` with the handler's success.
+fn check_objects(model: &Model, ends: &Ends, hooks: &[Hook]) -> Result<()> {
+    let ended = (
+        ends.aborts.load(Ordering::SeqCst),
+        ends.post_flushes.load(Ordering::SeqCst),
+    );
+    let expected = (model.aborts, model.post_flushes);
+    ensure!(
+        ended == expected,
+        "the objects ended {ended:?}, model {expected:?}"
+    );
+    ensure!(
+        hooks
+            .iter()
+            .all(|hook| hook.3 == Err(HoldError::Terminated)),
+        "a hook reached a batch: {hooks:?}"
+    );
+    for &attempt in &model.phases {
+        let calls: Vec<_> = hooks.iter().filter(|hook| hook.0 == attempt).collect();
+        ensure!(
+            calls == [&(attempt, false, true, Err(HoldError::Terminated))],
+            "attempt {attempt} hooks {calls:?}"
+        );
     }
     Ok(())
 }
@@ -340,9 +357,14 @@ async fn seed_base(raw: &MemoryCellStore, key: &StateKey) -> Result<Vec<Collecti
 
 /// Dispatches one event of `kind` through `handler`. Returns whether the
 /// source committed.
-async fn dispatch<C>(handler: &RetryHandler<AfterLeaf>, context: C, kind: Kind) -> Result<bool>
+async fn dispatch<C, T>(
+    handler: &RetryHandler<AfterLeaf<T>>,
+    context: C,
+    kind: Kind,
+) -> Result<bool>
 where
     C: EventContext<Payload = Value>,
+    T: Tables,
 {
     match kind {
         Kind::Message => {
@@ -390,7 +412,7 @@ async fn final_success_without_a_stage_abandons() -> Result<()> {
 
     let (guard, committed, aborted) = RecordingGuard::new();
     let handler = LeafHandler::new(ScriptedHandler::success());
-    settle(&handler, context, guard, Ok(Flushed::new((), ()))).await;
+    settle(&handler, context, guard, Ok(Flushed::default())).await;
 
     ensure!(aborted.load(Ordering::SeqCst) == 1);
     ensure!(committed.load(Ordering::SeqCst) == 0);
