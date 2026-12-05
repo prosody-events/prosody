@@ -128,8 +128,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// In a handler call of a consumer, an application timer call changes the
     /// attempt's held timers. The next mid-handler commit or the end of a
     /// successful attempt applies the change, and a store failure then fails
-    /// the attempt. A failed handler call applies only the calls that no
-    /// commit applied. Other timer types, hooks, and direct mode write at once.
+    /// the attempt. A failed handler call discards the calls that no commit
+    /// applied. Other timer types, hooks, and direct mode write at once.
     ///
     /// # Errors
     ///

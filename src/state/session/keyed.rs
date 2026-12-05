@@ -379,7 +379,9 @@ where
     /// and the write.
     ///
     /// `permit` is the admission witness: the whole sequence runs under the
-    /// caller's hold, so it never re-enters the non-reentrant gate.
+    /// caller's hold, so it never re-enters the non-reentrant gate. This
+    /// function is the one place that cuts the held work and writes. No type
+    /// ties the cut to the write, so keep both under this one permit.
     /// [`Self::rollback`] takes no witness, because it acquires the gate
     /// itself.
     ///

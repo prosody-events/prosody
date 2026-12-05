@@ -51,6 +51,11 @@ pub struct Holds<'a> {
     pinned: AttemptEpoch,
 }
 
+/// The ticket of the latest commit that asked for a serve. Only the gate mints
+/// one, from the count of asked tickets, and a serve answers it by value. So a
+/// serve answers only the ticket that it took, and only once.
+pub(super) struct Ticket(u32);
+
 /// The open attempt: its row, the definitions that it used, and its tickets.
 /// Only an attempt of a subscription with definitions has a row. The leaf
 /// reads the fields itself, because a shared lock method costs more lines
@@ -114,7 +119,7 @@ impl HoldGate {
     /// Waits for a ticket that no serve answered. Then, under the gate
     /// mutex, locks the used slots of the open row with `lock` and moves the
     /// held work out. Returns the last ticket, which the serve answers.
-    pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Owed, u32)
+    pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Owed, Ticket)
     where
         L: Fn(&Row, u8) -> R,
         R: Default,
@@ -132,7 +137,7 @@ impl HoldGate {
                         .row
                         .as_ref()
                         .map_or_else(R::default, |row| lock(row, armed.used));
-                    return (held, state.effects.take_owed(), armed.asked);
+                    return (held, state.effects.take_owed(), Ticket(armed.asked));
                 }
             }
             asked.await;
@@ -142,9 +147,11 @@ impl HoldGate {
     /// Records the end of the serve of `ticket`, and its error if it
     /// `failed`, and wakes the commits that wait. The leaf ends each serve
     /// before it closes the gate, so the attempt is still open.
-    pub(super) fn served(&self, ticket: u32, failed: Option<ApplyError>) {
+    pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<ApplyError>) {
         if let Hold::Open(armed) = &mut self.state.lock().hold {
-            armed.done = armed.done.and(failed.map_or(Ok(ticket), Err));
+            armed.done = armed
+                .done
+                .and_then(|done| failed.map_or(Ok(done.max(ticket)), Err));
         }
         self.answered.notify_waiters();
     }
@@ -206,9 +213,11 @@ impl Holds<'_> {
 
     /// Flushes the held work and each object that the open attempt used so
     /// far, and waits until the flush ends. A mid-handler commit calls it
-    /// before it writes. The caller passes the permit of this session's gate,
-    /// so no other branch of the handler can change keyed state between the
-    /// flush and the write. When no attempt armed the gate, it returns at once.
+    /// before it writes. The permit proves that the cut runs under an
+    /// exclusive hold of a session gate. Any permit serves, because write
+    /// admission belongs to the write. The caller must hold this session's
+    /// permit until its write ends. When no attempt armed the gate, it returns
+    /// at once.
     /// When the open attempt used no object and holds no work, the commit waits
     /// only for the serve that is due.
     ///
