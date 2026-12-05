@@ -6,7 +6,7 @@
 //! the group of a prepared flight flushes only after every member reported
 //! `ready`.
 
-use super::{Answer, Lane, abort};
+use super::{Answer, Failure, Lane, abort};
 use crate::batch::error::Method;
 use crate::batch::step::{Scope, run};
 use crate::batch::{Batch, Merge, Signal};
@@ -69,7 +69,7 @@ impl<'a, B: Merge> Flight<'a, B> {
         let Self { links, signal, .. } = self;
         KEYS.record(u64::try_from(self.seats.len()).unwrap_or(u64::MAX), &[]);
         if self.lane.mock {
-            self.end(Answer::Alone).await;
+            self.end(Failure::Alone).await;
             return None;
         }
 
@@ -81,8 +81,8 @@ impl<'a, B: Merge> Flight<'a, B> {
             None if step::<B, _>(Method::Flush, links, signal, self.group.flush(signal)).await => {
                 self.lane.give(self.seats, Answer::Flushed);
             }
-            None => self.fail("flush", Answer::Alone).await,
-            Some(false) => self.fail("pre_flush", Answer::Alone).await,
+            None => self.fail("flush", Failure::Alone).await,
+            Some(false) => self.fail("pre_flush", Failure::Alone).await,
             Some(true) => {
                 self.lane.give(self.seats, Answer::Prepared);
                 return Some(Prepared(self));
@@ -92,15 +92,15 @@ impl<'a, B: Merge> Flight<'a, B> {
     }
 
     /// Logs the failed `step` of the group, and ends the flight with
-    /// `answer`.
-    async fn fail(self, step: &'static str, answer: Answer) {
+    /// `failure`.
+    async fn fail(self, step: &'static str, failure: Failure) {
         self.lane.failed(step, self.seats.len(), None);
-        self.end(answer).await;
+        self.end(failure).await;
     }
 
     /// Aborts the group, which did not flush, on a detached task, and waits
-    /// for the abort until the clock fires. Then gives each member `answer`.
-    async fn end(self, answer: Answer) {
+    /// for the abort until the clock fires. Then gives each member `failure`.
+    async fn end(self, failure: Failure) {
         let Self {
             lane,
             seats,
@@ -113,7 +113,7 @@ impl<'a, B: Merge> Flight<'a, B> {
             _ = abort => {}
             () = signal.on_cancel() => {}
         }
-        lane.give(seats, answer);
+        lane.give(seats, Answer::Failed(failure));
     }
 }
 
@@ -132,7 +132,7 @@ impl<'a, B: Merge> Prepared<'a, B> {
             lane.give(seats, Answer::Commit);
             return Some(Committed(self.0));
         }
-        self.0.fail("vote", Answer::Abort).await;
+        self.0.fail("vote", Failure::Abort).await;
         None
     }
 }
@@ -148,9 +148,9 @@ impl<B: Merge> Committed<'_, B> {
             ..
         } = self.0;
         if step::<B, _>(Method::Flush, links, signal, self.0.group.flush(signal)).await {
-            lane.give(seats, Answer::Landed(true));
+            lane.give(seats, Answer::Landed);
         } else {
-            self.0.fail("flush", Answer::Landed(false)).await;
+            self.0.fail("flush", Failure::Unlanded).await;
         }
     }
 }

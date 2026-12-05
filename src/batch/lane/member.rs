@@ -6,7 +6,7 @@
 //! Each wait borrows a [`LaneWait`] for its whole length. So the session
 //! counts the wait as lane time, and no budget of the member counts it.
 
-use super::{Answer, Lane, abort};
+use super::{Answer, Failure, Gathered, Lane, abort};
 use crate::batch::hold::LaneWait;
 use crate::batch::step::Scope;
 use crate::batch::tables::Joined;
@@ -91,9 +91,9 @@ impl<B: Batch> Seated<B> {
         WAIT.record(joined.elapsed().as_secs_f64(), &[]);
         let vote = match answer {
             Answer::Flushed => Vote::Flushed,
-            Answer::None | Answer::Returned => Vote::Returned,
-            Answer::Alone => Vote::Alone,
-            Answer::Prepared | Answer::Commit | Answer::Abort | Answer::Landed(_) => {
+            Answer::None | Answer::Gathered(Gathered::Returned) => Vote::Returned,
+            Answer::Gathered(Gathered::Alone) | Answer::Failed(Failure::Alone) => Vote::Alone,
+            Answer::Prepared | Answer::Commit | Answer::Landed | Answer::Failed(_) => {
                 Vote::Prepared(Voter(self.0))
             }
         };
@@ -133,10 +133,12 @@ impl<B: Batch> Voter<B> {
         self.0.lane.task.notify_one();
         match self
             .0
-            .until(|answer| matches!(answer, Answer::Commit | Answer::Landed(_) | Answer::Abort))
+            .until(|answer| matches!(answer, Answer::Commit | Answer::Landed | Answer::Failed(_)))
             .await
         {
-            Answer::Commit | Answer::Landed(_) => Decision::Commit(Committer(self.0)),
+            Answer::Commit | Answer::Landed | Answer::Failed(Failure::Unlanded) => {
+                Decision::Commit(Committer(self.0))
+            }
             _ => Decision::Abort,
         }
     }
@@ -146,9 +148,9 @@ impl<B: Batch> Committer<B> {
     /// Waits for the group flush. Returns `true` when it returned `Ok`.
     pub(crate) async fn landed(self, _wait: &LaneWait<'_>) -> bool {
         self.0
-            .until(|answer| matches!(answer, Answer::Landed(_)))
+            .until(|answer| matches!(answer, Answer::Landed | Answer::Failed(Failure::Unlanded)))
             .await
-            == Answer::Landed(true)
+            == Answer::Landed
     }
 }
 

@@ -5,7 +5,7 @@
 //! ends, in join order.
 
 use super::flight::Flight;
-use super::{Answer, Lane, abort};
+use super::{Gathered, Lane, abort};
 use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
 use crate::batch::step::Scope;
@@ -104,7 +104,7 @@ impl<B: Merge> Lane<B> {
                 Next::Fly(deadline)
             }
             (false, 1) if due => {
-                seats.answer(&self.wakes, Answer::Returned, &self.subscription, ended);
+                seats.answer(&self.wakes, Gathered::Returned, &self.subscription, ended);
                 Next::Wait(None)
             }
             (false, 2..) => Next::Make(deadline),
@@ -119,7 +119,7 @@ impl<B: Merge> Lane<B> {
     fn alone(&self, error: Option<&B::Error>, ended: &mut Vec<B>) {
         let mut seats = self.seats.lock();
         let keys = seats.gathering.len();
-        seats.answer(&self.wakes, Answer::Alone, &self.subscription, ended);
+        seats.answer(&self.wakes, Gathered::Alone, &self.subscription, ended);
         drop(seats);
         self.failed("open", keys, error);
     }

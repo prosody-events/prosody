@@ -101,6 +101,10 @@ struct Seating<B> {
 /// object only when its member left. A seat is free when neither its member
 /// nor the lane holds it. Each site that clears `held` or `named` calls
 /// [`Seating::release`], which decides how the object ends.
+///
+/// The `lane` module is the trust boundary of a seat: its child modules use
+/// the fields under the one mutex. Each writer of `answer` takes a typed
+/// answer, so only the moves of a flight give a success answer.
 struct Seat<B> {
     object: Option<B>,
     joined: Instant,
@@ -117,28 +121,48 @@ struct Seat<B> {
 }
 
 /// How far the flight of a seat came. An answer moves from `None` to
-/// `Flushed`, `Returned`, `Alone`, or `Prepared`. `Prepared` moves to `Commit`
-/// or `Abort`, and `Commit` moves to `Landed`. Each state of a flight writes
-/// only its own answers, so one enum serves every stage.
+/// `Flushed`, `Prepared`, `Gathered`, or `Failed`. `Prepared` moves to
+/// `Commit` or `Failed`, and `Commit` moves to `Landed` or `Failed`. Only the
+/// moves of a flight write `Flushed` or `Landed`. So a gathering or a failed
+/// group cannot tell a member that a flush covered its work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Answer {
     #[default]
     None,
     /// The group had no prepare, and its flush returned `Ok`.
     Flushed,
-    /// The lane returned the object with no group, and the member runs it as
-    /// its own.
-    Returned,
-    /// A failed group returned the object, and the member runs it alone.
-    Alone,
     /// The group prepared.
     Prepared,
     /// Every member reported `ready`, and the group flushes.
     Commit,
-    /// The group failed after it prepared.
+    /// The group flush returned `Ok`.
+    Landed,
+    /// The gathering ended with no flight.
+    Gathered(Gathered),
+    /// The group failed.
+    Failed(Failure),
+}
+
+/// How a gathering ends with no flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Gathered {
+    /// The lane returned the object with no group, and the member runs it as
+    /// its own.
+    Returned,
+    /// The factory failed, and the member runs its object alone.
+    Alone,
+}
+
+/// How a failed group ends for its members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Failure {
+    /// The group failed before it prepared, and the member runs its object
+    /// alone.
+    Alone,
+    /// The group failed after it prepared, and the member prepares alone.
     Abort,
-    /// The group flush returned: `true` for `Ok`.
-    Landed(bool),
+    /// The group flush failed after the commit.
+    Unlanded,
 }
 
 /// The lanes of one subscription. Close them after the consumer stops. A
@@ -247,7 +271,7 @@ impl<B> Seating<B> {
         if seat.held || seat.named {
             return None;
         }
-        let covered = matches!(seat.answer, Answer::Flushed | Answer::Landed(true));
+        let covered = matches!(seat.answer, Answer::Flushed | Answer::Landed);
         let object = seat.object.take().filter(|_| !covered);
         *seat = Seat::new(seat.joined);
         self.free.push(index);
@@ -268,14 +292,14 @@ impl<B> Seating<B> {
     fn answer(
         &mut self,
         wakes: &[Notify],
-        answer: Answer,
+        answer: Gathered,
         subscription: &Subscription,
         ended: &mut Vec<B>,
     ) {
         self.merged = 0;
         while let Some(index) = self.gathering.pop() {
             let seat = &mut self.seats[index];
-            seat.answer = answer;
+            seat.answer = Answer::Gathered(answer);
             seat.named = false;
             wakes[index].notify_one();
             ended.extend(self.release(index, subscription));
