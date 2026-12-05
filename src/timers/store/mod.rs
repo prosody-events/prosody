@@ -58,13 +58,7 @@ pub mod tests;
 
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
-/// Unknown versions prevent acquisition. The V4 fence keeps one commit rule
-/// per partition.
-/// - V1: Legacy schema without `timer_type` field
-/// - V2: Schema with `timer_type` field; `state` MAP may be absent for
-///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
-/// - V3: Post-migration schema; `state` MAP is always populated, so NULL
-///   unambiguously means 0 timers
+/// Unknown versions prevent acquisition. A stored version never decreases.
 #[repr(i8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SegmentVersion {
@@ -339,7 +333,8 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// Persists this store's segment metadata.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Writes the version of this store's stored segment.
+    /// Writes the version of this store's segment row. The segment row must
+    /// exist.
     fn update_segment_version(
         &self,
         version: SegmentVersion,

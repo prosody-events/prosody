@@ -90,7 +90,7 @@ pub(crate) struct CommittedMarker {
     pub(crate) event: EventRef,
     pub(crate) dedup: Option<Uuid>,
     pub(crate) touched: Arc<[(StateType, StateName)]>,
-    /// The dedup ids of the run's later messages. Empty for a single event.
+    /// The event's [`RunList`].
     pub(crate) run: RunList,
 }
 
@@ -350,7 +350,7 @@ impl EventMarker {
         self.inner.dedup
     }
 
-    /// The dedup ids of the run's later messages. Empty for a single event.
+    /// The event's [`RunList`].
     pub(crate) fn run(&self) -> &RunList {
         &self.inner.run
     }

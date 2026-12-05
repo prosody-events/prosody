@@ -2,10 +2,10 @@
 //! runs. The consumer mode selects the strategy once, and the type of the
 //! partition loop carries it.
 
-use futures::Stream;
-use tokio::sync::watch;
+use std::sync::atomic::AtomicBool;
 
-use super::ShutdownPhase;
+use futures::Stream;
+
 use super::dispatch::{Services, process_event};
 use super::keyed::{KeyManager, Runs, Singles, Unit};
 use super::run::process_run;
@@ -26,7 +26,7 @@ use crate::{EventIdentity, EventType};
 ///
 /// [`Singles`] fits every handler, and it contains no run code. `Option<Runs>`
 /// fits a handler of the framework stack, which can process runs. `None`
-/// dispatches every message alone.
+/// dispatches singles. The choice is made once for each partition.
 pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static {
     /// The lowest timer segment layout of the partition. A partition that
     /// can write a run list needs V5, so a release that does not know run
@@ -77,7 +77,7 @@ impl<T: EventHandler + Sync> Strategy<T> for Singles {
             process_event(event, arrival, handler, services, identity, timer_spans)
         };
         KeyManager::new(self, process)
-            .process_messages(events, heartbeat, shutdown(services))
+            .process_messages(events, heartbeat, services.shutdown_rx.clone())
             .await;
     }
 }
@@ -87,10 +87,7 @@ where
     T: RunHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
 {
     fn layout(self) -> SegmentVersion {
-        match self {
-            Some(_) => SegmentVersion::V5,
-            None => SegmentVersion::V4,
-        }
+        layout(self)
     }
 
     async fn process<S, M, Q>(
@@ -109,21 +106,33 @@ where
         Q: Stream<Item = UncommittedEvent<S, <T as EventHandler>::Payload>> + Send,
         <T as EventHandler>::Payload: Send + Sync + 'static + EventType + EventIdentity,
     {
+        let Some(runs) = self else {
+            return Singles
+                .process(handler, services, identity, timer_spans, events, heartbeat)
+                .await;
+        };
+        // Whether this partition assignment logged a refused commit.
+        let refused = AtomicBool::new(false);
+        let refused = &refused;
         let process = |unit, arrival| async move {
             match unit {
                 Unit::One(event) => {
                     process_event(event, arrival, handler, services, identity, timer_spans).await;
                 }
-                Unit::Run(run) => process_run(run, handler, services, identity).await,
+                Unit::Run(run) => process_run(run, handler, services, identity, refused).await,
             }
         };
-        KeyManager::new(self, process)
-            .process_messages(events, heartbeat, shutdown(services))
+        KeyManager::new(runs, process)
+            .process_messages(events, heartbeat, services.shutdown_rx.clone())
             .await;
     }
 }
 
-/// The shutdown receiver of a partition loop.
-fn shutdown<S: TriggerStore, M>(services: Services<'_, S, M>) -> watch::Receiver<ShutdownPhase> {
-    services.shutdown_rx.clone()
+/// The timer segment layout of a partition with `runs`, as
+/// [`Strategy::layout`] states it.
+pub(crate) fn layout(runs: Option<Runs>) -> SegmentVersion {
+    match runs {
+        Some(_) => SegmentVersion::V5,
+        None => SegmentVersion::V4,
+    }
 }

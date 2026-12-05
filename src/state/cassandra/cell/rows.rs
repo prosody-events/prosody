@@ -1,6 +1,6 @@
 use super::{
-    Bytes, CellKey, CellKind, CollectionId, EncodedBlob, Encoding, EventRef, INITIAL_VERSION,
-    PreparedStatement, StateType,
+    BatchUnit, Bytes, CellKey, CellKind, CollectionId, EncodedBlob, Encoding, EventRef,
+    INITIAL_VERSION, PER_STATEMENT_OVERHEAD, PreparedStatement, StateType, smallvec,
 };
 use crate::state::marker::{MarkerRow, RunList};
 
@@ -170,6 +170,21 @@ pub(super) struct MarkerWriteRow<'a> {
     pub(super) event: EventRef,
     pub(super) run: &'a RunList,
     pub(super) addr: CellAddr<'a>,
+}
+
+impl<'a> MarkerWriteRow<'a> {
+    /// The batch unit of this row under `statement`, weighed by its payload
+    /// and its run list.
+    pub(super) fn unit(self, statement: &'a PreparedStatement) -> BatchUnit<CellBatchRow<'a>> {
+        let weight = (self.payload.len() + self.run.as_bytes().len()) as u64;
+        BatchUnit::new(
+            weight + PER_STATEMENT_OVERHEAD,
+            smallvec![CellBatchRow {
+                statement,
+                row: RowShape::MarkerWrite(self),
+            }],
+        )
+    }
 }
 
 /// The key-only bind shape shared by `mark_resolved`, `cell_delete`, and

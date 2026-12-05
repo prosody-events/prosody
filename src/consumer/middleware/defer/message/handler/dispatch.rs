@@ -1,4 +1,4 @@
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
@@ -305,8 +305,7 @@ where
 }
 
 /// A run of a deferred key splits, so each message queues behind the key's
-/// deferred messages alone. A store error also splits the run, and each
-/// message then meets the same error alone.
+/// deferred messages alone.
 impl<T, M, L, D> RunHandler for MessageDeferHandler<T, M, L, D>
 where
     T: RunHandler<Payload = L::Payload>,
@@ -323,26 +322,12 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let gate = SplitCause::Gate("message defer");
-        let Some(head) = run.messages().first() else {
-            return Ran::split(gate);
-        };
-        match self.store.is_deferred(head.key()).await {
+        match self.store.is_deferred(run.key()).await {
             Ok(None) => {
                 let ran = self.handler.on_run(context, run).await;
                 ran.map(MessageDeferOutput::Inner, DeferError::Handler)
             }
-            Ok(Some(_)) => Ran::split(gate),
-            Err(error) => {
-                warn!(
-                    key = %head.key(),
-                    topic = %self.topic,
-                    partition = self.partition,
-                    "Prosody cannot read whether the key has deferred messages: {error:#}. \
-                     Prosody processes each message of the run alone, and retries the read."
-                );
-                Ran::split(gate)
-            }
+            _ => Ran::split(SplitCause::Gate("message defer")),
         }
     }
 }

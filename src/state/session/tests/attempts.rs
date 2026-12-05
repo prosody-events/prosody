@@ -18,7 +18,7 @@ use crate::state::tests::cell_suite::{bytes, cell_in};
 use crate::state::tests::support::{
     admit_collection, admit_registered, listed, seed_commit_evidence,
 };
-use crate::state::{CollectionId, CollectionRef, StateName, StateType};
+use crate::state::{CollectionId, CollectionRef, StateAccessError, StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -304,6 +304,37 @@ async fn second_seal_abandons_the_event() -> Result<()> {
         committed == Some(bytes(1)),
         "the first stage committed {committed:?}"
     );
+    Ok(())
+}
+
+/// A next call of a run fences the handles of the earlier call and keeps the
+/// overlay. A mutation through the earlier pin fails `Terminated`, and the
+/// next pin reads the write of the earlier call.
+#[tokio::test]
+async fn next_call_fences_the_earlier_call() -> Result<()> {
+    let fx = Fixture::with_collections(&COLLECTIONS[..1])?;
+    let names = [StateName::try_new(COLLECTIONS[0])?];
+    let scope = fx.session(message(1).0);
+    let first = scope.handle();
+    write(&first, &names, &BTreeMap::from([((0, 0), 7)])).await;
+
+    first.next_call(RepinProof::for_test()).await;
+    ensure!(
+        matches!(
+            first.mutate_permit().await,
+            Err(StateAccessError::Terminated)
+        ),
+        "the earlier call can still write"
+    );
+    let next = first.repin(RepinProof::for_test());
+    ensure!(
+        next.mutate_permit().await.is_ok(),
+        "the next call cannot write"
+    );
+    let read = next
+        .peek(StateType::Application, &names[0], &cell_in(0, 0))
+        .await?;
+    ensure!(read == Some(bytes(7)), "the next call reads {read:?}");
     Ok(())
 }
 

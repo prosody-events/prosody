@@ -13,7 +13,8 @@ use crate::consumer::middleware::retry::RetryConfiguration;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
 use crate::consumer::wiring::memory_deps;
 use crate::consumer::{
-    ConsumerSetup, PipelineMiddlewareConfiguration, ProsodyConsumer, Responding, TypedConsumerSetup,
+    ConsumerError, ConsumerSetup, PipelineMiddlewareConfiguration, ProsodyConsumer, Responding,
+    RunConfigurationError, TypedConsumerSetup,
 };
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::peer::Router;
@@ -111,6 +112,42 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
     consumer.shutdown().await;
     router.shutdown().await?;
     outcome
+}
+
+/// A pipeline consumer rejects a run limit outside 1 to 128 as a
+/// configuration error. With monopolization detection on, it rejects every
+/// limit above 1. Both checks fail before any I/O.
+#[tokio::test]
+async fn pipeline_rejects_run_configurations() -> Result<()> {
+    let consumer_config = consumer_config("responding-wiring-runs")?;
+    let trigger_store = TriggerStoreConfiguration::InMemory;
+    let mut pipeline = pipeline_config()?;
+    pipeline.monopolization.enabled = true;
+    for limit in (0..=256).filter(|limit| *limit != 1) {
+        let mut common = common_config(None)?;
+        common.scheduler.max_run_length = limit;
+        let setup = ConsumerSetup {
+            consumer: &consumer_config,
+            trigger_store: &trigger_store,
+            common: &common,
+        };
+        let built = ProsodyConsumer::<JsonCodec>::pipeline_consumer(
+            setup,
+            pipeline.clone(),
+            Telemetry::new(),
+            ScriptedHandler::success(),
+        )
+        .await;
+        let rejected = match built {
+            Err(ConsumerError::Configuration(_)) => !(1..=128).contains(&limit),
+            Err(ConsumerError::Runs(RunConfigurationError::Monopolization(at))) => {
+                at == limit && (2..=128).contains(&limit)
+            }
+            _ => false,
+        };
+        ensure!(rejected, "the pipeline gave the wrong result for {limit}");
+    }
+    Ok(())
 }
 
 fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {

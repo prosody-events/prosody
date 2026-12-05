@@ -194,8 +194,9 @@ pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
     }
 }
 
-/// Framework-only lifecycle over a per-event session: the attempt seal, the
-/// stage-result take, the marker record, and the attempt and teardown verbs.
+/// Framework-only lifecycle over a dispatch session: the attempt seal, the
+/// stage-result take, the marker record, and the attempt, call, and teardown
+/// verbs.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -290,11 +291,8 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// call fails `Terminated`.
     fn next_call(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// A session clone re-pinned to the CURRENT epoch — the crate-internal
-    /// re-pin constructor. [`RepinProof`]-gated so only the mint sites (the
-    /// `next_attempt` verb, the `next_call` verb, and the settle final-hook
-    /// stamp) can produce a live next-attempt, next-call, or stamped-final
-    /// view.
+    /// A session clone re-pinned to the current epoch. Gated by
+    /// [`RepinProof`], so only its mint sites produce a live view.
     fn repin(&self, proof: RepinProof) -> Self;
 }
 

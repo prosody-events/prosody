@@ -159,13 +159,13 @@ where
         self.bump_epoch();
     }
 
-    async fn next_call(&self, proof: RepinProof) {
-        let _permit = self.inner.gate.open(&proof).await;
+    async fn next_call(&self, _proof: RepinProof) {
+        let permit = self.permit().await;
         self.bump_epoch();
         self.inner
             .hold
             .holds(self.current_epoch())
-            .next_call(self.current_epoch());
+            .next_call(&permit);
     }
 
     fn repin(&self, _proof: RepinProof) -> Self {

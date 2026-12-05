@@ -20,7 +20,6 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
@@ -252,16 +251,7 @@ impl<T: Tables> Harness<'_, T> {
         let timed = async {
             let floor = self.layout.lane_limit();
             let work = async {
-                let result = run(
-                    self.tables,
-                    &(),
-                    floor,
-                    join,
-                    context.clone(),
-                    RunList::default(),
-                    handler,
-                )
-                .await;
+                let result = run(self.tables, &(), floor, join, context.clone(), handler).await;
                 // Only the timeout or a revocation cancels the attempt.
                 cancelled = context.should_cancel();
                 result

@@ -12,7 +12,7 @@ use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
-use crate::consumer::partition::keyed::Singles;
+use crate::consumer::partition::Singles;
 use crate::consumer::storage::StoreCreationError;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};

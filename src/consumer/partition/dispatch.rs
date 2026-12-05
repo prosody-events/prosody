@@ -222,7 +222,7 @@ pub(super) fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
 /// [`RetryHandler`](crate::consumer::middleware::retry::RetryHandler), since
 /// retry is outermost and its own `on_message`/`on_timer` is `dispatch` here).
 ///
-/// On the normal path this returns without action: the event's teardown
+/// On the normal path this returns the dispatch's output: the event's teardown
 /// (`invalidate`) is hoisted to the two `process_event` call sites, run after
 /// this returns. On an unwind it runs the gate-held terminal
 /// transition on the scope's own session — acquire the closed-gate permit
@@ -237,18 +237,21 @@ pub(super) fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
 /// `process_event` legitimately owns the scope, so reaching the sealed
 /// lifecycle through [`EventStateScope::handle`] here is not the tunnel the
 /// settlement/marker split restricts — no `context` accessor is used.
-pub(super) async fn guarded_dispatch<S, F>(scope: &EventStateScope<S>, dispatch: F)
+pub(super) async fn guarded_dispatch<S, F>(scope: &EventStateScope<S>, dispatch: F) -> F::Output
 where
     S: EventSession,
-    F: Future<Output = ()>,
+    F: Future,
 {
-    if let Err(panic) = AssertUnwindSafe(dispatch).catch_unwind().await {
-        let session = scope.handle();
-        let permit = session.close_gate().await;
-        session.discard_dirty();
-        session.terminate();
-        drop(permit);
-        resume_unwind(panic);
+    match AssertUnwindSafe(dispatch).catch_unwind().await {
+        Ok(output) => output,
+        Err(panic) => {
+            let session = scope.handle();
+            let permit = session.close_gate().await;
+            session.discard_dirty();
+            session.terminate();
+            drop(permit);
+            resume_unwind(panic)
+        }
     }
 }
 

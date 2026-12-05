@@ -1,7 +1,9 @@
 //! The dedup filter on the run path, and the fold of the run's calls.
 //!
 //! The filter reads every id of the run. A seen id splits the run, so each
-//! message meets the single-event filter alone. The fold then calls the
+//! message meets the single-event filter alone. A store read error also
+//! splits the run, and each message then meets the single filter, which
+//! returns the error. The fold then calls the
 //! inner handler once for each message, in offset order, on one session.
 //! Between two calls, the session moves to the next call's epoch and keeps
 //! its dirty overlay. After each call, the fold stops the run on these
@@ -100,11 +102,7 @@ where
         let end = match (end, calls.pop_front()) {
             (RunEnd::Ended(cut), Some(Ok(first))) => {
                 let ran = calls.len() + 1;
-                let messages = &run.messages()[..ran];
-                let ended = self
-                    .inner
-                    .end(call_context, messages, run.ids().list(ran), first)
-                    .await;
+                let ended = self.inner.end(call_context, run, ran, first).await;
                 let end = match &ended {
                     Ok(_) => RunEnd::Ended(cut),
                     Err(_) if abandons(&ended) => RunEnd::Abandoned,
@@ -127,12 +125,10 @@ where
             }
         };
         Ran {
-            calls: Vec::from(calls)
-                .into_iter()
-                .map(|result| result.map(Some).map_err(DeduplicationError::Inner))
-                .collect(),
+            calls: Vec::from(calls),
             end,
         }
+        .map(Some, DeduplicationError::Inner)
     }
 }
 

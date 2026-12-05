@@ -33,7 +33,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
-pub(crate) use strategy::Strategy;
 use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -41,7 +40,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, instrument};
 
 pub(crate) mod dispatch;
-pub(crate) mod keyed;
+mod keyed;
 mod metrics;
 pub mod offsets;
 mod run;
@@ -52,6 +51,9 @@ mod util;
 #[cfg(test)]
 use dispatch::guarded_dispatch;
 use runtime::handle_messages;
+
+pub(crate) use keyed::{Runs, Singles};
+pub(crate) use strategy::Strategy;
 
 #[cfg(test)]
 mod tests;

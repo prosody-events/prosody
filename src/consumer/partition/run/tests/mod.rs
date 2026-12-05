@@ -5,10 +5,11 @@
 //! The stack is retry, the dedup filter with its fold, and the leaf adapter.
 //! The model processes each message alone, in offset order.
 
+use std::collections::VecDeque;
 use std::future::{Future, ready};
 use std::iter::{empty, once};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
@@ -16,14 +17,11 @@ use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use tokio::runtime::Builder;
 use uuid::Uuid;
 
 use super::process_run;
 use crate::codec::JsonCodec;
-use crate::consumer::DemandType;
-use crate::consumer::EventHandler;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedEvent};
 use crate::consumer::middleware::FallibleHandler;
@@ -38,35 +36,39 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
     TestError, committed_json_value, create_test_message_from,
 };
-use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Arrival, Gather, Runs, Unit};
+use crate::consumer::partition::keyed::{Arrival, Gather, Runs, Singles, Unit};
 use crate::consumer::partition::offsets::OffsetTracker;
+use crate::consumer::partition::{ShutdownPhase, Strategy};
+use crate::consumer::{DemandType, EventHandler};
 use crate::error::ErrorCategory;
-use crate::loader::MemoryLoader;
-use crate::loader::MessageLoader;
+use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
-use crate::state::StateKey;
-use crate::state::StateName;
 use crate::state::descriptor::{Registered, value_state};
-use crate::state::manager::PartitionStateManager;
-use crate::state::manager::test_manager;
+use crate::state::manager::{PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::EventSession;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
+use crate::state::{StateKey, StateName};
 use crate::timers::Trigger;
+use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
-
-mod crash;
+use shutdown::Signal;
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
 
+/// The handler stack of the harness.
+type Stack = RetryHandler<DeduplicationHandler<LeafHandler<Leaf>, MemoryDeduplicationStore>>;
+
 /// A queue entry of the test partition.
 type Event = UncommittedEvent<Adapter, Value>;
+
+/// The count of keys in a script.
+const KEYS: u8 = 3;
 
 /// The collection that counts the settled messages of a key.
 const COUNT: &str = "count";
@@ -95,6 +97,8 @@ enum Step {
     Poison,
     /// Increments the count, then commits it mid-handler.
     Commit,
+    /// Increments the count, then rolls it back mid-handler.
+    Rollback,
 }
 
 /// The messages of the partition in offset order, as (key, step), and the
@@ -106,7 +110,7 @@ struct Script {
 }
 
 /// The leaf: runs each message's step, and records what each call read and
-/// how many calls and hooks ran.
+/// how many calls and hooks ran. With a signal, call `at` sends its phase.
 #[derive(Clone)]
 struct Leaf {
     script: Arc<Script>,
@@ -114,6 +118,7 @@ struct Leaf {
     reads: Arc<Mutex<Vec<(usize, i64)>>>,
     calls: Arc<AtomicUsize>,
     hooks: Arc<AtomicUsize>,
+    signal: Option<Signal>,
 }
 
 impl Leaf {
@@ -127,6 +132,7 @@ impl Leaf {
             reads: Arc::default(),
             calls: Arc::default(),
             hooks: Arc::default(),
+            signal: None,
         }
     }
 
@@ -135,46 +141,57 @@ impl Leaf {
         context: C,
         index: usize,
     ) -> Result<(), TestError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(signal) = &self.signal
+            && signal.at == calls
+        {
+            signal.shutdown.send_replace(signal.phase);
+        }
         let attempt = self.attempts[index].fetch_add(1, Ordering::SeqCst) + 1;
-        let fail = |category| TestError(category);
         let step = self.script.messages[index].1;
         if step == Step::Poison {
             let poison = context
                 .state(Registered::new(value_state::<JsonCodec>(POISON)))
-                .map_err(|_| fail(ErrorCategory::Terminal))?;
+                .map_err(|_| TestError(ErrorCategory::Terminal))?;
             return poison
                 .set(json!(index))
                 .await
                 .map(drop)
-                .map_err(|_| fail(ErrorCategory::Terminal));
+                .map_err(|_| TestError(ErrorCategory::Terminal));
         }
 
         let count = context
             .state(Registered::new(value_state::<JsonCodec>(COUNT)))
-            .map_err(|_| fail(ErrorCategory::Terminal))?;
+            .map_err(|_| TestError(ErrorCategory::Terminal))?;
         let read = count
             .get()
             .await
-            .map_err(|_| fail(ErrorCategory::Terminal))?
+            .map_err(|_| TestError(ErrorCategory::Terminal))?
             .and_then(|value| value.as_i64())
             .unwrap_or_default();
         self.reads.lock().push((index, read));
         count
             .set(json!(read + 1))
             .await
-            .map_err(|_| fail(ErrorCategory::Terminal))?;
+            .map_err(|_| TestError(ErrorCategory::Terminal))?;
         match step {
-            Step::Permanent => Err(fail(ErrorCategory::Permanent)),
-            Step::Heals(at) if attempt < at => Err(fail(ErrorCategory::Transient)),
+            Step::Permanent => Err(TestError(ErrorCategory::Permanent)),
+            Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
             // A refused commit in a run fails the call. The run splits, and
             // the message commits alone.
             Step::Commit => count
                 .commit()
                 .await
                 .map(drop)
-                .map_err(|_| fail(ErrorCategory::Transient)),
-            Step::Count | Step::Heals(_) | Step::Poison => Ok(()),
+                .map_err(|_| TestError(ErrorCategory::Transient)),
+            // A refused rollback in a run splits it. Alone, the rollback
+            // discards the increment.
+            Step::Rollback => {
+                count.rollback().await;
+                Ok(())
+            }
+            // A count or a healed step. A poison step returned above.
+            _ => Ok(()),
         }
     }
 }
@@ -241,11 +258,12 @@ impl FallibleHandler for Leaf {
 
 impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 10 {
+        match u8::arbitrary(g) % 11 {
             0 => Self::Permanent,
             1 => Self::Heals(usize::arbitrary(g) % 2 + 2),
             2 => Self::Poison,
             3 => Self::Commit,
+            4 => Self::Rollback,
             _ => Self::Count,
         }
     }
@@ -263,7 +281,7 @@ impl Arbitrary for Script {
         let len = usize::arbitrary(g) % 16 + 1;
         Self {
             messages: (0..len)
-                .map(|_| (u8::arbitrary(g) % 3, Step::arbitrary(g)))
+                .map(|_| (u8::arbitrary(g) % KEYS, Step::arbitrary(g)))
                 .collect(),
             limit: usize::arbitrary(g) % 6 + 1,
         }
@@ -284,8 +302,8 @@ impl Arbitrary for Script {
 /// apply hooks equal the model of messages processed alone. Every call reads
 /// the count that the key's earlier messages settled, so each call of a run
 /// reads the writes of the calls before it. Stage rejections inside runs,
-/// failed calls, and refused commits split a run, and the split loses no
-/// message's writes.
+/// failed calls, and refused commits and rollbacks split a run, and the split
+/// loses no message's writes.
 #[test]
 fn prop_run_settles_as_singles() {
     fn property(script: Script) -> Result<bool> {
@@ -331,14 +349,14 @@ async fn run(script: Script) -> Result<()> {
     let script = Arc::new(script);
     let total = script.messages.len();
     let leaf = Leaf::new(script.clone());
-    let handler: RetryHandler<_> = retry(DeduplicationHandler {
+    let handler: Stack = retry(DeduplicationHandler {
         inner: LeafHandler::new(leaf.clone()),
         store: dedup.clone(),
     })?;
 
     let tracker = tracker(total);
     let (events, ids) = events(&script, &tracker).await?;
-    let mut queues: [VecDeque<Event>; 3] = Default::default();
+    let mut queues: [VecDeque<Event>; KEYS as usize] = Default::default();
     for (key, event) in events {
         queues[usize::from(key)].push_back(event);
     }
@@ -352,7 +370,7 @@ async fn run(script: Script) -> Result<()> {
         tracker.shutdown().await == Some(last),
         "an offset never committed"
     );
-    let mut counts = [0_i64; 3];
+    let mut counts = [0_i64; KEYS as usize];
     let mut settled = Vec::with_capacity(total);
     for (index, &(key, step)) in script.messages.iter().enumerate() {
         settled.push(counts[usize::from(key)]);
@@ -435,10 +453,9 @@ async fn drain<T, M>(
 {
     let mut arrival = Arrival::Free;
     while let Some(head) = queue.pop_front() {
-        let unit = if arrival == Arrival::Free {
-            Unit::One(head)
-        } else {
-            runs.gather(head, &mut queue)
+        let unit = match runs {
+            Some(runs) if arrival == Arrival::Queued => runs.gather(head, &mut queue),
+            _ => Unit::One(head),
         };
         match unit {
             Unit::One(event) => {
@@ -452,8 +469,28 @@ async fn drain<T, M>(
                 ))
                 .await;
             }
-            Unit::Run(run) => Box::pin(process_run(run, handler, services, IDENTITY)).await,
+            Unit::Run(run) => {
+                let refused = AtomicBool::new(false);
+                Box::pin(process_run(run, handler, services, IDENTITY, &refused)).await;
+            }
         }
         arrival = Arrival::Queued;
     }
 }
+
+/// `Singles` and a run limit below 2 keep the V4 layout. Runs raise it to V5.
+#[test]
+fn layout_follows_the_run_limit() {
+    assert_eq!(Strategy::<Stack>::layout(Singles), SegmentVersion::V4);
+    for limit in 0..=128 {
+        let expected = if limit > 1 {
+            SegmentVersion::V5
+        } else {
+            SegmentVersion::V4
+        };
+        assert_eq!(Strategy::<Stack>::layout(Runs::new(limit)), expected);
+    }
+}
+
+mod crash;
+mod shutdown;

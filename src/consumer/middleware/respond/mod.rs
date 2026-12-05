@@ -24,7 +24,7 @@
 //! the writes behind it. When an object of the attempt prepares, a rejected
 //! stage fails the attempt `Permanent`, so the answer carries that failure.
 use super::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
-use super::run::RunCall;
+use super::run::{RunCall, RunMessages};
 use super::{FallibleHandler, Settlement, SettlementHandler};
 use crate::batch::Flushed;
 use crate::codec::Codec;
@@ -34,7 +34,6 @@ use crate::consumer::message::ConsumerMessage;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::peer::response::headers::ResultRequest;
 use crate::peer::response::sender::{PeerMetricSource, ResponseRoute, deliver_response, stage};
-use crate::state::marker::RunList;
 use crate::subsystem::SubsystemName;
 use crate::timers::Trigger;
 use opentelemetry::Context;
@@ -296,15 +295,15 @@ where
     async fn end<C2>(
         &self,
         context: C2,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C2: EventContext<Payload = Self::Payload>,
     {
         let Responded { inner, meta } = first;
-        match self.handler.end(context, messages, list, inner).await {
+        match self.handler.end(context, run, ran, inner).await {
             Ok(inner) => Ok(Responded { inner, meta }),
             Err(inner) => Err(Responded { inner, meta }),
         }

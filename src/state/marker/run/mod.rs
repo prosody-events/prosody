@@ -1,6 +1,5 @@
 //! The dedup ids of the later messages of a run, as one durable blob.
 
-use crate::error::{ClassifyError, ErrorCategory};
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 use uuid::Uuid;
@@ -35,7 +34,7 @@ impl RunList {
     }
 
     /// The ids of the list, in offset order.
-    pub(crate) fn ids(&self) -> impl ExactSizeIterator<Item = Uuid> + Clone + '_ {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.0
             .as_chunks::<ID>()
             .0
@@ -49,10 +48,10 @@ impl RunList {
         self.0.len() / ID
     }
 
-    /// The first `count` ids and the ids after them. It copies nothing.
-    pub(crate) fn split(&self, count: usize) -> (Self, Self) {
-        let at = (ID * count).min(self.0.len());
-        (Self(self.0.slice(..at)), Self(self.0.slice(at..)))
+    /// The first `count` ids, or the whole list when it holds fewer. It
+    /// copies nothing.
+    pub(crate) fn prefix(&self, count: usize) -> Self {
+        Self(self.0.slice(..(ID * count).min(self.0.len())))
     }
 
     /// The bytes that the `run_dedup` column stores.
@@ -77,12 +76,6 @@ impl TryFrom<Bytes> for RunList {
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("a stored run list has {0} bytes, which is not a multiple of 16")]
 pub struct RunListError(usize);
-
-impl ClassifyError for RunListError {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
-    }
-}
 
 #[cfg(test)]
 mod tests;

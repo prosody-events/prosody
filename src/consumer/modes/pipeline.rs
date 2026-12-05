@@ -17,7 +17,7 @@ use crate::consumer::middleware::defer::{
 use crate::consumer::middleware::monopolization::MonopolizationMiddleware;
 use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
-use crate::consumer::partition::keyed::Runs;
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -36,6 +36,7 @@ use crate::telemetry::Telemetry;
 use crate::timers::store::TriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
 use std::sync::Arc;
+use validator::Validate;
 
 /// Everything any concrete backend needs to finish a pipeline consumer.
 struct PipelineMiddlewareStack {
@@ -258,6 +259,7 @@ where
             monopolization,
             defer,
         } = pipeline_config;
+        setup.common.scheduler.validate()?;
         let max_run_length = setup.common.scheduler.max_run_length;
         if max_run_length > 1 && monopolization.enabled {
             return Err(RunConfigurationError::Monopolization(max_run_length).into());

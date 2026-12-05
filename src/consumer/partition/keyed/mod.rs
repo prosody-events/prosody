@@ -79,14 +79,14 @@ pub(crate) enum Arrival {
 /// `G` decides the unit of work that a key takes when it becomes free with a
 /// backlog: one message under [`Singles`], or a run under [`Runs`]. A message
 /// that finds its key free is always a unit of one.
-pub struct KeyManager<M, G, F, Fut>
+pub(crate) struct KeyManager<M, G, F, Fut>
 where
     Fut: Future,
 {
     /// How a free key takes its next unit from its queue.
     gather: G,
 
-    /// Function that processes a unit and returns a future
+    /// Function that processes a unit and returns a future.
     process: F,
 
     /// Currently executing futures with their associated hash values
@@ -128,7 +128,7 @@ where
     ///
     /// The drain drops the input stream and the queued messages, which never
     /// start. So a drain holds only the resources of its in-flight tasks.
-    pub async fn process_messages<S>(
+    pub(crate) async fn process_messages<S>(
         mut self,
         messages: S,
         heartbeat: Heartbeat,
@@ -222,11 +222,11 @@ where
         if self.busy.contains(&hash_value) {
             self.enqueue_message(message, hash_value);
         } else {
-            self.process_unit(self.gather.single(message), hash_value, Arrival::Free);
+            self.process_unit(G::Unit::from(message), hash_value, Arrival::Free);
         }
     }
 
-    /// Handles the completion of message processing for a key.
+    /// Frees the key and starts its next unit, if its queue has one.
     ///
     /// Called only from the main loop while draining has not yet been
     /// signaled (biased select guarantees this).
@@ -268,7 +268,7 @@ where
             .push_back(message);
     }
 
-    /// Starts processing a unit.
+    /// Starts processing a unit: one message, or a run of one key.
     ///
     /// Called only while draining has not yet been signaled — no drain check
     /// needed.

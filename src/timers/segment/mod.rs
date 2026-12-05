@@ -4,7 +4,7 @@
 //! [`TimerManager`]: crate::timers::manager::TimerManager
 
 use crate::timers::error::TimerManagerError;
-use crate::timers::store::{Segment, SegmentVersion, StoredSegment, TriggerStore};
+use crate::timers::store::{SegmentVersion, StoredSegment, TriggerStore};
 use tracing::info;
 
 /// Retrieves or creates the store's segment, at `layout` or later.
@@ -34,32 +34,29 @@ where
             .insert_segment()
             .await
             .map_err(TimerManagerError::Store)?;
-        store.segment().clone().into()
+        store.segment().into()
     };
-    let (segment, watermark) = stored.into_parts();
-    if segment.version >= layout {
-        return Ok(StoredSegment::new(segment, watermark));
-    }
 
-    store
-        .update_segment_version(layout)
-        .await
-        .map_err(TimerManagerError::Store)?;
-    info!(
-        segment = %segment.id,
-        from = ?segment.version,
-        to = ?layout,
-        "Prosody raised the storage layout of the partition, because its consumer processes \
-         runs of messages. A release that does not know this layout cannot process the \
-         partition."
-    );
-    Ok(StoredSegment::new(
-        Segment {
-            version: layout,
-            ..segment
-        },
-        watermark,
-    ))
+    // A new segment inserts at V4 and then raises, because
+    // `Segment::for_partition` is a frozen identity constructor with several
+    // callers.
+    let (mut segment, watermark) = stored.into_parts();
+    if segment.version < layout {
+        store
+            .update_segment_version(layout)
+            .await
+            .map_err(TimerManagerError::Store)?;
+        info!(
+            segment = %segment.id,
+            from = ?segment.version,
+            to = ?layout,
+            "Prosody raised the storage layout of the partition, because its consumer processes \
+             runs of messages. A release that does not know this layout cannot process the \
+             partition."
+        );
+        segment.version = layout;
+    }
+    Ok(StoredSegment::new(segment, watermark))
 }
 
 #[cfg(test)]

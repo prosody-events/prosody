@@ -3,8 +3,8 @@
 
 use super::{Call, Log, Make, ProbeError, Steps, attempt, commit, context, subscribe};
 use crate::batch::{
-    ApplyError, AttemptError, Factory, Flushed, HoldError, Layout, OpenError, PhaseFailure,
-    batch_async, register,
+    ApplyError, AttemptError, Factory, Flushed, HoldError, HoldGate, Layout, OpenError,
+    PhaseFailure, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::{
@@ -18,19 +18,22 @@ use crate::state::session::StageVote;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::join;
+use quickcheck::QuickCheck;
 use serde_json::json;
 use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::task::yield_now;
 use uuid::Uuid;
 
 /// An object without a prepare.
-const PLAIN: Steps = Steps {
+pub(super) const PLAIN: Steps = Steps {
     prepares: false,
     prepare: None,
     flush: None,
     late: false,
+    full: false,
 };
 
 /// An object without a prepare, and an object with one.
@@ -258,6 +261,46 @@ async fn async_factory_opens_once() -> Result<()> {
     ensure!(opened, "a later access failed");
     ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
     Ok(())
+}
+
+/// The calls of a run keep half of the handler timeout for the end. The first
+/// call gets the whole timeout. A later call starts only while the calls so far and one more as
+/// long as the longest stay under half, and it gets what is left of the half.
+#[test]
+fn prop_run_budget_keeps_half_for_the_end() {
+    fn property(timeout: u16, calls: Vec<u16>) -> Result<bool> {
+        let timeout = Duration::from_millis(u64::from(timeout) + 1);
+        let half = timeout / 2;
+        let gate = HoldGate::default();
+        let run = gate.run();
+        run.open_run();
+
+        let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for (index, call) in calls.into_iter().enumerate() {
+            let admits = index == 0 || spent + longest < half;
+            ensure!(run.admits_call() == admits, "call {index}: admits differs");
+            if !admits {
+                break;
+            }
+            let allowance = run.call_allowance(timeout);
+            let expected = if index == 0 {
+                timeout
+            } else {
+                half.saturating_sub(spent)
+            };
+            ensure!(
+                allowance == expected && allowance > Duration::ZERO,
+                "call {index}: allowance {allowance:?}, model {expected:?}"
+            );
+            let elapsed = Duration::from_millis(u64::from(call)).min(allowance);
+            run.record_call(elapsed);
+            spent += elapsed;
+            longest = longest.max(elapsed);
+        }
+        ensure!(run.end_allowance(timeout) == timeout.saturating_sub(spent));
+        Ok(true)
+    }
+    QuickCheck::new().quickcheck(property as fn(u16, Vec<u16>) -> Result<bool>);
 }
 
 /// The handler's output of an attempt that succeeded.

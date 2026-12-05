@@ -4,15 +4,14 @@ use std::future::Future;
 
 use super::{SchedulerError, SchedulerHandler};
 use crate::TopicPartitionKey;
+use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::OnCall;
-use crate::consumer::middleware::run::RunCall;
-use crate::consumer::{DemandType, Keyed};
-use crate::state::marker::RunList;
+use crate::consumer::middleware::run::{RunCall, RunMessages};
 
-/// Each call of a run takes a permit, and so does its end, because the end
-/// runs the run's phases.
+/// Each call of a run takes a permit. The end takes its own permit, because
+/// it runs the run's phases, and a permit failure fails the end.
 impl<T> RunCall for SchedulerHandler<T>
 where
     T: RunCall,
@@ -32,21 +31,17 @@ where
     async fn end<C>(
         &self,
         context: C,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let key = messages.first().map(|message| message.key().clone());
-        let key = key.map(|key| TopicPartitionKey::new(self.topic, self.partition, key));
-        let _permit = match key {
-            Some(key) => Some(self.dispatcher.get_permit(key, DemandType::Normal).await?),
-            None => None,
-        };
+        let key = TopicPartitionKey::new(self.topic, self.partition, run.key().clone());
+        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
         self.handler
-            .end(context, messages, list, first)
+            .end(context, run, ran, first)
             .await
             .map_err(SchedulerError::Handler)
     }

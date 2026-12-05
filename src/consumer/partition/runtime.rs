@@ -160,8 +160,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
     handler.shutdown().await;
 }
 
-/// Core partition loop, generic over `S: TriggerStore`, the keyed-state
-/// manager `M`, and `P` (payload type).
+/// Core partition loop.
 async fn run_partition<T, D, S, M, P, Q>(
     trigger_store: S,
     state_manager: M,
@@ -213,7 +212,7 @@ async fn run_partition<T, D, S, M, P, Q>(
                 telemetry: telemetry_sender
                     .partition_sender(partition_info.topic, partition_info.partition),
                 source: group_id.clone(),
-                layout: Strategy::<T>::layout(strategy),
+                layout: strategy.layout(),
             };
             TimerManager::new(
                 config,

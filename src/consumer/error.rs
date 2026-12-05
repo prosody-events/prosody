@@ -111,7 +111,7 @@ pub enum RunConfigurationError {
     /// because the detection counts handler time for each call.
     #[error(
         "max_run_length is {0}, which needs monopolization detection off: set \
-         PROSODY_MONOPOLIZATION_ENABLED to false, or set max_run_length to 1"
+         PROSODY_MONOPOLIZATION_ENABLED to false, or set PROSODY_MAX_RUN_LENGTH to 1"
     )]
     Monopolization(usize),
 }

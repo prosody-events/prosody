@@ -36,8 +36,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::consumer::decode::ResultRequestReader;
-use crate::consumer::partition::Strategy;
-use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
+use crate::consumer::partition::{PartitionConfiguration, PartitionManager, Strategy};
 use crate::consumer::source::Reader;
 use crate::consumer::statistics::KafkaMetrics;
 use crate::consumer::{

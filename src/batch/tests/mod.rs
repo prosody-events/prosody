@@ -8,6 +8,7 @@ mod hold;
 mod lanes;
 mod phases;
 mod producer;
+mod runs;
 mod signal;
 mod timers;
 
@@ -20,7 +21,6 @@ use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
@@ -73,6 +73,8 @@ struct Steps {
     flush: Option<ErrorCategory>,
     /// Whether each step returns only after the cancel signal fired.
     late: bool,
+    /// The answer of `should_flush`.
+    full: bool,
 }
 
 /// A batch object that logs each call and returns its scripted results.
@@ -144,6 +146,10 @@ impl Log {
 impl Batch for Probe {
     type Error = ProbeError;
 
+    fn should_flush(&self) -> bool {
+        self.steps.full
+    }
+
     async fn flush(&mut self, signal: Signal<'_>) -> Result<(), ProbeError> {
         self.log.push(self.id, Call::Flush);
         step(self.steps.late.then_some(signal), self.steps.flush).await
@@ -204,6 +210,7 @@ impl Arbitrary for Steps {
             prepare: outcome(g),
             flush: outcome(g),
             late: false,
+            full: bool::arbitrary(g),
         }
     }
 }
@@ -257,16 +264,7 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(Holding<C, O>) -> F,
 {
-    run(
-        tables,
-        outbox,
-        Duration::ZERO,
-        false,
-        context,
-        RunList::default(),
-        call,
-    )
-    .await
+    run(tables, outbox, Duration::ZERO, false, context, call).await
 }
 
 /// The flush step of a mid-handler commit, under the session gate.

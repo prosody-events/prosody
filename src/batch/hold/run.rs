@@ -14,10 +14,14 @@ use crate::state::session::sealed::StateLifecycle;
 use std::time::Duration;
 
 /// The state of the session's run.
+///
+/// The calls of a run leave at least half of the handler timeout to the end:
+/// a call after the first starts only while the calls so far and one more as
+/// long as the longest stay under half the budget.
 #[derive(Default)]
 pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
-    pub(super) refused: bool,
+    refused: bool,
     /// Whether a batch object asked to flush.
     flush: bool,
     /// The handler timeout, which the first call sets.
@@ -38,26 +42,16 @@ impl RunGate<'_> {
         self.0.state.lock().run = Some(RunState::default());
     }
 
-    /// Marks a refused `rollback()`. Returns whether the session is in a run.
+    /// Marks a refused `commit()` or `rollback()`. Returns whether the
+    /// session is in a run.
     pub(crate) fn refuse_in_run(self) -> bool {
-        self.0
-            .state
-            .lock()
-            .run
-            .as_mut()
-            .map(|run| run.refused = true)
-            .is_some()
+        self.with_run(|run| run.refused = true).is_some()
     }
 
     /// Whether a call of the run asked for a mid-handler `commit()` or
     /// `rollback()`.
     pub(crate) fn run_refused(self) -> bool {
-        self.0
-            .state
-            .lock()
-            .run
-            .as_ref()
-            .is_some_and(|run| run.refused)
+        self.with_run(|run| run.refused).unwrap_or(false)
     }
 
     /// Locks the used slots of the open attempt with `lock`.
@@ -73,61 +67,53 @@ impl RunGate<'_> {
 
     /// Marks that a batch object of the run asked to flush.
     pub(in crate::batch) fn ask_flush(self) {
-        if let Some(run) = &mut self.0.state.lock().run {
-            run.flush = true;
-        }
+        self.with_run(|run| run.flush = true);
     }
 
     /// Whether a batch object of the run asked to flush.
     pub(crate) fn flush_due(self) -> bool {
-        self.0
-            .state
-            .lock()
-            .run
-            .as_ref()
-            .is_some_and(|run| run.flush)
+        self.with_run(|run| run.flush).unwrap_or(false)
     }
 
     /// The time that the next call of the run may take. The first call sets
     /// the run's budget to `timeout` and gets all of it. A later call gets
     /// what is left of half the budget.
     pub(crate) fn call_allowance(self, timeout: Duration) -> Duration {
-        let mut state = self.0.state.lock();
-        let Some(run) = &mut state.run else {
-            return timeout;
-        };
-        match run.budget {
+        self.with_run(|run| match run.budget {
             None => *run.budget.insert(timeout),
             Some(budget) => (budget / 2).saturating_sub(run.spent),
-        }
+        })
+        .unwrap_or(timeout)
     }
 
     /// The time that the end of the run may take: what is left of the
     /// budget.
     pub(crate) fn end_allowance(self, timeout: Duration) -> Duration {
-        let state = self.0.state.lock();
-        state.run.as_ref().map_or(timeout, |run| {
-            run.budget.unwrap_or(timeout).saturating_sub(run.spent)
-        })
+        self.with_run(|run| run.budget.unwrap_or(timeout).saturating_sub(run.spent))
+            .unwrap_or(timeout)
     }
 
     /// Adds the time of one call of the run.
     pub(crate) fn record_call(self, elapsed: Duration) {
-        if let Some(run) = &mut self.0.state.lock().run {
+        self.with_run(|run| {
             run.spent += elapsed;
             run.longest = run.longest.max(elapsed);
-        }
+        });
     }
 
-    /// Whether the run admits another call: the calls so far and one more as
-    /// long as the longest stay under half the budget. So the calls leave at
-    /// least half the budget to the end.
+    /// Whether the run admits another call, per [`RunState`].
     pub(crate) fn admits_call(self) -> bool {
-        let state = self.0.state.lock();
-        state.run.as_ref().is_none_or(|run| {
+        self.with_run(|run| {
             run.budget
                 .is_none_or(|budget| run.spent + run.longest < budget / 2)
         })
+        .unwrap_or(true)
+    }
+
+    /// Calls `f` on the session's run under the gate mutex. A session outside
+    /// a run gets `None`.
+    fn with_run<R>(self, f: impl FnOnce(&mut RunState) -> R) -> Option<R> {
+        self.0.state.lock().run.as_mut().map(f)
     }
 }
 
@@ -137,6 +123,8 @@ pub(crate) fn with_gate<C: EventContext, R>(
     context: &C,
     read: impl FnOnce(RunGate<'_>) -> R,
 ) -> Option<R> {
-    let session = context.state(Registered::new(LifecycleAccess)).ok()?;
+    let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
+        return None;
+    };
     Some(read(session.holds().run_gate()))
 }

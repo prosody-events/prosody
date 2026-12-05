@@ -8,7 +8,7 @@ use crate::consumer::error::ConsumerError;
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::log::LogMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
-use crate::consumer::partition::keyed::Runs;
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{build_common_middleware, build_typed_state};
 use crate::consumer::{Managers, ProsodyConsumer};

@@ -403,9 +403,8 @@ fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
     }
 }
 
-/// Retains each dedup id and timer attempt once for this admission. The ids
-/// of a run's later messages follow the head id, so admission records every
-/// message that the run committed.
+/// Retains each dedup id and timer attempt once for this admission. Run ids
+/// follow the head id.
 fn retain_sources(
     sources: &mut SmallVec<[EventRef; 32]>,
     event: EventRef,

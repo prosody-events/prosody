@@ -134,7 +134,8 @@ impl ClassifyError for StateAccessError {
             // never succeed.
             | Self::SessionClosed => ErrorCategory::Permanent,
             // Aligned with the cancellation middleware: a terminated
-            // context is a transient condition (retry decides).
+            // context is a transient condition (retry decides). A refused
+            // commit in a run splits the run, and each message retries alone.
             Self::Terminated | Self::CommitInRun => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
             Self::Apply(error) => error.classify_error(),

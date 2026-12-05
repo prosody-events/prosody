@@ -1,7 +1,6 @@
 //! The wire format of a run list, and its decode.
 
 use super::{RunList, RunListError};
-use crate::error::{ClassifyError, ErrorCategory};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
@@ -28,11 +27,12 @@ fn frozen_run_list_bytes() -> Result<()> {
     Ok(())
 }
 
-/// A list decodes to its ids in order, and its prefix split keeps the order.
-/// A stored blob whose length is not a multiple of 16 fails `Permanent`.
+/// A list decodes to its ids in order, and its prefix keeps the order. A
+/// prefix longer than the list is the whole list. A stored blob decodes only
+/// when its length is a multiple of 16.
 #[test]
 fn prop_run_list_decodes() {
-    fn property(ids: Vec<u128>, split: usize, junk: Vec<u8>) -> Result<bool> {
+    fn property(ids: Vec<u128>, count: usize, junk: Vec<u8>) -> Result<bool> {
         let ids: Vec<Uuid> = ids.into_iter().map(Uuid::from_u128).collect();
         let list = RunList::new(ids.iter().copied());
         let decoded = RunList::try_from(Bytes::copy_from_slice(list.as_bytes()))?;
@@ -42,19 +42,22 @@ fn prop_run_list_decodes() {
         );
         ensure!(decoded.len() == ids.len());
 
-        let count = split % (ids.len() + 1);
-        let (head, tail) = list.split(count);
-        ensure!(head.ids().eq(ids[..count].iter().copied()));
-        ensure!(tail.ids().eq(ids[count..].iter().copied()));
+        let count = count % (ids.len() + 3);
+        let kept = count.min(ids.len());
+        ensure!(
+            list.prefix(count).ids().eq(ids[..kept].iter().copied()),
+            "the prefix of {count} ids differs"
+        );
 
         let length = junk.len();
-        if !length.is_multiple_of(16) {
-            let error = RunList::try_from(Bytes::from(junk));
+        let decoded = RunList::try_from(Bytes::from(junk));
+        if length.is_multiple_of(16) {
+            ensure!(decoded.is_ok(), "a blob of {length} bytes failed to decode");
+        } else {
             ensure!(
-                error == Err(RunListError(length)),
+                decoded == Err(RunListError(length)),
                 "a blob of {length} bytes decoded"
             );
-            ensure!(RunListError(length).classify_error() == ErrorCategory::Permanent);
         }
         Ok(true)
     }

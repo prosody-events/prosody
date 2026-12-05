@@ -247,16 +247,6 @@ impl<P: Send + 'static> ProcessScope for UncommittedMessage<P> {
     }
 }
 
-/// A run takes the scope of each message on a clone, because its sources
-/// stay with the run settle.
-impl<P: Send + 'static> ProcessScope for ConsumerMessage<P> {
-    type Guard = MessageProcessGuard;
-
-    fn process_scope(&self) -> Self::Guard {
-        MessageProcessGuard(self.processing_state.clone())
-    }
-}
-
 /// A lightweight, clonable Kafka message without offset tracking.
 ///
 /// Internally wraps its data in an `Arc<ConsumerMessageValue<P>>` with shared
@@ -427,6 +417,11 @@ impl<P> ConsumerMessage<P> {
         state
             .as_deref()
             .map_or_else(Span::none, |state| state.span.clone())
+    }
+
+    /// Releases the message's span and buffer permit.
+    pub(crate) fn release(&self) {
+        self.processing_state.store(None);
     }
 
     /// Convert into `UncommittedMessage` by attaching offset-tracking state.

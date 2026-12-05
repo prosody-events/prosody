@@ -203,21 +203,15 @@ impl CellStore for CassandraStore {
             )
         }));
         extend_gap_units(&mut units, &self.queries, pk, clears);
-        let evidence = BatchUnit::new(
-            (payload.as_ref().len() + marker.run().as_bytes().len()) as u64
-                + PER_STATEMENT_OVERHEAD,
-            smallvec![CellBatchRow {
-                statement: &self.queries.cells.committed_write,
-                row: RowShape::MarkerWrite(MarkerWriteRow {
-                    ttl: bind_ttl(Some(marker.evidence_ttl())),
-                    payload: payload.as_ref(),
-                    encoding: payload.encoding(),
-                    event: marker.event(),
-                    run: marker.run(),
-                    addr: CellAddr::marker(pk, MarkerRow::Committed),
-                }),
-            }],
-        );
+        let evidence = MarkerWriteRow {
+            ttl: bind_ttl(Some(marker.evidence_ttl())),
+            payload: payload.as_ref(),
+            encoding: payload.encoding(),
+            event: marker.event(),
+            run: marker.run(),
+            addr: CellAddr::marker(pk, MarkerRow::Committed),
+        }
+        .unit(&self.queries.cells.marker_write);
         self.issue_markers(Some(evidence), units, marker_delete_unit(pk, &self.queries))
             .await?;
         Ok(())

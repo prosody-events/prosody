@@ -26,12 +26,21 @@ use tokio::select;
 /// the attempt, also a dropped future or a panic, its drop closes the hold
 /// gate, empties each used slot, and returns the row.
 pub(super) struct Lease<'a, T: Tables> {
-    pub(super) gate: &'a HoldGate,
-    pub(super) tables: &'a T,
-    pub(super) armed: Option<Armed>,
+    gate: &'a HoldGate,
+    tables: &'a T,
+    armed: Option<Armed>,
 }
 
-impl<T: Tables> Lease<'_, T> {
+impl<'a, T: Tables> Lease<'a, T> {
+    /// The lease of an attempt on `gate`, before it closes.
+    pub(super) fn new(gate: &'a HoldGate, tables: &'a T) -> Self {
+        Self {
+            gate,
+            tables,
+            armed: None,
+        }
+    }
+
     /// Closes the hold gate, locks the used slots for the phases, and takes
     /// the work that no serve moved out.
     pub(super) fn close(&mut self) -> (T::Held, Option<&'static str>, Owed) {
@@ -85,16 +94,13 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
 /// `floor` of time outside lane waits, and their signal never fires before
-/// the attempt's cancel. `join` is whether its objects may join lanes, and
-/// `list` holds the dedup ids of a run's later messages, which the stage
-/// records.
+/// the attempt's cancel. `join` is whether its objects may join lanes.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     floor: Duration,
     join: bool,
     context: C,
-    list: RunList,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -114,34 +120,58 @@ where
             .map_err(AttemptError::Handler);
     };
     let holds = session.holds();
-    // A run's end finds the gate that its first call armed still open.
-    if !holds.is_open() {
-        let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
-        holds.arm(claim.await);
-    }
-    let mut lease = Lease {
-        gate: holds.gate(),
-        tables,
-        armed: None,
-    };
+    let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
+    holds.arm(claim.await);
+    let mut lease = Lease::new(holds.gate(), tables);
     let (result, failed) = serve(&lease, &context, outbox, pin!(call(holding))).await;
-    let (mut held, lent, owed) = lease.close();
 
-    let output = match result {
-        Ok(output) => output,
-        Err(error) => {
-            T::abort(held, lease.gate).await;
-            return Err(AttemptError::Handler(error));
+    let error = match (result, failed) {
+        (Ok(output), None) => {
+            return finish(
+                lease,
+                output,
+                join,
+                &context,
+                outbox,
+                floor,
+                RunList::default(),
+            )
+            .await;
         }
+        (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
+        (Err(error), _) => AttemptError::Handler(error),
     };
-    if let Some(failure) = failed.or_else(|| lent.map(|batch| PhaseFailure::Lent { batch })) {
-        T::abort(held, lease.gate).await;
-        return Err(AttemptError::Phase { output, failure });
-    }
+    let (held, _lent, _owed) = lease.close();
+    T::abort(held, lease.gate).await;
+    Err(error)
+}
 
-    let share = lease.gate.share(join);
-    let stage = || end_attempt(&context, list);
-    match apply::<T, _, _, _, _>(&mut held, owed, share, &context, outbox, floor, stage).await {
+/// Ends an attempt whose calls returned `output`: closes the gate, runs both
+/// phases, and stages keyed state with `list`. A guard that is still alive
+/// fails the attempt. A failed end aborts each object.
+pub(super) async fn finish<T, O, C, Out, E>(
+    mut lease: Lease<'_, T>,
+    output: Out,
+    join: bool,
+    context: &C,
+    outbox: &O,
+    floor: Duration,
+    list: RunList,
+) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
+where
+    T: Tables,
+    O: Outbox<C::Payload>,
+    C: EventContext,
+{
+    let (mut held, lent, owed) = lease.close();
+    let failure = if let Some(batch) = lent {
+        Some(PhaseFailure::Lent { batch })
+    } else {
+        let share = lease.gate.share(join);
+        let stage = || end_attempt(context, list);
+        apply::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
+    };
+    match failure {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {
             T::abort(held, lease.gate).await;

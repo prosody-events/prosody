@@ -52,8 +52,7 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
     /// Persists this store's segment configuration.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Writes the version of this store's stored segment: the commit point
-    /// of a version change.
+    /// Backs [`TriggerStore::update_segment_version`](super::TriggerStore::update_segment_version).
     fn update_segment_version(
         &self,
         version: SegmentVersion,

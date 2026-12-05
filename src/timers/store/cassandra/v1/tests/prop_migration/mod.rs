@@ -102,7 +102,8 @@ impl Arbitrary for MigrationTestInput {
             let time = CompactDateTime::arbitrary(g);
 
             // Generate random timer type, drawing from every persisted variant
-            // (V2/V3 preserve it; V1 collapses to Application in the model).
+            // (every version after V1 keeps it; V1 collapses to Application in
+            // the model).
             let timer_type =
                 TimerType::VARIANTS[usize::from(u8::arbitrary(g)) % TimerType::VARIANTS.len()];
 
@@ -178,10 +179,11 @@ impl MigrationModel {
             // Apply timer type transformation based on initial version
             let timer_type = match input.initial_version {
                 SegmentVersion::V1 => TimerType::Application, // V1 has no timer_type
+                // Every version after V1 keeps `timer_type`.
                 SegmentVersion::V2
                 | SegmentVersion::V3
                 | SegmentVersion::V4
-                | SegmentVersion::V5 => trigger_data.timer_type, // V2/V3 preserve timer_type
+                | SegmentVersion::V5 => trigger_data.timer_type,
             };
 
             triggers.insert((trigger_data.key.clone(), trigger_data.time, timer_type));

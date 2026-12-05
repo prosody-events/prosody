@@ -1,11 +1,12 @@
 use std::future::Future;
 
+use super::engine::Failure;
 use super::{
     ConsumerMessage, DemandType, EventContext, EventHandler, Keyed, Layer, Resolution,
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::consumer::middleware::run::{Ran, RunEnd, RunHandler, RunMessages, abandons};
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -59,20 +60,33 @@ async fn finish<T, C, G>(
 }
 
 /// A run is one attempt. A failed run splits, and each message then gets its
-/// own retries alone.
+/// own retries alone. A run that a terminal error abandons logs that error,
+/// as a single message does.
 impl<T> RunHandler for RetryHandler<T>
 where
     T: RunHandler,
 {
-    fn on_run<C>(
+    async fn on_run<C>(
         &self,
         context: C,
         run: &RunMessages<Self::Payload>,
-    ) -> impl Future<Output = Ran<Self::Output, Self::Error>> + Send
+    ) -> Ran<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.handler.on_run(context, run)
+        let ran = self.handler.on_run(context.clone(), run).await;
+        if ran.end == RunEnd::Abandoned
+            && !context.is_shutdown()
+            && let Some((message, Err(error))) = run
+                .messages()
+                .iter()
+                .zip(&ran.calls)
+                .find(|(_, call)| abandons(call))
+        {
+            let failure = Failure::abort(error, &self.aborts.message);
+            self.log_message(message.key(), message.offset(), &failure);
+        }
+        ran
     }
 }
 

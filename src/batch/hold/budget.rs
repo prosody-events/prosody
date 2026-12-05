@@ -1,5 +1,5 @@
 //! Lane time, and the time budgets that do not count it: the handler
-//! timeout, the phase floor, and the clock of a run.
+//! timeout and the phase floor.
 
 use super::LaneWait;
 use crate::consumer::event_context::EventContext;

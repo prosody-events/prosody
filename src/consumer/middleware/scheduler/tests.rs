@@ -1,8 +1,11 @@
 //! Scheduler settlement classification: the admission split between
 //! delegated inner results and the pre-inner permit rejection.
 
+use color_eyre::eyre::{Result, ensure};
+use validator::Validate;
+
 use super::dispatch::DispatchError;
-use super::{SchedulerError, SchedulerHandler};
+use super::{SchedulerConfiguration, SchedulerError, SchedulerHandler};
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, ScriptedHandler, TestError,
 };
@@ -46,4 +49,19 @@ fn settlement_classification_table() {
     let inner_err: Result<(), TableErr> =
         Err(SchedulerError::Handler(TestError(ErrorCategory::Permanent)));
     assert_eq!(Probe::settlement(inner_err.as_ref()), Settlement::Bypassed);
+}
+
+/// The run limit accepts 1 to 128 and rejects every other value.
+#[test]
+fn max_run_length_accepts_1_to_128() -> Result<()> {
+    for limit in 0..=256 {
+        let config = SchedulerConfiguration::builder()
+            .max_run_length(limit)
+            .build()?;
+        ensure!(
+            config.validate().is_ok() == (1..=128).contains(&limit),
+            "the validator gave the wrong answer for {limit}"
+        );
+    }
+    Ok(())
 }

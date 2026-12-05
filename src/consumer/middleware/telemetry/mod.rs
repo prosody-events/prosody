@@ -57,12 +57,11 @@ use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::RunCall;
+use crate::consumer::middleware::run::{RunCall, RunMessages};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
 use crate::error::ClassifyError;
-use crate::state::marker::RunList;
 use crate::telemetry::event::TimerEventType;
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
@@ -220,21 +219,19 @@ where
     async fn end<C>(
         &self,
         context: C,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let demand_type = DemandType::Normal;
-        let key = messages.first().map(|message| message.key().clone());
+        let key = run.key().clone();
         let lane = lane_time(&context);
-        if let Some(key) = &key {
-            self.sender.handler_invoked(key.clone(), demand_type);
-        }
-        let result = self.handler.end(context, messages, list, first).await;
-        for message in messages {
+        self.sender.handler_invoked(key.clone(), demand_type);
+        let result = self.handler.end(context, run, ran, first).await;
+        for message in &run.messages()[..ran] {
             let (key, offset) = (message.key().clone(), message.offset());
             match &result {
                 Ok(_) => {
@@ -251,11 +248,9 @@ where
                 ),
             }
         }
-        if let Some(key) = key {
-            match &result {
-                Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
-                Err(_) => self.sender.handler_failed(key, demand_type, lane()),
-            }
+        match &result {
+            Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
+            Err(_) => self.sender.handler_failed(key, demand_type, lane()),
         }
         result
     }

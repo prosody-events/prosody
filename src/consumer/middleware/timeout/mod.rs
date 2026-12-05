@@ -44,16 +44,15 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::{budget, with_gate};
+use crate::batch::{budget, lane_time, with_gate};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::RunCall;
+use crate::consumer::middleware::run::{RunCall, RunMessages};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
-use crate::state::marker::RunList;
 use crate::timers::Trigger;
 use crate::util::from_option_duration_env;
 use crate::{Partition, Topic};
@@ -289,10 +288,8 @@ where
     }
 }
 
-/// The handler timeout is the budget of a whole run. Call 1 may take all of
-/// it. A later call may take what is left of half of it, and the end takes
-/// what is left. The fold admits a call only while the calls so far and one
-/// more as long as the longest stay under half the budget.
+/// The handler timeout is the budget of a whole run. See
+/// [`RunGate::admits_call`](crate::batch::RunGate::admits_call) for the rule.
 impl<T> RunCall for TimeoutHandler<T>
 where
     T: RunCall,
@@ -307,18 +304,21 @@ where
     {
         let allowance =
             with_gate(&context, |gate| gate.call_allowance(self.timeout)).unwrap_or(self.timeout);
+        let lane = lane_time(&context);
         let start = Instant::now();
         let call = self.handler.call(context.clone(), message);
         let result = run_with_timeout(allowance, context.clone(), call, "message").await;
-        with_gate(&context, |gate| gate.record_call(start.elapsed()));
+        with_gate(&context, |gate| {
+            gate.record_call(start.elapsed().saturating_sub(lane()));
+        });
         result
     }
 
     async fn end<C>(
         &self,
         context: C,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
@@ -326,7 +326,7 @@ where
     {
         let allowance =
             with_gate(&context, |gate| gate.end_allowance(self.timeout)).unwrap_or(self.timeout);
-        let end = self.handler.end(context.clone(), messages, list, first);
+        let end = self.handler.end(context.clone(), run, ran, first);
         run_with_timeout(allowance, context, end, "run").await
     }
 

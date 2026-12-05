@@ -1,21 +1,28 @@
 use super::*;
+use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::run::{Ran, RunEnd, RunHandler, RunIds, RunMessages};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingTimer, ScriptedHandler, ScriptedHook, TestError,
     create_test_message, create_test_trigger,
 };
+use crate::consumer::partition::ShutdownPhase;
 use crate::error::ErrorCategory;
+use crate::state::marker::RunList;
 use crate::test_util::{CapturedEvents, capture_events};
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, bail};
 use quickcheck::{QuickCheck, TestResult};
+use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::runtime::Builder;
+use tokio::sync::watch;
 use tokio::time::{sleep as tokio_sleep, timeout};
 use tracing::{Level, Span};
+use uuid::Uuid;
 
 use dispatch_signals::create_offset_tracker;
 
@@ -238,6 +245,56 @@ async fn terminal_abort_alerts_once_per_partition() -> Result<()> {
         assert_eq!(events.count(TERMINAL_ABORT), 0, "{level}");
     }
     assert_eq!(handler.call_count(), 14);
+    Ok(())
+}
+
+/// Every run of the scripted handler fails its first call `Terminal`, so the
+/// run ends abandoned.
+impl RunHandler for ScriptedHandler {
+    fn on_run<C>(
+        &self,
+        _context: C,
+        _run: &RunMessages<serde_json::Value>,
+    ) -> impl Future<Output = Ran<(), TestError>> + Send
+    where
+        C: EventContext<Payload = serde_json::Value>,
+    {
+        ready(Ran {
+            calls: vec![Err(TestError(ErrorCategory::Terminal))],
+            end: RunEnd::Abandoned,
+        })
+    }
+}
+
+/// A run that a `Terminal` call abandons alerts as a message abort does. The
+/// partition's first abandon alerts, and a later abandon logs at warn. A
+/// shutdown abandon does not log.
+#[tokio::test]
+async fn abandoned_run_alerts_once_per_partition() -> Result<()> {
+    let message = create_test_message()?;
+    let (_phase, shutdown) = watch::channel(ShutdownPhase::default());
+    let ids = RunIds::new(Uuid::nil(), RunList::default());
+    let run = RunMessages::new(message.key().clone(), vec![message], ids, shutdown);
+    for (level, aborts) in [(Level::ERROR, 1), (Level::WARN, 2)] {
+        for shutdown in [false, true] {
+            let retry = create_retry_handler(ScriptedHandler::success(), 10);
+            let (events, _guard) = capture_events(level);
+            for _ in 0..2_u8 {
+                let context = MockEventContext::new();
+                if shutdown {
+                    context.request_shutdown();
+                }
+                let ran = retry.on_run(context, &run).await;
+                assert_eq!(ran.end, RunEnd::Abandoned);
+            }
+            let expected = if shutdown { 0 } else { aborts };
+            assert_eq!(
+                events.count(TERMINAL_ABORT),
+                expected,
+                "{level}, shutdown {shutdown}"
+            );
+        }
+    }
     Ok(())
 }
 

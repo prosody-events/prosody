@@ -32,19 +32,18 @@
 //! ```
 
 use std::fmt::{self, Debug, Formatter};
-use std::future::{Future, ready};
+use std::future::Future;
 use std::time::Duration;
 
 use crate::batch::{
-    AttemptError, Flushed, Holding, Outbox, Tables, abort, call, clear, run, shares,
+    AttemptError, Flushed, Holding, Outbox, Tables, abort, call, clear, end, run, shares,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
-use crate::state::marker::RunList;
 use crate::timers::Trigger;
 
-use super::run::RunCall;
+use super::run::{RunCall, RunMessages};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The chain terminator that [`into_provider`] mints around the user's
@@ -137,7 +136,6 @@ where
             self.floor,
             shares(demand_type, message.response_requested()),
             context,
-            RunList::default(),
             |context| self.handler.on_message(context, message, demand_type),
         )
         .await
@@ -158,7 +156,6 @@ where
             self.floor,
             shares(demand_type, message.response_requested()),
             context,
-            RunList::default(),
             |context| self.handler.on_excise(context, message, demand_type),
         )
         .await
@@ -179,7 +176,6 @@ where
             self.floor,
             shares(demand_type, false),
             context,
-            RunList::default(),
             |context| self.handler.on_timer(context, trigger, demand_type),
         )
         .await
@@ -224,8 +220,8 @@ where
 }
 
 /// The leaf holds each call's work, and applies all of it once at the end of
-/// the run. The run's objects ride on call 1's output, so `post_flush` runs
-/// before the first `after_commit` of the run.
+/// the run. The end returns the run's objects, so `post_flush` runs before
+/// the first `after_commit` of the run.
 impl<H, T, O> RunCall for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
@@ -250,22 +246,22 @@ where
     async fn end<C>(
         &self,
         context: C,
-        _messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let (output, _objects) = first.into_parts();
-        run(
+        let list = run.ids().list(ran);
+        end(
             &self.tables,
             &self.outbox,
             self.floor,
-            false,
             context,
             list,
-            |_| ready(Ok(output)),
+            output,
         )
         .await
     }

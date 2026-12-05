@@ -54,15 +54,13 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
-use crate::consumer::middleware::run::RunCall;
+use crate::consumer::middleware::run::{RunCall, RunMessages};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
-use crate::state::marker::RunList;
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
-use std::future::Future;
 
 /// Middleware that checks cancellation state before invoking the handler.
 #[derive(Clone, Copy, Debug, Default)]
@@ -260,6 +258,8 @@ where
 }
 
 /// A run checks the cancel flags before each call, as a single event does.
+/// The end does not check the flags, because it finishes the work of the
+/// calls that ran.
 impl<T> RunCall for CancellationHandler<T>
 where
     T: RunCall,
@@ -279,15 +279,15 @@ where
     async fn end<C>(
         &self,
         context: C,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         self.handler
-            .end(context.clone(), messages, list, first)
+            .end(context.clone(), run, ran, first)
             .await
             .map_err(|error| wrap(&context, error))
     }

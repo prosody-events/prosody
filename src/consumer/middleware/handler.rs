@@ -379,9 +379,9 @@ pub trait FallibleHandler: Send + Sync + 'static {
 
 /// Selects a record-dispatch method of a [`FallibleHandler`].
 ///
-/// [`OnMessage`] selects `on_message` and [`OnExcise`] selects `on_excise`.
-/// A pass-through middleware writes one `handle::<H, _>` body for both
-/// record types instead of two duplicated arms.
+/// [`OnMessage`] selects `on_message`, [`OnExcise`] selects `on_excise`, and
+/// [`OnCall`] selects [`RunCall::call`]. A pass-through middleware writes one
+/// `handle::<H, _>` body for each of them instead of duplicated arms.
 ///
 /// Ruling: the folded helpers add one monomorphized future layer per
 /// middleware. The layer allocates nothing and costs a few poll matches;
@@ -444,7 +444,8 @@ where
     }
 }
 
-/// Selects [`RunCall::call`]: one call of a run, below the dedup filter.
+/// Selects [`RunCall::call`]: one call of a run, below the dedup filter. A
+/// run call always has `Normal` demand.
 pub(crate) struct OnCall;
 
 impl<H> HandlerMethod<H> for OnCall

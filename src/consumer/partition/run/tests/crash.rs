@@ -8,10 +8,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
-use parking_lot::Mutex;
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
@@ -33,7 +33,7 @@ use crate::consumer::partition::run::process_run;
 use crate::loader::MemoryLoader;
 use crate::state::StateKey;
 use crate::state::descriptor::value_state;
-use crate::state::manager::{PartitionStateManager, test_manager};
+use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::timers::test_support::setup_timer_manager;
@@ -42,7 +42,7 @@ use crate::timers::test_support::setup_timer_manager;
 #[derive(Clone)]
 struct Stalled {
     inner: MemoryDeduplicationStore,
-    blocked: Arc<Mutex<HashSet<Uuid>>>,
+    blocked: Arc<HashSet<Uuid>>,
 }
 
 impl DeduplicationStore for Stalled {
@@ -53,7 +53,7 @@ impl DeduplicationStore for Stalled {
     }
 
     async fn insert(&self, id: Uuid) -> Result<(), Self::Error> {
-        if self.blocked.lock().contains(&id) {
+        if self.blocked.contains(&id) {
             pending::<()>().await;
         }
         self.inner.insert(id).await
@@ -61,8 +61,8 @@ impl DeduplicationStore for Stalled {
 }
 
 /// Every id of a run whose records stopped after `recorded` ids ends in the
-/// dedup store after the next owner's admission, and a second admission
-/// changes nothing.
+/// dedup store after the next owner's admission. A second admission changes
+/// nothing.
 #[test]
 fn prop_crashed_run_records_every_id() {
     fn property(length: u8, recorded: u8) -> Result<bool> {
@@ -85,9 +85,16 @@ async fn crash(length: usize, recorded: usize) -> Result<()> {
     registry.register(&value_state::<JsonCodec>(COUNT), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let segment = Uuid::new_v4();
+    let script = Script {
+        messages: vec![(0, Step::Count); length],
+        limit: length,
+    };
+    let tracker = tracker(length);
+    let (events, ids) = events(&script, &tracker).await?;
+    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
     let stalled = Stalled {
         inner: dedup.clone(),
-        blocked: Arc::default(),
+        blocked: Arc::new(ids.iter().skip(recorded).copied().collect()),
     };
     let first = test_manager(
         raw.clone(),
@@ -99,21 +106,15 @@ async fn crash(length: usize, recorded: usize) -> Result<()> {
     );
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shutdown_rx = shutdown.subscribe();
-
-    let script = Script {
-        messages: vec![(0, Step::Count); length],
-        limit: length,
-    };
     let handler = retry(DeduplicationHandler {
-        inner: LeafHandler::new(Leaf::new(Arc::new(script.clone()))),
-        store: stalled.clone(),
+        inner: LeafHandler::new(Leaf::new(Arc::new(script))),
+        store: stalled,
     })?;
-    let tracker = tracker(length);
-    let (events, ids) = events(&script, &tracker).await?;
-    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
-    stalled.blocked.lock().extend(ids.iter().skip(recorded));
 
-    let (Some(head), Some(runs)) = (queue.pop_front(), Runs::new(length)) else {
+    let Some(runs) = Runs::new(length) else {
+        bail!("a run limit of {length} forms no run");
+    };
+    let Some(head) = queue.pop_front() else {
         bail!("the run has no head");
     };
     let Unit::Run(run) = runs.gather(head, &mut queue) else {
@@ -126,7 +127,13 @@ async fn crash(length: usize, recorded: usize) -> Result<()> {
     };
     let settled = timeout(
         Duration::from_secs(600),
-        Box::pin(process_run(run, &handler, services, IDENTITY)),
+        Box::pin(process_run(
+            run,
+            &handler,
+            services,
+            IDENTITY,
+            &AtomicBool::new(false),
+        )),
     )
     .await;
     ensure!(settled.is_err(), "the run settled through a stalled record");
@@ -139,9 +146,19 @@ async fn crash(length: usize, recorded: usize) -> Result<()> {
         (),
         MemoryLoader::<Value>::new(),
     );
+    for (index, id) in ids.iter().enumerate() {
+        ensure!(
+            dedup.exists(*id).await? == (index < recorded),
+            "before admission: id {index} differs from the recorded prefix"
+        );
+    }
     let state = StateKey::new(segment, Arc::from("k0"));
     for admission in 0..2_u8 {
-        next.admit(Arc::from("k0"), &timers, &shutdown_rx).await;
+        let admitted = next.admit(Arc::from("k0"), &timers, &shutdown_rx).await;
+        ensure!(
+            admitted == Admission::Fresh,
+            "admission {admission}: {admitted:?}"
+        );
         for (index, id) in ids.iter().enumerate() {
             ensure!(
                 dedup.exists(*id).await?,

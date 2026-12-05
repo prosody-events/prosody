@@ -27,7 +27,7 @@ use crate::consumer::decode::{IgnoreRequests, ResultRequestReader};
 use crate::consumer::middleware::providers::FallibleCloneProvider;
 use crate::consumer::middleware::respond::{RespondHandler, Responder};
 use crate::consumer::middleware::run::RunCall;
-use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider, SettlementHandler};
+use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider};
 use crate::peer::Router;
 use crate::subsystem::SubsystemName;
 use std::marker::PhantomData;
@@ -49,9 +49,7 @@ pub(crate) trait ResponsePolicy<L>
 where
     L: FallibleHandler + Clone,
 {
-    type Provider: FallibleHandlerProvider<
-        Handler: FallibleHandler<Payload = L::Payload> + SettlementHandler + RunCall,
-    >;
+    type Provider: FallibleHandlerProvider<Handler: RunCall<Payload = L::Payload>>;
     type Requests: ResultRequestReader + 'static;
 
     fn request_subsystem(&self) -> Option<&SubsystemName>;

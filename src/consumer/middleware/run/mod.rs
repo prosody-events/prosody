@@ -18,14 +18,17 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::SettlementHandler;
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::marker::RunList;
 
-/// The messages of one run and their dedup ids, in offset order.
+/// The messages of one run of a key and their dedup ids, in offset order. A
+/// run is never empty.
 pub(crate) struct RunMessages<P> {
+    key: Key,
     messages: Vec<ConsumerMessage<P>>,
     ids: RunIds,
     shutdown: watch::Receiver<ShutdownPhase>,
@@ -120,14 +123,15 @@ pub(crate) trait RunCall: SettlementHandler {
     where
         C: EventContext<Payload = Self::Payload>;
 
-    /// Ends the attempt of the calls of `messages`: runs both phases once,
-    /// and stages keyed state with `list`. `first` is call 1's output. On
-    /// success, it carries the run's flushed objects.
+    /// Ends the attempt of the calls of the first `ran` messages of `run`:
+    /// runs both phases once, and stages keyed state with their ids.
+    /// `first` is call 1's output. On success, the returned output carries
+    /// the run's flushed objects.
     fn end<C>(
         &self,
         context: C,
-        messages: &[ConsumerMessage<Self::Payload>],
-        list: RunList,
+        run: &RunMessages<Self::Payload>,
+        ran: usize,
         first: Self::Output,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
     where
@@ -143,18 +147,25 @@ pub(crate) trait RunCall: SettlementHandler {
 }
 
 impl<P> RunMessages<P> {
-    /// The messages of a run, with their ids. The dispatch of a run is the
-    /// only caller.
+    /// The messages of a run of `key`, with their ids. The dispatch of a run
+    /// is the only caller.
     pub(crate) fn new(
+        key: Key,
         messages: Vec<ConsumerMessage<P>>,
         ids: RunIds,
         shutdown: watch::Receiver<ShutdownPhase>,
     ) -> Self {
         Self {
+            key,
             messages,
             ids,
             shutdown,
         }
+    }
+
+    /// The key of the run.
+    pub(crate) fn key(&self) -> &Key {
+        &self.key
     }
 
     /// The messages, in offset order.
@@ -187,7 +198,7 @@ impl RunIds {
 
     /// The ids of messages 2 to `calls`.
     pub(crate) fn list(&self, calls: usize) -> RunList {
-        self.list.split(calls.saturating_sub(1)).0
+        self.list.prefix(calls.saturating_sub(1))
     }
 }
 

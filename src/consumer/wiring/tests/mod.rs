@@ -15,7 +15,7 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::tests::test_support::SilentHandler;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
-use crate::consumer::partition::keyed::Singles;
+use crate::consumer::partition::Singles;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{

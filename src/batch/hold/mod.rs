@@ -259,11 +259,11 @@ impl<'a> Holds<'a> {
         matches!(self.gate.state.lock().hold, Hold::Open(_))
     }
 
-    /// Moves the open attempt to `epoch`, the epoch of the run's next call.
-    /// Only the session's `next_call` calls it, under the session gate.
-    pub(crate) fn next_call(&self, epoch: AttemptEpoch) {
+    /// Moves the open attempt to this view's epoch, the epoch of the run's
+    /// next call. The permit witnesses the held session gate.
+    pub(crate) fn next_call(&self, _permit: &OpPermit<'_>) {
         if let Hold::Open(armed) = &mut self.gate.state.lock().hold {
-            armed.epoch = epoch;
+            armed.epoch = self.pinned;
         }
     }
 
@@ -337,6 +337,9 @@ impl<'a> Holds<'a> {
     /// or found a live guard.
     pub(crate) async fn commit(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
         let gate = self.gate;
+        if gate.run().refuse_in_run() {
+            return Err(StateAccessError::CommitInRun);
+        }
         let mut ticket = None;
         loop {
             let mut served = pin!(gate.served.notified());
@@ -344,10 +347,6 @@ impl<'a> Holds<'a> {
             {
                 let mut guard = gate.state.lock();
                 let state = &mut *guard;
-                if let Some(run) = &mut state.run {
-                    run.refused = true;
-                    return Err(StateAccessError::CommitInRun);
-                }
                 let armed = match &mut state.hold {
                     Hold::Unarmed => return Ok(()),
                     Hold::Open(armed) if armed.epoch == self.pinned => armed,
@@ -370,8 +369,9 @@ impl<'a> Holds<'a> {
     }
 
     /// Opens the gate for this view's attempt with its claimed `row`. Only
-    /// the leaf calls it, at the start of an attempt. The leaf closes the
-    /// gate on every exit, so no earlier attempt is open.
+    /// the leaf calls it: at the start of a single attempt, and at the first
+    /// call of a run. The attempt's end, a run's end, `abort`, or `clear`
+    /// closes it, so no earlier attempt is open.
     pub(super) fn arm(&self, row: Option<Row>) {
         let mut state = self.gate.state.lock();
         state.hold = Hold::Open(Armed {

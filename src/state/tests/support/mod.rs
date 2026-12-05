@@ -166,7 +166,7 @@ pub(crate) fn evidence_only(marker: &EventMarker) -> EventMarker {
             touched: marker.touched().into(),
             evidence_ttl: marker.evidence_ttl(),
             dedup: marker.dedup(),
-            run: RunList::default(),
+            run: marker.run().clone(),
         },
     )
 }

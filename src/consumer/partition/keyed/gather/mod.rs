@@ -3,19 +3,18 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
-use std::{slice, vec};
 
-use crate::consumer::Keyed;
 use educe::Educe;
 use tracing::info;
 
+use crate::consumer::Keyed;
+use crate::consumer::partition::strategy::layout;
+
 /// How a free key takes its next unit of work.
 pub(crate) trait Gather<M>: Copy {
-    /// The unit that one dispatch processes.
-    type Unit;
-
-    /// The unit of a message that found its key free.
-    fn single(self, message: M) -> Self::Unit;
+    /// The unit that one dispatch processes. A message that found its key
+    /// free is a unit of one.
+    type Unit: From<M>;
 
     /// The unit of the queue head `head`, which may take entries from the
     /// front of the rest of the key's `queue`.
@@ -78,10 +77,6 @@ pub(crate) enum Rest<T> {
 impl<M> Gather<M> for Singles {
     type Unit = M;
 
-    fn single(self, message: M) -> M {
-        message
-    }
-
     fn gather(self, head: M, _queue: &mut VecDeque<M>) -> M {
         head
     }
@@ -89,28 +84,24 @@ impl<M> Gather<M> for Singles {
 
 impl Runs {
     /// The run strategy for `max_run_length`, or `None` at 1, where the
-    /// consumer dispatches singles. The configuration's range rule admits 1 to
-    /// 128, and it runs before this constructor.
+    /// partition dispatches singles. The configuration's range rule admits 1
+    /// to 128, and it runs before this constructor.
     pub(crate) fn new(max_run_length: usize) -> Option<Self> {
-        if max_run_length <= 1 {
-            return None;
-        }
+        let runs = (max_run_length > 1).then_some(Self {
+            limit: max_run_length,
+        });
         info!(
+            release = env!("CARGO_PKG_VERSION"),
             max_run_length,
+            layout = ?layout(runs),
             "Prosody processes up to max_run_length queued messages of one key in one attempt"
         );
-        Some(Self {
-            limit: max_run_length,
-        })
+        runs
     }
 }
 
 impl<M: Member> Gather<M> for Runs {
     type Unit = Unit<M>;
-
-    fn single(self, message: M) -> Unit<M> {
-        Unit::One(message)
-    }
 
     fn gather(self, head: M, queue: &mut VecDeque<M>) -> Unit<M> {
         let head = match head.into_message() {
@@ -135,60 +126,26 @@ impl<M: Member> Gather<M> for Runs {
     }
 }
 
-/// The run strategy that a consumer with `max_run_length` 1 also takes. `None`
-/// makes every unit a unit of one.
-impl<M: Member> Gather<M> for Option<Runs> {
-    type Unit = Unit<M>;
-
-    fn single(self, message: M) -> Unit<M> {
-        Unit::One(message)
-    }
-
-    fn gather(self, head: M, queue: &mut VecDeque<M>) -> Unit<M> {
-        match self {
-            Some(runs) => runs.gather(head, queue),
-            None => Unit::One(head),
-        }
+impl<M: Member> From<M> for Unit<M> {
+    fn from(message: M) -> Self {
+        Self::One(message)
     }
 }
 
 impl<T> Run<T> {
     /// The messages, in offset order.
-    pub(crate) fn iter(&self) -> slice::Iter<'_, T> {
-        self.messages.iter()
-    }
-
-    /// The messages, in offset order.
     pub(crate) fn into_messages(self) -> Vec<T> {
         self.messages
     }
 
-    /// The messages that a cut left: a suffix of a run, so a prefix of the
-    /// key's queue too.
-    pub(crate) fn rest(mut rest: Vec<T>) -> Option<Rest<T>> {
+    /// The messages that a cut left. Only the dispatch of a run calls it, with
+    /// the rest of a cut, which is a suffix of a run.
+    pub(in crate::consumer::partition) fn rest(mut rest: Vec<T>) -> Option<Rest<T>> {
         match rest.len() {
             0 => None,
             1 => rest.pop().map(Rest::One),
             _ => Some(Rest::Run(Run { messages: rest })),
         }
-    }
-}
-
-impl<T> IntoIterator for Run<T> {
-    type IntoIter = vec::IntoIter<T>;
-    type Item = T;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.messages.into_iter()
-    }
-}
-
-impl<'a, T> IntoIterator for &'a Run<T> {
-    type IntoIter = slice::Iter<'a, T>;
-    type Item = &'a T;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
     }
 }
 

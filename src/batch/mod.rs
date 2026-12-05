@@ -96,7 +96,7 @@ mod tables;
 mod tests;
 
 pub(crate) use attempt::{run, shares};
-pub(crate) use calls::{abort, call, clear};
+pub(crate) use calls::{abort, call, clear, end};
 pub(crate) use context::Holding;
 pub(crate) use effects::{Enqueue, Outbox, Record};
 use entry::Entry;

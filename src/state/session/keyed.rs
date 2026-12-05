@@ -127,12 +127,12 @@ where
         *self.inner.epoch.read()
     }
 
-    /// Bumps the live attempt epoch to the next value. The **only** epoch
-    /// writer, with two call sites: [`StateLifecycle::reset`] and
-    /// [`StateLifecycle::next_call`], each under the held gate permit. Lock ordering is always gate → epoch (the gate is an
-    /// async tokio mutex, this is a `parking_lot` leaf), so there is no
-    /// sync lock-order cycle; the write guard is dropped before returning and
-    /// never crosses an `.await`.
+    /// Bumps the live attempt epoch to the next value. It is the only epoch
+    /// writer. [`StateLifecycle::reset`] and [`StateLifecycle::next_call`]
+    /// call it, each under the held gate permit. The lock order is always
+    /// the gate, then the epoch, so no lock-order cycle exists. The write
+    /// guard drops before the function returns, so it never crosses an
+    /// `.await`.
     pub(super) fn bump_epoch(&self) {
         let mut epoch = self.inner.epoch.write();
         *epoch = epoch.next();
@@ -145,10 +145,10 @@ where
     }
 
     /// Whether this handle/session clone's pinned epoch still equals the live
-    /// session epoch. `false` once a later attempt boundary
-    /// ([`StateLifecycle::reset`]) bumped it — the pin half of the owner
-    /// engine's live guard, of the mutator admission order, and of
-    /// [`Self::rollback`]'s `NoOp` guard.
+    /// session epoch. `false` once the epoch moved (see
+    /// [`Self::bump_epoch`]). It is the pin half of the owner engine's live
+    /// guard, of the mutator admission order, and of [`Self::rollback`]'s
+    /// `NoOp` guard.
     pub(in crate::state) fn attempt_current(&self) -> bool {
         self.pinned == self.current_epoch()
     }
@@ -387,7 +387,8 @@ where
     /// Returns [`StateAccessError::Store`] when the underlying store fails (the
     /// buffer is left intact, so the ops still ride the normal commit path).
     /// Returns `Terminated` or [`StateAccessError::Apply`] when the batch work
-    /// did not flush, and then writes nothing.
+    /// did not flush, and then writes nothing. Returns
+    /// [`StateAccessError::CommitInRun`] in a run.
     pub(in crate::state) async fn commit(
         &self,
         permit: &OpPermit<'_>,
