@@ -34,7 +34,8 @@ struct At(usize, usize);
 enum Op {
     Insert(At, Insert, i32, Outcome, During),
     Unschedule(At, Outcome, During),
-    UnscheduleAll(usize, Outcome, During),
+    /// Removes every timer of a type, except the timer at the kept time.
+    UnscheduleAll(usize, Option<usize>, Outcome, During),
     /// Commits the delivery of the attempt with this tag.
     Complete(At, i32, Outcome),
     /// Aborts with the tag of a delivered attempt.
@@ -162,7 +163,9 @@ impl Trace {
                     self.kept_attempt(at, before, outcome)?;
                 }
             }
-            Op::UnscheduleAll(ty, outcome, during) => self.unschedule_all(ty, outcome, during)?,
+            Op::UnscheduleAll(ty, kept, outcome, during) => {
+                self.unschedule_all(ty, kept, outcome, during)?;
+            }
             // A delivery ends when its commit needs no delete or the delete is
             // done. A commit without its delivery changes nothing.
             Op::Complete(at @ At(time, ty), tag, outcome) => {
@@ -274,13 +277,19 @@ impl Trace {
         Ok(())
     }
 
-    /// Removes every timer of type `ty`. A running delivery keeps its row
-    /// and loses only its waiting attempt.
-    fn unschedule_all(&mut self, ty: usize, outcome: Outcome, during: During) -> Result<()> {
+    /// Removes every timer of type `ty`, except the timer at the `kept`
+    /// time. A running delivery keeps its row and loses only its waiting
+    /// attempt.
+    fn unschedule_all(
+        &mut self,
+        ty: usize,
+        kept: Option<usize>,
+        outcome: Outcome,
+        during: During,
+    ) -> Result<()> {
         let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
-        let (change, spared) = self
-            .timers
-            .start_unschedule_all(key(), TYPES[ty], SmallVec::new());
+        let kept = kept.map(time_of).into_iter().collect();
+        let (change, spared) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
         self.during(during);
         for (time, row) in self.rows.iter_mut().enumerate() {
             if !spared.contains(&time_of(time)) {
@@ -453,7 +462,7 @@ impl Arbitrary for Op {
         match u8::arbitrary(g) % 10 {
             0..=2 => Op::Insert(at, insert, tag, outcome, during),
             3 => Op::Unschedule(at, outcome, during),
-            4 => Op::UnscheduleAll(at.1, outcome, during),
+            4 => Op::UnscheduleAll(at.1, bool::arbitrary(g).then_some(at.0), outcome, during),
             5 => Op::Complete(at, tag, outcome),
             6 => Op::Abort(at, tag),
             7 => Op::Pop(at),

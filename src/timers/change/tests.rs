@@ -6,13 +6,17 @@
 //! store, and one replays it through the calls of a context. After each call,
 //! the read through the change must equal the timers of the first key. After
 //! each attempt, the three keys must have equal timers. A repeat of the apply
-//! must change nothing. During each apply, the timer events must keep each
-//! timer that the apply keeps, so a crash between two writes loses none.
+//! must change nothing. During each apply, the timer events must show all
+//! timers from before or all timers from after the apply, so a crash between
+//! two writes loses none. A `clear_and_schedule` deletes in its own write, so
+//! it is the one exception.
 //!
 //! In some cases, a delivery of each key runs through all attempts. Then the
-//! held keys must store no row that the first key does not store. The first
-//! key can store one more row, at the firing time. After the deliveries
-//! commit, the three keys must store equal rows.
+//! first key keeps the row of the delivery until a `clear_and_schedule` at
+//! another time deletes it, and only a schedule writes it again. The held
+//! keys must store no row that the first key does not store. The first key
+//! can store one more row, at the firing time. After the deliveries commit,
+//! the three keys must store equal rows.
 
 use super::{APPLICATION, Change, TimerChange, apply, replay, request};
 use crate::Key;
@@ -141,10 +145,17 @@ where
         UnavailableState::<Value>::new(),
     );
 
+    // Whether the first key stores the row of the running delivery.
+    let mut firing_row = firing.is_some();
     for calls in attempts.calls {
         let mut change = TimerChange::default();
         for call in calls {
             write(manager, &immediate, &instants, call).await?;
+            firing_row = match call {
+                Call::Schedule(0) | Call::Replace(0) => firing.is_some(),
+                Call::Replace(_) => false,
+                Call::Schedule(_) | Call::Unschedule(_) | Call::Clear => firing_row,
+            };
             hold(&mut change, &instants, call);
             let expected = scheduled(manager, &immediate).await?;
             let mut read = manager.scheduled_times(&held, APPLICATION).await?;
@@ -164,7 +175,7 @@ where
                 applied == expected,
                 "apply {repeat} gave {applied:?}, not {expected:?}"
             );
-            kept_throughout(&change, &held, &before, &applied, &mut events)?;
+            kept_throughout(&change, &held, &before, &applied, firing, &mut events)?;
         }
         replay(&context, &change).await?;
         let read = scheduled(manager, &replayed).await?;
@@ -173,6 +184,10 @@ where
             "the replay gave {read:?}, not {expected:?}"
         );
         let rows = stored(store, &immediate).await?;
+        ensure!(
+            firing.is_none_or(|time| rows.contains(&time) == firing_row),
+            "{immediate} stores {rows:?}, but the firing row is stored: {firing_row}"
+        );
         for key in [&held, &replayed] {
             let theirs = stored(store, key).await?;
             ensure!(
@@ -231,21 +246,21 @@ where
     Ok(deliveries)
 }
 
-/// Checks that each timer in both `before` and `after` stays through each
-/// timer event of `key` that the apply caused. The schedules after a
-/// `clear_and_schedule` are the one exception, because only that call can
-/// delete them.
+/// Checks that the timers of `key` hold all of `before` or all of `after` at
+/// each timer event that the apply caused. So the apply writes new rows before
+/// it deletes old ones, and a crash between two writes loses no timer. A
+/// `clear_and_schedule` deletes the old timers in one write. After it, only
+/// the timers in both `before` and `after` must stay, except its other
+/// schedules. The check skips the `firing` time, because its row stays
+/// while its delivery runs, and a schedule of it causes no event.
 fn kept_throughout(
     change: &TimerChange,
     key: &Key,
     before: &[CompactDateTime],
     after: &[CompactDateTime],
+    firing: Option<CompactDateTime>,
     events: &mut Receiver<TelemetryEvent>,
 ) -> Result<()> {
-    let exempt = |time: &CompactDateTime| match &change.0 {
-        Change::Replace { others, .. } => others.iter().any(|(other, _)| other == time),
-        Change::Keep(_) | Change::Scheduled(_) => false,
-    };
     let mut present = before.to_vec();
     loop {
         let event = match events.try_recv() {
@@ -264,15 +279,21 @@ fn kept_throughout(
             TimerEventType::Cancelled => present.retain(|time| *time != timer.scheduled_time),
             _ => continue,
         }
-        for time in before
-            .iter()
-            .filter(|time| after.contains(time) && !exempt(time))
-        {
-            ensure!(
-                present.contains(time),
-                "{change:?} removed {time} before it wrote the rest"
-            );
-        }
+        let holds = |times: &[CompactDateTime]| {
+            times
+                .iter()
+                .all(|time| Some(*time) == firing || present.contains(time))
+        };
+        let kept = match &change.0 {
+            Change::Replace { others, .. } => before
+                .iter()
+                .filter(|time| {
+                    after.contains(time) && others.iter().all(|(other, _)| other != *time)
+                })
+                .all(|time| present.contains(time)),
+            Change::Keep(_) | Change::Scheduled(_) => holds(before) || holds(after),
+        };
+        ensure!(kept, "{change:?} deleted a timer before it wrote the rest");
     }
 }
 

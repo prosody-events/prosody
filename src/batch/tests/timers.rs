@@ -6,11 +6,14 @@
 //! store gets them only at a commit or at the end of a successful call.
 //! A failed call keeps only what its last commit wrote. Framework timers,
 //! calls on a cancelled context, and calls through a context after its
-//! attempt write at once.
+//! attempt write at once. A commit whose timer flush fails leaves the change
+//! to the end of the call.
 
 use super::{AttemptError, apply, attempt};
 use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
+use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::error::ErrorCategory;
 use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::change::tests::{Call, TIMES, instants};
@@ -287,4 +290,24 @@ fn times(set: &BTreeSet<u8>, instants: &[CompactDateTime; TIMES]) -> Vec<Compact
     set.iter()
         .map(|index| instants[usize::from(*index)])
         .collect()
+}
+
+/// A commit whose timer flush fails puts the change back, so the end of the
+/// successful call applies it.
+#[tokio::test]
+async fn failed_commit_keeps_the_timer_change() -> Result<()> {
+    let outer = MockEventContext::new()
+        .with_timer_failures(1, ErrorCategory::Transient)
+        .with_session(UnavailableState::<Value>::new());
+    let time = instants()?[0];
+    let result = attempt(&(), outer.clone(), |context| async move {
+        context.schedule(time, TimerType::Application).await?;
+        ensure!(apply(&context).await.is_err(), "the commit did not fail");
+        Ok(())
+    })
+    .await;
+    ensure!(result.is_ok(), "the attempt failed");
+    let stored = outer.durable_scheduled(TimerType::Application);
+    ensure!(stored == [time], "the store holds {stored:?}");
+    Ok(())
 }

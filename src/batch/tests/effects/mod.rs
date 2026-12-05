@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::select;
 use tokio::task::yield_now;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 /// The topic of every held record.
 const TOPIC: &str = "effects";
@@ -36,6 +36,10 @@ const KEY: &str = "key";
 
 /// The number of distinct event ids that the records use.
 const IDS: u8 = 3;
+
+/// The paused time after which the attempts of one script count as hung. A
+/// commit that never gets its answer then fails the property at once.
+const HANG: Duration = Duration::from_secs(3600);
 
 /// The context that a leaf without a producer gives to the handler.
 type Bare = Holding<Context, ()>;
@@ -164,6 +168,7 @@ impl Arbitrary for Script {
 ///   aborted after its prepare.
 /// - Without a fault or a stop, the first attempt and each unguarded commit
 ///   succeed, and the producer accepts exactly the expected records.
+/// - The attempts end.
 #[test]
 fn prop_flushes_send_each_record_once() {
     fn prop(script: Script) -> TestResult {
@@ -171,9 +176,9 @@ fn prop_flushes_send_each_record_once() {
             .enable_time()
             .start_paused(true)
             .build();
-        let result = runtime
-            .map_err(Into::into)
-            .and_then(|runtime| runtime.block_on(flushes(script)));
+        let result = runtime.map_err(Into::into).and_then(|runtime| {
+            runtime.block_on(async { timeout(HANG, flushes(script)).await })?
+        });
         match result {
             Ok(()) => TestResult::passed(),
             Err(error) => TestResult::error(format!("{error:?}")),
@@ -183,19 +188,27 @@ fn prop_flushes_send_each_record_once() {
     QuickCheck::new().quickcheck(prop as fn(Script) -> TestResult);
 }
 
-/// A delivery that is ready when the signal fires stays confirmed. The
-/// delivery wakes once, so the flush sees it and the signal ready together.
+/// A delivery that is ready when the signal fires stays confirmed, so the
+/// next flush does not send its record again. The signal fires while the
+/// second record waits for queue room. The delivery of the first record then
+/// wakes once, so the wait sees the signal before the delivery is ready.
 #[tokio::test]
 async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
     let context: Context = MockEventContext::new().with_shutdown();
     for _ in 0..32_u8 {
-        let model = Model::default();
+        let model = Model::new(&[Answer::Delivers(0), Answer::Full], None);
         let mut sends = Sends::default();
         sends.push(record(TOPIC.into(), KEY, 0, None));
+        sends.push(record(TOPIC.into(), KEY, 1, None));
         let clock = Clock::default();
-        let flush = pin!(sends.flush(&model, clock.signal()));
-        let flushed = clock.watch(&context, Duration::ZERO, flush).await;
-        ensure!(flushed.is_ok(), "the flush dropped a ready delivery");
+        let stopped = {
+            let flush = pin!(sends.flush(&model, clock.signal()));
+            clock.watch(&context, Duration::ZERO, flush).await
+        };
+        ensure!(stopped.is_err(), "the flush did not stop");
+        sends.flush(&model, Clock::default().signal()).await?;
+        let flushes = model.flushes();
+        ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
     }
     Ok(())
 }
