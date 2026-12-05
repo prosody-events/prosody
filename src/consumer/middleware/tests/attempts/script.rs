@@ -1,6 +1,7 @@
 //! The scripted event and its one-attempt model.
 
 use super::*;
+use crate::batch::Signal;
 use quickcheck::{Arbitrary, Gen};
 
 /// The most scripted attempts. A later attempt succeeds.
@@ -42,13 +43,15 @@ pub(super) struct Step {
     pub(super) after: After,
 }
 
-/// The batch work of one attempt: whether its object prepares, and the
-/// scripted failures of its prepare and its flush.
+/// The batch work of one attempt: whether its object prepares, the scripted
+/// failures of its prepare and its flush, and whether each step returns only
+/// after the cancel signal fired. The handler of a late attempt cancels it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Work {
     pub(super) prepares: bool,
     pub(super) prepare: Option<ErrorCategory>,
     pub(super) flush: Option<ErrorCategory>,
+    pub(super) late: bool,
 }
 
 /// The step after the script ends.
@@ -113,6 +116,7 @@ impl Arbitrary for Script {
                     prepares: bool::arbitrary(g),
                     prepare: failure(g),
                     flush: failure(g),
+                    late: u8::arbitrary(g) % 4 == 0,
                 }),
                 leaf: bool::arbitrary(g).then(|| category(g)),
                 after: match u8::arbitrary(g) % 4 {
@@ -254,18 +258,43 @@ impl Script {
 }
 
 impl Work {
+    /// A scripted step: waits for the cancel signal when the work is late,
+    /// then returns `failure`.
+    pub(super) async fn step(
+        self,
+        signal: Signal<'_>,
+        failure: Option<ErrorCategory>,
+        step: &'static str,
+    ) -> Result<(), TestError> {
+        if self.late {
+            signal.on_cancel().await;
+        }
+        failure.map_or(Ok(()), |category| Err(TestError(category, step)))
+    }
+
     /// The end of a successful handler call, after a stage that keyed state
     /// `rejected` or not: the result of the phases, and whether the flush
     /// returned `Ok`. A rejected stage fails the attempt `Permanent` only
-    /// when the object prepares, and then no flush runs.
+    /// when the object prepares, and then no flush runs. A late step fails
+    /// `Transient`.
     fn end(self, rejected: bool) -> (Result<(), ErrorCategory>, bool) {
-        let first = if self.prepares {
+        let late = |failure: Option<ErrorCategory>| {
+            failure.map(|category| {
+                if self.late {
+                    ErrorCategory::Transient
+                } else {
+                    category
+                }
+            })
+        };
+        let first = late(if self.prepares {
             self.prepare
         } else {
             self.flush
-        };
+        });
         let stage = (rejected && self.prepares).then_some(ErrorCategory::Permanent);
-        let second = (self.prepares && first.is_none() && stage.is_none()).then_some(self.flush);
+        let second =
+            (self.prepares && first.is_none() && stage.is_none()).then_some(late(self.flush));
         let flushed = match second {
             Some(flush) => flush.is_none(),
             None => !self.prepares && first.is_none(),

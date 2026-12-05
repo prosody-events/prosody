@@ -44,18 +44,17 @@ impl Factory for Make {
 impl Batch for Rows {
     type Error = TestError;
 
-    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), TestError>> + Send {
-        ready(fails(self.work.flush, "flush"))
+    async fn flush(&mut self, signal: Signal<'_>) -> Result<(), TestError> {
+        self.work.step(signal, self.work.flush, "flush").await
     }
 
     fn pre_flush(
         &mut self,
-        _signal: Signal<'_>,
+        signal: Signal<'_>,
     ) -> Option<impl Future<Output = Result<(), TestError>> + Send> {
-        let prepare = self.work.prepare;
-        self.work
-            .prepares
-            .then(|| ready(fails(prepare, "pre_flush")))
+        let work = self.work;
+        work.prepares
+            .then(|| work.step(signal, work.prepare, "pre_flush"))
     }
 
     fn post_flush(self) -> impl Future<Output = Result<(), TestError>> + Send {
@@ -67,9 +66,4 @@ impl Batch for Rows {
         self.ends.aborts.fetch_add(1, Ordering::SeqCst);
         ready(Ok(()))
     }
-}
-
-/// A scripted step result.
-fn fails(failure: Option<ErrorCategory>, step: &'static str) -> Result<(), TestError> {
-    failure.map_or(Ok(()), |category| Err(TestError(category, step)))
 }

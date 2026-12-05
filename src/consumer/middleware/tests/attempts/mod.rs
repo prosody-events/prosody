@@ -49,8 +49,10 @@ const NAMES: [&str; 2] = ["cart", "wishlist"];
 
 /// The leaf: uses its batch object when its step has work, writes the
 /// attempt number to each collection when its step writes, starts shutdown
-/// on its scripted attempt, and returns its scripted result. Each hook
-/// records its attempt, its kind, and a batch access from the hook.
+/// on its scripted attempt, and returns its scripted result. Late work
+/// cancels its attempt, and the next attempt clears the cancel as the
+/// timeout layer does. Each hook records its attempt, its kind, and a batch
+/// access from the hook.
 #[derive(Clone)]
 struct Scripted {
     script: Arc<Script>,
@@ -68,13 +70,17 @@ type Hook = (usize, bool, bool, Result<(), HoldError>);
 impl Scripted {
     async fn run<C: EventContext<Payload = Value>>(&self, context: C) -> Result<(), TestError> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        context.uncancel();
         let step = self.script.step(attempt);
-        if step.work.is_some() {
+        if let Some(work) = step.work {
             drop(
                 context
                     .batch(&self.handle)
                     .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?,
             );
+            if work.late {
+                context.cancel();
+            }
         }
         let names: &[&str] = if step.writes { &NAMES } else { &[] };
         for name in names {
@@ -166,6 +172,7 @@ impl FallibleHandler for Scripted {
 /// residue. A failed step of a batch phase fails the attempt with its
 /// category, and a rejected stage fails an attempt whose object prepares
 /// `Permanent`. Each object of a failed attempt aborts unless it flushed.
+/// A step that returns after the cancel signal fired fails `Transient`.
 /// Only the object of the settled success reaches `post_flush`. A hook of an
 /// attempt whose phases failed gets the handler's success in `after_abort`,
 /// and a batch access from a hook fails `Terminated`. Each case runs on its
@@ -232,7 +239,7 @@ async fn run(script: Script) -> Result<()> {
     let (ends, hooks) = (Arc::default(), Arc::default());
     let handler = stack(&script, partition, stop, &ends, &hooks)?;
 
-    let committed = dispatch(&handler, context, script.kind).await?;
+    let committed = Box::pin(dispatch(&handler, context, script.kind)).await?;
     let model = script.model();
     let expect = model.expect;
     ensure!(
