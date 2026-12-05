@@ -59,8 +59,7 @@ where
                  the key."
             );
             earlier.abandon().await;
-            *inner.stage.lock() = Some(StageResult::Abandoned);
-            return StageVote::Abandoned;
+            return store(self, StageResult::Abandoned);
         }
 
         let names = inner
@@ -68,8 +67,7 @@ where
             .dirty()
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
-            *inner.stage.lock() = Some(StageResult::Clean);
-            return StageVote::Ready;
+            return store(self, StageResult::Clean);
         }
         let stage = StageId::new();
         let dedup = self.message_marker().map(MessageMarker::into_uuid);
@@ -88,22 +86,20 @@ where
             || stage_event(inner, stage, dedup, &touched),
         )
         .await;
-        let (result, vote) = match outcome {
-            StepOutcome::Done(Some(staged)) => (StageResult::Staged(staged), StageVote::Ready),
-            StepOutcome::Done(None) => (StageResult::Clean, StageVote::Ready),
-            StepOutcome::Skip => (
-                StageResult::Rejected(Rejection {
+        store(
+            self,
+            match outcome {
+                StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
+                StepOutcome::Done(None) => StageResult::Clean,
+                StepOutcome::Skip => StageResult::Rejected(Rejection {
                     store: inner.overlay.lower().clone(),
                     registry: Arc::clone(&inner.registry),
                     key: inner.state_key.clone(),
                     touched,
                 }),
-                StageVote::Rejected,
-            ),
-            StepOutcome::Abandon => (StageResult::Abandoned, StageVote::Abandoned),
-        };
-        *inner.stage.lock() = Some(result);
-        vote
+                StepOutcome::Abandon => StageResult::Abandoned,
+            },
+        )
     }
 
     fn holds(&self) -> Holds<'_> {
@@ -189,4 +185,14 @@ where
             EventRef::Timer(_) => *self.inner.reload_marker.lock(),
         }
     }
+}
+
+/// Stores the stage result of `session`'s attempt and returns its vote.
+fn store<B: StateBackend, L>(
+    session: &KeyedStateSession<B, L>,
+    result: StageResult<B::Cell, B::Checks>,
+) -> StageVote {
+    let vote = result.vote();
+    *session.inner.stage.lock() = Some(result);
+    vote
 }

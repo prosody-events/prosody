@@ -76,7 +76,8 @@ pub enum StageResult<S: CellStore, K: AdmissionChecks> {
     Abandoned,
 }
 
-/// The vote of keyed state at the end of an attempt: what the seal stored.
+/// The vote of keyed state at the end of an attempt. See
+/// [`StageResult::vote`].
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageVote {
@@ -108,6 +109,15 @@ pub struct Rejection<S: CellStore> {
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
+    /// The vote that this result casts at the end of an attempt.
+    pub(crate) fn vote(&self) -> StageVote {
+        match self {
+            Self::Clean | Self::Staged(_) => StageVote::Ready,
+            Self::Rejected(_) => StageVote::Rejected,
+            Self::Abandoned => StageVote::Abandoned,
+        }
+    }
+
     /// Restores the committed state of each collection that the stage
     /// touched. Returns `false` when shutdown stopped the restore. Admission
     /// then resolves the residue. A `true` result does not prove that no
@@ -206,7 +216,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// event and key. See [`SessionGate::close`].
     fn close_gate(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
 
-    /// Ends a successful attempt. Closes the gate and stages the attempt's
+    /// Ends a successful attempt. Closes the session gate and stages the attempt's
     /// buffered changes under a new stage id, then stores the
     /// [`StageResult`] for [`Self::take_stage`] and returns its vote. `ReadCommitted` collections
     /// stage provisional cells. `ReadUncommitted` collections write resolved

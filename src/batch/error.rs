@@ -27,7 +27,8 @@ pub enum HoldError {
 
     /// A guard of the attempt is alive. The call fails at once, because the
     /// task would wait for itself. During a mid-handler `commit()`, a call
-    /// from another branch of the handler also fails with it.
+    /// from another branch of the handler to a batch that the commit flushes
+    /// also fails with it.
     #[error(
         "a guard of the batch is still alive in this attempt. Drop the guard before the next \
          access."
@@ -81,19 +82,23 @@ pub enum Method {
 }
 
 /// Why the end of a successful handler call failed.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum PhaseFailure<F> {
     /// A batch method failed.
+    #[error(transparent)]
     Batch(BatchFailure<F>),
 
     /// The store rejected the stage of keyed state, and an object of the
     /// attempt prepares. The rejection is the "no" vote of keyed state.
+    #[error("the store rejected the keyed-state changes, so no prepared batch flushed")]
     StageRejected,
 
     /// Shutdown stopped the stage of keyed state.
+    #[error("shutdown stopped the stage of the keyed state")]
     StageAbandoned,
 
     /// A guard of the batch was alive when the handler returned.
+    #[error("a guard of batch {batch} was still alive when the handler returned")]
     Lent {
         /// The batch type.
         batch: &'static str,
@@ -101,7 +106,8 @@ pub enum PhaseFailure<F> {
 }
 
 /// A failed batch method.
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("{method} of batch {batch} failed: {cause}")]
 pub struct BatchFailure<F> {
     /// The batch type.
     pub batch: &'static str,
@@ -109,11 +115,12 @@ pub struct BatchFailure<F> {
     /// The method that failed.
     pub method: Method,
 
-    /// The error's category. An error after the cancel signal fired is
-    /// `Transient`, because its result is unknown.
+    /// The error's category. See [`Signal`](super::Signal) for an error
+    /// after the cancel signal fired.
     pub category: ErrorCategory,
 
     /// The batch error.
+    #[source]
     pub cause: F,
 }
 
@@ -121,7 +128,8 @@ pub struct BatchFailure<F> {
 /// successful call. The second variant keeps the call's output for the
 /// `after_abort` hook.
 pub enum AttemptError<E, O, F> {
-    /// The handler failed. Nothing staged or flushed.
+    /// The handler failed. The end of the attempt staged and flushed
+    /// nothing.
     Handler(E),
 
     /// The handler succeeded, and the end of the attempt failed.
@@ -136,11 +144,13 @@ pub enum AttemptError<E, O, F> {
 
 /// The error of one batch in a list of definitions: the head's, or one of the
 /// tail's.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum Cause<H, T> {
     /// The error of the first definition.
+    #[error(transparent)]
     Head(H),
     /// The error of a later definition.
+    #[error(transparent)]
     Tail(T),
 }
 
@@ -196,35 +206,6 @@ impl<F> BatchFailure<F> {
     }
 }
 
-impl<F: Display> Display for PhaseFailure<F> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Batch(failure) => write!(
-                f,
-                "{} of batch {} failed: {}",
-                failure.method, failure.batch, failure.cause
-            ),
-            Self::StageRejected => f.write_str(
-                "the store rejected the keyed-state changes, so no prepared batch flushed",
-            ),
-            Self::StageAbandoned => f.write_str("shutdown stopped the stage of the keyed state"),
-            Self::Lent { batch } => write!(
-                f,
-                "a guard of batch {batch} was still alive when the handler returned"
-            ),
-        }
-    }
-}
-
-impl<F: Error + 'static> Error for PhaseFailure<F> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Batch(failure) => Some(&failure.cause),
-            Self::StageRejected | Self::StageAbandoned | Self::Lent { .. } => None,
-        }
-    }
-}
-
 impl<F> ClassifyError for PhaseFailure<F> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
@@ -271,24 +252,6 @@ impl<E: ClassifyError, O, F> ClassifyError for AttemptError<E, O, F> {
         match self {
             Self::Handler(error) => error.classify_error(),
             Self::Phase { failure, .. } => failure.classify_error(),
-        }
-    }
-}
-
-impl<H: Display, T: Display> Display for Cause<H, T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Head(error) => Display::fmt(error, f),
-            Self::Tail(error) => Display::fmt(error, f),
-        }
-    }
-}
-
-impl<H: Error, T: Error> Error for Cause<H, T> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Head(error) => error.source(),
-            Self::Tail(error) => error.source(),
         }
     }
 }

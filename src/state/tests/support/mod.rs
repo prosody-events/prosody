@@ -33,7 +33,7 @@ use crate::state::{
 use crate::subsystem::SubsystemName;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::stream::{self, Stream};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
@@ -72,6 +72,8 @@ pub struct UnavailableState<P> {
     gate: Arc<SessionGate>,
     /// The hold gate that a test leaf with batch tables arms.
     hold: Arc<HoldGate>,
+    /// The attempt epoch of this stub's view of the hold gate.
+    pinned: AttemptEpoch,
     /// The vote that every seal returns.
     vote: StageVote,
 }
@@ -86,8 +88,18 @@ where
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
-            hold: Arc::new(HoldGate::new()),
+            hold: Arc::new(HoldGate::default()),
+            pinned: AttemptEpoch::INITIAL,
             vote: StageVote::Ready,
+        }
+    }
+
+    /// A stub of the next attempt epoch on the same hold gate.
+    #[must_use]
+    pub fn next_attempt(&self) -> Self {
+        Self {
+            pinned: self.pinned.next(),
+            ..self.clone()
         }
     }
 
@@ -304,7 +316,7 @@ where
     }
 
     fn holds(&self) -> batch::Holds<'_> {
-        self.hold.holds(AttemptEpoch::INITIAL)
+        self.hold.holds(self.pinned)
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
@@ -404,15 +416,26 @@ pub(crate) async fn assert_no_settlement_residue(
     Ok(())
 }
 
-/// Seals the session and returns the stage result that the seal stored.
+/// Seals the session and returns the stage result that the seal stored. The
+/// seal's vote must match the stored result.
 pub(crate) async fn seal_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
-    let _ = session.seal().await;
+    let vote = session.seal().await;
     let permit = session.close_gate().await;
-    session
+    let stage = session
         .take_stage(&permit)
-        .ok_or_else(|| eyre!("the seal stored no stage result"))
+        .ok_or_else(|| eyre!("the seal stored no stage result"))?;
+    let expected = match stage {
+        StageResult::Clean | StageResult::Staged(_) => StageVote::Ready,
+        StageResult::Rejected(_) => StageVote::Rejected,
+        StageResult::Abandoned => StageVote::Abandoned,
+    };
+    ensure!(
+        vote == expected,
+        "the seal voted {vote:?}, but its result votes {expected:?}"
+    );
+    Ok(stage)
 }
 
 mod admission;

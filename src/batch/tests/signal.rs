@@ -73,7 +73,6 @@ fn prop_signal_floor() {
             let clock = Clock::default();
             let signal = clock.signal();
             let start = Instant::now();
-            let ms = |value: u16| Duration::from_millis(value.into());
             let cancel = timing.cancel.map(|at| {
                 let context = context.clone();
                 tokio::spawn(async move {
@@ -102,7 +101,6 @@ fn prop_signal_floor() {
             fired
         });
 
-        let ms = |value: u16| Duration::from_millis(value.into());
         let floor = timing.cancel.map(|at| ms(at).max(ms(timing.floor)));
         let expected = match (floor, timing.shutdown.map(ms)) {
             (Some(floor), Some(shutdown)) => Some(floor.min(shutdown)),
@@ -118,29 +116,41 @@ fn prop_signal_floor() {
 }
 
 /// A claim gives a row that no live claim holds, and waits only when every
-/// row is held. A release frees the row for the next claim.
+/// row is held. A release frees the row for the next claim, and wakes a claim
+/// that waits.
 #[test]
 fn prop_row_pool() {
     fn property(pool: Pool) -> TestResult {
-        let subscription = Subscription::new(pool.rows.into(), Duration::ZERO);
+        let rows = usize::from(pool.rows);
+        let subscription = Subscription::new(rows, Duration::ZERO);
         let mut held: Vec<Row> = Vec::new();
+        let mut waiting = None;
         for release in pool.releases {
-            if let Some(index) = release
-                && !held.is_empty()
-            {
-                held.swap_remove(usize::from(index) % held.len());
-                continue;
-            }
-            let claimed = subscription.claim().now_or_never();
-            match claimed {
-                Some(row) if held.len() < usize::from(pool.rows) => held.push(row),
-                Some(_) => return TestResult::error("a claim beyond the pool succeeded"),
-                None if held.len() < usize::from(pool.rows) => {
-                    return TestResult::error("a claim waited while a row was free");
+            match release.filter(|_| !held.is_empty()) {
+                None => {
+                    let mut claim = Box::pin(subscription.claim());
+                    match claim.as_mut().now_or_never() {
+                        Some(row) if held.len() < rows => held.push(row),
+                        Some(_) => return TestResult::error("a claim beyond the pool succeeded"),
+                        None if held.len() < rows => {
+                            return TestResult::error("a claim waited while a row was free");
+                        }
+                        None => {
+                            waiting.get_or_insert(claim);
+                        }
+                    }
                 }
-                None => {}
+                Some(index) => {
+                    held.swap_remove(usize::from(index) % held.len());
+                    if let Some(mut claim) = waiting.take() {
+                        let Some(row) = claim.as_mut().now_or_never() else {
+                            return TestResult::error("a release did not wake the waiting claim");
+                        };
+                        held.push(row);
+                    }
+                }
             }
-            let indices: BTreeSet<u32> = held.iter().map(Row::index).collect();
+            let indices: BTreeSet<usize> = held.iter().map(|row| row.index).collect();
             if indices.len() != held.len() {
                 return TestResult::error(format!("two claims hold one row: {indices:?}"));
             }
@@ -148,4 +158,9 @@ fn prop_row_pool() {
         TestResult::passed()
     }
     QuickCheck::new().quickcheck(property as fn(Pool) -> TestResult);
+}
+
+/// A duration of `value` milliseconds.
+fn ms(value: u16) -> Duration {
+    Duration::from_millis(value.into())
 }

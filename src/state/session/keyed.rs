@@ -101,7 +101,7 @@ where
                 reload_marker: SyncMutex::new(None),
                 terminated: AtomicBool::new(false),
                 gate: SessionGate::new(),
-                hold: HoldGate::new(),
+                hold: HoldGate::default(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),
             }),
             // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.

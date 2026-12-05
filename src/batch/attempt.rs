@@ -5,13 +5,14 @@ use super::Flushed;
 use super::error::{ApplyError, AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate};
 use super::signal::Clock;
+use super::table::Subscription;
 use super::tables::{Ready, Tables};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
-use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::{StageVote, StateLifecycle};
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, StageVote};
 use futures::future::join;
 use std::pin::pin;
 use std::time::Duration;
@@ -26,6 +27,24 @@ struct Lease<'a, T: Tables> {
     armed: Option<Armed>,
 }
 
+impl<T: Tables> Lease<'_, T> {
+    /// Closes the hold gate and locks the used slots for the phases.
+    fn close(&mut self) -> (T::Held, Option<&'static str>) {
+        self.armed = self.gate.close();
+        self.armed.as_ref().map_or_else(Default::default, |armed| {
+            self.tables.lock(armed.row(), armed.used())
+        })
+    }
+}
+
+impl<T: Tables> Drop for Lease<'_, T> {
+    fn drop(&mut self) {
+        if let Some(armed) = self.armed.take().or_else(|| self.gate.close()) {
+            self.tables.clear(armed.row(), armed.used());
+        }
+    }
+}
+
 /// Runs one handler call, then ends its attempt.
 ///
 /// A failed call aborts every object, stages nothing, and returns the
@@ -36,9 +55,8 @@ struct Lease<'a, T: Tables> {
 /// aborts each object whose flush did not return `Ok`, and returns the most
 /// severe failure with the call's output.
 ///
-/// A rejected stage fails the attempt only when an object prepares. Otherwise
-/// settle restores the stage and commits the source without its changes. A
-/// stage that shutdown stopped fails the attempt `Terminal`.
+/// A rejected stage fails the attempt only when an object prepares. A stage
+/// that shutdown stopped fails the attempt `Terminal`.
 pub(crate) async fn run<T, C, O, E, F, K>(
     tables: &T,
     context: C,
@@ -70,7 +88,7 @@ where
                 tables,
                 armed: None,
             });
-            serve(lease, &context, subscription.floor(), call(context.clone())).await
+            serve(lease, &context, subscription, call(context.clone())).await
         }
         None => call(context.clone()).await,
     };
@@ -96,8 +114,7 @@ where
     let floor = subscription.map_or(Duration::ZERO, |subscription| subscription.floor());
     let stage = clock
         .watch(&context, floor, async {
-            let (vote, ()) = join(end_attempt(&context), T::phase_one(&mut held, signal)).await;
-            let tally = T::tally(&held);
+            let (vote, tally) = join(end_attempt(&context), T::phase_one(&mut held, signal)).await;
             let stage = stage_failure(vote, tally.prepared());
             if let Some(ready) = Ready::join(stage.is_none(), tally) {
                 T::phase_two(&mut held, &ready, signal).await;
@@ -106,16 +123,11 @@ where
         })
         .await;
 
-    let batch = T::worst(&mut held).map(PhaseFailure::Batch);
-    let failure = match (stage, batch) {
-        (Some(stage), Some(batch))
-            if batch.classify_error().severity() > stage.classify_error().severity() =>
-        {
-            Some(batch)
-        }
-        (Some(stage), _) => Some(stage),
-        (None, batch) => batch,
-    };
+    // The stage comes last, so it wins a tie of severity.
+    let failure = [T::worst(&mut held).map(PhaseFailure::Batch), stage]
+        .into_iter()
+        .flatten()
+        .max_by_key(|failure| failure.classify_error().severity());
     match failure {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {
@@ -129,7 +141,12 @@ where
 /// both phases on the objects used so far, and answers. A serve never holds
 /// the call without a poll. When the call returns during a serve, the serve
 /// ends first.
-async fn serve<T, C, F>(lease: &Lease<'_, T>, context: &C, floor: Duration, call: F) -> F::Output
+async fn serve<T, C, F>(
+    lease: &Lease<'_, T>,
+    context: &C,
+    subscription: &Subscription,
+    call: F,
+) -> F::Output
 where
     T: Tables,
     C: EventContext,
@@ -138,17 +155,20 @@ where
     let Lease { gate, tables, .. } = *lease;
     let mut call = pin!(call);
     loop {
-        let (ticket, (held, lent)) = select! {
+        let (held, lent) = select! {
             biased;
             output = &mut call => return output,
-            request = gate.asked(|row, used| tables.lock(row, used)) => request,
+            held = gate.asked(|row, used| tables.lock(row, used)) => held,
         };
         let mut commit = pin!(async {
             let answer = match lent {
-                Some(batch) => Err(ApplyError::Busy { batch }),
-                None => apply::<T, C>(held, context, floor).await,
+                Some(batch) => {
+                    subscription.busy(batch);
+                    Err(ApplyError::Busy { batch })
+                }
+                None => apply::<T, C>(held, context).await,
             };
-            gate.answer(ticket, answer);
+            gate.answer(answer);
         });
         select! {
             biased;
@@ -162,18 +182,19 @@ where
 }
 
 /// Runs both phases on the objects of a mid-handler commit. The objects stay
-/// in their slots, so the end of the attempt flushes them again.
+/// in their slots, so the end of the attempt flushes them again. The phases
+/// of a commit run inside the handler's budget, so their signal fires at the
+/// attempt's cancel.
 async fn apply<T: Tables, C: EventContext>(
     mut held: T::Held,
     context: &C,
-    floor: Duration,
 ) -> Result<(), ApplyError> {
     let clock = Clock::default();
     let signal = clock.signal();
     clock
-        .watch(context, floor, async {
-            T::phase_one(&mut held, signal).await;
-            if let Some(ready) = Ready::join(true, T::tally(&held)) {
+        .watch(context, Duration::ZERO, async {
+            let tally = T::phase_one(&mut held, signal).await;
+            if let Some(ready) = Ready::join(true, tally) {
                 T::phase_two(&mut held, &ready, signal).await;
             }
         })
@@ -193,23 +214,5 @@ fn stage_failure<F>(vote: StageVote, prepared: bool) -> Option<PhaseFailure<F>> 
         StageVote::Ready => None,
         StageVote::Rejected => prepared.then_some(PhaseFailure::StageRejected),
         StageVote::Abandoned => Some(PhaseFailure::StageAbandoned),
-    }
-}
-
-impl<T: Tables> Lease<'_, T> {
-    /// Closes the hold gate and locks the used slots for the phases.
-    fn close(&mut self) -> (T::Held, Option<&'static str>) {
-        self.armed = self.gate.close();
-        self.armed.as_ref().map_or_else(Default::default, |armed| {
-            self.tables.lock(armed.row(), armed.used())
-        })
-    }
-}
-
-impl<T: Tables> Drop for Lease<'_, T> {
-    fn drop(&mut self) {
-        if let Some(armed) = self.armed.take().or_else(|| self.gate.close()) {
-            self.tables.clear(armed.row(), armed.used());
-        }
     }
 }

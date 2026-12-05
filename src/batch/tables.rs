@@ -2,7 +2,7 @@
 //! phases over the objects of one attempt.
 
 use super::error::{BatchFailure, Cause, Method};
-use super::table::{Subscription, Table};
+use super::table::{Row, Subscription, Table};
 use super::{Batch, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::future::{OptionFuture, join};
@@ -47,21 +47,19 @@ pub trait Tables: Clone + Send + Sync + 'static {
     fn subscription(&self) -> Option<&Arc<Subscription>>;
 
     /// Locks each used slot in `row`. Also returns the batch of a slot that a
-    /// live guard locks.
-    fn lock(&self, row: u32, used: u8) -> (Self::Held, Option<&'static str>);
+    /// live guard locks. The object of a lent slot ends by a drop with its
+    /// guard, without `abort`.
+    fn lock(&self, row: &Row, used: u8) -> (Self::Held, Option<&'static str>);
 
     /// Empties each used slot in `row`.
-    fn clear(&self, row: u32, used: u8);
+    fn clear(&self, row: &Row, used: u8);
 
     /// Phase 1: prepares each object that has a prepare, and flushes each
-    /// other object.
+    /// other object. Returns the votes of phase 1.
     fn phase_one<'a>(
         held: &'a mut Self::Held,
         signal: Signal<'a>,
-    ) -> impl Future<Output = ()> + Send + 'a;
-
-    /// The votes of phase 1.
-    fn tally(held: &Self::Held) -> Tally;
+    ) -> impl Future<Output = Tally> + Send + 'a;
 
     /// Phase 2: flushes each prepared object.
     fn phase_two<'a>(
@@ -96,11 +94,7 @@ enum Step<E> {
     Fresh,
     Prepared,
     Flushed,
-    Failed {
-        method: Method,
-        category: ErrorCategory,
-        error: E,
-    },
+    Failed(BatchFailure<E>),
     /// Failed, and its error moved into the attempt's error.
     Reported,
 }
@@ -138,6 +132,16 @@ impl Ready {
     }
 }
 
+impl<E> Step<E> {
+    /// The category of a failed step.
+    fn category(&self) -> Option<ErrorCategory> {
+        match self {
+            Self::Failed(failure) => Some(failure.category),
+            _ => None,
+        }
+    }
+}
+
 impl<B: Batch> Entry<B> {
     /// A locked slot that holds an object.
     pub(crate) fn new(slot: OwnedMutexGuard<Option<B>>) -> Self {
@@ -147,15 +151,15 @@ impl<B: Batch> Entry<B> {
         }
     }
 
-    async fn phase_one(&mut self, signal: Signal<'_>) {
-        let Some(batch) = self.slot.as_mut() else {
-            return;
-        };
-        self.step = if let Some(prepare) = batch.pre_flush(signal) {
-            run::<B, _>(Method::PreFlush, signal, prepare).await
-        } else {
-            run::<B, _>(Method::Flush, signal, batch.flush(signal)).await
-        };
+    async fn phase_one(&mut self, signal: Signal<'_>) -> Tally {
+        if let Some(batch) = self.slot.as_mut() {
+            self.step = if let Some(prepare) = batch.pre_flush(signal) {
+                run::<B, _>(Method::PreFlush, signal, prepare).await
+            } else {
+                run::<B, _>(Method::Flush, signal, batch.flush(signal)).await
+            };
+        }
+        self.tally()
     }
 
     async fn phase_two(&mut self, signal: Signal<'_>) {
@@ -169,34 +173,18 @@ impl<B: Batch> Entry<B> {
             prepared: matches!(
                 self.step,
                 Step::Prepared
-                    | Step::Failed {
+                    | Step::Failed(BatchFailure {
                         method: Method::PreFlush,
                         ..
-                    }
+                    })
             ),
             failed: !matches!(self.step, Step::Prepared | Step::Flushed),
         }
     }
 
-    fn category(&self) -> Option<ErrorCategory> {
-        match self.step {
-            Step::Failed { category, .. } => Some(category),
-            _ => None,
-        }
-    }
-
     fn take_failure(&mut self) -> Option<BatchFailure<B::Error>> {
         match replace(&mut self.step, Step::Reported) {
-            Step::Failed {
-                method,
-                category,
-                error,
-            } => Some(BatchFailure {
-                batch: type_name::<B>(),
-                method,
-                category,
-                cause: error,
-            }),
+            Step::Failed(failure) => Some(failure),
             step => {
                 self.step = step;
                 None
@@ -229,27 +217,20 @@ impl Tables for () {
         None
     }
 
-    fn lock(&self, _row: u32, _used: u8) -> ((), Option<&'static str>) {
+    fn lock(&self, _row: &Row, _used: u8) -> ((), Option<&'static str>) {
         ((), None)
     }
 
-    fn clear(&self, _row: u32, _used: u8) {}
+    fn clear(&self, _row: &Row, _used: u8) {}
 
-    fn phase_one<'a>((): &'a mut (), _signal: Signal<'a>) -> impl Future<Output = ()> + Send + 'a {
-        ready(())
-    }
-
-    fn tally((): &()) -> Tally {
-        Tally::default()
-    }
-
-    fn phase_two<'a>(
+    fn phase_one<'a>(
         (): &'a mut (),
-        _ready: &'a Ready,
         _signal: Signal<'a>,
-    ) -> impl Future<Output = ()> + Send + 'a {
-        ready(())
+    ) -> impl Future<Output = Tally> + Send + 'a {
+        ready(Tally::default())
     }
+
+    async fn phase_two<'a>((): &'a mut (), _ready: &'a Ready, _signal: Signal<'a>) {}
 
     fn worst((): &mut ()) -> Option<BatchFailure<Infallible>> {
         None
@@ -257,13 +238,9 @@ impl Tables for () {
 
     fn objects((): ()) {}
 
-    fn abort((): ()) -> impl Future<Output = ()> + Send {
-        ready(())
-    }
+    async fn abort((): ()) {}
 
-    fn post_flush((): ()) -> impl Future<Output = ()> + Send {
-        ready(())
-    }
+    async fn post_flush((): ()) {}
 }
 
 impl<F, B, T> Tables for (Arc<Table<F, B>>, T)
@@ -280,7 +257,7 @@ where
         Some(self.0.subscription())
     }
 
-    fn lock(&self, row: u32, used: u8) -> (Self::Held, Option<&'static str>) {
+    fn lock(&self, row: &Row, used: u8) -> (Self::Held, Option<&'static str>) {
         let (tail, lent) = self.1.lock(row, used);
         if used & (1 << self.0.bit()) == 0 {
             return ((None, tail), lent);
@@ -291,45 +268,29 @@ where
         }
     }
 
-    fn clear(&self, row: u32, used: u8) {
+    fn clear(&self, row: &Row, used: u8) {
         if used & (1 << self.0.bit()) != 0 {
             self.0.clear(row);
         }
         self.1.clear(row, used);
     }
 
-    fn phase_one<'a>(
-        (head, tail): &'a mut Self::Held,
-        signal: Signal<'a>,
-    ) -> impl Future<Output = ()> + Send + 'a {
+    async fn phase_one<'a>((head, tail): &'a mut Self::Held, signal: Signal<'a>) -> Tally {
         let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_one(signal)));
-        async move {
-            join(head, T::phase_one(tail, signal)).await;
-        }
+        let (head, tail) = join(head, T::phase_one(tail, signal)).await;
+        head.unwrap_or_default().with(tail)
     }
 
-    fn tally((head, tail): &Self::Held) -> Tally {
-        head.as_ref()
-            .map_or_else(Tally::default, Entry::tally)
-            .with(T::tally(tail))
-    }
-
-    fn phase_two<'a>(
-        (head, tail): &'a mut Self::Held,
-        ready: &'a Ready,
-        signal: Signal<'a>,
-    ) -> impl Future<Output = ()> + Send + 'a {
+    async fn phase_two<'a>((head, tail): &'a mut Self::Held, ready: &'a Ready, signal: Signal<'a>) {
         let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_two(signal)));
-        async move {
-            join(head, T::phase_two(tail, ready, signal)).await;
-        }
+        join(head, T::phase_two(tail, ready, signal)).await;
     }
 
     fn worst((head, tail): &mut Self::Held) -> Option<BatchFailure<Self::Error>> {
         let tail = T::worst(tail).map(|failure| failure.map(Cause::Tail));
         let head_wins = head
             .as_ref()
-            .and_then(Entry::category)
+            .and_then(|entry| entry.step.category())
             .is_some_and(|category| {
                 tail.as_ref()
                     .is_none_or(|tail| category.severity() >= tail.category.severity())
@@ -351,17 +312,14 @@ where
         join(OptionFuture::from(head.map(Entry::abort)), T::abort(tail)).await;
     }
 
-    fn post_flush((head, tail): Self::Objects) -> impl Future<Output = ()> + Send {
+    async fn post_flush((head, tail): Self::Objects) {
         let head = head.map(|batch| release::<B, _>("post_flush", batch.post_flush()));
-        async move {
-            join(OptionFuture::from(head), T::post_flush(tail)).await;
-        }
+        join(OptionFuture::from(head), T::post_flush(tail)).await;
     }
 }
 
 /// Runs one phase step of batch `B`, records its duration, and gives the
-/// object's next state. An error after `signal` fired classifies
-/// `Transient`, because its result is unknown.
+/// object's next state. See [`Signal`] for the category of a late error.
 async fn run<B, S>(method: Method, signal: Signal<'_>, step: S) -> Step<B::Error>
 where
     B: Batch,
@@ -373,23 +331,22 @@ where
         Method::PreFlush => pre_flush(batch, step).await,
         Method::Flush => flush(batch, step).await,
     };
-    let category = result.as_ref().err().map(|error| {
-        if signal.should_cancel() {
-            ErrorCategory::Transient
-        } else {
-            error.classify_error()
-        }
-    });
-    record(method.name(), started, category);
-    match (result, category) {
-        (Err(error), Some(category)) => Step::Failed {
+    let step = match result {
+        Ok(()) if method == Method::PreFlush => Step::Prepared,
+        Ok(()) => Step::Flushed,
+        Err(cause) => Step::Failed(BatchFailure {
+            batch,
             method,
-            category,
-            error,
-        },
-        _ if method == Method::PreFlush => Step::Prepared,
-        _ => Step::Flushed,
-    }
+            category: if signal.should_cancel() {
+                ErrorCategory::Transient
+            } else {
+                cause.classify_error()
+            },
+            cause,
+        }),
+    };
+    record(method.name(), started, step.category());
+    step
 }
 
 #[instrument(name = "batch.pre_flush", skip_all, fields(batch = batch), err(level = "warn"))]

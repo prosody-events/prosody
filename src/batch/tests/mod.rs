@@ -6,7 +6,10 @@ mod hold;
 mod phases;
 mod signal;
 
-use super::{Batch, Definition, Handle, Now, Signal, batch, register};
+use super::{
+    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Now, Opens, Signal, batch,
+    batch_async, register,
+};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
@@ -31,7 +34,7 @@ const CATEGORIES: [ErrorCategory; 3] = [
 ];
 
 /// A scripted failure, with its category.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 #[error("probe step failed ({0:?})")]
 struct ProbeError(ErrorCategory);
 
@@ -71,11 +74,14 @@ struct Probe {
 /// A context whose session seals with a scripted vote.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
-/// The definitions of a probe subscription.
-type Definitions = (Def, Def, Def);
+/// The definitions of a probe subscription. The last one opens its object.
+type Definitions = (Def, Def, Definition<Opens<Open>>);
 
-/// One probe definition.
+/// One probe definition whose factory makes its object at once.
 type Def = Definition<Now<Make>>;
+
+/// The tables of a probe subscription.
+type Tables = <Definitions as super::set::sealed::Register>::Tables;
 
 /// The factory of one probe definition.
 #[derive(Clone)]
@@ -85,8 +91,12 @@ struct Make {
     log: Log,
 }
 
+/// The factory of a probe definition that opens its object.
+#[derive(Clone)]
+struct Open(Make);
+
 /// The handles of a probe subscription.
-type Handles = (Handle<Make>, Handle<Make>, Handle<Make>);
+type Handles = (Handle<Make>, Handle<Make>, AsyncHandle<Open>);
 
 impl ClassifyError for ProbeError {
     fn classify_error(&self) -> ErrorCategory {
@@ -109,7 +119,7 @@ impl Log {
             .collect()
     }
 
-    /// The positions of every call, in order.
+    /// Every call with its object, in order.
     fn entries(&self) -> Vec<(usize, Call)> {
         self.0.lock().clone()
     }
@@ -154,7 +164,7 @@ impl Drop for Probe {
     }
 }
 
-impl super::Factory for Make {
+impl Factory for Make {
     type Batch = Probe;
 
     fn make(&self) -> Probe {
@@ -164,6 +174,14 @@ impl super::Factory for Make {
             steps: self.steps,
             log: self.log.clone(),
         }
+    }
+}
+
+impl AsyncFactory for Open {
+    type Batch = Probe;
+
+    fn open(&self) -> impl Future<Output = Result<Probe, ProbeError>> + Send {
+        ready(Ok(self.0.make()))
     }
 }
 
@@ -177,21 +195,21 @@ impl Arbitrary for Steps {
     }
 }
 
-/// Registers one probe subscription with `rows` rows.
-fn subscribe(steps: [Steps; OBJECTS], log: &Log, rows: u32) -> (Handles, Tables) {
+/// Registers one probe subscription with one row.
+fn subscribe(steps: [Steps; OBJECTS], log: &Log) -> (Handles, Tables) {
     let [a, b, c] = steps;
-    let make = |id, steps| {
-        batch(Make {
-            id,
-            steps,
-            log: log.clone(),
-        })
+    let make = |id, steps| Make {
+        id,
+        steps,
+        log: log.clone(),
     };
-    register((make(0, a), make(1, b), make(2, c)), rows, Duration::ZERO)
+    let definitions = (
+        batch(make(0, a)),
+        batch(make(1, b)),
+        batch_async(Open(make(2, c))),
+    );
+    register(definitions, 1, Duration::ZERO)
 }
-
-/// The tables of a probe subscription.
-type Tables = <Definitions as super::set::sealed::Register>::Tables;
 
 /// A context whose seals vote `vote`.
 fn context(vote: StageVote) -> Context {

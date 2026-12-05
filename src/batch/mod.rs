@@ -3,8 +3,8 @@
 //! A batch object holds work that a handler gives to another system: rows to
 //! insert, request lines, or an open database transaction. A [`Definition`]
 //! tells Prosody how to make the object. The subscription registers each
-//! definition with `subscribe_with`, which gives one [`Handle`] or
-//! [`AsyncHandle`] for each. In the handler,
+//! definition with `subscribe_with`, which builds the handler from one
+//! [`Handle`] or [`AsyncHandle`] for each. In the handler,
 //! [`EventContext::batch`](crate::consumer::event_context::EventContext::batch)
 //! returns the object of the current attempt. Prosody makes the object at the
 //! first access in the attempt. Later accesses return the same object.
@@ -46,6 +46,7 @@
 //! - Do not use the event context inside a batch method.
 
 use std::any::type_name;
+use std::error::Error;
 use std::fmt::{self, Debug, Formatter};
 use std::future::{Ready, ready};
 use std::marker::PhantomData;
@@ -54,7 +55,6 @@ use std::sync::Arc;
 use tokio::sync::OwnedMappedMutexGuard;
 
 use crate::error::ClassifyError;
-use std::error::Error;
 
 mod attempt;
 mod error;
@@ -137,7 +137,7 @@ pub trait AsyncFactory: Send + Sync + 'static {
 }
 
 /// A batch definition: the factory of one batch type. Give it to
-/// `subscribe_with`, which gives the handle that a handler uses.
+/// `subscribe_with`, which gives its handle to the handler that it builds.
 pub struct Definition<K>(K);
 
 /// A factory that makes its object at once.
@@ -148,6 +148,10 @@ pub struct Opens<F>(F);
 
 /// Proof that a subscription registered a definition whose factory makes its
 /// object at once. Only `subscribe_with` makes it.
+///
+/// A handle names its factory type, because a factory can capture state, and
+/// a handle without that type needs a trait object. A handler that stores a
+/// handle names a factory struct or a `fn() -> B` factory.
 pub struct Handle<F: Factory>(Arc<Table<F, F::Batch>>);
 
 /// Proof that a subscription registered a definition whose factory opens its
@@ -155,7 +159,7 @@ pub struct Handle<F: Factory>(Arc<Table<F, F::Batch>>);
 pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<F, F::Batch>>);
 
 /// Exclusive access to the object of one attempt. It dereferences to the
-/// object. Drop it before the handler returns.
+/// object. Drop it before the handler returns and before a commit.
 pub struct BatchGuard<'a, B> {
     object: Guard<B>,
     context: PhantomData<&'a ()>,

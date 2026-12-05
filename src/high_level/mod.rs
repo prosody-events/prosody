@@ -95,7 +95,21 @@ macro_rules! impl_subscribe {
             T::Output: Sync + 'static,
             T::Error: Sync + 'static,
         {
-            /// Subscribes the consumer with the provided handler.
+            /// Subscribes the consumer with the provided handler. This is
+            /// [`Self::subscribe_with`] with no batch definitions.
+            pub fn subscribe(
+                &self,
+                handler: T,
+            ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
+            {
+                self.subscribe_inner((), |()| handler)
+            }
+
+            /// Registers the batch definitions, builds the handler from
+            /// their handles, and subscribes the consumer with it. The
+            /// handles come in the order of the definitions. Only these
+            /// handles reach the batch objects of this subscription. See
+            /// [`crate::batch`].
             ///
             /// A configured subsystem answers requests. Without one, the
             /// consumer processes events without answers.
@@ -104,35 +118,16 @@ macro_rules! impl_subscribe {
             ///
             /// Returns an error when the consumer is unconfigured, already
             /// subscribed, or cannot be initialized.
-            pub fn subscribe(
+            pub fn subscribe_with<S, F>(
                 &self,
-                handler: T,
-            ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
-            {
-                self.subscribe_inner(handler, ())
-            }
-
-            /// Subscribes the consumer with the provided handler and batch
-            /// definitions. Returns one handle for each definition, in the
-            /// same order. Only these handles reach the batch objects of
-            /// this subscription. See [`crate::batch`].
-            ///
-            /// # Errors
-            ///
-            /// Returns an error when the consumer is unconfigured, already
-            /// subscribed, or cannot be initialized.
-            pub fn subscribe_with<S>(
-                &self,
-                handler: T,
                 definitions: S,
-            ) -> impl Future<Output = Result<S::Handles, HighLevelClientError<MessageCodecError<T>>>>
-                   + Send
-                   + '_
+                build: F,
+            ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
             where
                 S: DefinitionSet + Send + 'static,
-                S::Handles: Send,
+                F: FnOnce(S::Handles) -> T + Send + 'static,
             {
-                self.subscribe_inner(handler, definitions)
+                self.subscribe_inner(definitions, build)
             }
         }
     };

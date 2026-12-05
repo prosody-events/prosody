@@ -31,12 +31,8 @@ impl Signal<'_> {
 
     /// Completes when the signal fires.
     pub async fn on_cancel(&self) {
-        loop {
-            let mut notified = pin!(self.0.notify.notified());
-            notified.as_mut().enable();
-            if self.should_cancel() {
-                return;
-            }
+        let notified = self.0.notify.notified();
+        if !self.should_cancel() {
             notified.await;
         }
     }
@@ -53,8 +49,9 @@ impl Clock {
     ///
     /// The phase floor is the later of the attempt's cancel and `floor` after
     /// the start of `work`. So a handler that used its whole budget still gets
-    /// `floor` for its phases. One clock covers the stage and both phases, so
-    /// an attempt takes at most its budget plus one floor before the signal.
+    /// `floor` for its phases. One clock covers the stage and both phases at
+    /// the end of an attempt, so an attempt takes at most its budget plus one
+    /// floor before that signal.
     pub(crate) async fn watch<C, F>(&self, context: &C, floor: Duration, work: F) -> F::Output
     where
         C: EventContext,

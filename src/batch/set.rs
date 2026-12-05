@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
-/// or a flat tuple of up to eight definitions. Its handles come in the same
-/// order. A subscription holds at most eight definitions, because an attempt
+/// or a flat tuple of up to eight definitions. `subscribe_with` builds the
+/// handler from its handles, which come in the same order. A subscription holds at most eight definitions, because an attempt
 /// marks the definitions that it used in eight bits.
 ///
 /// Prosody implements this trait, and no other crate can.
@@ -48,11 +48,10 @@ pub(crate) mod sealed {
 use sealed::{Register, Single};
 
 /// Builds the tables and handles of `definitions` for one subscription with
-/// `rows` rows. The phases of its attempts get at least `floor` before their
-/// cancel signal fires.
+/// `rows` rows. See [`Subscription::new`] for `floor`.
 pub(crate) fn register<S: DefinitionSet>(
     definitions: S,
-    rows: u32,
+    rows: usize,
     floor: Duration,
 ) -> (S::Handles, S::Tables) {
     definitions.register(&Subscription::new(rows, floor))

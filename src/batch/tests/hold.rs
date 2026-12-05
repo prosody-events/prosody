@@ -1,36 +1,50 @@
 //! The hold gate: which accesses it allows, and the commit that a handler
 //! asks for in the middle of its call.
 
-use super::{Call, Log, ProbeError, Steps, context, subscribe};
-use crate::batch::{ApplyError, AttemptError, HoldError, PhaseFailure, run};
+use super::{Call, Context, Log, Make, ProbeError, Steps, context, subscribe};
+use crate::batch::{
+    ApplyError, AttemptError, Factory, Flushed, HoldError, OpenError, PhaseFailure, batch_async,
+    register, run,
+};
 use crate::consumer::event_context::EventContext;
-use crate::error::ErrorCategory;
+use crate::consumer::middleware::tests::test_support::{
+    MockEventContext, cart, committed_json_value, recording_session,
+};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
-use crate::state::descriptor::Registered;
+use crate::state::descriptor::{CellStateError, Registered};
+use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
+use crate::state::tests::support::UnavailableState;
+use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::poll;
+use serde_json::json;
+use std::future::ready;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
+use std::time::Duration;
 use tokio::task::yield_now;
+use uuid::Uuid;
+
+/// An object without a prepare.
+const PLAIN: Steps = Steps {
+    prepares: false,
+    prepare: None,
+    flush: None,
+};
 
 /// An object without a prepare, and an object with one.
 const STEPS: [Steps; 3] = [
-    Steps {
-        prepares: false,
-        prepare: None,
-        flush: None,
-    },
+    PLAIN,
     Steps {
         prepares: true,
-        prepare: None,
-        flush: None,
+        ..PLAIN
     },
-    Steps {
-        prepares: false,
-        prepare: None,
-        flush: None,
-    },
+    PLAIN,
 ];
 
 /// A mid-handler commit runs both phases on the objects used so far, before
@@ -38,20 +52,17 @@ const STEPS: [Steps; 3] = [
 #[tokio::test]
 async fn commit_flushes_the_used_objects_first() -> Result<()> {
     let log = Log::default();
-    let ((a, b, _), tables) = subscribe(STEPS, &log, 1);
+    let ((a, b, _), tables) = subscribe(STEPS, &log);
     let view = &log;
     let result = run(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         drop(context.batch(&b)?);
-        let applied = commit(&context).await;
+        let applied = apply(&context).await;
         Ok::<_, HoldError>((applied, view.entries()))
     })
     .await;
 
-    let Ok(flushed) = result else {
-        bail!("the attempt failed");
-    };
-    let (applied, during) = flushed.into_parts().0;
+    let (applied, during) = output(result)?;
     applied?;
     ensure!(
         during
@@ -78,25 +89,72 @@ async fn commit_flushes_the_used_objects_first() -> Result<()> {
     Ok(())
 }
 
-/// A commit fails `Busy` while a guard is alive, and writes nothing. A second
-/// access fails `Busy` too.
+/// A keyed-state `commit()` flushes the used objects before it writes. With
+/// a live guard, the commit fails `Busy` and writes nothing.
+#[tokio::test]
+async fn keyed_state_commit_flushes_first() -> Result<()> {
+    for guarded in [false, true] {
+        let log = Log::default();
+        let ((a, ..), tables) = subscribe(STEPS, &log);
+        let mut registry = CollectionDefRegistry::default();
+        registry.register(&cart(), CollectionDef::new(None))?;
+        let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
+        let event = EventRef::Message {
+            dedup_id: Uuid::new_v4(),
+        };
+        let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
+        let view = &log;
+        let context = MockEventContext::new().with_session(session);
+        let result = Box::pin(run(&tables, context, |context| async move {
+            let guard = context.batch(&a)?;
+            let guard = guarded.then_some(guard);
+            let cart = context.state(Registered::new(cart()))?;
+            cart.set(json!(1_u8)).await?;
+            let committed = cart.commit().await.map(drop);
+            drop(guard);
+            Ok::<_, color_eyre::Report>((committed, view.calls(0)))
+        }))
+        .await;
+
+        let (committed, during) = output(result)?;
+        let stored = committed_json_value(&cells, key, "cart").await?;
+        if guarded {
+            ensure!(matches!(
+                committed,
+                Err(CellStateError::Access(StateAccessError::Apply(
+                    ApplyError::Busy { .. }
+                )))
+            ));
+            ensure!(during == [Call::Made], "the commit ran {during:?}");
+            ensure!(stored.is_none(), "a failed commit wrote {stored:?}");
+        } else {
+            committed?;
+            ensure!(
+                during == [Call::Made, Call::Flush],
+                "the commit ran {during:?}"
+            );
+            ensure!(stored == Some(json!(1_u8)), "the commit wrote {stored:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A commit fails `Busy` while a guard is alive. A second access fails `Busy`
+/// too.
 #[tokio::test]
 async fn live_guard_fails_busy() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log, 1);
+    let ((a, ..), tables) = subscribe(STEPS, &log);
     let result = run(&tables, context(StageVote::Ready), |context| async move {
         let guard = context.batch(&a)?;
         let second = context.batch(&a).map(drop);
-        let applied = commit(&context).await;
+        let applied = apply(&context).await;
         drop(guard);
         Ok::<_, HoldError>((second, applied))
     })
     .await;
 
-    let Ok(flushed) = result else {
-        bail!("the attempt failed");
-    };
-    let (second, applied) = flushed.into_parts().0;
+    let (second, applied) = output(result)?;
     ensure!(second == Err(HoldError::Busy));
     ensure!(matches!(
         applied,
@@ -107,11 +165,12 @@ async fn live_guard_fails_busy() -> Result<()> {
 }
 
 /// A guard that is alive when the handler returns fails the attempt
-/// `Transient`, and every object aborts.
+/// `Transient`. The lent object ends by a drop with its guard, and the other
+/// objects abort.
 #[tokio::test]
 async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let log = Log::default();
-    let ((a, b, _), tables) = subscribe(STEPS, &log, 1);
+    let ((a, b, _), tables) = subscribe(STEPS, &log);
     let outer = context(StageVote::Ready);
     let mut kept = None;
     let (slot, view) = (&mut kept, &outer);
@@ -123,12 +182,16 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     .await;
     drop(kept);
 
+    let Err(error) = result else {
+        bail!("the attempt succeeded");
+    };
+    ensure!(error.classify_error() == ErrorCategory::Transient);
     ensure!(matches!(
-        result,
-        Err(AttemptError::Phase {
+        error,
+        AttemptError::Phase {
             failure: PhaseFailure::Lent { .. },
             ..
-        })
+        }
     ));
     ensure!(log.calls(1) == [Call::Made, Call::Abort, Call::Dropped]);
     ensure!(log.calls(0) == [Call::Made, Call::Dropped]);
@@ -141,17 +204,14 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
 #[tokio::test]
 async fn accesses_outside_the_attempt_fail() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log, 1);
-    let ((foreign, ..), _) = subscribe(STEPS, &log, 1);
+    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let ((foreign, ..), _) = subscribe(STEPS, &log);
     let outer = context(StageVote::Ready);
     let inside = run(&tables, outer.clone(), |context| async move {
         Ok::<_, ProbeError>(context.batch(&foreign).map(drop))
     })
     .await;
-    let Ok(inside) = inside else {
-        bail!("the attempt failed");
-    };
-    ensure!(inside.into_parts().0 == Err(HoldError::Unregistered));
+    ensure!(output(inside)? == Err(HoldError::Unregistered));
     ensure!(outer.batch(&a).map(drop) == Err(HoldError::Terminated));
 
     let bare = context(StageVote::Ready);
@@ -159,29 +219,58 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
         Ok::<_, ProbeError>(context.batch(&a).map(drop))
     })
     .await;
-    let Ok(unarmed) = unarmed else {
-        bail!("the attempt failed");
-    };
-    ensure!(unarmed.into_parts().0 == Err(HoldError::Unregistered));
+    ensure!(output(unarmed)? == Err(HoldError::Unregistered));
     ensure!(log.entries().is_empty());
     Ok(())
 }
 
+/// A context of an earlier attempt epoch cannot reach the open attempt. Its
+/// access fails `Terminated`, and its commit flushes nothing.
+#[tokio::test]
+async fn earlier_epoch_is_fenced() -> Result<()> {
+    let log = Log::default();
+    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let session = UnavailableState::new();
+    let stale: Context = MockEventContext::new().with_session(session.clone());
+    let current: Context = MockEventContext::new().with_session(session.next_attempt());
+    let view = &log;
+    let result = run(&tables, current, |context| async move {
+        drop(context.batch(&a)?);
+        let refused = stale.batch(&a).map(drop);
+        let applied = apply(&stale).await;
+        Ok::<_, HoldError>((refused, applied, view.entries()))
+    })
+    .await;
+
+    let (refused, applied, during) = output(result)?;
+    ensure!(refused == Err(HoldError::Terminated));
+    applied?;
+    ensure!(
+        during == [(0, Call::Made)],
+        "the stale commit ran {during:?}"
+    );
+    Ok(())
+}
+
 /// A failed flush during a commit fails the commit with the flush's
-/// category.
+/// category, and the attempt with it. The object then aborts.
 #[tokio::test]
 async fn failed_commit_keeps_the_category() -> Result<()> {
     let log = Log::default();
     let mut steps = STEPS;
     steps[0].flush = Some(ErrorCategory::Permanent);
-    let ((a, ..), tables) = subscribe(steps, &log, 1);
+    let ((a, ..), tables) = subscribe(steps, &log);
     let result = run(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
-        Ok::<_, HoldError>(commit(&context).await)
+        Ok::<_, HoldError>(apply(&context).await)
     })
     .await;
-    let Err(AttemptError::Phase { output, failure }) = result else {
+    let Err(error) = result else {
         bail!("the attempt did not fail");
+    };
+    ensure!(error.classify_error() == ErrorCategory::Permanent);
+    let AttemptError::Phase { output, failure } = error else {
+        bail!("the handler failed");
     };
     ensure!(matches!(
         output,
@@ -191,6 +280,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
         }))
     ));
     ensure!(matches!(failure, PhaseFailure::Batch(_)));
+    ensure!(log.calls(0).ends_with(&[Call::Abort, Call::Dropped]));
     Ok(())
 }
 
@@ -199,12 +289,12 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
 #[tokio::test]
 async fn cancelled_commit_leaves_no_answer() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log, 1);
+    let ((a, ..), tables) = subscribe(STEPS, &log);
     let view = &log;
     let result = run(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         {
-            let mut first = pin!(commit(&context));
+            let mut first = pin!(apply(&context));
             while view.calls(0) != [Call::Made, Call::Flush] {
                 if poll!(first.as_mut()).is_ready() {
                     return Ok(Err(StateAccessError::Terminated));
@@ -212,15 +302,12 @@ async fn cancelled_commit_leaves_no_answer() -> Result<()> {
                 yield_now().await;
             }
         }
-        let second = commit(&context).await;
+        let second = apply(&context).await;
         Ok::<_, HoldError>(second.map(|()| view.calls(0)))
     })
     .await;
 
-    let Ok(flushed) = result else {
-        bail!("the attempt failed");
-    };
-    let during = flushed.into_parts().0?;
+    let during = output(result)??;
     ensure!(
         during == [Call::Made, Call::Flush, Call::Flush],
         "the commits ran {during:?}"
@@ -228,8 +315,91 @@ async fn cancelled_commit_leaves_no_answer() -> Result<()> {
     Ok(())
 }
 
+/// A commit from outside the handler call ends with the call. When the call
+/// returns before the serve takes the commit, the commit gets `Terminated`.
+/// When the serve took it first, the serve ends first and the commit
+/// flushes.
+#[tokio::test]
+async fn outside_commit_ends_with_the_call() -> Result<()> {
+    for served in [false, true] {
+        let log = Log::default();
+        let ((a, ..), tables) = subscribe(STEPS, &log);
+        let outer = context(StageVote::Ready);
+        let mut outside = pin!(apply(&outer));
+        let pending = &mut outside;
+        let result = run(&tables, outer.clone(), |context| async move {
+            drop(context.batch(&a)?);
+            let asked = poll!(pending.as_mut()).is_pending();
+            if served {
+                yield_now().await;
+            }
+            Ok::<_, HoldError>(asked)
+        })
+        .await;
+
+        ensure!(output(result)?, "the outside commit did not wait");
+        let Poll::Ready(answer) = poll!(outside.as_mut()) else {
+            bail!("the outside commit outlived the call");
+        };
+        if served {
+            answer?;
+            ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Flush, Call::Dropped]);
+        } else {
+            ensure!(matches!(answer, Err(StateAccessError::Terminated)));
+            ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
+        }
+    }
+    Ok(())
+}
+
+/// An async factory opens the object at the first access that succeeds. A
+/// failed open keeps its category, and a later access returns the same
+/// object.
+#[tokio::test]
+async fn async_factory_opens_once() -> Result<()> {
+    let log = Log::default();
+    let make = Make {
+        id: 0,
+        steps: PLAIN,
+        log: log.clone(),
+    };
+    let failed = AtomicBool::new(false);
+    let open = move || {
+        ready(if failed.swap(true, Ordering::Relaxed) {
+            Ok(make.make())
+        } else {
+            Err(ProbeError(ErrorCategory::Transient))
+        })
+    };
+    let (handle, tables) = register(batch_async(open), 1, Duration::ZERO);
+    let result = run(&tables, context(StageVote::Ready), |context| async move {
+        let first = context.batch_async(&handle).await.map(drop);
+        let second = context.batch_async(&handle).await.map(drop);
+        let third = context.batch_async(&handle).await.map(drop);
+        Ok::<_, HoldError>((first, second.is_ok() && third.is_ok()))
+    })
+    .await;
+
+    let (first, opened) = output(result)?;
+    let Err(error @ OpenError::Open(_)) = first else {
+        bail!("the first open did not fail in the factory");
+    };
+    ensure!(error.classify_error() == ErrorCategory::Transient);
+    ensure!(opened, "a later access failed");
+    ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
+    Ok(())
+}
+
+/// The handler's output of an attempt that succeeded.
+fn output<O, P, E, F>(result: Result<Flushed<O, P>, AttemptError<E, O, F>>) -> Result<O> {
+    let Ok(flushed) = result else {
+        bail!("the attempt failed");
+    };
+    Ok(flushed.into_parts().0)
+}
+
 /// The first step of a mid-handler commit.
-async fn commit<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+async fn apply<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
     context
         .state(Registered::new(LifecycleAccess))?
         .holds()

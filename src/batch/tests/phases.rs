@@ -92,7 +92,9 @@ impl Script {
             .into_iter()
             .max_by_key(|category| category.severity());
         let outcome = match (stage, batch) {
-            (Some(stage), Some(batch)) if batch.severity() > category(stage).severity() => {
+            (Some(stage), Some(batch))
+                if category(stage).is_some_and(|stage| batch.severity() > stage.severity()) =>
+            {
                 Outcome::Batch(batch)
             }
             (Some(stage), _) => stage,
@@ -147,7 +149,8 @@ impl Arbitrary for Attempts {
 
 /// The attempt's outcome matches the model, and each object gets the calls
 /// that the model gives it. A prepared object flushes only after every step
-/// of phase 1 returned. The most severe failure decides the category.
+/// of phase 1 returned. The most severe failure decides the category, and the
+/// attempt's error classifies as the model's category.
 #[test]
 fn prop_batch_attempt_equivalence() {
     fn property(script: Script) -> TestResult {
@@ -156,12 +159,16 @@ fn prop_batch_attempt_equivalence() {
             Err(error) => return TestResult::error(error.to_string()),
         };
         let log = Log::default();
-        let (handles, tables) = subscribe(script.steps, &log, 1);
-        let outcome = runtime.block_on(attempt(&tables, &handles, context(script.vote), &script));
+        let (handles, tables) = subscribe(script.steps, &log);
+        let (outcome, classified) =
+            runtime.block_on(attempt(&tables, &handles, context(script.vote), &script));
 
         let (expected, calls) = script.model();
         if outcome != expected {
             return TestResult::error(format!("outcome {outcome:?}, model {expected:?}"));
+        }
+        if classified != category(expected) {
+            return TestResult::error(format!("{outcome:?} classified as {classified:?}"));
         }
         for (id, expected) in calls.iter().enumerate() {
             let actual = log.calls(id);
@@ -173,9 +180,9 @@ fn prop_batch_attempt_equivalence() {
         let last_prepare = entries
             .iter()
             .rposition(|(_, call)| *call == Call::PreFlush);
-        let first_second = entries.iter().position(|(id, call)| {
-            *call == Call::Flush && script.steps[*id].prepares && script.used[*id]
-        });
+        let first_second = entries
+            .iter()
+            .position(|(id, call)| *call == Call::Flush && script.steps[*id].prepares);
         if let (Some(prepare), Some(flush)) = (last_prepare, first_second)
             && flush < prepare
         {
@@ -201,7 +208,7 @@ fn prop_batch_lifecycle() {
         let Some(steps) = attempts.0.first().map(|(script, _)| script.steps) else {
             return TestResult::discard();
         };
-        let (handles, tables) = subscribe(steps, &log, 1);
+        let (handles, tables) = subscribe(steps, &log);
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
             log.clear();
             let context = context(script.vote);
@@ -247,28 +254,30 @@ fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(property as fn(Attempts) -> TestResult);
 }
 
-/// Runs one scripted attempt, then calls `post_flush` of a success.
-async fn attempt(tables: &Tables, handles: &Handles, context: Context, script: &Script) -> Outcome {
+/// Runs one scripted attempt, then calls `post_flush` of a success. Returns
+/// the outcome and the category of the attempt's error.
+async fn attempt(
+    tables: &Tables,
+    handles: &Handles,
+    context: Context,
+    script: &Script,
+) -> (Outcome, Option<ErrorCategory>) {
     let (a, b, c) = handles;
     let result = run(tables, context, |context| async move {
-        if script.used[0] {
-            drop(
-                context
-                    .batch(a)
-                    .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
-            );
-        }
-        if script.used[1] {
-            drop(
-                context
-                    .batch(b)
-                    .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
-            );
+        for (handle, used) in [a, b].into_iter().zip(script.used) {
+            if used {
+                drop(
+                    context
+                        .batch(handle)
+                        .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
+                );
+            }
         }
         if script.used[2] {
             drop(
                 context
-                    .batch(c)
+                    .batch_async(c)
+                    .await
                     .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
             );
         }
@@ -277,7 +286,8 @@ async fn attempt(tables: &Tables, handles: &Handles, context: Context, script: &
             .map_or(Ok(()), |category| Err(ProbeError(category)))
     })
     .await;
-    match result {
+    let classified = result.as_ref().err().map(ClassifyError::classify_error);
+    let outcome = match result {
         Ok(flushed) => {
             Tables::post_flush(flushed.into_parts().1).await;
             Outcome::Ok
@@ -289,13 +299,17 @@ async fn attempt(tables: &Tables, handles: &Handles, context: Context, script: &
             PhaseFailure::StageAbandoned => Outcome::StageAbandoned,
             PhaseFailure::Lent { .. } => Outcome::Lent,
         },
-    }
+    };
+    (outcome, classified)
 }
 
-/// The category of a stage outcome.
-fn category(outcome: Outcome) -> ErrorCategory {
+/// The category of each outcome, written apart from the classification code.
+fn category(outcome: Outcome) -> Option<ErrorCategory> {
     match outcome {
-        Outcome::StageAbandoned => PhaseFailure::<ProbeError>::StageAbandoned.classify_error(),
-        _ => PhaseFailure::<ProbeError>::StageRejected.classify_error(),
+        Outcome::Ok => None,
+        Outcome::Handler(category) | Outcome::Batch(category) => Some(category),
+        Outcome::StageRejected => Some(ErrorCategory::Permanent),
+        Outcome::StageAbandoned => Some(ErrorCategory::Terminal),
+        Outcome::Lent => Some(ErrorCategory::Transient),
     }
 }

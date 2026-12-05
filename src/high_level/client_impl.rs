@@ -347,12 +347,14 @@ where
         (built, config)
     }
 
-    pub(super) async fn subscribe_inner<S: DefinitionSet>(
+    pub(super) async fn subscribe_inner<S, F>(
         &self,
-        handler: T,
         definitions: S,
-    ) -> Result<S::Handles, HighLevelClientError<MessageCodecError<T>>>
+        make: F,
+    ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>
     where
+        S: DefinitionSet,
+        F: FnOnce(S::Handles) -> T,
         T: Clone,
         T::Output: Sync + 'static,
         T::Error: Sync + 'static,
@@ -383,6 +385,7 @@ where
 
         let (rows, floor) = config.batch_layout();
         let (registered, tables) = register(definitions, rows, floor);
+        let handler = make(registered);
         let leaf = LeafHandler::with_tables(handler.clone(), tables);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             Self::build_consumer(
@@ -422,7 +425,7 @@ where
             handler,
         };
 
-        Ok(registered)
+        Ok(())
     }
 
     /// Unsubscribes the consumer.

@@ -3,7 +3,8 @@
 //! This module defines abstractions for delivering shutdown signals and
 //! managing timer scheduling within message handlers. It provides:
 //! - `EventContext`: Trait for handler contexts to schedule, unschedule, clear,
-//!   and list timers, bind keyed-state descriptors, and detect shutdown.
+//!   and list timers, bind keyed-state descriptors, detect shutdown, and reach
+//!   the attempt's batch objects.
 //! - `TerminationSignals`: Internal trait for distinguishing shutdown from
 //!   message-level cancellation (used by retry middleware).
 //! - `PartitionEventContext<T, S>`: Concrete `EventContext` implementation
@@ -217,7 +218,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Returns the current attempt's object of a registered batch. The first
     /// access in an attempt makes the object. Later accesses in the same
-    /// attempt return it again. Drop the guard before the handler returns.
+    /// attempt return it again. See [`BatchGuard`] for when to drop the guard.
     ///
     /// # Errors
     ///
@@ -237,7 +238,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Returns the current attempt's object of a registered batch whose
     /// factory opens it. The first access in an attempt opens the object.
-    /// Later accesses in the same attempt return it again.
+    /// Later accesses in the same attempt return it again. See [`BatchGuard`]
+    /// for when to drop the guard.
     ///
     /// # Errors
     ///

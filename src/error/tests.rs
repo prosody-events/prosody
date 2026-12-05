@@ -55,3 +55,25 @@ fn retry_alert_fires_once_at_the_first_failure_that_does_not_heal() {
         }
     }
 }
+
+/// The severity order and the metric labels are fixed. Retry and the end of
+/// an attempt rank failures by this order, and dashboards read the labels.
+#[test]
+fn each_category_keeps_its_severity_and_label() {
+    let frozen = [
+        (ErrorCategory::Permanent, "permanent"),
+        (ErrorCategory::Transient, "transient"),
+        (ErrorCategory::Terminal, "terminal"),
+    ];
+    for pair in frozen.windows(2) {
+        assert!(
+            pair[0].0.severity() < pair[1].0.severity(),
+            "{:?} must rank below {:?}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    for (category, label) in frozen {
+        assert_eq!(category.label(), label);
+    }
+}

@@ -1,10 +1,11 @@
 //! The event settlement boundary.
 //!
 //! The leaf stages keyed state at the end of each successful attempt, inside
-//! retry, concurrently with the first phase of the attempt's batch objects. The boundary closes the session gate after the middleware stack
-//! returns, and takes that stage result. A successful final result promotes
-//! the stage, records the message dedup id, and commits the source. Every
-//! other non-terminal result restores the stage before the source commits. A
+//! retry, concurrently with the first phase of the attempt's batch objects.
+//! The boundary closes the session gate after the middleware stack returns.
+//! Then it takes that stage result. A successful final result promotes the
+//! stage, records the message dedup id, and commits the source. Every other
+//! non-terminal result restores the stage before the source commits. A
 //! terminal result abandons the source and leaves the stage to admission. The
 //! blanket `EventHandler` implementation and `RetryHandler` use this same
 //! boundary.

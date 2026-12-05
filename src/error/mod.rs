@@ -133,7 +133,8 @@ impl RetryAlert {
         }
     }
 
-    /// Returns error for the first call and warn for each later call.
+    /// Returns the error level for the first call and the warn level for each
+    /// later call.
     pub(crate) fn once(&self) -> Level {
         if self.0.swap(true, Ordering::Relaxed) {
             Level::WARN

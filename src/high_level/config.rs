@@ -261,28 +261,22 @@ impl ModeConfiguration {
 
     /// The row count and the phase floor of a batch subscription.
     ///
-    /// Each in-flight event holds one row. A partition holds at most
+    /// Each in-flight event holds one row. The consumer holds at most
     /// `max_uncommitted` messages, and as many timers of each type. The
     /// phases of an attempt get at least a quarter of the smaller of the
-    /// handler timeout and the rest of the stall threshold. Then the cancel
-    /// signal of the phases can fire.
-    pub(crate) fn batch_layout(&self) -> (u32, Duration) {
-        let (consumer, common) = match self {
-            Self::Pipeline {
-                consumer, common, ..
-            }
-            | Self::LowLatency {
-                consumer, common, ..
-            }
-            | Self::BestEffort { consumer, common } => (consumer, common),
-        };
+    /// handler timeout and the rest of the stall threshold. This keeps time
+    /// for both phases before their cancel signal fires.
+    pub(crate) fn batch_layout(&self) -> (usize, Duration) {
+        let consumer = self.consumer_config();
+        let (Self::Pipeline { common, .. }
+        | Self::LowLatency { common, .. }
+        | Self::BestEffort { common, .. }) = self;
         let stall = consumer.stall_threshold;
         let timeout = common.timeout.effective(stall);
-        let rows = consumer
-            .max_uncommitted
-            .saturating_mul(1 + TimerType::COUNT);
         (
-            u32::try_from(rows).unwrap_or(u32::MAX),
+            consumer
+                .max_uncommitted
+                .saturating_mul(1 + TimerType::COUNT),
             timeout.min(stall.saturating_sub(timeout)) / 4,
         )
     }

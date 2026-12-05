@@ -50,8 +50,8 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 /// results explicitly.
 ///
 /// The leaf's output carries the flushed objects to `after_commit`, which
-/// calls their `post_flush` before the handler's own hook. Each other end
-/// drops them. A failure at the end of a successful call reaches the
+/// calls their `post_flush` before the handler's own hook. A failed attempt
+/// and `after_abort` drop them. A failure at the end of a successful call reaches the
 /// handler's `after_abort` hook with the call's output.
 ///
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
@@ -162,9 +162,7 @@ where
             Err(AttemptError::Handler(error)) => {
                 self.handler.after_commit(context, Err(error)).await;
             }
-            Err(AttemptError::Phase { output, .. }) => {
-                self.handler.after_abort(context, Ok(output)).await;
-            }
+            phase @ Err(AttemptError::Phase { .. }) => self.after_abort(context, phase).await,
         }
     }
 

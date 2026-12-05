@@ -157,10 +157,10 @@ pub(crate) struct AttemptEpoch(u64);
 
 impl AttemptEpoch {
     /// The epoch a freshly-minted session pins (attempt 1).
-    pub(crate) const INITIAL: Self = Self(0);
+    pub(in crate::state) const INITIAL: Self = Self(0);
 
     /// The next epoch — see the wrapping rationale on the type.
-    fn next(self) -> Self {
+    pub(in crate::state) fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
     }
 }

@@ -21,7 +21,8 @@
 //! One live path answers a record whose keyed-state writes did not last. A
 //! permanently rejected stage still commits and still fires this hook, so the
 //! answer carries the handler's own result. It never reports the durability of
-//! the writes behind it.
+//! the writes behind it. When an object of the attempt prepares, a rejected
+//! stage fails the attempt `Permanent`, so the answer carries that failure.
 use super::handler::{HandlerMethod, OnExcise, OnMessage};
 use super::{FallibleHandler, Settlement, SettlementHandler};
 use crate::batch::Flushed;
