@@ -18,17 +18,20 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::SettlementHandler;
-use crate::Key;
+use super::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
+use crate::consumer::partition::{Run, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::marker::RunList;
+use crate::{EventIdentity, Key};
 
-/// The messages of one run of a key and their dedup ids, in offset order. A
-/// run is never empty.
+/// The messages of one [`Run`] and their dedup ids, in offset order.
+///
+/// Only a run makes it, so it holds the run's rules: it is never empty, and
+/// every message has the head's key. The ids match the messages one to one.
 pub(crate) struct RunMessages<P> {
-    key: Key,
     messages: Vec<ConsumerMessage<P>>,
     ids: RunIds,
     shutdown: watch::Receiver<ShutdownPhase>,
@@ -41,27 +44,24 @@ pub(crate) struct RunIds {
     list: RunList,
 }
 
-/// The calls of one run and how the run ended.
+/// How the calls of one run ended in the stack.
 ///
-/// `calls` holds one result for each call that ran, in offset order. Every
-/// call that ran gets exactly one apply hook from the run settle.
-pub(crate) struct Ran<O, E> {
-    /// The result of each call that ran.
-    pub(crate) calls: Vec<Result<O, E>>,
-    /// How the run ended.
-    pub(crate) end: RunEnd,
-}
-
-/// How a run ended in the stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RunEnd {
-    /// The calls that ran ended their attempt. A cut leaves the rest of the
-    /// run for a new attempt.
-    Ended(Option<Cut>),
+/// Each variant holds one result for each call that ran, in offset order.
+/// The run settle gives each of them exactly one apply hook.
+pub(crate) enum Ran<O, E> {
+    /// Every call that ran returned an output that settles its event, and
+    /// the calls ended their attempt. `first` is the output of the end, which
+    /// carries the run's flushed objects. `rest` holds the outputs of calls 2
+    /// onward. A cut leaves the messages after the calls for a new attempt.
+    Ended {
+        first: O,
+        rest: Vec<O>,
+        cut: Option<Cut>,
+    },
     /// Every message of the run processes again, alone.
-    Split(SplitCause),
+    Split(SplitCause, Vec<Result<O, E>>),
     /// A terminal error or shutdown stopped the run. Every source aborts.
-    Abandoned,
+    Abandoned(Vec<Result<O, E>>),
 }
 
 /// Why a run stopped before its last message. The calls that ran settle.
@@ -78,8 +78,12 @@ pub(crate) enum Cut {
 /// Why a run processes each of its messages again, alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitCause {
-    /// A layer above the calls refused the run.
-    Gate(&'static str),
+    /// The key has deferred messages or deferred timers.
+    Deferred,
+    /// The dedup store holds an id of the run, or its read failed.
+    Seen,
+    /// The context of the run has no keyed-state session.
+    Session,
     /// A call failed.
     Call,
     /// A call returned an output that does not settle the event.
@@ -146,26 +150,40 @@ pub(crate) trait RunCall: SettlementHandler {
     fn clear<C: EventContext>(&self, context: &C);
 }
 
-impl<P> RunMessages<P> {
-    /// The messages of a run of `key`, with their ids. The dispatch of a run
-    /// is the only caller.
+impl<P: EventIdentity> RunMessages<P> {
+    /// The messages of `run`, with the ids that `identity` derives.
     pub(crate) fn new(
-        key: Key,
-        messages: Vec<ConsumerMessage<P>>,
-        ids: RunIds,
+        run: &Run<UncommittedMessage<P>>,
+        identity: DedupIdentity<'_>,
         shutdown: watch::Receiver<ShutdownPhase>,
     ) -> Self {
+        let messages: Vec<_> = run
+            .messages()
+            .iter()
+            .map(|message| message.message().clone())
+            .collect();
+        let id = |message| dedup_uuid_for_message(identity, message);
+        let ids = RunIds {
+            head: id(&messages[0]),
+            list: RunList::new(messages[1..].iter().map(id)),
+        };
         Self {
-            key,
             messages,
             ids,
             shutdown,
         }
     }
+}
 
+impl<P> RunMessages<P> {
     /// The key of the run.
     pub(crate) fn key(&self) -> &Key {
-        &self.key
+        self.head().key()
+    }
+
+    /// The first message.
+    pub(crate) fn head(&self) -> &ConsumerMessage<P> {
+        &self.messages[0]
     }
 
     /// The messages, in offset order.
@@ -185,10 +203,9 @@ impl<P> RunMessages<P> {
 }
 
 impl RunIds {
-    /// The ids of a run whose head has `head` and whose later messages have
-    /// the ids of `list`.
-    pub(crate) fn new(head: Uuid, list: RunList) -> Self {
-        Self { head, list }
+    /// The head's id.
+    pub(crate) fn head(&self) -> Uuid {
+        self.head
     }
 
     /// Every id, in offset order.
@@ -205,21 +222,37 @@ impl RunIds {
 impl<O, E> Ran<O, E> {
     /// A run that splits before any call ran.
     pub(crate) fn split(cause: SplitCause) -> Self {
-        Self {
-            calls: Vec::new(),
-            end: RunEnd::Split(cause),
+        Self::Split(cause, Vec::new())
+    }
+
+    /// The cut of a run that ended, and the count of its calls.
+    pub(crate) fn cut(&self) -> Option<(Cut, usize)> {
+        match self {
+            Self::Ended {
+                rest,
+                cut: Some(cut),
+                ..
+            } => Some((*cut, rest.len() + 1)),
+            Self::Ended { cut: None, .. } | Self::Split(..) | Self::Abandoned(_) => None,
         }
     }
 
     /// Maps each call's result into an outer layer's shape.
     pub(crate) fn map<O2, E2>(self, ok: impl Fn(O) -> O2, err: impl Fn(E) -> E2) -> Ran<O2, E2> {
-        Ran {
-            calls: self
-                .calls
+        let calls = |calls: Vec<Result<O, E>>| {
+            calls
                 .into_iter()
                 .map(|result| result.map(&ok).map_err(&err))
-                .collect(),
-            end: self.end,
+                .collect()
+        };
+        match self {
+            Self::Ended { first, rest, cut } => Ran::Ended {
+                first: ok(first),
+                rest: rest.into_iter().map(&ok).collect(),
+                cut,
+            },
+            Self::Split(cause, results) => Ran::Split(cause, calls(results)),
+            Self::Abandoned(results) => Ran::Abandoned(calls(results)),
         }
     }
 }

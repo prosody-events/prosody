@@ -52,7 +52,7 @@ mod util;
 use dispatch::guarded_dispatch;
 use runtime::handle_messages;
 
-pub(crate) use keyed::{Runs, Singles};
+pub(crate) use keyed::{Run, Runs, Singles};
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]

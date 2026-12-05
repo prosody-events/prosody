@@ -122,8 +122,8 @@ pub struct RepinProof(());
 impl RepinProof {
     /// Mints a proof for in-crate typed-layer tests that drive
     /// `reset`/`repin`/`redispatch` directly (the production mint sites are
-    /// the ones above). Test-only, so the privilege stays unforgeable in shipping
-    /// code.
+    /// the ones above). Test-only, so the privilege stays unforgeable in
+    /// shipping code.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())

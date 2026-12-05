@@ -58,7 +58,7 @@ pub(crate) enum Unit<M: Member> {
 ///
 /// A run is a prefix of its key's queue. Every message has the exact key of
 /// the head, not only its hash, and only the last message can request a
-/// result. Only [`Runs::gather`] and [`Run::rest`] make a run, so every run
+/// result. Only [`Runs::gather`] and [`Run::cut`] make a run, so every run
 /// holds these rules.
 pub(crate) struct Run<T> {
     messages: Vec<T>,
@@ -134,17 +134,35 @@ impl<M: Member> From<M> for Unit<M> {
 
 impl<T> Run<T> {
     /// The messages, in offset order.
+    pub(crate) fn messages(&self) -> &[T] {
+        &self.messages
+    }
+
+    /// The messages, in offset order.
     pub(crate) fn into_messages(self) -> Vec<T> {
         self.messages
     }
 
-    /// The messages that a cut left. Only the dispatch of a run calls it, with
-    /// the rest of a cut, which is a suffix of a run.
-    pub(in crate::consumer::partition) fn rest(mut rest: Vec<T>) -> Option<Rest<T>> {
-        match rest.len() {
+    /// Splits the run after its first `count` messages: those messages, and
+    /// the rest, if any. A suffix of a run is a run of the same key, so the
+    /// rest keeps every rule of a run.
+    pub(crate) fn cut(mut self, count: usize) -> (Vec<T>, Option<Rest<T>>) {
+        let mut rest = self.messages.split_off(count.min(self.messages.len()));
+        let rest = match rest.len() {
             0 => None,
             1 => rest.pop().map(Rest::One),
-            _ => Some(Rest::Run(Run { messages: rest })),
+            _ => Some(Rest::Run(Self { messages: rest })),
+        };
+        (self.messages, rest)
+    }
+}
+
+impl<T> Rest<T> {
+    /// The messages, in offset order.
+    pub(crate) fn into_messages(self) -> Vec<T> {
+        match self {
+            Self::One(message) => vec![message],
+            Self::Run(run) => run.messages,
         }
     }
 }

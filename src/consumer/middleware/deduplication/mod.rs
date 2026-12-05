@@ -19,6 +19,9 @@
 //! can never precede the durable state it certifies. Deduplication is
 //! mandatory; there is no disabled variant.
 //!
+//! On the run path, the filter also folds the calls of a run. The `run`
+//! module owns the fold.
+//!
 //! # Apply hooks
 //!
 //! `Output` encodes whether the inner ran: `Some` means the inner ran and

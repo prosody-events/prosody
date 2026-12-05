@@ -264,8 +264,9 @@ async fn async_factory_opens_once() -> Result<()> {
 }
 
 /// The calls of a run keep half of the handler timeout for the end. The first
-/// call gets the whole timeout. A later call starts only while the calls so far and one more as
-/// long as the longest stay under half, and it gets what is left of the half.
+/// call gets the whole timeout. A later call starts only while the calls so
+/// far and one more as long as the longest stay under half, and it gets what
+/// is left of the half.
 #[test]
 fn prop_run_budget_keeps_half_for_the_end() {
     fn property(timeout: u16, calls: Vec<u16>) -> Result<bool> {

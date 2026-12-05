@@ -217,16 +217,16 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// event and key. See [`SessionGate::close`].
     fn close_gate(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
 
-    /// Ends a successful attempt. Closes the session gate and stages the attempt's
-    /// buffered changes under a new stage id, then stores the
-    /// [`StageResult`] for [`Self::take_stage`] and returns its vote. `ReadCommitted` collections
-    /// stage provisional cells. `ReadUncommitted` collections write resolved
-    /// values. An attempt that buffered nothing stores `Clean` with no store
-    /// call, also during shutdown. Transient and terminal failures repeat
-    /// until shutdown. A successful stage drains the dirty buffer. A failed
-    /// stage leaves the buffer whole, so a repeat stages the same changes.
-    /// The markers of the stage carry `run`, the dedup ids of the later
-    /// messages of a run. A single event passes an empty list.
+    /// Ends a successful attempt. Closes the session gate and stages the
+    /// attempt's buffered changes under a new stage id, then stores the
+    /// [`StageResult`] for [`Self::take_stage`] and returns its vote.
+    /// `ReadCommitted` collections stage provisional cells. `ReadUncommitted`
+    /// collections write resolved values. An attempt that buffered nothing
+    /// stores `Clean` with no store call, also during shutdown. Transient and
+    /// terminal failures repeat until shutdown. A successful stage drains the
+    /// dirty buffer. A failed stage leaves the buffer whole, so a repeat stages
+    /// the same changes. The markers of the stage carry `run`, the dedup ids of
+    /// the later messages of a run. A single event passes an empty list.
     fn seal(&self, run: RunList) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
 
     /// The hold gate of the attempts' batch objects, seen from this clone's

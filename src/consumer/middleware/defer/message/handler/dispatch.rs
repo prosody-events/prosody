@@ -327,7 +327,7 @@ where
                 let ran = self.handler.on_run(context, run).await;
                 ran.map(MessageDeferOutput::Inner, DeferError::Handler)
             }
-            _ => Ran::split(SplitCause::Gate("message defer")),
+            _ => Ran::split(SplitCause::Deferred),
         }
     }
 }

@@ -432,10 +432,11 @@ where
             Err(SchedulerError::Handler(inner)) => {
                 self.handler.after_abort(context, Err(inner)).await;
             }
-            // Permit acquisition failed at this layer; the inner handler's
-            // `on_message` / `on_timer` did not run, so per the
-            // `FallibleHandler` invariant we must not fire any apply hook on
-            // the inner for this dispatch.
+            // Permit acquisition failed at this layer, so the inner handler
+            // did not run, and it gets no apply hook. A run is the one
+            // exception: a failed end permit drops the output of call 1,
+            // which ran. Only a stopped dispatcher fails a permit, so this
+            // happens only at teardown.
             Err(SchedulerError::PermitAcquisition(_)) => {}
         }
     }

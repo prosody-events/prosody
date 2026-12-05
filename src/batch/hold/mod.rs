@@ -42,7 +42,7 @@ use tokio::time::{Instant, sleep_until};
 /// session waits on a lane. Lane time is the union of the waits, so two
 /// concurrent waits count once. It only grows, so each reader subtracts the
 /// lane time at its own start. Lane time never counts against a budget: see
-/// [`budget`].
+/// [`budget`](mod@budget).
 ///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
@@ -337,9 +337,6 @@ impl<'a> Holds<'a> {
     /// or found a live guard.
     pub(crate) async fn commit(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
         let gate = self.gate;
-        if gate.run().refuse_in_run() {
-            return Err(StateAccessError::CommitInRun);
-        }
         let mut ticket = None;
         loop {
             let mut served = pin!(gate.served.notified());
@@ -352,6 +349,10 @@ impl<'a> Holds<'a> {
                     Hold::Open(armed) if armed.epoch == self.pinned => armed,
                     Hold::Open(_) | Hold::Closed => return Err(StateAccessError::Terminated),
                 };
+                if let Some(run) = &mut state.run {
+                    run.refuse();
+                    return Err(StateAccessError::CommitInRun);
+                }
                 let done = armed.done?;
                 let ticket = *ticket.get_or_insert_with(|| {
                     if armed.used != 0 || !state.effects.is_empty() {

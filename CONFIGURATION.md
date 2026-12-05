@@ -237,6 +237,12 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 | `PROSODY_SCHEDULER_MAX_WAIT`       | Messages waiting this long get maximum priority                  | 2m      |
 | `PROSODY_SCHEDULER_WAIT_WEIGHT`    | Priority boost for waiting messages (higher = more aggressive)   | 200.0   |
 | `PROSODY_SCHEDULER_CACHE_SIZE`     | Max distinct keys to track                                       | 8192    |
+| `PROSODY_MAX_RUN_LENGTH`           | Max queued messages of one key in one attempt, from 1 to 128     | 1       |
+
+A key with a backlog processes up to `PROSODY_MAX_RUN_LENGTH` queued messages as one run: one handler call for each
+message, on one keyed-state transaction, with one settle. The value 1 turns runs off. Set `PROSODY_MAX_UNCOMMITTED` to
+at least twice this value. In pipeline mode, a value above 1 needs `PROSODY_MONOPOLIZATION_ENABLED=false`, or the
+consumer fails to start. Direct mode always processes each message alone.
 
 ## Topic Creation
 

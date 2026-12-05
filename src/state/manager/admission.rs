@@ -54,6 +54,10 @@ pub(super) struct AdmissionScope<'a> {
     alert: RetryAlert,
 }
 
+/// The sources that one marker names: its event, its dedup id, and its run
+/// list.
+type Origin<'a> = (EventRef, Option<Uuid>, &'a RunList);
+
 impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {
         Self {
@@ -169,25 +173,28 @@ where
             .await?;
 
         // Freeze decisions before any resolve changes the durable evidence.
-        // Each collection has two markers. Each marker has at most two
-        // sources, and one more for each id of its run list.
-        let runs: usize = states
-            .iter()
-            .flat_map(|(_, state)| {
-                [
-                    state.committed.as_ref().map(|marker| &marker.run),
-                    state.staged.as_ref().map(EventMarker::run),
-                ]
-            })
-            .flatten()
-            .map(RunList::len)
-            .sum();
-        let mut sources: SmallVec<[EventRef; 32]> =
-            SmallVec::with_capacity(states.len() * 4 + runs);
+        // The markers of one run repeat the same sources, so admission sizes
+        // and retains each distinct set of sources once.
+        let mut distinct: SmallVec<[Origin<'_>; 16]> = SmallVec::with_capacity(states.len() * 2);
+        for (_, state) in &states {
+            let committed = state.committed.as_ref();
+            let committed = committed.map(|marker| (marker.event, marker.dedup, &marker.run));
+            let staged = state.staged.as_ref();
+            let staged = staged.map(|marker| (marker.event(), marker.dedup(), marker.run()));
+            for origin in committed.into_iter().chain(staged) {
+                if !distinct.contains(&origin) {
+                    distinct.push(origin);
+                }
+            }
+        }
+        let capacity = distinct.iter().map(|(.., run)| 2 + run.len()).sum();
+        let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
+        let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
         for (collection, state) in &states {
             if let Some(marker) = &state.committed {
-                retain_sources(&mut sources, marker.event, marker.dedup, &marker.run);
+                let origin = (marker.event, marker.dedup, &marker.run);
+                retain_sources(&mut sources, &mut retained, origin);
             }
             let Some(marker) = &state.staged else {
                 continue;
@@ -203,7 +210,8 @@ where
                     .any(|entry| entry.certifies(marker))
             };
             let decision = if committed {
-                retain_sources(&mut sources, marker.event(), marker.dedup(), marker.run());
+                let origin = (marker.event(), marker.dedup(), marker.run());
+                retain_sources(&mut sources, &mut retained, origin);
                 CommitDecision::Committed
             } else {
                 CommitDecision::NotCommitted
@@ -403,14 +411,19 @@ fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
     }
 }
 
-/// Retains each dedup id and timer attempt once for this admission. Run ids
-/// follow the head id.
-fn retain_sources(
+/// Retains each dedup id and timer attempt of `origin` once for this
+/// admission. Run ids follow the head id. A repeated origin retains nothing
+/// new, so `retained` skips it.
+fn retain_sources<'a>(
     sources: &mut SmallVec<[EventRef; 32]>,
-    event: EventRef,
-    dedup: Option<Uuid>,
-    run: &RunList,
+    retained: &mut SmallVec<[Origin<'a>; 16]>,
+    origin: Origin<'a>,
 ) {
+    if retained.contains(&origin) {
+        return;
+    }
+    retained.push(origin);
+    let (event, dedup, run) = origin;
     let timer = match event {
         EventRef::Timer(_) => Some(event),
         EventRef::Message { .. } => None,

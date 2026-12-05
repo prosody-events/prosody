@@ -73,18 +73,7 @@ pub(super) enum Layer<'a> {
     Outermost(&'a RetryAlert),
 }
 
-impl<'a, E> Failure<'a, E> {
-    /// The terminal `error` of the first attempt of a run, at the outermost
-    /// layer, whose first abort raises `aborts`.
-    pub(super) fn abort(error: &'a E, aborts: &'a RetryAlert) -> Self {
-        Self {
-            attempt: 1,
-            error,
-            next: Next::Abort,
-            layer: Layer::Outermost(aborts),
-        }
-    }
-
+impl<E> Failure<'_, E> {
     /// Returns the level for this failure.
     fn level(&self) -> Level {
         match (self.next, self.layer) {

@@ -17,10 +17,12 @@
 //!   call that could exceed half the handler timeout cuts the run. The calls
 //!   that ran settle, and the rest starts a new attempt.
 //!
-//! Then the fold ends the attempt of the calls that ran, once.
+//! Then the fold ends the attempt of the calls that ran, once. A failed end
+//! splits the run, or abandons it on a terminal error. Each run that stops
+//! without an end aborts its batch objects.
 
-use std::collections::VecDeque;
 use std::future::ready;
+use std::iter::once;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
@@ -29,10 +31,11 @@ use tracing::Instrument;
 use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
 use crate::batch::RunGate;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::run::{
-    Cut, Ran, RunCall, RunEnd, RunHandler, RunMessages, SplitCause, abandons,
+    Cut, Ran, RunCall, RunHandler, RunMessages, SplitCause, abandons,
 };
-use crate::consumer::middleware::{NextCall, Settlement};
+use crate::consumer::middleware::{FallibleHandler, NextCall, Settlement};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -42,6 +45,17 @@ struct Clear<'a, T: RunCall, C: EventContext> {
     handler: &'a T,
     context: &'a C,
 }
+
+/// How a result stops a run before its end.
+enum Stop {
+    /// A terminal error abandons the run.
+    Abandon,
+    /// The run splits.
+    Split(SplitCause),
+}
+
+/// The results of a run's calls, in offset order.
+type Calls<T> = Vec<Result<<T as FallibleHandler>::Output, <T as FallibleHandler>::Error>>;
 
 impl<T, S> RunHandler for DeduplicationHandler<T, S>
 where
@@ -63,10 +77,10 @@ where
             .any(|exists| ready(!matches!(exists, Ok(false))))
             .await;
         if seen {
-            return Ran::split(SplitCause::Gate("dedup"));
+            return Ran::split(SplitCause::Seen);
         }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
-            return Ran::split(SplitCause::Gate("session"));
+            return Ran::split(SplitCause::Session);
         };
         let gate = session.holds().run_gate();
         gate.open_run();
@@ -75,60 +89,52 @@ where
             context: &context,
         };
 
-        let mut calls = VecDeque::with_capacity(len);
+        let (head, tail) = (run.head(), &run.messages()[1..]);
         let mut call_context = context.clone();
-        let mut end = RunEnd::Ended(None);
-        for (index, message) in run.messages().iter().enumerate() {
-            if index > 0 {
-                if let Some(cut) = cut(run, gate) {
-                    end = RunEnd::Ended(Some(cut));
-                    break;
-                }
-                call_context = call_context.next_call().await;
+        let call = |context: &C, message: &ConsumerMessage<T::Payload>| {
+            let call = self.inner.call(context.clone(), message.clone());
+            call.instrument(message.span())
+        };
+        let first = match step::<T>(call(&call_context, head).await, gate) {
+            Step::Next(output) => output,
+            Step::Stop(stop, result) => {
+                return stopped(&self.inner, call_context, stop, vec![result]).await;
             }
-            let result = self
-                .inner
-                .call(call_context.clone(), message.clone())
-                .instrument(message.span())
-                .await;
-            let stop = stop::<T>(&result, gate);
-            calls.push_back(result);
-            if let Some(stop) = stop {
-                end = stop;
+        };
+        let mut rest = Vec::with_capacity(tail.len());
+        let mut cut = None;
+        for message in tail {
+            cut = cut_before(run, gate);
+            if cut.is_some() {
                 break;
+            }
+            call_context = call_context.next_call().await;
+            match step::<T>(call(&call_context, message).await, gate) {
+                Step::Next(output) => rest.push(output),
+                Step::Stop(stop, result) => {
+                    let calls = once(Ok(first))
+                        .chain(rest.into_iter().map(Ok))
+                        .chain(once(result))
+                        .collect();
+                    return stopped(&self.inner, call_context, stop, calls).await;
+                }
             }
         }
 
-        let end = match (end, calls.pop_front()) {
-            (RunEnd::Ended(cut), Some(Ok(first))) => {
-                let ran = calls.len() + 1;
-                let ended = self.inner.end(call_context, run, ran, first).await;
-                let end = match &ended {
-                    Ok(_) => RunEnd::Ended(cut),
-                    Err(_) if abandons(&ended) => RunEnd::Abandoned,
-                    Err(_) => RunEnd::Split(SplitCause::Phase),
+        let ran = rest.len() + 1;
+        match self.inner.end(call_context.clone(), run, ran, first).await {
+            Ok(first) => Ran::Ended { first, rest, cut }.map(Some, DeduplicationError::Inner),
+            Err(error) => {
+                let ended = Err(error);
+                let stop = if abandons(&ended) {
+                    Stop::Abandon
+                } else {
+                    Stop::Split(SplitCause::Phase)
                 };
-                calls.push_front(ended);
-                end
+                let calls = once(ended).chain(rest.into_iter().map(Ok)).collect();
+                stopped(&self.inner, call_context, stop, calls).await
             }
-            // A run always has a first call, so only a split or an abandon
-            // comes here. An end without calls settles nothing, so it splits.
-            (end, first) => {
-                let end = match end {
-                    RunEnd::Ended(_) => RunEnd::Split(SplitCause::Call),
-                    end => end,
-                };
-                calls.extend(first);
-                calls.rotate_right(usize::from(!calls.is_empty()));
-                self.inner.abort(call_context).await;
-                end
-            }
-        };
-        Ran {
-            calls: Vec::from(calls),
-            end,
         }
-        .map(Some, DeduplicationError::Inner)
     }
 }
 
@@ -138,8 +144,28 @@ impl<T: RunCall, C: EventContext> Drop for Clear<'_, T, C> {
     }
 }
 
+/// Aborts the batch objects of a run that `stop` ends before its end, or
+/// after a failed end, and returns how the run ended.
+async fn stopped<T, C>(
+    inner: &T,
+    context: C,
+    stop: Stop,
+    calls: Calls<T>,
+) -> Ran<Option<T::Output>, DeduplicationError<T::Error>>
+where
+    T: RunCall,
+    C: EventContext<Payload = T::Payload>,
+{
+    inner.abort(context).await;
+    let ran = match stop {
+        Stop::Abandon => Ran::Abandoned(calls),
+        Stop::Split(cause) => Ran::Split(cause, calls),
+    };
+    ran.map(Some, DeduplicationError::Inner)
+}
+
 /// The cut before the next call of `run`, if any.
-fn cut<P>(run: &RunMessages<P>, gate: RunGate<'_>) -> Option<Cut> {
+fn cut_before<P>(run: &RunMessages<P>, gate: RunGate<'_>) -> Option<Cut> {
     if run.draining() {
         Some(Cut::Draining)
     } else if gate.flush_due() {
@@ -151,17 +177,31 @@ fn cut<P>(run: &RunMessages<P>, gate: RunGate<'_>) -> Option<Cut> {
     }
 }
 
-/// How `result` of a call ends the run, if it does.
-fn stop<T: RunCall>(result: &Result<T::Output, T::Error>, gate: RunGate<'_>) -> Option<RunEnd> {
-    if abandons(result) {
-        Some(RunEnd::Abandoned)
+/// What the fold does after one call.
+enum Step<O, E> {
+    /// The call's output settles its event, so the run goes on.
+    Next(O),
+    /// The result stops the run.
+    Stop(Stop, Result<O, E>),
+}
+
+/// The step of the fold after a call returned `result`.
+fn step<T: RunCall>(
+    result: Result<T::Output, T::Error>,
+    gate: RunGate<'_>,
+) -> Step<T::Output, T::Error> {
+    let stop = if abandons(&result) {
+        Stop::Abandon
     } else if gate.run_refused() {
-        Some(RunEnd::Split(SplitCause::Commit))
-    } else if result.is_err() {
-        Some(RunEnd::Split(SplitCause::Call))
-    } else if T::settlement(result.as_ref()) == Settlement::Final {
-        None
+        Stop::Split(SplitCause::Commit)
     } else {
-        Some(RunEnd::Split(SplitCause::Output))
-    }
+        match result {
+            Ok(output) if T::settlement(Ok(&output)) == Settlement::Final => {
+                return Step::Next(output);
+            }
+            Ok(output) => return Step::Stop(Stop::Split(SplitCause::Output), Ok(output)),
+            Err(error) => return Step::Stop(Stop::Split(SplitCause::Call), Err(error)),
+        }
+    };
+    Step::Stop(stop, result)
 }

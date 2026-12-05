@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::future::{Future, ready};
 use std::iter::{empty, once};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Builder;
 use uuid::Uuid;
 
-use super::process_run;
+use super::{Alerts, process_run};
 use crate::codec::JsonCodec;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedEvent};
@@ -99,6 +99,8 @@ enum Step {
     Commit,
     /// Increments the count, then rolls it back mid-handler.
     Rollback,
+    /// Increments the count, then fails `Terminal`.
+    Terminal,
 }
 
 /// The messages of the partition in offset order, as (key, step), and the
@@ -176,6 +178,7 @@ impl Leaf {
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
         match step {
             Step::Permanent => Err(TestError(ErrorCategory::Permanent)),
+            Step::Terminal => Err(TestError(ErrorCategory::Terminal)),
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
             // A refused commit in a run fails the call. The run splits, and
             // the message commits alone.
@@ -470,8 +473,8 @@ async fn drain<T, M>(
                 .await;
             }
             Unit::Run(run) => {
-                let refused = AtomicBool::new(false);
-                Box::pin(process_run(run, handler, services, IDENTITY, &refused)).await;
+                let alerts = Alerts::default();
+                Box::pin(process_run(run, handler, services, IDENTITY, &alerts)).await;
             }
         }
         arrival = Arrival::Queued;
@@ -493,4 +496,5 @@ fn layout_follows_the_run_limit() {
 }
 
 mod crash;
+mod gates;
 mod shutdown;

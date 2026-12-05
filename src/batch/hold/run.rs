@@ -2,8 +2,8 @@
 //! and the run's clock.
 //!
 //! A run keeps its gate open from its first call to its end. Between two
-//! calls, [`Holds::next_call`] moves the open attempt to the next call's
-//! epoch, so a handle of an earlier call fails `Terminated`.
+//! calls, [`super::Holds::next_call`] moves the open attempt to the next
+//! call's epoch, so a handle of an earlier call fails `Terminated`.
 
 use super::{Hold, HoldGate};
 use crate::batch::table::Row;
@@ -35,6 +35,13 @@ pub(super) struct RunState {
 /// The run view of a hold gate.
 #[derive(Clone, Copy)]
 pub(crate) struct RunGate<'a>(pub(in crate::batch) &'a HoldGate);
+
+impl RunState {
+    /// Marks a refused `commit()` or `rollback()`.
+    pub(super) fn refuse(&mut self) {
+        self.refused = true;
+    }
+}
 
 impl RunGate<'_> {
     /// Puts the session in a run. The fold calls it once, before call 1.

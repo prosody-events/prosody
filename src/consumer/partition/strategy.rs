@@ -2,13 +2,11 @@
 //! runs. The consumer mode selects the strategy once, and the type of the
 //! partition loop carries it.
 
-use std::sync::atomic::AtomicBool;
-
 use futures::Stream;
 
 use super::dispatch::{Services, process_event};
 use super::keyed::{KeyManager, Runs, Singles, Unit};
-use super::run::process_run;
+use super::run::{Alerts, process_run};
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::FallibleHandler;
@@ -111,15 +109,14 @@ where
                 .process(handler, services, identity, timer_spans, events, heartbeat)
                 .await;
         };
-        // Whether this partition assignment logged a refused commit.
-        let refused = AtomicBool::new(false);
-        let refused = &refused;
+        let alerts = Alerts::default();
+        let alerts = &alerts;
         let process = |unit, arrival| async move {
             match unit {
                 Unit::One(event) => {
                     process_event(event, arrival, handler, services, identity, timer_spans).await;
                 }
-                Unit::Run(run) => process_run(run, handler, services, identity, refused).await,
+                Unit::Run(run) => process_run(run, handler, services, identity, alerts).await,
             }
         };
         KeyManager::new(runs, process)

@@ -18,6 +18,7 @@
 //! event does.
 
 use std::future::ready;
+use std::iter::once;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
@@ -29,7 +30,7 @@ use super::{
 };
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::{Cut, Ran, RunEnd, RunIds, SplitCause};
+use crate::consumer::middleware::run::{Ran, RunIds, SplitCause};
 use crate::error::RetryAlert;
 use crate::state::retry::retry_until_done;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
@@ -37,11 +38,8 @@ use crate::state::session::{OpPermit, StageResult};
 
 /// What the dispatch of a run does next with its sources.
 pub(crate) enum RunOutcome<G> {
-    /// Every source of the run settled.
+    /// Every source settled.
     Settled,
-    /// The calls that ran settled. These sources did not run, and they start
-    /// a new attempt.
-    Cut(Cut, Vec<G>),
     /// Every source processes again, alone.
     Split(SplitCause, Vec<G>),
     /// Every source aborted.
@@ -61,11 +59,12 @@ enum Records {
 
 /// Settles a run whose calls ended with `ran`. `guards` holds one source for
 /// each message of the run, in offset order, and `ids` holds their dedup ids.
+/// After a cut, `guards` holds only the sources of the calls that ran.
 pub(crate) async fn settle_run<T, C, G>(
     handler: &T,
     context: C,
     ids: &RunIds,
-    mut guards: Vec<G>,
+    guards: Vec<G>,
     ran: Ran<T::Output, T::Error>,
 ) -> RunOutcome<G>
 where
@@ -74,23 +73,24 @@ where
     G: Uncommitted + Send,
 {
     context.uncancel();
-    let Ran { calls, end } = ran;
-    let cut = match end {
-        RunEnd::Ended(cut) => cut,
-        RunEnd::Split(cause) => return split(handler, context, cause, guards, calls).await,
-        RunEnd::Abandoned => return abandon(handler, context, guards, calls).await,
+    let (first, rest) = match ran {
+        Ran::Ended { first, rest, .. } => (first, rest),
+        Ran::Split(cause, calls) => return split(handler, context, cause, guards, calls).await,
+        Ran::Abandoned(calls) => return abandon(handler, context, guards, calls).await,
     };
+    let count = rest.len() + 1;
+    let calls = || once(first).chain(rest).map(Ok);
 
     // Every live context carries a lifecycle, so only an invalidated context
     // has none. It has no state to settle.
     let Ok(lifecycle) = context.settle_lifecycle() else {
-        for guard in guards.drain(..calls.len()) {
+        for guard in guards {
             guard.commit().await;
         }
-        for result in calls {
+        for result in calls() {
             fire_apply_hook(handler, context.clone(), true, result).await;
         }
-        return cut.map_or(RunOutcome::Settled, |cut| RunOutcome::Cut(cut, guards));
+        return RunOutcome::Settled;
     };
 
     let permit = lifecycle.close_gate().await;
@@ -102,10 +102,11 @@ where
             .await
             .then_some(Records::Concurrent),
         Some(StageResult::Clean) => Some(Records::Ordered),
-        Some(stage @ StageResult::Rejected(_)) if calls.len() >= 2 => {
+        Some(stage @ StageResult::Rejected(_)) if count >= 2 => {
             let restored = stage.restore(&alert, shutdown).await;
             lifecycle.discard_dirty();
             drop(permit);
+            let calls = calls().collect();
             return split_end(
                 handler,
                 &context,
@@ -129,6 +130,7 @@ where
         }
     };
     let Some(records) = records else {
+        let calls = calls().collect();
         return abandon_held(handler, context, guards, calls, &lifecycle, permit).await;
     };
 
@@ -138,11 +140,11 @@ where
             held.record_marker(MessageMarker::new(id), MarkerWrite(()))
         })
     };
-    let ids = stream::iter(ids.iter().take(calls.len()));
+    let ids = stream::iter(ids.iter().take(count));
     let recorded = match records {
         Records::Concurrent => {
             ids.map(|id| cooperative(write(id)))
-                .buffer_unordered(calls.len())
+                .buffer_unordered(count)
                 .all(ready)
                 .await
         }
@@ -150,18 +152,19 @@ where
         Records::Skip => true,
     };
     if !recorded {
+        let calls = calls().collect();
         return abandon_held(handler, context, guards, calls, &lifecycle, permit).await;
     }
 
-    for guard in guards.drain(..calls.len()) {
+    for guard in guards {
         guard.commit().await;
     }
     lifecycle.discard_dirty();
     drop(permit);
-    for result in calls {
+    for result in calls() {
         fire_apply_hook(handler, context.clone(), true, result).await;
     }
-    cut.map_or(RunOutcome::Settled, |cut| RunOutcome::Cut(cut, guards))
+    RunOutcome::Settled
 }
 
 /// Restores the run's stage and discards its overlay, so each message can

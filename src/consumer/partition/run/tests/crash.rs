@@ -8,7 +8,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
@@ -29,7 +28,7 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::{Gather, Runs, Unit};
-use crate::consumer::partition::run::process_run;
+use crate::consumer::partition::run::{Alerts, process_run};
 use crate::loader::MemoryLoader;
 use crate::state::StateKey;
 use crate::state::descriptor::value_state;
@@ -132,7 +131,7 @@ async fn crash(length: usize, recorded: usize) -> Result<()> {
             &handler,
             services,
             IDENTITY,
-            &AtomicBool::new(false),
+            &Alerts::default(),
         )),
     )
     .await;
