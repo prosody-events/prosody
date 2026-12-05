@@ -1,0 +1,325 @@
+//! Lanes: one flush for the objects of several keys.
+//!
+//! Each definition whose batch implements [`Merge`](super::Merge) and has a
+//! linger gets one lane and one lane task. At phase 1, an attempt's object
+//! joins the lane instead of its own steps. The lane gathers the objects of
+//! attempts on other keys, merges them into one group object at each join,
+//! and runs the group's phases in a flight. Each member then gets its object
+//! back with the group's result: the group flushed it, the group prepared it,
+//! or the member runs the object's steps alone.
+//!
+//! A member's phase-1 step waits for its lane's vote, never for a decision. A
+//! member reports `ready` only when every phase-1 step of its attempt
+//! succeeded, and its phase 2 starts only after each of its prepared lanes
+//! decided. The group flushes only after every member reported `ready`. A
+//! member that leaves before it reports `ready` votes no, and after it
+//! reports `ready` its vote stands.
+//!
+//! A failed group never fails a member: the member runs its own object
+//! alone. The lane holds objects and returns only answers and objects, and
+//! it has no access to a handler. So the failure of one key never fails or
+//! reprocesses another key.
+
+mod member;
+mod task;
+
+pub(crate) use member::{Committer, Decision, Seated, Vote, Voter};
+pub(crate) use task::serve;
+
+use super::Batch;
+use super::table::Subscription;
+use crate::error::log_at;
+use futures::future::join_all;
+use opentelemetry::trace::{SpanContext, TraceContextExt};
+use parking_lot::Mutex;
+use std::any::type_name;
+use std::mem::take;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+use tracing::{Level, Span, error};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// The lane of one definition.
+///
+/// Every member wait ends: the lane answers it, or the lane closes. The lane
+/// task marks the lane closed on every exit, also a panic or an abort, and
+/// wakes each member. A member of a closed lane runs its object alone.
+pub(crate) struct Lane<B> {
+    /// The longest wait of a member for other members.
+    linger: Duration,
+    /// The time that a flight has beyond the linger.
+    limit: Duration,
+    /// Whether the mock mode runs the group failure path on each flight.
+    mock: bool,
+    /// The subscription, which counts the free member places.
+    subscription: Arc<Subscription>,
+    /// Fires when the subscription closes its lanes.
+    close: CancellationToken,
+    seats: Mutex<Seating<B>>,
+    /// Wakes the lane task.
+    task: Notify,
+    /// Wakes the member of each seat.
+    wakes: Box<[Notify]>,
+    /// Whether a group of this lane failed before.
+    failed: AtomicBool,
+}
+
+/// The seats of a lane, and the members that gather for the next flight.
+///
+/// Each seat has one member, and each field of a seat has one writer: the
+/// member, or the lane. The mutex never crosses an await, and only Prosody's
+/// own tasks take it. Under it, the lane task merges a member's object, which
+/// is sync and does no I/O. It never nests with the mutex of a hold gate.
+struct Seating<B> {
+    seats: Box<[Seat<B>]>,
+    /// The free seats.
+    free: Vec<usize>,
+    /// The seats of the next flight, in join order.
+    gathering: Vec<usize>,
+    /// How many members at the front of the gathering the group object
+    /// holds. Zero when the lane task has no group object.
+    merged: usize,
+    /// Whether a member that the group object holds left the gathering.
+    stale: bool,
+    /// Whether a flight runs.
+    flying: bool,
+    /// Whether the lane task ended.
+    closed: bool,
+}
+
+/// One member's seat.
+///
+/// The object stays in the seat from the join until the lane answers the
+/// member's vote, or until the member takes it back. The lane takes the
+/// object only when its member left. A seat is free when neither its member
+/// nor a gathering or a flight holds it.
+struct Seat<B> {
+    object: Option<B>,
+    joined: Instant,
+    /// The span of the member's attempt, for the links of the group spans.
+    link: SpanContext,
+    /// Written by the member: a token of the seat is alive.
+    held: bool,
+    /// Written by the member: it reported `ready`.
+    ready: bool,
+    /// Written by the lane: a gathering or a flight holds the seat.
+    named: bool,
+    /// Written by the lane: how far the seat's flight came.
+    answer: Answer,
+}
+
+/// How far the flight of a seat came. Each answer follows the one before it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Answer {
+    #[default]
+    None,
+    /// The group had no prepare, and its flush returned `Ok`.
+    Flushed,
+    /// The lane returned the object, and the member runs it alone.
+    Alone,
+    /// The group prepared.
+    Prepared,
+    /// Every member reported `ready`, and the group flushes.
+    Commit,
+    /// The group failed after it prepared.
+    Abort,
+    /// The group flush returned: `true` for `Ok`.
+    Landed(bool),
+}
+
+/// The lanes of one subscription. Close them after the consumer stops. A
+/// drop closes them without a wait.
+pub struct Lanes {
+    close: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+    /// The longest wait of a close for the lane tasks.
+    limit: Duration,
+}
+
+impl<B> Lane<B> {
+    /// A lane with `places` seats, which the lane task serves until `close`
+    /// fires.
+    pub(super) fn new(
+        linger: Duration,
+        limit: Duration,
+        mock: bool,
+        subscription: &Arc<Subscription>,
+        close: CancellationToken,
+    ) -> Arc<Self> {
+        let places = subscription.places();
+        let now = Instant::now();
+        Arc::new(Self {
+            linger,
+            limit,
+            mock,
+            subscription: Arc::clone(subscription),
+            close,
+            seats: Mutex::new(Seating {
+                seats: (0..places).map(|_| Seat::new(now)).collect(),
+                free: (0..places).collect(),
+                gathering: Vec::with_capacity(places),
+                merged: 0,
+                stale: false,
+                flying: false,
+                closed: false,
+            }),
+            task: Notify::new(),
+            wakes: (0..places).map(|_| Notify::new()).collect(),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Seats `object` in the gathering. Gives the object back when the lane
+    /// closed, or when the subscription has no free member place.
+    pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
+        let link = Span::current().context().span().span_context().clone();
+        let seat = {
+            let mut seats = self.seats.lock();
+            if seats.closed || !self.subscription.place() {
+                return Err(object);
+            }
+            let Some(index) = seats.free.pop() else {
+                self.subscription.unplace();
+                return Err(object);
+            };
+            seats.seats[index] = Seat {
+                object: Some(object),
+                joined: Instant::now(),
+                link,
+                held: true,
+                ready: false,
+                named: true,
+                answer: Answer::None,
+            };
+            seats.gathering.push(index);
+            index
+        };
+        self.task.notify_one();
+        Ok(Seated::new(Arc::clone(self), seat))
+    }
+}
+
+impl<B: Batch> Lane<B> {
+    /// Logs a failed group, with the factory's `error` when the factory
+    /// failed. The first failure of the lane logs at warn, and each later one
+    /// at debug, because each member flushes alone and decides its own
+    /// outcome. The span of a failed group step holds that step's error.
+    fn failed(&self, method: &'static str, keys: usize, error: Option<&B::Error>) {
+        let level = if self.failed.swap(true, Ordering::Relaxed) {
+            Level::DEBUG
+        } else {
+            Level::WARN
+        };
+        log_at!(
+            level,
+            batch = type_name::<B>(),
+            method,
+            keys,
+            error = error.map(display),
+            "A shared flush of a batch failed, so each member flushes its own object alone. No \
+             event fails because of it. Find why the target of the batch failed."
+        );
+    }
+}
+
+impl<B> Seating<B> {
+    /// Frees seat `index` when neither its member nor the lane holds it, and
+    /// gives its place back. Returns the object that the seat still held.
+    fn release(&mut self, index: usize, subscription: &Subscription) -> Option<B> {
+        let seat = &mut self.seats[index];
+        if seat.held || seat.named {
+            return None;
+        }
+        let object = seat.object.take();
+        *seat = Seat::new(seat.joined);
+        self.free.push(index);
+        subscription.unplace();
+        object
+    }
+
+    /// The earliest join of the gathering. Members join the gathering in
+    /// time order, so the first member joined earliest.
+    fn earliest(&self) -> Option<Instant> {
+        self.gathering
+            .first()
+            .map(|&index| self.seats[index].joined)
+    }
+
+    /// Gives `answer` to each member of the gathering, and ends the
+    /// gathering.
+    fn answer(&mut self, wakes: &[Notify], answer: Answer) {
+        self.merged = 0;
+        for index in self.gathering.drain(..) {
+            let seat = &mut self.seats[index];
+            seat.answer = answer;
+            seat.named = false;
+            wakes[index].notify_one();
+        }
+    }
+}
+
+impl<B> Seat<B> {
+    fn new(joined: Instant) -> Self {
+        Self {
+            object: None,
+            joined,
+            link: SpanContext::empty_context(),
+            held: false,
+            ready: false,
+            named: false,
+            answer: Answer::None,
+        }
+    }
+}
+
+impl Lanes {
+    /// The lanes of a subscription that `close` closes.
+    pub(super) fn new(close: CancellationToken, limit: Duration) -> Self {
+        Self {
+            close,
+            tasks: Vec::new(),
+            limit,
+        }
+    }
+
+    /// The close signal of the lanes.
+    pub(super) fn token(&self) -> CancellationToken {
+        self.close.clone()
+    }
+
+    /// Adds the task of one lane.
+    pub(super) fn push(&mut self, task: JoinHandle<()>) {
+        self.tasks.push(task);
+    }
+
+    /// Closes each lane, and waits up to the lane limit for its task. A close
+    /// fires the clock of each flight. A task that is still alive then
+    /// stops, and the close logs at error.
+    pub(crate) async fn close(mut self) {
+        self.close.cancel();
+        let mut tasks = take(&mut self.tasks);
+        if timeout(self.limit, join_all(tasks.iter_mut()))
+            .await
+            .is_err()
+        {
+            tasks.iter().for_each(JoinHandle::abort);
+            error!(
+                limit = ?self.limit,
+                "A lane of a shared batch did not close within the lane limit, so Prosody stopped \
+                 it. Its members flush alone. Find the batch method that ignores its cancel \
+                 signal."
+            );
+        }
+    }
+}
+
+impl Drop for Lanes {
+    fn drop(&mut self) {
+        self.close.cancel();
+    }
+}

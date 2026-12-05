@@ -5,14 +5,16 @@
 
 mod effects;
 mod hold;
+mod lanes;
 mod phases;
 mod producer;
 mod signal;
 mod timers;
 
 use super::{
-    AsyncFactory, AsyncHandle, AttemptError, Batch, Definition, Factory, Flushed, Handle, Holding,
-    Now, Opens, Outbox, Signal, batch, batch_async, register, run,
+    AsyncFactory, AsyncHandle, AttemptError, Batch, BatchConfigurationError, Definition, Factory,
+    Flushed, Handle, Holding, Layout, Now, Opens, Outbox, Signal, batch, batch_async, register,
+    run,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -206,7 +208,10 @@ impl Arbitrary for Steps {
 }
 
 /// Registers one probe subscription with one row.
-fn subscribe(steps: [Steps; OBJECTS], log: &Log) -> (Handles, Tables) {
+fn subscribe(
+    steps: [Steps; OBJECTS],
+    log: &Log,
+) -> Result<(Handles, Tables), BatchConfigurationError> {
     let [a, b, c] = steps;
     let make = |id, steps| Make {
         id,
@@ -218,7 +223,8 @@ fn subscribe(steps: [Steps; OBJECTS], log: &Log) -> (Handles, Tables) {
         batch(make(1, b)),
         batch_async(Open(make(2, c))),
     );
-    register(definitions, 1)
+    let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
+    Ok((handles, tables))
 }
 
 /// Runs one attempt of `call` with `tables`, no producer, and no phase floor.
@@ -250,7 +256,7 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(Holding<C, O>) -> F,
 {
-    run(tables, outbox, Duration::ZERO, context, call).await
+    run(tables, outbox, Duration::ZERO, false, context, call).await
 }
 
 /// The flush step of a mid-handler commit, under the session gate.

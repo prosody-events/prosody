@@ -5,10 +5,11 @@ use super::Flushed;
 use super::context::Holding;
 use super::effects::{Outbox, Owed};
 use super::error::{AttemptError, PhaseFailure};
-use super::hold::{Armed, HoldGate};
+use super::hold::{Armed, HoldGate, Share};
 use super::signal::Clock;
 use super::table::Subscription;
 use super::tables::{Tables, phases};
+use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::state::descriptor::Registered;
@@ -61,6 +62,13 @@ impl<T: Tables> Drop for Lease<'_, T> {
     }
 }
 
+/// Whether the objects of an attempt may join lanes. An attempt of failure
+/// demand, or one whose caller waits for a response, never waits on other
+/// keys.
+pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
+    demand == DemandType::Normal && !response
+}
+
 /// Runs one handler call, then ends its attempt.
 ///
 /// The handler gets a context that holds its sends and application timer calls
@@ -77,11 +85,14 @@ impl<T: Tables> Drop for Lease<'_, T> {
 ///
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
-/// `floor` after the attempt's cancel before their signal fires.
+/// `floor` after the attempt's cancel before their signal fires. The objects
+/// of a lane join it only when `join` holds and the key's queue did not hold
+/// the event.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     floor: Duration,
+    join: bool,
     context: C,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
@@ -115,20 +126,21 @@ where
     let output = match result {
         Ok(output) => output,
         Err(error) => {
-            T::abort(held).await;
+            T::abort(held, lease.gate).await;
             return Err(AttemptError::Handler(error));
         }
     };
     if let Some(failure) = failed.or_else(|| lent.map(|batch| PhaseFailure::Lent { batch })) {
-        T::abort(held).await;
+        T::abort(held, lease.gate).await;
         return Err(AttemptError::Phase { output, failure });
     }
 
+    let share = lease.gate.share(join);
     let stage = || end_attempt(&context);
-    match apply::<T, _, _, _, _>(&mut held, owed, &context, outbox, floor, stage).await {
+    match apply::<T, _, _, _, _>(&mut held, owed, share, &context, outbox, floor, stage).await {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {
-            T::abort(held).await;
+            T::abort(held, lease.gate).await;
             Err(AttemptError::Phase { output, failure })
         }
     }
@@ -172,10 +184,12 @@ where
             } else {
                 // Keyed state has no stage at a commit, so it votes `Ready`.
                 // The objects stay in their slots, so the end of the attempt
-                // flushes them again.
+                // flushes them again. A commit never joins a lane, because
+                // its handler still runs.
                 let stage = || ready(StageVote::Ready);
-                apply::<T, _, _, _, _>(&mut held, owed, context, outbox, Duration::ZERO, stage)
-                    .await
+                let share = gate.share(false);
+                let floor = Duration::ZERO;
+                apply::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
             };
             drop(held);
             gate.served(ticket, failure.as_ref().map(PhaseFailure::applied));
@@ -199,6 +213,7 @@ where
 async fn apply<T, C, O, S, F>(
     held: &mut T::Held,
     owed: Owed,
+    share: Share<'_>,
     context: &C,
     outbox: &O,
     floor: Duration,
@@ -214,6 +229,6 @@ where
     let clock = Clock::default();
     let signal = clock.signal();
     let flush = pin!(owed.flush(context, outbox, signal));
-    let phases = pin!(phases::<T, _, _, _>(held, signal, stage, flush));
+    let phases = pin!(phases::<T, _, _, _>(held, share, signal, stage, flush));
     clock.watch(context, floor, phases).await
 }

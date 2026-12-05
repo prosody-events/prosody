@@ -5,13 +5,14 @@
 //! functioning of the `KeyManager`, focusing on concurrent execution prevention
 //! and complete message processing.
 
+use std::mem::replace;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::keyed::KeyManager;
+use crate::consumer::partition::keyed::{Arrival, KeyManager};
 use crate::heartbeat::Heartbeat;
 use crate::test_util::TEST_RUNTIME;
 use ahash::HashMapExt;
@@ -55,6 +56,56 @@ fn processes_messages_in_order(messages: Messages) -> TestResult {
     TEST_RUNTIME.block_on(processes_messages_in_order_impl(messages))
 }
 
+/// A message whose key is busy when it arrives waits in the key's queue, and
+/// reaches its handler as `Queued`. Every handler waits until the stream gave
+/// all its messages, so the first message of each key is `Free` and each
+/// later one is `Queued`.
+#[quickcheck]
+fn marks_queued_arrivals(SimpleMessages(messages): SimpleMessages) -> TestResult {
+    TEST_RUNTIME.block_on(async move {
+        let total = messages.len();
+        let (open_tx, open_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(0_usize);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
+        let arrivals = Arc::new(parking_lot::Mutex::new(Vec::with_capacity(total)));
+        let end = stream! {
+            open_tx.send_replace(true);
+            let _ = done_rx.clone().wait_for(|done| *done == total).await;
+            for message in [0_u8; 0] {
+                yield message;
+            }
+        };
+        KeyManager::new(|key: u8, arrival| {
+            let arrivals = arrivals.clone();
+            let (mut open, done) = (open_rx.clone(), done_tx.clone());
+            async move {
+                arrivals.lock().push((key, arrival));
+                let _ = open.wait_for(|open| *open).await;
+                done.send_modify(|done| *done += 1);
+            }
+        })
+        .process_messages(
+            iter(messages).chain(end),
+            Heartbeat::new("test", Duration::from_secs(30)),
+            shutdown_rx,
+        )
+        .await;
+
+        let mut seen = [false; 256];
+        for &(key, arrival) in arrivals.lock().iter() {
+            let expected = if replace(&mut seen[usize::from(key)], true) {
+                Arrival::Queued
+            } else {
+                Arrival::Free
+            };
+            if arrival != expected {
+                return TestResult::error(format!("key {key}: {arrival:?}, expected {expected:?}"));
+            }
+        }
+        TestResult::from_bool(arrivals.lock().len() == total)
+    })
+}
+
 /// Implements the test for preventing concurrent execution of messages with the
 /// same key.
 async fn prevents_concurrent_key_execution_impl(
@@ -65,7 +116,7 @@ async fn prevents_concurrent_key_execution_impl(
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
 
     // Define the message processing function
-    let process_fn = |key: u8| {
+    let process_fn = |key: u8, _| {
         let failed = failed.clone();
         let active_keys = active_keys.clone();
 
@@ -106,7 +157,7 @@ async fn processes_messages_in_order_impl(Messages(messages): Messages) -> TestR
     let processed: Arc<HashMap<u8, Vec<u16>>> = Arc::new(HashMap::new());
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
 
-    KeyManager::new(|(key, value)| {
+    KeyManager::new(|(key, value), _| {
         let processed = processed.clone();
         async move {
             processed.entry_async(key).await.or_default().push(value);
@@ -153,7 +204,7 @@ async fn grace_period_allows_inflight_to_complete() {
     let started_clone = started.clone();
     let completed_clone = completed.clone();
 
-    let manager = KeyManager::new(move |_key: u8| {
+    let manager = KeyManager::new(move |_key: u8, _| {
         let started = started_clone.clone();
         let completed = completed_clone.clone();
         async move {
@@ -199,7 +250,7 @@ async fn drain_prevents_queued_work_from_starting() {
     let started_clone = started.clone();
     let count_clone = count.clone();
 
-    let manager = KeyManager::new(move |_key: u8| {
+    let manager = KeyManager::new(move |_key: u8, _| {
         let started = started_clone.clone();
         let count = count_clone.clone();
         async move {
@@ -264,7 +315,7 @@ async fn drain_releases_unstarted_permits() {
     };
 
     let finish = Arc::clone(&release);
-    let manager = KeyManager::new(move |held: Held| {
+    let manager = KeyManager::new(move |held: Held, _| {
         let release = Arc::clone(&finish);
         async move {
             release.notified().await;

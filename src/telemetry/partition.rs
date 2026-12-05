@@ -15,6 +15,7 @@ use educe::Educe;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use quanta::Clock;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Telemetry sender pre-configured for a specific partition.
@@ -74,9 +75,12 @@ impl TelemetryPartitionSender {
         });
     }
 
-    /// Emits a handler succeeded event for the given key.
-    pub fn handler_succeeded(&self, key: Key, demand_type: DemandType) {
-        let timestamp = self.clock.now();
+    /// Emits a handler succeeded event for the given key. The event's time
+    /// excludes `lane`, the time that the handler waited on batch lanes, so
+    /// the handler's interval never counts another key's shared flush.
+    pub fn handler_succeeded(&self, key: Key, demand_type: DemandType, lane: Duration) {
+        let now = self.clock.now();
+        let timestamp = now.checked_sub(lane).unwrap_or(now);
         let _ = self.tx.send(TelemetryEvent {
             timestamp,
             topic: self.topic,
@@ -89,9 +93,12 @@ impl TelemetryPartitionSender {
         });
     }
 
-    /// Emits a handler failed event for the given key.
-    pub fn handler_failed(&self, key: Key, demand_type: DemandType) {
-        let timestamp = self.clock.now();
+    /// Emits a handler failed event for the given key. The event's time
+    /// excludes `lane`, the time that the handler waited on batch lanes, so
+    /// the handler's interval never counts another key's shared flush.
+    pub fn handler_failed(&self, key: Key, demand_type: DemandType, lane: Duration) {
+        let now = self.clock.now();
+        let timestamp = now.checked_sub(lane).unwrap_or(now);
         let _ = self.tx.send(TelemetryEvent {
             timestamp,
             topic: self.topic,
@@ -288,5 +295,38 @@ impl TelemetryPartitionSender {
             timer_type,
             source,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::propagator::new_propagator;
+    use color_eyre::eyre::{Result, ensure};
+
+    /// A handler's completion time excludes its lane time, so its interval
+    /// from the invocation is the handler time less the lane time.
+    #[test]
+    fn completion_excludes_lane_time() -> Result<()> {
+        let (clock, mock) = Clock::mock();
+        let (tx, mut rx) = broadcast::channel(4);
+        let propagator = Arc::new(new_propagator());
+        let sender = TelemetryPartitionSender::new("topic".into(), 0, tx, clock, propagator);
+        let lane = Duration::from_millis(40);
+
+        sender.handler_invoked(Arc::from("key"), DemandType::Normal);
+        mock.increment(Duration::from_millis(100));
+        sender.handler_succeeded(Arc::from("key"), DemandType::Normal, lane);
+        sender.handler_failed(Arc::from("key"), DemandType::Normal, lane);
+
+        let invoked = rx.try_recv()?.timestamp;
+        for _ in 0..2_u8 {
+            let interval = rx.try_recv()?.timestamp.duration_since(invoked);
+            ensure!(
+                interval == Duration::from_millis(60),
+                "interval {interval:?}"
+            );
+        }
+        Ok(())
     }
 }

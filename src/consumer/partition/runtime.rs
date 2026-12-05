@@ -13,7 +13,7 @@ use tokio::task::coop::cooperative;
 use tokio::time::sleep;
 use tracing::debug;
 
-use super::dispatch::{build_message_stream, process_event};
+use super::dispatch::{Shared, build_message_stream, process_event};
 use super::{PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, metrics};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
@@ -237,23 +237,20 @@ async fn run_partition<T, S, M, P, Q>(
         }
     };
 
-    let process = |event: UncommittedEvent<S, P>| async {
+    let shared = Shared {
+        shutdown: &shutdown_rx,
+        timers: &timer_manager,
+        states: &state_manager,
+    };
+    let identity = DedupIdentity {
+        version: version.as_ref(),
+        group_id: group_id.as_ref(),
+        topic: partition_info.topic.as_ref(),
+        partition: partition_info.partition,
+    };
+    let process = |event: UncommittedEvent<S, P>, arrival| async move {
         debug!(?event, "calling handler");
-        process_event(
-            event,
-            handler,
-            &shutdown_rx,
-            &timer_manager,
-            &state_manager,
-            DedupIdentity {
-                version: version.as_ref(),
-                group_id: group_id.as_ref(),
-                topic: partition_info.topic.as_ref(),
-                partition: partition_info.partition,
-            },
-            timer_spans,
-        )
-        .await;
+        process_event(event, arrival, handler, shared, identity, timer_spans).await;
     };
 
     KeyManager::<UncommittedEvent<S, P>, _, _>::new(process)

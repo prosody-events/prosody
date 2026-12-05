@@ -38,6 +38,17 @@ mod test;
 /// A hash value used for keying messages.
 type HashValue = u64;
 
+/// How a message reached its handler: at once, or after it waited in its
+/// key's queue. A key whose message waited has a backlog, so its event never
+/// waits on a batch lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Arrival {
+    /// The key was free when the message arrived.
+    Free,
+    /// The message waited in its key's queue.
+    Queued,
+}
+
 /// Manages and processes messages by key, ensuring sequential processing within
 /// each key.
 ///
@@ -112,7 +123,7 @@ where
         S: Stream<Item = M>,
         M: Keyed + Debug,
         M::Key: Hash,
-        F: FnMut(M) -> Fut,
+        F: FnMut(M, Arrival) -> Fut,
         Fut: Future,
     {
         let shutdown_rx = &mut shutdown_rx;
@@ -184,7 +195,7 @@ where
     where
         M: Keyed + Debug,
         M::Key: Hash,
-        F: FnMut(M) -> Fut,
+        F: FnMut(M, Arrival) -> Fut,
         Fut: Future,
     {
         let key = message.key();
@@ -195,7 +206,7 @@ where
         if self.busy.contains(&hash_value) {
             self.enqueue_message(message, hash_value);
         } else {
-            self.process_message(message, hash_value);
+            self.process_message(message, hash_value, Arrival::Free);
         }
     }
 
@@ -206,7 +217,7 @@ where
     #[instrument(level = "debug", skip(self))]
     fn handle_completion(&mut self, hash_value: HashValue)
     where
-        F: FnMut(M) -> Fut,
+        F: FnMut(M, Arrival) -> Fut,
         M: Debug,
     {
         debug!(hash_value, "handling completion");
@@ -222,7 +233,7 @@ where
             return;
         };
 
-        self.process_message(message, hash_value);
+        self.process_message(message, hash_value, Arrival::Queued);
     }
 
     /// Enqueues a message for a key that is currently busy.
@@ -244,14 +255,14 @@ where
     /// Called only while draining has not yet been signaled — no drain check
     /// needed.
     #[instrument(level = "debug", skip(self))]
-    fn process_message(&mut self, message: M, hash_value: HashValue)
+    fn process_message(&mut self, message: M, hash_value: HashValue, arrival: Arrival)
     where
-        F: FnMut(M) -> Fut,
+        F: FnMut(M, Arrival) -> Fut,
         M: Debug,
     {
         debug!(?message, hash_value, "processing message");
 
-        let future = cooperative(WithValue::new(hash_value, (self.process)(message)));
+        let future = cooperative(WithValue::new(hash_value, (self.process)(message, arrival)));
 
         self.busy.insert(hash_value);
         self.executing.push(future);

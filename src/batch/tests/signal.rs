@@ -123,7 +123,7 @@ fn prop_signal_floor() {
 fn prop_row_pool() {
     fn property(pool: Pool) -> TestResult {
         let rows = usize::from(pool.rows);
-        let subscription = Subscription::new(rows);
+        let subscription = Subscription::new(rows, 0);
         let mut held: Vec<Row> = Vec::new();
         let mut waiting = None;
         for release in pool.releases {

@@ -51,6 +51,7 @@
 
 use tracing::debug;
 
+use crate::batch::lane_time;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
@@ -153,18 +154,20 @@ where
     {
         let key = message.key().clone();
         let offset = message.offset();
+        let lane = lane_time(&context);
         self.sender.handler_invoked(key.clone(), demand_type);
         self.sender
             .message_dispatched(key.clone(), offset, demand_type, self.source.clone());
         let result = H::call(&self.handler, context, message, demand_type).await;
         match &result {
             Ok(_) => {
-                self.sender.handler_succeeded(key.clone(), demand_type);
+                self.sender
+                    .handler_succeeded(key.clone(), demand_type, lane());
                 self.sender
                     .message_succeeded(key, offset, demand_type, self.source.clone());
             }
             Err(error) => {
-                self.sender.handler_failed(key.clone(), demand_type);
+                self.sender.handler_failed(key.clone(), demand_type, lane());
                 self.sender.message_failed(
                     key,
                     offset,
@@ -236,6 +239,7 @@ where
         let timer_type = trigger.timer_type;
 
         // Record handler invocation
+        let lane = lane_time(&context);
         self.sender.handler_invoked(key.clone(), demand_type);
 
         // Emit timer dispatched
@@ -253,7 +257,8 @@ where
         // Record success or failure
         match &result {
             Ok(_) => {
-                self.sender.handler_succeeded(key.clone(), demand_type);
+                self.sender
+                    .handler_succeeded(key.clone(), demand_type, lane());
                 self.sender.timer_succeeded(
                     key,
                     scheduled_time,
@@ -263,7 +268,7 @@ where
                 );
             }
             Err(e) => {
-                self.sender.handler_failed(key.clone(), demand_type);
+                self.sender.handler_failed(key.clone(), demand_type, lane());
                 self.sender.emit_timer(
                     TimerEventType::Failed {
                         demand_type,

@@ -2,9 +2,34 @@
 //! attempt.
 
 use crate::error::{ClassifyError, ErrorCategory};
+use humantime::format_duration;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
+use std::time::Duration;
 use thiserror::Error;
+
+/// A batch definition that `subscribe_with` refused.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum BatchConfigurationError {
+    /// The linger is above the lane limit, which is a quarter of the smaller
+    /// of the handler timeout and the rest of the stall threshold.
+    #[error(
+        "the linger {} of a batch is above its lane limit. The lane limit is a quarter of the \
+         smaller of the timeout {} and the stall threshold {} less the timeout. Use a shorter \
+         linger, or a longer timeout and stall threshold.",
+        format_duration(*linger),
+        format_duration(*timeout),
+        format_duration(*stall)
+    )]
+    Linger {
+        /// The linger of the definition.
+        linger: Duration,
+        /// The handler timeout.
+        timeout: Duration,
+        /// The stall threshold.
+        stall: Duration,
+    },
+}
 
 /// A batch access that Prosody refused. Every variant is `Transient`, so a
 /// setup mistake cannot drop a message.

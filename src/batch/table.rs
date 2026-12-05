@@ -1,13 +1,15 @@
 //! The object tables of one subscription, and the rows that attempts claim.
 
 use super::hold::Holds;
-use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, OpenError};
+use super::lane::Lane;
+use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, Now, OpenError, Opens};
 use crate::error::{RetryAlert, log_at};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex as SyncMutex;
 use std::any::type_name;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 /// One slot of a table: the object of one definition for one attempt.
@@ -22,11 +24,18 @@ type Slot<B> = Mutex<Option<B>>;
 /// dispatch permit at one time: `max_uncommitted` messages, and as many timers
 /// of each timer type. A claim waits only when that count is wrong. The wait
 /// ends when another attempt of the subscription ends, which needs no permit.
+///
+/// The subscription also counts the free member places of its lanes. The
+/// members of all its lanes, flights included, never pass the place count.
 pub struct Subscription {
     rows: usize,
     free: SyncMutex<Vec<usize>>,
     freed: Notify,
     busy: RetryAlert,
+    /// The member places of the subscription's lanes.
+    places: usize,
+    /// The member places that no member holds.
+    unplaced: AtomicUsize,
 }
 
 /// One claimed row. Its drop returns the row to the subscription.
@@ -40,23 +49,51 @@ pub struct Row {
 ///
 /// Each slot holds at most one object, and only the attempt that claimed its
 /// row reaches it. So each definition has at most one object for each
-/// attempt.
-pub struct Table<F, B> {
-    factory: F,
+/// attempt. `K` is the definition's kind, which holds its factory.
+pub struct Table<K, B> {
+    kind: K,
     subscription: Arc<Subscription>,
     bit: u8,
     slots: Box<[ArcSwap<Slot<B>>]>,
+    /// The lane of a definition whose objects share flushes.
+    lane: Option<Arc<Lane<B>>>,
 }
 
 impl Subscription {
-    /// A subscription with `rows` free rows.
-    pub(crate) fn new(rows: usize) -> Arc<Self> {
+    /// A subscription with `rows` free rows and `places` free member places.
+    pub(crate) fn new(rows: usize, places: usize) -> Arc<Self> {
         Arc::new(Self {
             rows,
             free: SyncMutex::new((0..rows).collect()),
             freed: Notify::new(),
             busy: RetryAlert::default(),
+            places,
+            unplaced: AtomicUsize::new(places),
         })
+    }
+
+    /// The member places of the subscription's lanes.
+    pub(crate) fn places(&self) -> usize {
+        self.places
+    }
+
+    /// The member places that no member holds.
+    pub(crate) fn free(&self) -> usize {
+        self.unplaced.load(Ordering::Acquire)
+    }
+
+    /// Takes a free member place. Returns `false` when none is free.
+    pub(crate) fn place(&self) -> bool {
+        self.unplaced
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                free.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Gives a member place back.
+    pub(crate) fn unplace(&self) {
+        self.unplaced.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Claims a free row. Waits for one when every row is in use.
@@ -101,15 +138,27 @@ impl Drop for Row {
     }
 }
 
-impl<F, B: Batch> Table<F, B> {
-    /// An empty table at position `bit` of its subscription's definitions.
-    pub(crate) fn new(factory: F, subscription: &Arc<Subscription>, bit: u8) -> Self {
+impl<K, B: Batch> Table<K, B> {
+    /// An empty table of `kind` at position `bit` of its subscription's
+    /// definitions, with its `lane` if it has one.
+    pub(crate) fn new(
+        kind: K,
+        subscription: &Arc<Subscription>,
+        bit: u8,
+        lane: Option<Arc<Lane<B>>>,
+    ) -> Self {
         Self {
-            factory,
+            kind,
             subscription: Arc::clone(subscription),
             bit,
             slots: (0..subscription.rows).map(|_| ArcSwap::default()).collect(),
+            lane,
         }
+    }
+
+    /// The kind of the definition, which holds its factory.
+    pub(crate) fn kind(&self) -> &K {
+        &self.kind
     }
 
     /// The subscription of the table.
@@ -120,31 +169,6 @@ impl<F, B: Batch> Table<F, B> {
     /// The definition's bit in the used mask of an attempt.
     pub(crate) fn bit(&self) -> u8 {
         self.bit
-    }
-
-    /// The attempt's object, made by the factory at its first access.
-    pub(crate) fn get(&self, holds: &Holds<'_>) -> Result<Guard<B>, HoldError>
-    where
-        F: Factory<Batch = B>,
-    {
-        let slot = self.hold(holds)?;
-        Ok(OwnedMutexGuard::map(slot, |object| {
-            object.get_or_insert_with(|| self.factory.make())
-        }))
-    }
-
-    /// The attempt's object, opened by the factory at its first access. The
-    /// factory runs outside the gate mutex, under the slot's lock.
-    pub(crate) async fn open(&self, holds: &Holds<'_>) -> Result<Guard<B>, OpenError<B::Error>>
-    where
-        F: AsyncFactory<Batch = B>,
-    {
-        let mut slot = self.hold(holds)?;
-        let object = match slot.take() {
-            Some(object) => object,
-            None => self.factory.open().await.map_err(OpenError::Open)?,
-        };
-        Ok(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
     }
 
     /// Locks the attempt's slot under the gate mutex.
@@ -165,7 +189,7 @@ impl<F, B: Batch> Table<F, B> {
             .slot(row)
             .try_lock_owned()
             .map_err(|_| type_name::<B>())?;
-        Ok(slot.is_some().then(|| Entry::new(slot)))
+        Ok(slot.is_some().then(|| Entry::new(slot, self.lane.clone())))
     }
 
     /// Empties the slot in `row`, and drops its object. A slot that a leaked
@@ -182,5 +206,31 @@ impl<F, B: Batch> Table<F, B> {
     /// The current slot in `row`. `row` is a row of the table's subscription.
     fn slot(&self, row: &Row) -> Arc<Slot<B>> {
         self.slots[row.index].load_full()
+    }
+}
+
+impl<F: Factory> Table<Now<F>, F::Batch> {
+    /// The attempt's object, made by the factory at its first access.
+    pub(crate) fn get(&self, holds: &Holds<'_>) -> Result<Guard<F::Batch>, HoldError> {
+        let slot = self.hold(holds)?;
+        Ok(OwnedMutexGuard::map(slot, |object| {
+            object.get_or_insert_with(|| self.kind.0.make())
+        }))
+    }
+}
+
+impl<F: AsyncFactory> Table<Opens<F>, F::Batch> {
+    /// The attempt's object, opened by the factory at its first access. The
+    /// factory runs outside the gate mutex, under the slot's lock.
+    pub(crate) async fn open(
+        &self,
+        holds: &Holds<'_>,
+    ) -> Result<Guard<F::Batch>, OpenError<<F::Batch as Batch>::Error>> {
+        let mut slot = self.hold(holds)?;
+        let object = match slot.take() {
+            Some(object) => object,
+            None => self.kind.0.open().await.map_err(OpenError::Open)?,
+        };
+        Ok(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
     }
 }

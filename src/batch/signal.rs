@@ -1,12 +1,12 @@
 //! The cancel signal of the end of an attempt, and the clock that fires it.
 
+use super::hold::budget;
 use crate::consumer::event_context::EventContext;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep_until};
 
 /// The cancel signal of one step. A step that gets it should stop soon. An
 /// error that a step returns after the signal fired classifies `Transient`,
@@ -14,8 +14,8 @@ use tokio::time::{Instant, sleep_until};
 #[derive(Clone, Copy)]
 pub struct Signal<'a>(&'a Clock);
 
-/// The clock of one run of the phases. It lives on the attempt's future, so
-/// it allocates nothing.
+/// The clock of one run of the phases, or of one flight of a lane. It lives
+/// on the future that it watches, so it allocates nothing.
 #[derive(Default)]
 pub(crate) struct Clock {
     fired: AtomicBool,
@@ -48,30 +48,46 @@ impl Clock {
     /// shutdown, whichever comes first.
     ///
     /// The phase floor is the later of the attempt's cancel and `floor` after
-    /// the start of `work`. So a handler that used its whole budget still gets
-    /// `floor` for its phases. One clock covers the stage and both phases at
-    /// the end of an attempt, so an attempt takes at most its budget plus one
-    /// floor before that signal. The caller pins `work`, so the attempt's
+    /// the start of `work`. Lane time does not count toward `floor`. So a
+    /// handler that used its whole budget still gets `floor` for its phases.
+    /// One clock covers the stage and both phases at the end of an attempt,
+    /// so an attempt takes at most its budget plus one floor before that
+    /// signal, beside its lane time. The caller pins `work`, so the attempt's
     /// future holds it once.
     pub(crate) async fn watch<C, F>(
         &self,
         context: &C,
         floor: Duration,
-        mut work: Pin<&mut F>,
+        work: Pin<&mut F>,
     ) -> F::Output
     where
         C: EventContext,
         F: Future,
     {
-        let deadline = Instant::now() + floor;
+        let floor = budget(context, floor);
+        let fire = async {
+            select! {
+                () = context.on_shutdown() => {}
+                () = async {
+                    context.on_cancel().await;
+                    floor.await;
+                } => {}
+            }
+        };
+        self.race(fire, work).await
+    }
+
+    /// Runs `work` to its end, and fires the signal when `fire` completes
+    /// first.
+    pub(crate) async fn race<F: Future>(
+        &self,
+        fire: impl Future,
+        mut work: Pin<&mut F>,
+    ) -> F::Output {
         select! {
             biased;
             output = &mut work => return output,
-            () = context.on_shutdown() => {}
-            () = async {
-                context.on_cancel().await;
-                sleep_until(deadline).await;
-            } => {}
+            _ = fire => {}
         }
         self.fired.store(true, Ordering::Release);
         self.notify.notify_waiters();

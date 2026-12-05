@@ -7,7 +7,7 @@
 //! the objects must equal a model with one attempt per event.
 
 use super::*;
-use crate::batch::{AttemptError, Flushed, Handle, HoldError, Tables, batch, register};
+use crate::batch::{AttemptError, Flushed, Handle, HoldError, Layout, Tables, batch, register};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::retry::RetryHandler;
@@ -296,7 +296,7 @@ fn stack(
         calls: calls.clone(),
         ends: ends.clone(),
     };
-    let (handle, tables) = register(batch(make), 1);
+    let (handle, tables, _lanes) = register(batch(make), Layout::alone(1))?;
     let leaf = Scripted {
         script: script.clone(),
         calls: calls.clone(),

@@ -27,6 +27,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 mod backend;
+mod build;
 mod client_impl;
 mod codecs;
 pub mod config;

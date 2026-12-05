@@ -7,6 +7,7 @@
 
 use crate::PeerConfiguration;
 use crate::Topic;
+use crate::batch::Layout;
 use crate::cassandra::{CassandraConfiguration, config::CassandraConfigurationBuilderError};
 use crate::consumer::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
@@ -38,9 +39,11 @@ use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::registry::RegisterStateError;
 use crate::telemetry::emitter::TelemetryEmitterConfiguration;
 use crate::timers::TimerType;
-use std::time::Duration;
 use strum::EnumCount;
 use thiserror::Error;
+
+/// The most member places of a subscription's lanes.
+const MAX_PLACES: usize = 128;
 
 /// Builder configuration for consumer and middleware components.
 ///
@@ -259,26 +262,31 @@ impl ModeConfiguration {
         }
     }
 
-    /// The row count and the phase floor of a batch subscription.
+    /// The layout of a batch subscription.
     ///
     /// Each in-flight event holds one row. The consumer holds at most
     /// `max_uncommitted` messages, and as many timers of each type. The
-    /// phases of an attempt get at least a quarter of the smaller of the
-    /// handler timeout and the rest of the stall threshold. This keeps time
-    /// for both phases before their cancel signal fires.
-    pub(crate) fn batch_layout(&self) -> (usize, Duration) {
+    /// members of the subscription's lanes number at most 128, half the
+    /// concurrency, and half of `max_uncommitted`, so half of each permit
+    /// stays for other work. 128 keeps the span links of a group within the
+    /// default OpenTelemetry link limit.
+    pub(crate) fn batch_layout(&self) -> Layout {
         let consumer = self.consumer_config();
         let (Self::Pipeline { common, .. }
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
         let stall = consumer.stall_threshold;
-        let timeout = common.timeout.effective(stall);
-        (
-            consumer
+        Layout {
+            rows: consumer
                 .max_uncommitted
                 .saturating_mul(1 + TimerType::COUNT),
-            timeout.min(stall.saturating_sub(timeout)) / 4,
-        )
+            timeout: common.timeout.effective(stall),
+            stall,
+            places: (consumer.max_uncommitted / 2)
+                .min(common.scheduler.max_concurrency / 2)
+                .min(MAX_PLACES),
+            mock: consumer.mock,
+        }
     }
 }
 

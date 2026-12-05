@@ -9,6 +9,8 @@
 //!
 //! **Work Path:**
 //! 1. Race the inner handler's per-event work against the configured timeout.
+//!    The time that the work waits on a batch lane does not count, so another
+//!    key's slow shared flush never cancels this event.
 //! 2. If the timeout fires first, signal cancellation via `context.cancel()`
 //!    and continue awaiting the inner future. The inner handler is always given
 //!    a chance to observe the signal and return `Ok` or `Err`, so the outcome
@@ -38,10 +40,11 @@ use derive_builder::Builder;
 use humantime::format_duration;
 use thiserror::Error;
 use tokio::select;
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
+use crate::batch::budget;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -110,6 +113,7 @@ impl<T> TimeoutHandler<T> {
         let start = Instant::now();
         // Pin the operation for the timeout race and cancellation cleanup.
         let mut operation = pin!(operation);
+        let budget = budget(&context, self.timeout);
 
         select! {
             result = &mut operation => {
@@ -120,7 +124,7 @@ impl<T> TimeoutHandler<T> {
                 );
                 result
             }
-            () = sleep(self.timeout) => {
+            () = budget => {
                 warn!(
                     event_type,
                     timeout = %format_duration(self.timeout),

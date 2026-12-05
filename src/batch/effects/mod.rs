@@ -9,7 +9,7 @@ pub use send::{Enqueue, Outbox, Record};
 
 use super::Signal;
 use super::error::PhaseFailure;
-use super::tables::effect;
+use super::step::effect;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
 use crate::timers::TimerChange;

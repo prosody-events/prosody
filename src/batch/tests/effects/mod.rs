@@ -169,7 +169,7 @@ async fn run(script: Script) -> Result<()> {
     let outer: Context =
         MockEventContext::new().with_timer_failures(script.faults.into(), script.category);
     let log = Log::default();
-    let ((_, probe, _), tables) = subscribe(STEPS, &log);
+    let ((_, probe, _), tables) = subscribe(STEPS, &log)?;
     let mut state = UnavailableState::new();
     let mut previous: Option<Held> = None;
 

@@ -48,13 +48,13 @@ fn trace_based_decider_is_clone_safe() {
 /// Helper to emit success telemetry events
 fn emit_success(telemetry: &Telemetry) {
     let sender = telemetry.partition_sender(Topic::from("test"), Partition::from(0_i32));
-    sender.handler_succeeded(Arc::from("test-key"), DemandType::Normal);
+    sender.handler_succeeded(Arc::from("test-key"), DemandType::Normal, Duration::ZERO);
 }
 
 /// Helper to emit failure telemetry events
 fn emit_failure(telemetry: &Telemetry) {
     let sender = telemetry.partition_sender(Topic::from("test"), Partition::from(0_i32));
-    sender.handler_failed(Arc::from("test-key"), DemandType::Normal);
+    sender.handler_failed(Arc::from("test-key"), DemandType::Normal, Duration::ZERO);
 }
 
 #[tokio::test]

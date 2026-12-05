@@ -486,6 +486,10 @@ After the commit, the leaf's `after_commit` calls `post_flush` of each batch obj
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
 A mid-handler `commit()` holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. Then the commit writes.
 A failed flush or a live guard fails the commit and the attempt. A commit moves the held work out, so no later flush sends or applies it again.
+A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
+One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
+A member starts phase 2 only after each of its prepared lanes decided. A queued event, failure demand, a response request, and a mid-handler commit never join a lane.
+The time that an attempt waits on a lane does not count against its handler timeout, its phase floor, or its telemetry interval. Lanes close after the consumer stops.
 Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.
 Read `StateLifecycle::seal`, `batch::run`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 

@@ -1,8 +1,18 @@
 //! The sets of batch definitions that one subscription registers.
 
+use super::error::BatchConfigurationError;
+use super::lane::{Lane, Lanes, serve};
 use super::table::{Subscription, Table};
-use super::{AsyncFactory, AsyncHandle, Definition, Factory, Handle, Now, Opens, Tables};
+use super::{
+    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Lingers, Merge, Now, Opens,
+    Tables,
+};
+use std::any::type_name;
+use std::future::ready;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
 
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
 /// or a flat tuple of up to eight definitions. `subscribe_with` builds the
@@ -14,9 +24,32 @@ pub trait DefinitionSet: Register {}
 
 impl<S: Register> DefinitionSet for S {}
 
+/// The layout of one subscription's batches, from the consumer settings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Layout {
+    /// The rows: one for each attempt that can hold a dispatch permit.
+    pub(crate) rows: usize,
+    /// The handler timeout.
+    pub(crate) timeout: Duration,
+    /// The stall threshold.
+    pub(crate) stall: Duration,
+    /// The member places of the subscription's lanes. Below two, no lane
+    /// forms.
+    pub(crate) places: usize,
+    /// Whether each lane runs the group failure path on each flight.
+    pub(crate) mock: bool,
+}
+
+/// The registration of one subscription's definitions.
+pub struct Setup {
+    subscription: Arc<Subscription>,
+    layout: Layout,
+    lanes: Lanes,
+}
+
 /// The crate-only half of [`DefinitionSet`].
 pub(crate) mod sealed {
-    use super::{Arc, Subscription, Tables};
+    use super::{Arc, Batch, BatchConfigurationError, Setup, Table, Tables};
 
     /// Builds the tables and handles of a definition set.
     pub trait Register {
@@ -27,7 +60,14 @@ pub(crate) mod sealed {
         type Tables: Tables;
 
         /// Builds one table for each definition.
-        fn register(self, subscription: &Arc<Subscription>) -> (Self::Handles, Self::Tables);
+        ///
+        /// # Errors
+        ///
+        /// A definition that the layout cannot serve.
+        fn register(
+            self,
+            setup: &mut Setup,
+        ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError>;
     }
 
     /// One definition, at position `bit` of its set.
@@ -39,38 +79,181 @@ pub(crate) mod sealed {
         type Table;
 
         /// Builds the table and the handle.
-        fn register(self, subscription: &Arc<Subscription>, bit: u8)
-        -> (Self::Handle, Self::Table);
+        ///
+        /// # Errors
+        ///
+        /// A definition that the layout cannot serve.
+        fn register(
+            self,
+            setup: &mut Setup,
+            bit: u8,
+        ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError>;
+    }
+
+    /// The kind of a definition: how its factory makes an object, and the
+    /// handle that it gives.
+    pub trait Kind: Send + Sync + Sized + 'static {
+        /// The batch type.
+        type Batch: Batch;
+
+        /// The handle of a definition of this kind.
+        type Handle;
+
+        /// The handle of `table`.
+        fn handle(table: &Arc<Table<Self, Self::Batch>>) -> Self::Handle;
+
+        /// Makes an object for a lane's group.
+        fn make(
+            &self,
+        ) -> impl Future<Output = Result<Self::Batch, <Self::Batch as Batch>::Error>> + Send;
     }
 }
 
-use sealed::{Register, Single};
+pub(crate) use sealed::{Kind, Register, Single};
 
-/// Builds the tables and handles of `definitions` for one subscription with
-/// `rows` rows.
-pub(crate) fn register<S: DefinitionSet>(definitions: S, rows: usize) -> (S::Handles, S::Tables) {
-    definitions.register(&Subscription::new(rows))
+/// Builds the tables, handles, and lanes of `definitions` for one
+/// subscription with `layout`. Each lane task starts on the current runtime.
+///
+/// # Errors
+///
+/// [`BatchConfigurationError::Linger`] for a linger above the lane limit.
+pub(crate) fn register<S: DefinitionSet>(
+    definitions: S,
+    layout: Layout,
+) -> Result<(S::Handles, S::Tables, Lanes), BatchConfigurationError> {
+    let places = if layout.places < 2 { 0 } else { layout.places };
+    let mut setup = Setup {
+        subscription: Subscription::new(layout.rows, places),
+        layout,
+        lanes: Lanes::new(CancellationToken::new(), layout.lane_limit()),
+    };
+    let (handles, tables) = definitions.register(&mut setup)?;
+    Ok((handles, tables, setup.lanes))
 }
 
-impl<F: Factory> Single for Definition<Now<F>> {
+impl Layout {
+    /// The time that a flight has beyond its linger, and the phase floor:
+    /// a quarter of the smaller of the timeout and the rest of the stall
+    /// threshold. A linger is at most this long.
+    pub(crate) fn lane_limit(&self) -> Duration {
+        self.timeout.min(self.stall.saturating_sub(self.timeout)) / 4
+    }
+}
+
+#[cfg(test)]
+impl Layout {
+    /// A layout of `rows` rows whose subscription forms no lane.
+    pub(crate) const fn alone(rows: usize) -> Self {
+        Self {
+            rows,
+            timeout: Duration::from_secs(60),
+            stall: Duration::from_secs(300),
+            places: 0,
+            mock: false,
+        }
+    }
+}
+
+impl Setup {
+    /// The table of `kind` at position `bit`, with its `lane`.
+    fn table<K, B: Batch>(&self, kind: K, bit: u8, lane: Option<Arc<Lane<B>>>) -> Arc<Table<K, B>> {
+        Arc::new(Table::new(kind, &self.subscription, bit, lane))
+    }
+
+    /// The lane of a definition whose objects share flushes. No lane forms
+    /// when the subscription has fewer than two member places.
+    fn lane<B: Merge>(
+        &self,
+        linger: Duration,
+    ) -> Result<Option<Arc<Lane<B>>>, BatchConfigurationError> {
+        let Layout {
+            timeout,
+            stall,
+            mock,
+            ..
+        } = self.layout;
+        let limit = self.layout.lane_limit();
+        if linger > limit {
+            return Err(BatchConfigurationError::Linger {
+                linger,
+                timeout,
+                stall,
+            });
+        }
+        let places = self.subscription.places();
+        info!(
+            batch = type_name::<B>(),
+            ?linger,
+            lane_limit = ?limit,
+            places,
+            "A batch whose objects share flushes subscribed. When places is below two, no lane \
+             forms, and each object flushes alone."
+        );
+        Ok((places >= 2).then(|| {
+            let close = self.lanes.token();
+            Lane::new(linger, limit, mock, &self.subscription, close)
+        }))
+    }
+}
+
+impl<F: Factory> Kind for Now<F> {
+    type Batch = F::Batch;
     type Handle = Handle<F>;
-    type Table = Arc<Table<F, F::Batch>>;
 
-    fn register(self, subscription: &Arc<Subscription>, bit: u8) -> (Handle<F>, Self::Table) {
-        let Self(Now(factory)) = self;
-        let table = Arc::new(Table::new(factory, subscription, bit));
-        (Handle(Arc::clone(&table)), table)
+    fn handle(table: &Arc<Table<Self, F::Batch>>) -> Handle<F> {
+        Handle(Arc::clone(table))
+    }
+
+    fn make(&self) -> impl Future<Output = Result<F::Batch, <F::Batch as Batch>::Error>> + Send {
+        ready(Ok(self.0.make()))
     }
 }
 
-impl<F: AsyncFactory> Single for Definition<Opens<F>> {
+impl<F: AsyncFactory> Kind for Opens<F> {
+    type Batch = F::Batch;
     type Handle = AsyncHandle<F>;
-    type Table = Arc<Table<F, F::Batch>>;
 
-    fn register(self, subscription: &Arc<Subscription>, bit: u8) -> (AsyncHandle<F>, Self::Table) {
-        let Self(Opens(factory)) = self;
-        let table = Arc::new(Table::new(factory, subscription, bit));
-        (AsyncHandle(Arc::clone(&table)), table)
+    fn handle(table: &Arc<Table<Self, F::Batch>>) -> AsyncHandle<F> {
+        AsyncHandle(Arc::clone(table))
+    }
+
+    fn make(&self) -> impl Future<Output = Result<F::Batch, <F::Batch as Batch>::Error>> + Send {
+        self.0.open()
+    }
+}
+
+impl<K: Kind> Single for Definition<K> {
+    type Handle = K::Handle;
+    type Table = Arc<Table<K, K::Batch>>;
+
+    fn register(
+        self,
+        setup: &mut Setup,
+        bit: u8,
+    ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
+        let table = setup.table(self.0, bit, None);
+        Ok((K::handle(&table), table))
+    }
+}
+
+impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
+    type Handle = K::Handle;
+    type Table = Arc<Table<K, K::Batch>>;
+
+    fn register(
+        self,
+        setup: &mut Setup,
+        bit: u8,
+    ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
+        let Self(Lingers { kind, linger }) = self;
+        let lane = setup.lane(linger)?;
+        let table = setup.table(kind, bit, lane.clone());
+        if let Some(lane) = lane {
+            setup
+                .lanes
+                .push(tokio::spawn(serve(lane, Arc::clone(&table))));
+        }
+        Ok((K::handle(&table), table))
     }
 }
 
@@ -78,8 +261,8 @@ impl Register for () {
     type Handles = ();
     type Tables = ();
 
-    fn register(self, _subscription: &Arc<Subscription>) -> ((), ()) {
-        ((), ())
+    fn register(self, _setup: &mut Setup) -> Result<((), ()), BatchConfigurationError> {
+        Ok(((), ()))
     }
 }
 
@@ -91,9 +274,12 @@ where
     type Handles = <Self as Single>::Handle;
     type Tables = (<Self as Single>::Table, ());
 
-    fn register(self, subscription: &Arc<Subscription>) -> (Self::Handles, Self::Tables) {
-        let (handle, table) = Single::register(self, subscription, 0);
-        (handle, (table, ()))
+    fn register(
+        self,
+        setup: &mut Setup,
+    ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError> {
+        let (handle, table) = Single::register(self, setup, 0)?;
+        Ok((handle, (table, ())))
     }
 }
 
@@ -114,10 +300,13 @@ macro_rules! tuples {
             type Handles = ($($set::Handle,)+);
             type Tables = nest!($([$set::Table])+);
 
-            fn register(self, subscription: &Arc<Subscription>) -> (Self::Handles, Self::Tables) {
+            fn register(
+                self,
+                setup: &mut Setup,
+            ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError> {
                 let ($($definition,)+) = self;
-                $(let $definition = $definition.register(subscription, $bit);)+
-                (($($definition.0,)+), nest!($([$definition.1])+))
+                $(let $definition = $definition.register(setup, $bit)?;)+
+                Ok((($($definition.0,)+), nest!($([$definition.1])+)))
             }
         }
     )+};

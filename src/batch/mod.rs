@@ -9,6 +9,15 @@
 //! returns the object of the current attempt. Prosody makes the object at the
 //! first access in the attempt. Later accesses return the same object.
 //!
+//! A batch that implements [`Merge`] can share one flush with the attempts of
+//! other keys. Give its definition a [`linger`](Definition::linger): an
+//! attempt then waits up to the linger for other keys to join its lane.
+//! Prosody makes a group object from the factory, merges each member's object
+//! into it, and runs the same phases on it. When the group fails, each member
+//! runs its own object alone, so the failure of one key never fails another
+//! key. The time that an attempt waits on a lane does not count against its
+//! handler timeout.
+//!
 //! The leaf also holds the handler's sends and application timer calls in
 //! Prosody's own batches, and flushes them at each mid-handler commit and at
 //! the end of the attempt.
@@ -46,6 +55,9 @@
 //!   by itself, because a crash can leave it.
 //! - `abort` releases only work that no flush finished. A failed flush can
 //!   have landed, so `abort` must not undo committed work.
+//! - `merge` only reads `other`. Copy its work, and do not share it. A merged
+//!   object flushes and prepares the same work, under the same ids, as its
+//!   members do alone.
 //! - Await all work that uses a batch before the handler returns. A guard that
 //!   is alive when the handler returns fails the attempt.
 //! - Do not use the event context inside a batch method.
@@ -57,6 +69,7 @@ use std::future::{Ready, ready};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::OwnedMappedMutexGuard;
 
 use crate::error::ClassifyError;
@@ -64,28 +77,33 @@ use crate::error::ClassifyError;
 mod attempt;
 mod context;
 mod effects;
+mod entry;
 mod error;
 mod hold;
+mod lane;
 mod set;
 mod signal;
+mod step;
 mod table;
 mod tables;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use attempt::run;
+pub(crate) use attempt::{run, shares};
 pub(crate) use context::Holding;
 pub(crate) use effects::{Enqueue, Outbox, Record};
+pub(crate) use entry::Entry;
 pub use error::{
-    ApplyError, AttemptError, BatchFailure, Cause, HoldError, HoldSendError, Method, OpenError,
-    PhaseFailure,
+    ApplyError, AttemptError, BatchConfigurationError, BatchFailure, Cause, HoldError,
+    HoldSendError, Method, OpenError, PhaseFailure,
 };
-pub(crate) use hold::{HoldGate, Holds};
+pub(crate) use hold::{HoldGate, Holds, budget, lane_time};
+pub(crate) use lane::Lanes;
 pub use set::DefinitionSet;
-pub(crate) use set::register;
+pub(crate) use set::{Layout, register};
 pub use signal::Signal;
 use table::Table;
-pub(crate) use tables::{Entry, Tables};
+pub(crate) use tables::Tables;
 
 /// A user's batch object: the work of one key for one attempt. Prosody calls
 /// only these methods.
@@ -96,6 +114,14 @@ pub trait Batch: Send + 'static {
     /// Applies the work durably.
     fn flush(&mut self, signal: Signal<'_>)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Returns `true` when the object holds enough work to flush now. In a
+    /// shared flush, the lane asks the group object after each merge, and
+    /// `true` closes the gathering at once. It is fast, does no I/O, and
+    /// changes nothing. The default is `false`.
+    fn should_flush(&self) -> bool {
+        false
+    }
 
     /// Prepares the work, or votes. An error votes no. `None` has nothing to
     /// prepare, so `flush` runs in phase 1. The default is `None`.
@@ -123,6 +149,14 @@ pub trait Batch: Send + 'static {
     {
         ready(Ok(()))
     }
+}
+
+/// A batch whose objects from the attempts of several keys can share one
+/// flush. A definition of such a batch can [`linger`](Definition::linger).
+pub trait Merge: Batch {
+    /// Adds the work of `other` to `self`, like `Vec::extend_from_slice`.
+    /// A change to `other` through interior mutability is a logic error.
+    fn merge(&mut self, other: &Self);
 }
 
 /// Makes one batch object at once. Each closure `Fn() -> B` is a factory.
@@ -156,17 +190,24 @@ pub struct Now<F>(F);
 /// A factory that opens its object.
 pub struct Opens<F>(F);
 
+/// A definition kind whose objects wait up to `linger` for other keys, and
+/// share one flush.
+pub struct Lingers<K> {
+    kind: K,
+    linger: Duration,
+}
+
 /// Proof that a subscription registered a definition whose factory makes its
 /// object at once. Only `subscribe_with` makes it.
 ///
 /// A handle names its factory type, because a factory can capture state, and
 /// a handle without that type needs a trait object. A handler that stores a
 /// handle names a factory struct or a `fn() -> B` factory.
-pub struct Handle<F: Factory>(Arc<Table<F, F::Batch>>);
+pub struct Handle<F: Factory>(Arc<Table<Now<F>, F::Batch>>);
 
 /// Proof that a subscription registered a definition whose factory opens its
 /// object. Only `subscribe_with` makes it.
-pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<F, F::Batch>>);
+pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<Opens<F>, F::Batch>>);
 
 /// Exclusive access to the object of one attempt. It dereferences to the
 /// object. Drop it before the handler returns and before a commit.
@@ -194,6 +235,20 @@ pub fn batch<F: Factory>(factory: F) -> Definition<Now<F>> {
 /// A definition whose factory opens the object.
 pub fn batch_async<F: AsyncFactory>(factory: F) -> Definition<Opens<F>> {
     Definition(Opens(factory))
+}
+
+impl<K: set::Kind<Batch: Merge>> Definition<K> {
+    /// The longest wait of an attempt for other keys to join its flush. It
+    /// exists only for a batch that implements [`Merge`], and it is at most
+    /// the lane limit. With a linger of zero, an attempt shares only with
+    /// attempts that end at the same moment.
+    #[must_use]
+    pub fn linger(self, linger: Duration) -> Definition<Lingers<K>> {
+        Definition(Lingers {
+            kind: self.0,
+            linger,
+        })
+    }
 }
 
 impl<F, B> Factory for F

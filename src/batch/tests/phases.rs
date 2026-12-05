@@ -181,7 +181,10 @@ fn prop_batch_attempt_equivalence() {
             Err(error) => return TestResult::error(error.to_string()),
         };
         let log = Log::default();
-        let (handles, tables) = subscribe(script.steps, &log);
+        let (handles, tables) = match subscribe(script.steps, &log) {
+            Ok(subscribed) => subscribed,
+            Err(error) => return TestResult::error(error.to_string()),
+        };
         let (outcome, classified) =
             runtime.block_on(attempt(&tables, &handles, context(script.vote), &script));
 
@@ -230,7 +233,10 @@ fn prop_batch_lifecycle() {
         let Some(steps) = attempts.0.first().map(|(script, _)| script.steps) else {
             return TestResult::discard();
         };
-        let (handles, tables) = subscribe(steps, &log);
+        let (handles, tables) = match subscribe(steps, &log) {
+            Ok(subscribed) => subscribed,
+            Err(error) => return TestResult::error(error.to_string()),
+        };
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
             // The objects take their steps from the first script, so the
             // handler cancels the attempt when those steps are late.

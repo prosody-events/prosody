@@ -80,6 +80,21 @@ where
             _payload: PhantomData,
         }
     }
+
+    /// A context of another event on the same partition: it shares this
+    /// context's shutdown signal, and has its own cancel signal, timers, and
+    /// session.
+    #[must_use]
+    pub fn sibling(&self) -> Self {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        Self {
+            shutdown_tx: self.shutdown_tx.clone(),
+            shutdown_rx: self.shutdown_rx.clone(),
+            cancel_tx: Arc::new(cancel_tx),
+            cancel_rx,
+            ..Self::new()
+        }
+    }
 }
 
 impl<P, S> MockEventContext<P, S> {

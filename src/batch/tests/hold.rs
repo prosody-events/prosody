@@ -3,8 +3,8 @@
 
 use super::{Call, Log, Make, ProbeError, Steps, attempt, commit, context, subscribe};
 use crate::batch::{
-    ApplyError, AttemptError, Factory, Flushed, HoldError, OpenError, PhaseFailure, batch_async,
-    register,
+    ApplyError, AttemptError, Factory, Flushed, HoldError, Layout, OpenError, PhaseFailure,
+    batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::{
@@ -48,7 +48,7 @@ pub(super) const STEPS: [Steps; 3] = [
 #[tokio::test]
 async fn busy_commit_writes_nothing() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let ((a, ..), tables) = subscribe(STEPS, &log)?;
     let mut registry = CollectionDefRegistry::default();
     registry.register(&cart(), CollectionDef::new(None))?;
     let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
@@ -91,7 +91,7 @@ async fn busy_commit_writes_nothing() -> Result<()> {
 #[tokio::test]
 async fn commit_writes_no_change_after_its_flush() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let ((a, ..), tables) = subscribe(STEPS, &log)?;
     let mut registry = CollectionDefRegistry::default();
     registry.register(&cart(), CollectionDef::new(None))?;
     let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
@@ -136,7 +136,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 #[tokio::test]
 async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let log = Log::default();
-    let ((a, b, _), tables) = subscribe(STEPS, &log);
+    let ((a, b, _), tables) = subscribe(STEPS, &log)?;
     let outer = context(StageVote::Ready);
     let mut kept = None;
     let (slot, view) = (&mut kept, &outer);
@@ -170,8 +170,8 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
 #[tokio::test]
 async fn accesses_outside_the_attempt_fail() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
-    let ((foreign, ..), _) = subscribe(STEPS, &log);
+    let ((a, ..), tables) = subscribe(STEPS, &log)?;
+    let ((foreign, ..), _) = subscribe(STEPS, &log)?;
     let outer = context(StageVote::Ready);
     let inside = attempt(&tables, outer.clone(), |context| async move {
         Ok::<_, ProbeError>(context.batch(&foreign).map(drop))
@@ -197,7 +197,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
     let log = Log::default();
     let mut steps = STEPS;
     steps[0].flush = Some(ErrorCategory::Permanent);
-    let ((a, ..), tables) = subscribe(steps, &log);
+    let ((a, ..), tables) = subscribe(steps, &log)?;
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         Ok::<_, HoldError>(commit(&context).await)
@@ -241,7 +241,7 @@ async fn async_factory_opens_once() -> Result<()> {
             Err(ProbeError(ErrorCategory::Transient))
         })
     };
-    let (handle, tables) = register(batch_async(open), 1);
+    let (handle, tables, _lanes) = register(batch_async(open), Layout::alone(1))?;
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         let first = context.batch_async(&handle).await.map(drop);
         let second = context.batch_async(&handle).await.map(drop);

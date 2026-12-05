@@ -35,7 +35,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::time::Duration;
 
-use crate::batch::{AttemptError, Flushed, Holding, Outbox, Tables, run};
+use crate::batch::{AttemptError, Flushed, Holding, Outbox, Tables, run, shares};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
@@ -127,9 +127,15 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, &self.outbox, self.floor, context, |context| {
-            self.handler.on_message(context, message, demand_type)
-        })
+        let join = shares(demand_type, message.response_requested());
+        run(
+            &self.tables,
+            &self.outbox,
+            self.floor,
+            join,
+            context,
+            |context| self.handler.on_message(context, message, demand_type),
+        )
         .await
     }
 
@@ -142,9 +148,15 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, &self.outbox, self.floor, context, |context| {
-            self.handler.on_excise(context, message, demand_type)
-        })
+        let join = shares(demand_type, message.response_requested());
+        run(
+            &self.tables,
+            &self.outbox,
+            self.floor,
+            join,
+            context,
+            |context| self.handler.on_excise(context, message, demand_type),
+        )
         .await
     }
 
@@ -157,9 +169,15 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, &self.outbox, self.floor, context, |context| {
-            self.handler.on_timer(context, trigger, demand_type)
-        })
+        let join = shares(demand_type, false);
+        run(
+            &self.tables,
+            &self.outbox,
+            self.floor,
+            join,
+            context,
+            |context| self.handler.on_timer(context, trigger, demand_type),
+        )
         .await
     }
 

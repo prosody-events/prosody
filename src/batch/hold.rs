@@ -5,13 +5,18 @@
 use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
 use super::{ApplyError, HoldError};
+use crate::consumer::event_context::EventContext;
 use crate::state::access::StateAccessError;
-use crate::state::session::{AttemptEpoch, OpPermit};
+use crate::state::descriptor::Registered;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{AttemptEpoch, LifecycleAccess, OpPermit};
 use parking_lot::Mutex;
 use std::mem::{replace, take};
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::{Instant, sleep_until};
 
 /// The hold gate of one session.
 ///
@@ -34,15 +39,39 @@ use tokio::sync::Notify;
 /// commit that drops cancels only its wait. Its serve still runs, and a later
 /// commit waits for that serve.
 ///
+/// The gate also counts lane time: the time in which an attempt of the
+/// session waits on a lane. Lane time is the union of the waits, so two
+/// concurrent waits count once. It only grows, so each reader subtracts the
+/// lane time at its own start. Lane time never counts against a budget: see
+/// [`budget`].
+///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
 /// event loop or with an interpreter lock held.
 #[derive(Default)]
-pub(crate) struct HoldGate {
+pub struct HoldGate {
     state: Mutex<State>,
     asked: Notify,
     served: Notify,
+    /// Wakes the budgets when the last live lane wait ends.
+    left: Notify,
 }
+
+/// The lane access of one run of the phases: the gate that counts its lane
+/// waits, and whether its objects may join a lane.
+///
+/// Only the end of an attempt may join. An attempt with failure demand, one
+/// that requests a result, one that its key's queue held, and a mid-handler
+/// commit never join. So a failing key does not fail each group, an answer
+/// never waits for another key, and a key with a backlog never pays a linger.
+#[derive(Clone, Copy)]
+pub struct Share<'a> {
+    gate: &'a HoldGate,
+    join: bool,
+}
+
+/// One live lane wait. Its drop ends the wait.
+pub(crate) struct LaneWait<'a>(&'a HoldGate);
 
 /// The view of a session's hold gate from one context clone: the gate and the
 /// clone's attempt epoch.
@@ -74,11 +103,25 @@ pub(super) struct Armed {
 #[derive(Default)]
 struct State {
     hold: Hold,
+    /// Whether the key's queue held the session's event.
+    queued: bool,
+    lane: LaneTime,
     /// The held work of the open attempt. Only a use in the open attempt
     /// changes it. A serve moves its owed work out, and `close` empties it.
     /// It is not a field of `Armed`, because that variant then fails
     /// the enum size lint, and a box costs an allocation in each attempt.
     effects: Effects,
+}
+
+/// The lane time of a session.
+#[derive(Default)]
+struct LaneTime {
+    /// The count of live waits.
+    waits: u32,
+    /// The start of the live waits.
+    since: Option<Instant>,
+    /// The total of the waits that ended.
+    spent: Duration,
 }
 
 #[derive(Default)]
@@ -93,6 +136,55 @@ enum Hold {
 }
 
 impl HoldGate {
+    /// The lane access of a run of the phases. `join` is whether the run may
+    /// join a lane. The event of a queued key never joins.
+    pub(super) fn share(&self, join: bool) -> Share<'_> {
+        let join = join && !self.state.lock().queued;
+        Share { gate: self, join }
+    }
+
+    /// Starts a lane wait. It ends when the guard drops.
+    pub(super) fn wait(&self) -> LaneWait<'_> {
+        let mut state = self.state.lock();
+        let lane = &mut state.lane;
+        if lane.waits == 0 {
+            lane.since = Some(Instant::now());
+        }
+        lane.waits += 1;
+        LaneWait(self)
+    }
+
+    /// The session's lane time so far.
+    pub(crate) fn lane_time(&self) -> Duration {
+        self.state.lock().lane.total(Instant::now())
+    }
+
+    /// Completes when `budget` of time outside lane waits passed since
+    /// `start`, where the lane time at `start` was `base`.
+    async fn budget(&self, start: Instant, base: Duration, budget: Duration) {
+        loop {
+            let mut left = pin!(self.left.notified());
+            left.as_mut().enable();
+            let (live, spent) = {
+                let state = self.state.lock();
+                let now = Instant::now();
+                (
+                    state.lane.waits > 0,
+                    state.lane.total(now).saturating_sub(base),
+                )
+            };
+            if live {
+                left.await;
+                continue;
+            }
+            let deadline = start + budget + spent;
+            if Instant::now() >= deadline {
+                return;
+            }
+            sleep_until(deadline).await;
+        }
+    }
+
     /// The view from a context clone pinned at `pinned`.
     pub(crate) fn holds(&self, pinned: AttemptEpoch) -> Holds<'_> {
         Holds { gate: self, pinned }
@@ -272,5 +364,82 @@ impl Holds<'_> {
     /// The gate.
     pub(super) fn gate(&self) -> &HoldGate {
         self.gate
+    }
+
+    /// Marks the session's event as one that the key's queue held.
+    pub(crate) fn queue(&self) {
+        self.gate.state.lock().queued = true;
+    }
+}
+
+impl<'a> Share<'a> {
+    /// Whether the run may join a lane.
+    pub(super) fn join(self) -> bool {
+        self.join
+    }
+
+    /// Starts a lane wait. It ends when the guard drops.
+    pub(super) fn wait(self) -> LaneWait<'a> {
+        self.gate.wait()
+    }
+}
+
+impl Drop for LaneWait<'_> {
+    fn drop(&mut self) {
+        let ended = {
+            let mut state = self.0.state.lock();
+            let lane = &mut state.lane;
+            lane.waits = lane.waits.saturating_sub(1);
+            let ended = lane.waits == 0;
+            if ended && let Some(since) = lane.since.take() {
+                lane.spent += since.elapsed();
+            }
+            ended
+        };
+        if ended {
+            self.0.left.notify_waiters();
+        }
+    }
+}
+
+impl LaneTime {
+    /// The lane time up to `now`.
+    fn total(&self, now: Instant) -> Duration {
+        self.spent + self.since.map_or(Duration::ZERO, |since| now - since)
+    }
+}
+
+/// Measures the lane time of the session of `context` from the call on. A
+/// context without a session has none.
+pub(crate) fn lane_time<C: EventContext>(context: &C) -> impl Fn() -> Duration + Send + use<C> {
+    let session = context.state(Registered::new(LifecycleAccess)).ok();
+    let base = session
+        .as_ref()
+        .map_or(Duration::ZERO, |session| session.holds().gate.lane_time());
+    move || {
+        session.as_ref().map_or(Duration::ZERO, |session| {
+            session.holds().gate.lane_time().saturating_sub(base)
+        })
+    }
+}
+
+/// Completes when `budget` of time outside the lane waits of the session of
+/// `context` passed. It counts from the call. This is how lane time never
+/// counts against the handler timeout or the phase floor. A context without
+/// a session counts all time.
+pub(crate) fn budget<C: EventContext>(
+    context: &C,
+    budget: Duration,
+) -> impl Future<Output = ()> + Send + use<C> {
+    let start = Instant::now();
+    let session = context.state(Registered::new(LifecycleAccess)).ok();
+    let base = session
+        .as_ref()
+        .map_or(Duration::ZERO, |session| session.holds().gate.lane_time());
+    async move {
+        match session {
+            Some(session) => session.holds().gate.budget(start, base, budget).await,
+            None => sleep_until(start + budget).await,
+        }
     }
 }

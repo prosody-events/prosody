@@ -3,6 +3,7 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use aho_corasick::{AhoCorasick, Anchored, Input};
 use async_stream::stream;
+use educe::Educe;
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
 use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, error, info_span};
@@ -13,24 +14,34 @@ use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use crate::consumer::partition::keyed::Arrival;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{Admission, EventStateScope, PartitionStateManager};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, ProcessScope};
 
+/// The handles of one partition that each event's dispatch borrows.
+#[derive(Educe)]
+#[educe(Clone, Copy)]
+pub(crate) struct Shared<'a, S: TriggerStore, M> {
+    pub(crate) shutdown: &'a watch::Receiver<ShutdownPhase>,
+    pub(crate) timers: &'a TimerManager<S>,
+    pub(crate) states: &'a M,
+}
+
 /// Processes one event in a fresh keyed-state session.
 pub(crate) async fn process_event<T, S, M, P>(
     event: UncommittedEvent<S, P>,
+    arrival: Arrival,
     handler: &T,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    shared: Shared<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     timer_spans: SpanRelation,
 ) where
@@ -39,19 +50,19 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let admission = state_manager
-        .admit(event.key().clone(), timer_manager, shutdown_rx)
+    let admission = shared
+        .states
+        .admit(event.key().clone(), shared.timers, shared.shutdown)
         .await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
                 message,
                 |context, message| handler.on_message(context, message, DemandType::Normal),
-                shutdown_rx,
-                timer_manager,
-                state_manager,
+                shared,
                 dedup_identity,
                 admission,
+                arrival,
             )
             .await;
         }
@@ -59,25 +70,15 @@ pub(crate) async fn process_event<T, S, M, P>(
             process_record(
                 message,
                 |context, message| handler.on_excise(context, message, DemandType::Normal),
-                shutdown_rx,
-                timer_manager,
-                state_manager,
+                shared,
                 dedup_identity,
                 admission,
+                arrival,
             )
             .await;
         }
         UncommittedEvent::Timer(timer) => {
-            process_timer(
-                timer,
-                handler,
-                shutdown_rx,
-                timer_manager,
-                state_manager,
-                timer_spans,
-                admission,
-            )
-            .await;
+            process_timer(timer, handler, shared, timer_spans, admission, arrival).await;
         }
     }
 }
@@ -85,11 +86,10 @@ pub(crate) async fn process_event<T, S, M, P>(
 async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    shared: Shared<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     admission: Admission,
+    arrival: Arrival,
 ) where
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader>>,
@@ -97,6 +97,11 @@ async fn process_record<S, M, Q, F, Fut>(
     F: FnOnce(PartitionEventContext<S, M::Session>, UncommittedMessage<Q>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    let Shared {
+        shutdown: shutdown_rx,
+        timers: timer_manager,
+        states: state_manager,
+    } = shared;
     if admission == Admission::Abandoned {
         message.abort().await;
         return;
@@ -117,6 +122,7 @@ async fn process_record<S, M, Q, F, Fut>(
         EventRef::Message { dedup_id },
         TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
     );
+    queue(&scope.handle(), arrival);
     let context = PartitionEventContext::new(
         message.key().clone(),
         shutdown_rx.clone(),
@@ -136,17 +142,21 @@ async fn process_record<S, M, Q, F, Fut>(
 async fn process_timer<T, S, M, P>(
     timer: PendingTimer<S>,
     handler: &T,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    shared: Shared<'_, S, M>,
     timer_spans: SpanRelation,
     admission: Admission,
+    arrival: Arrival,
 ) where
     T: EventHandler<Payload = P>,
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static,
 {
+    let Shared {
+        shutdown: shutdown_rx,
+        timers: timer_manager,
+        states: state_manager,
+    } = shared;
     if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
         timer.abandon();
         return;
@@ -173,6 +183,7 @@ async fn process_timer<T, S, M, P>(
         event,
         TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
     );
+    queue(&scope.handle(), arrival);
     let context = PartitionEventContext::new(
         firing.key().clone(),
         shutdown_rx.clone(),
@@ -191,6 +202,14 @@ async fn process_timer<T, S, M, P>(
     )
     .await;
     cloned_context.invalidate();
+}
+
+/// Marks the session of an event that waited in its key's queue, so the
+/// event never waits on a batch lane.
+fn queue<S: StateLifecycle>(session: &S, arrival: Arrival) {
+    if arrival == Arrival::Queued {
+        session.holds().queue();
+    }
 }
 
 /// Runs one event's dispatch under a panic-unwind guard — the single catch

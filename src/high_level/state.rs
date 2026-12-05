@@ -1,6 +1,7 @@
 //! High-level consumer subscription state.
 
 use crate::Codec;
+use crate::batch::Lanes;
 use crate::consumer::ProsodyConsumer;
 use crate::high_level::config::{
     ModeConfiguration, ModeConfigurationBuildParams, ModeConfigurationError,
@@ -50,6 +51,10 @@ pub enum ConsumerState<T, C: Codec> {
         config: ModeConfiguration,
         /// The handler for processing messages.
         handler: T,
+        /// The lanes of the subscription's shared batches. Close them after
+        /// the consumer stops.
+        #[educe(Debug(ignore))]
+        lanes: Lanes,
     },
 }
 
