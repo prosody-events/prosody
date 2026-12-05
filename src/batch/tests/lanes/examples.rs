@@ -1,32 +1,57 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
-use super::probe::{HANDLER, Make, Open, ProbeError, Script, Step, Trace};
+use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace};
 use crate::batch::tests::commit;
 use crate::batch::{Layout, Tables, batch, batch_async, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, bail, ensure};
-use futures::future::join;
+use futures::future::join3;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::select;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 /// The linger of each definition.
 const LINGER: Duration = Duration::from_millis(100);
 
-/// A member that leaves while the group factory runs frees its place when
-/// the factory fails.
+/// A member that leaves a gathering whose factory fails ends its object with
+/// `abort` and frees its place, and the members that stay run alone.
 #[tokio::test(start_paused = true)]
-async fn failed_open_frees_a_left_member() -> Result<()> {
+async fn failed_open_ends_a_left_member() -> Result<()> {
+    left_member(Step::Open).await
+}
+
+/// A member that leaves a flight whose group fails ends its object with
+/// `abort` and frees its place, and the members that stay run alone.
+#[tokio::test(start_paused = true)]
+async fn failed_flight_ends_a_left_member() -> Result<()> {
+    left_member(Step::Flush).await
+}
+
+/// Runs three attempts in one lane whose group fails at `fails`. The first
+/// attempt leaves while the factory or the flight runs.
+async fn left_member(fails: Step) -> Result<()> {
+    let trace = Trace::default();
     let make = Make {
         def: 1,
-        script: script(Some(Step::Open)),
-        trace: Trace::default(),
+        script: Script {
+            late: true,
+            ..script(Some(fails))
+        },
+        trace: trace.clone(),
     };
     let layout = Layout {
         places: 128,
-        ..Layout::alone(2)
+        ..Layout::alone(3)
+    };
+    let (leave, guard) = match fails {
+        // The factory fails one step after the join. The guard comes before
+        // the clock, so a lane that calls the factory again for the members
+        // that stay fails the test.
+        Step::Open => (LINGER / 4, LINGER * 2),
+        // The late group flush fails at the clock of the flight.
+        Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + layout.lane_limit()),
     };
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
     let attempt = |id| {
@@ -43,18 +68,29 @@ async fn failed_open_frees_a_left_member() -> Result<()> {
     let left = async {
         select! {
             _ = attempt(0) => {}
-            () = sleep(LINGER / 4) => {}
+            () = sleep(leave) => {}
         }
     };
-    let ((), stayed) = Box::pin(join(left, attempt(1))).await;
+    let stayed = timeout(guard, Box::pin(join3(left, attempt(1), attempt(2)))).await;
     lanes.close().await;
 
-    ensure!(stayed.is_ok(), "the member that stayed failed");
+    let Ok(((), first, second)) = stayed else {
+        bail!("the members that stayed did not end");
+    };
+    ensure!(
+        first.is_ok() && second.is_ok(),
+        "a member that stayed failed"
+    );
     let subscription = Tables::subscription(&tables);
     ensure!(
         subscription.is_some_and(|subscription| subscription.unplaced() == subscription.places()),
         "the place of the member that left stayed taken"
     );
+    let aborted = trace
+        .entries()
+        .iter()
+        .any(|entry| entry.call == Call::Abort && entry.records == [0] && entry.members.is_empty());
+    ensure!(aborted, "the object of the member that left got no abort");
     Ok(())
 }
 

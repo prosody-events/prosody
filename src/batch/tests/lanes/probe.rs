@@ -9,11 +9,13 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::future::ready;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::task::yield_now;
 use tokio::time::sleep;
+
+/// The time of a late group's `abort`: longer than the clock of any flight.
+const ABORT: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
     /// Set while a handler runs, so a factory can tell the open of an
@@ -30,7 +32,8 @@ pub(super) struct Script {
     pub(super) threshold: usize,
     /// The step at which each group object fails.
     pub(super) fails: Option<Step>,
-    /// Whether each group step returns only after its signal fired.
+    /// Whether each group step returns only after its signal fired, and each
+    /// group `abort` outlasts the clock of its flight.
     pub(super) late: bool,
     /// The linger of the definition.
     pub(super) linger: Duration,
@@ -90,7 +93,6 @@ pub(super) struct Work {
     members: Vec<usize>,
     poison: bool,
     prepared: bool,
-    full: AtomicBool,
 }
 
 /// The factory of a definition whose objects it makes at once.
@@ -204,9 +206,7 @@ impl Batch for Work {
     }
 
     fn should_flush(&self) -> bool {
-        let full = self.records.len() >= self.script.threshold;
-        self.full.store(full, Ordering::Relaxed);
-        full
+        self.records.len() >= self.script.threshold
     }
 
     fn pre_flush(
@@ -236,13 +236,22 @@ impl Batch for Work {
 
     fn abort(self) -> impl Future<Output = Result<(), ProbeError>> + Send {
         self.trace.push(&self, Call::Abort);
-        ready(Ok(()))
+        let late = self.group() && self.script.late;
+        async move {
+            if late {
+                sleep(ABORT).await;
+            }
+            drop(self);
+            Ok(())
+        }
     }
 }
 
 impl Merge for Work {
+    /// Checks that the lane merges no member into a group of two or more
+    /// members whose `should_flush` holds.
     fn merge(&mut self, other: &Self) {
-        if self.full.load(Ordering::Relaxed) {
+        if self.members.len() >= 2 && self.should_flush() {
             self.trace
                 .violate(format!("object {} merged after should_flush", self.id));
         }
@@ -277,7 +286,6 @@ impl Factory for Make {
             members: Vec::new(),
             poison: false,
             prepared: false,
-            full: AtomicBool::new(false),
         };
         self.trace.push(&work, Call::Made);
         work

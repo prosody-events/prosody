@@ -220,8 +220,9 @@ fn prop_batch_attempt_equivalence() {
 
 /// Across attempts that end in any way, also by a dropped future, Prosody
 /// makes each object once per attempt and drops it once. No object both
-/// aborts and reaches `post_flush`. Each attempt returns its row and empties
-/// its slots, so the next attempt on the single row starts at once.
+/// aborts and reaches `post_flush`, and an object reaches `post_flush` only
+/// after its flush. Each attempt returns its row and empties its slots, so
+/// the next attempt on the single row starts at once.
 #[test]
 fn prop_batch_lifecycle() {
     fn property(attempts: Attempts) -> TestResult {
@@ -263,7 +264,10 @@ fn prop_batch_lifecycle() {
                 if made > 1 || made != count(Call::Dropped) {
                     return TestResult::error(format!("attempt {index}, object {id}: {calls:?}"));
                 }
-                if count(Call::Abort) + count(Call::PostFlush) > 1 {
+                let mut unflushed = calls.iter().take_while(|call| **call != Call::Flush);
+                if count(Call::Abort) + count(Call::PostFlush) > 1
+                    || unflushed.any(|call| *call == Call::PostFlush)
+                {
                     return TestResult::error(format!("attempt {index}, object {id}: {calls:?}"));
                 }
                 if calls.last().is_some_and(|call| *call != Call::Dropped) {
