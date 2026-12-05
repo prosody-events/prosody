@@ -5,6 +5,7 @@ use super::{
     Trigger, debug, error, info,
 };
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::error::RetryAlert;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -285,6 +286,10 @@ where
     {
         let ran = self.handler.on_run(context, run).await;
         ran.map(FailureTopicOutput::Inner, FailureTopicError::Handler)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

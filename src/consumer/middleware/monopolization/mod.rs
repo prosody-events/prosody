@@ -29,6 +29,7 @@ use crate::consumer::middleware::{
     Settlement, SettlementHandler,
 };
 use crate::consumer::{DemandType, Keyed};
+use crate::error::RetryAlert;
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
 use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
@@ -338,6 +339,10 @@ where
     {
         let ran = self.handler.on_run(context, run).await;
         ran.map(identity, MonopolizationError::Handler)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

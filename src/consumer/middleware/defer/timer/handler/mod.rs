@@ -42,6 +42,7 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
+use crate::error::RetryAlert;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
@@ -258,6 +259,10 @@ where
             }
             _ => Ran::split(SplitCause::Deferred),
         }
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

@@ -36,6 +36,7 @@ use crate::consumer::middleware::run::{
     Cut, Ran, RunCall, RunHandler, RunMessages, SplitCause, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, NextCall, Settlement};
+use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -135,6 +136,11 @@ where
                 stopped(&self.inner, call_context, stop, calls).await
             }
         }
+    }
+
+    /// No retry layer sits below the filter on the run path.
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        None
     }
 }
 

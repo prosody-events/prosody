@@ -2,8 +2,8 @@
 //!
 //! The leaf sends a phase at one call of a run of one key. A drain stops the
 //! run after that call. A cancel during the promote abandons the run, so no
-//! source commits. A terminal error abandons the run and alerts once for each
-//! partition assignment.
+//! source commits. A terminal error abandons the run, and a run and a single
+//! message share one abort alert for each partition assignment.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,11 +27,12 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::keyed::{Gather, Runs, Unit};
+use crate::consumer::partition::dispatch::{Services, process_event};
+use crate::consumer::partition::keyed::{Arrival, Gather, Runs, Unit};
 use crate::consumer::partition::run::{Alerts, process_run};
 use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
+use crate::otel::SpanRelation;
 use crate::state::StateName;
 use crate::state::descriptor::value_state;
 use crate::state::manager::test_manager;
@@ -65,13 +66,7 @@ fn prop_drain_stops_a_run() {
         let length = usize::from(length % 7 + 2);
         let at = usize::from(at) % length + 1;
         let signal = (at, ShutdownPhase::Draining);
-        let ran = paused()?.block_on(signaled_run(
-            length,
-            Step::Count,
-            signal,
-            None,
-            &Alerts::default(),
-        ))?;
+        let ran = paused()?.block_on(signaled_run(length, length, Step::Count, signal, None))?;
         ensure!(
             ran.calls == at,
             "a drain at call {at} ran {} calls",
@@ -90,13 +85,12 @@ fn prop_shutdown_in_promote_commits_nothing() {
         let length = usize::from(length % 7 + 2);
         let poison = Poison::Collection(StateName::try_new(COUNT)?, ErrorCategory::Transient);
         let signal = (length, ShutdownPhase::Cancelling);
-        let alerts = Alerts::default();
         let ran = paused()?.block_on(signaled_run(
+            length,
             length,
             Step::Count,
             signal,
             Some(poison),
-            &alerts,
         ))?;
         ensure!(
             ran.watermark.is_none(),
@@ -109,39 +103,41 @@ fn prop_shutdown_in_promote_commits_nothing() {
     QuickCheck::new().quickcheck(property as fn(u8) -> Result<bool>);
 }
 
-/// A run that a terminal error abandons alerts once for each partition
-/// assignment: the first abandon logs at error, and a later one at warn. An
-/// abandon in a shutdown does not log.
+/// A run that a terminal error abandons shares the partition's message abort
+/// alert with a single message: the first abort logs at error, and a later
+/// one at warn. Three messages with a limit of 2 abort a run and then a single
+/// message. Four abort two runs. An abort in a shutdown does not log.
 #[test]
 fn abandoned_run_alerts_once_per_partition() -> Result<()> {
     const ABORT: &str = "A retry cannot fix this error, so Prosody commits no later offsets";
-    for (level, aborts) in [(Level::ERROR, 1), (Level::WARN, 2)] {
-        for (phase, expected) in [
-            (ShutdownPhase::Running, aborts),
-            (ShutdownPhase::Cancelling, 0),
-        ] {
-            let (events, _guard) = capture_events(level);
-            let alerts = Alerts::default();
-            for _ in 0..2_u8 {
+    for length in [3, 4] {
+        for (level, aborts) in [(Level::ERROR, 1), (Level::WARN, 2)] {
+            for (phase, expected) in [
+                (ShutdownPhase::Running, aborts),
+                (ShutdownPhase::Cancelling, 0),
+            ] {
+                let (events, _guard) = capture_events(level);
                 let ran = paused()?.block_on(signaled_run(
+                    length,
                     2,
                     Step::Terminal,
                     (1, phase),
                     None,
-                    &alerts,
                 ))?;
-                ensure!(ran.calls == 1, "{} calls ran", ran.calls);
                 ensure!(
                     ran.watermark.is_none(),
                     "offset {:?} committed",
                     ran.watermark
                 );
+                let count = events.count(ABORT);
+                ensure!(
+                    count == expected,
+                    "{length} messages, {level}, {phase:?}: {count} alerts, expected {expected}"
+                );
+                if phase == ShutdownPhase::Running {
+                    ensure!(ran.calls == 2, "{} calls ran", ran.calls);
+                }
             }
-            let count = events.count(ABORT);
-            ensure!(
-                count == expected,
-                "{level}, {phase:?}: {count} alerts, expected {expected}"
-            );
         }
     }
     Ok(())
@@ -155,15 +151,16 @@ fn paused() -> Result<Runtime> {
         .build()?)
 }
 
-/// Processes one run of `length` messages of one key, each with `step`. The
-/// leaf sends the phase of `signal` at the call that `signal` names, and the
-/// cell store applies `poison`.
+/// Processes `length` messages of one key, each with `step`, in the runs of
+/// up to `limit` that they form on one partition assignment. The leaf sends
+/// the phase of `signal` at the call that `signal` names, and the cell store
+/// applies `poison`.
 async fn signaled_run(
     length: usize,
+    limit: usize,
     step: Step,
     (at, phase): (usize, ShutdownPhase),
     poison: Option<Poison>,
-    alerts: &Alerts,
 ) -> Result<Signaled> {
     let cell =
         FailingCellStore::with_handle(MemoryCellStore::new(MemoryCells::new()), Arc::default());
@@ -185,7 +182,7 @@ async fn signaled_run(
 
     let script = Script {
         messages: vec![(0, step); length],
-        limit: length,
+        limit,
     };
     let leaf = Leaf {
         signal: Some(Signal {
@@ -202,14 +199,8 @@ async fn signaled_run(
     let tracker = tracker(length);
     let (events, ids) = events(&script, &tracker).await?;
     let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
-    let Some(runs) = Runs::new(length) else {
-        bail!("a run limit of {length} forms no run");
-    };
-    let Some(head) = queue.pop_front() else {
-        bail!("the run has no head");
-    };
-    let Unit::Run(run) = runs.gather(head, &mut queue) else {
-        bail!("the queue formed no run");
+    let Some(runs) = Runs::new(limit) else {
+        bail!("a run limit of {limit} forms no run");
     };
 
     let services = Services {
@@ -217,11 +208,23 @@ async fn signaled_run(
         timer_manager: &timers,
         state_manager: &manager,
     };
-    timeout(
-        Duration::from_secs(600),
-        Box::pin(process_run(run, &handler, services, IDENTITY, alerts)),
-    )
-    .await?;
+    let alerts = Alerts::default();
+    let process = async {
+        while let Some(head) = queue.pop_front() {
+            match runs.gather(head, &mut queue) {
+                Unit::Run(run) => {
+                    Box::pin(process_run(run, &handler, services, IDENTITY, &alerts)).await;
+                }
+                Unit::One(event) => {
+                    let (arrival, relation) = (Arrival::Queued, SpanRelation::default());
+                    let event =
+                        process_event(event, arrival, &handler, services, IDENTITY, relation);
+                    Box::pin(event).await;
+                }
+            }
+        }
+    };
+    timeout(Duration::from_secs(600), process).await?;
 
     let mut records = 0;
     for id in ids {

@@ -53,6 +53,7 @@ use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
 };
+use crate::error::RetryAlert;
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
 
@@ -222,6 +223,10 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         self.handler.on_run(context, run)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

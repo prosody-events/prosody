@@ -59,7 +59,8 @@ enum Records {
 
 /// Settles a run whose calls ended with `ran`. `guards` holds one source for
 /// each message of the run, in offset order, and `ids` holds their dedup ids.
-/// After a cut, `guards` holds only the sources of the calls that ran.
+/// For a run that ended, `guards` holds only the sources of the calls that
+/// ran, so a source commits only with its call.
 pub(crate) async fn settle_run<T, C, G>(
     handler: &T,
     context: C,

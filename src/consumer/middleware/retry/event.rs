@@ -6,6 +6,7 @@ use super::{
 };
 use crate::consumer::Uncommitted;
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::error::RetryAlert;
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -60,7 +61,9 @@ async fn finish<T, C, G>(
 
 /// A run is one attempt. A failed run splits, and each message then gets its
 /// own retries alone. The dispatch of the run logs a run that a terminal
-/// error abandons, because the layers of a stack can nest.
+/// error abandons, because the layers of a stack can nest. It logs through
+/// the message abort alert of this layer, which is the outermost retry layer
+/// because it does not delegate.
 impl<T> RunHandler for RetryHandler<T>
 where
     T: RunHandler,
@@ -74,6 +77,10 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         self.handler.on_run(context, run)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.message)
     }
 }
 

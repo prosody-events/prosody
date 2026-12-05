@@ -50,7 +50,9 @@ static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 pub(crate) struct Alerts {
     /// Whether a refused mid-handler commit logged.
     refused: AtomicBool,
-    /// The alert of a run that a terminal error abandons.
+    /// The alert of a run that a terminal error abandons, in a stack with no
+    /// retry layer. A retry layer owns the alert of the partition's message
+    /// aborts, per [`RunHandler::abort_alert`].
     aborts: RetryAlert,
 }
 
@@ -197,10 +199,12 @@ where
     let dispatch = async {
         let ran = RunHandler::on_run(handler, context.clone(), &calls).await;
         if !context.is_shutdown() {
-            alerts.abandoned(&calls, &ran);
+            alerts.abandoned(handler.abort_alert(), &calls, &ran);
         }
-        let (guards, rest) = match ran.cut() {
-            Some((cut, count)) => {
+        // A run that ended settles one source for each call. The messages
+        // after the calls start a new attempt.
+        let (guards, rest) = match ran.ended() {
+            Some((count, cut)) => {
                 let (guards, rest) = run.cut(count);
                 (guards, rest.map(|rest| (cut, rest)))
             }
@@ -286,9 +290,14 @@ impl Alerts {
     }
 
     /// Logs the terminal error that abandoned a run of `calls`. The first
-    /// abandon of the partition assignment logs at error, and a later one at
-    /// warn.
-    fn abandoned<P, O, E: ClassifyError + Error>(&self, calls: &RunMessages<P>, ran: &Ran<O, E>) {
+    /// message abort of the partition assignment logs at error, and a later
+    /// one at warn. A retry layer's `aborts` alert, if any, counts the aborts.
+    fn abandoned<P, O, E: ClassifyError + Error>(
+        &self,
+        aborts: Option<&RetryAlert>,
+        calls: &RunMessages<P>,
+        ran: &Ran<O, E>,
+    ) {
         let Ran::Abandoned(results) = ran else {
             return;
         };
@@ -301,7 +310,7 @@ impl Alerts {
             return;
         };
         log_at!(
-            self.aborts.once(),
+            aborts.unwrap_or(&self.aborts).once(),
             topic = %message.topic(),
             partition = message.partition(),
             key = %message.key(),

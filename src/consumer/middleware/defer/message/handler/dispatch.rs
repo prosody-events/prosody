@@ -11,7 +11,7 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::state::session::{MarkerAccessExt, MessageMarker};
 use crate::timers::{TimerType, Trigger};
@@ -329,5 +329,9 @@ where
             }
             _ => Ran::split(SplitCause::Deferred),
         }
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }

@@ -23,7 +23,7 @@ use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
 use crate::consumer::partition::{Run, ShutdownPhase};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::RunList;
 use crate::{EventIdentity, Key};
 
@@ -109,6 +109,11 @@ pub(crate) trait RunHandler: SettlementHandler {
     ) -> impl Future<Output = Ran<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>;
+
+    /// The partition's alert for a message that a terminal error aborts. The
+    /// outermost retry layer owns it, so a run and a single message share
+    /// one alert. A stack with no retry layer has none.
+    fn abort_alert(&self) -> Option<&RetryAlert>;
 }
 
 /// A layer below the dedup filter on the run path.
@@ -225,15 +230,11 @@ impl<O, E> Ran<O, E> {
         Self::Split(cause, Vec::new())
     }
 
-    /// The cut of a run that ended, and the count of its calls.
-    pub(crate) fn cut(&self) -> Option<(Cut, usize)> {
+    /// The count of calls of a run that ended, and its cut.
+    pub(crate) fn ended(&self) -> Option<(usize, Option<Cut>)> {
         match self {
-            Self::Ended {
-                rest,
-                cut: Some(cut),
-                ..
-            } => Some((*cut, rest.len() + 1)),
-            Self::Ended { cut: None, .. } | Self::Split(..) | Self::Abandoned(_) => None,
+            Self::Ended { rest, cut, .. } => Some((rest.len() + 1, *cut)),
+            Self::Split(..) | Self::Abandoned(_) => None,
         }
     }
 
