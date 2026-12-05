@@ -33,8 +33,9 @@
 
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
+use std::time::Duration;
 
-use crate::batch::{AttemptError, Flushed, Tables, run};
+use crate::batch::{AttemptError, Flushed, Holding, Outbox, Tables, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
@@ -43,8 +44,10 @@ use crate::timers::Trigger;
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The chain terminator that [`into_provider`] mints around the user's
-/// handler. It holds the subscription's batch tables, and ends each attempt
-/// in the phases that [`crate::batch`] describes. Its settlement
+/// handler. It holds the subscription's batch tables and the outbox of the
+/// handler's sends, and ends each attempt in the phases that [`crate::batch`]
+/// describes. The handler's context holds its sends and application timer
+/// calls until the end of the attempt. Its settlement
 /// classification is final on both sides, because the leaf result is the
 /// event's own outcome. Each framework wrapper then classifies its own
 /// results explicitly.
@@ -56,9 +59,11 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 ///
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
 #[derive(Clone)]
-pub struct LeafHandler<H, T = ()> {
+pub struct LeafHandler<H, T = (), O = ()> {
     handler: H,
     tables: T,
+    outbox: O,
+    floor: Duration,
 }
 
 /// The output of a leaf around handler `H` with tables `T`.
@@ -72,22 +77,29 @@ type Error<H, T> = AttemptError<
 >;
 
 impl<H> LeafHandler<H> {
-    /// Wraps the user's leaf handler. The only production caller is
+    /// Wraps the user's leaf handler without batches or a producer. The only
+    /// production caller is
     /// [`into_provider`](super::HandlerMiddleware::into_provider).
     pub(crate) fn new(handler: H) -> Self {
-        Self::with_tables(handler, ())
+        Self::with_tables(handler, (), (), Duration::ZERO)
     }
 }
 
-impl<H, T> LeafHandler<H, T> {
+impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
-    /// subscription.
-    pub(crate) fn with_tables(handler: H, tables: T) -> Self {
-        Self { handler, tables }
+    /// subscription and the outbox of its sends. The phases of an attempt get
+    /// at least `floor` after the attempt's cancel before their signal fires.
+    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, floor: Duration) -> Self {
+        Self {
+            handler,
+            tables,
+            outbox,
+            floor,
+        }
     }
 }
 
-impl<H: Debug, T> Debug for LeafHandler<H, T> {
+impl<H: Debug, T, O> Debug for LeafHandler<H, T, O> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeafHandler")
             .field("handler", &self.handler)
@@ -95,10 +107,11 @@ impl<H: Debug, T> Debug for LeafHandler<H, T> {
     }
 }
 
-impl<H, T> FallibleHandler for LeafHandler<H, T>
+impl<H, T, O> FallibleHandler for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
     T: Tables,
+    O: Outbox<H::Payload>,
 {
     type Error = Error<H, T>;
     type Output = Output<H, T>;
@@ -113,7 +126,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, context, |context| {
+        run(&self.tables, &self.outbox, self.floor, context, |context| {
             self.handler.on_message(context, message, demand_type)
         })
         .await
@@ -128,7 +141,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, context, |context| {
+        run(&self.tables, &self.outbox, self.floor, context, |context| {
             self.handler.on_excise(context, message, demand_type)
         })
         .await
@@ -143,7 +156,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(&self.tables, context, |context| {
+        run(&self.tables, &self.outbox, self.floor, context, |context| {
             self.handler.on_timer(context, trigger, demand_type)
         })
         .await
@@ -153,6 +166,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
+        let context = Holding::new(context, self.outbox.clone());
         match result {
             Ok(flushed) => {
                 let (output, objects) = flushed.into_parts();
@@ -162,7 +176,9 @@ where
             Err(AttemptError::Handler(error)) => {
                 self.handler.after_commit(context, Err(error)).await;
             }
-            phase @ Err(AttemptError::Phase { .. }) => self.after_abort(context, phase).await,
+            Err(AttemptError::Phase { output, .. }) => {
+                self.handler.after_abort(context, Ok(output)).await;
+            }
         }
     }
 
@@ -175,6 +191,7 @@ where
             Err(AttemptError::Phase { output, .. }) => Ok(output),
             Err(AttemptError::Handler(error)) => Err(error),
         };
+        let context = Holding::new(context, self.outbox.clone());
         self.handler.after_abort(context, result).await;
     }
 
@@ -183,10 +200,11 @@ where
     }
 }
 
-impl<H, T> SettlementHandler for LeafHandler<H, T>
+impl<H, T, O> SettlementHandler for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
     T: Tables,
+    O: Outbox<H::Payload>,
 {
     /// The handler's own result is the event's own outcome, by definition.
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {

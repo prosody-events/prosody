@@ -12,7 +12,7 @@ use crate::timers::duration::CompactDuration;
 pub(crate) use crate::timers::scheduler::tests::support::retirement_trace;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
-use crate::timers::store::{Segment, SegmentVersion};
+use crate::timers::store::{Segment, SegmentVersion, TriggerStore};
 use crate::timers::{
     PendingTimer, TimerManager, TimerManagerConfig, TimerSemaphores, TimerType, Trigger,
 };
@@ -146,13 +146,13 @@ pub(crate) async fn setup_timer_manager_at(
 
 /// Creates a manager over a store that the test can seed through table
 /// operations. The manager reports its events to `telemetry`.
-pub(crate) async fn setup_timer_manager_with_store(
-    store: TableAdapter<InMemoryTriggerStore>,
+pub(crate) async fn setup_timer_manager_with_store<T: TriggerStore>(
+    store: T,
     initial: ShutdownPhase,
     telemetry: &Telemetry,
 ) -> Result<(
-    impl Stream<Item = PendingTimer<TableAdapter<InMemoryTriggerStore>>> + use<>,
-    TimerManager<TableAdapter<InMemoryTriggerStore>>,
+    impl Stream<Item = PendingTimer<T>> + use<T>,
+    TimerManager<T>,
     watch::Sender<ShutdownPhase>,
 )> {
     let (shutdown_tx, shutdown_rx) = watch::channel(initial);

@@ -298,11 +298,12 @@ where
         Ok(())
     }
 
-    /// Atomically clears existing timers and schedules a new one.
+    /// Clears the key's other timers of the type and schedules a new one.
     ///
-    /// This is the path for singleton timer overwrites: one atomic store write
-    /// inserts the new row and deletes the rows of the key's other timers of
-    /// the type. Memory follows the same change.
+    /// This is the path for singleton timer overwrites. The store writes the
+    /// new row first, then deletes the rows of the key's other timers of the
+    /// type. A crash between the two can leave both timers, but never
+    /// neither. Memory follows the same change.
     ///
     /// # Errors
     ///

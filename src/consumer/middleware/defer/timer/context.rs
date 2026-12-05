@@ -16,6 +16,7 @@
 //! through unchanged - these are middleware-internal.
 
 use crate::Key;
+use crate::batch::HoldError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::RepinProof;
@@ -23,9 +24,9 @@ use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::mark_failed;
 use crate::state::descriptor::{Registered, StateDescriptor};
-use crate::timers::TimerType;
-use crate::timers::Trigger;
+use crate::timers::change::replay;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::{TimerChange, TimerType, Trigger};
 use futures::TryFutureExt;
 use std::future::Future;
 use thiserror::Error;
@@ -124,6 +125,7 @@ where
 {
     type Error = TimerDeferContextError<C::Error, S::Error>;
     type Payload = C::Payload;
+    type SendError = HoldError;
     // The keyed-state session rides the inner context; this wrapper only
     // intercepts timer operations. The compiler enforces the forward — a
     // wrapper without `state` does not build.
@@ -314,6 +316,19 @@ where
                 .await
                 .map_err(TimerDeferContextError::Context)
         }
+    }
+
+    /// A deferred key replays the change through the calls above, so the
+    /// defer store takes its schedules. Any other key applies it through the
+    /// inner context.
+    async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
+        if is_deferred(&self.store, &self.key).await? {
+            return replay(self, change).await;
+        }
+        self.inner
+            .apply_timers(change)
+            .await
+            .map_err(TimerDeferContextError::Context)
     }
 
     fn scheduled(

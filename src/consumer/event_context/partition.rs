@@ -6,7 +6,10 @@ use super::{
     StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
     TimerRequest, TimerType, TriggerStore, display, ready, select, timer_span, watch,
 };
+use crate::batch::HoldError;
 use crate::otel::mark_failed;
+use crate::timers::TimerChange;
+use crate::timers::change::apply;
 
 /// Concrete leaf [`EventContext`] constructed once per event by the
 /// partition loop.
@@ -195,6 +198,7 @@ where
 {
     type Error = TimerManagerError<T::Error>;
     type Payload = <S::Loader as MessageLoader>::Payload;
+    type SendError = HoldError;
     type State = S;
 
     fn state<DESC>(&self, registered: Registered<DESC>) -> Result<DESC::Handle<S>, StateAccessError>
@@ -361,6 +365,21 @@ where
             inner.timers.unschedule_all(&inner.key, timer_type).await
         })
         .await
+    }
+
+    /// Applies the change under the shutdown watch only. The timeout cancels
+    /// an attempt whose handler call overran, and the held timers of that call
+    /// must still apply.
+    async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
+        let Some(inner) = self.inner.load_full() else {
+            return Err(TimerManagerError::InvalidContext);
+        };
+        let mut shutdown_rx = inner.shutdown_rx.clone();
+        select! {
+            biased;
+            _ = shutdown_rx.wait_for(|v| *v >= ShutdownPhase::Cancelling) => Err(TimerManagerError::Shutdown),
+            result = apply(&inner.timers, &inner.key, change) => result,
+        }
     }
 
     fn scheduled(

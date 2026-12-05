@@ -2,6 +2,7 @@
 //! Tracks active timers by key and time.
 
 use crate::Key;
+use crate::batch::HoldError;
 use crate::consumer::TerminationSignals;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::event_context::StateAccessError;
@@ -155,6 +156,7 @@ impl TerminationSignals for KeyedCapturingContext {
 impl EventContext for KeyedCapturingContext {
     type Error = TimerError;
     type Payload = serde_json::Value;
+    type SendError = HoldError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(

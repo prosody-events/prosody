@@ -462,10 +462,12 @@ terminates the chain with the handler as the **INNERMOST** component.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
   dedup → (cancellation → scheduler → timeout → telemetry) → hold`.
-  The `hold` leaf calls the handler and ends each attempt, inside retry. After
+  The `hold` leaf calls the handler and ends each attempt, inside retry. The
+  handler's context holds its sends and its application timer calls. After
   a successful call, phase 1 stages keyed state concurrently with the prepare
-  or flush of each batch object. Phase 2 flushes the prepared objects only
-  when every step of phase 1 succeeded. `crate::batch` owns these rules.
+  or flush of each batch object and the flush of the held work. Phase 2
+  flushes the prepared objects only when every step of phase 1 succeeded.
+  The leaf owns the phase floor. `crate::batch` owns these rules.
 
 **Only the stage of the keyed-state durability sequence runs in the stack.**
 The rest runs once after the stack returns, owned by the `settle` boundary in
@@ -482,7 +484,9 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
-A mid-handler `commit()` holds the session gate, runs both batch phases on the objects used so far, and then writes.
+A mid-handler `commit()` holds the session gate, runs both batch phases on the objects used so far, flushes the held work, and then writes.
+A flush removes each record that the broker confirmed, so a later flush sends no record twice.
+Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.
 Read `StateLifecycle::seal`, `batch::run`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.

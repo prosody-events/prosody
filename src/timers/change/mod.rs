@@ -1,0 +1,329 @@
+//! The held application timer calls of one attempt, as one net change.
+
+use crate::Key;
+use crate::consumer::event_context::EventContext;
+use crate::otel::{context_with_parent, mark_failed};
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::error::TimerManagerError;
+use crate::timers::store::TriggerStore;
+use crate::timers::{TimerManager, TimerRequest, TimerType};
+use opentelemetry::Context;
+use smallvec::SmallVec;
+use std::fmt::Display;
+use tracing::{Instrument, Span, info_span};
+
+/// The timer type that a change holds.
+const APPLICATION: TimerType = TimerType::Application;
+
+/// The net change of an attempt's application timer calls: the strongest
+/// clear of the attempt, and one entry for each distinct time. Each schedule
+/// keeps the trace context of its call.
+///
+/// A flush of the change leaves the timers as the calls in order would, and a
+/// read through the change gives what `scheduled()` would give after the
+/// calls. A repeat of a flush changes nothing. One difference stays until a
+/// running delivery commits: a schedule and an unschedule of the firing time
+/// after a `clear_and_schedule` leave that time's row in place when the calls
+/// run one by one, and the change writes no such row. The timers of both paths
+/// are equal again when the delivery commits.
+///
+/// Only the leaf builds a change, as the handler calls its context.
+#[derive(Clone, Debug, Default)]
+pub struct TimerChange(Change);
+
+#[derive(Clone, Debug)]
+enum Change {
+    /// No clear.
+    Keep(Entries<Entry>),
+    /// `clear_scheduled`, then these schedules. A firing timer keeps its row.
+    Scheduled(Entries<Context>),
+    /// `clear_and_schedule(time)`, then the other schedules. A firing timer
+    /// loses its row. `unscheduled` marks a later unschedule of `time`.
+    Replace {
+        time: CompactDateTime,
+        context: Context,
+        unscheduled: bool,
+        others: Entries<Context>,
+    },
+}
+
+/// The last call at one time, without a clear after it.
+#[derive(Clone, Debug)]
+enum Entry {
+    Schedule(Context),
+    Unschedule,
+}
+
+/// Entries sorted by time, one for each time. Most attempts hold one timer.
+type Entries<T> = SmallVec<[(CompactDateTime, T); 1]>;
+
+impl Default for Change {
+    fn default() -> Self {
+        Self::Keep(Entries::new())
+    }
+}
+
+impl TimerChange {
+    /// Whether the change holds no call.
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(&self.0, Change::Keep(entries) if entries.is_empty())
+    }
+
+    /// Adds a `schedule` at `time` with the call's trace context.
+    pub(crate) fn schedule(&mut self, time: CompactDateTime, context: Context) {
+        match &mut self.0 {
+            Change::Keep(entries) => set(entries, time, Entry::Schedule(context)),
+            Change::Scheduled(entries) => set(entries, time, context),
+            Change::Replace {
+                time: replaced,
+                context: current,
+                unscheduled,
+                ..
+            } if *replaced == time => {
+                *current = context;
+                *unscheduled = false;
+            }
+            Change::Replace { others, .. } => set(others, time, context),
+        }
+    }
+
+    /// Adds an `unschedule` at `time`.
+    pub(crate) fn unschedule(&mut self, time: CompactDateTime) {
+        match &mut self.0 {
+            Change::Keep(entries) => set(entries, time, Entry::Unschedule),
+            Change::Scheduled(entries) => remove(entries, time),
+            Change::Replace {
+                time: replaced,
+                unscheduled,
+                ..
+            } if *replaced == time => *unscheduled = true,
+            Change::Replace { others, .. } => remove(others, time),
+        }
+    }
+
+    /// Adds a `clear_scheduled`. A clear after a `clear_and_schedule` keeps
+    /// the stronger clear.
+    pub(crate) fn clear(&mut self) {
+        match &mut self.0 {
+            Change::Keep(_) | Change::Scheduled(_) => self.0 = Change::Scheduled(Entries::new()),
+            Change::Replace {
+                unscheduled,
+                others,
+                ..
+            } => {
+                *unscheduled = true;
+                others.clear();
+            }
+        }
+    }
+
+    /// Adds a `clear_and_schedule` at `time` with the call's trace context.
+    pub(crate) fn replace(&mut self, time: CompactDateTime, context: Context) {
+        self.0 = Change::Replace {
+            time,
+            context,
+            unscheduled: false,
+            others: Entries::new(),
+        };
+    }
+
+    /// Applies the change to `times`, a read of the scheduled times before
+    /// the change.
+    pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
+        match &self.0 {
+            Change::Keep(entries) => {
+                for (time, entry) in entries {
+                    match entry {
+                        Entry::Schedule(_) => times.push(*time),
+                        Entry::Unschedule => times.retain(|listed| listed != time),
+                    }
+                }
+            }
+            Change::Scheduled(entries) => {
+                times.clear();
+                times.extend(entries.iter().map(|(time, _)| *time));
+            }
+            Change::Replace {
+                time,
+                unscheduled,
+                others,
+                ..
+            } => {
+                times.clear();
+                times.extend(others.iter().map(|(time, _)| *time));
+                if !unscheduled {
+                    times.push(*time);
+                }
+            }
+        }
+        times.sort_unstable();
+        times.dedup();
+    }
+}
+
+/// Applies `change` to the timers of `key`. It writes new rows before it
+/// deletes old ones, except where only `clear_and_schedule` can delete: that
+/// call writes its own timer first, and the other schedules follow it.
+///
+/// # Errors
+///
+/// Returns the first failure of a timer operation. A repeat applies the rest.
+pub(crate) async fn apply<T: TriggerStore>(
+    timers: &TimerManager<T>,
+    key: &Key,
+    change: &TimerChange,
+) -> Result<(), TimerManagerError<T::Error>> {
+    match &change.0 {
+        Change::Keep(entries) => {
+            for (time, entry) in entries {
+                if let Entry::Schedule(context) = entry {
+                    schedule(timers, key, *time, context).await?;
+                }
+            }
+            for (time, entry) in entries {
+                if let Entry::Unschedule = entry {
+                    timers.unschedule(key, *time, APPLICATION).await?;
+                }
+            }
+        }
+        Change::Scheduled(entries) => {
+            for (time, context) in entries {
+                schedule(timers, key, *time, context).await?;
+            }
+            for time in timers.scheduled_times(key, APPLICATION).await? {
+                if entries
+                    .binary_search_by_key(&time, |(time, _)| *time)
+                    .is_err()
+                {
+                    timers.unschedule(key, time, APPLICATION).await?;
+                }
+            }
+        }
+        Change::Replace {
+            time,
+            context,
+            unscheduled,
+            others,
+        } => {
+            let span = info_span!(
+                "clear_and_schedule",
+                key = %key,
+                timer.fire_time = %time.to_rfc3339(),
+                timer.type = ?APPLICATION,
+            );
+            let request = request(key, *time, span.clone(), context);
+            traced(&span, timers.clear_and_schedule(request)).await?;
+            for (time, context) in others {
+                schedule(timers, key, *time, context).await?;
+            }
+            if *unscheduled {
+                timers.unschedule(key, *time, APPLICATION).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies `change` through the timer calls of `context`, one by one. A
+/// clear runs before the schedules after it, because the calls cannot clear
+/// all but a set of times. The calls start their spans in the current span,
+/// so each timer keeps the trace of its event, but not of its call.
+///
+/// # Errors
+///
+/// Returns the first failure of a timer call. A repeat applies the rest.
+pub(crate) async fn replay<C: EventContext>(
+    context: &C,
+    change: &TimerChange,
+) -> Result<(), C::Error> {
+    match &change.0 {
+        Change::Keep(entries) => {
+            for (time, entry) in entries {
+                if let Entry::Schedule(_) = entry {
+                    context.schedule(*time, APPLICATION).await?;
+                }
+            }
+            for (time, entry) in entries {
+                if let Entry::Unschedule = entry {
+                    context.unschedule(*time, APPLICATION).await?;
+                }
+            }
+        }
+        Change::Scheduled(entries) => {
+            context.clear_scheduled(APPLICATION).await?;
+            for (time, _) in entries {
+                context.schedule(*time, APPLICATION).await?;
+            }
+        }
+        Change::Replace {
+            time,
+            unscheduled,
+            others,
+            ..
+        } => {
+            context.clear_and_schedule(*time, APPLICATION).await?;
+            for (time, _) in others {
+                context.schedule(*time, APPLICATION).await?;
+            }
+            if *unscheduled {
+                context.unschedule(*time, APPLICATION).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Schedules one held timer in today's span of a `schedule` call.
+async fn schedule<T: TriggerStore>(
+    timers: &TimerManager<T>,
+    key: &Key,
+    time: CompactDateTime,
+    context: &Context,
+) -> Result<(), TimerManagerError<T::Error>> {
+    let span = info_span!(
+        "schedule",
+        key = %key,
+        timer.fire_time = %time.to_rfc3339(),
+        timer.type = ?APPLICATION,
+    );
+    let request = request(key, time, span.clone(), context);
+    traced(&span, timers.schedule(request)).await
+}
+
+/// The request of a held timer. Its span is a child of the call's trace
+/// context, so the trigger keeps the trace of the call.
+fn request(key: &Key, time: CompactDateTime, span: Span, context: &Context) -> TimerRequest {
+    context_with_parent(&span, context.clone());
+    TimerRequest::new(key.clone(), time, APPLICATION, span)
+}
+
+/// Runs `write` in `span`, and marks the span failed on an error.
+async fn traced<F, E>(span: &Span, write: F) -> Result<(), E>
+where
+    F: Future<Output = Result<(), E>>,
+    E: Display,
+{
+    let result = write.instrument(span.clone()).await;
+    if let Err(error) = &result {
+        mark_failed(span, error);
+    }
+    result
+}
+
+/// Sets the entry at `time`.
+fn set<T>(entries: &mut Entries<T>, time: CompactDateTime, value: T) {
+    match entries.binary_search_by_key(&time, |(time, _)| *time) {
+        Ok(index) => entries[index].1 = value,
+        Err(index) => entries.insert(index, (time, value)),
+    }
+}
+
+/// Removes the entry at `time`.
+fn remove<T>(entries: &mut Entries<T>, time: CompactDateTime) {
+    if let Ok(index) = entries.binary_search_by_key(&time, |(time, _)| *time) {
+        entries.remove(index);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

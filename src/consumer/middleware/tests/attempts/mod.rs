@@ -296,7 +296,7 @@ fn stack(
         calls: calls.clone(),
         ends: ends.clone(),
     };
-    let (handle, tables) = register(batch(make), 1, Duration::ZERO);
+    let (handle, tables) = register(batch(make), 1);
     let leaf = Scripted {
         script: script.clone(),
         calls: calls.clone(),
@@ -306,7 +306,7 @@ fn stack(
         hooks: hooks.clone(),
     };
     retry(AfterLeaf {
-        inner: LeafHandler::with_tables(leaf, tables),
+        inner: LeafHandler::with_tables(leaf, tables, (), Duration::ZERO),
         script: script.clone(),
         calls,
     })

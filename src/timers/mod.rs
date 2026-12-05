@@ -79,6 +79,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 mod active;
+pub(crate) mod change;
 pub mod datetime;
 pub mod duration;
 pub mod error;
@@ -401,5 +402,6 @@ pub const DELETE_CONCURRENCY: usize = 16;
 
 // Re-export primary APIs for convenient access to timer functionality
 pub use active::TimerSnapshot;
+pub use change::TimerChange;
 pub use manager::{TimerManager, TimerManagerConfig};
 pub use uncommitted::{FiringTimer, PendingTimer, UncommittedTimer};

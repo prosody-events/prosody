@@ -218,7 +218,8 @@ impl FallibleHandler for TimerFailingHandler {
     async fn shutdown(self) {}
 }
 
-/// Handler that schedules a timer at t+60 then immediately cancels it.
+/// Handler that schedules a timer on the first message, then cancels the
+/// key's timers on the second message.
 #[derive(Clone)]
 struct TimerCancellingHandler {
     msg_tx: Sender<String>,
@@ -241,15 +242,33 @@ impl FallibleHandler for TimerCancellingHandler {
         C: EventContext<Payload = Self::Payload>,
     {
         let key = msg.key().to_string();
-        let schedule_time = CompactDateTime::now()
-            .and_then(|now| now.add_duration(CompactDuration::new(60)))
-            .map_err(|_| TestError)?;
-        ctx.schedule(schedule_time, TimerType::Application)
-            .await
-            .map_err(|_| TestError)?;
-        ctx.unschedule(schedule_time, TimerType::Application)
-            .await
-            .map_err(|_| TestError)?;
+        let step = msg
+            .payload()
+            .get("step")
+            .and_then(Value::as_i64)
+            .ok_or(TestError)?;
+
+        if step == 1 {
+            // First message: schedule at t+60.
+            let schedule_time = CompactDateTime::now()
+                .and_then(|now| now.add_duration(CompactDuration::new(60)))
+                .map_err(|_| TestError)?;
+            ctx.schedule(schedule_time, TimerType::Application)
+                .await
+                .map_err(|_| TestError)?;
+        } else {
+            // Second message: cancel the timers that the first one wrote.
+            let scheduled = ctx
+                .scheduled(TimerType::Application)
+                .await
+                .map_err(|_| TestError)?;
+            for time in scheduled {
+                ctx.unschedule(time, TimerType::Application)
+                    .await
+                    .map_err(|_| TestError)?;
+            }
+        }
+
         let _ = self.msg_tx.send(key).await;
         Ok(())
     }

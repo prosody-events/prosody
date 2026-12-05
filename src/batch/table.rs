@@ -8,14 +8,12 @@ use parking_lot::Mutex as SyncMutex;
 use std::any::type_name;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 /// One slot of a table: the object of one definition for one attempt.
 type Slot<B> = Mutex<Option<B>>;
 
-/// The batch registration of one subscription: its free rows and its phase
-/// floor.
+/// The batch registration of one subscription: its free rows.
 ///
 /// A row holds one slot for each definition. An attempt that can use batch
 /// objects claims one row for its handler call and its phases, and returns it
@@ -28,7 +26,6 @@ pub struct Subscription {
     rows: usize,
     free: SyncMutex<Vec<usize>>,
     freed: Notify,
-    floor: Duration,
     busy: RetryAlert,
 }
 
@@ -52,21 +49,14 @@ pub struct Table<F, B> {
 }
 
 impl Subscription {
-    /// A subscription with `rows` free rows. The phases of its attempts get at
-    /// least `floor` before their cancel signal fires.
-    pub(crate) fn new(rows: usize, floor: Duration) -> Arc<Self> {
+    /// A subscription with `rows` free rows.
+    pub(crate) fn new(rows: usize) -> Arc<Self> {
         Arc::new(Self {
             rows,
             free: SyncMutex::new((0..rows).collect()),
             freed: Notify::new(),
-            floor,
             busy: RetryAlert::default(),
         })
-    }
-
-    /// The least time that the phases get before their cancel signal fires.
-    pub(crate) fn floor(&self) -> Duration {
-        self.floor
     }
 
     /// Claims a free row. Waits for one when every row is in use.

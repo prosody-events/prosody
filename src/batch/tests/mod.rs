@@ -1,18 +1,25 @@
 //! Tests of batch objects at one key and one attempt: the phases against a
 //! one-attempt model, the lifecycle of each object, the hold gate, the cancel
-//! signal of the phases, and the row pool.
+//! signal of the phases, the row pool, the held sends and timer calls, and
+//! the producer outbox.
 
+mod effects;
 mod hold;
 mod phases;
+mod producer;
 mod signal;
+mod timers;
 
 use super::{
-    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Now, Opens, Signal, batch,
-    batch_async, register,
+    AsyncFactory, AsyncHandle, AttemptError, Batch, Definition, Factory, Flushed, Handle, Holding,
+    Now, Opens, Outbox, Signal, batch, batch_async, register, run,
 };
+use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageVote;
+use crate::state::descriptor::Registered;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
@@ -211,7 +218,48 @@ fn subscribe(steps: [Steps; OBJECTS], log: &Log) -> (Handles, Tables) {
         batch(make(1, b)),
         batch_async(Open(make(2, c))),
     );
-    register(definitions, 1, Duration::ZERO)
+    register(definitions, 1)
+}
+
+/// Runs one attempt of `call` with `tables`, no producer, and no phase floor.
+async fn attempt<T, C, Out, E, F, K>(
+    tables: &T,
+    context: C,
+    call: K,
+) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
+where
+    T: super::Tables,
+    C: EventContext,
+    F: Future<Output = Result<Out, E>>,
+    K: FnOnce(Holding<C, ()>) -> F,
+{
+    attempt_with(tables, &(), context, call).await
+}
+
+/// Runs one attempt of `call` with `tables`, `outbox`, and no phase floor.
+async fn attempt_with<T, O, C, Out, E, F, K>(
+    tables: &T,
+    outbox: &O,
+    context: C,
+    call: K,
+) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
+where
+    T: super::Tables,
+    O: Outbox<C::Payload>,
+    C: EventContext,
+    F: Future<Output = Result<Out, E>>,
+    K: FnOnce(Holding<C, O>) -> F,
+{
+    run(tables, outbox, Duration::ZERO, context, call).await
+}
+
+/// The first step of a mid-handler commit.
+async fn apply<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+    context
+        .state(Registered::new(LifecycleAccess))?
+        .holds()
+        .apply()
+        .await
 }
 
 /// A context whose seals vote `vote`.

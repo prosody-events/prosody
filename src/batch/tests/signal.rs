@@ -7,6 +7,7 @@ use crate::consumer::middleware::tests::test_support::MockEventContext;
 use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
@@ -93,7 +94,7 @@ fn prop_signal_floor() {
                     () = sleep(Duration::from_secs(10)) => None,
                 }
             };
-            let fired = clock.watch(&context, ms(timing.floor), work).await;
+            let fired = clock.watch(&context, ms(timing.floor), pin!(work)).await;
             cancel
                 .into_iter()
                 .chain(shutdown)
@@ -122,7 +123,7 @@ fn prop_signal_floor() {
 fn prop_row_pool() {
     fn property(pool: Pool) -> TestResult {
         let rows = usize::from(pool.rows);
-        let subscription = Subscription::new(rows, Duration::ZERO);
+        let subscription = Subscription::new(rows);
         let mut held: Vec<Row> = Vec::new();
         let mut waiting = None;
         for release in pool.releases {

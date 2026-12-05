@@ -23,6 +23,7 @@ use tracing::Span;
 use uuid::Uuid;
 
 use crate::Key;
+use crate::batch::HoldError;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::handler::EventHandler;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedMessage};

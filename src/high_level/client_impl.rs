@@ -384,9 +384,9 @@ where
         };
 
         let (rows, floor) = config.batch_layout();
-        let (registered, tables) = register(definitions, rows, floor);
+        let (registered, tables) = register(definitions, rows);
         let handler = make(registered);
-        let leaf = LeafHandler::with_tables(handler.clone(), tables);
+        let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), floor);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             Self::build_consumer(
                 config,

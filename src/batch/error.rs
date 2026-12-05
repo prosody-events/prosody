@@ -18,10 +18,12 @@ pub enum HoldError {
     Terminated,
 
     /// The subscription did not register the handle, or the context has no
-    /// batch support, as in direct mode.
+    /// batch support, as in direct mode. A send fails with it when the
+    /// context has no producer, as in direct mode and the low-level consumers.
     #[error(
-        "the subscription of this context did not register the batch. Use the handle that \
-         subscribe_with gave to this subscription."
+        "the subscription of this context did not register the batch, or this context cannot \
+         send. Use the handle that subscribe_with gave to this subscription, and send from a \
+         high-level client handler."
     )]
     Unregistered,
 
@@ -35,6 +37,18 @@ pub enum HoldError {
          access."
     )]
     Busy,
+}
+
+/// A failed [`send`](crate::consumer::event_context::EventContext::send).
+#[derive(Debug, Error)]
+pub enum HoldSendError<E> {
+    /// Prosody refused the send.
+    #[error(transparent)]
+    Hold(#[from] HoldError),
+
+    /// The payload did not serialize. It is `Permanent`.
+    #[error("the payload of the send did not serialize: {0}")]
+    Serialization(E),
 }
 
 /// A failed [`batch_async`](crate::consumer::event_context::EventContext::batch_async)
@@ -100,6 +114,17 @@ pub enum PhaseFailure<F> {
     #[error("shutdown stopped the stage of the keyed state")]
     StageAbandoned,
 
+    /// A flush of the held sends or the held timers failed. It keeps the
+    /// failure's category.
+    #[error("the held work of {batch} failed to flush")]
+    Effect {
+        /// The name of Prosody's batch.
+        batch: &'static str,
+
+        /// The category of the failure.
+        category: ErrorCategory,
+    },
+
     /// A guard of the batch was alive when the handler returned.
     #[error("a guard of batch {batch} was still alive when the handler returned")]
     Lent {
@@ -163,6 +188,15 @@ impl ClassifyError for HoldError {
     }
 }
 
+impl<E> ClassifyError for HoldSendError<E> {
+    fn classify_error(&self) -> ErrorCategory {
+        match self {
+            Self::Hold(error) => error.classify_error(),
+            Self::Serialization(_) => ErrorCategory::Permanent,
+        }
+    }
+}
+
 impl<E: ClassifyError> ClassifyError for OpenError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
@@ -213,10 +247,26 @@ impl<F> ClassifyError for PhaseFailure<F> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Batch(failure) => failure.category,
+            Self::Effect { category, .. } => *category,
             Self::StageRejected => ErrorCategory::Permanent,
             Self::StageAbandoned => ErrorCategory::Terminal,
             Self::Lent { .. } => ErrorCategory::Transient,
         }
+    }
+}
+
+impl<F> PhaseFailure<F> {
+    /// The failure of a mid-handler commit, which names the failed batch. A
+    /// commit's stage votes `Ready`, so only a flush fails it.
+    pub(crate) fn applied(self) -> ApplyError {
+        let category = self.classify_error();
+        let batch = match self {
+            Self::Batch(BatchFailure { batch, .. })
+            | Self::Effect { batch, .. }
+            | Self::Lent { batch } => batch,
+            Self::StageRejected | Self::StageAbandoned => "keyed state",
+        };
+        ApplyError::Batch { batch, category }
     }
 }
 

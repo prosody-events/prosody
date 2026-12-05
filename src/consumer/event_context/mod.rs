@@ -11,7 +11,6 @@
 //!   backed by a `TimerManager<T>` and a per-event keyed-state session `S`.
 //! - `DynEventContext`: Object-safe wrapper around any `EventContext`.
 
-use crate::Key;
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, BatchGuard, Factory, Handle, HoldError, OpenError,
 };
@@ -29,10 +28,12 @@ use crate::state::descriptor::{
 use crate::state::order_codec::Utf8KeyCodec;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, LifecycleAccess};
+use crate::timers::change::replay;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::store::TriggerStore;
-use crate::timers::{TimerManager, TimerRequest, TimerType, timer_span};
+use crate::timers::{TimerChange, TimerManager, TimerRequest, TimerType, timer_span};
+use crate::{Key, Topic};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use dyn_clone::DynClone;
@@ -88,6 +89,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Error type returned by timer-related operations.
     type Error: EventContextError;
 
+    /// The error of a held [`send`](Self::send).
+    type SendError: EventContextError + From<HoldError>;
+
     /// Returns `true` if this message processing has been cancelled.
     ///
     /// Cancellation includes both message-level cancellation and partition
@@ -119,10 +123,16 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Schedule a new timer at the given execution time for this key.
     ///
+    /// In a handler call of a consumer, an application timer call changes the
+    /// attempt's held timers, and the change applies at the end of the
+    /// attempt. A store failure then fails the attempt, and a failed handler
+    /// call applies nothing. This holds for each timer call. Other timer
+    /// types, hooks, and direct mode write at once.
+    ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if scheduling in the persistent store
-    /// or in-memory scheduler fails.
+    /// Returns `Err(Self::Error)` if the context is cancelled or ended, or if
+    /// a timer call that writes at once fails in the store or the scheduler.
     fn schedule(
         &self,
         time: CompactDateTime,
@@ -131,42 +141,46 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Unschedule all existing timers for this key, then schedule exactly one.
     ///
-    /// All prior timers for this key are removed in parallel before a new
-    /// timer at `time` is added.
+    /// The call writes the timer at `time` first, then removes the key's other
+    /// timers of this type. A crash between the two steps can keep an old
+    /// timer, so a timer can fire twice, but the new one is never lost. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if any unschedule or the final schedule
-    /// operation fails.
+    /// See [`schedule`](Self::schedule).
     fn clear_and_schedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Unschedule a single timer for this key at the specified time.
+    /// Unschedule a single timer for this key at the specified time. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if the unschedule operation fails.
+    /// See [`schedule`](Self::schedule).
     fn unschedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Unschedule *all* timers for this key of the specified type.
+    /// Unschedule *all* timers for this key of the specified type. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if any unschedule operation fails.
+    /// See [`schedule`](Self::schedule).
     fn clear_scheduled(
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// List all scheduled execution times for timers on this key of the
-    /// specified type.
+    /// specified type. In a handler call, the list includes the held timer
+    /// calls of the attempt.
     ///
     /// # Errors
     ///
@@ -176,6 +190,51 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
+
+    /// Applies the held application timer calls of an attempt. Prosody builds
+    /// the change and calls this method at the end of the attempt. The default
+    /// replays the change through the timer calls of this context.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure of a timer call. A repeat applies the rest.
+    fn apply_timers(
+        &self,
+        change: &TimerChange,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        replay(self, change)
+    }
+
+    /// Holds a record for `topic` and `key` until the end of the attempt. The
+    /// payload serializes now. Prosody drops a record whose event id the
+    /// producer already sent, or the attempt already holds, for the topic and
+    /// key. The end of the attempt sends the held records in call order, and
+    /// a failed delivery fails the attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HoldError::Unregistered`] without a producer, as in direct
+    /// mode and the low-level consumers, and [`HoldError::Terminated`] after
+    /// the handler call returned. A payload that does not serialize fails
+    /// `Permanent`.
+    fn send(
+        &self,
+        _topic: Topic,
+        _key: &str,
+        _payload: Self::Payload,
+    ) -> Result<(), Self::SendError> {
+        Err(HoldError::Unregistered.into())
+    }
+
+    /// Holds an excise record for `topic` and `key` until the end of the
+    /// attempt. See [`send`](Self::send).
+    ///
+    /// # Errors
+    ///
+    /// See [`send`](Self::send).
+    fn excise(&self, _topic: Topic, _key: &str) -> Result<(), HoldError> {
+        Err(HoldError::Unregistered)
+    }
 
     /// The per-event keyed-state session descriptor binds operate over.
     ///

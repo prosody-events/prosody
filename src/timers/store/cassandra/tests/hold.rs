@@ -1,0 +1,32 @@
+//! A held timer change against the same calls written at once, on a
+//! Cassandra store. The memory instance documents the property.
+
+use super::super::cassandra_store;
+use crate::consumer::partition::ShutdownPhase;
+use crate::telemetry::Telemetry;
+use crate::test_util::{TEST_RUNTIME, integration_test_count, test_cassandra_config};
+use crate::timers::change::tests::{Attempts, held_matches_immediate};
+use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
+use quickcheck::{QuickCheck, TestResult};
+
+/// The held change of each attempt equals the calls written at once.
+#[test]
+fn prop_held_timers_match_immediate_calls() {
+    fn prop(attempts: Attempts) -> TestResult {
+        let result = TEST_RUNTIME.block_on(async {
+            let store = cassandra_store(&test_cassandra_config(), test_segment("", 60_u32)).await?;
+            let (_stream, manager, _shutdown) =
+                setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
+                    .await?;
+            Box::pin(held_matches_immediate(&manager, attempts)).await
+        });
+        match result {
+            Ok(()) => TestResult::passed(),
+            Err(error) => TestResult::error(format!("{error:?}")),
+        }
+    }
+
+    QuickCheck::new()
+        .tests(integration_test_count(25))
+        .quickcheck(prop as fn(Attempts) -> TestResult);
+}

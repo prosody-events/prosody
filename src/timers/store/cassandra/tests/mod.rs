@@ -37,6 +37,7 @@ use std::ops::RangeInclusive;
 use strum::VariantArray;
 use uuid::Uuid;
 
+mod hold;
 mod tombstones;
 
 /// Creates a test store and segment, returning `(store, segment_id)`.

@@ -1,10 +1,10 @@
 //! The hold gate: which accesses it allows, and the commit that a handler
 //! asks for in the middle of its call.
 
-use super::{Call, Context, Log, Make, ProbeError, Steps, context, subscribe};
+use super::{Call, Context, Log, Make, ProbeError, Steps, apply, attempt, context, subscribe};
 use crate::batch::{
     ApplyError, AttemptError, Factory, Flushed, HoldError, OpenError, PhaseFailure, batch_async,
-    register, run,
+    register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::{
@@ -14,8 +14,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::{CellStateError, Registered};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{LifecycleAccess, StageVote};
+use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
@@ -27,7 +26,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
-use std::time::Duration;
 use tokio::task::yield_now;
 use uuid::Uuid;
 
@@ -56,7 +54,7 @@ async fn commit_flushes_the_used_objects_first() -> Result<()> {
     let log = Log::default();
     let ((a, b, _), tables) = subscribe(STEPS, &log);
     let view = &log;
-    let result = run(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         drop(context.batch(&b)?);
         let applied = apply(&context).await;
@@ -107,7 +105,7 @@ async fn keyed_state_commit_flushes_first() -> Result<()> {
         let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
         let view = &log;
         let context = MockEventContext::new().with_session(session);
-        let result = Box::pin(run(&tables, context, |context| async move {
+        let result = Box::pin(attempt(&tables, context, |context| async move {
             let guard = context.batch(&a)?;
             let guard = guarded.then_some(guard);
             let cart = context.state(Registered::new(cart()))?;
@@ -157,7 +155,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
     let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
     let (view, stored) = (&log, &cells);
     let context = MockEventContext::new().with_session(session);
-    let result = Box::pin(run(&tables, context, |context| async move {
+    let result = Box::pin(attempt(&tables, context, |context| async move {
         let cart = context.state(Registered::new(cart()))?;
         let later = async {
             while !view.calls(0).contains(&Call::Flush) {
@@ -192,7 +190,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 async fn live_guard_fails_busy() -> Result<()> {
     let log = Log::default();
     let ((a, ..), tables) = subscribe(STEPS, &log);
-    let result = run(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         let guard = context.batch(&a)?;
         let second = context.batch(&a).map(drop);
         let applied = apply(&context).await;
@@ -221,7 +219,7 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let outer = context(StageVote::Ready);
     let mut kept = None;
     let (slot, view) = (&mut kept, &outer);
-    let result = run(&tables, outer.clone(), |context| async move {
+    let result = attempt(&tables, outer.clone(), |context| async move {
         drop(context.batch(&b)?);
         *slot = Some(view.batch(&a)?);
         Ok::<_, HoldError>(())
@@ -254,7 +252,7 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
     let ((a, ..), tables) = subscribe(STEPS, &log);
     let ((foreign, ..), _) = subscribe(STEPS, &log);
     let outer = context(StageVote::Ready);
-    let inside = run(&tables, outer.clone(), |context| async move {
+    let inside = attempt(&tables, outer.clone(), |context| async move {
         Ok::<_, ProbeError>(context.batch(&foreign).map(drop))
     })
     .await;
@@ -262,7 +260,7 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
     ensure!(outer.batch(&a).map(drop) == Err(HoldError::Terminated));
 
     let bare = context(StageVote::Ready);
-    let unarmed = run(&(), bare, |context| async move {
+    let unarmed = attempt(&(), bare, |context| async move {
         Ok::<_, ProbeError>(context.batch(&a).map(drop))
     })
     .await;
@@ -281,7 +279,7 @@ async fn earlier_epoch_is_fenced() -> Result<()> {
     let stale: Context = MockEventContext::new().with_session(session.clone());
     let current: Context = MockEventContext::new().with_session(session.next_attempt());
     let view = &log;
-    let result = run(&tables, current, |context| async move {
+    let result = attempt(&tables, current, |context| async move {
         drop(context.batch(&a)?);
         let refused = stale.batch(&a).map(drop);
         let applied = apply(&stale).await;
@@ -307,7 +305,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
     let mut steps = STEPS;
     steps[0].flush = Some(ErrorCategory::Permanent);
     let ((a, ..), tables) = subscribe(steps, &log);
-    let result = run(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         Ok::<_, HoldError>(apply(&context).await)
     })
@@ -338,7 +336,7 @@ async fn cancelled_commit_leaves_no_answer() -> Result<()> {
     let log = Log::default();
     let ((a, ..), tables) = subscribe(STEPS, &log);
     let view = &log;
-    let result = run(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         drop(context.batch(&a)?);
         {
             let mut first = pin!(apply(&context));
@@ -374,7 +372,7 @@ async fn outside_commit_ends_with_the_call() -> Result<()> {
         let outer = context(StageVote::Ready);
         let mut outside = pin!(apply(&outer));
         let pending = &mut outside;
-        let result = run(&tables, outer.clone(), |context| async move {
+        let result = attempt(&tables, outer.clone(), |context| async move {
             drop(context.batch(&a)?);
             let asked = poll!(pending.as_mut()).is_pending();
             if served {
@@ -419,7 +417,7 @@ async fn leaked_commit_after_the_call_fails() -> Result<()> {
     let (set, queued) = (AtomicBool::new(false), AtomicBool::new(false));
     let flags = (&set, &queued);
 
-    let attempt = Box::pin(run(&tables, outer.clone(), |context| async move {
+    let attempt = Box::pin(attempt(&tables, outer.clone(), |context| async move {
         drop(context.batch(&a)?);
         context
             .state(Registered::new(cart()))?
@@ -474,8 +472,8 @@ async fn async_factory_opens_once() -> Result<()> {
             Err(ProbeError(ErrorCategory::Transient))
         })
     };
-    let (handle, tables) = register(batch_async(open), 1, Duration::ZERO);
-    let result = run(&tables, context(StageVote::Ready), |context| async move {
+    let (handle, tables) = register(batch_async(open), 1);
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
         let first = context.batch_async(&handle).await.map(drop);
         let second = context.batch_async(&handle).await.map(drop);
         let third = context.batch_async(&handle).await.map(drop);
@@ -499,13 +497,4 @@ fn output<O, P, E, F>(result: Result<Flushed<O, P>, AttemptError<E, O, F>>) -> R
         bail!("the attempt failed");
     };
     Ok(flushed.into_parts().0)
-}
-
-/// The first step of a mid-handler commit.
-async fn apply<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
-    context
-        .state(Registered::new(LifecycleAccess))?
-        .holds()
-        .apply()
-        .await
 }

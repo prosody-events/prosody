@@ -3,7 +3,6 @@
 use super::table::{Subscription, Table};
 use super::{AsyncFactory, AsyncHandle, Definition, Factory, Handle, Now, Opens, Tables};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
 /// or a flat tuple of up to eight definitions. `subscribe_with` builds the
@@ -48,13 +47,9 @@ pub(crate) mod sealed {
 use sealed::{Register, Single};
 
 /// Builds the tables and handles of `definitions` for one subscription with
-/// `rows` rows. See [`Subscription::new`] for `floor`.
-pub(crate) fn register<S: DefinitionSet>(
-    definitions: S,
-    rows: usize,
-    floor: Duration,
-) -> (S::Handles, S::Tables) {
-    definitions.register(&Subscription::new(rows, floor))
+/// `rows` rows.
+pub(crate) fn register<S: DefinitionSet>(definitions: S, rows: usize) -> (S::Handles, S::Tables) {
+    definitions.register(&Subscription::new(rows))
 }
 
 impl<F: Factory> Single for Definition<Now<F>> {

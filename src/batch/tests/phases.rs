@@ -6,7 +6,7 @@ use super::{
     vote,
 };
 use crate::batch::tables::Tables as _;
-use crate::batch::{AttemptError, PhaseFailure, run};
+use crate::batch::{AttemptError, BatchFailure, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
@@ -288,7 +288,7 @@ async fn attempt(
     script: &Script,
 ) -> (Outcome, Option<ErrorCategory>) {
     let (a, b, c) = handles;
-    let result = run(tables, context, |context| async move {
+    let result = super::attempt(tables, context, |context| async move {
         for (handle, used) in [a, b].into_iter().zip(script.used) {
             if used {
                 drop(
@@ -322,7 +322,8 @@ async fn attempt(
         }
         Err(AttemptError::Handler(error)) => Outcome::Handler(error.0),
         Err(AttemptError::Phase { failure, .. }) => match failure {
-            PhaseFailure::Batch(failure) => Outcome::Batch(failure.category),
+            PhaseFailure::Batch(BatchFailure { category, .. })
+            | PhaseFailure::Effect { category, .. } => Outcome::Batch(category),
             PhaseFailure::StageRejected => Outcome::StageRejected,
             PhaseFailure::StageAbandoned => Outcome::StageAbandoned,
             PhaseFailure::Lent { .. } => Outcome::Lent,

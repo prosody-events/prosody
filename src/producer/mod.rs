@@ -10,6 +10,7 @@ use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use quick_cache::sync::Cache;
 use rdkafka::client::Client;
 use rdkafka::message::{Header, OwnedHeaders};
+use rdkafka::producer::future_producer::Delivery;
 use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
@@ -34,6 +35,7 @@ use tracing::info;
 mod config;
 mod error;
 mod injector;
+mod outbox;
 
 use config::client_config;
 pub use config::{
@@ -218,14 +220,9 @@ impl<C: Codec> ProsodyProducer<C> {
 
         // Handle idempotence cache logic if enabled
         let dedup_hash = match (&self.idempotence_cache, maybe_event_id) {
-            (Some(cache), Some(event_id)) => {
+            (Some(_), Some(event_id)) => {
                 let hash = compute_dedup_hash(&topic, key.as_ref(), event_id);
-                if cache.get(&hash).is_some() {
-                    let span =
-                        info_span!("message.filtered", reason = "duplicate-event-id", event_id);
-                    span.in_scope(|| {
-                        info!("message with id {event_id} already produced; skipping");
-                    });
+                if self.skips(hash, event_id) {
                     return Ok(());
                 }
                 Some(hash)
@@ -300,46 +297,71 @@ impl<C: Codec> ProsodyProducer<C> {
 
     async fn send_record(
         &self,
-        mut headers: OwnedHeaders,
+        headers: OwnedHeaders,
         topic: Topic,
         key: Key,
         payload: Option<&[u8]>,
     ) -> Result<(), ProducerError<C::Error>> {
-        // Build the Kafka record
-        let mut record = FutureRecord::to(&topic)
+        let span = Span::current();
+        let record = self.record(headers, &topic, &key, payload, &span)?;
+        let delivery = self
+            .producer
+            .send(record, self.send_timeout)
+            .await
+            .map_err(|(error, _)| ProducerError::Kafka(error))?;
+        self.delivered(&span, topic, key, &delivery);
+        Ok(())
+    }
+
+    /// Whether the duplicate cache knows `hash`, so the record with
+    /// `event_id` is skipped. Logs the skip.
+    fn skips(&self, hash: u128, event_id: &str) -> bool {
+        let known = self
+            .idempotence_cache
+            .as_ref()
+            .is_some_and(|cache| cache.get(&hash).is_some());
+        if known {
+            let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);
+            span.in_scope(|| {
+                info!("message with id {event_id} already produced; skipping");
+            });
+        }
+        known
+    }
+
+    /// Builds a Kafka record with the source system header and the trace
+    /// context of `span`.
+    fn record<'a>(
+        &self,
+        mut headers: OwnedHeaders,
+        topic: &'a Topic,
+        key: &'a Key,
+        payload: Option<&'a [u8]>,
+        span: &Span,
+    ) -> Result<FutureRecord<'a, str, [u8]>, ProducerError<C::Error>> {
+        let mut record = FutureRecord::to(topic)
             .key(key.as_ref())
             .timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64);
         if let Some(payload) = payload {
             record = record.payload(payload);
         }
 
-        // Add source system header
         headers = headers.insert(Header {
             key: SOURCE_SYSTEM_HEADER,
             value: Some(self.source_system.as_bytes()),
         });
         record.headers = Some(headers);
+        self.propagator
+            .inject_context(&span.context(), &mut RecordInjector::new(&mut record));
+        Ok(record)
+    }
 
-        // Inject OpenTelemetry context
-        self.propagator.inject_context(
-            &Span::current().context(),
-            &mut RecordInjector::new(&mut record),
-        );
-
-        // Send the message to Kafka
-        let delivery = self
-            .producer
-            .send(record, self.send_timeout)
-            .await
-            .map_err(|(error, _)| ProducerError::Kafka(error))?;
-
-        // Record partition, offset, and timestamp in the current span
-        Span::current()
-            .record("partition", delivery.partition)
+    /// Records a confirmed delivery on `span`, and emits the producer's
+    /// telemetry event.
+    fn delivered(&self, span: &Span, topic: Topic, key: Key, delivery: &Delivery) {
+        span.record("partition", delivery.partition)
             .record("offset", delivery.offset)
             .record("timestamp", debug(delivery.timestamp));
-
-        // Emit producer telemetry event
         self.telemetry.message_sent(
             topic,
             delivery.partition,
@@ -347,8 +369,12 @@ impl<C: Codec> ProsodyProducer<C> {
             key,
             Arc::from(self.source_system.as_ref()),
         );
+    }
 
-        Ok(())
+    /// The outbox of a leaf's held sends. It shares this producer's queue
+    /// and duplicate cache.
+    pub(crate) fn outbox(&self) -> Arc<Self> {
+        Arc::new(self.clone())
     }
 
     /// Retrieves the underlying Kafka client.
@@ -360,7 +386,8 @@ impl<C: Codec> ProsodyProducer<C> {
     }
 }
 
-fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
+/// The duplicate hash of a record with `event_id` for `topic` and `key`.
+pub(crate) fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
     let mut hasher = Xxh3Default::new();
     hasher.write_u32(topic.len() as u32);
     hasher.write(topic.as_bytes());

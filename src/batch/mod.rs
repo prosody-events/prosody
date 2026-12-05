@@ -9,15 +9,19 @@
 //! returns the object of the current attempt. Prosody makes the object at the
 //! first access in the attempt. Later accesses return the same object.
 //!
+//! The leaf also holds the handler's sends and application timer calls in
+//! Prosody's own batches, and flushes them at the end of the attempt.
+//!
 //! # The end of an attempt
 //!
 //! When the handler returns success, Prosody ends the attempt in two phases:
 //!
 //! 1. Phase 1 runs these steps concurrently: it stages the keyed state, it
-//!    calls [`Batch::pre_flush`] of each object that has a prepare, and it
-//!    calls [`Batch::flush`] of each other object.
-//! 2. Phase 2 runs only when every step of phase 1 succeeded. It calls
-//!    `flush` of each prepared object, concurrently.
+//!    calls [`Batch::pre_flush`] of each object that has a prepare, it calls
+//!    [`Batch::flush`] of each other object, and it flushes the held sends and
+//!    timer calls.
+//! 2. Phase 2 runs only when every step of phase 1 succeeded. It calls `flush`
+//!    of each prepared object, concurrently.
 //!
 //! Settle then makes the keyed state durable and commits the message. After
 //! the commit, Prosody calls [`Batch::post_flush`] of each object. When the
@@ -57,6 +61,8 @@ use tokio::sync::OwnedMappedMutexGuard;
 use crate::error::ClassifyError;
 
 mod attempt;
+mod context;
+mod effects;
 mod error;
 mod hold;
 mod set;
@@ -67,8 +73,11 @@ mod tables;
 mod tests;
 
 pub(crate) use attempt::run;
+pub(crate) use context::Holding;
+pub(crate) use effects::{Enqueue, Outbox, Record};
 pub use error::{
-    ApplyError, AttemptError, BatchFailure, Cause, HoldError, Method, OpenError, PhaseFailure,
+    ApplyError, AttemptError, BatchFailure, Cause, HoldError, HoldSendError, Method, OpenError,
+    PhaseFailure,
 };
 pub(crate) use hold::{HoldGate, Holds};
 pub use set::DefinitionSet;

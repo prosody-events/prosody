@@ -5,8 +5,10 @@ use super::error::{BatchFailure, Cause, Method, PhaseFailure};
 use super::table::{Row, Subscription, Table};
 use super::{Batch, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::otel::mark_failed;
 use crate::state::session::StageVote;
-use futures::future::{OptionFuture, join};
+use futures::FutureExt;
+use futures::future::{OptionFuture, join, join3};
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
@@ -16,10 +18,11 @@ use std::error::Error;
 use std::fmt::Display;
 use std::future::ready;
 use std::mem::replace;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tokio::sync::OwnedMutexGuard;
-use tracing::{instrument, warn};
+use tracing::{Instrument, info_span, warn};
 
 /// The duration of each batch method call, by method, scope, and category.
 static DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
@@ -143,9 +146,9 @@ impl<B: Batch> Entry<B> {
     async fn phase_one(&mut self, signal: Signal<'_>) -> Tally {
         if let Some(batch) = self.slot.as_mut() {
             self.step = if let Some(prepare) = batch.pre_flush(signal) {
-                run::<B, _>(Method::PreFlush, signal, prepare).await
+                run(type_name::<B>(), Method::PreFlush, signal, prepare).await
             } else {
-                run::<B, _>(Method::Flush, signal, batch.flush(signal)).await
+                run(type_name::<B>(), Method::Flush, signal, batch.flush(signal)).await
             };
         }
         self.tally()
@@ -153,7 +156,7 @@ impl<B: Batch> Entry<B> {
 
     async fn phase_two(&mut self, signal: Signal<'_>) {
         if let (Step::Prepared, Some(batch)) = (&self.step, self.slot.as_mut()) {
-            self.step = run::<B, _>(Method::Flush, signal, batch.flush(signal)).await;
+            self.step = run(type_name::<B>(), Method::Flush, signal, batch.flush(signal)).await;
         }
     }
 
@@ -307,79 +310,103 @@ where
     }
 }
 
-/// Runs phase 1 on `held` concurrently with the stage that `stage` starts,
-/// then phase 2 when every step of phase 1 succeeded and keyed state voted
-/// `Ready`. Returns the failure of the stage. A rejected stage is a failure
-/// only when an object of the run prepares. The stage starts inside, so its
-/// future takes space in the attempt's future only once.
-pub(super) async fn phases<T, S, F>(
+/// Runs phase 1 on `held` concurrently with the stage that `stage` starts
+/// and the flush of the held work, then phase 2 when every step of phase 1
+/// succeeded and keyed state voted `Ready`. Returns the most severe failure.
+/// A rejected stage is a failure only when an object of the run prepares. The
+/// stage starts inside, and the caller pins the flush of the held work, so
+/// each future takes space in the attempt's future only once.
+pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Held,
     signal: Signal<'_>,
     stage: S,
+    effects: Pin<&mut X>,
 ) -> Option<PhaseFailure<T::Error>>
 where
     T: Tables,
     S: FnOnce() -> F,
     F: Future<Output = StageVote>,
+    X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
-    let (vote, tally) = join(stage(), T::phase_one(held, signal)).await;
-    if vote == StageVote::Ready && !tally.failed {
+    let (vote, tally, effect) = join3(stage(), T::phase_one(held, signal), effects).await;
+    if vote == StageVote::Ready && !tally.failed && effect.is_none() {
         T::phase_two(held, &Ready(()), signal).await;
     }
-    match vote {
+    let stage = match vote {
         StageVote::Ready => None,
         StageVote::Rejected => tally.prepared.then_some(PhaseFailure::StageRejected),
         StageVote::Abandoned => Some(PhaseFailure::StageAbandoned),
-    }
+    };
+
+    // The stage comes last, so it wins a tie of severity.
+    [T::worst(held).map(PhaseFailure::Batch), effect, stage]
+        .into_iter()
+        .flatten()
+        .max_by_key(|failure| failure.classify_error().severity())
 }
 
-/// Runs one phase step of batch `B`, records its duration, and gives the
-/// object's next state. See [`Signal`] for the category of a late error.
-async fn run<B, S>(method: Method, signal: Signal<'_>, step: S) -> Step<B::Error>
+/// Flushes one of Prosody's own batches as [`run`] flushes a user object.
+pub(super) fn effect<S, E, F>(
+    batch: &'static str,
+    signal: Signal<'_>,
+    step: S,
+) -> impl Future<Output = Option<PhaseFailure<F>>>
 where
-    B: Batch,
-    S: Future<Output = Result<(), B::Error>>,
+    S: Future<Output = Result<(), E>>,
+    E: ClassifyError + Display,
 {
-    let batch = type_name::<B>();
-    let started = Instant::now();
-    let result = match method {
-        Method::PreFlush => pre_flush(batch, step).await,
-        Method::Flush => flush(batch, step).await,
-    };
-    let step = match result {
-        Ok(()) if method == Method::PreFlush => Step::Prepared,
-        Ok(()) => Step::Flushed,
-        Err(cause) => Step::Failed(BatchFailure {
+    run(batch, Method::Flush, signal, step).map(move |step| match step {
+        Step::Failed(failure) => Some(PhaseFailure::Effect {
             batch,
-            method,
-            category: if signal.should_cancel() {
-                ErrorCategory::Transient
-            } else {
-                cause.classify_error()
-            },
-            cause,
+            category: failure.category,
         }),
+        _ => None,
+    })
+}
+
+/// Runs one phase step of `batch`, records its duration, and gives the
+/// object's next state. See [`Signal`] for the category of a late error.
+///
+/// A combinator chain, not an `async fn`: an `async fn` keeps its argument
+/// beside the future that it moves the argument into, so it stores the step
+/// twice.
+fn run<S, E>(
+    batch: &'static str,
+    method: Method,
+    signal: Signal<'_>,
+    step: S,
+) -> impl Future<Output = Step<E>>
+where
+    S: Future<Output = Result<(), E>>,
+    E: ClassifyError + Display,
+{
+    // The span name depends on the method, so one span wraps the step.
+    let span = match method {
+        Method::PreFlush => info_span!("batch.pre_flush", batch),
+        Method::Flush => info_span!("batch.flush", batch),
     };
-    record(method.name(), started, step.category());
-    step
-}
-
-#[instrument(name = "batch.pre_flush", skip_all, fields(batch = batch), err(level = "warn"))]
-async fn pre_flush<S, E>(batch: &'static str, step: S) -> Result<(), E>
-where
-    S: Future<Output = Result<(), E>>,
-    E: Display,
-{
-    step.await
-}
-
-#[instrument(name = "batch.flush", skip_all, fields(batch = batch), err(level = "warn"))]
-async fn flush<S, E>(batch: &'static str, step: S) -> Result<(), E>
-where
-    S: Future<Output = Result<(), E>>,
-    E: Display,
-{
-    step.await
+    let started = Instant::now();
+    step.instrument(span.clone()).map(move |result| {
+        let step = match result {
+            Ok(()) if method == Method::PreFlush => Step::Prepared,
+            Ok(()) => Step::Flushed,
+            Err(cause) => {
+                mark_failed(&span, &cause);
+                Step::Failed(BatchFailure {
+                    batch,
+                    method,
+                    category: if signal.should_cancel() {
+                        ErrorCategory::Transient
+                    } else {
+                        cause.classify_error()
+                    },
+                    cause,
+                })
+            }
+        };
+        record(method.name(), started, step.category());
+        step
+    })
 }
 
 /// Ends one object of batch `B` with `abort` or `post_flush`. A failure logs

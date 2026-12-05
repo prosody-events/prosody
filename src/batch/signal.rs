@@ -1,7 +1,7 @@
 //! The cancel signal of the end of an attempt, and the clock that fires it.
 
 use crate::consumer::event_context::EventContext;
-use std::pin::pin;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::select;
@@ -51,14 +51,19 @@ impl Clock {
     /// the start of `work`. So a handler that used its whole budget still gets
     /// `floor` for its phases. One clock covers the stage and both phases at
     /// the end of an attempt, so an attempt takes at most its budget plus one
-    /// floor before that signal.
-    pub(crate) async fn watch<C, F>(&self, context: &C, floor: Duration, work: F) -> F::Output
+    /// floor before that signal. The caller pins `work`, so the attempt's
+    /// future holds it once.
+    pub(crate) async fn watch<C, F>(
+        &self,
+        context: &C,
+        floor: Duration,
+        mut work: Pin<&mut F>,
+    ) -> F::Output
     where
         C: EventContext,
         F: Future,
     {
         let deadline = Instant::now() + floor;
-        let mut work = pin!(work);
         select! {
             biased;
             output = &mut work => return output,
