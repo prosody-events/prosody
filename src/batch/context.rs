@@ -14,8 +14,8 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The context of a handler call. It holds the call's sends and application
-/// timer calls until the end of the attempt, and it gives every other call to
-/// its inner context.
+/// timer calls until a mid-handler commit or the end of the attempt, and it
+/// gives every other call to its inner context.
 ///
 /// An application timer call holds while the attempt's handler call runs. A
 /// timer call on a cancelled context goes to the inner context. Other timer
@@ -33,11 +33,11 @@ impl<C: EventContext, O> Holding<C, O> {
         Self { inner, outbox }
     }
 
-    /// Holds an application timer call: `change` applies it to the attempt's
-    /// timer change. Returns `false` when the call writes at once.
+    /// Holds an application timer call: `change` applies it to the held
+    /// timer changes. Returns `false` when the call writes at once.
     fn hold<F>(&self, timer_type: TimerType, change: F) -> bool
     where
-        F: FnOnce(&mut TimerChange),
+        F: Fn(&mut TimerChange),
     {
         timer_type.is_application()
             && !self.inner.should_cancel()
@@ -58,7 +58,7 @@ impl<C: EventContext, O> Holding<C, O> {
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| HoldError::Terminated)?
             .holds()
-            .effects(|effects| effects.sends.push(record))
+            .effects(|effects| effects.push(record))
     }
 }
 
@@ -104,7 +104,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
 
     async fn schedule(&self, time: CompactDateTime, timer_type: TimerType) -> Result<(), C::Error> {
         let context = Span::current().context();
-        if self.hold(timer_type, |timers| timers.schedule(time, context)) {
+        if self.hold(timer_type, |timers| timers.schedule(time, context.clone())) {
             return Ok(());
         }
         self.inner.schedule(time, timer_type).await
@@ -116,7 +116,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         timer_type: TimerType,
     ) -> Result<(), C::Error> {
         let context = Span::current().context();
-        if self.hold(timer_type, |timers| timers.replace(time, context)) {
+        if self.hold(timer_type, |timers| timers.replace(time, context.clone())) {
             return Ok(());
         }
         self.inner.clear_and_schedule(time, timer_type).await
@@ -140,8 +140,9 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         self.inner.clear_scheduled(timer_type).await
     }
 
-    /// Reads the timers, then applies the held calls under the gate mutex.
-    /// After the attempt ends, the read gives the timers as they are.
+    /// Reads the timers, then applies every held call of the attempt under
+    /// the gate mutex. After the attempt ends, the read gives the timers as
+    /// they are.
     fn scheduled(
         &self,
         timer_type: TimerType,
@@ -153,9 +154,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         async move {
             let mut times = read.await?;
             if let Some(Ok(session)) = session {
-                let _closed = session
-                    .holds()
-                    .effects(|effects| effects.timers().read(&mut times));
+                let _closed = session.holds().effects(|effects| effects.read(&mut times));
             }
             Ok(times)
         }

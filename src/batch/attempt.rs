@@ -3,8 +3,8 @@
 
 use super::Flushed;
 use super::context::Holding;
-use super::effects::{Effects, Outbox};
-use super::error::{ApplyError, AttemptError, PhaseFailure};
+use super::effects::{Outbox, Owed};
+use super::error::{AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate};
 use super::signal::Clock;
 use super::table::Subscription;
@@ -31,9 +31,9 @@ struct Lease<'a, T: Tables> {
 
 impl<T: Tables> Lease<'_, T> {
     /// Closes the hold gate, locks the used slots for the phases, and takes
-    /// the held work.
-    fn close(&mut self) -> (T::Held, Option<&'static str>, Effects) {
-        let Some((armed, effects)) = self.gate.close() else {
+    /// the work that no serve moved out.
+    fn close(&mut self) -> (T::Held, Option<&'static str>, Owed) {
+        let Some((armed, owed)) = self.gate.close() else {
             return Default::default();
         };
         let armed = self.armed.insert(armed);
@@ -41,7 +41,7 @@ impl<T: Tables> Lease<'_, T> {
             .row
             .as_ref()
             .map_or_else(Default::default, |row| self.tables.lock(row, armed.used));
-        (held, lent, effects)
+        (held, lent, owed)
     }
 }
 
@@ -71,7 +71,10 @@ impl<T: Tables> Drop for Lease<'_, T> {
 /// and the flush of the held work. Phase 2 flushes the prepared objects, and
 /// only the value that a fully successful phase 1 produces starts it. A failure
 /// of either phase aborts each object whose flush did not return `Ok`, and
-/// returns the most severe failure with the call's output.
+/// returns the most severe failure with the call's output. A failed
+/// mid-handler commit, or a live guard at one, fails the attempt the same
+/// way: each object aborts, and the attempt returns the failure of the first
+/// serve that failed.
 ///
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
@@ -107,8 +110,8 @@ where
         tables,
         armed: None,
     };
-    let result = serve(&lease, &context, outbox, pin!(call(holding))).await;
-    let (mut held, lent, mut effects) = lease.close();
+    let (result, failed) = serve(&lease, &context, outbox, pin!(call(holding))).await;
+    let (mut held, lent, owed) = lease.close();
 
     let output = match result {
         Ok(output) => output,
@@ -117,27 +120,13 @@ where
             return Err(AttemptError::Handler(error));
         }
     };
-    if let Some(batch) = lent {
+    if let Some(failure) = failed.or_else(|| lent.map(|batch| PhaseFailure::Lent { batch })) {
         T::abort(held).await;
-        return Err(AttemptError::Phase {
-            output,
-            failure: PhaseFailure::Lent { batch },
-        });
+        return Err(AttemptError::Phase { output, failure });
     }
 
-    let clock = Clock::default();
-    let failure = {
-        let signal = clock.signal();
-        let flush = pin!(effects.flush(&context, outbox, signal));
-        let phases = pin!(phases::<T, _, _, _>(
-            &mut held,
-            signal,
-            || end_attempt(&context),
-            flush,
-        ));
-        clock.watch(&context, floor, phases).await
-    };
-    match failure {
+    let stage = || end_attempt(&context);
+    match apply::<T, _, _, _, _>(&mut held, owed, &context, outbox, floor, stage).await {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {
             T::abort(held).await;
@@ -146,17 +135,20 @@ where
     }
 }
 
-/// Polls the handler call. Beside it, serves each mid-handler commit: runs
-/// both phases on the objects used so far and on the held work, and answers.
-/// A serve never holds the call without a poll. When the call returns during
-/// a serve, the serve ends first. The caller pins the call, so the attempt's
-/// future holds it once.
+/// Polls the handler call. Beside it, serves the tickets of mid-handler
+/// commits in order: moves the held work out, runs both phases on it and on
+/// the objects used so far, and answers. A serve never holds the call
+/// without a poll. When the call returns during a serve, the serve ends
+/// first. The first failed serve ends the serves, and returns with the
+/// call's output. The leaf serves the commits, because only the leaf knows
+/// the batch types. The caller pins the call, so the attempt's future holds
+/// it once.
 async fn serve<T, C, O, F>(
     lease: &Lease<'_, T>,
     context: &C,
     outbox: &O,
     mut call: Pin<&mut F>,
-) -> F::Output
+) -> (F::Output, Option<PhaseFailure<T::Error>>)
 where
     T: Tables,
     C: EventContext,
@@ -165,64 +157,62 @@ where
 {
     let Lease { gate, tables, .. } = *lease;
     loop {
-        let ((held, lent), effects) = select! {
+        let ((mut held, lent), owed, ticket) = select! {
             biased;
-            output = &mut call => return output,
+            output = &mut call => return (output, None),
             asked = gate.asked(|row, used| tables.lock(row, used)) => asked,
         };
-        let mut commit = pin!(async {
-            let (answer, flushed) = match lent {
-                Some(batch) => {
-                    if let Some(subscription) = tables.subscription() {
-                        subscription.busy(batch);
-                    }
-                    (Err(ApplyError::Busy { batch }), effects)
+        // The serve owns the slot locks, so they end with it.
+        let mut flush = pin!(async move {
+            let failure = if let Some(batch) = lent {
+                if let Some(subscription) = tables.subscription() {
+                    subscription.busy(batch);
                 }
-                None => apply::<T, C, O>(held, effects, context, outbox).await,
+                Some(PhaseFailure::Lent { batch })
+            } else {
+                // Keyed state has no stage at a commit, so it votes `Ready`.
+                // The objects stay in their slots, so the end of the attempt
+                // flushes them again.
+                let stage = || ready(StageVote::Ready);
+                apply::<T, _, _, _, _>(&mut held, owed, context, outbox, Duration::ZERO, stage)
+                    .await
             };
-            gate.answer(answer, flushed);
+            gate.served(ticket, failure.as_ref().map(PhaseFailure::applied));
+            failure
         });
-        select! {
+        let failure = select! {
             biased;
-            () = &mut commit => {}
-            output = &mut call => {
-                commit.await;
-                return output;
-            }
+            failure = &mut flush => failure,
+            output = &mut call => return (output, flush.await),
+        };
+        if failure.is_some() {
+            return (call.await, failure);
         }
     }
 }
 
-/// Runs both phases on the objects and the held work of a mid-handler
-/// commit. Keyed state has no stage there, so it votes `Ready`. The objects
-/// stay in their slots, so the end of the attempt flushes them again. The
-/// phases of a commit run inside the handler's budget, so their signal fires
-/// at the attempt's cancel. Returns the work of the flush.
-async fn apply<T, C, O>(
-    mut held: T::Held,
-    mut effects: Effects,
+/// Runs both phases on the objects of `held` and on the work of `owed`,
+/// beside the stage that `stage` starts. Their signal fires `floor` after
+/// the attempt's cancel. A serve passes a zero floor, so its phases run
+/// inside the handler's budget.
+async fn apply<T, C, O, S, F>(
+    held: &mut T::Held,
+    owed: Owed,
     context: &C,
     outbox: &O,
-) -> (Result<(), ApplyError>, Effects)
+    floor: Duration,
+    stage: S,
+) -> Option<PhaseFailure<T::Error>>
 where
     T: Tables,
     C: EventContext,
     O: Outbox<C::Payload>,
+    S: FnOnce() -> F,
+    F: Future<Output = StageVote>,
 {
     let clock = Clock::default();
-    let failure = {
-        let signal = clock.signal();
-        let flush = pin!(effects.flush(context, outbox, signal));
-        let phases = pin!(phases::<T, _, _, _>(
-            &mut held,
-            signal,
-            || ready(StageVote::Ready),
-            flush,
-        ));
-        clock.watch(context, Duration::ZERO, phases).await
-    };
-    (
-        failure.map_or(Ok(()), |failure| Err(failure.applied())),
-        effects,
-    )
+    let signal = clock.signal();
+    let flush = pin!(owed.flush(context, outbox, signal));
+    let phases = pin!(phases::<T, _, _, _>(held, signal, stage, flush));
+    clock.watch(context, floor, phases).await
 }

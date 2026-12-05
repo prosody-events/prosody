@@ -9,7 +9,6 @@ use futures::FutureExt;
 use opentelemetry::Context;
 use smallvec::SmallVec;
 use std::future::Ready;
-use std::mem::replace;
 use std::pin::pin;
 use std::time::Duration;
 use tokio::select;
@@ -37,9 +36,9 @@ pub struct Record {
 /// The held records of one attempt, in call order.
 ///
 /// A flush enqueues them in that order, so the producer keeps the order
-/// within each topic-partition. A flush removes each record whose delivery it
-/// confirmed, so a later flush sends no record twice. The object holds at most
-/// one record for each event id, topic, and key.
+/// within each topic-partition. A flush takes the records by value, so no
+/// record flushes twice. The object holds at most one record for each event
+/// id, topic, and key.
 #[derive(Default)]
 pub(crate) struct Sends(SmallVec<[Record; 1]>);
 
@@ -170,48 +169,34 @@ impl Sends {
         }
     }
 
-    /// Puts the unsent records of a commit's flush before the records that
-    /// came during the flush.
-    pub(crate) fn restore(&mut self, unsent: Self) {
-        for record in replace(self, unsent).0 {
-            self.push(record);
-        }
-    }
-
-    /// Sends the held records and removes each record whose delivery it
-    /// confirmed.
+    /// Sends the held records.
     ///
     /// The flush enqueues the records in order. A full queue waits for room,
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
     /// waits for each delivery in flight. When the signal fires, the flush
-    /// keeps each delivery that is ready and stops.
+    /// completes each delivery that is ready, so its record enters the
+    /// duplicate cache, and stops.
     ///
     /// # Errors
     ///
     /// Returns the most severe failure.
-    pub(crate) async fn flush<P, O>(
-        &mut self,
-        outbox: &O,
-        signal: Signal<'_>,
-    ) -> Result<(), O::Error>
+    pub(crate) async fn flush<P, O>(self, outbox: &O, signal: Signal<'_>) -> Result<(), O::Error>
     where
         O: Outbox<P>,
     {
         let deadline = outbox
             .send_timeout()
             .map(|timeout| Instant::now() + timeout);
-        let mut sent: SmallVec<[bool; 1]> = SmallVec::from_elem(false, self.0.len());
         let mut waits = SmallVec::<[_; 1]>::with_capacity(self.0.len());
         let mut failure = None;
-        for (index, record) in self.0.iter().enumerate() {
+        for record in &self.0 {
             if record.id.is_some_and(|id| outbox.sent(id)) {
-                sent[index] = true;
                 continue;
             }
             let span = record.span();
             match cooperative(enqueue(outbox, record, &span, deadline, signal)).await {
-                Ok(delivery) => waits.push((index, delivery, span)),
+                Ok(delivery) => waits.push((delivery, span)),
                 Err(error) => {
                     mark_failed(&span, &error);
                     failure = Some(error);
@@ -221,7 +206,7 @@ impl Sends {
         }
 
         let mut stopped = false;
-        for (index, delivery, span) in waits {
+        for (delivery, span) in waits {
             let mut delivery = pin!(delivery);
             let result = if stopped {
                 delivery.now_or_never()
@@ -235,21 +220,14 @@ impl Sends {
                     }
                 }
             };
-            match result {
-                Some(Ok(())) => sent[index] = true,
-                Some(Err(error)) => {
-                    mark_failed(&span, &error);
-                    failure = Some(worst(failure, error));
-                }
-                None => {}
+            if let Some(Err(error)) = result {
+                mark_failed(&span, &error);
+                failure = Some(worst(failure, error));
             }
         }
         if stopped {
             failure = Some(worst(failure, outbox.stopped()));
         }
-
-        let mut sent = sent.into_iter();
-        self.0.retain(|_| !sent.next().unwrap_or_default());
         failure.map_or(Ok(()), Err)
     }
 }

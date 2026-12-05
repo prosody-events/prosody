@@ -1,4 +1,4 @@
-//! The held application timer calls of one attempt, as one net change.
+//! A sequence of held application timer calls, as one net change.
 
 use crate::Key;
 use crate::consumer::event_context::EventContext;
@@ -15,8 +15,8 @@ use tracing::{Instrument, Span, info_span};
 /// The timer type that a change holds.
 const APPLICATION: TimerType = TimerType::Application;
 
-/// The net change of an attempt's application timer calls. It keeps the
-/// strongest clear of the attempt and one entry for each distinct time. Each
+/// The net change of a sequence of application timer calls. It keeps the
+/// strongest clear of the calls and one entry for each distinct time. Each
 /// schedule keeps the trace context of its call.
 ///
 /// A flush of the change leaves the timers as the calls in order would. A
@@ -31,10 +31,10 @@ const APPLICATION: TimerType = TimerType::Application;
 /// delivery commits.
 ///
 /// Only the leaf builds a change, as the handler calls its context.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct TimerChange(Change);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Change {
     /// No clear.
     Keep(Entries<Entry>),
@@ -53,7 +53,7 @@ enum Change {
 }
 
 /// The last call at one time, without a clear after it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Entry {
     Schedule(Context),
     Unschedule,

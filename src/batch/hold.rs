@@ -1,17 +1,17 @@
 //! The hold gate: the session's record of the attempt that can use batch
-//! objects and hold work, and the channel through which a mid-handler commit
+//! objects and hold work, and the tickets through which a mid-handler commit
 //! asks that attempt to flush them.
 
-use super::effects::Effects;
+use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
 use super::{ApplyError, HoldError};
 use crate::state::access::StateAccessError;
-use crate::state::session::AttemptEpoch;
-use parking_lot::Mutex as SyncMutex;
+use crate::state::session::{AttemptEpoch, OpPermit};
+use parking_lot::Mutex;
 use std::mem::{replace, take};
 use std::pin::pin;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 /// The hold gate of one session.
 ///
@@ -25,18 +25,23 @@ use tokio::sync::{Mutex, Notify};
 /// after the close, no new guard can appear, and the leaf sees each live
 /// guard.
 ///
+/// A mid-handler commit takes a ticket, and the leaf serves the tickets in
+/// order. Each serve moves the held work out and flushes it with the used
+/// objects. A commit returns `Ok` only after the serves up to its ticket
+/// succeeded. The first failed serve fails the attempt, and each later commit
+/// of the attempt fails with the same error. Two commits of one session never
+/// run together, because each holds an exclusive session-gate permit. A
+/// commit that drops cancels only its wait. Its serve still runs, and a later
+/// commit waits for it through its own, later ticket.
+///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
 /// event loop or with an interpreter lock held.
 #[derive(Default)]
 pub(crate) struct HoldGate {
-    state: SyncMutex<State>,
+    state: Mutex<State>,
     asked: Notify,
     answered: Notify,
-    /// Admits one commit at a time. A keyed-state commit holds only a read
-    /// permit of the session gate, so two commits of one handler can run
-    /// together.
-    turn: Mutex<()>,
 }
 
 /// The view of a session's hold gate from one context clone: the gate and the
@@ -46,29 +51,29 @@ pub struct Holds<'a> {
     pinned: AttemptEpoch,
 }
 
-/// The open attempt: its row and the definitions that it used. Only an
-/// attempt of a subscription with definitions has a row. The leaf reads the
-/// fields itself, because a shared lock method costs more lines than it saves.
+/// The open attempt: its row, the definitions that it used, and its tickets.
+/// Only an attempt of a subscription with definitions has a row. The leaf
+/// reads the fields itself, because a shared lock method costs more lines
+/// than it saves.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
     epoch: AttemptEpoch,
     pub(super) used: u8,
-    /// Whether a commit's flush runs. Its commit can drop first, and the
-    /// work that the flush took is then in neither `effects` nor a request.
-    /// It is not a variant of `Request`, because a second commit can ask
-    /// while the flush of a dropped commit runs.
-    serving: bool,
+    /// The last ticket that a commit took.
+    asked: u32,
+    /// The last ticket that a serve answered, or the error of the first serve
+    /// that failed. It only grows, and an error never changes.
+    done: Result<u32, ApplyError>,
 }
 
 #[derive(Default)]
 struct State {
     hold: Hold,
     /// The held work of the open attempt. `arm` empties it, only a use in
-    /// the open attempt changes it, and `close` takes it. It is not a field
-    /// of `Armed`, because that variant then fails the enum size lint, and a
-    /// box costs an allocation in each attempt.
+    /// the open attempt changes it, and a serve or `close` moves its work
+    /// out. It is not a field of `Armed`, because that variant then fails
+    /// the enum size lint, and a box costs an allocation in each attempt.
     effects: Effects,
-    request: Request,
 }
 
 #[derive(Default)]
@@ -82,54 +87,34 @@ enum Hold {
     Closed,
 }
 
-/// The request of the commit that holds `turn`. Only that commit asks, so an
-/// answer reaches only it.
-#[derive(Default)]
-enum Request {
-    #[default]
-    Idle,
-    Asked,
-    Serving,
-    Answered(Result<(), StateAccessError>),
-}
-
-/// Clears the request of a commit that dropped.
-struct Pending<'a>(&'a HoldGate);
-
 impl HoldGate {
     /// The view from a context clone pinned at `pinned`.
     pub(crate) fn holds(&self, pinned: AttemptEpoch) -> Holds<'_> {
         Holds { gate: self, pinned }
     }
 
-    /// Closes the gate and returns the attempt's row and its held work. Only
-    /// the leaf calls it. A commit that still waits gets `Terminated`.
-    pub(super) fn close(&self) -> Option<(Armed, Effects)> {
-        let (hold, effects, waits) = {
+    /// Closes the gate and returns the attempt's row and the work that no
+    /// serve moved out. Only the leaf calls it. A commit that still waits
+    /// gets `Terminated`.
+    pub(super) fn close(&self) -> Option<(Armed, Owed)> {
+        let (hold, owed) = {
             let mut state = self.state.lock();
-            let waits = matches!(state.request, Request::Asked | Request::Serving);
-            if waits {
-                state.request = Request::Answered(Err(StateAccessError::Terminated));
-            }
             (
                 replace(&mut state.hold, Hold::Closed),
-                take(&mut state.effects),
-                waits,
+                take(&mut state.effects).take_owed(),
             )
         };
-        if waits {
-            self.answered.notify_waiters();
-        }
+        self.answered.notify_waiters();
         match hold {
-            Hold::Open(armed) => Some((armed, effects)),
+            Hold::Open(armed) => Some((armed, owed)),
             Hold::Unarmed | Hold::Closed => None,
         }
     }
 
-    /// Waits for a commit's request. Then, under the gate mutex, takes the
-    /// request, locks the used slots of the open row with `lock`, and takes
-    /// the work that the commit flushes (see `Effects::committed`).
-    pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Effects)
+    /// Waits for a ticket that no serve answered. Then, under the gate
+    /// mutex, locks the used slots of the open row with `lock` and moves the
+    /// held work out. Returns the last ticket, which the serve answers.
+    pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Owed, u32)
     where
         L: Fn(&Row, u8) -> R,
         R: Default,
@@ -140,37 +125,28 @@ impl HoldGate {
             {
                 let mut guard = self.state.lock();
                 let state = &mut *guard;
-                if let (Request::Asked, Hold::Open(armed)) = (&state.request, &mut state.hold) {
+                if let Hold::Open(armed) = &state.hold
+                    && armed.done.is_ok_and(|done| done < armed.asked)
+                {
                     let held = armed
                         .row
                         .as_ref()
                         .map_or_else(R::default, |row| lock(row, armed.used));
-                    armed.serving = true;
-                    let effects = state.effects.committed();
-                    state.request = Request::Serving;
-                    return (held, effects);
+                    return (held, state.effects.take_owed(), armed.asked);
                 }
             }
             asked.await;
         }
     }
 
-    /// Puts back the work that the commit's flush did not apply (see
-    /// `Effects::restore`), and answers the request in service, unless its
-    /// commit dropped it. The attempt that the flush served is still open,
-    /// because the leaf ends each flush before it closes the gate.
-    pub(super) fn answer(&self, result: Result<(), ApplyError>, flushed: Effects) {
-        let mut guard = self.state.lock();
-        let state = &mut *guard;
-        if let Hold::Open(armed) = &mut state.hold {
-            state.effects.restore(flushed, result.is_err());
-            armed.serving = false;
+    /// Records the end of the serve of `ticket`, and its error if it
+    /// `failed`, and wakes the commits that wait. The leaf ends each serve
+    /// before it closes the gate, so the attempt is still open.
+    pub(super) fn served(&self, ticket: u32, failed: Option<ApplyError>) {
+        if let Hold::Open(armed) = &mut self.state.lock().hold {
+            armed.done = failed.map_or(Ok(ticket), Err);
         }
-        if matches!(state.request, Request::Serving) {
-            state.request = Request::Answered(result.map_err(StateAccessError::Apply));
-            drop(guard);
-            self.answered.notify_waiters();
-        }
+        self.answered.notify_waiters();
     }
 }
 
@@ -228,38 +204,48 @@ impl Holds<'_> {
         }
     }
 
-    /// Asks the open attempt to run both phases on each object that it used
-    /// so far and on its held work, and waits for the answer. A mid-handler
-    /// commit calls it under the session gate, before it writes. So no other
-    /// branch of the handler can change keyed state between the flush and the
-    /// write. It takes the turn first. When no attempt armed the gate, or the
-    /// open attempt used no object, holds no work, and runs no flush, it then
-    /// returns. So a commit after a dropped commit waits for the flush that
-    /// the dropped commit started.
+    /// Flushes the held work and each object that the open attempt used so
+    /// far, and waits until the flush ends. A mid-handler commit calls it
+    /// before it writes. The permit proves that the caller holds the session
+    /// gate, so no other branch of the handler can change keyed state between
+    /// the flush and the write. When no attempt armed the gate, or the open
+    /// attempt used no object, holds no work, and waits for no serve, it
+    /// returns at once.
     ///
     /// # Errors
     ///
-    /// `Terminated` for a commit outside the open attempt or when the attempt
-    /// ends before it answers, and [`StateAccessError::Apply`] when a phase
-    /// failed or a guard is alive.
-    pub(crate) async fn apply(&self) -> Result<(), StateAccessError> {
+    /// `Terminated` for a commit outside the open attempt, or when the
+    /// handler call returns before the commit sees the serve of its ticket.
+    /// [`StateAccessError::Apply`] when that serve or an earlier one failed
+    /// or found a live guard.
+    pub(crate) async fn commit(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
         let gate = self.gate;
-        let _turn = gate.turn.lock().await;
-        {
-            let mut state = gate.state.lock();
-            if !state.pending(self.pinned)? {
-                return Ok(());
-            }
-            state.request = Request::Asked;
-        };
-        let _pending = Pending(gate);
-        gate.asked.notify_waiters();
+        let mut ticket = None;
         loop {
             let mut answered = pin!(gate.answered.notified());
             answered.as_mut().enable();
-            if let Some(result) = gate.state.lock().take_answer() {
-                return result;
+            {
+                let mut guard = gate.state.lock();
+                let state = &mut *guard;
+                let armed = match &mut state.hold {
+                    Hold::Unarmed => return Ok(()),
+                    Hold::Open(armed) if armed.epoch == self.pinned => armed,
+                    Hold::Open(_) | Hold::Closed => return Err(StateAccessError::Terminated),
+                };
+                let done = armed.done?;
+                match ticket {
+                    Some(ticket) if done >= ticket => return Ok(()),
+                    Some(_) => {}
+                    None if done == armed.asked && armed.used == 0 && state.effects.is_empty() => {
+                        return Ok(());
+                    }
+                    None => {
+                        armed.asked += 1;
+                        ticket = Some(armed.asked);
+                    }
+                }
             }
+            gate.asked.notify_waiters();
             answered.await;
         }
     }
@@ -273,7 +259,8 @@ impl Holds<'_> {
             row,
             epoch: self.pinned,
             used: 0,
-            serving: false,
+            asked: 0,
+            done: Ok(0),
         });
         state.effects = Effects::default();
     }
@@ -281,42 +268,5 @@ impl Holds<'_> {
     /// The gate.
     pub(super) fn gate(&self) -> &HoldGate {
         self.gate
-    }
-}
-
-impl State {
-    /// Takes the answer to the request, if it came.
-    fn take_answer(&mut self) -> Option<Result<(), StateAccessError>> {
-        match replace(&mut self.request, Request::Idle) {
-            Request::Answered(result) => Some(result),
-            other => {
-                self.request = other;
-                None
-            }
-        }
-    }
-
-    /// Whether the attempt of `pinned` used an object, holds work, or runs a
-    /// flush. A gate that no attempt armed has nothing to flush.
-    ///
-    /// # Errors
-    ///
-    /// `Terminated` when the attempt of `pinned` is not open. The handler
-    /// call returned, or a later attempt runs, so its batch work can no
-    /// longer flush before a commit.
-    fn pending(&self, pinned: AttemptEpoch) -> Result<bool, StateAccessError> {
-        match &self.hold {
-            Hold::Unarmed => Ok(false),
-            Hold::Open(armed) if armed.epoch == pinned => {
-                Ok(armed.used != 0 || armed.serving || !self.effects.is_empty())
-            }
-            Hold::Open(_) | Hold::Closed => Err(StateAccessError::Terminated),
-        }
-    }
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().request = Request::Idle;
     }
 }

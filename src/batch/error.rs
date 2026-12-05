@@ -31,7 +31,9 @@ pub enum HoldError {
     /// task would wait for itself. During a mid-handler `commit()`, a call
     /// from another branch of the handler to a batch that the commit flushes
     /// also fails with it. A commit that the handler dropped still flushes to
-    /// its end, and an access to its objects fails until then.
+    /// its end, and an access to its objects fails until then. A guard that
+    /// the handler takes after it dropped a commit can fail the attempt,
+    /// because the flush of that commit can start later.
     #[error(
         "a guard of the batch is still alive in this attempt. Drop the guard before the next \
          access."
@@ -66,7 +68,7 @@ pub enum OpenError<E> {
 }
 
 /// A mid-handler `commit()` that could not flush the attempt's batch objects
-/// first. It wrote nothing.
+/// first. It wrote nothing, and the attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ApplyError {
     /// A guard of the batch is alive, so its object cannot flush. This is
@@ -125,8 +127,9 @@ pub enum PhaseFailure<F> {
         category: ErrorCategory,
     },
 
-    /// A guard of the batch was alive when the handler returned.
-    #[error("a guard of batch {batch} was still alive when the handler returned")]
+    /// A guard of the batch was alive at a mid-handler commit or when the
+    /// handler returned.
+    #[error("a guard of batch {batch} was alive at a commit or when the handler returned")]
     Lent {
         /// The batch type.
         batch: &'static str,
@@ -257,13 +260,13 @@ impl<F> ClassifyError for PhaseFailure<F> {
 
 impl<F> PhaseFailure<F> {
     /// The failure of a mid-handler commit, which names the failed batch. A
-    /// commit's stage votes `Ready`, so only a flush fails it.
-    pub(crate) fn applied(self) -> ApplyError {
+    /// commit's stage votes `Ready`, so only a flush or a live guard fails
+    /// it.
+    pub(crate) fn applied(&self) -> ApplyError {
         let category = self.classify_error();
         let batch = match self {
-            Self::Batch(BatchFailure { batch, .. })
-            | Self::Effect { batch, .. }
-            | Self::Lent { batch } => batch,
+            Self::Lent { batch } => return ApplyError::Busy { batch },
+            Self::Batch(BatchFailure { batch, .. }) | Self::Effect { batch, .. } => *batch,
             Self::StageRejected | Self::StageAbandoned => "keyed state",
         };
         ApplyError::Batch { batch, category }

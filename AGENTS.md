@@ -484,8 +484,8 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
-A mid-handler `commit()` holds the session gate, runs both batch phases on the objects used so far, flushes the held work, and then writes.
-A flush removes each record that the broker confirmed, so a later flush sends no record twice.
+A mid-handler `commit()` holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. Then the commit writes.
+A failed flush or a live guard fails the commit and the attempt. A commit moves the held work out, so no later flush sends or applies it again.
 Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.
 Read `StateLifecycle::seal`, `batch::run`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 

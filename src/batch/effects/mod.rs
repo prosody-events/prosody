@@ -13,6 +13,7 @@ use super::tables::effect;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
 use crate::timers::TimerChange;
+use crate::timers::datetime::CompactDateTime;
 use futures::future::{OptionFuture, join};
 use std::mem::take;
 
@@ -24,62 +25,66 @@ const TIMERS: &str = "prosody::timer";
 
 /// The held work of one attempt.
 ///
-/// A commit's flush removes the records that it sent. The timer change stays
-/// for the whole attempt, because `scheduled()` reads through it. A flush
-/// applies the change only when a call came after the last flush that
-/// applied it, because a repeat writes the same rows again.
+/// A mid-handler commit moves the work since the last commit out as one
+/// [`Owed`] value, which one flush takes by value. So no held call or record
+/// can flush twice, and a call during that flush joins the next value. The
+/// timer calls of the whole attempt also stay, because `scheduled()` reads
+/// through them. That read is exact while an [`Owed`] value flushes, because
+/// each held call sets whether its time is scheduled, and a clear sets every
+/// time.
 #[derive(Default)]
 pub(crate) struct Effects {
-    pub(crate) sends: Sends,
-    timers: TimerChange,
-    /// Whether the change holds a call that no successful flush applied.
-    fresh: bool,
+    owed: Owed,
+    seen: TimerChange,
+}
+
+/// The work that one flush owes: the records and the timer calls since the
+/// last commit. `timers` is `None` when no timer call came.
+///
+/// Do not put the work of a failed flush back: the attempt fails, and a
+/// retry holds the work again.
+#[derive(Default)]
+pub(crate) struct Owed {
+    sends: Sends,
+    timers: Option<TimerChange>,
 }
 
 impl Effects {
-    /// Whether the attempt holds work that no flush applied.
+    /// Holds `record` after the others.
+    pub(crate) fn push(&mut self, record: Record) {
+        self.owed.sends.push(record);
+    }
+
+    /// Holds a timer call: `call` applies it to every call of the attempt
+    /// and to the calls that the next flush owes. Each change keeps its own
+    /// entries. Most attempts hold one timer, so both stay inline.
+    pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
+        call(&mut self.seen);
+        call(self.owed.timers.get_or_insert_default());
+    }
+
+    /// Applies every held timer call of the attempt to `times`, a read of
+    /// the store.
+    pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
+        self.seen.read(times);
+    }
+
+    /// Whether no flush owes work.
     pub(crate) fn is_empty(&self) -> bool {
-        self.sends.is_empty() && !self.fresh
+        self.owed.sends.is_empty() && self.owed.timers.is_none()
     }
 
-    /// The held timer change.
-    pub(crate) fn timers(&self) -> &TimerChange {
-        &self.timers
+    /// Moves out the work since the last commit.
+    pub(crate) fn take_owed(&mut self) -> Owed {
+        take(&mut self.owed)
     }
+}
 
-    /// Adds a timer call to the change with `call`.
-    pub(crate) fn hold_timer<F: FnOnce(&mut TimerChange)>(&mut self, call: F) {
-        call(&mut self.timers);
-        self.fresh = true;
-    }
-
-    /// The work that a mid-handler commit flushes: the held records, and a
-    /// copy of the timer change when it is fresh.
-    pub(crate) fn committed(&mut self) -> Self {
-        let fresh = take(&mut self.fresh);
-        Self {
-            sends: take(&mut self.sends),
-            timers: if fresh {
-                self.timers.clone()
-            } else {
-                TimerChange::default()
-            },
-            fresh,
-        }
-    }
-
-    /// Puts back the work of a commit's flush that did not apply: the
-    /// records that it did not send, and the timer change when the flush
-    /// `failed`.
-    pub(crate) fn restore(&mut self, flushed: Self, failed: bool) {
-        self.sends.restore(flushed.sends);
-        self.fresh |= failed && flushed.fresh;
-    }
-
-    /// Flushes the held sends and timers concurrently. A part with no work
-    /// does not run. Returns the more severe failure.
+impl Owed {
+    /// Flushes the sends and the timer calls concurrently. A part with no
+    /// work does not run. Returns the more severe failure.
     pub(crate) async fn flush<C, O, F>(
-        &mut self,
+        self,
         context: &C,
         outbox: &O,
         signal: Signal<'_>,
@@ -88,13 +93,11 @@ impl Effects {
         C: EventContext,
         O: Outbox<C::Payload>,
     {
-        let Self {
-            sends,
-            timers,
-            fresh,
-        } = self;
+        let Self { sends, timers } = self;
         let sends = (!sends.is_empty()).then(|| effect(SENDS, signal, sends.flush(outbox, signal)));
-        let timers = (*fresh).then(|| effect(TIMERS, signal, context.apply_timers(timers)));
+        let timers = timers
+            .as_ref()
+            .map(|timers| effect(TIMERS, signal, context.apply_timers(timers)));
         let (sends, timers) = join(OptionFuture::from(sends), OptionFuture::from(timers)).await;
         sends
             .flatten()

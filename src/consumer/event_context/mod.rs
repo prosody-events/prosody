@@ -192,8 +192,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
-    /// Applies the held application timer calls of an attempt. Prosody builds
-    /// the change and calls this method at the end of the attempt. The default
+    /// Applies held application timer calls. Prosody builds the change and
+    /// calls this method at each mid-handler commit and at the end of the
+    /// attempt, with the calls that no earlier flush took. The default
     /// replays the change through the timer calls of this context. A context
     /// that wraps another forwards this method. The handler's own context
     /// holds `send` and `excise`, so a wrapper below it keeps their defaults.
@@ -208,12 +209,12 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         replay(self, change)
     }
 
-    /// Holds a record for `topic` and `key` until the end of the attempt. The
-    /// payload serializes now. When the producer keeps a duplicate cache,
-    /// Prosody drops a record whose event id the producer already sent, or
-    /// the attempt already holds, for the topic and key. The end of the
-    /// attempt sends the held records in call order, and a failed delivery
-    /// fails the attempt.
+    /// Holds a record for `topic` and `key` until the next mid-handler
+    /// commit or the end of the attempt. The payload serializes now. When the
+    /// producer keeps a duplicate cache, Prosody drops a record whose event
+    /// id the producer already sent, or the attempt already holds, for the
+    /// topic and key. The flush sends the held records in call order, and a
+    /// failed delivery fails the attempt.
     ///
     /// # Errors
     ///

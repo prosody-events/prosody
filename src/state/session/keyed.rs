@@ -373,21 +373,29 @@ where
     /// Returns [`StoreOutcome::Applied`] when buffered ops were written, or
     /// [`StoreOutcome::NoOp`] when nothing was buffered.
     ///
+    /// The attempt's batch work flushes first, under the same permit. So a
+    /// commit never makes keyed state durable ahead of the work that the
+    /// handler batched, and no keyed-state change can come between the flush
+    /// and the write.
+    ///
     /// `permit` is the admission witness: the whole sequence runs under the
-    /// caller's hold, so it never re-enters the non-reentrant gate. It is never
-    /// inspected. [`Self::rollback`] takes no witness, because it acquires the
-    /// gate itself.
+    /// caller's hold, so it never re-enters the non-reentrant gate.
+    /// [`Self::rollback`] takes no witness, because it acquires the gate
+    /// itself.
     ///
     /// # Errors
     ///
     /// Returns [`StateAccessError::Store`] when the underlying store fails (the
     /// buffer is left intact, so the ops still ride the normal commit path).
+    /// Returns `Terminated` or [`StateAccessError::Apply`] when the batch work
+    /// did not flush, and then writes nothing.
     pub(in crate::state) async fn commit(
         &self,
-        _permit: &OpPermit<'_>,
+        permit: &OpPermit<'_>,
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
+        self.inner.hold.holds(self.pinned).commit(permit).await?;
         let id = self.id_for(state_type, name);
         let dirty = self.inner.overlay.dirty();
         let ttl = self.inner.registry.ttl_for(state_type, name);

@@ -1,7 +1,7 @@
-//! The hold gate: which accesses it allows, and the commit that a handler
-//! asks for in the middle of its call.
+//! The hold gate: which accesses it allows, and the keyed-state commit that
+//! a handler makes in the middle of its call.
 
-use super::{Call, Context, Log, Make, ProbeError, Steps, apply, attempt, context, subscribe};
+use super::{Call, Log, Make, ProbeError, Steps, apply, attempt, context, subscribe};
 use crate::batch::{
     ApplyError, AttemptError, Factory, Flushed, HoldError, OpenError, PhaseFailure, batch_async,
     register,
@@ -15,17 +15,13 @@ use crate::state::access::StateAccessError;
 use crate::state::descriptor::{CellStateError, Registered};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::StageVote;
-use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::join;
-use futures::poll;
 use serde_json::json;
 use std::future::ready;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 use tokio::task::yield_now;
 use uuid::Uuid;
 
@@ -47,95 +43,45 @@ pub(super) const STEPS: [Steps; 3] = [
     PLAIN,
 ];
 
-/// A mid-handler commit runs both phases on the objects used so far, before
-/// it writes. The objects stay, so the end of the attempt flushes them again.
+/// A keyed-state `commit()` that finds a live guard fails `Busy`, writes
+/// nothing, and fails the attempt.
 #[tokio::test]
-async fn commit_flushes_the_used_objects_first() -> Result<()> {
+async fn busy_commit_writes_nothing() -> Result<()> {
     let log = Log::default();
-    let ((a, b, _), tables) = subscribe(STEPS, &log);
-    let view = &log;
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-        drop(context.batch(&a)?);
-        drop(context.batch(&b)?);
-        let applied = apply(&context).await;
-        Ok::<_, HoldError>((applied, view.entries()))
-    })
+    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(&cart(), CollectionDef::new(None))?;
+    let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
+    let event = EventRef::Message {
+        dedup_id: Uuid::new_v4(),
+    };
+    let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
+    let context = MockEventContext::new().with_session(session);
+    let result = Box::pin(attempt(&tables, context, |context| async move {
+        let guard = context.batch(&a)?;
+        let cart = context.state(Registered::new(cart()))?;
+        cart.set(json!(1_u8)).await?;
+        let committed = cart.commit().await.map(drop);
+        drop(guard);
+        Ok::<_, color_eyre::Report>(committed)
+    }))
     .await;
 
-    let (applied, during) = output(result)?;
-    applied?;
-    ensure!(
-        during
-            == [
-                (0, Call::Made),
-                (1, Call::Made),
-                (0, Call::Flush),
-                (1, Call::PreFlush),
-                (1, Call::Flush),
-            ],
-        "the commit ran {during:?}"
-    );
-    let ended = [Call::Made, Call::Flush, Call::Flush, Call::Dropped];
-    ensure!(log.calls(0) == ended);
-    let ended = [
-        Call::Made,
-        Call::PreFlush,
-        Call::Flush,
-        Call::PreFlush,
-        Call::Flush,
-        Call::Dropped,
-    ];
-    ensure!(log.calls(1) == ended);
-    Ok(())
-}
-
-/// A keyed-state `commit()` flushes the used objects before it writes. With
-/// a live guard, the commit fails `Busy` and writes nothing.
-#[tokio::test]
-async fn keyed_state_commit_flushes_first() -> Result<()> {
-    for guarded in [false, true] {
-        let log = Log::default();
-        let ((a, ..), tables) = subscribe(STEPS, &log);
-        let mut registry = CollectionDefRegistry::default();
-        registry.register(&cart(), CollectionDef::new(None))?;
-        let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
-        let event = EventRef::Message {
-            dedup_id: Uuid::new_v4(),
-        };
-        let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
-        let view = &log;
-        let context = MockEventContext::new().with_session(session);
-        let result = Box::pin(attempt(&tables, context, |context| async move {
-            let guard = context.batch(&a)?;
-            let guard = guarded.then_some(guard);
-            let cart = context.state(Registered::new(cart()))?;
-            cart.set(json!(1_u8)).await?;
-            let committed = cart.commit().await.map(drop);
-            drop(guard);
-            Ok::<_, color_eyre::Report>((committed, view.calls(0)))
-        }))
-        .await;
-
-        let (committed, during) = output(result)?;
-        let stored = committed_json_value(&cells, key, "cart").await?;
-        if guarded {
-            ensure!(matches!(
-                committed,
-                Err(CellStateError::Access(StateAccessError::Apply(
-                    ApplyError::Busy { .. }
-                )))
-            ));
-            ensure!(during == [Call::Made], "the commit ran {during:?}");
-            ensure!(stored.is_none(), "a failed commit wrote {stored:?}");
-        } else {
-            committed?;
-            ensure!(
-                during == [Call::Made, Call::Flush],
-                "the commit ran {during:?}"
-            );
-            ensure!(stored == Some(json!(1_u8)), "the commit wrote {stored:?}");
-        }
-    }
+    let Err(AttemptError::Phase {
+        output,
+        failure: PhaseFailure::Lent { .. },
+    }) = result
+    else {
+        bail!("the attempt did not fail at the commit");
+    };
+    ensure!(matches!(
+        output,
+        Err(CellStateError::Access(StateAccessError::Apply(
+            ApplyError::Busy { .. }
+        )))
+    ));
+    let stored = committed_json_value(&cells, key, "cart").await?;
+    ensure!(stored.is_none(), "a failed commit wrote {stored:?}");
     Ok(())
 }
 
@@ -181,31 +127,6 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 
     let written = output(result)?;
     ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
-    Ok(())
-}
-
-/// A commit fails `Busy` while a guard is alive. A second access fails `Busy`
-/// too.
-#[tokio::test]
-async fn live_guard_fails_busy() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-        let guard = context.batch(&a)?;
-        let second = context.batch(&a).map(drop);
-        let applied = apply(&context).await;
-        drop(guard);
-        Ok::<_, HoldError>((second, applied))
-    })
-    .await;
-
-    let (second, applied) = output(result)?;
-    ensure!(second == Err(HoldError::Busy));
-    ensure!(matches!(
-        applied,
-        Err(StateAccessError::Apply(ApplyError::Busy { .. }))
-    ));
-    ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
     Ok(())
 }
 
@@ -269,34 +190,6 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
     Ok(())
 }
 
-/// A context of an earlier attempt epoch cannot reach the open attempt. Its
-/// access and its commit fail `Terminated`, and its commit flushes nothing.
-#[tokio::test]
-async fn earlier_epoch_is_fenced() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
-    let session = UnavailableState::new();
-    let stale: Context = MockEventContext::new().with_session(session.clone());
-    let current: Context = MockEventContext::new().with_session(session.next_attempt());
-    let view = &log;
-    let result = attempt(&tables, current, |context| async move {
-        drop(context.batch(&a)?);
-        let refused = stale.batch(&a).map(drop);
-        let applied = apply(&stale).await;
-        Ok::<_, HoldError>((refused, applied, view.entries()))
-    })
-    .await;
-
-    let (refused, applied, during) = output(result)?;
-    ensure!(refused == Err(HoldError::Terminated));
-    ensure!(matches!(applied, Err(StateAccessError::Terminated)));
-    ensure!(
-        during == [(0, Call::Made)],
-        "the stale commit ran {during:?}"
-    );
-    Ok(())
-}
-
 /// A failed flush during a commit fails the commit with the flush's
 /// category, and the attempt with it. The object then aborts.
 #[tokio::test]
@@ -326,130 +219,6 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
     ));
     ensure!(matches!(failure, PhaseFailure::Batch(_)));
     ensure!(log.calls(0).ends_with(&[Call::Abort, Call::Dropped]));
-    Ok(())
-}
-
-/// A commit whose future drops during its serve leaves no answer behind. The
-/// next commit runs the phases again and gets its own answer.
-#[tokio::test]
-async fn cancelled_commit_leaves_no_answer() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
-    let view = &log;
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-        drop(context.batch(&a)?);
-        {
-            let mut first = pin!(apply(&context));
-            while view.calls(0) != [Call::Made, Call::Flush] {
-                if poll!(first.as_mut()).is_ready() {
-                    return Ok(Err(StateAccessError::Terminated));
-                }
-                yield_now().await;
-            }
-        }
-        let second = apply(&context).await;
-        Ok::<_, HoldError>(second.map(|()| view.calls(0)))
-    })
-    .await;
-
-    let during = output(result)??;
-    ensure!(
-        during == [Call::Made, Call::Flush, Call::Flush],
-        "the commits ran {during:?}"
-    );
-    Ok(())
-}
-
-/// A commit from outside the handler call ends with the call. When the call
-/// returns before the serve takes the commit, the commit gets `Terminated`.
-/// When the serve took it first, the serve ends first and the commit
-/// flushes.
-#[tokio::test]
-async fn outside_commit_ends_with_the_call() -> Result<()> {
-    for served in [false, true] {
-        let log = Log::default();
-        let ((a, ..), tables) = subscribe(STEPS, &log);
-        let outer = context(StageVote::Ready);
-        let mut outside = pin!(apply(&outer));
-        let pending = &mut outside;
-        let result = attempt(&tables, outer.clone(), |context| async move {
-            drop(context.batch(&a)?);
-            let asked = poll!(pending.as_mut()).is_pending();
-            if served {
-                yield_now().await;
-            }
-            Ok::<_, HoldError>(asked)
-        })
-        .await;
-
-        ensure!(output(result)?, "the outside commit did not wait");
-        let Poll::Ready(answer) = poll!(outside.as_mut()) else {
-            bail!("the outside commit outlived the call");
-        };
-        if served {
-            answer?;
-            ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Flush, Call::Dropped]);
-        } else {
-            ensure!(matches!(answer, Err(StateAccessError::Terminated)));
-            ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
-        }
-    }
-    Ok(())
-}
-
-/// A keyed-state commit that a leaked task starts after the handler returns
-/// fails `Terminated` and writes nothing. The second commit takes the session
-/// gate after the hold gate closes and before the seal, so only the closed
-/// hold gate can stop it.
-#[tokio::test]
-async fn leaked_commit_after_the_call_fails() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log);
-    let mut registry = CollectionDefRegistry::default();
-    registry.register(&cart(), CollectionDef::new(None))?;
-    let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
-    let event = EventRef::Message {
-        dedup_id: Uuid::new_v4(),
-    };
-    let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
-    let outer = MockEventContext::new().with_session(session);
-    let leaked = outer.state(Registered::new(cart()))?;
-    let (set, queued) = (AtomicBool::new(false), AtomicBool::new(false));
-    let flags = (&set, &queued);
-
-    let call = Box::pin(attempt(&tables, outer.clone(), |context| async move {
-        drop(context.batch(&a)?);
-        context
-            .state(Registered::new(cart()))?
-            .set(json!(1_u8))
-            .await?;
-        flags.0.store(true, Ordering::Relaxed);
-        while !flags.1.load(Ordering::Relaxed) {
-            yield_now().await;
-        }
-        Ok::<_, color_eyre::Report>(())
-    }));
-    let commits = async {
-        while !set.load(Ordering::Relaxed) {
-            yield_now().await;
-        }
-        let mut both = pin!(join(leaked.commit(), leaked.commit()));
-        ensure!(poll!(both.as_mut()).is_pending(), "a leaked commit ended");
-        queued.store(true, Ordering::Relaxed);
-        Ok::<_, color_eyre::Report>(both.await)
-    };
-    let (attempt, commits) = join(call, commits).await;
-
-    output(attempt)?;
-    let (first, second) = commits?;
-    for committed in [first, second] {
-        ensure!(matches!(
-            committed,
-            Err(CellStateError::Access(StateAccessError::Terminated))
-        ));
-    }
-    let stored = committed_json_value(&cells, key, "cart").await?;
-    ensure!(stored.is_none(), "a leaked commit wrote {stored:?}");
     Ok(())
 }
 

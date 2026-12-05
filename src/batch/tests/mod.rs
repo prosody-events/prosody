@@ -253,13 +253,11 @@ where
     run(tables, outbox, Duration::ZERO, context, call).await
 }
 
-/// The first step of a mid-handler commit.
+/// The first step of a mid-handler commit, under the session gate.
 async fn apply<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
-    context
-        .state(Registered::new(LifecycleAccess))?
-        .holds()
-        .apply()
-        .await
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let permit = session.gate().read().await;
+    session.holds().commit(&permit).await
 }
 
 /// A context whose seals vote `vote`.

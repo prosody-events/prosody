@@ -74,7 +74,7 @@ pub enum StateAccessError {
     },
 
     /// A mid-handler `commit()` could not flush the attempt's batch objects
-    /// first, so it wrote nothing.
+    /// first, so it wrote nothing. The attempt fails too.
     #[error(transparent)]
     Apply(#[from] ApplyError),
 }
