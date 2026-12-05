@@ -477,6 +477,7 @@ fn prop_marker_slice_decodes_by_coordinate() {
                 Some(i16::from(Encoding::Raw)),
                 Some(if legacy { 1_i32 } else { 2_i32 }),
                 Some(raw_event()),
+                None,
             ),
             legacy_ttl,
         )?;
@@ -487,7 +488,14 @@ fn prop_marker_slice_decodes_by_coordinate() {
         assert!(
             decode_marker_row(
                 &mut state,
-                (&[1], None, Some(-1), Some(metadata), Some(raw_event())),
+                (
+                    &[1],
+                    None,
+                    Some(-1),
+                    Some(metadata),
+                    Some(raw_event()),
+                    None
+                ),
                 None,
             )
             .is_err()
@@ -500,6 +508,7 @@ fn prop_marker_slice_decodes_by_coordinate() {
                 Some(i16::from(Encoding::Raw)),
                 Some(2_i32),
                 Some(raw_event()),
+                None,
             ),
             None,
         )?;
@@ -512,7 +521,7 @@ fn prop_marker_slice_decodes_by_coordinate() {
         Ok(matches!(
             decode_marker_row(
                 &mut state,
-                (&invalid, None, None, None, Some(raw_event())),
+                (&invalid, None, None, None, Some(raw_event()), None),
                 None
             ),
             Err(CassandraCellStoreError::CorruptCell(

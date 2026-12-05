@@ -14,7 +14,7 @@ use super::super::cell::{Committed, ProvisionalCell, ProvisionalWrite};
 use super::super::cell_key::{CellKey, Coordinate, Direction, Scan, Section};
 use super::super::dirty::DirtyStore;
 use super::super::identity::{CollectionId, CollectionRef};
-use super::super::marker::{EventMarker, SectionClear};
+use super::super::marker::{EventMarker, RunList, SectionClear};
 use super::super::memory::MemoryCells;
 use super::super::overlay::Overlay;
 use super::super::resolve::{EvidenceLookup, resolve_event_marker};

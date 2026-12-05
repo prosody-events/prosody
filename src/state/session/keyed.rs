@@ -128,9 +128,8 @@ where
     }
 
     /// Bumps the live attempt epoch to the next value. The **only** epoch
-    /// writer, with exactly one call site: inside
-    /// [`StateLifecycle::reset`], under the
-    /// held gate permit. Lock ordering is always gate → epoch (the gate is an
+    /// writer, with two call sites: [`StateLifecycle::reset`] and
+    /// [`StateLifecycle::next_call`], each under the held gate permit. Lock ordering is always gate → epoch (the gate is an
     /// async tokio mutex, this is a `parking_lot` leaf), so there is no
     /// sync lock-order cycle; the write guard is dropped before returning and
     /// never crosses an `.await`.
@@ -427,7 +426,7 @@ where
     ///
     /// Returns [`StoreOutcome::Applied`] when buffered ops were discarded, or
     /// [`StoreOutcome::NoOp`] on an empty, closed, stale-pinned, or terminated
-    /// session.
+    /// session, or in a run.
     pub(in crate::state) async fn rollback(
         &self,
         state_type: StateType,
@@ -442,6 +441,11 @@ where
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.
         if self.check_write_admission(&permit).is_err() {
+            return StoreOutcome::NoOp;
+        }
+        // The run's buffer holds the writes of earlier messages, so the run
+        // refuses the rollback and splits.
+        if self.inner.hold.run().refuse_in_run() {
             return StoreOutcome::NoOp;
         }
         let id = self.id_for(state_type, name);

@@ -5,6 +5,7 @@ use crate::batch::tests::commit;
 use crate::batch::{Layout, Tables, batch, batch_async, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::state::marker::RunList;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::join3;
 use serde_json::Value;
@@ -57,13 +58,21 @@ async fn left_member(fails: Step) -> Result<()> {
     let attempt = |id| {
         let (handle, tables) = (&handle, &tables);
         let context = MockEventContext::<Value>::new();
-        run(tables, &(), Duration::ZERO, true, context, move |holding| {
-            HANDLER.scope((), async move {
-                let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
-                object.hold(id, false);
-                Ok::<_, ProbeError>(())
-            })
-        })
+        run(
+            tables,
+            &(),
+            Duration::ZERO,
+            true,
+            context,
+            RunList::default(),
+            move |holding| {
+                HANDLER.scope((), async move {
+                    let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
+                    object.hold(id, false);
+                    Ok::<_, ProbeError>(())
+                })
+            },
+        )
     };
     let left = async {
         select! {
@@ -114,6 +123,7 @@ async fn commit_never_joins_a_lane() -> Result<()> {
         Duration::ZERO,
         true,
         context,
+        RunList::default(),
         |holding| async move {
             holding
                 .batch(&handle)

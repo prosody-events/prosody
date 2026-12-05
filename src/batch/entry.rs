@@ -206,6 +206,11 @@ impl<B: Batch> Entry<B> {
         }
     }
 
+    /// Whether the slot's object asks to flush now.
+    pub(super) fn should_flush(&self) -> bool {
+        self.slot.as_ref().is_some_and(B::should_flush)
+    }
+
     pub(super) fn object(mut self) -> Option<B> {
         self.slot.take()
     }

@@ -13,6 +13,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::state::descriptor::Registered;
+use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use futures::future::OptionFuture;
@@ -24,16 +25,16 @@ use tokio::select;
 /// The lease of one attempt on its hold gate and its row. On every exit of
 /// the attempt, also a dropped future or a panic, its drop closes the hold
 /// gate, empties each used slot, and returns the row.
-struct Lease<'a, T: Tables> {
-    gate: &'a HoldGate,
-    tables: &'a T,
-    armed: Option<Armed>,
+pub(super) struct Lease<'a, T: Tables> {
+    pub(super) gate: &'a HoldGate,
+    pub(super) tables: &'a T,
+    pub(super) armed: Option<Armed>,
 }
 
 impl<T: Tables> Lease<'_, T> {
     /// Closes the hold gate, locks the used slots for the phases, and takes
     /// the work that no serve moved out.
-    fn close(&mut self) -> (T::Held, Option<&'static str>, Owed) {
+    pub(super) fn close(&mut self) -> (T::Held, Option<&'static str>, Owed) {
         let Some((armed, owed)) = self.gate.close() else {
             return Default::default();
         };
@@ -84,13 +85,16 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
 /// `floor` of time outside lane waits, and their signal never fires before
-/// the attempt's cancel. `join` is whether its objects may join lanes.
+/// the attempt's cancel. `join` is whether its objects may join lanes, and
+/// `list` holds the dedup ids of a run's later messages, which the stage
+/// records.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     floor: Duration,
     join: bool,
     context: C,
+    list: RunList,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -110,8 +114,11 @@ where
             .map_err(AttemptError::Handler);
     };
     let holds = session.holds();
-    let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
-    holds.arm(claim.await);
+    // A run's end finds the gate that its first call armed still open.
+    if !holds.is_open() {
+        let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
+        holds.arm(claim.await);
+    }
     let mut lease = Lease {
         gate: holds.gate(),
         tables,
@@ -133,7 +140,7 @@ where
     }
 
     let share = lease.gate.share(join);
-    let stage = || end_attempt(&context);
+    let stage = || end_attempt(&context, list);
     match apply::<T, _, _, _, _>(&mut held, owed, share, &context, outbox, floor, stage).await {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {

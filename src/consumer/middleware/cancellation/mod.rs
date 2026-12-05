@@ -53,13 +53,16 @@ use tracing::debug;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
+use crate::consumer::middleware::run::RunCall;
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
+use crate::state::marker::RunList;
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
+use std::future::Future;
 
 /// Middleware that checks cancellation state before invoking the handler.
 #[derive(Clone, Copy, Debug, Default)]
@@ -113,15 +116,17 @@ where
         }
         H::call(&self.handler, context.clone(), message, demand_type)
             .await
-            .map_err(|error| {
-                if context.is_shutdown()
-                    && matches!(error.classify_error(), ErrorCategory::Transient)
-                {
-                    CancellationError::ShutdownAfterInner(error)
-                } else {
-                    CancellationError::Handler(error)
-                }
-            })
+            .map_err(|error| wrap(&context, error))
+    }
+}
+
+/// Wraps an inner error. A transient failure during shutdown becomes
+/// [`CancellationError::ShutdownAfterInner`].
+fn wrap<C: EventContext, E: ClassifyError>(context: &C, error: E) -> CancellationError<E> {
+    if context.is_shutdown() && matches!(error.classify_error(), ErrorCategory::Transient) {
+        CancellationError::ShutdownAfterInner(error)
+    } else {
+        CancellationError::Handler(error)
     }
 }
 
@@ -209,15 +214,7 @@ where
         self.handler
             .on_timer(context.clone(), timer, demand_type)
             .await
-            .map_err(|error| {
-                if context.is_shutdown()
-                    && matches!(error.classify_error(), ErrorCategory::Transient)
-                {
-                    CancellationError::ShutdownAfterInner(error)
-                } else {
-                    CancellationError::Handler(error)
-                }
-            })
+            .map_err(|error| wrap(&context, error))
     }
 
     /// Forwards `after_commit` to the inner if the inner ran; suppresses if
@@ -259,6 +256,51 @@ where
     async fn shutdown(self) {
         debug!("shutting down cancellation handler");
         self.handler.shutdown().await;
+    }
+}
+
+/// A run checks the cancel flags before each call, as a single event does.
+impl<T> RunCall for CancellationHandler<T>
+where
+    T: RunCall,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnCall, _>(context, message, DemandType::Normal)
+            .await
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        messages: &[ConsumerMessage<Self::Payload>],
+        list: RunList,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler
+            .end(context.clone(), messages, list, first)
+            .await
+            .map_err(|error| wrap(&context, error))
+    }
+
+    fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        self.handler.clear(context);
     }
 }
 

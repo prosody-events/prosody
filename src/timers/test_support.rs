@@ -180,6 +180,7 @@ pub(crate) async fn setup_timer_manager_with_store<T: TriggerStore>(
         store,
         telemetry: telemetry.partition_sender(Topic::from("test"), 0),
         source: Arc::from(""),
+        layout: SegmentVersion::V4,
     };
 
     let (stream, manager) = TimerManager::new(

@@ -63,6 +63,10 @@ fn checksums_match_baseline() -> Result<()> {
             "20260801_create_peer_directory.cql",
             "d901330b8cca92e0d386a7c809d3c87cc594313d0fca939a225ffcefbb9d95c4",
         ),
+        (
+            "20261205_add_keyed_state_run_dedup.cql",
+            "9de165a42ad9a0e1b1dedaf92616436eaea43f72f8d63d9208a225caf370ff85",
+        ),
     ]
     .into();
 

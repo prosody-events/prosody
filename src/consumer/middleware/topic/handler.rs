@@ -4,6 +4,7 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
+use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -263,6 +264,27 @@ where
         // No failure topic-specific state to clean up (producer is shared)
         // Cascade shutdown to the inner handler
         self.handler.shutdown().await;
+    }
+}
+
+/// A run passes through. A failed call splits the run, so a call error in a
+/// run never routes a message. Each message routes alone.
+impl<T, Enc> RunHandler for FailureTopicHandler<T, Enc>
+where
+    T: RunHandler,
+    Enc: Codec<Payload = T::Payload>,
+    T::Payload: Clone + EventIdentity,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: &RunMessages<Self::Payload>,
+    ) -> Ran<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let ran = self.handler.on_run(context, run).await;
+        ran.map(FailureTopicOutput::Inner, FailureTopicError::Handler)
     }
 }
 

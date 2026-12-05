@@ -11,14 +11,13 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio::time::sleep;
-use tracing::debug;
 
-use super::dispatch::{Services, build_message_stream, process_event};
+use super::dispatch::{Services, build_message_stream};
+use super::strategy::Strategy;
 use super::{PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, metrics};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
 use crate::consumer::middleware::deduplication::DedupIdentity;
-use crate::consumer::partition::keyed::KeyManager;
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
@@ -67,13 +66,14 @@ where
 
 /// Store-agnostic fields extracted from [`PartitionConfiguration`] for
 /// [`run_partition`].
-struct PartitionParams {
+struct PartitionParams<D> {
     group_id: Arc<str>,
     version: Arc<str>,
     allowed_events: Option<AhoCorasick>,
     timer_semaphores: Arc<TimerSemaphores>,
     telemetry_sender: TelemetrySender,
     timer_spans: SpanRelation,
+    strategy: D,
 }
 
 /// Extracts the store from the provider `S` and the state manager from the
@@ -84,14 +84,15 @@ struct PartitionParams {
 ///
 /// Shuts the handler down when the partition ends, also when a revoke ends
 /// it during startup.
-pub(super) async fn handle_messages<T, S, SP, P, Q>(
-    config: PartitionConfiguration<S, SP, P>,
+pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
+    config: PartitionConfiguration<S, SP, P, D>,
     partition_info: PartitionInfo,
     handler: T,
     context: PartitionContext<Q>,
 ) where
-    Q: Stream<Item = ConsumerRecord<P>>,
-    T: EventHandler<Payload = P>,
+    Q: Stream<Item = ConsumerRecord<P>> + Send,
+    T: EventHandler<Payload = P> + Sync,
+    D: Strategy<T>,
     S: TriggerStoreProvider,
     SP: PartitionStateProvider<S::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -108,6 +109,7 @@ pub(super) async fn handle_messages<T, S, SP, P, Q>(
         timer_semaphores,
         telemetry_sender,
         timer_spans,
+        strategy,
         ..
     } = config;
 
@@ -142,6 +144,7 @@ pub(super) async fn handle_messages<T, S, SP, P, Q>(
             timer_semaphores,
             telemetry_sender,
             timer_spans,
+            strategy,
         };
         run_partition(
             trigger_store,
@@ -159,16 +162,17 @@ pub(super) async fn handle_messages<T, S, SP, P, Q>(
 
 /// Core partition loop, generic over `S: TriggerStore`, the keyed-state
 /// manager `M`, and `P` (payload type).
-async fn run_partition<T, S, M, P, Q>(
+async fn run_partition<T, D, S, M, P, Q>(
     trigger_store: S,
     state_manager: M,
     partition_info: PartitionInfo,
     handler: &T,
     context: PartitionContext<Q>,
-    params: PartitionParams,
+    params: PartitionParams<D>,
 ) where
-    Q: Stream<Item = ConsumerRecord<P>>,
-    T: EventHandler<Payload = P>,
+    Q: Stream<Item = ConsumerRecord<P>> + Send,
+    T: EventHandler<Payload = P> + Sync,
+    D: Strategy<T>,
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventType + EventIdentity,
@@ -180,6 +184,7 @@ async fn run_partition<T, S, M, P, Q>(
         timer_semaphores,
         telemetry_sender,
         timer_spans,
+        strategy,
     } = params;
     let PartitionContext {
         offsets,
@@ -208,6 +213,7 @@ async fn run_partition<T, S, M, P, Q>(
                 telemetry: telemetry_sender
                     .partition_sender(partition_info.topic, partition_info.partition),
                 source: group_id.clone(),
+                layout: Strategy::<T>::layout(strategy),
             };
             TimerManager::new(
                 config,
@@ -248,16 +254,14 @@ async fn run_partition<T, S, M, P, Q>(
         topic: partition_info.topic.as_ref(),
         partition: partition_info.partition,
     };
-    let process = |event: UncommittedEvent<S, P>, arrival| async move {
-        debug!(?event, "calling handler");
-        process_event(event, arrival, handler, services, identity, timer_spans).await;
-    };
-
-    KeyManager::<UncommittedEvent<S, P>, _, _>::new(process)
-        .process_messages(
+    strategy
+        .process(
+            handler,
+            services,
+            identity,
+            timer_spans,
             select(message_events, timer_events),
             heartbeats.register("event processor"),
-            shutdown_rx.clone(),
         )
         .await;
 }

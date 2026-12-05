@@ -77,6 +77,12 @@ pub enum StateAccessError {
     /// first. See [`ApplyError`].
     #[error(transparent)]
     Apply(#[from] ApplyError),
+
+    /// A mid-handler `commit()` while the key processes a run of messages.
+    /// The run's buffer holds the writes of earlier messages, so the run
+    /// processes each message again, alone, where `commit()` works.
+    #[error("commit() is not available while the key processes a run of messages")]
+    CommitInRun,
 }
 
 impl StateAccessError {
@@ -129,7 +135,7 @@ impl ClassifyError for StateAccessError {
             | Self::SessionClosed => ErrorCategory::Permanent,
             // Aligned with the cancellation middleware: a terminated
             // context is a transient condition (retry decides).
-            Self::Terminated => ErrorCategory::Transient,
+            Self::Terminated | Self::CommitInRun => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
             Self::Apply(error) => error.classify_error(),
         }

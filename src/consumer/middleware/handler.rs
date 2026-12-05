@@ -4,6 +4,7 @@ use std::future::Future;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::run::RunCall;
 use crate::error::ClassifyError;
 use crate::timers::Trigger;
 
@@ -440,5 +441,27 @@ where
         C: EventContext<Payload = H::Payload>,
     {
         handler.on_excise(context, message, demand_type)
+    }
+}
+
+/// Selects [`RunCall::call`]: one call of a run, below the dedup filter.
+pub(crate) struct OnCall;
+
+impl<H> HandlerMethod<H> for OnCall
+where
+    H: RunCall,
+{
+    type MessagePayload = H::Payload;
+
+    fn call<C>(
+        handler: &H,
+        context: C,
+        message: ConsumerMessage<Self::MessagePayload>,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<H::Output, H::Error>> + Send
+    where
+        C: EventContext<Payload = H::Payload>,
+    {
+        handler.call(context, message)
     }
 }

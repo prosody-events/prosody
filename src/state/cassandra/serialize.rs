@@ -13,16 +13,18 @@
 //! `DeserializeValue` impl would raise a `Terminal` driver error instead, and
 //! that error stops the partition.
 //!
-//! [`PartitionCount`] and [`Coordinate`] are not discriminators, but they bind
-//! the same way. A partition count binds as an `int`, and reads validate the
-//! raw `i32` through `PartitionCount::try_from`. A coordinate binds as its
-//! `blob`, alone or inside an `IN` list, and reads rebuild it from the raw
-//! `Vec<u8>`.
+//! [`PartitionCount`], [`Coordinate`], and [`RunList`] are not discriminators,
+//! but they bind the same way. A partition count binds as an `int`, and reads
+//! validate the raw `i32` through `PartitionCount::try_from`. A coordinate
+//! binds as its `blob`, alone or inside an `IN` list, and reads rebuild it
+//! from the raw `Vec<u8>`. A run list binds as its `blob`, and the marker
+//! decoder validates the raw bytes through `RunList::try_from`.
 
 use crate::state::StateType;
 use crate::state::cassandra::cell::CellKind;
 use crate::state::cassandra::cell::Encoding;
 use crate::state::cell_key::Coordinate;
+use crate::state::marker::RunList;
 use crate::state_reader::PartitionCount;
 use scylla::_macro_internal::{CellWriter, ColumnType, WrittenCellProof};
 use scylla::serialize::SerializationError;
@@ -59,6 +61,16 @@ impl SerializeValue for Encoding {
 }
 
 impl SerializeValue for Coordinate {
+    fn serialize<'b>(
+        &self,
+        typ: &ColumnType,
+        writer: CellWriter<'b>,
+    ) -> Result<WrittenCellProof<'b>, SerializationError> {
+        self.as_bytes().serialize(typ, writer)
+    }
+}
+
+impl SerializeValue for RunList {
     fn serialize<'b>(
         &self,
         typ: &ColumnType,

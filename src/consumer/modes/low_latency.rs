@@ -15,6 +15,7 @@ use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::topic::FailureTopicMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
+use crate::consumer::partition::keyed::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -185,6 +186,7 @@ where
         let providers = PartitionProviders {
             triggers: components.trigger,
             state: components.state,
+            strategy: Runs::new(setup.common.scheduler.max_run_length),
         };
         let services = StartupServices {
             version: keyed_state.version.clone(),
@@ -193,7 +195,7 @@ where
             managers: Arc::clone(&managers),
             owned: keyed_state.owned.clone(),
         };
-        initialize_consumer::<_, _, _, C, _>(
+        initialize_consumer::<_, _, _, C, _, _>(
             setup.consumer,
             provider,
             providers,

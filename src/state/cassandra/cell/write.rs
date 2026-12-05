@@ -30,7 +30,8 @@ pub(super) async fn write_provisional(
     // The marker unit joins every chunk; each cell unit is one row. `units`
     // stays a `Vec` (not a `CellBuffer`) — see the `run_batches` ruling.
     let marker = BatchUnit::new(
-        marker_blob.payload.as_ref().len() as u64 + PER_STATEMENT_OVERHEAD,
+        (marker_blob.payload.as_ref().len() + marker.run().as_bytes().len()) as u64
+            + PER_STATEMENT_OVERHEAD,
         smallvec![CellBatchRow {
             statement: &store.queries.cells.marker_write,
             row: RowShape::MarkerWrite(MarkerWriteRow {
@@ -38,6 +39,7 @@ pub(super) async fn write_provisional(
                 payload: marker_blob.payload.as_ref(),
                 encoding: marker_blob.payload.encoding(),
                 event: marker_blob.event,
+                run: marker.run(),
                 addr: CellAddr::marker(pk, MarkerRow::Staged),
             }),
         }],

@@ -36,6 +36,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::consumer::decode::ResultRequestReader;
+use crate::consumer::partition::Strategy;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
 use crate::consumer::source::Reader;
 use crate::consumer::statistics::KafkaMetrics;
@@ -70,12 +71,15 @@ pub(super) struct ContextHandles {
 /// The per-partition factories the context threads into each
 /// [`PartitionConfiguration`]: trigger stores for the timer system and
 /// keyed-state managers for the state system.
-pub(super) struct PartitionProviders<P, SP> {
+pub(super) struct PartitionProviders<P, SP, D> {
     /// Factory for per-partition trigger stores.
     pub(super) triggers: P,
 
     /// Factory for per-partition keyed-state managers.
     pub(super) state: SP,
+
+    /// How each partition forms its units of work.
+    pub(super) strategy: D,
 }
 
 /// Builds the partition manager of each newly assigned partition.
@@ -94,21 +98,22 @@ pub(super) trait MakeManager: Send + Sync + 'static {
 
 /// The [`MakeManager`] of a running consumer. It holds the provider types, so
 /// they never surface on the [`Context`].
-struct ManagerFactory<T, S, SP, C: Codec, R> {
+struct ManagerFactory<T, S, SP, C: Codec, R, D> {
     /// Builds the handler of each partition.
     handler_provider: T,
 
     /// The configuration every partition manager starts from.
-    config: PartitionConfiguration<S, SP, C::Payload>,
+    config: PartitionConfiguration<S, SP, C::Payload, D>,
 
     /// Reads each partition queue into the record stream of its manager.
     reader: Reader<C, R>,
 }
 
-impl<T, S, SP, C, R> MakeManager for ManagerFactory<T, S, SP, C, R>
+impl<T, S, SP, C, R, D> MakeManager for ManagerFactory<T, S, SP, C, R, D>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     S: TriggerStoreProvider,
     SP: PartitionStateProvider<S::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -194,18 +199,19 @@ pub(super) struct Context<F: MakeManager> {
 /// [`ContextError`] when the configured `allowed_events` prefixes cannot be
 /// compiled into a filter automaton, or `slab_size` is outside
 /// [`CompactDuration`]'s range.
-pub(super) fn new_context<T, P, SP, C, R>(
+pub(super) fn new_context<T, P, SP, C, R, D>(
     config: &ConsumerConfiguration,
     handler_provider: T,
-    providers: PartitionProviders<P, SP>,
+    providers: PartitionProviders<P, SP, D>,
     reader: Reader<C, R>,
     watermark_version: Arc<WatermarkVersion>,
     shared: ContextHandles,
     version: Arc<str>,
-) -> Result<Context<impl MakeManager + use<T, P, SP, C, R>>, ContextError>
+) -> Result<Context<impl MakeManager + use<T, P, SP, C, R, D>>, ContextError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     P: TriggerStoreProvider,
     SP: PartitionStateProvider<P::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -249,6 +255,7 @@ where
         timer_semaphores,
         telemetry_sender: shared.telemetry.clone(),
         timer_spans: config.timer_spans,
+        strategy: providers.strategy,
         _payload: PhantomData,
     };
 

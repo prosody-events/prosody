@@ -504,6 +504,14 @@ Promote repeats every failure until it succeeds or shutdown stops it.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 
+**Runs.** A key with a backlog can process up to `max_run_length` queued messages as one run.
+A run is one attempt with one session, one stage, and one settle.
+Each message of the run gets its own handler call, and each call reads what the earlier calls wrote.
+The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup`, and admission records each id.
+A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
+A failed call, a permanent stage rejection in a run of two or more, and a refused mid-handler `commit()` split the run, and each message then processes again, alone.
+`max_run_length` 1 dispatches every message alone. In pipeline mode, runs need monopolization detection off.
+
 **No WAL.** Durable state consists of provisional cells and collection commit evidence.
 The shared in-memory `DirtyStore` is never a recovery source. Fjall holds the committed-value cache and admission checks.
 Store operations retry transient and terminal failures.

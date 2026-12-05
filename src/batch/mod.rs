@@ -80,6 +80,7 @@ use tokio::sync::OwnedMappedMutexGuard;
 use crate::error::ClassifyError;
 
 mod attempt;
+mod calls;
 mod context;
 mod effects;
 mod entry;
@@ -95,6 +96,7 @@ mod tables;
 mod tests;
 
 pub(crate) use attempt::{run, shares};
+pub(crate) use calls::{abort, call, clear};
 pub(crate) use context::Holding;
 pub(crate) use effects::{Enqueue, Outbox, Record};
 use entry::Entry;
@@ -104,7 +106,7 @@ pub use error::{
 };
 #[cfg(test)]
 pub(crate) use hold::in_lane;
-pub(crate) use hold::{HoldGate, Holds, budget, lane_time};
+pub(crate) use hold::{HoldGate, Holds, RunGate, budget, lane_time, with_gate};
 pub(crate) use lane::Lanes;
 pub use set::DefinitionSet;
 pub(crate) use set::{Layout, register};

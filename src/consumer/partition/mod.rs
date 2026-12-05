@@ -33,6 +33,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
+pub(crate) use strategy::Strategy;
 use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -40,10 +41,12 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, instrument};
 
 pub(crate) mod dispatch;
-mod keyed;
+pub(crate) mod keyed;
 mod metrics;
 pub mod offsets;
+mod run;
 mod runtime;
+mod strategy;
 mod util;
 
 #[cfg(test)]
@@ -115,9 +118,9 @@ struct PartitionContext<Q> {
 /// `S` is a [`TriggerStoreProvider`] that creates per-partition stores.
 /// `SP` is a [`PartitionStateProvider`] that acquires per-partition
 /// keyed-state managers. `P` is the payload type carried by consumed
-/// messages.
+/// messages. `D` is the [`Strategy`] that forms units of work.
 #[derive(Clone, Debug)]
-pub struct PartitionConfiguration<S, SP, P> {
+pub struct PartitionConfiguration<S, SP, P, D> {
     /// Consumer group identifier
     pub group_id: Arc<str>,
 
@@ -160,6 +163,9 @@ pub struct PartitionConfiguration<S, SP, P> {
 
     /// How timer dispatch spans relate to the propagated `OTel` context.
     pub timer_spans: SpanRelation,
+
+    /// How the partition forms its units of work: one message, or runs.
+    pub(crate) strategy: D,
 
     /// Phantom marker for the payload type, used to keep `P` consistent
     /// between [`PartitionConfiguration`] and [`PartitionManager`].
@@ -206,8 +212,8 @@ impl PartitionManager {
     ///
     /// `records` must yield the partition's records in offset order. The
     /// manager reads it until shutdown, and its task drops it then.
-    pub fn new<T, S, SP, P, Q>(
-        config: PartitionConfiguration<S, SP, P>,
+    pub fn new<T, D, S, SP, P, Q>(
+        config: PartitionConfiguration<S, SP, P, D>,
         handler: T,
         topic: Topic,
         partition: Partition,
@@ -216,6 +222,7 @@ impl PartitionManager {
     where
         Q: Stream<Item = ConsumerRecord<P>> + Send + 'static,
         T: EventHandler<Payload = P> + Send + Sync + 'static,
+        D: Strategy<T>,
         S: TriggerStoreProvider,
         SP: PartitionStateProvider<S::Store>,
         <SP::Manager as PartitionStateManager>::Session:

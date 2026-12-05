@@ -10,6 +10,7 @@ use crate::consumer::middleware::RepinProof;
 use crate::error::RetryAlert;
 use crate::state::cell::{Committed, ProvisionalWrite, Values};
 use crate::state::cell_key::CellKey;
+use crate::state::marker::RunList;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::{CellRead, CellStore};
@@ -196,7 +197,7 @@ async fn run(trace: LateTrace) -> Result<()> {
     let scope = fx.session(event);
     let session = scope.handle();
     write(&session, &names, &trace.first).await;
-    let _ = session.seal().await;
+    let _ = session.seal(RunList::default()).await;
     let mut markers = Vec::with_capacity(ids.len());
     for id in &ids {
         markers.push(
@@ -284,7 +285,7 @@ async fn second_seal_abandons_the_event() -> Result<()> {
     let scope = fx.session(message(2).0);
     let session = scope.handle();
     write(&session, &names, &BTreeMap::from([(cell, 7)])).await;
-    let _ = session.seal().await;
+    let _ = session.seal(RunList::default()).await;
     ensure!(
         matches!(seal(&session).await?, StageResult::Abandoned),
         "the second seal must store an abandoned stage result"

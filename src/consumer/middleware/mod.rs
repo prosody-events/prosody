@@ -170,6 +170,7 @@ pub mod monopolization;
 pub mod providers;
 pub(crate) mod respond;
 pub mod retry;
+pub(crate) mod run;
 pub mod scheduler;
 mod settle;
 pub mod telemetry;
@@ -182,7 +183,8 @@ pub use composition::{ComposedMiddleware, FallibleHandlerProvider, HandlerMiddle
 pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
 pub(crate) use settle::{
-    MarkerWrite, NextAttempt, Settlement, SettlementHandler, abandon, end_attempt, settle,
+    MarkerWrite, NextAttempt, NextCall, RunOutcome, Settlement, SettlementHandler, abandon,
+    end_attempt, settle, settle_run,
 };
 // `RepinProof` is named by the public `EventContext::redispatch` signature, so
 // it must be publicly reachable — its constructor stays module-private, so the

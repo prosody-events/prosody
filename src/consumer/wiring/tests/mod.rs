@@ -15,6 +15,7 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::tests::test_support::SilentHandler;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
+use crate::consumer::partition::keyed::Singles;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
@@ -343,6 +344,7 @@ fn retain_manager(
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(1)))),
         telemetry_sender: Telemetry::new().sender(),
         timer_spans: SpanRelation::default(),
+        strategy: Singles,
         _payload: PhantomData,
     };
     let topic = Topic::from(RETAINED_TOPIC);
@@ -418,12 +420,13 @@ async fn start<R: ResultRequestReader + 'static>(
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
+    Box::pin(initialize_consumer::<_, _, _, JsonCodec, _, _>(
         config,
         RecordingProvider::new(log),
         PartitionProviders {
             triggers: InMemoryTriggerStoreProvider::new(),
             state,
+            strategy: Singles,
         },
         StartupServices {
             version: keyed_state.version.clone(),

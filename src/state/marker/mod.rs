@@ -28,6 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod payload;
+mod run;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ pub use payload::MarkerPayloadError;
 pub(in crate::state) use payload::{
     decode_marker_payload, encode_committed_payload, encode_marker_payload,
 };
+pub use run::{RunList, RunListError};
 pub(crate) use stage::FrozenStage;
 pub use stage::ProvisionalStage;
 
@@ -88,6 +90,8 @@ pub(crate) struct CommittedMarker {
     pub(crate) event: EventRef,
     pub(crate) dedup: Option<Uuid>,
     pub(crate) touched: Arc<[(StateType, StateName)]>,
+    /// The dedup ids of the run's later messages. Empty for a single event.
+    pub(crate) run: RunList,
 }
 
 impl CommittedMarker {
@@ -103,6 +107,7 @@ impl From<&EventMarker> for CommittedMarker {
             event: marker.event(),
             dedup: marker.dedup(),
             touched: marker.inner.touched.clone(),
+            run: marker.inner.run.clone(),
         }
     }
 }
@@ -283,6 +288,7 @@ struct EventMarkerData {
     touched: Arc<[(StateType, StateName)]>,
     evidence_ttl: CompactDuration,
     dedup: Option<Uuid>,
+    run: RunList,
 }
 
 impl EventMarker {
@@ -308,6 +314,7 @@ impl EventMarker {
             touched: Arc::clone(&evidence.touched),
             evidence_ttl: evidence.evidence_ttl,
             dedup: evidence.dedup,
+            run: evidence.run.clone(),
         })
     }
 
@@ -341,6 +348,17 @@ impl EventMarker {
     /// The dedup row to record after the promote.
     pub(crate) fn dedup(&self) -> Option<Uuid> {
         self.inner.dedup
+    }
+
+    /// The dedup ids of the run's later messages. Empty for a single event.
+    pub(crate) fn run(&self) -> &RunList {
+        &self.inner.run
+    }
+
+    /// This marker with the run list that its row stores beside the payload.
+    pub(in crate::state) fn with_run(mut self, run: RunList) -> Self {
+        Arc::make_mut(&mut self.inner).run = run;
+        self
     }
 
     /// The owning event.
@@ -392,6 +410,7 @@ pub(crate) struct EventEvidence {
     pub(crate) touched: Arc<[(StateType, StateName)]>,
     pub(crate) evidence_ttl: CompactDuration,
     pub(crate) dedup: Option<Uuid>,
+    pub(crate) run: RunList,
 }
 
 /// Sorts `items` ascending and removes duplicates. A sorted input costs one

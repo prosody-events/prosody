@@ -32,8 +32,11 @@ use tokio::task::coop::{Coop, cooperative};
 use tracing::warn;
 use tracing::{debug, instrument};
 
+mod gather;
 #[cfg(test)]
 mod test;
+
+pub(crate) use gather::{Gather, Rest, Run, Runs, Singles, Unit};
 
 /// A hash value used for keying messages.
 type HashValue = u64;
@@ -70,11 +73,20 @@ pub(crate) enum Arrival {
 /// to prevent unbounded memory growth. In the standard wiring, the partition
 /// reader provides it: a record enters the stream only with one of the
 /// consumer's in-flight permits, and it holds the permit until it completes.
-pub struct KeyManager<M, F, Fut>
+///
+/// # Units
+///
+/// `G` decides the unit of work that a key takes when it becomes free with a
+/// backlog: one message under [`Singles`], or a run under [`Runs`]. A message
+/// that finds its key free is always a unit of one.
+pub struct KeyManager<M, G, F, Fut>
 where
     Fut: Future,
 {
-    /// Function that processes a message and returns a future
+    /// How a free key takes its next unit from its queue.
+    gather: G,
+
+    /// Function that processes a unit and returns a future
     process: F,
 
     /// Currently executing futures with their associated hash values
@@ -90,13 +102,16 @@ where
     hash_state: RandomState,
 }
 
-impl<M, F, Fut> KeyManager<M, F, Fut>
+impl<M, G, F, Fut> KeyManager<M, G, F, Fut>
 where
+    G: Gather<M>,
     Fut: Future,
 {
-    /// Creates a new `KeyManager` with the specified processing function.
-    pub fn new(process: F) -> Self {
+    /// Creates a new `KeyManager` that forms units with `gather` and
+    /// processes them with `process`.
+    pub(crate) fn new(gather: G, process: F) -> Self {
         Self {
+            gather,
             process,
             executing: FuturesUnordered::default(),
             busy: IntSet::default(),
@@ -122,7 +137,8 @@ where
         S: Stream<Item = M>,
         M: Keyed + Debug,
         M::Key: Hash,
-        F: FnMut(M, Arrival) -> Fut,
+        G::Unit: Debug,
+        F: FnMut(G::Unit, Arrival) -> Fut,
         Fut: Future,
     {
         let shutdown_rx = &mut shutdown_rx;
@@ -194,7 +210,8 @@ where
     where
         M: Keyed + Debug,
         M::Key: Hash,
-        F: FnMut(M, Arrival) -> Fut,
+        G::Unit: Debug,
+        F: FnMut(G::Unit, Arrival) -> Fut,
         Fut: Future,
     {
         let key = message.key();
@@ -205,7 +222,7 @@ where
         if self.busy.contains(&hash_value) {
             self.enqueue_message(message, hash_value);
         } else {
-            self.process_message(message, hash_value, Arrival::Free);
+            self.process_unit(self.gather.single(message), hash_value, Arrival::Free);
         }
     }
 
@@ -216,8 +233,8 @@ where
     #[instrument(level = "debug", skip(self))]
     fn handle_completion(&mut self, hash_value: HashValue)
     where
-        F: FnMut(M, Arrival) -> Fut,
-        M: Debug,
+        G::Unit: Debug,
+        F: FnMut(G::Unit, Arrival) -> Fut,
     {
         debug!(hash_value, "handling completion");
 
@@ -227,12 +244,14 @@ where
             return;
         };
 
-        let Some(message) = occupied.get_mut().pop_front() else {
+        let queue = occupied.get_mut();
+        let Some(head) = queue.pop_front() else {
             occupied.remove();
             return;
         };
+        let unit = self.gather.gather(head, queue);
 
-        self.process_message(message, hash_value, Arrival::Queued);
+        self.process_unit(unit, hash_value, Arrival::Queued);
     }
 
     /// Enqueues a message for a key that is currently busy.
@@ -249,19 +268,19 @@ where
             .push_back(message);
     }
 
-    /// Starts processing a message.
+    /// Starts processing a unit.
     ///
     /// Called only while draining has not yet been signaled — no drain check
     /// needed.
     #[instrument(level = "debug", skip(self))]
-    fn process_message(&mut self, message: M, hash_value: HashValue, arrival: Arrival)
+    fn process_unit(&mut self, unit: G::Unit, hash_value: HashValue, arrival: Arrival)
     where
-        F: FnMut(M, Arrival) -> Fut,
-        M: Debug,
+        G::Unit: Debug,
+        F: FnMut(G::Unit, Arrival) -> Fut,
     {
-        debug!(?message, hash_value, "processing message");
+        debug!(?unit, hash_value, "processing unit");
 
-        let future = cooperative(WithValue::new(hash_value, (self.process)(message, arrival)));
+        let future = cooperative(WithValue::new(hash_value, (self.process)(unit, arrival)));
 
         self.busy.insert(hash_value);
         self.executing.push(future);

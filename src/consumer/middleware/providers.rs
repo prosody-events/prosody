@@ -32,15 +32,19 @@
 //! ```
 
 use std::fmt::{self, Debug, Formatter};
-use std::future::Future;
+use std::future::{Future, ready};
 use std::time::Duration;
 
-use crate::batch::{AttemptError, Flushed, Holding, Outbox, Tables, run, shares};
+use crate::batch::{
+    AttemptError, Flushed, Holding, Outbox, Tables, abort, call, clear, run, shares,
+};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
+use crate::state::marker::RunList;
 use crate::timers::Trigger;
 
+use super::run::RunCall;
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The chain terminator that [`into_provider`] mints around the user's
@@ -133,6 +137,7 @@ where
             self.floor,
             shares(demand_type, message.response_requested()),
             context,
+            RunList::default(),
             |context| self.handler.on_message(context, message, demand_type),
         )
         .await
@@ -153,6 +158,7 @@ where
             self.floor,
             shares(demand_type, message.response_requested()),
             context,
+            RunList::default(),
             |context| self.handler.on_excise(context, message, demand_type),
         )
         .await
@@ -173,6 +179,7 @@ where
             self.floor,
             shares(demand_type, false),
             context,
+            RunList::default(),
             |context| self.handler.on_timer(context, trigger, demand_type),
         )
         .await
@@ -213,6 +220,65 @@ where
 
     fn shutdown(self) -> impl Future<Output = ()> + Send {
         self.handler.shutdown()
+    }
+}
+
+/// The leaf holds each call's work, and applies all of it once at the end of
+/// the run. The run's objects ride on call 1's output, so `post_flush` runs
+/// before the first `after_commit` of the run.
+impl<H, T, O> RunCall for LeafHandler<H, T, O>
+where
+    H: FallibleHandler,
+    T: Tables,
+    O: Outbox<H::Payload>,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        call(&self.tables, &self.outbox, context, |context| {
+            self.handler
+                .on_message(context, message, DemandType::Normal)
+        })
+        .await
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        _messages: &[ConsumerMessage<Self::Payload>],
+        list: RunList,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let (output, _objects) = first.into_parts();
+        run(
+            &self.tables,
+            &self.outbox,
+            self.floor,
+            false,
+            context,
+            list,
+            |_| ready(Ok(output)),
+        )
+        .await
+    }
+
+    async fn abort<C>(&self, context: C)
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        abort(&self.tables, &context).await;
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        clear(&self.tables, context);
     }
 }
 

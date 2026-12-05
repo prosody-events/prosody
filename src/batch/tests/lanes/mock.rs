@@ -4,6 +4,7 @@
 use crate::batch::{Batch, Layout, Merge, Signal, batch, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::state::marker::RunList;
 use color_eyre::eyre::{Result, ensure};
 use futures::future::join_all;
 use parking_lot::Mutex;
@@ -87,6 +88,7 @@ async fn landed_records(drains: bool) -> Result<usize> {
             Duration::ZERO,
             true,
             MockEventContext::<Value>::new(),
+            RunList::default(),
             move |context| async move {
                 context
                     .batch(handle)

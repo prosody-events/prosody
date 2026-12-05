@@ -71,6 +71,9 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Takes the most severe failure.
     fn worst(held: &mut Self::Held) -> Option<BatchFailure<Self::Error>>;
 
+    /// Whether an object of `held` asks to flush now.
+    fn should_flush(held: &Self::Held) -> bool;
+
     /// Takes the objects of an attempt whose phases all succeeded.
     fn objects(held: Self::Held) -> Self::Objects;
 
@@ -136,6 +139,10 @@ impl Tables for () {
 
     fn worst((): &mut ()) -> Option<BatchFailure<Infallible>> {
         None
+    }
+
+    fn should_flush((): &()) -> bool {
+        false
     }
 
     fn objects((): ()) {}
@@ -230,6 +237,10 @@ where
         } else {
             tail
         }
+    }
+
+    fn should_flush((head, tail): &Self::Held) -> bool {
+        head.as_ref().is_some_and(Entry::should_flush) || T::should_flush(tail)
     }
 
     fn objects((head, tail): Self::Held) -> Self::Objects {

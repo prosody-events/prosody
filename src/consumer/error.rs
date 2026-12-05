@@ -97,6 +97,23 @@ pub enum ConsumerError {
     /// The peer runtime could not start.
     #[error("peer initialization failed: {0:#}")]
     Peer(#[from] PeerInitError),
+
+    /// The mode cannot process runs with this configuration.
+    #[error("invalid run configuration: {0:#}")]
+    Runs(#[from] RunConfigurationError),
+}
+
+/// A run configuration that a mode cannot honor.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunConfigurationError {
+    /// Pipeline mode processes runs only with monopolization detection off,
+    /// because the detection counts handler time for each call.
+    #[error(
+        "max_run_length is {0}, which needs monopolization detection off: set \
+         PROSODY_MONOPOLIZATION_ENABLED to false, or set max_run_length to 1"
+    )]
+    Monopolization(usize),
 }
 
 /// Errors raised while the peer runtime starts.

@@ -1,7 +1,10 @@
 use super::*;
 use crate::cassandra::TABLE_KEYED_STATE_CELL;
 use crate::state::cell::Values;
-use crate::state::marker::MarkerRow;
+use crate::state::marker::{MarkerRow, RunList};
+
+/// The run list of a single event.
+static EMPTY_RUN: RunList = RunList::EMPTY;
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{StageInspection, evidence};
@@ -439,6 +442,7 @@ pub(super) fn mixed_binding_batch<'a>(
                     payload: marker_blob.payload.as_ref(),
                     encoding: marker_blob.payload.encoding(),
                     event: event(2),
+                    run: &EMPTY_RUN,
                     addr: CellAddr::marker(pk, MarkerRow::Staged),
                 }),
             }],

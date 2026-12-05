@@ -35,6 +35,7 @@ use crate::consumer::middleware::tests::test_support::{
 };
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::error::ErrorCategory;
+use crate::state::marker::RunList;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;

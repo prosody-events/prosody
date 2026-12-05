@@ -7,7 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, MarkerState, MarkerVersion};
+use crate::state::marker::{EventMarker, MarkerState, MarkerVersion, RunList};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -169,12 +169,25 @@ where
             .await?;
 
         // Freeze decisions before any resolve changes the durable evidence.
-        // Each collection has two markers, each with at most two sources.
-        let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(states.len() * 4);
+        // Each collection has two markers. Each marker has at most two
+        // sources, and one more for each id of its run list.
+        let runs: usize = states
+            .iter()
+            .flat_map(|(_, state)| {
+                [
+                    state.committed.as_ref().map(|marker| &marker.run),
+                    state.staged.as_ref().map(EventMarker::run),
+                ]
+            })
+            .flatten()
+            .map(RunList::len)
+            .sum();
+        let mut sources: SmallVec<[EventRef; 32]> =
+            SmallVec::with_capacity(states.len() * 4 + runs);
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
         for (collection, state) in &states {
             if let Some(marker) = &state.committed {
-                retain_sources(&mut sources, marker.event, marker.dedup);
+                retain_sources(&mut sources, marker.event, marker.dedup, &marker.run);
             }
             let Some(marker) = &state.staged else {
                 continue;
@@ -190,7 +203,7 @@ where
                     .any(|entry| entry.certifies(marker))
             };
             let decision = if committed {
-                retain_sources(&mut sources, marker.event(), marker.dedup());
+                retain_sources(&mut sources, marker.event(), marker.dedup(), marker.run());
                 CommitDecision::Committed
             } else {
                 CommitDecision::NotCommitted
@@ -390,15 +403,23 @@ fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
     }
 }
 
-/// Retains each dedup id and timer attempt once for this admission.
-fn retain_sources(sources: &mut SmallVec<[EventRef; 32]>, event: EventRef, dedup: Option<Uuid>) {
+/// Retains each dedup id and timer attempt once for this admission. The ids
+/// of a run's later messages follow the head id, so admission records every
+/// message that the run committed.
+fn retain_sources(
+    sources: &mut SmallVec<[EventRef; 32]>,
+    event: EventRef,
+    dedup: Option<Uuid>,
+    run: &RunList,
+) {
     let timer = match event {
         EventRef::Timer(_) => Some(event),
         EventRef::Message { .. } => None,
     };
-    for source in [dedup.map(|dedup_id| EventRef::Message { dedup_id }), timer]
-        .into_iter()
-        .flatten()
+    let messages = dedup.into_iter().chain(run.ids());
+    for source in messages
+        .map(|dedup_id| EventRef::Message { dedup_id })
+        .chain(timer)
     {
         if !sources.contains(&source) {
             sources.push(source);

@@ -5,18 +5,17 @@
 use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
 use super::{ApplyError, HoldError};
-use crate::consumer::event_context::EventContext;
 use crate::state::access::StateAccessError;
-use crate::state::descriptor::Registered;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{AttemptEpoch, LifecycleAccess, OpPermit};
+use crate::state::session::{AttemptEpoch, OpPermit};
+use budget::LaneTime;
 use parking_lot::Mutex;
+use run::RunState;
 use std::mem::{replace, take};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 /// The hold gate of one session.
 ///
@@ -106,23 +105,13 @@ struct State {
     /// Whether the key's queue held the session's event.
     queued: bool,
     lane: LaneTime,
+    /// The run of the session, from its first call to its end.
+    run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
     /// changes it. A serve moves its owed work out, and `close` empties it.
     /// It is not a field of `Armed`, because that variant then fails
     /// the enum size lint, and a box costs an allocation in each attempt.
     effects: Effects,
-}
-
-/// The lane time of a session. The count and the start stay two fields: a
-/// pair type grows the code and still needs a `None` arm in the drop.
-#[derive(Default)]
-struct LaneTime {
-    /// The count of live waits.
-    waits: u32,
-    /// The start of the live waits.
-    since: Option<Instant>,
-    /// The total of the waits that ended.
-    spent: Duration,
 }
 
 #[derive(Default)]
@@ -144,8 +133,18 @@ impl HoldGate {
         Share { gate: self, join }
     }
 
+    /// The view from a context clone pinned at `pinned`.
+    pub(crate) fn holds(&self, pinned: AttemptEpoch) -> Holds<'_> {
+        Holds { gate: self, pinned }
+    }
+
+    /// The run view of the gate.
+    pub(crate) fn run(&self) -> RunGate<'_> {
+        RunGate(self)
+    }
+
     /// Starts a lane wait. It ends when the guard drops.
-    pub(super) fn wait(&self) -> LaneWait<'_> {
+    pub(in crate::batch) fn wait(&self) -> LaneWait<'_> {
         let mut state = self.state.lock();
         let lane = &mut state.lane;
         if lane.waits == 0 {
@@ -182,11 +181,6 @@ impl HoldGate {
                 _ => left.await,
             }
         }
-    }
-
-    /// The view from a context clone pinned at `pinned`.
-    pub(crate) fn holds(&self, pinned: AttemptEpoch) -> Holds<'_> {
-        Holds { gate: self, pinned }
     }
 
     /// Closes the gate and returns the attempt's row and the work that no
@@ -248,7 +242,31 @@ impl HoldGate {
     }
 }
 
-impl Holds<'_> {
+impl<'a> Holds<'a> {
+    /// The run view of the gate.
+    pub(crate) fn run_gate(&self) -> RunGate<'a> {
+        self.gate.run()
+    }
+
+    /// The gate itself, for the end of a run.
+    pub(in crate::batch) fn gate(&self) -> &'a HoldGate {
+        self.gate
+    }
+
+    /// Whether the gate is open: a run's earlier call armed it, and its end
+    /// has not closed it.
+    pub(in crate::batch) fn is_open(&self) -> bool {
+        matches!(self.gate.state.lock().hold, Hold::Open(_))
+    }
+
+    /// Moves the open attempt to `epoch`, the epoch of the run's next call.
+    /// Only the session's `next_call` calls it, under the session gate.
+    pub(crate) fn next_call(&self, epoch: AttemptEpoch) {
+        if let Hold::Open(armed) = &mut self.gate.state.lock().hold {
+            armed.epoch = epoch;
+        }
+    }
+
     /// Locks one slot of the open attempt's row with `lock`, under the gate
     /// mutex, and marks the definition `bit` used.
     ///
@@ -312,6 +330,7 @@ impl Holds<'_> {
     ///
     /// # Errors
     ///
+    /// [`StateAccessError::CommitInRun`] in a run, which then splits.
     /// `Terminated` for a commit outside the open attempt, or when the
     /// handler call returns before the commit sees the serve of its ticket.
     /// [`StateAccessError::Apply`] when that serve or an earlier one failed
@@ -325,6 +344,10 @@ impl Holds<'_> {
             {
                 let mut guard = gate.state.lock();
                 let state = &mut *guard;
+                if let Some(run) = &mut state.run {
+                    run.refused = true;
+                    return Err(StateAccessError::CommitInRun);
+                }
                 let armed = match &mut state.hold {
                     Hold::Unarmed => return Ok(()),
                     Hold::Open(armed) if armed.epoch == self.pinned => armed,
@@ -360,11 +383,6 @@ impl Holds<'_> {
         });
     }
 
-    /// The gate.
-    pub(super) fn gate(&self) -> &HoldGate {
-        self.gate
-    }
-
     /// Marks the session's event as one that the key's queue held.
     pub(crate) fn mark_queued(&self) {
         self.gate.state.lock().queued = true;
@@ -383,73 +401,10 @@ impl<'a> Share<'a> {
     }
 }
 
-impl Drop for LaneWait<'_> {
-    fn drop(&mut self) {
-        let ended = {
-            let mut state = self.0.state.lock();
-            let lane = &mut state.lane;
-            lane.waits = lane.waits.saturating_sub(1);
-            let ended = lane.waits == 0;
-            if ended && let Some(since) = lane.since.take() {
-                lane.spent += since.elapsed();
-            }
-            ended
-        };
-        if ended {
-            self.0.left.notify_waiters();
-        }
-    }
-}
+mod budget;
+mod run;
 
-impl LaneTime {
-    /// The lane time up to `now`.
-    fn total(&self, now: Instant) -> Duration {
-        self.spent + self.since.map_or(Duration::ZERO, |since| now - since)
-    }
-}
-
-/// Measures the lane time of the session of `context` from the call on. A
-/// context without a session has none.
-pub(crate) fn lane_time<C: EventContext>(context: &C) -> impl Fn() -> Duration + Send + use<C> {
-    let (session, base) = lane_start(context);
-    move || {
-        session.as_ref().map_or(Duration::ZERO, |session| {
-            session.holds().gate.lane_time().saturating_sub(base)
-        })
-    }
-}
-
-/// Completes when `budget` of time outside the lane waits of the session of
-/// `context` passed. It counts from the call. This is how lane time never
-/// counts against the handler timeout or the phase floor.
-pub(crate) fn budget<C: EventContext>(
-    context: &C,
-    budget: Duration,
-) -> impl Future<Output = ()> + Send + use<C> {
-    let start = Instant::now();
-    let (session, base) = lane_start(context);
-    async move {
-        match session {
-            Ok(session) => session.holds().gate.budget(start, base, budget).await,
-            // A terminated context has no session, so it counts all time.
-            Err(_) => sleep(budget.saturating_sub(start.elapsed())).await,
-        }
-    }
-}
-
-/// Runs `work` inside one lane wait of the session of `context`.
 #[cfg(test)]
-pub(crate) async fn in_lane<C: EventContext, F: Future>(context: &C, work: F) -> F::Output {
-    let session = context.state(Registered::new(LifecycleAccess));
-    let _wait = session.as_ref().map(|session| session.holds().gate.wait());
-    work.await
-}
-
-/// The session of `context`, and its lane time now.
-fn lane_start<C: EventContext>(context: &C) -> (Result<C::State, StateAccessError>, Duration) {
-    let session = context.state(Registered::new(LifecycleAccess));
-    let base = session
-        .as_ref()
-        .map_or(Duration::ZERO, |session| session.holds().gate.lane_time());
-    (session, base)
-}
+pub(crate) use budget::in_lane;
+pub(crate) use budget::{budget, lane_time};
+pub(crate) use run::{RunGate, with_gate};

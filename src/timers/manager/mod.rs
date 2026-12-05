@@ -16,19 +16,18 @@
 //! The manager ensures timers survive restarts, supports distributed ownership,
 //! and provides at-least-once delivery semantics for timer events.
 
-use crate::Key;
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::active::{Insert, Listed, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
-use crate::{Partition, Topic};
+use crate::{Key, Partition, Topic};
 
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
@@ -43,12 +42,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 /// Configuration for a [`TimerManager`] instance.
 ///
-/// Bundles all stable configuration parameters — storage backend and telemetry
-/// context — so they can be passed as a single value to [`TimerManager::new`].
-///
-/// # Type Parameters
-///
-/// * `T`: The [`TriggerStore`] backend for persistent timer data.
+/// It holds the stable settings that [`TimerManager::new`] takes. `T` is the
+/// [`TriggerStore`] backend for persistent timer data.
 #[derive(Clone)]
 pub struct TimerManagerConfig<T> {
     /// Persistent storage backend for timer triggers.
@@ -57,6 +52,8 @@ pub struct TimerManagerConfig<T> {
     pub telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     pub source: Arc<str>,
+    /// The lowest segment layout. The bootstrap raises a lower stored one.
+    pub layout: SegmentVersion,
 }
 
 /// Manages timer scheduling, storage, and delivery for a specific segment.
@@ -118,7 +115,7 @@ where
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
         // Ensure the segment exists in persistent storage.
-        let segment = get_or_create_segment(&config.store).await?;
+        let segment = get_or_create_segment(&config.store, config.layout).await?;
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.

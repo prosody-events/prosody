@@ -1,6 +1,8 @@
 //! The frozen wire payload of the Staged and Committed marker rows.
 
-use super::{EventMarker, EventMarkerData, MarkerVersion, SectionClear, StageId, sort_distinct};
+use super::{
+    EventMarker, EventMarkerData, MarkerVersion, RunList, SectionClear, StageId, sort_distinct,
+};
 use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::cell_key::{CellKey, Coordinate, Section};
@@ -218,6 +220,7 @@ pub(in crate::state) fn decode_marker_payload(
         touched: touched.into(),
         evidence_ttl: ttl,
         dedup,
+        run: RunList::default(),
     }))
 }
 

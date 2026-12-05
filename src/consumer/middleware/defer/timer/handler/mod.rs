@@ -39,6 +39,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::partition::TelemetryPartitionSender;
@@ -229,6 +230,31 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
+    }
+}
+
+/// A run sees the key's deferred timers through the same wrapped context as
+/// a single message.
+impl<T, S, D> RunHandler for TimerDeferHandler<T, S, D>
+where
+    T: RunHandler,
+    S: TimerDeferStore,
+    D: DeferralDecider,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: &RunMessages<Self::Payload>,
+    ) -> Ran<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let Some(head) = run.messages().first() else {
+            return Ran::split(SplitCause::Gate("timer defer"));
+        };
+        let context = TimerDeferContext::new(context, self.store.clone(), head.key().clone());
+        let ran = self.handler.on_run(context, run).await;
+        ran.map(TimerDeferOutput::Inner, DeferError::Handler)
     }
 }
 

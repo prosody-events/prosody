@@ -12,10 +12,10 @@ use crate::timers::active::Timers;
 use crate::timers::duration::CompactDuration;
 use crate::timers::manager::{TimerManager, TimerManagerConfig};
 use crate::timers::slab::Slab;
-use crate::timers::store::TriggerStore;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
 use crate::timers::store::operations::TriggerOperations;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::test_support::test_segment;
 use crate::timers::{CompactDateTime, TimerType, Trigger};
 use color_eyre::eyre::{Result, ensure};
@@ -67,6 +67,7 @@ impl Actor {
             store: store.clone(),
             telemetry: telemetry.partition_sender(Topic::from("actor"), 0),
             source: Arc::from("actor"),
+            layout: SegmentVersion::V4,
         };
         TimerManager::assemble(config, self.scheduler())
     }

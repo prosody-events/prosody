@@ -45,6 +45,7 @@ use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
 mod dispatch;
+mod run;
 #[cfg(test)]
 mod tests;
 
@@ -176,6 +177,23 @@ pub struct SchedulerConfiguration {
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_CACHE_SIZE\", 8_192)?")]
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
+
+    /// The most messages of one key that one attempt processes.
+    ///
+    /// A key with a backlog processes up to this many queued messages as one
+    /// run: one handler call for each message, in offset order, on one
+    /// keyed-state transaction, with one flush of its batch objects and one
+    /// settle. A failed run processes each of its messages again, alone. 1
+    /// turns runs off. A run and the backlog behind it share
+    /// `max_uncommitted`, so set `max_uncommitted` to at least twice this
+    /// value. In pipeline mode, a value above 1 needs monopolization
+    /// detection off.
+    ///
+    /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
+    /// Default: 1
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_RUN_LENGTH\", 1)?")]
+    #[validate(range(min = 1_usize, max = 128_usize))]
+    pub max_run_length: usize,
 }
 
 /// Middleware that applies fair scheduling to handler invocations.

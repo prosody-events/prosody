@@ -57,14 +57,17 @@ use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::RunCall;
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
 use crate::error::ClassifyError;
+use crate::state::marker::RunList;
 use crate::telemetry::event::TimerEventType;
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
+use std::future::Future;
 use std::sync::Arc;
 
 /// Middleware that records telemetry events during message processing.
@@ -179,6 +182,93 @@ where
             }
         }
         result
+    }
+}
+
+/// Each call of a run reports its handler events. The end reports its own
+/// handler events, and then the outcome of each message of the run.
+impl<T> RunCall for TelemetryHandler<T>
+where
+    T: RunCall,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let key = message.key().clone();
+        let lane = lane_time(&context);
+        let demand_type = DemandType::Normal;
+        self.sender.handler_invoked(key.clone(), demand_type);
+        self.sender.message_dispatched(
+            key.clone(),
+            message.offset(),
+            demand_type,
+            self.source.clone(),
+        );
+        let result = self.handler.call(context, message).await;
+        match &result {
+            Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
+            Err(_) => self.sender.handler_failed(key, demand_type, lane()),
+        }
+        result
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        messages: &[ConsumerMessage<Self::Payload>],
+        list: RunList,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let demand_type = DemandType::Normal;
+        let key = messages.first().map(|message| message.key().clone());
+        let lane = lane_time(&context);
+        if let Some(key) = &key {
+            self.sender.handler_invoked(key.clone(), demand_type);
+        }
+        let result = self.handler.end(context, messages, list, first).await;
+        for message in messages {
+            let (key, offset) = (message.key().clone(), message.offset());
+            match &result {
+                Ok(_) => {
+                    self.sender
+                        .message_succeeded(key, offset, demand_type, self.source.clone());
+                }
+                Err(error) => self.sender.message_failed(
+                    key,
+                    offset,
+                    demand_type,
+                    self.source.clone(),
+                    error.classify_error(),
+                    format!("{error:?}").into_boxed_str(),
+                ),
+            }
+        }
+        if let Some(key) = key {
+            match &result {
+                Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
+                Err(_) => self.sender.handler_failed(key, demand_type, lane()),
+            }
+        }
+        result
+    }
+
+    fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        self.handler.clear(context);
     }
 }
 

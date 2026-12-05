@@ -531,15 +531,11 @@ pub(crate) async fn migrate_slab_size(
     let segment_id = segment.id;
     let old_slab_size = segment.slab_size;
 
-    // Verify segment is v2 or v3 (V3 is a superset of V2 — schema-compatible)
-    if !matches!(
-        segment.version,
-        SegmentVersion::V2 | SegmentVersion::V3 | SegmentVersion::V4
-    ) {
+    // Every version after V1 has the slab layout.
+    if segment.version == SegmentVersion::V1 {
         warn!(
-            "Cannot migrate slab_size for segment {segment_id}: segment is not v2/v3 (version = \
-             {:?}). Run version migration first.",
-            segment.version
+            "Cannot migrate slab_size for segment {segment_id}: segment is v1. Run version \
+             migration first."
         );
         return Ok(stored);
     }

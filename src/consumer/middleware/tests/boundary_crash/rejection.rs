@@ -149,7 +149,7 @@ fn prop_boundary_permanent_rejection() {
         let (guard, committed, aborted) = RecordingGuard::new();
         let partition = context.clone();
         let attempt = async {
-            let _ = end_attempt(&context).await;
+            let _ = end_attempt(&context, RunList::default()).await;
             settle(&ProbeHandler::ok(0), context, guard, Ok(0)).await;
         };
         join!(attempt, async {

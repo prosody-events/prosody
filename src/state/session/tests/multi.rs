@@ -7,6 +7,7 @@ use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
+use crate::state::marker::RunList;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::CellRead;
@@ -226,7 +227,7 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                 }
                 MultiOutcome::Abort => drop(seal(&session).await?),
                 MultiOutcome::Retry => {
-                    let _ = session.seal().await;
+                    let _ = session.seal(RunList::default()).await;
                     session.reset(RepinProof::for_test()).await;
                     let next = session.repin(RepinProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;

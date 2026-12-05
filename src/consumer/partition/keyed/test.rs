@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::keyed::{Arrival, KeyManager};
+use crate::consumer::partition::keyed::{Arrival, KeyManager, Singles};
 use crate::heartbeat::Heartbeat;
 use crate::test_util::TEST_RUNTIME;
 use ahash::HashMapExt;
@@ -77,7 +77,7 @@ fn marks_queued_arrivals(SimpleMessages(messages): SimpleMessages) -> TestResult
                 yield message;
             }
         };
-        KeyManager::new(|key: u8, arrival| {
+        KeyManager::new(Singles, |key: u8, arrival| {
             let arrivals = arrivals.clone();
             let (mut open, done) = (open_rx.clone(), done_tx.clone());
             async move {
@@ -141,7 +141,7 @@ async fn prevents_concurrent_key_execution_impl(
     };
 
     // Process all messages using the KeyManager
-    KeyManager::new(process_fn)
+    KeyManager::new(Singles, process_fn)
         .process_messages(
             iter(messages),
             Heartbeat::new("test", Duration::from_secs(30)),
@@ -163,7 +163,7 @@ async fn processes_messages_in_order_impl(Messages(messages): Messages) -> TestR
     let processed: Arc<HashMap<u8, Vec<u16>>> = Arc::new(HashMap::new());
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
 
-    KeyManager::new(|(key, value), _| {
+    KeyManager::new(Singles, |(key, value), _| {
         let processed = processed.clone();
         async move {
             processed.entry_async(key).await.or_default().push(value);
@@ -210,7 +210,7 @@ async fn grace_period_allows_inflight_to_complete() {
     let started_clone = started.clone();
     let completed_clone = completed.clone();
 
-    let manager = KeyManager::new(move |_key: u8, _| {
+    let manager = KeyManager::new(Singles, move |_key: u8, _| {
         let started = started_clone.clone();
         let completed = completed_clone.clone();
         async move {
@@ -256,7 +256,7 @@ async fn drain_prevents_queued_work_from_starting() {
     let started_clone = started.clone();
     let count_clone = count.clone();
 
-    let manager = KeyManager::new(move |_key: u8, _| {
+    let manager = KeyManager::new(Singles, move |_key: u8, _| {
         let started = started_clone.clone();
         let count = count_clone.clone();
         async move {
@@ -321,7 +321,7 @@ async fn drain_releases_unstarted_permits() {
     };
 
     let finish = Arc::clone(&release);
-    let manager = KeyManager::new(move |held: Held, _| {
+    let manager = KeyManager::new(Singles, move |held: Held, _| {
         let release = Arc::clone(&finish);
         async move {
             release.notified().await;

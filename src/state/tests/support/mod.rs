@@ -10,7 +10,9 @@ use crate::state::cell::{Committed, Presence, Projection, ProvisionalCell, Provi
 use crate::state::cell_key::{CellKey, Coordinate, Scan, Section};
 use crate::state::descriptor::CellResolver;
 use crate::state::erased::StateCursor;
-use crate::state::marker::{EventEvidence, EventMarker, ProvisionalStage, SectionClear, StageId};
+use crate::state::marker::{
+    EventEvidence, EventMarker, ProvisionalStage, RunList, SectionClear, StageId,
+};
 use crate::state::memory::MemoryPublicationStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
@@ -119,7 +121,7 @@ pub(crate) async fn assert_no_settlement_residue(
 pub(crate) async fn seal_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
-    let vote = session.seal().await;
+    let vote = session.seal(RunList::default()).await;
     let permit = session.close_gate().await;
     let stage = session
         .take_stage(&permit)
@@ -164,6 +166,7 @@ pub(crate) fn evidence_only(marker: &EventMarker) -> EventMarker {
             touched: marker.touched().into(),
             evidence_ttl: marker.evidence_ttl(),
             dedup: marker.dedup(),
+            run: RunList::default(),
         },
     )
 }
@@ -178,6 +181,7 @@ pub(crate) fn evidence(
         touched,
         evidence_ttl: CompactDuration::new(3600),
         dedup,
+        run: RunList::default(),
     }
 }
 

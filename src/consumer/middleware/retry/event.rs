@@ -5,6 +5,7 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
+use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -54,6 +55,24 @@ async fn finish<T, C, G>(
             // stage result to admission.
             abandon(handler, final_ctx, uncommitted, Err(error)).await;
         }
+    }
+}
+
+/// A run is one attempt. A failed run splits, and each message then gets its
+/// own retries alone.
+impl<T> RunHandler for RetryHandler<T>
+where
+    T: RunHandler,
+{
+    fn on_run<C>(
+        &self,
+        context: C,
+        run: &RunMessages<Self::Payload>,
+    ) -> impl Future<Output = Ran<Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_run(context, run)
     }
 }
 

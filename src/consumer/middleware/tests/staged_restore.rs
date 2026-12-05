@@ -156,7 +156,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     let handler = SkipReadProbe { read: read.clone() };
     let (guard, committed, _aborted) = RecordingGuard::new();
 
-    let _ = end_attempt(&context).await;
+    let _ = end_attempt(&context, RunList::default()).await;
     settle(&handler, context, guard, Ok(0)).await;
 
     assert_eq!(

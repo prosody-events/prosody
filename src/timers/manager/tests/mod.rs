@@ -121,6 +121,7 @@ async fn test_new_timer_manager_creation() -> Result<()> {
         store,
         telemetry: telemetry.partition_sender(Topic::from("test"), 0),
         source: Arc::from(""),
+        layout: SegmentVersion::V4,
     };
     let result = TimerManager::new(
         config,

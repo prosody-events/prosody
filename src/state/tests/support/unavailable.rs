@@ -8,6 +8,7 @@ use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::collection::{MutationJournal, StateSession, WritableStateSession, sealed};
 use crate::state::descriptor::StructuralIdentity;
+use crate::state::marker::RunList;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -293,7 +294,7 @@ where
         self.gate.close(|_waited_s| {}).await
     }
 
-    async fn seal(&self) -> StageVote {
+    async fn seal(&self, _run: RunList) -> StageVote {
         if !self.stage.is_zero() {
             sleep(self.stage).await;
         }
@@ -323,6 +324,8 @@ where
     fn terminate(&self) {}
 
     async fn reset(&self, _proof: RepinProof) {}
+
+    async fn next_call(&self, _proof: RepinProof) {}
 
     fn repin(&self, _proof: RepinProof) -> Self {
         self.clone()

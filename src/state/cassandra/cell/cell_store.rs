@@ -204,7 +204,8 @@ impl CellStore for CassandraStore {
         }));
         extend_gap_units(&mut units, &self.queries, pk, clears);
         let evidence = BatchUnit::new(
-            payload.as_ref().len() as u64 + PER_STATEMENT_OVERHEAD,
+            (payload.as_ref().len() + marker.run().as_bytes().len()) as u64
+                + PER_STATEMENT_OVERHEAD,
             smallvec![CellBatchRow {
                 statement: &self.queries.cells.committed_write,
                 row: RowShape::MarkerWrite(MarkerWriteRow {
@@ -212,6 +213,7 @@ impl CellStore for CassandraStore {
                     payload: payload.as_ref(),
                     encoding: payload.encoding(),
                     event: marker.event(),
+                    run: marker.run(),
                     addr: CellAddr::marker(pk, MarkerRow::Committed),
                 }),
             }],

@@ -26,13 +26,18 @@ use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
+use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
 
+mod run;
+
+pub(crate) use run::{RunOutcome, settle_run};
+
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
-const RECORD_REQUIRED: Step<'static> = Step {
+pub(super) const RECORD_REQUIRED: Step<'static> = Step {
     action: "record the message ID for deduplication",
     key: None,
     collection: None,
@@ -51,7 +56,7 @@ const RECORD_BEST_EFFORT: Step<'static> = Step {
 
 /// Gives the settlement boundary access to the sealed session lifecycle.
 /// Other middleware uses the narrower message-marker interface.
-trait SettlementAccess: EventContext {
+pub(super) trait SettlementAccess: EventContext {
     /// Binds the event's session through the settlement tunnel. Fails only
     /// when the context is terminated; [`LifecycleAccess`] is otherwise
     /// registration-independent.
@@ -101,8 +106,9 @@ pub struct MarkerWrite(());
 
 /// The attempt-boundary re-pin privilege. Opaque (the `MarkerWrite` idiom):
 /// its tuple field is private to this module, so `RepinProof(())` is
-/// constructible only here — the two production mint sites are the
-/// `next_attempt` verb and the `fire_apply_hook` settle stamp.
+/// constructible only here — the production mint sites are the
+/// `next_attempt` verb, the `next_call` verb, and the `fire_apply_hook`
+/// settle stamp.
 /// A partial reset (a lone epoch bump with no matching re-pin, or a re-pin with
 /// no reset) is therefore unwritable anywhere else, and a leaked stale context
 /// clone can never re-pin itself back to life.
@@ -115,8 +121,8 @@ pub struct RepinProof(());
 
 impl RepinProof {
     /// Mints a proof for in-crate typed-layer tests that drive
-    /// `reset`/`repin`/`redispatch` directly (the production mint sites are the
-    /// two above). Test-only, so the privilege stays unforgeable in shipping
+    /// `reset`/`repin`/`redispatch` directly (the production mint sites are
+    /// the ones above). Test-only, so the privilege stays unforgeable in shipping
     /// code.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
@@ -128,7 +134,8 @@ impl RepinProof {
 /// dispatch context, runs the gate-held [`reset`](crate::state::session)
 /// transition (restore the stage, discard the dirty overlay, bump the epoch,
 /// and reopen the gate under one gate hold), and returns the re-pinned
-/// attempt-N+1 dispatch context. This is the epoch's ONLY bump site.
+/// attempt-N+1 dispatch context. With [`NextCall`], it is one of the epoch's
+/// two bump sites.
 ///
 /// The re-pin runs strictly after the reset, so a partial reset is
 /// unrepresentable, and the cancellation flag is deliberately NOT cleared here
@@ -150,12 +157,31 @@ impl<C: EventContext> NextAttempt for C {
     }
 }
 
+/// The run's verb between two calls. Consumes the context of call k, moves
+/// the session to the next epoch with its dirty overlay kept, and returns the
+/// re-pinned context of call k + 1. A handle of call k then fails
+/// `Terminated`.
+pub(crate) trait NextCall: EventContext {
+    /// Advances this dispatch to the next call of its run.
+    fn next_call(self) -> impl Future<Output = Self> + Send;
+}
+
+impl<C: EventContext> NextCall for C {
+    async fn next_call(self) -> Self {
+        if let Ok(session) = self.settle_lifecycle() {
+            session.next_call(RepinProof(())).await;
+        }
+        self.redispatch(RepinProof(()))
+    }
+}
+
 /// Ends one successful attempt: stages its keyed state for the settle
-/// boundary and returns the vote of keyed state. Only the leaf calls it. An
-/// invalidated context has no state, so it votes `Ready`.
-pub(crate) async fn end_attempt<C: EventContext>(context: &C) -> StageVote {
+/// boundary and returns the vote of keyed state. `run` lists the dedup ids of
+/// a run's later messages, and a single event passes an empty list. Only the
+/// leaf calls it. An invalidated context has no state, so it votes `Ready`.
+pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> StageVote {
     match context.settle_lifecycle() {
-        Ok(lifecycle) => lifecycle.seal().await,
+        Ok(lifecycle) => lifecycle.seal(run).await,
         Err(_) => StageVote::Ready,
     }
 }
@@ -308,7 +334,7 @@ pub(crate) async fn abandon<T, C, G>(
 /// stage result to admission, discards the dirty overlay, then releases the
 /// gate and calls `after_abort`. The permit parameter proves that the caller
 /// holds the gate, which is not reentrant.
-async fn abandon_closed<'a, T, C, G>(
+pub(super) async fn abandon_closed<'a, T, C, G>(
     handler: &T,
     context: C,
     guard: G,
@@ -339,7 +365,7 @@ async fn abandon_closed<'a, T, C, G>(
 /// **no** epoch — settlement has closed the gate and no further attempt can
 /// begin, so re-pinning to the live epoch only re-enables the boundary's own
 /// context, never a genuinely-leaked stale clone (which keeps its old pin).
-async fn fire_apply_hook<T, C>(
+pub(super) async fn fire_apply_hook<T, C>(
     handler: &T,
     context: C,
     commit: bool,

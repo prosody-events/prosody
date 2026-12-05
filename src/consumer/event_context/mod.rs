@@ -326,9 +326,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Rebuilds this context re-pinned to the session's CURRENT attempt epoch —
     /// the crate-internal re-pin primitive wrapper contexts forward (like
     /// [`state`](Self::state)). Gated by [`RepinProof`], so only the
-    /// `next_attempt` verb and the settle final-hook stamp (the two mint sites)
-    /// produce a live attempt-N+1 (or stamped-final) view; a leaked stale clone
-    /// can never re-pin itself.
+    /// `next_attempt` verb, the `next_call` verb, and the settle final-hook
+    /// stamp (the mint sites) produce a live next-attempt, next-call, or
+    /// stamped-final view; a leaked stale clone can never re-pin itself.
     ///
     /// The leaf rebuilds into a **fresh** inner cell, so a leaked clone of the
     /// prior context keeps its stale pin (and stays fenced). An invalidated

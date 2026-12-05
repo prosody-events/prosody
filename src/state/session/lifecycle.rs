@@ -11,7 +11,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
-use crate::state::marker::StageId;
+use crate::state::marker::{RunList, StageId};
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ where
             .await
     }
 
-    async fn seal(&self) -> StageVote {
+    async fn seal(&self, run: RunList) -> StageVote {
         let permit = self.close_gate().await;
         let inner = &*self.inner;
         if let Some(earlier) = self.take_stage(&permit) {
@@ -83,7 +83,7 @@ where
             &RetryAlert::default(),
             || inner.termination.is_shutdown(),
             step,
-            || stage_event(inner, stage, dedup, &touched),
+            || stage_event(inner, stage, dedup, &run, &touched),
         )
         .await;
         store(
@@ -157,6 +157,15 @@ where
         }
         self.discard_dirty();
         self.bump_epoch();
+    }
+
+    async fn next_call(&self, proof: RepinProof) {
+        let _permit = self.inner.gate.open(&proof).await;
+        self.bump_epoch();
+        self.inner
+            .hold
+            .holds(self.current_epoch())
+            .next_call(self.current_epoch());
     }
 
     fn repin(&self, _proof: RepinProof) -> Self {

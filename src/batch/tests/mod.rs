@@ -20,6 +20,7 @@ use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
+use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
@@ -256,7 +257,16 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(Holding<C, O>) -> F,
 {
-    run(tables, outbox, Duration::ZERO, false, context, call).await
+    run(
+        tables,
+        outbox,
+        Duration::ZERO,
+        false,
+        context,
+        RunList::default(),
+        call,
+    )
+    .await
 }
 
 /// The flush step of a mid-handler commit, under the session gate.

@@ -1,4 +1,4 @@
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
@@ -9,6 +9,7 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::MessageLoader;
@@ -300,5 +301,48 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
+    }
+}
+
+/// A run of a deferred key splits, so each message queues behind the key's
+/// deferred messages alone. A store error also splits the run, and each
+/// message then meets the same error alone.
+impl<T, M, L, D> RunHandler for MessageDeferHandler<T, M, L, D>
+where
+    T: RunHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: crate::EventIdentity,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: &RunMessages<Self::Payload>,
+    ) -> Ran<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let gate = SplitCause::Gate("message defer");
+        let Some(head) = run.messages().first() else {
+            return Ran::split(gate);
+        };
+        match self.store.is_deferred(head.key()).await {
+            Ok(None) => {
+                let ran = self.handler.on_run(context, run).await;
+                ran.map(MessageDeferOutput::Inner, DeferError::Handler)
+            }
+            Ok(Some(_)) => Ran::split(gate),
+            Err(error) => {
+                warn!(
+                    key = %head.key(),
+                    topic = %self.topic,
+                    partition = self.partition,
+                    "Prosody cannot read whether the key has deferred messages: {error:#}. \
+                     Prosody processes each message of the run alone, and retries the read."
+                );
+                Ran::split(gate)
+            }
+        }
     }
 }

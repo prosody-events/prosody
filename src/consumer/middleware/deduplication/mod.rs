@@ -29,6 +29,7 @@ pub mod cassandra;
 pub mod config;
 pub mod memory;
 pub(crate) mod queries;
+mod run;
 pub mod store;
 #[cfg(test)]
 pub mod tests;

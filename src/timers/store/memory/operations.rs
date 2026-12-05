@@ -5,7 +5,7 @@ use crate::Key;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::TryStreamExt;
@@ -34,6 +34,14 @@ impl TriggerOperations for InMemoryTriggerStore {
             )
             .await;
 
+        Ok(())
+    }
+
+    async fn update_segment_version(&self, version: SegmentVersion) -> Result<(), Self::Error> {
+        self.inner
+            .segments
+            .update_async(&self.segment.id, |_, stored| stored.2 = version)
+            .await;
         Ok(())
     }
 

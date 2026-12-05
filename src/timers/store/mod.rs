@@ -66,7 +66,7 @@ pub mod tests;
 /// - V3: Post-migration schema; `state` MAP is always populated, so NULL
 ///   unambiguously means 0 timers
 #[repr(i8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SegmentVersion {
     /// V1 schema without `timer_type` field.
     V1 = 1,
@@ -76,6 +76,10 @@ pub enum SegmentVersion {
     V3 = 3,
     /// Collection promotes commit events. No operation arms `StateRecovery`.
     V4 = 4,
+    /// A keyed-state Committed or Staged row may carry a run list. A release
+    /// that does not know V5 refuses the partition, so it never retires only
+    /// the head of a committed run.
+    V5 = 5,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -93,6 +97,7 @@ impl TryFrom<i8> for SegmentVersion {
             2 => Ok(Self::V2),
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
+            5 => Ok(Self::V5),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -107,7 +112,7 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), or 4 (V4)",
+            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), 4 (V4), or 5 (V5)",
             self.0
         )
     }
@@ -333,6 +338,12 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
 
     /// Persists this store's segment metadata.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Writes the version of this store's stored segment.
+    fn update_segment_version(
+        &self,
+        version: SegmentVersion,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     // ===================================================================
     // Slab Query Operations - Used by Loader

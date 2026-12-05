@@ -94,6 +94,7 @@ pub(super) async fn stage_clock_crash<S: CellStore>(
             touched,
             evidence_ttl: CompactDuration::new(3600),
             dedup: None,
+            run: RunList::default(),
             stage: StageId::new(),
         },
     );

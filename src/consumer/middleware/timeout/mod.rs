@@ -44,14 +44,16 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::budget;
+use crate::batch::{budget, with_gate};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::RunCall;
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
+use crate::state::marker::RunList;
 use crate::timers::Trigger;
 use crate::util::from_option_duration_env;
 use crate::{Partition, Topic};
@@ -284,6 +286,59 @@ where
     async fn shutdown(self) {
         debug!("Timeout handler shutting down");
         self.handler.shutdown().await;
+    }
+}
+
+/// The handler timeout is the budget of a whole run. Call 1 may take all of
+/// it. A later call may take what is left of half of it, and the end takes
+/// what is left. The fold admits a call only while the calls so far and one
+/// more as long as the longest stay under half the budget.
+impl<T> RunCall for TimeoutHandler<T>
+where
+    T: RunCall,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let allowance =
+            with_gate(&context, |gate| gate.call_allowance(self.timeout)).unwrap_or(self.timeout);
+        let start = Instant::now();
+        let call = self.handler.call(context.clone(), message);
+        let result = run_with_timeout(allowance, context.clone(), call, "message").await;
+        with_gate(&context, |gate| gate.record_call(start.elapsed()));
+        result
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        messages: &[ConsumerMessage<Self::Payload>],
+        list: RunList,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let allowance =
+            with_gate(&context, |gate| gate.end_allowance(self.timeout)).unwrap_or(self.timeout);
+        let end = self.handler.end(context.clone(), messages, list, first);
+        run_with_timeout(allowance, context, end, "run").await
+    }
+
+    fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        self.handler.clear(context);
     }
 }
 

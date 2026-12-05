@@ -6,6 +6,7 @@ use crate::consumer::decode::ResultRequestReader;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
+use crate::consumer::partition::Strategy;
 use crate::consumer::poll::poll;
 use crate::consumer::probes::ProbeServer;
 use crate::consumer::source::Reader;
@@ -63,16 +64,17 @@ pub(in crate::consumer) struct StartupServices<'a> {
 /// (if enabled), the consumer context can't be created, the hostname can't be
 /// retrieved for the client ID, the Kafka consumer can't be created with the
 /// provided configuration, or topic subscription fails.
-pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, R>(
+pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, R, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
-    providers: PartitionProviders<P, SP>,
+    providers: PartitionProviders<P, SP, D>,
     services: StartupServices<'_>,
     requests: R,
 ) -> Result<ProsodyConsumer<C>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     P: TriggerStoreProvider,
     SP: PartitionStateProvider<P::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -181,18 +183,19 @@ where
 ///
 /// Returns [`ConsumerError`] when the context, the client, or the subscription
 /// fails, or when the blocking task does not join.
-async fn start_client<T, P, SP, C, R>(
+async fn start_client<T, P, SP, C, R, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
-    providers: PartitionProviders<P, SP>,
+    providers: PartitionProviders<P, SP, D>,
     reader: Reader<C, R>,
     watermark_version: Arc<WatermarkVersion>,
     handles: ContextHandles,
     version: Arc<str>,
-) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, R>>>, ConsumerError>
+) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, R, D>>>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     P: TriggerStoreProvider,
     SP: PartitionStateProvider<P::Store>,
     <SP::Manager as PartitionStateManager>::Session:

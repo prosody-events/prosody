@@ -23,7 +23,8 @@
 //! answer carries the handler's own result. It never reports the durability of
 //! the writes behind it. When an object of the attempt prepares, a rejected
 //! stage fails the attempt `Permanent`, so the answer carries that failure.
-use super::handler::{HandlerMethod, OnExcise, OnMessage};
+use super::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
+use super::run::RunCall;
 use super::{FallibleHandler, Settlement, SettlementHandler};
 use crate::batch::Flushed;
 use crate::codec::Codec;
@@ -33,6 +34,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::peer::response::headers::ResultRequest;
 use crate::peer::response::sender::{PeerMetricSource, ResponseRoute, deliver_response, stage};
+use crate::state::marker::RunList;
 use crate::subsystem::SubsystemName;
 use crate::timers::Trigger;
 use opentelemetry::Context;
@@ -265,6 +267,58 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
+    }
+}
+
+/// A run passes each call through, and its end keeps the first call's
+/// request. Only the last message of a run can request a result.
+impl<H, C, R, O, P> RunCall for RespondHandler<H, C, R>
+where
+    H: RunCall<Output = Flushed<O, P>>,
+    H::Error: Sync + 'static,
+    O: Send + Sync + 'static,
+    P: Send,
+    C: Codec<Payload = O>,
+    R: ResponseRoute + PeerMetricSource,
+{
+    async fn call<C2>(
+        &self,
+        context: C2,
+        message: ConsumerMessage<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C2: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnCall, _>(context, message, DemandType::Normal)
+            .await
+    }
+
+    async fn end<C2>(
+        &self,
+        context: C2,
+        messages: &[ConsumerMessage<Self::Payload>],
+        list: RunList,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C2: EventContext<Payload = Self::Payload>,
+    {
+        let Responded { inner, meta } = first;
+        match self.handler.end(context, messages, list, inner).await {
+            Ok(inner) => Ok(Responded { inner, meta }),
+            Err(inner) => Err(Responded { inner, meta }),
+        }
+    }
+
+    fn abort<C2>(&self, context: C2) -> impl Future<Output = ()> + Send
+    where
+        C2: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C2: EventContext>(&self, context: &C2) {
+        self.handler.clear(context);
     }
 }
 

@@ -88,7 +88,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     }
 }
 
-async fn process_record<S, M, Q, F, Fut>(
+pub(super) async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
     Services {
@@ -210,7 +210,7 @@ async fn process_timer<T, S, M, P>(
 /// Marks the session of an event that waited in its key's queue. The arrival
 /// is a mark on the session, not an argument of the session constructor,
 /// because that constructor has over a hundred callers.
-fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
+pub(super) fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
     if arrival == Arrival::Queued {
         session.holds().mark_queued();
     }

@@ -7,7 +7,7 @@ use crate::state::StateKey;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
-use crate::state::marker::FrozenStage;
+use crate::state::marker::{FrozenStage, RunList};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
 use crate::state::{StateName, StateType};
@@ -224,7 +224,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// call, also during shutdown. Transient and terminal failures repeat
     /// until shutdown. A successful stage drains the dirty buffer. A failed
     /// stage leaves the buffer whole, so a repeat stages the same changes.
-    fn seal(&self) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
+    /// The markers of the stage carry `run`, the dedup ids of the later
+    /// messages of a run. A single event passes an empty list.
+    fn seal(&self, run: RunList) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
 
     /// The hold gate of the attempts' batch objects, seen from this clone's
     /// attempt epoch.
@@ -275,15 +277,24 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// overlay, and bumps the epoch. A stale queued write therefore cannot
     /// land between the clear and the bump and survive into the next attempt.
     /// The next seal mints a new stage id, so each attempt stages under its
-    /// own id. This is the epoch's ONLY bump site and the gate's only reopen
-    /// site. Gated by [`RepinProof`] so a lone bump (a partial reset with no
-    /// matching re-pin) is unwritable outside the two mint sites.
+    /// own id. This and [`next_call`](Self::next_call) are the epoch's only
+    /// bump sites, and this is the gate's only reopen site. Gated by
+    /// [`RepinProof`] so a lone bump (a partial reset with no matching
+    /// re-pin) is unwritable outside the mint sites.
     fn reset(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
+    /// Advances a run to its next call. Under one gate hold, it bumps the
+    /// epoch and moves the open hold gate to the new epoch. Unlike
+    /// [`reset`](Self::reset), it keeps the dirty overlay and the held work,
+    /// so call k reads what calls 1 to k - 1 wrote. A handle of an earlier
+    /// call fails `Terminated`.
+    fn next_call(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
+
     /// A session clone re-pinned to the CURRENT epoch — the crate-internal
-    /// re-pin constructor. [`RepinProof`]-gated so only the two mint sites
-    /// (the `next_attempt` verb and the settle final-hook stamp) can
-    /// produce a live attempt-N+1 (or stamped-final) view.
+    /// re-pin constructor. [`RepinProof`]-gated so only the mint sites (the
+    /// `next_attempt` verb, the `next_call` verb, and the settle final-hook
+    /// stamp) can produce a live next-attempt, next-call, or stamped-final
+    /// view.
     fn repin(&self, proof: RepinProof) -> Self;
 }
 

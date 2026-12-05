@@ -26,6 +26,7 @@ use crate::batch::Flushed;
 use crate::consumer::decode::{IgnoreRequests, ResultRequestReader};
 use crate::consumer::middleware::providers::FallibleCloneProvider;
 use crate::consumer::middleware::respond::{RespondHandler, Responder};
+use crate::consumer::middleware::run::RunCall;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider, SettlementHandler};
 use crate::peer::Router;
 use crate::subsystem::SubsystemName;
@@ -49,7 +50,7 @@ where
     L: FallibleHandler + Clone,
 {
     type Provider: FallibleHandlerProvider<
-        Handler: FallibleHandler<Payload = L::Payload> + SettlementHandler,
+        Handler: FallibleHandler<Payload = L::Payload> + SettlementHandler + RunCall,
     >;
     type Requests: ResultRequestReader + 'static;
 
@@ -59,7 +60,7 @@ where
 
 impl<L> ResponsePolicy<L> for NoResponses
 where
-    L: FallibleHandler + SettlementHandler + Clone,
+    L: RunCall + Clone,
 {
     type Provider = FallibleCloneProvider<L>;
     type Requests = IgnoreRequests;
@@ -87,7 +88,7 @@ impl<C, R, L, O, P> ResponsePolicy<L> for Responding<'_, C, R>
 where
     C: Codec<Payload = O>,
     R: Router,
-    L: FallibleHandler<Output = Flushed<O, P>> + SettlementHandler + Clone,
+    L: RunCall<Output = Flushed<O, P>> + Clone,
     L::Error: Sync + 'static,
     O: Send + Sync + 'static,
     P: Send,

@@ -201,7 +201,7 @@ impl Harness {
                 .map(|outcome| matches!(outcome, StoreOutcome::Applied))
                 .map_err(|error| error.classify_error())
         } else {
-            let _ = join!(session.seal(), async {
+            let _ = join!(session.seal(RunList::default()), async {
                 sleep(STOP_AFTER).await;
                 stop.send_replace(ShutdownPhase::Cancelling);
             });

@@ -48,6 +48,7 @@ use crate::consumer::DemandType;
 use crate::consumer::HandlerProvider;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
@@ -202,6 +203,24 @@ where
         // No log-specific state to clean up (logging is stateless)
         // Cascade shutdown to the inner handler
         self.handler.shutdown().await;
+    }
+}
+
+/// A run passes through. A failed run splits, and each message then logs its
+/// own failure alone.
+impl<T> RunHandler for LogHandler<T>
+where
+    T: RunHandler,
+{
+    fn on_run<C>(
+        &self,
+        context: C,
+        run: &RunMessages<Self::Payload>,
+    ) -> impl Future<Output = Ran<Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_run(context, run)
     }
 }
 

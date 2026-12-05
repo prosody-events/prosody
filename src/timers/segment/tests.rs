@@ -3,13 +3,17 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::test_segment;
 use color_eyre::eyre::{self as eyre, Result};
 use futures::future;
+use quickcheck::QuickCheck;
+use tokio::runtime::Builder;
 
 #[tokio::test]
 async fn test_get_or_create_segment_new() -> Result<()> {
     let test_segment = test_segment("test-segment", 60_u32);
     let store = memory_store(test_segment.clone());
 
-    let (segment, _) = get_or_create_segment(&store).await?.into_parts();
+    let (segment, _) = get_or_create_segment(&store, SegmentVersion::V4)
+        .await?
+        .into_parts();
     assert_eq!(segment.id, test_segment.id);
     assert_eq!(segment.name, test_segment.name);
     assert_eq!(segment.slab_size, test_segment.slab_size);
@@ -25,18 +29,46 @@ async fn test_get_or_create_segment_new() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_get_or_create_segment_existing() -> Result<()> {
-    let test_segment = test_segment("test-segment", 60_u32);
-    let store = memory_store(test_segment.clone());
+/// Each bootstrap raises the stored layout to its own, and never lowers it.
+/// The returned segment carries the stored version, and a repeat bootstrap
+/// keeps the identity of the segment.
+#[test]
+fn prop_layout_never_decreases() {
+    fn property(runs: Vec<bool>) -> Result<bool> {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(bootstraps(runs))?;
+        Ok(true)
+    }
+    QuickCheck::new().quickcheck(property as fn(Vec<bool>) -> Result<bool>);
+}
 
-    let (segment1, _) = get_or_create_segment(&store).await?.into_parts();
-    let (segment2, _) = get_or_create_segment(&store).await?.into_parts();
-
-    // Second call returns the existing segment unchanged.
-    assert_eq!(segment1.id, segment2.id);
-    assert_eq!(segment1.name, segment2.name);
-    assert_eq!(segment1.version, segment2.version);
+async fn bootstraps(runs: Vec<bool>) -> Result<()> {
+    let created = test_segment("test-segment", 60_u32);
+    let store = memory_store(created.clone());
+    let mut highest = created.version;
+    for runs in runs {
+        let layout = if runs {
+            SegmentVersion::V5
+        } else {
+            SegmentVersion::V4
+        };
+        highest = highest.max(layout);
+        let (segment, _) = get_or_create_segment(&store, layout).await?.into_parts();
+        let (stored, _) = store
+            .get_segment()
+            .await?
+            .ok_or_else(|| eyre::eyre!("the bootstrap stored no segment"))?
+            .into_parts();
+        eyre::ensure!(
+            stored.version == highest,
+            "a {layout:?} bootstrap stored {:?}, expected {highest:?}",
+            stored.version
+        );
+        eyre::ensure!(segment.version == stored.version);
+        eyre::ensure!(segment.id == created.id && segment.slab_size == created.slab_size);
+    }
     Ok(())
 }
 
@@ -48,7 +80,7 @@ async fn test_get_or_create_segment_concurrent() -> Result<()> {
     let futures: Vec<_> = (0_i32..10_i32)
         .map(|_| {
             let store_clone = store.clone();
-            async move { get_or_create_segment(&store_clone).await }
+            async move { get_or_create_segment(&store_clone, SegmentVersion::V4).await }
         })
         .collect();
 

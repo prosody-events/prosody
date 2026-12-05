@@ -111,7 +111,7 @@ fn prop_segment_layout_fence() {
         assert_eq!(durable.into_parts().0.version, SegmentVersion::V4);
         store
             .session()
-            .execute_unpaged(&store.queries().update_segment_version, (5_i8, id))
+            .execute_unpaged(&store.queries().update_segment_version, (6_i8, id))
             .await?;
         let error = store
             .get_segment()
