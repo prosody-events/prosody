@@ -3,7 +3,7 @@
 
 use super::Flushed;
 use super::context::Holding;
-use super::effects::{Effects, Outbox, Sends};
+use super::effects::{Effects, Outbox};
 use super::error::{ApplyError, AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate};
 use super::signal::Clock;
@@ -63,15 +63,15 @@ impl<T: Tables> Drop for Lease<'_, T> {
 
 /// Runs one handler call, then ends its attempt.
 ///
-/// The handler gets a context that holds its sends and application timer
-/// calls until the end of the attempt. A failed call aborts every object,
-/// discards the held work, stages nothing, and returns the handler's error.
-/// After a successful call, phase 1 stages keyed state concurrently with each
-/// prepare, each flush of an object without a prepare, and the flush of the
-/// held work. Phase 2 flushes the prepared objects, and only the value that a
-/// fully successful phase 1 produces starts it. A failure of either phase
-/// aborts each object whose flush did not return `Ok`, and returns the most
-/// severe failure with the call's output.
+/// The handler gets a context that holds its sends and application timer calls
+/// until a mid-handler commit or the end of the attempt. A failed call aborts
+/// every object, discards the held work, stages nothing, and returns the
+/// handler's error. After a successful call, phase 1 stages keyed state
+/// concurrently with each prepare, each flush of an object without a prepare,
+/// and the flush of the held work. Phase 2 flushes the prepared objects, and
+/// only the value that a fully successful phase 1 produces starts it. A failure
+/// of either phase aborts each object whose flush did not return `Ok`, and
+/// returns the most severe failure with the call's output.
 ///
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
@@ -171,16 +171,16 @@ where
             asked = gate.asked(|row, used| tables.lock(row, used)) => asked,
         };
         let mut commit = pin!(async {
-            let (answer, unsent) = match lent {
+            let (answer, flushed) = match lent {
                 Some(batch) => {
                     if let Some(subscription) = tables.subscription() {
                         subscription.busy(batch);
                     }
-                    (Err(ApplyError::Busy { batch }), effects.sends)
+                    (Err(ApplyError::Busy { batch }), effects)
                 }
                 None => apply::<T, C, O>(held, effects, context, outbox).await,
             };
-            gate.answer(answer, unsent);
+            gate.answer(answer, flushed);
         });
         select! {
             biased;
@@ -197,13 +197,13 @@ where
 /// commit. Keyed state has no stage there, so it votes `Ready`. The objects
 /// stay in their slots, so the end of the attempt flushes them again. The
 /// phases of a commit run inside the handler's budget, so their signal fires
-/// at the attempt's cancel. Returns the records that the commit did not send.
+/// at the attempt's cancel. Returns the work of the flush.
 async fn apply<T, C, O>(
     mut held: T::Held,
     mut effects: Effects,
     context: &C,
     outbox: &O,
-) -> (Result<(), ApplyError>, Sends)
+) -> (Result<(), ApplyError>, Effects)
 where
     T: Tables,
     C: EventContext,
@@ -223,6 +223,6 @@ where
     };
     (
         failure.map_or(Ok(()), |failure| Err(failure.applied())),
-        effects.sends,
+        effects,
     )
 }

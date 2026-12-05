@@ -45,17 +45,18 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 
 /// The chain terminator that [`into_provider`] mints around the user's
 /// handler. It holds the subscription's batch tables and the outbox of the
-/// handler's sends, and ends each attempt in the phases that [`crate::batch`]
+/// handler's sends. It ends each attempt in the phases that [`crate::batch`]
 /// describes. The handler's context holds its sends and application timer
-/// calls until the end of the attempt. Its settlement
-/// classification is final on both sides, because the leaf result is the
-/// event's own outcome. Each framework wrapper then classifies its own
-/// results explicitly.
+/// calls until a mid-handler commit or the end of the attempt.
+///
+/// The leaf's settlement classification is final on both sides, because the
+/// leaf result is the event's own outcome. Each framework wrapper then
+/// classifies its own results explicitly.
 ///
 /// The leaf's output carries the flushed objects to `after_commit`, which
 /// calls their `post_flush` before the handler's own hook. A failed attempt
-/// and `after_abort` drop them. A failure at the end of a successful call reaches the
-/// handler's `after_abort` hook with the call's output.
+/// and `after_abort` drop them. A failure at the end of a successful call
+/// reaches the handler's `after_abort` hook with the call's output.
 ///
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
 #[derive(Clone)]

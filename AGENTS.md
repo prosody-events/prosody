@@ -683,7 +683,7 @@ Hand-built spans are reserved for the cases the attribute cannot express: a
 function returning `impl Stream` (instrument each inner await with a clone of
 one span), a relation against a carried context (`related_span!`), a value
 known only mid-body (declare the field `Empty`, then
-`Span::current().record(...)`), and a span level known only at runtime (a tracing
+`Span::current().record(...)`), and a span level or name known only at runtime (a tracing
 callsite's level is static — branch between two invocations). Record unsigned
 integers as `i64` — the OTel layer exports signed ints as typed Int attributes
 but stringifies `u64`/`usize` through their Debug form. Timer instants on span

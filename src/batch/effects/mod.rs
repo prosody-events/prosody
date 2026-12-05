@@ -27,6 +27,9 @@ const TIMERS: &str = "prosody::timer";
 pub(crate) struct Effects {
     pub(crate) sends: Sends,
     pub(crate) timers: TimerChange,
+    /// The count of held timer calls. It tells a commit whether a call came
+    /// during its flush.
+    calls: u64,
 }
 
 impl Effects {
@@ -35,13 +38,31 @@ impl Effects {
         self.sends.is_empty() && self.timers.is_empty()
     }
 
+    /// Holds an application timer call: `change` applies it to the timer
+    /// change.
+    pub(crate) fn hold_timer(&mut self, change: impl FnOnce(&mut TimerChange)) {
+        change(&mut self.timers);
+        self.calls = self.calls.wrapping_add(1);
+    }
+
     /// The work that a mid-handler commit flushes: the held records, and a
-    /// copy of the timer change. The change stays, because a repeat of its
-    /// flush changes nothing and `scheduled()` reads through it.
+    /// copy of the timer change. The change stays during the flush, because
+    /// `scheduled()` reads through it.
     pub(crate) fn committed(&mut self) -> Self {
         Self {
             sends: take(&mut self.sends),
             timers: self.timers.clone(),
+            calls: self.calls,
+        }
+    }
+
+    /// Takes back the work of a commit's flush. The unsent records go before
+    /// the records that came during the flush. A successful flush with no
+    /// timer call during it applied the whole change, so the change empties.
+    pub(crate) fn restore(&mut self, flushed: Self, succeeded: bool) {
+        self.sends.restore(flushed.sends);
+        if succeeded && flushed.calls == self.calls {
+            self.timers = TimerChange::default();
         }
     }
 
@@ -57,7 +78,7 @@ impl Effects {
         C: EventContext,
         O: Outbox<C::Payload>,
     {
-        let Self { sends, timers } = self;
+        let Self { sends, timers, .. } = self;
         let sends = (!sends.is_empty()).then(|| effect(SENDS, signal, sends.flush(outbox, signal)));
         let timers =
             (!timers.is_empty()).then(|| effect(TIMERS, signal, context.apply_timers(timers)));

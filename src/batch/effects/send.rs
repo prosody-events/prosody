@@ -10,6 +10,7 @@ use opentelemetry::Context;
 use smallvec::SmallVec;
 use std::future::Ready;
 use std::mem::replace;
+use std::pin::pin;
 use std::time::Duration;
 use tokio::select;
 use tokio::task::coop::cooperative;
@@ -118,8 +119,9 @@ impl Record {
         }
     }
 
-    /// Today's span of a send or an excise, as a child of the call's trace
-    /// context. One span covers the enqueue and the delivery of the record.
+    /// The span of a send or an excise, as a child of the call's trace
+    /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
+    /// One span covers the enqueue and the delivery of the record.
     fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
@@ -182,7 +184,7 @@ impl Sends {
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
     /// waits for each delivery in flight. When the signal fires, the flush
-    /// keeps the deliveries that completed and stops.
+    /// keeps each delivery that is ready and stops.
     ///
     /// # Errors
     ///
@@ -217,29 +219,34 @@ impl Sends {
             }
         }
 
-        let mut waits = waits.into_iter();
-        while let Some((index, delivery, span)) = waits.next() {
-            let result = select! {
-                result = cooperative(delivery) => Some(result),
-                () = signal.on_cancel() => None,
-            };
-            let Some(result) = result else {
-                failure = Some(worst(failure, outbox.stopped()));
-                for (index, delivery, _) in waits.by_ref() {
-                    sent[index] = matches!(delivery.now_or_never(), Some(Ok(())));
+        let mut stopped = false;
+        for (index, delivery, span) in waits {
+            let mut delivery = pin!(delivery);
+            let result = if stopped {
+                delivery.now_or_never()
+            } else {
+                select! {
+                    biased;
+                    result = cooperative(delivery.as_mut()) => Some(result),
+                    () = signal.on_cancel() => {
+                        stopped = true;
+                        delivery.now_or_never()
+                    }
                 }
-                break;
             };
             match result {
-                Ok(()) => sent[index] = true,
-                Err(error) => {
+                Some(Ok(())) => sent[index] = true,
+                Some(Err(error)) => {
                     mark_failed(&span, &error);
                     failure = Some(worst(failure, error));
                 }
+                None => {}
             }
         }
+        if stopped {
+            failure = Some(worst(failure, outbox.stopped()));
+        }
 
-        drop(waits);
         let mut sent = sent.into_iter();
         self.0.retain(|_| !sent.next().unwrap_or_default());
         failure.map_or(Ok(()), Err)

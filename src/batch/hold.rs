@@ -2,7 +2,7 @@
 //! objects and hold work, and the channel through which a mid-handler commit
 //! asks that attempt to flush them.
 
-use super::effects::{Effects, Sends};
+use super::effects::Effects;
 use super::table::{Row, Subscription};
 use super::{ApplyError, HoldError};
 use crate::state::access::StateAccessError;
@@ -33,8 +33,9 @@ pub(crate) struct HoldGate {
     state: SyncMutex<State>,
     asked: Notify,
     answered: Notify,
-    /// Admits one commit at a time. A keyed-state commit also holds the
-    /// session gate, but `apply` does not require it, so `turn` stays.
+    /// Admits one commit at a time. A keyed-state commit holds only a read
+    /// permit of the session gate, so two commits of one handler can run
+    /// together.
     turn: Mutex<()>,
 }
 
@@ -46,7 +47,8 @@ pub struct Holds<'a> {
 }
 
 /// The open attempt: its row and the definitions that it used. Only an
-/// attempt of a subscription with definitions has a row.
+/// attempt of a subscription with definitions has a row. The leaf reads the
+/// fields itself, because a shared lock method costs more lines than it saves.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
     epoch: AttemptEpoch,
@@ -120,7 +122,7 @@ impl HoldGate {
 
     /// Waits for a commit's request. Then, under the gate mutex, takes the
     /// request, locks the used slots of the open row with `lock`, and takes
-    /// the held work that the commit flushes.
+    /// the work that the commit flushes (see `Effects::committed`).
     pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Effects)
     where
         L: Fn(&Row, u8) -> R,
@@ -146,12 +148,12 @@ impl HoldGate {
         }
     }
 
-    /// Returns the records that the commit did not send, and answers the
-    /// request in service, unless its commit dropped it.
-    pub(super) fn answer(&self, result: Result<(), ApplyError>, unsent: Sends) {
+    /// Puts back the work of the commit's flush, and answers the request in
+    /// service, unless its commit dropped it.
+    pub(super) fn answer(&self, result: Result<(), ApplyError>, flushed: Effects) {
         let mut state = self.state.lock();
         if let Hold::Open(_) = state.hold {
-            state.effects.sends.restore(unsent);
+            state.effects.restore(flushed, result.is_ok());
         }
         if matches!(state.request, Request::Serving) {
             state.request = Request::Answered(result.map_err(StateAccessError::Apply));
@@ -219,8 +221,9 @@ impl Holds<'_> {
     /// so far and on its held work, and waits for the answer. A mid-handler
     /// commit calls it under the session gate, before it writes. So no other
     /// branch of the handler can change keyed state between the flush and the
-    /// write. When no attempt armed the gate, or the open attempt used no
-    /// object and holds no work, it returns at once.
+    /// write. It takes the turn first, so it sees the work that a commit in
+    /// service took. When no attempt armed the gate, or the open attempt used
+    /// no object and holds no work, it then returns.
     ///
     /// # Errors
     ///
@@ -229,13 +232,10 @@ impl Holds<'_> {
     /// failed or a guard is alive.
     pub(crate) async fn apply(&self) -> Result<(), StateAccessError> {
         let gate = self.gate;
-        if !gate.state.lock().used(self.pinned)? {
-            return Ok(());
-        }
         let _turn = gate.turn.lock().await;
         {
             let mut state = gate.state.lock();
-            if !state.used(self.pinned)? {
+            if !state.pending(self.pinned)? {
                 return Ok(());
             }
             state.request = Request::Asked;
@@ -289,7 +289,7 @@ impl State {
     /// `Terminated` when the attempt of `pinned` is not open. The handler
     /// call returned, or a later attempt runs, so its batch work can no
     /// longer flush before a commit.
-    fn used(&self, pinned: AttemptEpoch) -> Result<bool, StateAccessError> {
+    fn pending(&self, pinned: AttemptEpoch) -> Result<bool, StateAccessError> {
         match &self.hold {
             Hold::Unarmed => Ok(false),
             Hold::Open(armed) if armed.epoch == pinned => {

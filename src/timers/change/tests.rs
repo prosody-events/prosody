@@ -1,14 +1,19 @@
 //! A held timer change against the same calls written at once.
 //!
-//! Each case runs the same calls on two keys of one manager. One key writes
-//! each call at once. The other holds the calls of an attempt in a
-//! [`TimerChange`] and applies it at the end of the attempt. After each
-//! attempt, the read through the change and the timers after the apply must
-//! equal the timers of the first key. A repeat of the apply must change
-//! nothing.
+//! Each case runs the same calls on three keys of one manager. One key writes
+//! each call at once. The other two hold the calls of an attempt in a
+//! [`TimerChange`]. At the end of the attempt, one applies the change to the
+//! store, and one replays it through the calls of a context. After each call,
+//! the read through the change must equal the timers of the first key. After
+//! each attempt, the three keys must have equal timers. A repeat of the apply
+//! must change nothing.
 
-use super::{APPLICATION, TimerChange, apply, request};
+use super::{APPLICATION, TimerChange, apply, replay, request};
 use crate::Key;
+use crate::consumer::event_context::PartitionEventContext;
+use crate::consumer::partition::ShutdownPhase;
+use crate::state::tests::support::UnavailableState;
+use crate::test_util::TEST_RUNTIME;
 use crate::timers::TimerManager;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
@@ -17,12 +22,13 @@ use crate::timers::test_support::setup_timer_manager;
 use color_eyre::eyre::{Result, ensure};
 use opentelemetry::Context;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-use tokio::runtime::Builder;
+use serde_json::Value;
+use tokio::sync::watch;
 use tracing::Span;
 use uuid::Uuid;
 
 /// The number of distinct times that the calls use.
-const TIMES: usize = 4;
+pub(crate) const TIMES: usize = 4;
 
 /// One application timer call of a handler. The index names the time.
 #[derive(Clone, Copy, Debug)]
@@ -67,39 +73,45 @@ impl Arbitrary for Attempts {
     }
 }
 
-/// Runs `attempts` on two fresh keys of `timers`, and checks that the held
-/// key reads and ends as the key that writes at once.
+/// Runs `attempts` on three fresh keys of `timers`, and checks that the held
+/// keys read and end as the key that writes at once. The replayed key's
+/// context watches `shutdown`.
 ///
 /// # Errors
 ///
 /// Returns an error when a timer operation fails or the keys differ.
 pub(crate) async fn held_matches_immediate<T: TriggerStore>(
     manager: &TimerManager<T>,
+    shutdown: watch::Receiver<ShutdownPhase>,
     attempts: Attempts,
 ) -> Result<()> {
-    let base = CompactDateTime::now()?.add_duration(CompactDuration::new(3600))?;
-    let mut instants = [base; TIMES];
-    for (index, instant) in instants.iter_mut().enumerate() {
-        *instant = base.add_duration(CompactDuration::new(60 * index as u32))?;
-    }
+    let instants = instants()?;
     let id = Uuid::new_v4();
     let immediate = Key::from(format!("immediate-{id}"));
     let held = Key::from(format!("held-{id}"));
+    let replayed = Key::from(format!("replayed-{id}"));
+    let context = PartitionEventContext::new(
+        replayed.clone(),
+        shutdown,
+        watch::channel(false),
+        manager.clone(),
+        UnavailableState::<Value>::new(),
+    );
 
     for calls in attempts.0 {
         let mut change = TimerChange::default();
         for call in calls {
             write(manager, &immediate, &instants, call).await?;
             hold(&mut change, &instants, call);
+            let expected = scheduled(manager, &immediate).await?;
+            let mut read = manager.scheduled_times(&held, APPLICATION).await?;
+            change.read(&mut read);
+            ensure!(
+                read == expected,
+                "after {call:?}, the held read {read:?} is not {expected:?}"
+            );
         }
         let expected = scheduled(manager, &immediate).await?;
-
-        let mut read = manager.scheduled_times(&held, APPLICATION).await?;
-        change.read(&mut read);
-        ensure!(
-            read == expected,
-            "the held read {read:?} is not {expected:?}"
-        );
 
         for repeat in 0..2_u8 {
             apply(manager, &held, &change).await?;
@@ -109,8 +121,28 @@ pub(crate) async fn held_matches_immediate<T: TriggerStore>(
                 "apply {repeat} gave {applied:?}, not {expected:?}"
             );
         }
+        replay(&context, &change).await?;
+        let replayed = scheduled(manager, &replayed).await?;
+        ensure!(
+            replayed == expected,
+            "the replay gave {replayed:?}, not {expected:?}"
+        );
     }
     Ok(())
+}
+
+/// Distinct instants in the future, one minute apart.
+///
+/// # Errors
+///
+/// Returns an error when an instant is out of range.
+pub(crate) fn instants() -> Result<[CompactDateTime; TIMES]> {
+    let base = CompactDateTime::now()?.add_duration(CompactDuration::new(3600))?;
+    let mut instants = [base; TIMES];
+    for (index, instant) in instants.iter_mut().enumerate() {
+        *instant = base.add_duration(CompactDuration::new(60 * index as u32))?;
+    }
+    Ok(instants)
 }
 
 /// Writes `call` at once.
@@ -157,15 +189,10 @@ async fn scheduled<T: TriggerStore>(
 #[test]
 fn prop_held_timers_match_immediate_calls() {
     fn prop(attempts: Attempts) -> TestResult {
-        let run = async {
-            let (_stream, manager, _shutdown) = setup_timer_manager().await?;
-            held_matches_immediate(&manager, attempts).await
-        };
-        let result = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(Into::into)
-            .and_then(|runtime| runtime.block_on(run));
+        let result = TEST_RUNTIME.block_on(async {
+            let (_stream, manager, shutdown) = setup_timer_manager().await?;
+            held_matches_immediate(&manager, shutdown.subscribe(), attempts).await
+        });
         match result {
             Ok(()) => TestResult::passed(),
             Err(error) => TestResult::error(format!("{error:?}")),

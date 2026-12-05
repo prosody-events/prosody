@@ -3,8 +3,8 @@
 //! This module defines abstractions for delivering shutdown signals and
 //! managing timer scheduling within message handlers. It provides:
 //! - `EventContext`: Trait for handler contexts to schedule, unschedule, clear,
-//!   and list timers, bind keyed-state descriptors, detect shutdown, and reach
-//!   the attempt's batch objects.
+//!   and list timers, send records, bind keyed-state descriptors, detect
+//!   shutdown, and reach the attempt's batch objects.
 //! - `TerminationSignals`: Internal trait for distinguishing shutdown from
 //!   message-level cancellation (used by retry middleware).
 //! - `PartitionEventContext<T, S>`: Concrete `EventContext` implementation
@@ -75,6 +75,7 @@ impl<T> EventContextError for T where T: StdError + ClassifyError + Send + Sync 
 /// - Unschedule one or all existing timers for the key.
 /// - Clear any scheduled timers and reschedule a fresh one.
 /// - Inspect all scheduled timer execution times for the key.
+/// - Hold records to send at the end of the attempt.
 /// - Check synchronously if cancellation has been requested.
 pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// The message payload type events on this context carry.
@@ -126,8 +127,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// In a handler call of a consumer, an application timer call changes the
     /// attempt's held timers, and the change applies at the end of the
     /// attempt. A store failure then fails the attempt, and a failed handler
-    /// call applies nothing. This holds for each timer call. Other timer
-    /// types, hooks, and direct mode write at once.
+    /// call applies nothing. Other timer types, hooks, and direct mode write
+    /// at once.
     ///
     /// # Errors
     ///
@@ -179,8 +180,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// List all scheduled execution times for timers on this key of the
-    /// specified type. In a handler call, the list includes the held timer
-    /// calls of the attempt.
+    /// specified type. In a handler call, the list shows the attempt's held
+    /// timer calls as applied.
     ///
     /// # Errors
     ///
@@ -193,7 +194,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Applies the held application timer calls of an attempt. Prosody builds
     /// the change and calls this method at the end of the attempt. The default
-    /// replays the change through the timer calls of this context.
+    /// replays the change through the timer calls of this context. A context
+    /// that wraps another forwards this method, `send`, and `excise`.
     ///
     /// # Errors
     ///
@@ -214,9 +216,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns [`HoldError::Unregistered`] without a producer, as in direct
-    /// mode and the low-level consumers, and [`HoldError::Terminated`] after
-    /// the handler call returned. A payload that does not serialize fails
-    /// `Permanent`.
+    /// mode and the low-level consumers, and [`HoldError::Terminated`] when a
+    /// record would join an attempt whose handler call returned. A payload
+    /// that does not serialize fails `Permanent`.
     fn send(
         &self,
         _topic: Topic,

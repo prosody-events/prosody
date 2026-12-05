@@ -10,7 +10,6 @@ use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
-use opentelemetry::Context;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -18,10 +17,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// timer calls until the end of the attempt, and it gives every other call to
 /// its inner context.
 ///
-/// A timer call holds while the attempt's handler call runs, and while the
-/// context is not cancelled. Other timer calls, and every call from a hook or
-/// a leaked task, write at once. A send from a hook or a leaked task fails
-/// `Terminated`.
+/// An application timer call holds while the attempt's handler call runs. A
+/// timer call on a cancelled context goes to the inner context. Other timer
+/// types, and timer calls from a hook or a leaked task, write at once. A send
+/// from a hook or a leaked task fails `Terminated`.
 #[derive(Clone)]
 pub struct Holding<C, O> {
     inner: C,
@@ -48,7 +47,7 @@ impl<C: EventContext, O> Holding<C, O> {
                 .is_ok_and(|session| {
                     session
                         .holds()
-                        .effects(|effects| change(&mut effects.timers))
+                        .effects(|effects| effects.hold_timer(change))
                         .is_ok()
                 })
     }
@@ -63,7 +62,7 @@ impl<C: EventContext, O> Holding<C, O> {
     }
 }
 
-impl<C: EventContext, O: Outbox<C::Payload>> TerminationSignals for Holding<C, O> {
+impl<C: TerminationSignals, O> TerminationSignals for Holding<C, O> {
     fn is_shutdown(&self) -> bool {
         self.inner.is_shutdown()
     }
@@ -104,7 +103,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
     }
 
     async fn schedule(&self, time: CompactDateTime, timer_type: TimerType) -> Result<(), C::Error> {
-        let context = call_context();
+        let context = Span::current().context();
         if self.hold(timer_type, |timers| timers.schedule(time, context)) {
             return Ok(());
         }
@@ -116,7 +115,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), C::Error> {
-        let context = call_context();
+        let context = Span::current().context();
         if self.hold(timer_type, |timers| timers.replace(time, context)) {
             return Ok(());
         }
@@ -193,9 +192,4 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
     fn redispatch(&self, proof: RepinProof) -> Self {
         Self::new(self.inner.redispatch(proof), self.outbox.clone())
     }
-}
-
-/// The trace context of the current call.
-fn call_context() -> Context {
-    Span::current().context()
 }

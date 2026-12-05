@@ -46,8 +46,10 @@ use tracing::{Instrument, info_span};
 ///   key
 /// - `scheduled()`: Fetches from both stores concurrently, merges, sorts, and
 ///   deduplicates
-/// - `clear_and_schedule()`: Deletes key, clears `DeferredTimer`, delegates to
-///   inner
+/// - `clear_and_schedule()`: Delegates to inner, then deletes key and clears
+///   `DeferredTimer`
+/// - `apply_timers()`: Replays the held change through the calls above if
+///   deferred; delegates if not deferred
 ///
 /// For non-`Application` timers: Pass through to inner context unchanged.
 #[derive(Clone)]
@@ -228,8 +230,14 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        if is_deferred(&self.store, &self.key).await? {
-            // Clear defer store, DeferredTimer, and schedule new timer concurrently
+        let deferred = is_deferred(&self.store, &self.key).await?;
+        // Write the new timer first, so a crash never loses it.
+        self.inner
+            .clear_and_schedule(time, TimerType::Application)
+            .await
+            .map_err(TimerDeferContextError::Context)?;
+        if deferred {
+            // Then clear the defer store and its `DeferredTimer` concurrently.
             tokio::try_join!(
                 self.store
                     .delete_key(&self.key)
@@ -237,18 +245,9 @@ where
                 self.inner
                     .clear_scheduled(TimerType::DeferredTimer)
                     .map_err(TimerDeferContextError::Context),
-                self.inner
-                    .clear_and_schedule(time, TimerType::Application)
-                    .map_err(TimerDeferContextError::Context),
             )?;
-            Ok(())
-        } else {
-            // Not deferred - only need to clear and schedule in inner context
-            self.inner
-                .clear_and_schedule(time, TimerType::Application)
-                .await
-                .map_err(TimerDeferContextError::Context)
         }
+        Ok(())
     }
 
     async fn unschedule(

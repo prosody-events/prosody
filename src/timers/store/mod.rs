@@ -430,8 +430,7 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Atomically clears existing timers for a key/type and schedules a new
-    /// one.
+    /// Clears existing timers for a key/type and schedules a new one.
     ///
     /// This is the core primitive for tombstone-free singleton timer
     /// overwrites. Reads existing trigger times from the key index, writes

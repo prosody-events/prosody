@@ -18,8 +18,8 @@ pub enum HoldError {
     Terminated,
 
     /// The subscription did not register the handle, or the context has no
-    /// batch support, as in direct mode. A send fails with it when the
-    /// context has no producer, as in direct mode and the low-level consumers.
+    /// batch support or no producer, as in direct mode and the low-level
+    /// consumers.
     #[error(
         "the subscription of this context did not register the batch, or this context cannot \
          send. Use the handle that subscribe_with gave to this subscription, and send from a \

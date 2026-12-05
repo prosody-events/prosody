@@ -15,17 +15,20 @@ use tracing::{Instrument, Span, info_span};
 /// The timer type that a change holds.
 const APPLICATION: TimerType = TimerType::Application;
 
-/// The net change of an attempt's application timer calls: the strongest
-/// clear of the attempt, and one entry for each distinct time. Each schedule
-/// keeps the trace context of its call.
+/// The net change of an attempt's application timer calls. It keeps the
+/// strongest clear of the attempt and one entry for each distinct time. Each
+/// schedule keeps the trace context of its call.
 ///
-/// A flush of the change leaves the timers as the calls in order would, and a
+/// A flush of the change leaves the timers as the calls in order would. A
 /// read through the change gives what `scheduled()` would give after the
-/// calls. A repeat of a flush changes nothing. One difference stays until a
-/// running delivery commits: a schedule and an unschedule of the firing time
-/// after a `clear_and_schedule` leave that time's row in place when the calls
-/// run one by one, and the change writes no such row. The timers of both paths
-/// are equal again when the delivery commits.
+/// calls. A flush gives the same timers over a store that a flush of the
+/// first calls already changed.
+///
+/// One difference stays until a running delivery commits. After a
+/// `clear_and_schedule`, a schedule and an unschedule of the firing time
+/// leave that time's row in place when the calls run one by one. The change
+/// writes no such row. The timers of both paths are equal again when the
+/// delivery commits.
 ///
 /// Only the leaf builds a change, as the handler calls its context.
 #[derive(Clone, Debug, Default)]
@@ -38,7 +41,9 @@ enum Change {
     /// `clear_scheduled`, then these schedules. A firing timer keeps its row.
     Scheduled(Entries<Context>),
     /// `clear_and_schedule(time)`, then the other schedules. A firing timer
-    /// loses its row. `unscheduled` marks a later unschedule of `time`.
+    /// loses its row. `unscheduled` marks a later unschedule of `time`. It is
+    /// a flag, not an `Option`, because the apply writes the replace row
+    /// before it deletes it.
     Replace {
         time: CompactDateTime,
         context: Context,
@@ -225,9 +230,9 @@ pub(crate) async fn apply<T: TriggerStore>(
 }
 
 /// Applies `change` through the timer calls of `context`, one by one. A
-/// clear runs before the schedules after it, because the calls cannot clear
-/// all but a set of times. The calls start their spans in the current span,
-/// so each timer keeps the trace of its event, but not of its call.
+/// context call cannot clear all timers except a set, so the clear runs
+/// first. The calls start their spans in the current span, so each timer
+/// keeps the trace of its event, but not of its call.
 ///
 /// # Errors
 ///
@@ -273,7 +278,7 @@ pub(crate) async fn replay<C: EventContext>(
     Ok(())
 }
 
-/// Schedules one held timer in today's span of a `schedule` call.
+/// Schedules one held timer in a span like the span of a `schedule` call.
 async fn schedule<T: TriggerStore>(
     timers: &TimerManager<T>,
     key: &Key,

@@ -1,5 +1,6 @@
 //! A held timer change against the same calls written at once, on a
-//! Cassandra store. The memory instance documents the property.
+//! Cassandra store. The memory instance in `timers::change::tests` documents
+//! the property.
 
 use super::super::cassandra_store;
 use crate::consumer::partition::ShutdownPhase;
@@ -15,10 +16,15 @@ fn prop_held_timers_match_immediate_calls() {
     fn prop(attempts: Attempts) -> TestResult {
         let result = TEST_RUNTIME.block_on(async {
             let store = cassandra_store(&test_cassandra_config(), test_segment("", 60_u32)).await?;
-            let (_stream, manager, _shutdown) =
+            let (_stream, manager, shutdown) =
                 setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
                     .await?;
-            Box::pin(held_matches_immediate(&manager, attempts)).await
+            Box::pin(held_matches_immediate(
+                &manager,
+                shutdown.subscribe(),
+                attempts,
+            ))
+            .await
         });
         match result {
             Ok(()) => TestResult::passed(),

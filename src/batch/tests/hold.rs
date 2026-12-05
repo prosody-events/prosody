@@ -38,7 +38,7 @@ const PLAIN: Steps = Steps {
 };
 
 /// An object without a prepare, and an object with one.
-const STEPS: [Steps; 3] = [
+pub(super) const STEPS: [Steps; 3] = [
     PLAIN,
     Steps {
         prepares: true,
@@ -417,7 +417,7 @@ async fn leaked_commit_after_the_call_fails() -> Result<()> {
     let (set, queued) = (AtomicBool::new(false), AtomicBool::new(false));
     let flags = (&set, &queued);
 
-    let attempt = Box::pin(attempt(&tables, outer.clone(), |context| async move {
+    let call = Box::pin(attempt(&tables, outer.clone(), |context| async move {
         drop(context.batch(&a)?);
         context
             .state(Registered::new(cart()))?
@@ -438,7 +438,7 @@ async fn leaked_commit_after_the_call_fails() -> Result<()> {
         queued.store(true, Ordering::Relaxed);
         Ok::<_, color_eyre::Report>(both.await)
     };
-    let (attempt, commits) = join(attempt, commits).await;
+    let (attempt, commits) = join(call, commits).await;
 
     output(attempt)?;
     let (first, second) = commits?;
