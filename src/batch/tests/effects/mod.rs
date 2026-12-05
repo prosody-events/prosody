@@ -22,11 +22,11 @@ use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
-use futures::future::{join, join3};
+use futures::future::{OptionFuture, join, join3};
 use futures::poll;
 use model::{Answer, Model, record};
 use quickcheck::{QuickCheck, TestResult};
-use script::{Ledger, Op, Script, Step};
+use script::{Commit, Ledger, Op, Script, Step};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fmt::Display;
@@ -146,9 +146,7 @@ async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
         Ok::<_, ProbeError>((sent, excised))
     })
     .await;
-    let Ok(flushed) = result else {
-        bail!("the attempt failed");
-    };
+    let flushed = result.map_err(|_| eyre!("the attempt failed"))?;
     let (sent, excised) = flushed.into_parts().0;
     ensure!(sent == Err(HoldError::Unregistered));
     ensure!(excised == Err(HoldError::Unregistered));
@@ -263,22 +261,12 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs `steps` through `context`. A guard of a commit is taken only in
-    /// the `first` attempt.
+    /// Runs `steps` through `context`. `first` marks the first attempt.
     async fn steps(&self, context: &Held, steps: &[Step], first: bool) -> Result<()> {
         for step in steps {
             match step {
                 Step::Op(op) => self.act(context, *op).await?,
-                Step::Commit {
-                    during,
-                    twin,
-                    guarded,
-                    dropped,
-                } => {
-                    let guarded = *guarded && first;
-                    self.commits(context, during, *twin, guarded, *dropped)
-                        .await?;
-                }
+                Step::Commit(step) => self.commits(context, step, first).await?,
             }
         }
         Ok(())
@@ -310,17 +298,12 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs a commit step through `context`. The `during` operations and the
+    /// Runs a commit `step` through `context`. The `during` operations and the
     /// `twin` commit wait one yield, so they come while the first commit's
-    /// flush runs. A `dropped` first commit makes no claim.
-    async fn commits(
-        &self,
-        context: &Held,
-        during: &[Op],
-        twin: bool,
-        guarded: bool,
-        dropped: Option<u8>,
-    ) -> Result<()> {
+    /// flush runs. A `dropped` first commit makes no claim. A guard is taken
+    /// only in the `first` attempt.
+    async fn commits(&self, context: &Held, step: &Commit, first: bool) -> Result<()> {
+        let guarded = step.guarded && first;
         let guard = guarded.then(|| context.batch(self.probe)).transpose()?;
         if guard.is_some() {
             self.ledger.borrow_mut().used = true;
@@ -332,7 +315,7 @@ impl Harness<'_> {
         }
         let first = async {
             let commit = self.commit(context);
-            let Some(yields) = dropped else {
+            let Some(yields) = step.dropped else {
                 return Some(commit.await);
             };
             select! {
@@ -343,18 +326,14 @@ impl Harness<'_> {
         };
         let ops = async {
             yield_now().await;
-            for op in during {
+            for op in &step.during {
                 self.act(context, *op).await?;
             }
             Ok::<_, Report>(())
         };
         let second = async {
             yield_now().await;
-            if twin {
-                Some(self.commit(context).await)
-            } else {
-                None
-            }
+            OptionFuture::from(step.twin.then(|| self.commit(context))).await
         };
         let (first, ops, second) = join3(first, ops, second).await;
         drop(guard);

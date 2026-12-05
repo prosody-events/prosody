@@ -47,22 +47,26 @@ pub(super) enum Op {
     Use,
 }
 
-/// One step of a handler: an operation, or a commit. The `during`
-/// operations and a `twin` commit come while the commit's flush runs. A
-/// `guarded` commit runs while a guard of the probe object is alive, in the
-/// first attempt only. The handler drops a `dropped` commit after that many
-/// yields. Only a commit with a `twin` drops, because the twin waits for the
-/// flush of the dropped commit, and an access before that end fails `Busy`.
-/// For the same reason, no `during` operation uses the probe object.
+/// One step of a handler: an operation, or a commit.
 #[derive(Clone, Debug)]
 pub(super) enum Step {
     Op(Op),
-    Commit {
-        during: Vec<Op>,
-        twin: bool,
-        guarded: bool,
-        dropped: Option<u8>,
-    },
+    Commit(Commit),
+}
+
+/// A commit step. The `during` operations and a `twin` commit come while the
+/// commit's flush runs. A `guarded` commit runs while a guard of the probe
+/// object is alive, in the first attempt only. The handler drops a `dropped`
+/// commit after that many yields. Only a commit with a `twin` drops, because
+/// the twin waits for the flush of the dropped commit, and an access before
+/// that end fails `Busy`. For the same reason, no `during` operation uses the
+/// probe object.
+#[derive(Clone, Debug)]
+pub(super) struct Commit {
+    pub(super) during: Vec<Op>,
+    pub(super) twin: bool,
+    pub(super) guarded: bool,
+    pub(super) dropped: Option<u8>,
 }
 
 /// The steps of each attempt, the producer's answers and send timeout, and
@@ -224,12 +228,12 @@ impl Arbitrary for Step {
             return Self::Op(Op::pick(g, false));
         }
         let (during, twin) = (usize::arbitrary(g) % 3, bool::arbitrary(g));
-        Self::Commit {
+        Self::Commit(Commit {
             during: (0..during).map(|_| Op::pick(g, true)).collect(),
             twin,
             guarded: u8::arbitrary(g) % 4 == 0,
             dropped: (twin && bool::arbitrary(g)).then(|| u8::arbitrary(g) % 3),
-        }
+        })
     }
 }
 

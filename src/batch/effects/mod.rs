@@ -29,9 +29,8 @@ const TIMERS: &str = "prosody::timer";
 /// [`Owed`] value, which one flush takes by value. So no held call or record
 /// can flush twice, and a call during that flush joins the next value. The
 /// timer calls of the whole attempt also stay, because `scheduled()` reads
-/// through them. That read is exact while an [`Owed`] value flushes, because
-/// each held call sets whether its time is scheduled, and a clear sets every
-/// time.
+/// through them. That read is exact while an [`Owed`] value flushes. Each held
+/// call sets whether its time is scheduled, and a clear sets every time.
 #[derive(Default)]
 pub(crate) struct Effects {
     owed: Owed,

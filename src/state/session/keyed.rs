@@ -373,15 +373,13 @@ where
     /// Returns [`StoreOutcome::Applied`] when buffered ops were written, or
     /// [`StoreOutcome::NoOp`] when nothing was buffered.
     ///
-    /// The attempt's batch work flushes first, under the same permit. So a
-    /// commit never makes keyed state durable ahead of the work that the
-    /// handler batched, and no keyed-state change can come between the flush
-    /// and the write.
+    /// The attempt's batch work flushes first. So a commit never makes keyed
+    /// state durable ahead of the work that the handler batched.
     ///
     /// `permit` is the admission witness: the whole sequence runs under the
-    /// caller's hold, so it never re-enters the non-reentrant gate. This
-    /// function is the one place that cuts the held work and writes. No type
-    /// ties the cut to the write, so keep both under this one permit.
+    /// caller's hold. So it never re-enters the non-reentrant gate, and no
+    /// keyed-state change comes between the flush and the write. No type ties
+    /// the flush to the write, so keep both here under this one permit.
     /// [`Self::rollback`] takes no witness, because it acquires the gate
     /// itself.
     ///

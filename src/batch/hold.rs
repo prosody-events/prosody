@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 pub(crate) struct HoldGate {
     state: Mutex<State>,
     asked: Notify,
-    answered: Notify,
+    served: Notify,
 }
 
 /// The view of a session's hold gate from one context clone: the gate and the
@@ -109,7 +109,7 @@ impl HoldGate {
                 take(&mut state.effects).take_owed(),
             )
         };
-        self.answered.notify_waiters();
+        self.served.notify_waiters();
         match hold {
             Hold::Open(armed) => Some((armed, owed)),
             Hold::Unarmed | Hold::Closed => None,
@@ -153,7 +153,7 @@ impl HoldGate {
                 .done
                 .and_then(|done| failed.map_or(Ok(done.max(ticket)), Err));
         }
-        self.answered.notify_waiters();
+        self.served.notify_waiters();
     }
 }
 
@@ -212,14 +212,12 @@ impl Holds<'_> {
     }
 
     /// Flushes the held work and each object that the open attempt used so
-    /// far, and waits until the flush ends. A mid-handler commit calls it
-    /// before it writes. The permit proves that the cut runs under an
-    /// exclusive hold of a session gate. Any permit serves, because write
-    /// admission belongs to the write. The caller must hold this session's
-    /// permit until its write ends. When no attempt armed the gate, it returns
-    /// at once.
-    /// When the open attempt used no object and holds no work, the commit waits
-    /// only for the serve that is due.
+    /// far, and waits until the flush ends. When the attempt used no object
+    /// and holds no work, it waits only for the serve that is due. When no
+    /// attempt armed the gate, it returns at once.
+    ///
+    /// The permit proves that the cut runs under an exclusive session-gate
+    /// hold. Any permit serves, because write admission belongs to the write.
     ///
     /// # Errors
     ///
@@ -231,8 +229,8 @@ impl Holds<'_> {
         let gate = self.gate;
         let mut ticket = None;
         loop {
-            let mut answered = pin!(gate.answered.notified());
-            answered.as_mut().enable();
+            let mut served = pin!(gate.served.notified());
+            served.as_mut().enable();
             {
                 let mut guard = gate.state.lock();
                 let state = &mut *guard;
@@ -253,7 +251,7 @@ impl Holds<'_> {
                 }
             }
             gate.asked.notify_waiters();
-            answered.await;
+            served.await;
         }
     }
 
