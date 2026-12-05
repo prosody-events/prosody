@@ -62,9 +62,7 @@ impl<T: Tables> Drop for Lease<'_, T> {
     }
 }
 
-/// Whether the objects of an attempt may join lanes. An attempt of failure
-/// demand, or one whose caller waits for a response, never waits on other
-/// keys.
+/// Whether an attempt of `demand` may join lanes, per [`Share`].
 pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
     demand == DemandType::Normal && !response
 }
@@ -85,9 +83,8 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
 ///
 /// A rejected stage fails the attempt only when an object prepares. A stage
 /// that shutdown stopped fails the attempt `Terminal`. The phases get at least
-/// `floor` after the attempt's cancel before their signal fires. The objects
-/// of a lane join it only when `join` holds and the key's queue did not hold
-/// the event.
+/// `floor` of time outside lane waits, and their signal never fires before
+/// the attempt's cancel. `join` is whether its objects may join lanes.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -184,8 +181,7 @@ where
             } else {
                 // Keyed state has no stage at a commit, so it votes `Ready`.
                 // The objects stay in their slots, so the end of the attempt
-                // flushes them again. A commit never joins a lane, because
-                // its handler still runs.
+                // flushes them again.
                 let stage = || ready(StageVote::Ready);
                 let share = gate.share(false);
                 let floor = Duration::ZERO;
@@ -207,8 +203,8 @@ where
 }
 
 /// Runs both phases on the objects of `held` and on the work of `owed`,
-/// beside the stage that `stage` starts. Their signal fires `floor` after
-/// the attempt's cancel. A serve passes a zero floor, so its phases run
+/// beside the stage that `stage` starts. Their clock fires as
+/// [`Clock::watch`] describes. A serve passes a zero floor, so its phases run
 /// inside the handler's budget.
 async fn apply<T, C, O, S, F>(
     held: &mut T::Held,

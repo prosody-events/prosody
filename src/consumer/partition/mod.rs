@@ -40,7 +40,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, instrument};
 
 pub(crate) mod dispatch;
-pub(crate) mod keyed;
+mod keyed;
 mod metrics;
 pub mod offsets;
 mod runtime;

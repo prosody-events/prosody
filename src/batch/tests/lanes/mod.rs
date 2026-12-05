@@ -5,6 +5,7 @@
 //! the lanes of two `Merge` definitions. The oracles compare each attempt
 //! with a run of its key alone, and check the trace of every object.
 
+mod examples;
 mod mock;
 mod probe;
 mod script;
@@ -18,12 +19,12 @@ use super::super::{
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
-use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::{join, join_all};
-use probe::{Call, Entry, Make, Open, ProbeError, Script, Trace};
+use probe::{Call, Entry, HANDLER, Make, Open, ProbeError, Script, Trace};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
@@ -69,6 +70,14 @@ struct Ended {
     cancelled: bool,
 }
 
+/// The parts of one case that each attempt borrows.
+struct Harness<'a, T> {
+    tables: &'a T,
+    handles: &'a Handles,
+    layout: Layout,
+    trace: &'a Trace,
+}
+
 /// The attempts of different keys share flushes, and no key sees another.
 ///
 /// Each attempt has the outcome of its key's run alone, and no handler
@@ -104,14 +113,6 @@ fn prop_lane_isolation() {
         }
     }
     QuickCheck::new().quickcheck(property as fn(Case) -> TestResult);
-}
-
-/// The parts of one case that each attempt borrows.
-struct Harness<'a, T> {
-    tables: &'a T,
-    handles: &'a Handles,
-    layout: Layout,
-    trace: &'a Trace,
 }
 
 /// Runs every key of `case`, closes the lanes, and checks every oracle.
@@ -179,7 +180,7 @@ async fn run_case(case: &Case, trace: &Trace) -> Result<()> {
     ensure!(violations.is_empty(), "{violations:?}");
     let subscription = Tables::subscription(&tables);
     ensure!(
-        subscription.is_some_and(|subscription| subscription.free() == subscription.places()),
+        subscription.is_some_and(|subscription| subscription.unplaced() == subscription.places()),
         "a member place stayed taken after the lanes closed"
     );
     Ok(())
@@ -200,7 +201,7 @@ impl<T: Tables> Harness<'_, T> {
             if attempt.route == Route::Queued
                 && let Ok(session) = context.state(Registered::new(LifecycleAccess))
             {
-                session.holds().queue();
+                session.holds().mark_queued();
             }
             let begun = Instant::now();
             let (ok, cancelled) = self.run_attempt(id, attempt, &context).await;
@@ -226,23 +227,25 @@ impl<T: Tables> Harness<'_, T> {
     ) -> (Option<bool>, bool) {
         let (a, b) = self.handles;
         let join = shares(attempt.demand(), attempt.route == Route::Response);
-        let handler = |holding: Holding<Context, ()>| async move {
-            sleep(attempt.work).await;
-            if attempt.uses[0] {
-                holding
-                    .batch(a)
-                    .map_err(|_| ProbeError)?
-                    .hold(id, attempt.poison);
-            }
-            if attempt.uses[1] {
-                let mut object = holding.batch_async(b).await.map_err(|_| ProbeError)?;
-                object.hold(id, attempt.poison);
-            }
-            if attempt.fails {
-                Err(ProbeError)
-            } else {
-                Ok(())
-            }
+        let handler = |holding: Holding<Context, ()>| {
+            HANDLER.scope((), async move {
+                sleep(attempt.work).await;
+                if attempt.uses[0] {
+                    holding
+                        .batch(a)
+                        .map_err(|_| ProbeError)?
+                        .hold(id, attempt.poison[0]);
+                }
+                if attempt.uses[1] {
+                    let mut object = holding.batch_async(b).await.map_err(|_| ProbeError)?;
+                    object.hold(id, attempt.poison[1]);
+                }
+                if attempt.fails {
+                    Err(ProbeError)
+                } else {
+                    Ok(())
+                }
+            })
         };
         let mut cancelled = false;
         let timed = async {
@@ -348,6 +351,16 @@ fn check_objects(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
             let shared = entries.iter().filter(mine).find(|entry| group(entry));
             ensure!(shared.is_none(), "ineligible attempt {id} reached a group");
         }
+        let attempt = end.attempt;
+        let poisoned = (0..2).any(|def| attempt.uses[def] && attempt.poison[def]);
+        if attempt.vote != StageVote::Ready || poisoned {
+            let prepared = |entry: &&Entry| case.defs[entry.def].prepares;
+            let flushed = entries.iter().filter(landed).filter(mine).find(prepared);
+            ensure!(
+                flushed.is_none(),
+                "attempt {id} failed phase 1, and its prepared work landed: {flushed:?}"
+            );
+        }
         if end.ok == Some(true) {
             for def in (0..2).filter(|&def| end.attempt.uses[def]) {
                 let flushes = entries
@@ -364,7 +377,7 @@ fn check_objects(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
         }
     }
 
-    if case.clean() && case.places == 128 {
+    if case.clean() {
         for def in 0..2 {
             let users = case
                 .keys
@@ -409,10 +422,16 @@ async fn linger_past_lane_limit_rejects() -> Result<()> {
         .linger(linger)
     };
 
-    let past = register(definition(limit + Duration::from_millis(1)), layout);
+    let linger = limit + Duration::from_millis(1);
+    let past = register(definition(linger), layout).map(drop);
+    let expected = Err(BatchConfigurationError::Linger {
+        linger,
+        timeout: layout.timeout,
+        stall: layout.stall,
+    });
     ensure!(
-        matches!(past, Err(BatchConfigurationError::Linger { .. })),
-        "a linger past the lane limit registered"
+        past == expected,
+        "a linger past the lane limit gave {past:?}"
     );
     let (_, _, lanes) = register(definition(limit), layout)?;
     lanes.close().await;

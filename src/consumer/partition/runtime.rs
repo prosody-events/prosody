@@ -13,7 +13,7 @@ use tokio::task::coop::cooperative;
 use tokio::time::sleep;
 use tracing::debug;
 
-use super::dispatch::{Shared, build_message_stream, process_event};
+use super::dispatch::{Services, build_message_stream, process_event};
 use super::{PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, metrics};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
@@ -237,10 +237,10 @@ async fn run_partition<T, S, M, P, Q>(
         }
     };
 
-    let shared = Shared {
-        shutdown: &shutdown_rx,
-        timers: &timer_manager,
-        states: &state_manager,
+    let services = Services {
+        shutdown_rx: &shutdown_rx,
+        timer_manager: &timer_manager,
+        state_manager: &state_manager,
     };
     let identity = DedupIdentity {
         version: version.as_ref(),
@@ -250,7 +250,7 @@ async fn run_partition<T, S, M, P, Q>(
     };
     let process = |event: UncommittedEvent<S, P>, arrival| async move {
         debug!(?event, "calling handler");
-        process_event(event, arrival, handler, shared, identity, timer_spans).await;
+        process_event(event, arrival, handler, services, identity, timer_spans).await;
     };
 
     KeyManager::<UncommittedEvent<S, P>, _, _>::new(process)

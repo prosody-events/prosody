@@ -11,12 +11,15 @@
 //!
 //! A batch that implements [`Merge`] can share one flush with the attempts of
 //! other keys. Give its definition a [`linger`](Definition::linger): an
-//! attempt then waits up to the linger for other keys to join its lane.
-//! Prosody makes a group object from the factory, merges each member's object
-//! into it, and runs the same phases on it. When the group fails, each member
-//! runs its own object alone, so the failure of one key never fails another
-//! key. The time that an attempt waits on a lane does not count against its
-//! handler timeout.
+//! attempt then waits up to the linger for other keys to join its lane. For
+//! two or more members, Prosody makes a group object from the factory, merges
+//! each member's object into it, and runs the same phases on it. A gathering
+//! of one calls no factory, and its object flushes alone. When the group
+//! fails, each member runs its own object alone, so the failure of one key
+//! never fails another key. An attempt with failure demand, one that requests
+//! a response, and one that waited in its key's queue never join. The time
+//! that an attempt waits on a lane does not count against its handler
+//! timeout.
 //!
 //! The leaf also holds the handler's sends and application timer calls in
 //! Prosody's own batches, and flushes them at each mid-handler commit and at
@@ -55,9 +58,11 @@
 //!   by itself, because a crash can leave it.
 //! - `abort` releases only work that no flush finished. A failed flush can
 //!   have landed, so `abort` must not undo committed work.
-//! - `merge` only reads `other`. Copy its work, and do not share it. A merged
-//!   object flushes and prepares the same work, under the same ids, as its
-//!   members do alone.
+//! - `merge` only reads `other`. A merged object flushes and prepares the
+//!   same work, under the same ids, as its members do alone.
+//! - A factory that takes from a pool must leave a free resource beyond what
+//!   the members hold. Otherwise the group factory waits for the flight
+//!   clock, and each member flushes alone.
 //! - Await all work that uses a batch before the handler returns. A guard that
 //!   is alive when the handler returns fails the attempt.
 //! - Do not use the event context inside a batch method.
@@ -92,11 +97,13 @@ mod tests;
 pub(crate) use attempt::{run, shares};
 pub(crate) use context::Holding;
 pub(crate) use effects::{Enqueue, Outbox, Record};
-pub(crate) use entry::Entry;
+use entry::Entry;
 pub use error::{
     ApplyError, AttemptError, BatchConfigurationError, BatchFailure, Cause, HoldError,
     HoldSendError, Method, OpenError, PhaseFailure,
 };
+#[cfg(test)]
+pub(crate) use hold::in_lane;
 pub(crate) use hold::{HoldGate, Holds, budget, lane_time};
 pub(crate) use lane::Lanes;
 pub use set::DefinitionSet;
@@ -155,7 +162,8 @@ pub trait Batch: Send + 'static {
 /// flush. A definition of such a batch can [`linger`](Definition::linger).
 pub trait Merge: Batch {
     /// Adds the work of `other` to `self`, like `Vec::extend_from_slice`.
-    /// A change to `other` through interior mutability is a logic error.
+    /// Copy its work, and do not share it. A change to `other` through
+    /// interior mutability is a logic error.
     fn merge(&mut self, other: &Self);
 }
 
@@ -241,7 +249,7 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// The longest wait of an attempt for other keys to join its flush. It
     /// exists only for a batch that implements [`Merge`], and it is at most
     /// the lane limit. With a linger of zero, an attempt shares only with
-    /// attempts that end at the same moment.
+    /// attempts that join before the lane task takes the gathering.
     #[must_use]
     pub fn linger(self, linger: Duration) -> Definition<Lingers<K>> {
         Definition(Lingers {

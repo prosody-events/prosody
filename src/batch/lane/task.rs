@@ -2,16 +2,16 @@
 //! and runs one flight at a time.
 //!
 //! The task merges the members that join behind a flight when the flight
-//! ends, in join order. So each gathering has the same members as with a
-//! merge at each join.
+//! ends, in join order.
 
-use super::{Answer, Lane};
+use super::{Answer, Lane, abort};
 use crate::batch::error::Method;
-use crate::batch::set::sealed::Kind;
+use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
-use crate::batch::step::{Scope, release, run};
+use crate::batch::step::{Scope, run};
 use crate::batch::table::Table;
 use crate::batch::{Batch, Merge, Signal};
+use futures::FutureExt;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::trace::SpanContext;
@@ -47,7 +47,159 @@ enum Next {
 
 /// Marks its lane closed on every exit of the lane task, and wakes each
 /// member.
-struct Closing<'a, B>(&'a Lane<B>);
+struct Closing<'a, B: Batch>(&'a Lane<B>);
+
+impl<B: Merge> Lane<B> {
+    /// Decides the next step of the gathering, under the seat mutex. Takes
+    /// out the members that left, merges the members that joined, and moves
+    /// a due gathering into `flight`. Also returns a stale group object, for
+    /// a detached abort.
+    fn next(
+        &self,
+        group: &mut Option<B>,
+        flight: &mut Vec<usize>,
+        links: &mut Vec<SpanContext>,
+        ended: &mut Vec<B>,
+    ) -> (Next, Option<B>) {
+        let closing = self.close.is_cancelled();
+        let mut guard = self.seats.lock();
+        let seats = &mut *guard;
+
+        let mut position = 0;
+        while let Some(&index) = seats.gathering.get(position) {
+            if seats.seats[index].held {
+                position += 1;
+                continue;
+            }
+            seats.gathering.remove(position);
+            seats.stale |= position < seats.merged;
+            seats.seats[index].named = false;
+            ended.extend(seats.release(index, &self.subscription));
+        }
+        let mut stale = None;
+        if seats.stale || seats.gathering.len() < 2 {
+            seats.stale = false;
+            seats.merged = 0;
+            stale = group.take();
+        }
+
+        if closing {
+            return (Next::Exit, stale.or_else(|| group.take()));
+        }
+        let Some(earliest) = seats.earliest() else {
+            return (Next::Wait(None), stale);
+        };
+        let mut full = false;
+        if let Some(group) = group.as_mut() {
+            while let Some(&index) = seats.gathering.get(seats.merged)
+                && !full
+            {
+                if let Some(other) = &seats.seats[index].object {
+                    group.merge(other);
+                }
+                seats.merged += 1;
+                full = group.should_flush();
+            }
+        }
+
+        let lingered = earliest + self.linger;
+        let deadline = lingered + self.limit;
+        let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
+        let next = match (group.is_some(), seats.gathering.len()) {
+            (true, _) if due => {
+                flight.extend(seats.gathering.drain(..take(&mut seats.merged)));
+                links.extend(flight.iter().map(|&index| seats.seats[index].link.clone()));
+                seats.flying = true;
+                for &index in &seats.gathering {
+                    self.wakes[index].notify_one();
+                }
+                Next::Fly(deadline)
+            }
+            (false, 1) if due => {
+                seats.answer(&self.wakes, Answer::Returned, &self.subscription, ended);
+                Next::Wait(None)
+            }
+            (false, 2..) => Next::Make(deadline),
+            _ => Next::Wait(Some(lingered)),
+        };
+        (next, stale)
+    }
+
+    /// Returns the object of each member of the gathering, which then runs
+    /// alone. A factory that failed with `error` or met the clock ends the
+    /// gathering so.
+    fn alone(&self, error: Option<&B::Error>, ended: &mut Vec<B>) {
+        let mut seats = self.seats.lock();
+        let keys = seats.gathering.len();
+        seats.answer(&self.wakes, Answer::Alone, &self.subscription, ended);
+        drop(seats);
+        self.failed("open", keys, error);
+    }
+
+    /// Gives `answer` to each member of `flight`.
+    fn give(&self, flight: &[usize], answer: Answer) {
+        let mut seats = self.seats.lock();
+        for &index in flight {
+            seats.seats[index].answer = answer;
+            self.wakes[index].notify_one();
+        }
+    }
+
+    /// Waits until each member of `flight` reported `ready`, or one left
+    /// before it did. Returns `true` when every member reported `ready`. The
+    /// clock ends the wait with `false`.
+    async fn votes(&self, flight: &[usize], signal: Signal<'_>) -> bool {
+        loop {
+            let mut woken = pin!(self.task.notified());
+            woken.as_mut().enable();
+            {
+                let seats = self.seats.lock();
+                let mut ready = true;
+                for &index in flight {
+                    let seat = &seats.seats[index];
+                    if !seat.ready && !seat.held {
+                        return false;
+                    }
+                    ready &= seat.ready;
+                }
+                if ready {
+                    return true;
+                }
+            }
+            select! {
+                () = woken => {}
+                () = signal.on_cancel() => return false,
+            }
+        }
+    }
+}
+
+impl<B: Batch> Drop for Closing<'_, B> {
+    fn drop(&mut self) {
+        let lane = self.0;
+        {
+            let mut guard = lane.seats.lock();
+            let seats = &mut *guard;
+            seats.closed = true;
+            seats.gathering.clear();
+            for index in 0..seats.seats.len() {
+                if take(&mut seats.seats[index].named)
+                    && let Some(object) = seats.release(index, &lane.subscription)
+                {
+                    tokio::spawn(abort(object, Scope::Attempt));
+                }
+            }
+        }
+        lane.wakes.iter().for_each(Notify::notify_one);
+        if !lane.close.is_cancelled() {
+            error!(
+                batch = type_name::<B>(),
+                "The lane of a shared batch stopped before its subscription closed it, so each \
+                 member flushes alone from now on. Find the batch method that panicked."
+            );
+        }
+    }
+}
 
 /// Serves `lane` until its subscription closes it. The factory of `table`
 /// makes the group objects.
@@ -57,7 +209,7 @@ struct Closing<'a, B>(&'a Lane<B>);
 /// plus the lane limit, or when the lane closes. A member waits on the lane
 /// at most that long. With the handler timeout and the phase floor, which is
 /// one lane limit, no attempt passes the timeout plus three lane limits,
-/// beside the time that a flight takes to obey its clock.
+/// plus the time that a flight takes to obey its clock.
 pub(crate) async fn serve<K>(lane: Arc<Lane<K::Batch>>, table: Arc<Table<K, K::Batch>>)
 where
     K: Kind<Batch: Merge>,
@@ -124,12 +276,12 @@ where
                 let made = select! {
                     made = kind.make() => made.map_err(Some),
                     () = sleep_until(deadline) => Err(None),
-                    () = lane.close.cancelled() => Err(None),
+                    () = lane.close.cancelled() => continue,
                 };
                 group = match made {
                     Ok(made) => Some(made),
                     Err(error) => {
-                        lane.alone(error.as_ref());
+                        lane.alone(error.as_ref(), ended);
                         None
                     }
                 };
@@ -155,23 +307,20 @@ async fn fly<B: Merge>(
     }
 
     let prepared = match group.pre_flush(signal) {
-        Some(prepare) => {
-            let span = span::<B>(Method::PreFlush, keys, links);
-            let name = type_name::<B>();
-            let result = run(span, name, Method::PreFlush, Scope::Group, signal, prepare);
-            Some(result.await.is_ok())
-        }
+        Some(prepare) => Some(group_step::<B, _>(Method::PreFlush, links, signal, prepare).await),
         None => None,
     };
     let result = match prepared {
-        None if flush(&mut group, links, signal).await => Ok(Answer::Flushed),
+        None if group_step::<B, _>(Method::Flush, links, signal, group.flush(signal)).await => {
+            Ok(Answer::Flushed)
+        }
         None => Err(("flush", Answer::Alone)),
         Some(false) => Err(("pre_flush", Answer::Alone)),
         Some(true) => {
             lane.give(flight, Answer::Prepared);
             if lane.votes(flight, signal).await {
                 lane.give(flight, Answer::Commit);
-                if flush(&mut group, links, signal).await {
+                if group_step::<B, _>(Method::Flush, links, signal, group.flush(signal)).await {
                     Ok(Answer::Landed(true))
                 } else {
                     Err(("flush", Answer::Landed(false)))
@@ -184,28 +333,27 @@ async fn fly<B: Merge>(
 
     match result {
         Ok(answer) => lane.give(flight, answer),
-        Err((method, answer)) => {
-            lane.failed(method, keys, None);
+        Err((step, answer)) => {
+            lane.failed(step, keys, None);
             discard(group, signal).await;
             lane.give(flight, answer);
         }
     }
 }
 
-/// Flushes the group. Returns `true` when the flush returned `Ok`.
-async fn flush<B: Batch>(group: &mut B, links: &[SpanContext], signal: Signal<'_>) -> bool {
-    let span = span::<B>(Method::Flush, links.len(), links);
-    let flush = group.flush(signal);
-    run(
-        span,
-        type_name::<B>(),
-        Method::Flush,
-        Scope::Group,
-        signal,
-        flush,
-    )
-    .await
-    .is_ok()
+/// Runs one step of the group in a root span. Returns `true` when the step
+/// returned `Ok`.
+fn group_step<B: Batch, S>(
+    method: Method,
+    links: &[SpanContext],
+    signal: Signal<'_>,
+    step: S,
+) -> impl Future<Output = bool>
+where
+    S: Future<Output = Result<(), B::Error>>,
+{
+    let span = span::<B>(method, links);
+    run(span, type_name::<B>(), method, Scope::Group, signal, step).map(|result| result.is_ok())
 }
 
 /// Aborts a group that did not flush on a detached task, and waits for the
@@ -216,11 +364,6 @@ async fn discard<B: Batch>(group: B, signal: Signal<'_>) {
         _ = abort => {}
         () = signal.on_cancel() => {}
     }
-}
-
-/// Aborts one object that no flush finished.
-fn abort<B: Batch>(object: B, scope: Scope) -> impl Future<Output = ()> + Send + 'static {
-    release::<B, _>("abort", scope, object.abort())
 }
 
 /// Ends the objects of members that left: each gets `abort` on a detached
@@ -238,22 +381,14 @@ fn land<B>(lane: &Lane<B>, flight: &mut Vec<usize>, ended: &mut Vec<B>) {
     seats.flying = false;
     for index in flight.drain(..) {
         seats.seats[index].named = false;
-        let covered = matches!(
-            seats.seats[index].answer,
-            Answer::Flushed | Answer::Landed(true)
-        );
-        if let Some(object) = seats.release(index, &lane.subscription)
-            && !covered
-        {
-            ended.push(object);
-        }
+        ended.extend(seats.release(index, &lane.subscription));
     }
 }
 
 /// A root span of one group step, with a link to each member's span.
-fn span<B>(method: Method, keys: usize, links: &[SpanContext]) -> Span {
+fn span<B>(method: Method, links: &[SpanContext]) -> Span {
     let batch = type_name::<B>();
-    let keys = i64::try_from(keys).unwrap_or(i64::MAX);
+    let keys = i64::try_from(links.len()).unwrap_or(i64::MAX);
     let span = match method {
         Method::PreFlush => info_span!(parent: None, "batch.pre_flush", batch, batch.keys = keys),
         Method::Flush => info_span!(parent: None, "batch.flush", batch, batch.keys = keys),
@@ -262,158 +397,4 @@ fn span<B>(method: Method, keys: usize, links: &[SpanContext]) -> Span {
         span.add_link(link.clone());
     }
     span
-}
-
-impl<B: Merge> Lane<B> {
-    /// Decides the next step of the gathering, under the seat mutex. Takes
-    /// out the members that left, merges the members that joined, and moves
-    /// a due gathering into `flight`. Also returns a group object that a
-    /// leave made stale, for a detached abort.
-    fn next(
-        &self,
-        group: &mut Option<B>,
-        flight: &mut Vec<usize>,
-        links: &mut Vec<SpanContext>,
-        ended: &mut Vec<B>,
-    ) -> (Next, Option<B>) {
-        let closing = self.close.is_cancelled();
-        let mut guard = self.seats.lock();
-        let seats = &mut *guard;
-
-        let mut position = 0;
-        while let Some(&index) = seats.gathering.get(position) {
-            if seats.seats[index].held {
-                position += 1;
-                continue;
-            }
-            seats.gathering.remove(position);
-            seats.stale |= position < seats.merged;
-            seats.seats[index].named = false;
-            ended.extend(seats.release(index, &self.subscription));
-        }
-        let mut stale = None;
-        if seats.stale {
-            seats.stale = false;
-            seats.merged = 0;
-            stale = group.take();
-        }
-
-        if closing {
-            seats.closed = true;
-            seats.answer(&self.wakes, Answer::Alone);
-            return (Next::Exit, stale.or_else(|| group.take()));
-        }
-        let Some(earliest) = seats.earliest() else {
-            return (Next::Wait(None), stale);
-        };
-        let mut full = false;
-        if let Some(group) = group.as_mut() {
-            while let Some(&index) = seats.gathering.get(seats.merged)
-                && !full
-            {
-                if let Some(other) = &seats.seats[index].object {
-                    group.merge(other);
-                }
-                seats.merged += 1;
-                full = group.should_flush();
-            }
-        }
-
-        let lingered = earliest + self.linger;
-        let deadline = lingered + self.limit;
-        let due = full || self.subscription.free() == 0 || Instant::now() >= lingered;
-        let next = match (group.is_some(), seats.gathering.len()) {
-            (true, _) if due => {
-                flight.extend(seats.gathering.drain(..take(&mut seats.merged)));
-                links.extend(flight.iter().map(|&index| seats.seats[index].link.clone()));
-                seats.flying = true;
-                for &index in &seats.gathering {
-                    self.wakes[index].notify_one();
-                }
-                Next::Fly(deadline)
-            }
-            (false, 1) if due => {
-                seats.answer(&self.wakes, Answer::Alone);
-                Next::Wait(None)
-            }
-            (false, 2..) => Next::Make(deadline),
-            _ => Next::Wait(Some(lingered)),
-        };
-        (next, stale)
-    }
-
-    /// Returns the object of each member of the gathering, which then runs
-    /// alone. A factory that failed with `error` or met the clock ends the
-    /// gathering so.
-    fn alone(&self, error: Option<&B::Error>) {
-        let mut seats = self.seats.lock();
-        let keys = seats.gathering.len();
-        seats.answer(&self.wakes, Answer::Alone);
-        drop(seats);
-        self.failed("open", keys, error);
-    }
-
-    /// Gives `answer` to each member of `flight`.
-    fn give(&self, flight: &[usize], answer: Answer) {
-        let mut seats = self.seats.lock();
-        for &index in flight {
-            seats.seats[index].answer = answer;
-            self.wakes[index].notify_one();
-        }
-    }
-
-    /// Waits until each member of `flight` reported `ready`, or one left
-    /// before it did. Returns `true` when every member reported `ready`. The
-    /// clock ends the wait with `false`.
-    async fn votes(&self, flight: &[usize], signal: Signal<'_>) -> bool {
-        loop {
-            let mut woken = pin!(self.task.notified());
-            woken.as_mut().enable();
-            {
-                let seats = self.seats.lock();
-                let mut ready = true;
-                for &index in flight {
-                    let seat = &seats.seats[index];
-                    if !seat.ready && !seat.held {
-                        return false;
-                    }
-                    ready &= seat.ready;
-                }
-                if ready {
-                    return true;
-                }
-            }
-            select! {
-                () = woken => {}
-                () = signal.on_cancel() => return false,
-            }
-        }
-    }
-}
-
-impl<B> Drop for Closing<'_, B> {
-    fn drop(&mut self) {
-        let lane = self.0;
-        {
-            let mut guard = lane.seats.lock();
-            let seats = &mut *guard;
-            seats.closed = true;
-            seats.flying = false;
-            seats.merged = 0;
-            seats.gathering.clear();
-            for index in 0..seats.seats.len() {
-                if take(&mut seats.seats[index].named) {
-                    drop(seats.release(index, &lane.subscription));
-                }
-            }
-        }
-        lane.wakes.iter().for_each(Notify::notify_one);
-        if !lane.close.is_cancelled() {
-            error!(
-                batch = type_name::<B>(),
-                "The lane of a shared batch stopped before its subscription closed it, so each \
-                 member flushes alone from now on. Find the batch method that panicked."
-            );
-        }
-    }
 }

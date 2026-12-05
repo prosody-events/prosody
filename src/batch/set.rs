@@ -11,7 +11,6 @@ use std::any::type_name;
 use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
@@ -33,8 +32,7 @@ pub(crate) struct Layout {
     pub(crate) timeout: Duration,
     /// The stall threshold.
     pub(crate) stall: Duration,
-    /// The member places of the subscription's lanes. Below two, no lane
-    /// forms.
+    /// The member places of the subscription's lanes.
     pub(crate) places: usize,
     /// Whether each lane runs the group failure path on each flight.
     pub(crate) mock: bool,
@@ -111,26 +109,6 @@ pub(crate) mod sealed {
 
 pub(crate) use sealed::{Kind, Register, Single};
 
-/// Builds the tables, handles, and lanes of `definitions` for one
-/// subscription with `layout`. Each lane task starts on the current runtime.
-///
-/// # Errors
-///
-/// [`BatchConfigurationError::Linger`] for a linger above the lane limit.
-pub(crate) fn register<S: DefinitionSet>(
-    definitions: S,
-    layout: Layout,
-) -> Result<(S::Handles, S::Tables, Lanes), BatchConfigurationError> {
-    let places = if layout.places < 2 { 0 } else { layout.places };
-    let mut setup = Setup {
-        subscription: Subscription::new(layout.rows, places),
-        layout,
-        lanes: Lanes::new(CancellationToken::new(), layout.lane_limit()),
-    };
-    let (handles, tables) = definitions.register(&mut setup)?;
-    Ok((handles, tables, setup.lanes))
-}
-
 impl Layout {
     /// The time that a flight has beyond its linger, and the phase floor:
     /// a quarter of the smaller of the timeout and the rest of the stall
@@ -155,11 +133,6 @@ impl Layout {
 }
 
 impl Setup {
-    /// The table of `kind` at position `bit`, with its `lane`.
-    fn table<K, B: Batch>(&self, kind: K, bit: u8, lane: Option<Arc<Lane<B>>>) -> Arc<Table<K, B>> {
-        Arc::new(Table::new(kind, &self.subscription, bit, lane))
-    }
-
     /// The lane of a definition whose objects share flushes. No lane forms
     /// when the subscription has fewer than two member places.
     fn lane<B: Merge>(
@@ -181,15 +154,16 @@ impl Setup {
             });
         }
         let places = self.subscription.places();
+        let lane = places >= 2;
         info!(
             batch = type_name::<B>(),
             ?linger,
             lane_limit = ?limit,
-            places,
-            "A batch whose objects share flushes subscribed. When places is below two, no lane \
-             forms, and each object flushes alone."
+            lane,
+            places = i64::try_from(places).unwrap_or(i64::MAX),
+            "A batch whose objects can share flushes registered."
         );
-        Ok((places >= 2).then(|| {
+        Ok(lane.then(|| {
             let close = self.lanes.token();
             Lane::new(linger, limit, mock, &self.subscription, close)
         }))
@@ -231,7 +205,7 @@ impl<K: Kind> Single for Definition<K> {
         setup: &mut Setup,
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
-        let table = setup.table(self.0, bit, None);
+        let table = Arc::new(Table::new(self.0, &setup.subscription, bit, None));
         Ok((K::handle(&table), table))
     }
 }
@@ -247,7 +221,7 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self(Lingers { kind, linger }) = self;
         let lane = setup.lane(linger)?;
-        let table = setup.table(kind, bit, lane.clone());
+        let table = Arc::new(Table::new(kind, &setup.subscription, bit, lane.clone()));
         if let Some(lane) = lane {
             setup
                 .lanes
@@ -321,4 +295,23 @@ tuples! {
     (A a 0, B b 1, C c 2, D d 3, E e 4, F f 5)
     (A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6)
     (A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7)
+}
+
+/// Builds the tables, handles, and lanes of `definitions` for one
+/// subscription with `layout`. Each lane task starts on the current runtime.
+///
+/// # Errors
+///
+/// [`BatchConfigurationError::Linger`] for a linger above the lane limit.
+pub(crate) fn register<S: DefinitionSet>(
+    definitions: S,
+    layout: Layout,
+) -> Result<(S::Handles, S::Tables, Lanes), BatchConfigurationError> {
+    let mut setup = Setup {
+        subscription: Subscription::new(layout.rows, layout.places),
+        layout,
+        lanes: Lanes::new(layout.lane_limit()),
+    };
+    let (handles, tables) = definitions.register(&mut setup)?;
+    Ok((handles, tables, setup.lanes))
 }

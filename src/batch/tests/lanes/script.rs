@@ -35,8 +35,9 @@ pub(super) struct Key {
 pub(super) struct Attempt {
     /// The definitions that the handler uses.
     pub(super) uses: [bool; 2],
-    /// Whether each object of the attempt fails each of its steps.
-    pub(super) poison: bool,
+    /// For each definition, whether the attempt's object fails each of its
+    /// steps.
+    pub(super) poison: [bool; 2],
     /// Whether the handler fails.
     pub(super) fails: bool,
     /// The time of the handler call.
@@ -66,14 +67,14 @@ impl Case {
     /// Whether no step, event, or rule keeps the first attempts of the keys
     /// from sharing flushes.
     pub(super) fn clean(&self) -> bool {
-        self.places >= 2
+        self.places == 128
             && self.close.is_none()
             && self.revoke.is_none()
             && self.defs.iter().all(|def| def.fails.is_none() && !def.late)
             && self.keys.iter().all(|key| {
                 key.attempts.iter().all(|attempt| {
                     attempt.drop.is_none()
-                        && !attempt.poison
+                        && attempt.poison == [false; 2]
                         && !attempt.fails
                         && attempt.vote == StageVote::Ready
                 })
@@ -94,13 +95,12 @@ impl Case {
 impl Attempt {
     /// Whether the attempt succeeds when its key runs alone.
     pub(super) fn model(&self, defs: &[Script; 2]) -> bool {
-        let used = || self.uses.iter().zip(defs).filter(|(used, _)| **used);
-        if self.fails || (self.poison && used().count() > 0) {
+        if self.fails || (0..2).any(|def| self.uses[def] && self.poison[def]) {
             return false;
         }
         match self.vote {
             StageVote::Ready => true,
-            StageVote::Rejected => used().all(|(_, def)| !def.prepares),
+            StageVote::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].prepares),
             StageVote::Abandoned => false,
         }
     }
@@ -144,12 +144,12 @@ impl Attempt {
             } else {
                 [bool::arbitrary(g), bool::arbitrary(g)]
             },
-            poison: rare(g),
+            poison: [rare(g), rare(g)],
             fails: rare(g),
             work: if eligible {
                 Duration::ZERO
             } else {
-                millis(g, 400)
+                millis(g, 650)
             },
             stage: millis(g, 300),
             vote: if clean {
@@ -176,7 +176,11 @@ impl Arbitrary for Case {
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {
             defs: [script(g, clean), script(g, clean)],
-            places: *g.choose(&[0, 2, 3, 128]).unwrap_or(&2),
+            places: if clean {
+                128
+            } else {
+                *g.choose(&[0, 1, 2, 3, 128]).unwrap_or(&2)
+            },
             keys,
             close: rare(g).then(|| millis(g, 1_500)),
             revoke: rare(g).then(|| (usize::from(u8::arbitrary(g)) % PARTITIONS, millis(g, 1_500))),
@@ -226,7 +230,7 @@ fn script(g: &mut Gen, clean: bool) -> Script {
         prepares: bool::arbitrary(g),
         threshold: 2 + usize::from(u8::arbitrary(g) % 5),
         fails: rare(g).then(|| {
-            *g.choose(&[Step::PreFlush, Step::Flush])
+            *g.choose(&[Step::Open, Step::PreFlush, Step::Flush])
                 .unwrap_or(&Step::Flush)
         }),
         late: rare(g),

@@ -75,40 +75,14 @@ impl TelemetryPartitionSender {
         });
     }
 
-    /// Emits a handler succeeded event for the given key. The event's time
-    /// excludes `lane`, the time that the handler waited on batch lanes, so
-    /// the handler's interval never counts another key's shared flush.
+    /// Emits a handler succeeded event for the given key.
     pub fn handler_succeeded(&self, key: Key, demand_type: DemandType, lane: Duration) {
-        let now = self.clock.now();
-        let timestamp = now.checked_sub(lane).unwrap_or(now);
-        let _ = self.tx.send(TelemetryEvent {
-            timestamp,
-            topic: self.topic,
-            partition: self.partition,
-            data: Arc::new(Data::Key(KeyEvent {
-                key,
-                demand_type,
-                state: KeyState::HandlerSucceeded,
-            })),
-        });
+        self.handler_ended(key, demand_type, lane, KeyState::HandlerSucceeded);
     }
 
-    /// Emits a handler failed event for the given key. The event's time
-    /// excludes `lane`, the time that the handler waited on batch lanes, so
-    /// the handler's interval never counts another key's shared flush.
+    /// Emits a handler failed event for the given key.
     pub fn handler_failed(&self, key: Key, demand_type: DemandType, lane: Duration) {
-        let now = self.clock.now();
-        let timestamp = now.checked_sub(lane).unwrap_or(now);
-        let _ = self.tx.send(TelemetryEvent {
-            timestamp,
-            topic: self.topic,
-            partition: self.partition,
-            data: Arc::new(Data::Key(KeyEvent {
-                key,
-                demand_type,
-                state: KeyState::HandlerFailed,
-            })),
-        });
+        self.handler_ended(key, demand_type, lane, KeyState::HandlerFailed);
     }
 
     /// Emits a message dispatched event.
@@ -295,6 +269,23 @@ impl TelemetryPartitionSender {
             timer_type,
             source,
         );
+    }
+
+    /// Emits the end of a handler call in `state`. The event's time excludes
+    /// `lane`, the time that the handler waited on batch lanes, so the
+    /// handler's interval never counts another key's shared flush.
+    fn handler_ended(&self, key: Key, demand_type: DemandType, lane: Duration, state: KeyState) {
+        let now = self.clock.now();
+        let _ = self.tx.send(TelemetryEvent {
+            timestamp: now.checked_sub(lane).unwrap_or(now),
+            topic: self.topic,
+            partition: self.partition,
+            data: Arc::new(Data::Key(KeyEvent {
+                key,
+                demand_type,
+                state,
+            })),
+        });
     }
 }
 

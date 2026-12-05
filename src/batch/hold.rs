@@ -113,7 +113,8 @@ struct State {
     effects: Effects,
 }
 
-/// The lane time of a session.
+/// The lane time of a session. The count and the start stay two fields: a
+/// pair type grows the code and still needs a `None` arm in the drop.
 #[derive(Default)]
 struct LaneTime {
     /// The count of live waits.
@@ -137,7 +138,7 @@ enum Hold {
 
 impl HoldGate {
     /// The lane access of a run of the phases. `join` is whether the run may
-    /// join a lane. The event of a queued key never joins.
+    /// join a lane, per [`Share`].
     pub(super) fn share(&self, join: bool) -> Share<'_> {
         let join = join && !self.state.lock().queued;
         Share { gate: self, join }
@@ -165,23 +166,23 @@ impl HoldGate {
         loop {
             let mut left = pin!(self.left.notified());
             left.as_mut().enable();
+            let now = Instant::now();
             let (live, spent) = {
                 let state = self.state.lock();
-                let now = Instant::now();
                 (
                     state.lane.waits > 0,
                     state.lane.total(now).saturating_sub(base),
                 )
             };
-            if live {
-                left.await;
-                continue;
-            }
             let deadline = start + budget + spent;
-            if Instant::now() >= deadline {
+            if now >= deadline {
                 return;
             }
-            sleep_until(deadline).await;
+            if live {
+                left.await;
+            } else {
+                sleep_until(deadline).await;
+            }
         }
     }
 
@@ -367,7 +368,7 @@ impl Holds<'_> {
     }
 
     /// Marks the session's event as one that the key's queue held.
-    pub(crate) fn queue(&self) {
+    pub(crate) fn mark_queued(&self) {
         self.gate.state.lock().queued = true;
     }
 }
@@ -412,10 +413,7 @@ impl LaneTime {
 /// Measures the lane time of the session of `context` from the call on. A
 /// context without a session has none.
 pub(crate) fn lane_time<C: EventContext>(context: &C) -> impl Fn() -> Duration + Send + use<C> {
-    let session = context.state(Registered::new(LifecycleAccess)).ok();
-    let base = session
-        .as_ref()
-        .map_or(Duration::ZERO, |session| session.holds().gate.lane_time());
+    let (session, base) = lane_start(context);
     move || {
         session.as_ref().map_or(Duration::ZERO, |session| {
             session.holds().gate.lane_time().saturating_sub(base)
@@ -425,21 +423,35 @@ pub(crate) fn lane_time<C: EventContext>(context: &C) -> impl Fn() -> Duration +
 
 /// Completes when `budget` of time outside the lane waits of the session of
 /// `context` passed. It counts from the call. This is how lane time never
-/// counts against the handler timeout or the phase floor. A context without
-/// a session counts all time.
+/// counts against the handler timeout or the phase floor.
 pub(crate) fn budget<C: EventContext>(
     context: &C,
     budget: Duration,
 ) -> impl Future<Output = ()> + Send + use<C> {
     let start = Instant::now();
-    let session = context.state(Registered::new(LifecycleAccess)).ok();
+    let (session, base) = lane_start(context);
+    async move {
+        match session {
+            Ok(session) => session.holds().gate.budget(start, base, budget).await,
+            // A terminated context has no session, so it counts all time.
+            Err(_) => sleep_until(start + budget).await,
+        }
+    }
+}
+
+/// Runs `work` inside one lane wait of the session of `context`.
+#[cfg(test)]
+pub(crate) async fn in_lane<C: EventContext, F: Future>(context: &C, work: F) -> F::Output {
+    let session = context.state(Registered::new(LifecycleAccess));
+    let _wait = session.as_ref().map(|session| session.holds().gate.wait());
+    work.await
+}
+
+/// The session of `context`, and its lane time now.
+fn lane_start<C: EventContext>(context: &C) -> (Result<C::State, StateAccessError>, Duration) {
+    let session = context.state(Registered::new(LifecycleAccess));
     let base = session
         .as_ref()
         .map_or(Duration::ZERO, |session| session.holds().gate.lane_time());
-    async move {
-        match session {
-            Some(session) => session.holds().gate.budget(start, base, budget).await,
-            None => sleep_until(start + budget).await,
-        }
-    }
+    (session, base)
 }

@@ -24,15 +24,14 @@ static DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-/// Whose object a call works on. The count of `alone` calls over the count of
-/// `group` calls is the rate of failed groups.
+/// Whose object a call works on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Scope {
+pub(super) enum Scope {
     /// The object of one attempt.
     Attempt,
     /// The group object of a lane.
     Group,
-    /// The object of one attempt, after its lane returned it.
+    /// The object of one attempt, after a failed group returned it.
     Alone,
 }
 
@@ -47,15 +46,7 @@ impl Scope {
     }
 }
 
-/// The span of one call of an attempt's object: a child of the current span.
-pub(super) fn span(batch: &'static str, method: Method) -> Span {
-    match method {
-        Method::PreFlush => info_span!("batch.pre_flush", batch),
-        Method::Flush => info_span!("batch.flush", batch),
-    }
-}
-
-/// Flushes one of Prosody's own batches as [`run`] flushes a user object.
+/// Flushes one of Prosody's own batches as [`call`] flushes a user object.
 pub(super) fn effect<S, E, F>(
     batch: &'static str,
     signal: Signal<'_>,
@@ -65,13 +56,27 @@ where
     S: Future<Output = Result<(), E>>,
     E: ClassifyError + Display,
 {
-    let span = span(batch, Method::Flush);
-    run(span, batch, Method::Flush, Scope::Attempt, signal, step).map(move |result| {
+    call(batch, Method::Flush, Scope::Attempt, signal, step).map(move |result| {
         result.err().map(|failure| PhaseFailure::Effect {
             batch,
             category: failure.category,
         })
     })
+}
+
+/// Runs one phase step of an attempt's object in a child of the current span.
+pub(super) fn call<S, E>(
+    batch: &'static str,
+    method: Method,
+    scope: Scope,
+    signal: Signal<'_>,
+    step: S,
+) -> impl Future<Output = Result<(), BatchFailure<E>>>
+where
+    S: Future<Output = Result<(), E>>,
+    E: ClassifyError + Display,
+{
+    run(span(batch, method), batch, method, scope, signal, step)
 }
 
 /// Runs one phase step of `batch` in `span`, and records its duration. See
@@ -137,6 +142,14 @@ where
             "A batch object failed in its last call. Prosody continues, because this call cannot \
              change the outcome of the event. Find why the target of the batch failed."
         );
+    }
+}
+
+/// The span of one call of an attempt's object: a child of the current span.
+fn span(batch: &'static str, method: Method) -> Span {
+    match method {
+        Method::PreFlush => info_span!("batch.pre_flush", batch),
+        Method::Flush => info_span!("batch.flush", batch),
     }
 }
 

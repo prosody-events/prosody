@@ -1,6 +1,6 @@
 //! Lane time: the union of a session's lane waits, which no budget counts.
 
-use crate::batch::budget;
+use crate::batch::{budget, lane_time};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
@@ -16,17 +16,21 @@ use tokio::time::{Instant, sleep};
 /// The budget that each case measures.
 const BUDGET: u64 = 300;
 
-/// Lane waits as start and length in milliseconds. Each start is 5 ms off
-/// the 10 ms grid that each length and the budget keep, so no wait starts or
-/// ends at the instant of a budget deadline.
+/// Lane waits as start and length in milliseconds, and the start `at` of the
+/// budget. Each start is 5 ms off the 10 ms grid that each length and the
+/// budget keep. So some waits start before the budget, or contain its start.
 #[derive(Clone, Debug)]
-struct Waits(Vec<(u64, u64)>);
+struct Waits {
+    at: u64,
+    waits: Vec<(u64, u64)>,
+}
 
 /// The lane time of a session is the union of its waits, also when they
-/// overlap. A budget completes when it passed outside every wait.
+/// overlap. A budget completes when it passed outside every wait since its
+/// start, and a lane time measure counts only the waits since its start.
 #[test]
 fn prop_lane_time_excluded() {
-    fn property(Waits(waits): Waits) -> TestResult {
+    fn property(Waits { at, waits }: Waits) -> TestResult {
         let runtime = match Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -43,18 +47,19 @@ fn prop_lane_time_excluded() {
         let gate = holds.gate();
         let (fired, lane) = runtime.block_on(async {
             let start = Instant::now();
-            let budget = budget(&context, Duration::from_millis(BUDGET));
-            let fired = async {
-                budget.await;
-                start.elapsed()
+            let measured = async {
+                sleep(Duration::from_millis(at)).await;
+                let lane = lane_time(&context);
+                budget(&context, Duration::from_millis(BUDGET)).await;
+                (start.elapsed(), lane)
             };
             let waits = join_all(waits.iter().map(|&(begin, length)| async move {
                 sleep(Duration::from_millis(begin)).await;
                 let _wait = gate.wait();
                 sleep(Duration::from_millis(length)).await;
             }));
-            let (fired, _) = join(fired, waits).await;
-            (fired, gate.lane_time())
+            let ((fired, lane), _) = join(measured, waits).await;
+            (fired, lane())
         });
 
         let end = waits
@@ -62,20 +67,20 @@ fn prop_lane_time_excluded() {
             .map(|(begin, length)| begin + length)
             .max()
             .unwrap_or(0);
-        let covered = |at: u64| {
+        let covered = |time: u64| {
             waits
                 .iter()
-                .any(|&(begin, length)| begin <= at && at < begin + length)
+                .any(|&(begin, length)| begin <= time && time < begin + length)
         };
-        let union = (0..end).filter(|&at| covered(at)).count();
-        let expected = (0..=end + BUDGET)
-            .scan(0, |outside, at| {
-                *outside += u64::from(!covered(at));
-                Some((at + 1, *outside))
+        let union: u64 = (at..end).map(|time| u64::from(covered(time))).sum();
+        let expected = (at..=at.max(end) + BUDGET)
+            .scan(0, |outside, time| {
+                *outside += u64::from(!covered(time));
+                Some((time + 1, *outside))
             })
             .find(|&(_, outside)| outside == BUDGET)
-            .map_or(0, |(at, _)| at);
-        if lane != Duration::from_millis(u64::try_from(union).unwrap_or(u64::MAX)) {
+            .map_or(0, |(time, _)| time);
+        if lane != Duration::from_millis(union) {
             return TestResult::error(format!("lane time {lane:?}, union {union} ms"));
         }
         if fired != Duration::from_millis(expected) {
@@ -96,16 +101,19 @@ impl Arbitrary for Waits {
                 (begin, length)
             })
             .collect();
-        Self(waits)
+        Self {
+            at: u64::from(u8::arbitrary(g) % 30) * 10 + 5,
+            waits,
+        }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let waits = self.0.clone();
+        let Self { at, waits } = self.clone();
         let count = if waits.len() > 1 { waits.len() } else { 0 };
         Box::new((0..count).map(move |index| {
             let mut fewer = waits.clone();
             fewer.remove(index);
-            Self(fewer)
+            Self { at, waits: fewer }
         }))
     }
 }

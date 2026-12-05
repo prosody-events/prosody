@@ -9,11 +9,10 @@
 //! or the member runs the object's steps alone.
 //!
 //! A member's phase-1 step waits for its lane's vote, never for a decision. A
-//! member reports `ready` only when every phase-1 step of its attempt
-//! succeeded, and its phase 2 starts only after each of its prepared lanes
-//! decided. The group flushes only after every member reported `ready`. A
-//! member that leaves before it reports `ready` votes no, and after it
-//! reports `ready` its vote stands.
+//! member reports `ready` only with [`Joined`](super::tables::Joined). The
+//! group flushes only after every member reported `ready`. A member that
+//! leaves before it reports `ready` votes no, and after it reports `ready`
+//! its vote stands.
 //!
 //! A failed group never fails a member: the member runs its own object
 //! alone. The lane holds objects and returns only answers and objects, and
@@ -27,6 +26,7 @@ pub(crate) use member::{Committer, Decision, Seated, Vote, Voter};
 pub(crate) use task::serve;
 
 use super::Batch;
+use super::step::{Scope, release};
 use super::table::Subscription;
 use crate::error::log_at;
 use futures::future::join_all;
@@ -77,14 +77,16 @@ pub(crate) struct Lane<B> {
 /// is sync and does no I/O. It never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
-    /// The free seats.
+    /// The free seats. Never empty while the subscription has a free place,
+    /// so the fallback in `join` does not run.
     free: Vec<usize>,
     /// The seats of the next flight, in join order.
     gathering: Vec<usize>,
     /// How many members at the front of the gathering the group object
     /// holds. Zero when the lane task has no group object.
     merged: usize,
-    /// Whether a member that the group object holds left the gathering.
+    /// Whether the group object must go: a member that it holds left, or
+    /// fewer than two members remain.
     stale: bool,
     /// Whether a flight runs.
     flying: bool,
@@ -97,7 +99,8 @@ struct Seating<B> {
 /// The object stays in the seat from the join until the lane answers the
 /// member's vote, or until the member takes it back. The lane takes the
 /// object only when its member left. A seat is free when neither its member
-/// nor a gathering or a flight holds it.
+/// nor the lane holds it. Each site that clears `held` or `named` calls
+/// [`Seating::release`], which decides how the object ends.
 struct Seat<B> {
     object: Option<B>,
     joined: Instant,
@@ -113,14 +116,19 @@ struct Seat<B> {
     answer: Answer,
 }
 
-/// How far the flight of a seat came. Each answer follows the one before it.
+/// How far the flight of a seat came. An answer moves from `None` to
+/// `Flushed`, `Returned`, `Alone`, or `Prepared`. `Prepared` moves to `Commit`
+/// or `Abort`, and `Commit` moves to `Landed`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Answer {
     #[default]
     None,
     /// The group had no prepare, and its flush returned `Ok`.
     Flushed,
-    /// The lane returned the object, and the member runs it alone.
+    /// The lane returned the object with no group, and the member runs it as
+    /// its own.
+    Returned,
+    /// A failed group returned the object, and the member runs it alone.
     Alone,
     /// The group prepared.
     Prepared,
@@ -173,7 +181,9 @@ impl<B> Lane<B> {
             failed: AtomicBool::new(false),
         })
     }
+}
 
+impl<B: Batch> Lane<B> {
     /// Seats `object` in the gathering. Gives the object back when the lane
     /// closed, or when the subscription has no free member place.
     pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
@@ -202,15 +212,14 @@ impl<B> Lane<B> {
         self.task.notify_one();
         Ok(Seated::new(Arc::clone(self), seat))
     }
-}
 
-impl<B: Batch> Lane<B> {
     /// Logs a failed group, with the factory's `error` when the factory
     /// failed. The first failure of the lane logs at warn, and each later one
     /// at debug, because each member flushes alone and decides its own
-    /// outcome. The span of a failed group step holds that step's error.
-    fn failed(&self, method: &'static str, keys: usize, error: Option<&B::Error>) {
-        let level = if self.failed.swap(true, Ordering::Relaxed) {
+    /// outcome. A close logs at debug. The span of a failed group step holds
+    /// that step's error.
+    fn failed(&self, step: &'static str, keys: usize, error: Option<&B::Error>) {
+        let level = if self.close.is_cancelled() || self.failed.swap(true, Ordering::Relaxed) {
             Level::DEBUG
         } else {
             Level::WARN
@@ -218,24 +227,26 @@ impl<B: Batch> Lane<B> {
         log_at!(
             level,
             batch = type_name::<B>(),
-            method,
-            keys,
+            step,
+            keys = i64::try_from(keys).unwrap_or(i64::MAX),
             error = error.map(display),
             "A shared flush of a batch failed, so each member flushes its own object alone. No \
-             event fails because of it. Find why the target of the batch failed."
+             event fails because of it. If it repeats, find why that step of the group failed."
         );
     }
 }
 
 impl<B> Seating<B> {
     /// Frees seat `index` when neither its member nor the lane holds it, and
-    /// gives its place back. Returns the object that the seat still held.
+    /// gives its place back. Returns the object that the seat still held when
+    /// no flush covered its work. A covered object drops.
     fn release(&mut self, index: usize, subscription: &Subscription) -> Option<B> {
         let seat = &mut self.seats[index];
         if seat.held || seat.named {
             return None;
         }
-        let object = seat.object.take();
+        let covered = matches!(seat.answer, Answer::Flushed | Answer::Landed(true));
+        let object = seat.object.take().filter(|_| !covered);
         *seat = Seat::new(seat.joined);
         self.free.push(index);
         subscription.unplace();
@@ -251,14 +262,21 @@ impl<B> Seating<B> {
     }
 
     /// Gives `answer` to each member of the gathering, and ends the
-    /// gathering.
-    fn answer(&mut self, wakes: &[Notify], answer: Answer) {
+    /// gathering. Takes the object of each member that left into `ended`.
+    fn answer(
+        &mut self,
+        wakes: &[Notify],
+        answer: Answer,
+        subscription: &Subscription,
+        ended: &mut Vec<B>,
+    ) {
         self.merged = 0;
-        for index in self.gathering.drain(..) {
+        while let Some(index) = self.gathering.pop() {
             let seat = &mut self.seats[index];
             seat.answer = answer;
             seat.named = false;
             wakes[index].notify_one();
+            ended.extend(self.release(index, subscription));
         }
     }
 }
@@ -278,10 +296,10 @@ impl<B> Seat<B> {
 }
 
 impl Lanes {
-    /// The lanes of a subscription that `close` closes.
-    pub(super) fn new(close: CancellationToken, limit: Duration) -> Self {
+    /// The lanes of a subscription, which wait up to `limit` at a close.
+    pub(super) fn new(limit: Duration) -> Self {
         Self {
-            close,
+            close: CancellationToken::new(),
             tasks: Vec::new(),
             limit,
         }
@@ -322,4 +340,9 @@ impl Drop for Lanes {
     fn drop(&mut self) {
         self.close.cancel();
     }
+}
+
+/// Aborts one object that no flush finished.
+fn abort<B: Batch>(object: B, scope: Scope) -> impl Future<Output = ()> + Send + 'static {
+    release::<B, _>("abort", scope, object.abort())
 }

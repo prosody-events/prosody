@@ -1,6 +1,5 @@
 //! The probe batch of the lane tests: a `Merge` object that logs each call,
-//! and checks the two-phase order at each flush
-//! of a prepared object.
+//! and checks the two-phase order at each flush of a prepared object.
 
 use crate::batch::{AsyncFactory, Batch, Factory, Merge, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -14,11 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::task::yield_now;
+use tokio::time::sleep;
 
-/// A scripted failure of a probe step.
-#[derive(Debug, Error)]
-#[error("lane probe step failed")]
-pub(super) struct ProbeError;
+tokio::task_local! {
+    /// Set while a handler runs, so a factory can tell the open of an
+    /// attempt's object from the open of a lane's group.
+    pub(super) static HANDLER: ();
+}
 
 /// The script of one definition.
 #[derive(Clone, Copy, Debug)]
@@ -35,9 +36,10 @@ pub(super) struct Script {
     pub(super) linger: Duration,
 }
 
-/// A step of an object.
+/// A step of an object. Only an async factory runs `Open`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Step {
+    Open,
     PreFlush,
     Flush,
 }
@@ -102,12 +104,6 @@ pub(super) struct Make {
 /// The factory of a definition that opens its objects.
 #[derive(Clone)]
 pub(super) struct Open(pub(super) Make);
-
-impl ClassifyError for ProbeError {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Transient
-    }
-}
 
 impl Trace {
     /// Adds the stage of attempt `attempt`.
@@ -196,6 +192,9 @@ impl Batch for Work {
     async fn flush(&mut self, signal: Signal<'_>) -> Result<(), ProbeError> {
         if self.prepared {
             self.check_order();
+        } else if self.script.prepares {
+            let violation = format!("object {} flushed without its prepare", self.id);
+            self.trace.violate(violation);
         }
         let late = self.group() && self.script.late;
         let result = self.result(Step::Flush);
@@ -288,7 +287,13 @@ impl Factory for Make {
 impl AsyncFactory for Open {
     type Batch = Work;
 
+    /// Fails the open of a group after one step when the script says so.
     async fn open(&self) -> Result<Work, ProbeError> {
+        let group = HANDLER.try_with(|()| ()).is_err();
+        if group && self.0.script.fails == Some(Step::Open) {
+            sleep(Duration::from_millis(50)).await;
+            return Err(ProbeError);
+        }
         yield_now().await;
         Ok(self.0.make())
     }
@@ -299,5 +304,16 @@ async fn step(late: Option<Signal<'_>>) {
     yield_now().await;
     if let Some(signal) = late {
         signal.on_cancel().await;
+    }
+}
+
+/// A scripted failure of a probe step.
+#[derive(Debug, Error)]
+#[error("lane probe step failed")]
+pub(super) struct ProbeError;
+
+impl ClassifyError for ProbeError {
+    fn classify_error(&self) -> ErrorCategory {
+        ErrorCategory::Transient
     }
 }

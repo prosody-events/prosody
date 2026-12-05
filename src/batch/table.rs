@@ -78,14 +78,15 @@ impl Subscription {
     }
 
     /// The member places that no member holds.
-    pub(crate) fn free(&self) -> usize {
-        self.unplaced.load(Ordering::Acquire)
+    pub(crate) fn unplaced(&self) -> usize {
+        self.unplaced.load(Ordering::Relaxed)
     }
 
-    /// Takes a free member place. Returns `false` when none is free.
+    /// Takes a free member place. Returns `false` when none is free. The
+    /// count publishes no data: each seat write is under the seat mutex.
     pub(crate) fn place(&self) -> bool {
         self.unplaced
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                 free.checked_sub(1)
             })
             .is_ok()
@@ -93,7 +94,7 @@ impl Subscription {
 
     /// Gives a member place back.
     pub(crate) fn unplace(&self) {
-        self.unplaced.fetch_add(1, Ordering::AcqRel);
+        self.unplaced.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Claims a free row. Waits for one when every row is in use.

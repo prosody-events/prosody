@@ -25,7 +25,7 @@ where
     T::Payload: crate::EventIdentity,
     B: ClientBackend<MessageCodec<T>>,
 {
-    pub(super) async fn reader(
+    async fn reader(
         &self,
     ) -> Result<
         StateReaderClient<MessageCodec<T>, B::Reader>,

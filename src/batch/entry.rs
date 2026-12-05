@@ -3,7 +3,8 @@
 use super::error::{BatchFailure, Method};
 use super::hold::{HoldGate, Share};
 use super::lane::{Committer, Decision, Lane, Vote, Voter};
-use super::step::{Scope, release, run, span};
+use super::step::{Scope, call, release};
+use super::tables::{Joined, Ready};
 use super::{Batch, Signal};
 use crate::error::ErrorCategory;
 use std::any::type_name;
@@ -22,7 +23,7 @@ pub struct Entry<B: Batch> {
     step: Step<B>,
     /// The lane of the definition, if it has one.
     lane: Option<Arc<Lane<B>>>,
-    /// Whether the object runs its steps alone after its lane returned it.
+    /// Whether a failed group returned the object.
     scope: Scope,
 }
 
@@ -48,17 +49,6 @@ pub struct Tally {
     pub(super) failed: bool,
 }
 
-/// Proof that every phase-1 step of a run returned `Ok`. Only `phases` makes
-/// it. An object reports `ready` to its lane only with it.
-pub struct Joined(pub(super) ());
-
-/// Proof that every phase-1 step of a run succeeded, and that each lane that
-/// prepared the run's work decided. Phase 2 takes it, and only `phases` makes
-/// it, from the votes and the decisions of the same run. So a prepared
-/// object flushes only after every other step of phase 1 succeeded, and
-/// after each prepared lane of the run decided.
-pub struct Ready(pub(super) ());
-
 impl Tally {
     pub(super) fn with(self, other: Self) -> Self {
         Self {
@@ -75,14 +65,6 @@ impl<B: Batch> Step<B> {
             Ok(()) if method == Method::PreFlush => Self::Prepared,
             Ok(()) => Self::Flushed,
             Err(failure) => Self::Failed(failure),
-        }
-    }
-
-    /// The category of a failed step.
-    pub(super) fn category(&self) -> Option<ErrorCategory> {
-        match self {
-            Self::Failed(failure) => Some(failure.category),
-            _ => None,
         }
     }
 }
@@ -104,18 +86,18 @@ impl<B: Batch> Entry<B> {
         if let Some(lane) = self.lane.as_ref().filter(|_| share.join())
             && let Some(batch) = self.slot.take()
         {
-            let vote = match lane.join(batch) {
+            let (batch, vote) = match lane.join(batch) {
                 Ok(seated) => {
                     let _wait = share.wait();
                     seated.vote(signal).await
                 }
-                Err(batch) => (batch, Vote::Alone),
+                Err(batch) => (batch, Vote::Returned),
             };
-            let (batch, vote) = vote;
             *self.slot = Some(batch);
             match vote {
                 Vote::Flushed => self.step = Step::Flushed,
                 Vote::Prepared(voter) => self.step = Step::Voted(voter),
+                Vote::Returned => return self.step_one(signal).await,
                 Vote::Alone => return self.alone(signal).await,
             }
             return self.tally();
@@ -150,7 +132,7 @@ impl<B: Batch> Entry<B> {
     /// Phase 2: flushes a prepared object, or waits for the flush of a
     /// committed group. After a failed group flush, the object prepares and
     /// flushes alone.
-    pub(super) async fn phase_two(&mut self, share: Share<'_>, signal: Signal<'_>) {
+    pub(super) async fn phase_two(&mut self, _ready: &Ready, share: Share<'_>, signal: Signal<'_>) {
         match replace(&mut self.step, Step::Fresh) {
             Step::Committed(committer) => {
                 let landed = {
@@ -166,10 +148,8 @@ impl<B: Batch> Entry<B> {
             step => self.step = step,
         }
         if let (Step::Prepared, Some(batch)) = (&self.step, self.slot.as_mut()) {
-            let name = type_name::<B>();
             let flush = batch.flush(signal);
-            let span = span(name, Method::Flush);
-            let result = run(span, name, Method::Flush, self.scope, signal, flush).await;
+            let result = call(type_name::<B>(), Method::Flush, self.scope, signal, flush).await;
             self.step = Step::after(Method::Flush, result);
         }
     }
@@ -185,13 +165,11 @@ impl<B: Batch> Entry<B> {
         if let Some(batch) = self.slot.as_mut() {
             let name = type_name::<B>();
             let (method, result) = if let Some(prepare) = batch.pre_flush(signal) {
-                let span = span(name, Method::PreFlush);
-                let result = run(span, name, Method::PreFlush, self.scope, signal, prepare).await;
+                let result = call(name, Method::PreFlush, self.scope, signal, prepare).await;
                 (Method::PreFlush, result)
             } else {
-                let flush = batch.flush(signal);
-                let span = span(name, Method::Flush);
-                let result = run(span, name, Method::Flush, self.scope, signal, flush).await;
+                let result =
+                    call(name, Method::Flush, self.scope, signal, batch.flush(signal)).await;
                 (Method::Flush, result)
             };
             self.step = Step::after(method, result);
@@ -200,7 +178,7 @@ impl<B: Batch> Entry<B> {
     }
 
     /// The votes of this object. A lane step counts as prepared.
-    pub(super) fn tally(&self) -> Tally {
+    fn tally(&self) -> Tally {
         Tally {
             prepared: matches!(
                 self.step,
@@ -221,7 +199,10 @@ impl<B: Batch> Entry<B> {
 
     /// The category of a failed step.
     pub(super) fn category(&self) -> Option<ErrorCategory> {
-        self.step.category()
+        match &self.step {
+            Step::Failed(failure) => Some(failure.category),
+            _ => None,
+        }
     }
 
     pub(super) fn take_failure(&mut self) -> Option<BatchFailure<B::Error>> {

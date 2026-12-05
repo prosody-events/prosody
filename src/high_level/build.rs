@@ -7,6 +7,7 @@ use super::{
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::{LowLatencyMiddlewareConfiguration, PipelineMiddlewareConfiguration};
 use crate::state_reader::{ConsumerReaderBackend, StateReaderDependencies};
+use crate::{EventIdentity, EventType};
 
 /// Builds the consumer of `config` around `handler`. Returns the
 /// configuration with the result, so a failed build can keep it.
@@ -23,10 +24,9 @@ pub(super) async fn build_consumer<T, B, L, RP>(
 )
 where
     T: ClientHandler,
-    T::Payload: crate::EventIdentity,
+    T::Payload: EventIdentity + EventType + Clone,
     B: ClientBackend<MessageCodec<T>>,
     L: FallibleHandler<Payload = T::Payload> + Clone,
-    T::Payload: crate::EventType + Clone,
     B::Reader: ConsumerReaderBackend<MessageCodec<T>>,
     RP: ResponsePolicy<L>,
 {

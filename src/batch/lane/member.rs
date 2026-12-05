@@ -1,11 +1,12 @@
 //! The member side of a lane: tokens whose types give the order of the
-//! protocol. A member waits for its vote, reports `ready` only with proof
-//! that its phase 1 succeeded, and waits for the group flush only after a
-//! commit. The drop of a token at any point leaves the lane.
+//! protocol. A member waits for its vote, reports `ready` only with
+//! [`Joined`], and waits for the group flush only after a commit. The drop of
+//! a token at any point leaves the lane.
 
-use super::{Answer, Lane};
-use crate::batch::Signal;
-use crate::batch::entry::Joined;
+use super::{Answer, Lane, abort};
+use crate::batch::step::Scope;
+use crate::batch::tables::Joined;
+use crate::batch::{Batch, Signal};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
 use std::pin::pin;
@@ -23,26 +24,28 @@ static WAIT: LazyLock<Histogram<f64>> = LazyLock::new(|| {
 });
 
 /// A member that waits for its lane's vote.
-pub(crate) struct Seated<B>(Token<B>);
+pub(crate) struct Seated<B: Batch>(Token<B>);
 
 /// A member whose group prepared. It reports `ready` or leaves.
-pub(crate) struct Voter<B>(Token<B>);
+pub(crate) struct Voter<B: Batch>(Token<B>);
 
 /// A member whose lane commits the group. It waits for the group flush.
-pub(crate) struct Committer<B>(Token<B>);
+pub(crate) struct Committer<B: Batch>(Token<B>);
 
 /// The vote of a lane on one member's object.
-pub(crate) enum Vote<B> {
+pub(crate) enum Vote<B: Batch> {
     /// The group flushed the object's work.
     Flushed,
-    /// The member runs the object's steps alone.
+    /// The lane returned the object with no group.
+    Returned,
+    /// A failed group returned the object, and the member runs it alone.
     Alone,
     /// The group prepared the object's work.
     Prepared(Voter<B>),
 }
 
 /// The decision of a lane after its vote.
-pub(crate) enum Decision<B> {
+pub(crate) enum Decision<B: Batch> {
     /// Every member reported `ready`, and the group flushes.
     Commit(Committer<B>),
     /// The group failed. The member prepares its object alone.
@@ -50,12 +53,12 @@ pub(crate) enum Decision<B> {
 }
 
 /// The member's hold on its seat. Its drop leaves the lane.
-struct Token<B> {
+struct Token<B: Batch> {
     lane: Arc<Lane<B>>,
     seat: usize,
 }
 
-impl<B> Seated<B> {
+impl<B: Batch> Seated<B> {
     pub(super) fn new(lane: Arc<Lane<B>>, seat: usize) -> Self {
         Self(Token { lane, seat })
     }
@@ -72,7 +75,7 @@ impl<B> Seated<B> {
         let (object, answer) = loop {
             let mut woken = pin!(lane.wakes[*seat].notified());
             woken.as_mut().enable();
-            if let Some(found) = self.answer(signal.should_cancel(), deadline) {
+            if let Some(found) = self.take(signal.should_cancel(), deadline) {
                 break found;
             }
             select! {
@@ -84,7 +87,8 @@ impl<B> Seated<B> {
         WAIT.record(joined.elapsed().as_secs_f64(), &[]);
         let vote = match answer {
             Answer::Flushed => Vote::Flushed,
-            Answer::None | Answer::Alone => Vote::Alone,
+            Answer::None | Answer::Returned => Vote::Returned,
+            Answer::Alone => Vote::Alone,
             Answer::Prepared | Answer::Commit | Answer::Abort | Answer::Landed(_) => {
                 Vote::Prepared(Voter(self.0))
             }
@@ -94,7 +98,7 @@ impl<B> Seated<B> {
 
     /// Takes the object with the lane's answer, or takes it back from the
     /// gathering. `None` while the member must wait.
-    fn answer(&self, cancelled: bool, deadline: Instant) -> Option<(B, Answer)> {
+    fn take(&self, cancelled: bool, deadline: Instant) -> Option<(B, Answer)> {
         let Token { lane, seat } = &self.0;
         let mut guard = lane.seats.lock();
         let seats = &mut *guard;
@@ -103,7 +107,7 @@ impl<B> Seated<B> {
             let gathered = seats.gathering.iter().position(|index| index == seat);
             let leave = cancelled || (seats.flying && Instant::now() >= deadline);
             match gathered {
-                Some(position) if leave || seats.closed => {
+                Some(position) if leave => {
                     seats.gathering.remove(position);
                     seats.stale |= position < seats.merged;
                     seats.seats[*seat].named = false;
@@ -117,9 +121,9 @@ impl<B> Seated<B> {
     }
 }
 
-impl<B> Voter<B> {
-    /// Reports `ready`, and waits for the decision. Only a run whose phase 1
-    /// succeeded has the proof.
+impl<B: Batch> Voter<B> {
+    /// Reports `ready` with the proof of [`Joined`], and waits for the
+    /// decision.
     pub(crate) async fn ready(self, _joined: &Joined) -> Decision<B> {
         self.0.lane.seats.lock().seats[self.0.seat].ready = true;
         self.0.lane.task.notify_one();
@@ -134,7 +138,7 @@ impl<B> Voter<B> {
     }
 }
 
-impl<B> Committer<B> {
+impl<B: Batch> Committer<B> {
     /// Waits for the group flush. Returns `true` when it returned `Ok`.
     pub(crate) async fn landed(self) -> bool {
         self.0
@@ -144,7 +148,7 @@ impl<B> Committer<B> {
     }
 }
 
-impl<B> Token<B> {
+impl<B: Batch> Token<B> {
     /// Waits for an answer that `done` accepts, and returns it. A closed lane
     /// answers [`Answer::None`].
     async fn until<D: Fn(Answer) -> bool>(&self, done: D) -> Answer {
@@ -166,14 +170,16 @@ impl<B> Token<B> {
     }
 }
 
-impl<B> Drop for Token<B> {
+impl<B: Batch> Drop for Token<B> {
     fn drop(&mut self) {
         let object = {
             let mut seats = self.lane.seats.lock();
             seats.seats[self.seat].held = false;
             seats.release(self.seat, &self.lane.subscription)
         };
-        drop(object);
+        if let Some(object) = object {
+            tokio::spawn(abort(object, Scope::Attempt));
+        }
         self.lane.task.notify_one();
     }
 }

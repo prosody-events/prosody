@@ -14,7 +14,7 @@ use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
-use crate::consumer::partition::keyed::Arrival;
+pub(crate) use crate::consumer::partition::keyed::Arrival;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
@@ -27,13 +27,14 @@ use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, ProcessScope};
 
-/// The handles of one partition that each event's dispatch borrows.
+/// The shutdown signal, the timer manager, and the state manager of one
+/// partition, which each event's dispatch borrows.
 #[derive(Educe)]
 #[educe(Clone, Copy)]
-pub(crate) struct Shared<'a, S: TriggerStore, M> {
-    pub(crate) shutdown: &'a watch::Receiver<ShutdownPhase>,
-    pub(crate) timers: &'a TimerManager<S>,
-    pub(crate) states: &'a M,
+pub(crate) struct Services<'a, S: TriggerStore, M> {
+    pub(crate) shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
+    pub(crate) timer_manager: &'a TimerManager<S>,
+    pub(crate) state_manager: &'a M,
 }
 
 /// Processes one event in a fresh keyed-state session.
@@ -41,7 +42,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     event: UncommittedEvent<S, P>,
     arrival: Arrival,
     handler: &T,
-    shared: Shared<'_, S, M>,
+    services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     timer_spans: SpanRelation,
 ) where
@@ -50,16 +51,20 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let admission = shared
-        .states
-        .admit(event.key().clone(), shared.timers, shared.shutdown)
+    let Services {
+        shutdown_rx,
+        timer_manager,
+        state_manager,
+    } = services;
+    let admission = state_manager
+        .admit(event.key().clone(), timer_manager, shutdown_rx)
         .await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
                 message,
                 |context, message| handler.on_message(context, message, DemandType::Normal),
-                shared,
+                services,
                 dedup_identity,
                 admission,
                 arrival,
@@ -70,7 +75,7 @@ pub(crate) async fn process_event<T, S, M, P>(
             process_record(
                 message,
                 |context, message| handler.on_excise(context, message, DemandType::Normal),
-                shared,
+                services,
                 dedup_identity,
                 admission,
                 arrival,
@@ -78,7 +83,7 @@ pub(crate) async fn process_event<T, S, M, P>(
             .await;
         }
         UncommittedEvent::Timer(timer) => {
-            process_timer(timer, handler, shared, timer_spans, admission, arrival).await;
+            process_timer(timer, handler, services, timer_spans, admission, arrival).await;
         }
     }
 }
@@ -86,7 +91,11 @@ pub(crate) async fn process_event<T, S, M, P>(
 async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
-    shared: Shared<'_, S, M>,
+    Services {
+        shutdown_rx,
+        timer_manager,
+        state_manager,
+    }: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     admission: Admission,
     arrival: Arrival,
@@ -97,11 +106,6 @@ async fn process_record<S, M, Q, F, Fut>(
     F: FnOnce(PartitionEventContext<S, M::Session>, UncommittedMessage<Q>) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let Shared {
-        shutdown: shutdown_rx,
-        timers: timer_manager,
-        states: state_manager,
-    } = shared;
     if admission == Admission::Abandoned {
         message.abort().await;
         return;
@@ -122,7 +126,7 @@ async fn process_record<S, M, Q, F, Fut>(
         EventRef::Message { dedup_id },
         TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
     );
-    queue(&scope.handle(), arrival);
+    mark_queued(&scope.handle(), arrival);
     let context = PartitionEventContext::new(
         message.key().clone(),
         shutdown_rx.clone(),
@@ -142,7 +146,11 @@ async fn process_record<S, M, Q, F, Fut>(
 async fn process_timer<T, S, M, P>(
     timer: PendingTimer<S>,
     handler: &T,
-    shared: Shared<'_, S, M>,
+    Services {
+        shutdown_rx,
+        timer_manager,
+        state_manager,
+    }: Services<'_, S, M>,
     timer_spans: SpanRelation,
     admission: Admission,
     arrival: Arrival,
@@ -152,11 +160,6 @@ async fn process_timer<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static,
 {
-    let Shared {
-        shutdown: shutdown_rx,
-        timers: timer_manager,
-        states: state_manager,
-    } = shared;
     if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
         timer.abandon();
         return;
@@ -183,7 +186,7 @@ async fn process_timer<T, S, M, P>(
         event,
         TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
     );
-    queue(&scope.handle(), arrival);
+    mark_queued(&scope.handle(), arrival);
     let context = PartitionEventContext::new(
         firing.key().clone(),
         shutdown_rx.clone(),
@@ -204,11 +207,12 @@ async fn process_timer<T, S, M, P>(
     cloned_context.invalidate();
 }
 
-/// Marks the session of an event that waited in its key's queue, so the
-/// event never waits on a batch lane.
-fn queue<S: StateLifecycle>(session: &S, arrival: Arrival) {
+/// Marks the session of an event that waited in its key's queue. The arrival
+/// is a mark on the session, not an argument of the session constructor,
+/// because that constructor has over a hundred callers.
+fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
     if arrival == Arrival::Queued {
-        session.holds().queue();
+        session.holds().mark_queued();
     }
 }
 

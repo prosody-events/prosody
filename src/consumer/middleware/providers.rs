@@ -127,12 +127,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let join = shares(demand_type, message.response_requested());
         run(
             &self.tables,
             &self.outbox,
             self.floor,
-            join,
+            shares(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_message(context, message, demand_type),
         )
@@ -148,12 +147,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let join = shares(demand_type, message.response_requested());
         run(
             &self.tables,
             &self.outbox,
             self.floor,
-            join,
+            shares(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_excise(context, message, demand_type),
         )
@@ -169,12 +167,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let join = shares(demand_type, false);
         run(
             &self.tables,
             &self.outbox,
             self.floor,
-            join,
+            shares(demand_type, false),
             context,
             |context| self.handler.on_timer(context, trigger, demand_type),
         )

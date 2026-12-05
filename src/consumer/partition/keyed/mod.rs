@@ -39,10 +39,9 @@ mod test;
 type HashValue = u64;
 
 /// How a message reached its handler: at once, or after it waited in its
-/// key's queue. A key whose message waited has a backlog, so its event never
-/// waits on a batch lane.
+/// key's queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Arrival {
+pub(crate) enum Arrival {
     /// The key was free when the message arrived.
     Free,
     /// The message waited in its key's queue.

@@ -20,6 +20,7 @@ use async_stream::stream;
 use futures::StreamExt;
 use futures::stream::iter;
 use futures::stream::pending;
+use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use scc::{HashMap, HashSet};
@@ -67,10 +68,11 @@ fn marks_queued_arrivals(SimpleMessages(messages): SimpleMessages) -> TestResult
         let (open_tx, open_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(0_usize);
         let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-        let arrivals = Arc::new(parking_lot::Mutex::new(Vec::with_capacity(total)));
+        let arrivals = Arc::new(Mutex::new(Vec::with_capacity(total)));
         let end = stream! {
             open_tx.send_replace(true);
-            let _ = done_rx.clone().wait_for(|done| *done == total).await;
+            let done = done_rx.clone().wait_for(|done| *done == total).await.map(drop);
+            assert!(done.is_ok(), "the done channel closed before every handler ended");
             for message in [0_u8; 0] {
                 yield message;
             }
@@ -80,7 +82,11 @@ fn marks_queued_arrivals(SimpleMessages(messages): SimpleMessages) -> TestResult
             let (mut open, done) = (open_rx.clone(), done_tx.clone());
             async move {
                 arrivals.lock().push((key, arrival));
-                let _ = open.wait_for(|open| *open).await;
+                let opened = open.wait_for(|open| *open).await.map(drop);
+                assert!(
+                    opened.is_ok(),
+                    "the open channel closed before the stream opened it"
+                );
                 done.send_modify(|done| *done += 1);
             }
         })
@@ -102,7 +108,7 @@ fn marks_queued_arrivals(SimpleMessages(messages): SimpleMessages) -> TestResult
                 return TestResult::error(format!("key {key}: {arrival:?}, expected {expected:?}"));
             }
         }
-        TestResult::from_bool(arrivals.lock().len() == total)
+        TestResult::passed()
     })
 }
 

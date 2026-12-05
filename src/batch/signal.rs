@@ -1,4 +1,5 @@
-//! The cancel signal of the end of an attempt, and the clock that fires it.
+//! The cancel signal of a phase step, and the clock that fires it at the end
+//! of an attempt or of a lane flight.
 
 use super::hold::budget;
 use crate::consumer::event_context::EventContext;
@@ -48,12 +49,12 @@ impl Clock {
     /// shutdown, whichever comes first.
     ///
     /// The phase floor is the later of the attempt's cancel and `floor` after
-    /// the start of `work`. Lane time does not count toward `floor`. So a
-    /// handler that used its whole budget still gets `floor` for its phases.
-    /// One clock covers the stage and both phases at the end of an attempt,
-    /// so an attempt takes at most its budget plus one floor before that
-    /// signal, beside its lane time. The caller pins `work`, so the attempt's
-    /// future holds it once.
+    /// the start of `work`. So a handler that used its whole budget still gets
+    /// `floor` for its phases. `floor` is a [`budget`], so lane time does not
+    /// count toward it. One clock covers the stage and both phases at the end
+    /// of an attempt, so an attempt takes at most its budget plus one floor
+    /// before that signal, plus its lane time. The caller pins `work`, so the
+    /// attempt's future holds it once.
     pub(crate) async fn watch<C, F>(
         &self,
         context: &C,

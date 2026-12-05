@@ -86,12 +86,9 @@ where
     /// session.
     #[must_use]
     pub fn sibling(&self) -> Self {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
         Self {
             shutdown_tx: self.shutdown_tx.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
-            cancel_tx: Arc::new(cancel_tx),
-            cancel_rx,
             ..Self::new()
         }
     }

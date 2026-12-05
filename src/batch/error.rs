@@ -1,5 +1,5 @@
-//! The errors of batch access, of a mid-handler commit, and of the end of an
-//! attempt.
+//! The errors of a batch definition, of batch access, of a mid-handler
+//! commit, and of the end of an attempt.
 
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
@@ -11,8 +11,7 @@ use thiserror::Error;
 /// A batch definition that `subscribe_with` refused.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum BatchConfigurationError {
-    /// The linger is above the lane limit, which is a quarter of the smaller
-    /// of the handler timeout and the rest of the stall threshold.
+    /// The linger is above the lane limit.
     #[error(
         "the linger {} of a batch is above its lane limit. The lane limit is a quarter of the \
          smaller of the timeout {} and the stall threshold {} less the timeout. Use a shorter \

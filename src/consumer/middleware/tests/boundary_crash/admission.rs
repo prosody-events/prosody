@@ -1,8 +1,7 @@
 //! Admission repairs residue before a dispatch.
 
 use super::*;
-use crate::consumer::partition::dispatch::Shared;
-use crate::consumer::partition::keyed::Arrival;
+use crate::consumer::partition::dispatch::{Arrival, Services};
 
 /// Admission repairs corrupt markers and dispatches the next event.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
@@ -48,10 +47,10 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         UncommittedEvent::Message(message),
         Arrival::Free,
         &handler,
-        Shared {
-            shutdown: &shutdown.subscribe(),
-            timers: &timers,
-            states: &manager,
+        Services {
+            shutdown_rx: &shutdown.subscribe(),
+            timer_manager: &timers,
+            state_manager: &manager,
         },
         identity,
         SpanRelation::default(),

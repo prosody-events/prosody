@@ -1,7 +1,7 @@
 //! The definitions of one subscription as a typed list, and the phases over
 //! the objects of one attempt.
 
-use super::entry::{Entry, Joined, Ready, Tally};
+use super::entry::{Entry, Tally};
 use super::error::{BatchFailure, Cause, PhaseFailure};
 use super::hold::{HoldGate, Share};
 use super::step::{Scope, release};
@@ -51,8 +51,8 @@ pub trait Tables: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Tally> + Send + 'a;
 
     /// Reports `ready` to the lane of each object that a group prepared, and
-    /// waits for each decision. Returns the votes of the objects that
-    /// prepared alone after an abort.
+    /// waits for each decision. Returns the votes of all objects after the
+    /// decisions.
     fn decide<'a>(
         held: &'a mut Self::Held,
         joined: &'a Joined,
@@ -82,6 +82,17 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Calls `post_flush` of each object, after the source committed.
     fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
 }
+
+/// Proof that every phase-1 step of a run returned `Ok`. Only `phases` makes
+/// it. An object reports `ready` to its lane only with it.
+pub struct Joined(());
+
+/// Proof that every phase-1 step of a run succeeded, and that each lane that
+/// prepared the run's work decided. Phase 2 takes it, and only `phases` makes
+/// it, from the votes and the decisions of the same run. So a prepared
+/// object flushes only after every other step of phase 1 succeeded, and
+/// after each prepared lane of the run decided.
+pub struct Ready(());
 
 impl Tables for () {
     type Error = Infallible;
@@ -182,14 +193,11 @@ where
         share: Share<'a>,
         signal: Signal<'a>,
     ) -> Tally {
-        let head = head
-            .as_mut()
-            .map(|entry| entry.decide(joined, share, signal));
-        let (head, tail) = join(
-            OptionFuture::from(head),
-            T::decide(tail, joined, share, signal),
-        )
-        .await;
+        let head = OptionFuture::from(
+            head.as_mut()
+                .map(|entry| entry.decide(joined, share, signal)),
+        );
+        let (head, tail) = join(head, T::decide(tail, joined, share, signal)).await;
         head.unwrap_or_default().with(tail)
     }
 
@@ -199,7 +207,10 @@ where
         share: Share<'a>,
         signal: Signal<'a>,
     ) {
-        let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_two(share, signal)));
+        let head = OptionFuture::from(
+            head.as_mut()
+                .map(|entry| entry.phase_two(ready, share, signal)),
+        );
         join(head, T::phase_two(tail, ready, share, signal)).await;
     }
 
@@ -240,8 +251,8 @@ where
 /// Runs phase 1 on `held` concurrently with the stage that `stage` starts
 /// and the flush of the held work. When every step of phase 1 succeeded and
 /// keyed state voted `Ready`, each object that a lane's group prepared
-/// reports `ready`, and phase 2 runs once every such lane decided and each
-/// object that a lane returned prepared alone again. Returns the most severe
+/// reports `ready`. Phase 2 runs once each such lane decided. An object that
+/// a lane returned prepares alone again first. Returns the most severe
 /// failure. A rejected stage is a failure only when an object of the run
 /// prepares. The stage starts inside, and the caller pins the flush of the
 /// held work, so each future takes space in the attempt's future only once.

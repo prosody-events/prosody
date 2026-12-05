@@ -1,4 +1,5 @@
 use super::*;
+use crate::batch::in_lane;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger,
@@ -36,6 +37,8 @@ struct MockHandler {
     result: Result<(), TestError>,
     /// Records whether the handler observed cancellation during execution.
     observed_cancellation: Arc<AtomicBool>,
+    /// Whether the delay is a wait on a batch lane.
+    lane: bool,
 }
 
 impl MockHandler {
@@ -45,6 +48,7 @@ impl MockHandler {
             delay: None,
             result: Ok(()),
             observed_cancellation: Arc::new(AtomicBool::new(false)),
+            lane: false,
         }
     }
 
@@ -54,6 +58,7 @@ impl MockHandler {
             delay: Some(delay),
             result: Ok(()),
             observed_cancellation: Arc::new(AtomicBool::new(false)),
+            lane: false,
         }
     }
 
@@ -63,6 +68,7 @@ impl MockHandler {
             delay: None,
             result: Err(TestError("handler failed")),
             observed_cancellation: Arc::new(AtomicBool::new(false)),
+            lane: false,
         }
     }
 
@@ -75,23 +81,30 @@ impl MockHandler {
     }
 
     /// Shared dispatch body: optional delay raced against cancellation, then
-    /// the scripted result.
+    /// the scripted result. The delay is a lane wait when `lane` is set.
     async fn run<C>(&self, context: C) -> Result<(), TestError>
     where
         C: EventContext<Payload = serde_json::Value>,
     {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(delay) = self.delay {
-            // Wait for delay or cancellation, whichever comes first.
+        let Some(delay) = self.delay else {
+            return self.result.clone();
+        };
+        // Wait for delay or cancellation, whichever comes first.
+        let wait = async {
             select! {
-                () = sleep(delay) => {}
+                () = sleep(delay) => self.result.clone(),
                 () = context.on_cancel() => {
                     self.observed_cancellation.store(true, Ordering::Relaxed);
-                    return Err(TestError("cancelled"));
+                    Err(TestError("cancelled"))
                 }
             }
+        };
+        if self.lane {
+            in_lane(&context, wait).await
+        } else {
+            wait.await
         }
-        self.result.clone()
     }
 }
 
@@ -202,6 +215,30 @@ async fn handler_exceeds_timeout_signals_cancellation_and_then_uncancels() -> co
     assert!(handler.observed_cancellation());
     // Cancellation flag should be reset after operation completes
     assert!(!context.should_cancel());
+    Ok(())
+}
+
+/// Lane time does not count against the timeout: a handler that waits on a
+/// batch lane for twice the timeout is never cancelled.
+#[tokio::test(start_paused = true)]
+async fn lane_wait_never_times_out() -> color_eyre::Result<()> {
+    let timeout = Duration::from_millis(10);
+    let handler = MockHandler {
+        lane: true,
+        ..MockHandler::with_delay(timeout * 2)
+    };
+    let timeout_handler = TimeoutHandler {
+        handler: handler.clone(),
+        timeout,
+    };
+    let message = create_test_message()?;
+
+    let result = timeout_handler
+        .on_message(MockEventContext::new(), message, DemandType::Normal)
+        .await;
+
+    assert!(result.is_ok(), "the lane wait ended in {result:?}");
+    assert!(!handler.observed_cancellation());
     Ok(())
 }
 
