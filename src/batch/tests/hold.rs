@@ -272,7 +272,7 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
 }
 
 /// A context of an earlier attempt epoch cannot reach the open attempt. Its
-/// access fails `Terminated`, and its commit flushes nothing.
+/// access and its commit fail `Terminated`, and its commit flushes nothing.
 #[tokio::test]
 async fn earlier_epoch_is_fenced() -> Result<()> {
     let log = Log::default();
@@ -291,7 +291,7 @@ async fn earlier_epoch_is_fenced() -> Result<()> {
 
     let (refused, applied, during) = output(result)?;
     ensure!(refused == Err(HoldError::Terminated));
-    applied?;
+    ensure!(matches!(applied, Err(StateAccessError::Terminated)));
     ensure!(
         during == [(0, Call::Made)],
         "the stale commit ran {during:?}"
@@ -396,6 +396,62 @@ async fn outside_commit_ends_with_the_call() -> Result<()> {
             ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
         }
     }
+    Ok(())
+}
+
+/// A keyed-state commit that a leaked task starts after the handler returns
+/// fails `Terminated` and writes nothing. The second commit takes the session
+/// gate after the hold gate closes and before the seal, so only the closed
+/// hold gate can stop it.
+#[tokio::test]
+async fn leaked_commit_after_the_call_fails() -> Result<()> {
+    let log = Log::default();
+    let ((a, ..), tables) = subscribe(STEPS, &log);
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(&cart(), CollectionDef::new(None))?;
+    let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
+    let event = EventRef::Message {
+        dedup_id: Uuid::new_v4(),
+    };
+    let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
+    let outer = MockEventContext::new().with_session(session);
+    let leaked = outer.state(Registered::new(cart()))?;
+    let (set, queued) = (AtomicBool::new(false), AtomicBool::new(false));
+    let flags = (&set, &queued);
+
+    let attempt = Box::pin(run(&tables, outer.clone(), |context| async move {
+        drop(context.batch(&a)?);
+        context
+            .state(Registered::new(cart()))?
+            .set(json!(1_u8))
+            .await?;
+        flags.0.store(true, Ordering::Relaxed);
+        while !flags.1.load(Ordering::Relaxed) {
+            yield_now().await;
+        }
+        Ok::<_, color_eyre::Report>(())
+    }));
+    let commits = async {
+        while !set.load(Ordering::Relaxed) {
+            yield_now().await;
+        }
+        let mut both = pin!(join(leaked.commit(), leaked.commit()));
+        ensure!(poll!(both.as_mut()).is_pending(), "a leaked commit ended");
+        queued.store(true, Ordering::Relaxed);
+        Ok::<_, color_eyre::Report>(both.await)
+    };
+    let (attempt, commits) = join(attempt, commits).await;
+
+    output(attempt)?;
+    let (first, second) = commits?;
+    for committed in [first, second] {
+        ensure!(matches!(
+            committed,
+            Err(CellStateError::Access(StateAccessError::Terminated))
+        ));
+    }
+    let stored = committed_json_value(&cells, key, "cart").await?;
+    ensure!(stored.is_none(), "a leaked commit wrote {stored:?}");
     Ok(())
 }
 

@@ -178,23 +178,24 @@ impl Holds<'_> {
     /// Asks the open attempt to run both phases on each object that it used
     /// so far, and waits for the answer. A mid-handler commit calls it under
     /// the session gate, before it writes. So no other branch of the handler
-    /// can change keyed state between the flush and the write. When the
-    /// attempt of this view is not open or used no object, it returns at
-    /// once.
+    /// can change keyed state between the flush and the write. When no
+    /// attempt armed the gate, or the open attempt used no object, it returns
+    /// at once.
     ///
     /// # Errors
     ///
-    /// `Terminated` when the attempt ends before it answers, and
-    /// [`StateAccessError::Apply`] when a phase failed or a guard is alive.
+    /// `Terminated` for a commit outside the open attempt or when the attempt
+    /// ends before it answers, and [`StateAccessError::Apply`] when a phase
+    /// failed or a guard is alive.
     pub(crate) async fn apply(&self) -> Result<(), StateAccessError> {
         let gate = self.gate;
-        if !gate.state.lock().used(self.pinned) {
+        if !gate.state.lock().used(self.pinned)? {
             return Ok(());
         }
         let _turn = gate.turn.lock().await;
         {
             let mut state = gate.state.lock();
-            if !state.used(self.pinned) {
+            if !state.used(self.pinned)? {
                 return Ok(());
             }
             state.request = Request::Asked;
@@ -252,9 +253,20 @@ impl State {
         }
     }
 
-    /// Whether the attempt of `pinned` is open and used an object.
-    fn used(&self, pinned: AttemptEpoch) -> bool {
-        matches!(&self.hold, Hold::Open(armed) if armed.epoch == pinned && armed.used != 0)
+    /// Whether the attempt of `pinned` used an object. A gate that no attempt
+    /// armed has no object to use.
+    ///
+    /// # Errors
+    ///
+    /// `Terminated` when the attempt of `pinned` is not open. The handler
+    /// call returned, or a later attempt runs, so its batch work can no
+    /// longer flush before a commit.
+    fn used(&self, pinned: AttemptEpoch) -> Result<bool, StateAccessError> {
+        match &self.hold {
+            Hold::Unarmed => Ok(false),
+            Hold::Open(armed) if armed.epoch == pinned => Ok(armed.used != 0),
+            Hold::Open(_) | Hold::Closed => Err(StateAccessError::Terminated),
+        }
     }
 }
 
