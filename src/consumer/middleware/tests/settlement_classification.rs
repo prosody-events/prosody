@@ -4,6 +4,7 @@
 //! against [`BypassedHandler`], whose classification is `Bypassed` for every
 //! result. A wrapper that always uses `Final` fails these rows.
 use super::*;
+use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::log::LogHandler;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::retry::RetryHandler;
@@ -13,6 +14,7 @@ use crate::consumer::middleware::tests::test_support::{
 };
 use crate::consumer::middleware::timeout::TimeoutHandler;
 use crate::consumer::middleware::{Settlement, SettlementHandler};
+use std::convert::Infallible;
 
 /// The pure pass-throughs (retry mid-stack, log, timeout, telemetry, the
 /// test pass-through) delegate both sides verbatim.
@@ -62,8 +64,10 @@ fn passthrough_wrappers_delegate_settlement() {
 #[test]
 fn leaf_handler_is_final_on_both_sides() {
     type Subject = LeafHandler<ScriptedHandler>;
-    let ok: Result<(), SupportError> = Ok(());
-    let err: Result<(), SupportError> = Err(SupportError(ErrorCategory::Permanent));
+    let ok: Result<_, AttemptError<SupportError, (), Infallible>> = Ok(Flushed::new((), ()));
+    let err: Result<Flushed<(), ()>, _> = Err(AttemptError::<_, (), Infallible>::Handler(
+        SupportError(ErrorCategory::Permanent),
+    ));
     assert_eq!(Subject::settlement(ok.as_ref()), Settlement::Final);
     assert_eq!(Subject::settlement(err.as_ref()), Settlement::Final);
 }

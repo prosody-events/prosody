@@ -1,0 +1,222 @@
+//! Tests of batch objects at one key and one attempt: the phases against a
+//! one-attempt model, the lifecycle of each object, the hold gate, the cancel
+//! signal of the phases, and the row pool.
+
+mod hold;
+mod phases;
+mod signal;
+
+use super::{Batch, Definition, Handle, Now, Signal, batch, register};
+use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::session::StageVote;
+use crate::state::tests::support::UnavailableState;
+use parking_lot::Mutex;
+use quickcheck::{Arbitrary, Gen};
+use serde_json::Value;
+use std::future::ready;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::task::yield_now;
+
+/// The number of definitions in a probe subscription.
+const OBJECTS: usize = 3;
+
+/// The categories that a scripted failure can have.
+const CATEGORIES: [ErrorCategory; 3] = [
+    ErrorCategory::Transient,
+    ErrorCategory::Permanent,
+    ErrorCategory::Terminal,
+];
+
+/// A scripted failure, with its category.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("probe step failed ({0:?})")]
+struct ProbeError(ErrorCategory);
+
+/// One call that Prosody made on a probe object, or the object's end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Call {
+    Made,
+    PreFlush,
+    Flush,
+    Abort,
+    PostFlush,
+    Dropped,
+}
+
+/// The calls on every probe object, in order. The definition's index names
+/// the object.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<(usize, Call)>>>);
+
+/// The scripted results of one object's steps. `None` is success.
+#[derive(Clone, Copy, Debug)]
+struct Steps {
+    /// Whether the object has a prepare.
+    prepares: bool,
+    prepare: Option<ErrorCategory>,
+    flush: Option<ErrorCategory>,
+}
+
+/// A batch object that logs each call and returns its scripted results.
+/// Each step yields once, so the steps of different objects interleave.
+struct Probe {
+    id: usize,
+    steps: Steps,
+    log: Log,
+}
+
+/// A context whose session seals with a scripted vote.
+type Context = MockEventContext<Value, UnavailableState<Value>>;
+
+/// The definitions of a probe subscription.
+type Definitions = (Def, Def, Def);
+
+/// One probe definition.
+type Def = Definition<Now<Make>>;
+
+/// The factory of one probe definition.
+#[derive(Clone)]
+struct Make {
+    id: usize,
+    steps: Steps,
+    log: Log,
+}
+
+/// The handles of a probe subscription.
+type Handles = (Handle<Make>, Handle<Make>, Handle<Make>);
+
+impl ClassifyError for ProbeError {
+    fn classify_error(&self) -> ErrorCategory {
+        self.0
+    }
+}
+
+impl Log {
+    fn push(&self, id: usize, call: Call) {
+        self.0.lock().push((id, call));
+    }
+
+    /// The calls on the object of definition `id`.
+    fn calls(&self, id: usize) -> Vec<Call> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(object, _)| *object == id)
+            .map(|(_, call)| *call)
+            .collect()
+    }
+
+    /// The positions of every call, in order.
+    fn entries(&self) -> Vec<(usize, Call)> {
+        self.0.lock().clone()
+    }
+
+    fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
+impl Batch for Probe {
+    type Error = ProbeError;
+
+    async fn flush(&mut self, _signal: Signal<'_>) -> Result<(), ProbeError> {
+        self.log.push(self.id, Call::Flush);
+        step(self.steps.flush).await
+    }
+
+    fn pre_flush(
+        &mut self,
+        _signal: Signal<'_>,
+    ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
+        self.steps.prepares.then(|| {
+            self.log.push(self.id, Call::PreFlush);
+            step(self.steps.prepare)
+        })
+    }
+
+    fn post_flush(self) -> impl Future<Output = Result<(), ProbeError>> + Send {
+        self.log.push(self.id, Call::PostFlush);
+        ready(Ok(()))
+    }
+
+    fn abort(self) -> impl Future<Output = Result<(), ProbeError>> + Send {
+        self.log.push(self.id, Call::Abort);
+        ready(Ok(()))
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.log.push(self.id, Call::Dropped);
+    }
+}
+
+impl super::Factory for Make {
+    type Batch = Probe;
+
+    fn make(&self) -> Probe {
+        self.log.push(self.id, Call::Made);
+        Probe {
+            id: self.id,
+            steps: self.steps,
+            log: self.log.clone(),
+        }
+    }
+}
+
+impl Arbitrary for Steps {
+    fn arbitrary(g: &mut Gen) -> Self {
+        Self {
+            prepares: bool::arbitrary(g),
+            prepare: outcome(g),
+            flush: outcome(g),
+        }
+    }
+}
+
+/// Registers one probe subscription with `rows` rows.
+fn subscribe(steps: [Steps; OBJECTS], log: &Log, rows: u32) -> (Handles, Tables) {
+    let [a, b, c] = steps;
+    let make = |id, steps| {
+        batch(Make {
+            id,
+            steps,
+            log: log.clone(),
+        })
+    };
+    register((make(0, a), make(1, b), make(2, c)), rows, Duration::ZERO)
+}
+
+/// The tables of a probe subscription.
+type Tables = <Definitions as super::set::sealed::Register>::Tables;
+
+/// A context whose seals vote `vote`.
+fn context(vote: StageVote) -> Context {
+    MockEventContext::new().with_session(UnavailableState::new().with_vote(vote))
+}
+
+/// A scripted result: success most of the time, else a failure of any
+/// category.
+fn outcome(g: &mut Gen) -> Option<ErrorCategory> {
+    (u8::arbitrary(g) % 3 == 0).then(|| *g.choose(&CATEGORIES).unwrap_or(&CATEGORIES[0]))
+}
+
+/// A stage vote: `Ready` most of the time.
+fn vote(g: &mut Gen) -> StageVote {
+    *g.choose(&[
+        StageVote::Ready,
+        StageVote::Ready,
+        StageVote::Rejected,
+        StageVote::Abandoned,
+    ])
+    .unwrap_or(&StageVote::Ready)
+}
+
+/// Yields once, then returns the scripted result.
+async fn step(result: Option<ErrorCategory>) -> Result<(), ProbeError> {
+    yield_now().await;
+    result.map_or(Ok(()), |category| Err(ProbeError(category)))
+}

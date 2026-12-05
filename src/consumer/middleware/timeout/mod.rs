@@ -187,6 +187,12 @@ impl TimeoutConfiguration {
     pub fn builder() -> TimeoutConfigurationBuilder {
         TimeoutConfigurationBuilder::default()
     }
+
+    /// The handler timeout: the configured value, or 80% of
+    /// `stall_threshold`.
+    pub(crate) fn effective(&self, stall_threshold: Duration) -> Duration {
+        self.timeout.unwrap_or_else(|| stall_threshold * 4 / 5)
+    }
 }
 
 impl TimeoutMiddleware {
@@ -204,7 +210,7 @@ impl TimeoutMiddleware {
         stall_threshold: Duration,
     ) -> Result<Self, TimeoutInitError> {
         config.validate()?;
-        let timeout = config.timeout.unwrap_or_else(|| stall_threshold * 4 / 5);
+        let timeout = config.effective(stall_threshold);
 
         debug!(
             timeout = %format_duration(timeout),

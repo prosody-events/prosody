@@ -18,6 +18,7 @@
 //! attempt epoch. A deferred reload retains its last message identity across
 //! that reset.
 
+use crate::batch::HoldGate;
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
@@ -29,7 +30,7 @@ use crate::timers::duration::CompactDuration;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
-pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult};
+pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageVote};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
@@ -156,7 +157,7 @@ pub(crate) struct AttemptEpoch(u64);
 
 impl AttemptEpoch {
     /// The epoch a freshly-minted session pins (attempt 1).
-    const INITIAL: Self = Self(0);
+    pub(crate) const INITIAL: Self = Self(0);
 
     /// The next epoch — see the wrapping rationale on the type.
     fn next(self) -> Self {
@@ -204,6 +205,8 @@ where
     terminated: AtomicBool,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
+    /// The hold gate of the attempts' batch objects — see [`HoldGate`].
+    hold: HoldGate,
     /// The shared live attempt epoch — the truth every clone of this session
     /// compares its pin against (see [`AttemptEpoch`]). Behind an `RwLock` so
     /// the store-visibility window a bare atomic exposes cannot let a racing

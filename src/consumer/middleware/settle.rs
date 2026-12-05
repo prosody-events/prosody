@@ -1,7 +1,7 @@
 //! The event settlement boundary.
 //!
 //! The leaf stages keyed state at the end of each successful attempt, inside
-//! retry. The boundary closes the session gate after the middleware stack
+//! retry, concurrently with the first phase of the attempt's batch objects. The boundary closes the session gate after the middleware stack
 //! returns, and takes that stage result. A successful final result promotes
 //! the stage, records the message dedup id, and commits the source. Every
 //! other non-terminal result restores the stage before the source commits. A
@@ -27,7 +27,7 @@ use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{LifecycleAccess, OpPermit, StageResult};
+use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -150,10 +150,12 @@ impl<C: EventContext> NextAttempt for C {
 }
 
 /// Ends one successful attempt: stages its keyed state for the settle
-/// boundary. Only the leaf calls it.
-pub(crate) async fn end_attempt<C: EventContext>(context: &C) {
-    if let Ok(lifecycle) = context.settle_lifecycle() {
-        lifecycle.seal().await;
+/// boundary and returns the vote of keyed state. Only the leaf calls it. An
+/// invalidated context has no state, so it votes `Ready`.
+pub(crate) async fn end_attempt<C: EventContext>(context: &C) -> StageVote {
+    match context.settle_lifecycle() {
+        Ok(lifecycle) => lifecycle.seal().await,
+        Err(_) => StageVote::Ready,
     }
 }
 
@@ -173,9 +175,10 @@ enum Record {
 /// the source. Every other result restores the stage first. A permanent
 /// failure then records dedup best-effort. A bypassed or transient result
 /// commits the source without dedup. A terminal result abandons the source
-/// before classification. A final success without a stage result breaks an
-/// invariant, because the leaf stages every successful attempt. Settle logs
-/// it and abandons the source.
+/// before classification. A final success without a stage, or with an
+/// abandoned stage, breaks an invariant: the leaf stages every successful
+/// attempt and fails one whose stage shutdown stopped. Settle logs it and
+/// abandons the source.
 pub(crate) async fn settle<T, C, G>(
     handler: &T,
     context: C,
@@ -224,11 +227,10 @@ pub(crate) async fn settle<T, C, G>(
             .await
             .then_some(Record::Required),
         (Settlement::Final, None, Some(StageResult::Clean)) => Some(Record::Required),
-        (Settlement::Final, None, Some(StageResult::Abandoned)) => None,
-        (Settlement::Final, None, None) => {
+        (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
-                "Prosody found no stage result for a successful event. This is a defect. Prosody \
-                 abandons the event, so it runs again."
+                "Prosody found no complete stage for a successful event. This is a defect. \
+                 Prosody abandons the event, so it runs again."
             );
             None
         }

@@ -2,9 +2,11 @@
 
 use super::KeyedStateSession;
 use super::sealed::{
-    MarkerIdentity, MessageMarker, OpPermit, Rejection, SessionGate, StageResult, StateLifecycle,
+    MarkerIdentity, MessageMarker, OpPermit, Rejection, SessionGate, StageResult, StageVote,
+    StateLifecycle,
 };
 use super::stage::{committed_touched, stage_event};
+use crate::batch::Holds;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
@@ -45,7 +47,7 @@ where
             .await
     }
 
-    async fn seal(&self) {
+    async fn seal(&self) -> StageVote {
         let permit = self.close_gate().await;
         let inner = &*self.inner;
         if let Some(earlier) = self.take_stage(&permit) {
@@ -58,7 +60,7 @@ where
             );
             earlier.abandon().await;
             *inner.stage.lock() = Some(StageResult::Abandoned);
-            return;
+            return StageVote::Abandoned;
         }
 
         let names = inner
@@ -67,7 +69,7 @@ where
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
             *inner.stage.lock() = Some(StageResult::Clean);
-            return;
+            return StageVote::Ready;
         }
         let stage = StageId::new();
         let dedup = self.message_marker().map(MessageMarker::into_uuid);
@@ -86,18 +88,26 @@ where
             || stage_event(inner, stage, dedup, &touched),
         )
         .await;
-        let result = match outcome {
-            StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
-            StepOutcome::Done(None) => StageResult::Clean,
-            StepOutcome::Skip => StageResult::Rejected(Rejection {
-                store: inner.overlay.lower().clone(),
-                registry: Arc::clone(&inner.registry),
-                key: inner.state_key.clone(),
-                touched,
-            }),
-            StepOutcome::Abandon => StageResult::Abandoned,
+        let (result, vote) = match outcome {
+            StepOutcome::Done(Some(staged)) => (StageResult::Staged(staged), StageVote::Ready),
+            StepOutcome::Done(None) => (StageResult::Clean, StageVote::Ready),
+            StepOutcome::Skip => (
+                StageResult::Rejected(Rejection {
+                    store: inner.overlay.lower().clone(),
+                    registry: Arc::clone(&inner.registry),
+                    key: inner.state_key.clone(),
+                    touched,
+                }),
+                StageVote::Rejected,
+            ),
+            StepOutcome::Abandon => (StageResult::Abandoned, StageVote::Abandoned),
         };
         *inner.stage.lock() = Some(result);
+        vote
+    }
+
+    fn holds(&self) -> Holds<'_> {
+        self.inner.hold.holds(self.pinned)
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<B::Cell, B::Checks>> {

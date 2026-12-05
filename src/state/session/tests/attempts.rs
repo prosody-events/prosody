@@ -196,7 +196,7 @@ async fn run(trace: LateTrace) -> Result<()> {
     let scope = fx.session(event);
     let session = scope.handle();
     write(&session, &names, &trace.first).await;
-    session.seal().await;
+    let _ = session.seal().await;
     let mut markers = Vec::with_capacity(ids.len());
     for id in &ids {
         markers.push(
@@ -284,7 +284,7 @@ async fn second_seal_abandons_the_event() -> Result<()> {
     let scope = fx.session(message(2).0);
     let session = scope.handle();
     write(&session, &names, &BTreeMap::from([(cell, 7)])).await;
-    session.seal().await;
+    let _ = session.seal().await;
     ensure!(
         matches!(seal(&session).await?, StageResult::Abandoned),
         "the second seal must store an abandoned stage result"

@@ -1,0 +1,198 @@
+//! The object tables of one subscription, and the rows that attempts claim.
+
+use super::hold::Holds;
+use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, OpenError};
+use crate::error::{RetryAlert, log_at};
+use arc_swap::ArcSwap;
+use parking_lot::Mutex as SyncMutex;
+use std::any::type_name;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+
+/// One slot of a table: the object of one definition for one attempt.
+type Slot<B> = Mutex<Option<B>>;
+
+/// The batch registration of one subscription: its free rows and its phase
+/// floor.
+///
+/// A row holds one slot for each definition. An attempt that can use batch
+/// objects claims one row for its handler call and its phases, and returns it
+/// when the attempt ends. So a row never outlives its attempt, and a free row
+/// holds no object. The row count is the number of attempts that can hold a
+/// dispatch permit at one time: `max_uncommitted` messages, and as many timers
+/// of each timer type. A claim waits only when that count is wrong. The wait
+/// ends when another attempt of the subscription ends, which needs no permit.
+pub struct Subscription {
+    rows: u32,
+    free: SyncMutex<Vec<u32>>,
+    freed: Notify,
+    floor: Duration,
+}
+
+/// One claimed row. Its drop returns the row to the subscription.
+pub(crate) struct Row {
+    subscription: Arc<Subscription>,
+    index: u32,
+}
+
+/// The slots of one definition: one slot for each row of its subscription.
+///
+/// Each slot holds at most one object, and only the attempt that claimed its
+/// row reaches it. So each definition has at most one object for each
+/// attempt.
+pub struct Table<F, B> {
+    factory: F,
+    subscription: Arc<Subscription>,
+    bit: u8,
+    slots: Box<[ArcSwap<Slot<B>>]>,
+    busy: RetryAlert,
+}
+
+impl Subscription {
+    /// A subscription with `rows` free rows. The phases of its attempts get at
+    /// least `floor` before their cancel signal fires.
+    pub(crate) fn new(rows: u32, floor: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            rows,
+            free: SyncMutex::new((0..rows).collect()),
+            freed: Notify::new(),
+            floor,
+        })
+    }
+
+    /// The least time that the phases get before their cancel signal fires.
+    pub(crate) fn floor(&self) -> Duration {
+        self.floor
+    }
+
+    /// Claims a free row. Waits for one when every row is in use.
+    pub(crate) async fn claim(self: &Arc<Self>) -> Row {
+        loop {
+            let mut freed = pin!(self.freed.notified());
+            freed.as_mut().enable();
+            if let Some(index) = self.free.lock().pop() {
+                return Row {
+                    subscription: Arc::clone(self),
+                    index,
+                };
+            }
+            freed.await;
+        }
+    }
+}
+
+impl Row {
+    /// The row's position in each table of its subscription.
+    pub(crate) fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Whether this row belongs to `subscription`.
+    pub(crate) fn is_of(&self, subscription: &Arc<Subscription>) -> bool {
+        Arc::ptr_eq(&self.subscription, subscription)
+    }
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.subscription.free.lock().push(self.index);
+        self.subscription.freed.notify_one();
+    }
+}
+
+impl<F, B: Batch> Table<F, B> {
+    /// An empty table at position `bit` of its subscription's definitions.
+    pub(crate) fn new(factory: F, subscription: &Arc<Subscription>, bit: u8) -> Self {
+        Self {
+            factory,
+            subscription: Arc::clone(subscription),
+            bit,
+            slots: (0..subscription.rows).map(|_| ArcSwap::default()).collect(),
+            busy: RetryAlert::default(),
+        }
+    }
+
+    /// The batch type, which logs, spans, and errors name.
+    pub(crate) fn name() -> &'static str {
+        type_name::<B>()
+    }
+
+    /// The subscription of the table.
+    pub(crate) fn subscription(&self) -> &Arc<Subscription> {
+        &self.subscription
+    }
+
+    /// The definition's bit in the used mask of an attempt.
+    pub(crate) fn bit(&self) -> u8 {
+        self.bit
+    }
+
+    /// The attempt's object, made by the factory at its first access.
+    pub(crate) fn get(&self, holds: &Holds<'_>) -> Result<Guard<B>, HoldError>
+    where
+        F: Factory<Batch = B>,
+    {
+        let slot = self.hold(holds)?;
+        Ok(OwnedMutexGuard::map(slot, |object| {
+            object.get_or_insert_with(|| self.factory.make())
+        }))
+    }
+
+    /// The attempt's object, opened by the factory at its first access. The
+    /// factory runs outside the gate mutex, under the slot's lock.
+    pub(crate) async fn open(&self, holds: &Holds<'_>) -> Result<Guard<B>, OpenError<B::Error>>
+    where
+        F: AsyncFactory<Batch = B>,
+    {
+        let mut slot = self.hold(holds)?;
+        let object = match slot.take() {
+            Some(object) => object,
+            None => self.factory.open().await.map_err(OpenError::Open)?,
+        };
+        Ok(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
+    }
+
+    /// Locks the attempt's slot under the gate mutex.
+    fn hold(&self, holds: &Holds<'_>) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
+        let locked = holds.lock(&self.subscription, self.bit, |row| {
+            self.slot(row).try_lock_owned()
+        });
+        if locked
+            .as_ref()
+            .is_err_and(|error| *error == HoldError::Busy)
+        {
+            log_at!(
+                self.busy.once(),
+                batch = Self::name(),
+                "A handler accessed a batch while a guard of it was alive, so the access fails. \
+                 Drop each guard before the next access, and before a commit."
+            );
+        }
+        locked
+    }
+
+    /// Locks the slot in `row` for the phases. A slot without an object gives
+    /// `None`. A slot that a live guard locks gives the batch name.
+    pub(crate) fn entry(&self, row: u32) -> Result<Option<Entry<B>>, &'static str> {
+        let slot = self.slot(row).try_lock_owned().map_err(|_| Self::name())?;
+        Ok(slot.is_some().then(|| Entry::new(slot)))
+    }
+
+    /// Empties the slot in `row`, and drops its object. A slot that a leaked
+    /// guard still locks is replaced by an empty one. The object then drops
+    /// with its guard.
+    pub(crate) fn clear(&self, row: u32) {
+        let slot = &self.slots[row as usize];
+        match slot.load().try_lock() {
+            Ok(mut object) => drop(object.take()),
+            Err(_) => slot.store(Arc::default()),
+        }
+    }
+
+    /// The current slot in `row`. A row index is always below the row count.
+    fn slot(&self, row: u32) -> Arc<Slot<B>> {
+        self.slots[row as usize].load_full()
+    }
+}

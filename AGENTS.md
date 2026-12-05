@@ -461,9 +461,11 @@ terminates the chain with the handler as the **INNERMOST** component.
   `dedup → cancellation → scheduler → timeout → telemetry → handler`.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
-  dedup → (cancellation → scheduler → timeout → telemetry) → handler → stage`.
-  The leaf stages keyed state at the end of each successful attempt, inside
-  retry.
+  dedup → (cancellation → scheduler → timeout → telemetry) → hold`.
+  The `hold` leaf calls the handler and ends each attempt, inside retry. After
+  a successful call, phase 1 stages keyed state concurrently with the prepare
+  or flush of each batch object. Phase 2 flushes the prepared objects only
+  when every step of phase 1 succeeded. `crate::batch` owns these rules.
 
 **Only the stage of the keyed-state durability sequence runs in the stack.**
 The rest runs once after the stack returns, owned by the `settle` boundary in
@@ -478,7 +480,10 @@ consulted; the message commit marker is read from the session's event identity
 (`message_marker()` — the message `EventRef`'s dedup id, or the
 deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
-Read `StateLifecycle::seal`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
+After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
+A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
+A mid-handler `commit()` runs both batch phases on the objects used so far before it writes.
+Read `StateLifecycle::seal`, `batch::run`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.
 Each attempt mints its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.

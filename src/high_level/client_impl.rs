@@ -11,6 +11,8 @@ use super::{
     ResponsePolicy, Router, StateDescriptor, StateReaderClient, SubsystemName, SubsystemOutcomes,
     Telemetry, Topic, deps,
 };
+use crate::batch::{DefinitionSet, register};
+use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::{
     LowLatencyMiddlewareConfiguration, NoResponses, PipelineMiddlewareConfiguration,
 };
@@ -268,22 +270,22 @@ where
             .map_err(HighLevelClientError::StateReader)
     }
 
-    async fn build_consumer<RP>(
+    async fn build_consumer<L, RP>(
         config: ModeConfiguration,
         shared: StateReaderDependencies<MessageCodec<T>, B::Reader>,
         producer: ProsodyProducer<MessageCodec<T>>,
         telemetry: Telemetry,
-        handler: T,
+        handler: L,
         response: RP,
     ) -> (
         Result<ProsodyConsumer<MessageCodec<T>>, HighLevelClientError<MessageCodecError<T>>>,
         ModeConfiguration,
     )
     where
-        T: Clone,
+        L: FallibleHandler<Payload = T::Payload> + Clone,
         T::Payload: crate::EventType + Clone,
         B::Reader: ConsumerReaderBackend<MessageCodec<T>>,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<L>,
     {
         let built = match &config {
             ModeConfiguration::Pipeline {
@@ -293,7 +295,7 @@ where
                 defer,
                 common,
             } => ProsodyConsumer::<MessageCodec<T>>::pipeline_consumer_with_policy::<
-                T,
+                L,
                 B::Reader,
                 RP,
             >(
@@ -314,7 +316,7 @@ where
                 retry,
                 failure_topic,
                 common,
-            } => ProsodyConsumer::low_latency_consumer_with_policy::<T, B::Reader, RP>(
+            } => ProsodyConsumer::low_latency_consumer_with_policy::<L, B::Reader, RP>(
                 deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
                 LowLatencyMiddlewareConfiguration {
                     retry: retry.clone(),
@@ -329,7 +331,7 @@ where
             .map_err(Into::into),
             ModeConfiguration::BestEffort { consumer, common } => {
                 ProsodyConsumer::<MessageCodec<T>>::best_effort_consumer_with_policy::<
-                    T,
+                    L,
                     B::Reader,
                     RP,
                 >(
@@ -345,10 +347,11 @@ where
         (built, config)
     }
 
-    pub(super) async fn subscribe_inner(
+    pub(super) async fn subscribe_inner<S: DefinitionSet>(
         &self,
         handler: T,
-    ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>
+        definitions: S,
+    ) -> Result<S::Handles, HighLevelClientError<MessageCodecError<T>>>
     where
         T: Clone,
         T::Output: Sync + 'static,
@@ -378,13 +381,16 @@ where
             }
         };
 
+        let (rows, floor) = config.batch_layout();
+        let (registered, tables) = register(definitions, rows, floor);
+        let leaf = LeafHandler::with_tables(handler.clone(), tables);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             Self::build_consumer(
                 config,
                 shared,
                 self.producer.clone(),
                 self.telemetry.clone(),
-                handler.clone(),
+                leaf,
                 Responding::<ResponseCodec<T>, _>::new(&self.router, subsystem.clone()),
             )
             .await
@@ -394,7 +400,7 @@ where
                 shared,
                 self.producer.clone(),
                 self.telemetry.clone(),
-                handler.clone(),
+                leaf,
                 NoResponses,
             )
             .await
@@ -416,7 +422,7 @@ where
             handler,
         };
 
-        Ok(())
+        Ok(registered)
     }
 
     /// Unsubscribes the consumer.

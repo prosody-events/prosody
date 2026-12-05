@@ -37,6 +37,9 @@ use crate::high_level::mode::Mode;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::registry::RegisterStateError;
 use crate::telemetry::emitter::TelemetryEmitterConfiguration;
+use crate::timers::TimerType;
+use std::time::Duration;
+use strum::EnumCount;
 use thiserror::Error;
 
 /// Builder configuration for consumer and middleware components.
@@ -254,6 +257,34 @@ impl ModeConfiguration {
             | Self::LowLatency { common, .. }
             | Self::BestEffort { common, .. } => common.keyed_state.try_register(descriptor),
         }
+    }
+
+    /// The row count and the phase floor of a batch subscription.
+    ///
+    /// Each in-flight event holds one row. A partition holds at most
+    /// `max_uncommitted` messages, and as many timers of each type. The
+    /// phases of an attempt get at least a quarter of the smaller of the
+    /// handler timeout and the rest of the stall threshold. Then the cancel
+    /// signal of the phases can fire.
+    pub(crate) fn batch_layout(&self) -> (u32, Duration) {
+        let (consumer, common) = match self {
+            Self::Pipeline {
+                consumer, common, ..
+            }
+            | Self::LowLatency {
+                consumer, common, ..
+            }
+            | Self::BestEffort { consumer, common } => (consumer, common),
+        };
+        let stall = consumer.stall_threshold;
+        let timeout = common.timeout.effective(stall);
+        let rows = consumer
+            .max_uncommitted
+            .saturating_mul(1 + TimerType::COUNT);
+        (
+            u32::try_from(rows).unwrap_or(u32::MAX),
+            timeout.min(stall.saturating_sub(timeout)) / 4,
+        )
     }
 }
 

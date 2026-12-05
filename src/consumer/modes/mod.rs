@@ -22,8 +22,9 @@ mod low_latency;
 mod pipeline;
 
 use crate::Codec;
+use crate::batch::Flushed;
 use crate::consumer::decode::{IgnoreRequests, ResultRequestReader};
-use crate::consumer::middleware::providers::{FallibleCloneProvider, LeafHandler};
+use crate::consumer::middleware::providers::FallibleCloneProvider;
 use crate::consumer::middleware::respond::{RespondHandler, Responder};
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider, SettlementHandler};
 use crate::peer::Router;
@@ -41,36 +42,34 @@ pub(crate) struct Responding<'a, C, R> {
     codec: PhantomData<fn() -> C>,
 }
 
-/// Builds one consumer's response-specific provider and result-request reader.
-pub(crate) trait ResponsePolicy<H>
+/// Builds one consumer's response-specific provider and result-request reader
+/// around the leaf `L`.
+pub(crate) trait ResponsePolicy<L>
 where
-    H: FallibleHandler + Clone,
+    L: FallibleHandler + Clone,
 {
     type Provider: FallibleHandlerProvider<
-        Handler: FallibleHandler<Payload = H::Payload> + SettlementHandler,
+        Handler: FallibleHandler<Payload = L::Payload> + SettlementHandler,
     >;
     type Requests: ResultRequestReader + 'static;
 
     fn request_subsystem(&self) -> Option<&SubsystemName>;
-    fn into_parts(self, handler: H) -> (Self::Provider, Self::Requests);
+    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests);
 }
 
-impl<H> ResponsePolicy<H> for NoResponses
+impl<L> ResponsePolicy<L> for NoResponses
 where
-    H: FallibleHandler + Clone,
+    L: FallibleHandler + SettlementHandler + Clone,
 {
-    type Provider = FallibleCloneProvider<LeafHandler<H>>;
+    type Provider = FallibleCloneProvider<L>;
     type Requests = IgnoreRequests;
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         None
     }
 
-    fn into_parts(self, handler: H) -> (Self::Provider, Self::Requests) {
-        (
-            FallibleCloneProvider::new(LeafHandler::new(handler)),
-            IgnoreRequests,
-        )
+    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests) {
+        (FallibleCloneProvider::new(leaf), IgnoreRequests)
     }
 }
 
@@ -84,28 +83,29 @@ impl<'a, C, R> Responding<'a, C, R> {
     }
 }
 
-impl<C, R, H> ResponsePolicy<H> for Responding<'_, C, R>
+impl<C, R, L, O, P> ResponsePolicy<L> for Responding<'_, C, R>
 where
-    C: Codec<Payload = H::Output>,
+    C: Codec<Payload = O>,
     R: Router,
-    H: FallibleHandler + Clone,
-    H::Output: Sync + 'static,
-    H::Error: Sync + 'static,
+    L: FallibleHandler<Output = Flushed<O, P>> + SettlementHandler + Clone,
+    L::Error: Sync + 'static,
+    O: Send + Sync + 'static,
+    P: Send,
 {
-    type Provider = FallibleCloneProvider<RespondHandler<LeafHandler<H>, C, R::Response>>;
+    type Provider = FallibleCloneProvider<RespondHandler<L, C, R::Response>>;
     type Requests = SubsystemName;
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         Some(&self.subsystem)
     }
 
-    fn into_parts(self, handler: H) -> (Self::Provider, Self::Requests) {
+    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests) {
         let responder = Arc::new(Responder::new(
             self.router.response(),
             self.subsystem.clone(),
         ));
         (
-            FallibleCloneProvider::new(RespondHandler::new(LeafHandler::new(handler), responder)),
+            FallibleCloneProvider::new(RespondHandler::new(leaf, responder)),
             self.subsystem,
         )
     }

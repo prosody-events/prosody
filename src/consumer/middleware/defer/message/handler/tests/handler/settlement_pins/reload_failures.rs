@@ -1,6 +1,8 @@
 use super::*;
+use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::defer::message::handler::tests::store::StoreOp;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
+use std::convert::Infallible;
 use std::future::ready;
 
 #[tokio::test]
@@ -201,13 +203,14 @@ fn settlement_classification_table() {
         MemoryLoader<Value>,
         AlwaysDefer,
     >;
-    type Out = MessageDeferOutput<Option<()>, DeduplicationError<StagingError>>;
-    type TableErr = DeferError<StagingError, DeduplicationError<StagingError>, MemoryLoaderError>;
+    type LeafErr = AttemptError<StagingError, (), Infallible>;
+    type Out = MessageDeferOutput<Option<Flushed<(), ()>>, DeduplicationError<LeafErr>>;
+    type TableErr = DeferError<StagingError, DeduplicationError<LeafErr>, MemoryLoaderError>;
 
     let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
         (
             "Inner(Some) delegates through dedup to the leaf's Final",
-            Ok(MessageDeferOutput::Inner(Some(()))),
+            Ok(MessageDeferOutput::Inner(Some(Flushed::new((), ())))),
             Settlement::Final,
         ),
         (
@@ -218,7 +221,7 @@ fn settlement_classification_table() {
         (
             "Deferred is Bypassed (parked for retry)",
             Ok(MessageDeferOutput::Deferred(DeduplicationError::Inner(
-                StagingError(ErrorCategory::Transient),
+                AttemptError::Handler(StagingError(ErrorCategory::Transient)),
             ))),
             Settlement::Bypassed,
         ),
@@ -230,7 +233,7 @@ fn settlement_classification_table() {
         (
             "Handler(Inner leaf error) delegates to Final",
             Err(DeferError::Handler(DeduplicationError::Inner(
-                StagingError(ErrorCategory::Permanent),
+                AttemptError::Handler(StagingError(ErrorCategory::Permanent)),
             ))),
             Settlement::Final,
         ),

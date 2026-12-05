@@ -16,7 +16,7 @@ use crate::consumer::middleware::defer::{
 };
 use crate::consumer::middleware::monopolization::MonopolizationMiddleware;
 use crate::consumer::middleware::retry::RetryMiddleware;
-use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -157,7 +157,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             NoResponses,
         )
         .await
@@ -187,7 +187,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             Responding::<R, _>::new(router, subsystem),
         )
         .await

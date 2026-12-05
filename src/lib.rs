@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 //! # Subsystems
 //!
-//! Three subsystems make up the crate; each documents itself in detail on its
+//! Four subsystems make up the crate; each documents itself in detail on its
 //! own module:
 //!
 //! - **Consumer** ([`consumer`]) — hierarchical Kafka consumption (consumer →
@@ -22,6 +22,10 @@
 //!   successful attempt. After the middleware stack returns, a single settle
 //!   boundary promotes them, records dedup, and commits the source. Admission
 //!   resolves residue through collection evidence before dispatch.
+//! - **Batch objects** ([`batch`]) — the handler's own work for other systems,
+//!   one object for each key and attempt. The leaf flushes the objects in two
+//!   phases at the end of each successful attempt, together with the stage of
+//!   keyed state.
 
 #![allow(
     clippy::multiple_crate_versions,
@@ -44,6 +48,7 @@ use std::thread::{self, park};
 use std::time::Duration;
 
 pub mod admin;
+pub mod batch;
 pub mod cassandra;
 /// Wire-format abstraction for pluggable message encoding and decoding.
 pub mod codec;

@@ -77,7 +77,7 @@ where
         &self,
         handler: T,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.0.subscribe_inner(handler).await
+        self.0.subscribe_inner(handler, ()).await
     }
 
     async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {

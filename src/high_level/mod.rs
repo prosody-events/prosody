@@ -6,6 +6,7 @@
 //! hands to consumers and readers alike lives in `deps`; topic reconciliation
 //! in `topics`; the consumer's state machine in [`state`].
 
+use crate::batch::DefinitionSet;
 use crate::consumer::{ProsodyConsumer, Responding, ResponsePolicy};
 pub use crate::high_level::config::ConsumerBuilders;
 use crate::high_level::config::ModeConfiguration;
@@ -108,7 +109,30 @@ macro_rules! impl_subscribe {
                 handler: T,
             ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
             {
-                self.subscribe_inner(handler)
+                self.subscribe_inner(handler, ())
+            }
+
+            /// Subscribes the consumer with the provided handler and batch
+            /// definitions. Returns one handle for each definition, in the
+            /// same order. Only these handles reach the batch objects of
+            /// this subscription. See [`crate::batch`].
+            ///
+            /// # Errors
+            ///
+            /// Returns an error when the consumer is unconfigured, already
+            /// subscribed, or cannot be initialized.
+            pub fn subscribe_with<S>(
+                &self,
+                handler: T,
+                definitions: S,
+            ) -> impl Future<Output = Result<S::Handles, HighLevelClientError<MessageCodecError<T>>>>
+                   + Send
+                   + '_
+            where
+                S: DefinitionSet + Send + 'static,
+                S::Handles: Send,
+            {
+                self.subscribe_inner(handler, definitions)
             }
         }
     };

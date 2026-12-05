@@ -1,6 +1,6 @@
 //! Metric instruments for committed keyed-state cell loads.
 
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::ClassifyError;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
@@ -112,7 +112,7 @@ impl CellMetrics {
                     attributes[1].clone(),
                     attributes[2].clone(),
                     attributes[3].clone(),
-                    KeyValue::new(ERROR_CATEGORY, error_category(error.classify_error())),
+                    KeyValue::new(ERROR_CATEGORY, error.classify_error().label()),
                 ],
             ),
         }
@@ -127,14 +127,6 @@ impl CellMetrics {
                 KeyValue::new("prosody.state.cell.cache.phase", cache_phase),
             ],
         );
-    }
-}
-
-const fn error_category(category: ErrorCategory) -> &'static str {
-    match category {
-        ErrorCategory::Transient => "transient",
-        ErrorCategory::Permanent => "permanent",
-        ErrorCategory::Terminal => "terminal",
     }
 }
 

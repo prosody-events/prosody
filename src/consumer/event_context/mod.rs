@@ -11,6 +11,9 @@
 //! - `DynEventContext`: Object-safe wrapper around any `EventContext`.
 
 use crate::Key;
+use crate::batch::{
+    AsyncFactory, AsyncHandle, Batch, BatchGuard, Factory, Handle, HoldError, OpenError,
+};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
 use crate::consumer::message::ConsumerMessage;
@@ -23,7 +26,8 @@ use crate::state::descriptor::{
     Registered, StateDescriptor, deque_state, map_state, set_state, value_state,
 };
 use crate::state::order_codec::Utf8KeyCodec;
-use crate::state::session::EventSession;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{EventSession, LifecycleAccess};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::store::TriggerStore;
@@ -48,6 +52,9 @@ pub use crate::state::erased::{
     BoxDequeState, BoxMapState, BoxSetState, BoxValueState, DynDequeState, DynMapState,
     DynSetState, DynValueState, ErasedCategory, ErasedStateError, StateCursor,
 };
+
+/// The error of the batch that an async factory opens.
+type BatchError<F> = <<F as AsyncFactory>::Batch as Batch>::Error;
 
 /// Marker trait for errors that can be returned from event context operations.
 ///
@@ -207,6 +214,47 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ) -> Result<DESC::Handle<Self::State>, StateAccessError>
     where
         DESC: StateDescriptor;
+
+    /// Returns the current attempt's object of a registered batch. The first
+    /// access in an attempt makes the object. Later accesses in the same
+    /// attempt return it again. Drop the guard before the handler returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HoldError::Terminated`] after the handler call returned,
+    /// [`HoldError::Unregistered`] when this context's subscription did not
+    /// register the handle, and [`HoldError::Busy`] while another guard of the
+    /// batch is alive.
+    fn batch<'a, F: Factory>(
+        &'a self,
+        handle: &Handle<F>,
+    ) -> Result<BatchGuard<'a, F::Batch>, HoldError> {
+        let session = self
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| HoldError::Terminated)?;
+        handle.get(&session.holds())
+    }
+
+    /// Returns the current attempt's object of a registered batch whose
+    /// factory opens it. The first access in an attempt opens the object.
+    /// Later accesses in the same attempt return it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Hold`] for the reasons of [`Self::batch`], and
+    /// [`OpenError::Open`] when the factory fails.
+    fn batch_async<'a, F: AsyncFactory>(
+        &'a self,
+        handle: &'a AsyncHandle<F>,
+    ) -> impl Future<Output = Result<BatchGuard<'a, F::Batch>, OpenError<BatchError<F>>>> + Send + 'a
+    {
+        async move {
+            let session = self
+                .state(Registered::new(LifecycleAccess))
+                .map_err(|_| HoldError::Terminated)?;
+            handle.open(&session.holds()).await
+        }
+    }
 
     /// Rebuilds this context re-pinned to the session's CURRENT attempt epoch —
     /// the crate-internal re-pin primitive wrapper contexts forward (like

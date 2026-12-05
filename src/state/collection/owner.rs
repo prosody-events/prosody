@@ -15,6 +15,7 @@ use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
 use crate::state::registry::CollectionDef;
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, MutatePermit, OpPermit};
 use crate::state::store::{Answers, CellRead, ReadBatch};
 use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
@@ -185,6 +186,11 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
+        // The attempt's batch objects flush first, so a commit never makes
+        // keyed state durable ahead of the work that the handler batched. A
+        // stale or terminated session fails before it flushes anything.
+        ensure_live(session)?;
+        session.holds().apply().await?;
         let permit = session.mutate_permit().await?;
         session.commit(&permit, state_type, name).await
     }

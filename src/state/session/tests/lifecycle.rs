@@ -380,7 +380,7 @@ async fn run(trace: Trace) -> Result<()> {
                     model = ev_model.floor.resolve(model);
                 }
                 Outcome::Reset => {
-                    session.seal().await;
+                    let _ = session.seal().await;
                     // Reset restores the stage: a raw probe before the
                     // loop-tail admission, which would heal a skipped restore.
                     session.reset(RepinProof::for_test()).await;

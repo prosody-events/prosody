@@ -31,53 +31,77 @@
 //! let provider = CloneProvider::new(my_event_handler);
 //! ```
 
+use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 
+use crate::batch::{AttemptError, Flushed, Tables, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
-use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler, end_attempt};
+use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The chain terminator that [`into_provider`] mints around the user's
-/// handler. It stages keyed state at the end of each successful call. Its
-/// settlement classification is final on both sides, because the leaf result
-/// is the event's own outcome. Each framework wrapper then classifies its own
+/// handler. It holds the subscription's batch tables, and ends each attempt
+/// in the phases that [`crate::batch`] describes. Its settlement
+/// classification is final on both sides, because the leaf result is the
+/// event's own outcome. Each framework wrapper then classifies its own
 /// results explicitly.
 ///
+/// The leaf's output carries the flushed objects to `after_commit`, which
+/// calls their `post_flush` before the handler's own hook. Each other end
+/// drops them. A failure at the end of a successful call reaches the
+/// handler's `after_abort` hook with the call's output.
+///
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
-#[derive(Clone, Debug)]
-pub struct LeafHandler<H>(H);
+#[derive(Clone)]
+pub struct LeafHandler<H, T = ()> {
+    handler: H,
+    tables: T,
+}
+
+/// The output of a leaf around handler `H` with tables `T`.
+type Output<H, T> = Flushed<<H as FallibleHandler>::Output, <T as Tables>::Objects>;
+
+/// The error of a leaf around handler `H` with tables `T`.
+type Error<H, T> = AttemptError<
+    <H as FallibleHandler>::Error,
+    <H as FallibleHandler>::Output,
+    <T as Tables>::Error,
+>;
 
 impl<H> LeafHandler<H> {
     /// Wraps the user's leaf handler. The only production caller is
     /// [`into_provider`](super::HandlerMiddleware::into_provider).
     pub(crate) fn new(handler: H) -> Self {
-        Self(handler)
+        Self::with_tables(handler, ())
     }
 }
 
-/// Runs one handler call. A successful call stages its keyed state before
-/// it returns. A failed call stages nothing.
-async fn attempt<C, T, E, F>(context: C, call: impl FnOnce(C) -> F) -> Result<T, E>
-where
-    C: EventContext,
-    F: Future<Output = Result<T, E>>,
-{
-    let result = call(context.clone()).await;
-    if result.is_ok() {
-        end_attempt(&context).await;
+impl<H, T> LeafHandler<H, T> {
+    /// Wraps the user's leaf handler with the batch tables of its
+    /// subscription.
+    pub(crate) fn with_tables(handler: H, tables: T) -> Self {
+        Self { handler, tables }
     }
-    result
 }
 
-impl<H> FallibleHandler for LeafHandler<H>
+impl<H: Debug, T> Debug for LeafHandler<H, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeafHandler")
+            .field("handler", &self.handler)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H, T> FallibleHandler for LeafHandler<H, T>
 where
     H: FallibleHandler,
+    T: Tables,
 {
-    type Error = H::Error;
-    type Output = H::Output;
+    type Error = Error<H, T>;
+    type Output = Output<H, T>;
     type Payload = H::Payload;
 
     async fn on_message<C>(
@@ -89,8 +113,8 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(context, |context| {
-            self.0.on_message(context, message, demand_type)
+        run(&self.tables, context, |context| {
+            self.handler.on_message(context, message, demand_type)
         })
         .await
     }
@@ -104,8 +128,8 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(context, |context| {
-            self.0.on_excise(context, message, demand_type)
+        run(&self.tables, context, |context| {
+            self.handler.on_excise(context, message, demand_type)
         })
         .await
     }
@@ -119,42 +143,52 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(context, |context| {
-            self.0.on_timer(context, trigger, demand_type)
+        run(&self.tables, context, |context| {
+            self.handler.on_timer(context, trigger, demand_type)
         })
         .await
     }
 
-    fn after_commit<C>(
-        &self,
-        context: C,
-        result: Result<Self::Output, Self::Error>,
-    ) -> impl Future<Output = ()> + Send
+    async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.0.after_commit(context, result)
+        match result {
+            Ok(flushed) => {
+                let (output, objects) = flushed.into_parts();
+                T::post_flush(objects).await;
+                self.handler.after_commit(context, Ok(output)).await;
+            }
+            Err(AttemptError::Handler(error)) => {
+                self.handler.after_commit(context, Err(error)).await;
+            }
+            Err(AttemptError::Phase { output, .. }) => {
+                self.handler.after_abort(context, Ok(output)).await;
+            }
+        }
     }
 
-    fn after_abort<C>(
-        &self,
-        context: C,
-        result: Result<Self::Output, Self::Error>,
-    ) -> impl Future<Output = ()> + Send
+    async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.0.after_abort(context, result)
+        let result = match result {
+            Ok(flushed) => Ok(flushed.into_parts().0),
+            Err(AttemptError::Phase { output, .. }) => Ok(output),
+            Err(AttemptError::Handler(error)) => Err(error),
+        };
+        self.handler.after_abort(context, result).await;
     }
 
     fn shutdown(self) -> impl Future<Output = ()> + Send {
-        self.0.shutdown()
+        self.handler.shutdown()
     }
 }
 
-impl<H> SettlementHandler for LeafHandler<H>
+impl<H, T> SettlementHandler for LeafHandler<H, T>
 where
     H: FallibleHandler,
+    T: Tables,
 {
     /// The handler's own result is the event's own outcome, by definition.
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {

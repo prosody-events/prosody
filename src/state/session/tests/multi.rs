@@ -226,7 +226,7 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                 }
                 MultiOutcome::Abort => drop(seal(&session).await?),
                 MultiOutcome::Retry => {
-                    session.seal().await;
+                    let _ = session.seal().await;
                     session.reset(RepinProof::for_test()).await;
                     let next = session.repin(RepinProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;

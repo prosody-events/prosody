@@ -1,5 +1,6 @@
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
+use crate::batch::Holds;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::StateKey;
@@ -72,6 +73,18 @@ pub enum StageResult<S: CellStore, K: AdmissionChecks> {
     /// before the source commits.
     Rejected(Rejection<S>),
     /// Shutdown stopped the stage. Admission resolves its residue.
+    Abandoned,
+}
+
+/// The vote of keyed state at the end of an attempt: what the seal stored.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageVote {
+    /// The attempt staged its changes, or had none.
+    Ready,
+    /// The store rejected the stage.
+    Rejected,
+    /// Shutdown stopped the stage.
     Abandoned,
 }
 
@@ -195,13 +208,17 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// Ends a successful attempt. Closes the gate and stages the attempt's
     /// buffered changes under a new stage id, then stores the
-    /// [`StageResult`] for [`Self::take_stage`]. `ReadCommitted` collections
+    /// [`StageResult`] for [`Self::take_stage`] and returns its vote. `ReadCommitted` collections
     /// stage provisional cells. `ReadUncommitted` collections write resolved
     /// values. An attempt that buffered nothing stores `Clean` with no store
     /// call, also during shutdown. Transient and terminal failures repeat
     /// until shutdown. A successful stage drains the dirty buffer. A failed
     /// stage leaves the buffer whole, so a repeat stages the same changes.
-    fn seal(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
+    fn seal(&self) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
+
+    /// The hold gate of the attempts' batch objects, seen from this clone's
+    /// attempt epoch.
+    fn holds(&self) -> Holds<'_>;
 
     /// Takes the stage result of the current attempt and leaves the slot
     /// empty. The permit proves that the caller holds a session gate.

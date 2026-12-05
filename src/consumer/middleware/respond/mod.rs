@@ -24,6 +24,7 @@
 //! the writes behind it.
 use super::handler::{HandlerMethod, OnExcise, OnMessage};
 use super::{FallibleHandler, Settlement, SettlementHandler};
+use crate::batch::Flushed;
 use crate::codec::Codec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -156,12 +157,13 @@ impl<E: ClassifyError> ClassifyError for Responded<E> {
     }
 }
 
-impl<H, C, R> FallibleHandler for RespondHandler<H, C, R>
+impl<H, C, R, O, P> FallibleHandler for RespondHandler<H, C, R>
 where
-    H: FallibleHandler,
-    H::Output: Sync + 'static,
+    H: FallibleHandler<Output = Flushed<O, P>>,
     H::Error: Sync + 'static,
-    C: Codec<Payload = H::Output>,
+    O: Send + Sync + 'static,
+    P: Send,
+    C: Codec<Payload = O>,
     R: ResponseRoute + PeerMetricSource,
 {
     type Error = Responded<H::Error>;
@@ -235,7 +237,11 @@ where
         };
         let deadline = request.deadline();
         let header = request.delivery_header(self.responder.subsystem.clone());
-        let response = stage::<C, _, _>(&self.responder.route, header, result.as_ref());
+        let response = stage::<C, _, _>(
+            &self.responder.route,
+            header,
+            result.as_ref().map(Flushed::output),
+        );
         self.handler.after_commit(context, result).await;
         deliver_response(&self.responder.route, response, trace, deadline).await;
     }
@@ -261,12 +267,13 @@ where
     }
 }
 
-impl<H, C, R> SettlementHandler for RespondHandler<H, C, R>
+impl<H, C, R, O, P> SettlementHandler for RespondHandler<H, C, R>
 where
-    H: SettlementHandler,
-    H::Output: Sync + 'static,
+    H: SettlementHandler<Output = Flushed<O, P>>,
     H::Error: Sync + 'static,
-    C: Codec<Payload = H::Output>,
+    O: Send + Sync + 'static,
+    P: Send,
+    C: Codec<Payload = O>,
     R: ResponseRoute + PeerMetricSource,
 {
     /// Delegates the inner classification.

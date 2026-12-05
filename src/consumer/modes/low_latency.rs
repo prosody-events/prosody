@@ -14,7 +14,7 @@ use crate::consumer::error::ConsumerError;
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::topic::FailureTopicMiddleware;
-use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -62,7 +62,7 @@ where
             low_latency_config,
             producer,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             NoResponses,
         )
         .await
@@ -94,7 +94,7 @@ where
             low_latency_config,
             producer,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             Responding::<R, _>::new(router, subsystem),
         )
         .await

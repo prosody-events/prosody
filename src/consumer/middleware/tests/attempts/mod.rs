@@ -6,6 +6,7 @@
 //! nothing. The state at rest must equal a model with one attempt per event.
 
 use super::*;
+use crate::batch::{AttemptError, Flushed};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::retry::RetryHandler;
@@ -129,8 +130,14 @@ struct AfterLeaf {
 }
 
 impl AfterLeaf {
-    fn apply(&self, result: Result<(), TestError>) -> Result<bool, TestError> {
-        result?;
+    fn apply<O, P, F>(
+        &self,
+        result: Result<Flushed<O, P>, AttemptError<TestError, O, F>>,
+    ) -> Result<bool, TestError> {
+        result.map_err(|error| match error {
+            AttemptError::Handler(error) => error,
+            AttemptError::Phase { failure, .. } => TestError(failure.classify_error(), "phase"),
+        })?;
         match self.script.step(self.calls.load(Ordering::SeqCst)).after {
             After::Keep => Ok(true),
             After::Fail(category) => Err(TestError(category, "after")),
@@ -188,8 +195,7 @@ impl SettlementHandler for AfterLeaf {
     fn settlement(result: Result<&bool, &TestError>) -> Settlement {
         match result {
             Ok(false) => Settlement::Bypassed,
-            Ok(true) => LeafHandler::<Scripted>::settlement(Ok(&())),
-            Err(error) => LeafHandler::<Scripted>::settlement(Err(error)),
+            Ok(true) | Err(_) => LeafHandler::<Scripted>::settlement(Ok(&Flushed::new((), ()))),
         }
     }
 }
@@ -384,7 +390,7 @@ async fn final_success_without_a_stage_abandons() -> Result<()> {
 
     let (guard, committed, aborted) = RecordingGuard::new();
     let handler = LeafHandler::new(ScriptedHandler::success());
-    settle(&handler, context, guard, Ok(())).await;
+    settle(&handler, context, guard, Ok(Flushed::new((), ()))).await;
 
     ensure!(aborted.load(Ordering::SeqCst) == 1);
     ensure!(committed.load(Ordering::SeqCst) == 0);

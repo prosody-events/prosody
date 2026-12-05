@@ -27,6 +27,10 @@ pub use crate::timers::Trigger;
 /// Timestamp type used as the time argument in `context.schedule()`.
 pub use crate::timers::datetime::CompactDateTime;
 
+/// Batch objects: the trait, its definitions, and the handles that
+/// `subscribe_with` gives.
+pub use crate::batch::{AsyncHandle, Batch, Handle, Signal, batch, batch_async};
+
 // ── Error classification ─────────────────────────────────────────────────────
 
 /// Trait to implement on custom error types so retry middleware can classify

@@ -3,6 +3,7 @@
 
 use super::super::{RespondHandler, Responded};
 use super::{Fixture, ResultProbeCodec, offset_tracker, requesting, requesting_excise};
+use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, MockEventContext, ScriptedHandler, TestError,
@@ -101,18 +102,24 @@ fn excise_returns_one_response() -> Result<()> {
 /// answering final.
 #[test]
 fn settlement_delegates_both_result_arms() {
+    type Bypassed = BypassedHandler<Flushed<(), ()>>;
+    type Settled = LeafHandler<ScriptedHandler>;
     let output = Responded {
-        inner: (),
+        inner: Flushed::new((), ()),
         meta: None,
     };
     let failure = Responded {
         inner: TestError(ErrorCategory::Permanent),
         meta: None,
     };
+    let leaf_failure = Responded {
+        inner: AttemptError::Handler(TestError(ErrorCategory::Permanent)),
+        meta: None,
+    };
 
     let bypassed = [
-        RespondHandler::<BypassedHandler, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
-        RespondHandler::<BypassedHandler, ResultProbeCodec, TestRouter>::settlement(Err(&failure)),
+        RespondHandler::<Bypassed, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
+        RespondHandler::<Bypassed, ResultProbeCodec, TestRouter>::settlement(Err(&failure)),
     ];
     assert_eq!(
         bypassed,
@@ -121,8 +128,8 @@ fn settlement_delegates_both_result_arms() {
     );
 
     let settled = [
-        RespondHandler::<ScriptedHandler, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
-        RespondHandler::<ScriptedHandler, ResultProbeCodec, TestRouter>::settlement(Err(&failure)),
+        RespondHandler::<Settled, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
+        RespondHandler::<Settled, ResultProbeCodec, TestRouter>::settlement(Err(&leaf_failure)),
     ];
     assert_eq!(
         settled,

@@ -3,6 +3,7 @@
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::stage::write_direct;
 use super::{AttemptEpoch, SessionInner, SessionParts};
+use crate::batch::HoldGate;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -100,6 +101,7 @@ where
                 reload_marker: SyncMutex::new(None),
                 terminated: AtomicBool::new(false),
                 gate: SessionGate::new(),
+                hold: HoldGate::new(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),
             }),
             // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.

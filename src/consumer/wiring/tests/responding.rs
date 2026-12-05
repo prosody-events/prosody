@@ -6,6 +6,7 @@ use super::{
 };
 use crate::JsonCodec;
 use crate::codec::Codec;
+use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
 use crate::consumer::middleware::retry::RetryConfiguration;
@@ -89,15 +90,14 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
         deps,
     };
     let router = prepare_router(&peer, typed.deps.backend().as_ref()).await?;
-    let consumer =
-        ProsodyConsumer::<JsonCodec>::pipeline_consumer_with_policy::<ScriptedHandler, _, _>(
-            typed,
-            pipeline_config()?,
-            Telemetry::new(),
-            ScriptedHandler::success(),
-            Responding::<SomeResponseCodec, _>::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
-        )
-        .await?;
+    let consumer = ProsodyConsumer::<JsonCodec>::pipeline_consumer_with_policy::<_, _, _>(
+        typed,
+        pipeline_config()?,
+        Telemetry::new(),
+        LeafHandler::new(ScriptedHandler::success()),
+        Responding::<SomeResponseCodec, _>::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
+    )
+    .await?;
     let outcome: Result<()> = async {
         ensure!(
             log.lock()

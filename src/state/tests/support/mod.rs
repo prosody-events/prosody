@@ -3,6 +3,7 @@
 //! runners and their trace types stay in `cell_suite`/`collection_suite`/
 //! `identity_suite`; this module holds the standalone doubles they don't own.
 
+use crate::batch::{self, HoldGate};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -19,7 +20,9 @@ use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{MessageMarker, OpPermit, SessionGate, StageResult};
+use crate::state::session::{
+    AttemptEpoch, MessageMarker, OpPermit, SessionGate, StageResult, StageVote,
+};
 use crate::state::store::{
     Answers, CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
     ReadBatch, provisional_point_loop,
@@ -67,6 +70,10 @@ pub struct UnavailableState<P> {
     loader: MemoryLoader<P>,
     /// Inert but present: the sealed lifecycle requires a gate accessor.
     gate: Arc<SessionGate>,
+    /// The hold gate that a test leaf with batch tables arms.
+    hold: Arc<HoldGate>,
+    /// The vote that every seal returns.
+    vote: StageVote,
 }
 
 impl<P> UnavailableState<P>
@@ -79,7 +86,15 @@ where
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
+            hold: Arc::new(HoldGate::new()),
+            vote: StageVote::Ready,
         }
+    }
+
+    /// The stub whose seals vote `vote`.
+    #[must_use]
+    pub fn with_vote(self, vote: StageVote) -> Self {
+        Self { vote, ..self }
     }
 }
 
@@ -284,8 +299,12 @@ where
         self.gate.close(|_waited_s| {}).await
     }
 
-    fn seal(&self) -> impl Future<Output = ()> + use<'_, P> {
-        ready(())
+    fn seal(&self) -> impl Future<Output = StageVote> + use<'_, P> {
+        ready(self.vote)
+    }
+
+    fn holds(&self) -> batch::Holds<'_> {
+        self.hold.holds(AttemptEpoch::INITIAL)
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
@@ -389,7 +408,7 @@ pub(crate) async fn assert_no_settlement_residue(
 pub(crate) async fn seal_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
-    session.seal().await;
+    let _ = session.seal().await;
     let permit = session.close_gate().await;
     session
         .take_stage(&permit)
