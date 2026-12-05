@@ -1,7 +1,7 @@
 //! The sets of batch definitions that one subscription registers.
 
 use super::error::BatchConfigurationError;
-use super::lane::{Lane, Lanes, serve};
+use super::lane::Lanes;
 use super::table::{Subscription, Table};
 use super::{
     AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Lingers, Merge, Now, Opens,
@@ -133,18 +133,11 @@ impl Layout {
 }
 
 impl Setup {
-    /// The lane of a definition whose objects share flushes. No lane forms
-    /// when the subscription has fewer than two member places.
-    fn lane<B: Merge>(
-        &self,
-        linger: Duration,
-    ) -> Result<Option<Arc<Lane<B>>>, BatchConfigurationError> {
-        let Layout {
-            timeout,
-            stall,
-            mock,
-            ..
-        } = self.layout;
+    /// Whether a definition whose objects share flushes forms a lane. None
+    /// forms when the subscription has fewer than two member places, or when
+    /// the lane limit is zero, because no flight can then finish in time.
+    fn lane<B: Merge>(&self, linger: Duration) -> Result<bool, BatchConfigurationError> {
+        let Layout { timeout, stall, .. } = self.layout;
         let limit = self.layout.lane_limit();
         if linger > limit {
             return Err(BatchConfigurationError::Linger {
@@ -154,7 +147,7 @@ impl Setup {
             });
         }
         let places = self.subscription.places();
-        let lane = places >= 2;
+        let lane = places >= 2 && !limit.is_zero();
         info!(
             batch = type_name::<B>(),
             ?linger,
@@ -163,10 +156,7 @@ impl Setup {
             places = i64::try_from(places).unwrap_or(i64::MAX),
             "A batch whose objects can share flushes registered."
         );
-        Ok(lane.then(|| {
-            let close = self.lanes.token();
-            Lane::new(linger, limit, mock, &self.subscription, close)
-        }))
+        Ok(lane)
     }
 }
 
@@ -220,13 +210,18 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self(Lingers { kind, linger }) = self;
-        let lane = setup.lane(linger)?;
-        let table = Arc::new(Table::new(kind, &setup.subscription, bit, lane.clone()));
-        if let Some(lane) = lane {
-            setup
-                .lanes
-                .push(tokio::spawn(serve(lane, Arc::clone(&table))));
-        }
+        let lane = setup.lane::<K::Batch>(linger)?;
+        let Setup {
+            subscription,
+            layout,
+            lanes,
+        } = setup;
+        let table = |lane| Arc::new(Table::new(kind, subscription, bit, lane));
+        let table = if lane {
+            lanes.open(linger, layout.mock, subscription, table)
+        } else {
+            table(None)
+        };
         Ok((K::handle(&table), table))
     }
 }

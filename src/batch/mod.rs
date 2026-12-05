@@ -123,8 +123,8 @@ pub trait Batch: Send + 'static {
     -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Returns `true` when the object holds enough work to flush now. In a
-    /// shared flush, the lane asks the group object after each merge, and
-    /// `true` closes the gathering at once. It is fast, does no I/O, and
+    /// shared flush, the lane asks the group object after each merge from the
+    /// second member on, and `true` closes the gathering at once. It is fast, does no I/O, and
     /// changes nothing. The default is `false`.
     fn should_flush(&self) -> bool {
         false
@@ -190,6 +190,9 @@ pub trait AsyncFactory: Send + Sync + 'static {
 
 /// A batch definition: the factory of one batch type. Give it to
 /// `subscribe_with`, which gives its handle to the handler that it builds.
+///
+/// A definition is not `Clone`, and `subscribe_with` takes it by value. So no
+/// subscription can register one definition twice.
 pub struct Definition<K>(K);
 
 /// A factory that makes its object at once.

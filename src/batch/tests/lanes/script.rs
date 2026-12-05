@@ -228,7 +228,7 @@ fn script(g: &mut Gen, clean: bool) -> Script {
     let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 4 == 0;
     Script {
         prepares: bool::arbitrary(g),
-        threshold: 2 + usize::from(u8::arbitrary(g) % 5),
+        threshold: 1 + usize::from(u8::arbitrary(g) % 6),
         fails: rare(g).then(|| {
             *g.choose(&[Step::Open, Step::PreFlush, Step::Flush])
                 .unwrap_or(&Step::Flush)

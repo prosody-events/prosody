@@ -4,34 +4,22 @@
 //! The task merges the members that join behind a flight when the flight
 //! ends, in join order.
 
+use super::flight::Flight;
 use super::{Answer, Lane, abort};
-use crate::batch::error::Method;
 use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
-use crate::batch::step::{Scope, run};
+use crate::batch::step::Scope;
 use crate::batch::table::Table;
-use crate::batch::{Batch, Merge, Signal};
-use futures::FutureExt;
-use opentelemetry::global::meter;
-use opentelemetry::metrics::Histogram;
+use crate::batch::{Batch, Merge};
 use opentelemetry::trace::SpanContext;
 use std::any::type_name;
 use std::mem::take;
 use std::pin::pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
-use tracing::{Span, error, info_span};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
-
-/// The member count of each flight.
-static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
-    meter("prosody")
-        .u64_histogram("prosody.batch.group.keys")
-        .with_description("Members of each shared flush")
-        .build()
-});
+use tracing::error;
 
 /// What the lane task does next.
 enum Next {
@@ -98,7 +86,7 @@ impl<B: Merge> Lane<B> {
                     group.merge(other);
                 }
                 seats.merged += 1;
-                full = group.should_flush();
+                full = seats.merged >= 2 && group.should_flush();
             }
         }
 
@@ -135,43 +123,6 @@ impl<B: Merge> Lane<B> {
         drop(seats);
         self.failed("open", keys, error);
     }
-
-    /// Gives `answer` to each member of `flight`.
-    fn give(&self, flight: &[usize], answer: Answer) {
-        let mut seats = self.seats.lock();
-        for &index in flight {
-            seats.seats[index].answer = answer;
-            self.wakes[index].notify_one();
-        }
-    }
-
-    /// Waits until each member of `flight` reported `ready`, or one left
-    /// before it did. Returns `true` when every member reported `ready`. The
-    /// clock ends the wait with `false`.
-    async fn votes(&self, flight: &[usize], signal: Signal<'_>) -> bool {
-        loop {
-            let mut woken = pin!(self.task.notified());
-            woken.as_mut().enable();
-            {
-                let seats = self.seats.lock();
-                let mut ready = true;
-                for &index in flight {
-                    let seat = &seats.seats[index];
-                    if !seat.ready && !seat.held {
-                        return false;
-                    }
-                    ready &= seat.ready;
-                }
-                if ready {
-                    return true;
-                }
-            }
-            select! {
-                () = woken => {}
-                () = signal.on_cancel() => return false,
-            }
-        }
-    }
 }
 
 impl<B: Batch> Drop for Closing<'_, B> {
@@ -207,9 +158,10 @@ impl<B: Batch> Drop for Closing<'_, B> {
 /// One clock covers each flight: the factory, the merges, every group phase,
 /// and `group.abort()`. It fires at the flight's first join plus the linger
 /// plus the lane limit, or when the lane closes. A member waits on the lane
-/// at most that long. With the handler timeout and the phase floor, which is
-/// one lane limit, no attempt passes the timeout plus three lane limits,
-/// plus the time that a flight takes to obey its clock.
+/// at most that long. The phase floor is one lane limit, and lane time does
+/// not count against the handler timeout. So no attempt passes the timeout
+/// plus three lane limits, plus the time that a flight takes to obey its
+/// clock.
 pub(crate) async fn serve<K>(lane: Arc<Lane<K::Batch>>, table: Arc<Table<K, K::Batch>>)
 where
     K: Kind<Batch: Merge>,
@@ -230,12 +182,8 @@ where
                 () = lane.close.cancelled() => {}
             }
         };
-        clock
-            .race(
-                fire,
-                pin!(fly(lane, group, &flight, &links, clock.signal())),
-            )
-            .await;
+        let flying = Flight::new(lane, &flight, &links, clock.signal(), group);
+        clock.race(fire, pin!(fly(flying))).await;
         land(lane, &mut flight, &mut ended);
         links.clear();
         end(&mut ended);
@@ -291,78 +239,11 @@ where
 }
 
 /// Runs the group's phases, and answers each member.
-async fn fly<B: Merge>(
-    lane: &Lane<B>,
-    mut group: B,
-    flight: &[usize],
-    links: &[SpanContext],
-    signal: Signal<'_>,
-) {
-    let keys = flight.len();
-    KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);
-    if lane.mock {
-        discard(group, signal).await;
-        lane.give(flight, Answer::Alone);
-        return;
-    }
-
-    let prepared = match group.pre_flush(signal) {
-        Some(prepare) => Some(group_step::<B, _>(Method::PreFlush, links, signal, prepare).await),
-        None => None,
-    };
-    let result = match prepared {
-        None if group_step::<B, _>(Method::Flush, links, signal, group.flush(signal)).await => {
-            Ok(Answer::Flushed)
-        }
-        None => Err(("flush", Answer::Alone)),
-        Some(false) => Err(("pre_flush", Answer::Alone)),
-        Some(true) => {
-            lane.give(flight, Answer::Prepared);
-            if lane.votes(flight, signal).await {
-                lane.give(flight, Answer::Commit);
-                if group_step::<B, _>(Method::Flush, links, signal, group.flush(signal)).await {
-                    Ok(Answer::Landed(true))
-                } else {
-                    Err(("flush", Answer::Landed(false)))
-                }
-            } else {
-                Err(("vote", Answer::Abort))
-            }
-        }
-    };
-
-    match result {
-        Ok(answer) => lane.give(flight, answer),
-        Err((step, answer)) => {
-            lane.failed(step, keys, None);
-            discard(group, signal).await;
-            lane.give(flight, answer);
-        }
-    }
-}
-
-/// Runs one step of the group in a root span. Returns `true` when the step
-/// returned `Ok`.
-fn group_step<B: Batch, S>(
-    method: Method,
-    links: &[SpanContext],
-    signal: Signal<'_>,
-    step: S,
-) -> impl Future<Output = bool>
-where
-    S: Future<Output = Result<(), B::Error>>,
-{
-    let span = span::<B>(method, links);
-    run(span, type_name::<B>(), method, Scope::Group, signal, step).map(|result| result.is_ok())
-}
-
-/// Aborts a group that did not flush on a detached task, and waits for the
-/// abort until the clock fires.
-async fn discard<B: Batch>(group: B, signal: Signal<'_>) {
-    let abort = tokio::spawn(abort(group, Scope::Group));
-    select! {
-        _ = abort => {}
-        () = signal.on_cancel() => {}
+async fn fly<B: Merge>(flight: Flight<'_, B>) {
+    if let Some(prepared) = flight.start().await
+        && let Some(committed) = prepared.vote().await
+    {
+        committed.land().await;
     }
 }
 
@@ -383,18 +264,4 @@ fn land<B>(lane: &Lane<B>, flight: &mut Vec<usize>, ended: &mut Vec<B>) {
         seats.seats[index].named = false;
         ended.extend(seats.release(index, &lane.subscription));
     }
-}
-
-/// A root span of one group step, with a link to each member's span.
-fn span<B>(method: Method, links: &[SpanContext]) -> Span {
-    let batch = type_name::<B>();
-    let keys = i64::try_from(links.len()).unwrap_or(i64::MAX);
-    let span = match method {
-        Method::PreFlush => info_span!(parent: None, "batch.pre_flush", batch, batch.keys = keys),
-        Method::Flush => info_span!(parent: None, "batch.flush", batch, batch.keys = keys),
-    };
-    for link in links.iter().filter(|link| link.is_valid()) {
-        span.add_link(link.clone());
-    }
-    span
 }

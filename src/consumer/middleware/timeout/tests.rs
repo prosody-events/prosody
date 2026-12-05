@@ -242,6 +242,25 @@ async fn lane_wait_never_times_out() -> color_eyre::Result<()> {
     Ok(())
 }
 
+/// A timeout past the range of the clock never fires.
+#[tokio::test(start_paused = true)]
+async fn unbounded_timeout_never_fires() -> color_eyre::Result<()> {
+    let handler = MockHandler::with_delay(Duration::from_secs(3600));
+    let timeout_handler = TimeoutHandler {
+        handler: handler.clone(),
+        timeout: Duration::MAX,
+    };
+    let message = create_test_message()?;
+
+    let result = timeout_handler
+        .on_message(MockEventContext::new(), message, DemandType::Normal)
+        .await;
+
+    assert!(result.is_ok(), "the handler ended in {result:?}");
+    assert!(!handler.observed_cancellation());
+    Ok(())
+}
+
 #[tokio::test]
 async fn timer_handler_completes_before_timeout_returns_ok() {
     let handler = MockHandler::success();

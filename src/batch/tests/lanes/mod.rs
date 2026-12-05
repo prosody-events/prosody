@@ -14,10 +14,11 @@ mod time;
 use super::super::set::sealed::Register;
 use super::super::{
     BatchConfigurationError, Definition, Holding, Layout, Lingers, Now, Opens, Tables, batch,
-    batch_async, budget, register, run, shares,
+    batch_async, register, run, shares,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
@@ -28,7 +29,6 @@ use probe::{Call, Entry, HANDLER, Make, Open, ProbeError, Script, Trace};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
-use std::pin::pin;
 use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::select;
@@ -216,9 +216,9 @@ impl<T: Tables> Harness<'_, T> {
         ended
     }
 
-    /// Runs one attempt under a handler timeout that skips lane time, as the
-    /// timeout layer does. Returns whether it succeeded, `None` when its
-    /// future dropped, and whether the timeout cancelled it.
+    /// Runs one attempt under the handler timeout of the timeout layer.
+    /// Returns whether it succeeded, `None` when its future dropped, and
+    /// whether the timeout cancelled it.
     async fn run_attempt(
         &self,
         id: usize,
@@ -250,16 +250,13 @@ impl<T: Tables> Harness<'_, T> {
         let mut cancelled = false;
         let timed = async {
             let floor = self.layout.lane_limit();
-            let mut work = pin!(run(self.tables, &(), floor, join, context.clone(), handler));
-            let result = select! {
-                result = &mut work => result,
-                () = budget(context, TIMEOUT) => {
-                    cancelled = true;
-                    context.cancel();
-                    work.await
-                }
+            let work = async {
+                let result = run(self.tables, &(), floor, join, context.clone(), handler).await;
+                // Only the timeout or a revocation cancels the attempt.
+                cancelled = context.should_cancel();
+                result
             };
-            match result {
+            match run_with_timeout(TIMEOUT, context.clone(), work, "message").await {
                 Ok(flushed) => {
                     T::post_flush(flushed.into_parts().1).await;
                     true

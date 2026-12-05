@@ -118,7 +118,9 @@ macro_rules! impl_subscribe {
             /// # Errors
             ///
             /// Returns an error when the consumer is unconfigured, already
-            /// subscribed, or cannot be initialized.
+            /// subscribed, or cannot be initialized, and
+            /// [`HighLevelClientError::Batch`] for a linger above the lane
+            /// limit.
             pub fn subscribe_with<S, F>(
                 &self,
                 definitions: S,

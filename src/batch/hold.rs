@@ -16,7 +16,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 
 /// The hold gate of one session.
 ///
@@ -161,7 +161,8 @@ impl HoldGate {
     }
 
     /// Completes when `budget` of time outside lane waits passed since
-    /// `start`, where the lane time at `start` was `base`.
+    /// `start`, where the lane time at `start` was `base`. A deadline past
+    /// the range of the clock never comes.
     async fn budget(&self, start: Instant, base: Duration, budget: Duration) {
         loop {
             let mut left = pin!(self.left.notified());
@@ -174,14 +175,11 @@ impl HoldGate {
                     state.lane.total(now).saturating_sub(base),
                 )
             };
-            let deadline = start + budget + spent;
-            if now >= deadline {
-                return;
-            }
-            if live {
-                left.await;
-            } else {
-                sleep_until(deadline).await;
+            match start.checked_add(budget.saturating_add(spent)) {
+                Some(deadline) if now >= deadline => return,
+                Some(deadline) if !live => sleep_until(deadline).await,
+                // A live lane wait, or a deadline that never comes.
+                _ => left.await,
             }
         }
     }
@@ -434,7 +432,7 @@ pub(crate) fn budget<C: EventContext>(
         match session {
             Ok(session) => session.holds().gate.budget(start, base, budget).await,
             // A terminated context has no session, so it counts all time.
-            Err(_) => sleep_until(start + budget).await,
+            Err(_) => sleep(budget.saturating_sub(start.elapsed())).await,
         }
     }
 }

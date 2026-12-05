@@ -19,15 +19,16 @@
 //! it has no access to a handler. So the failure of one key never fails or
 //! reprocesses another key.
 
+mod flight;
 mod member;
 mod task;
 
 pub(crate) use member::{Committer, Decision, Seated, Vote, Voter};
-pub(crate) use task::serve;
 
-use super::Batch;
+use super::set::Kind;
 use super::step::{Scope, release};
-use super::table::Subscription;
+use super::table::{Subscription, Table};
+use super::{Batch, Merge};
 use crate::error::log_at;
 use futures::future::join_all;
 use opentelemetry::trace::{SpanContext, TraceContextExt};
@@ -77,8 +78,7 @@ pub(crate) struct Lane<B> {
 /// is sync and does no I/O. It never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
-    /// The free seats. Never empty while the subscription has a free place,
-    /// so the fallback in `join` does not run.
+    /// The free seats.
     free: Vec<usize>,
     /// The seats of the next flight, in join order.
     gathering: Vec<usize>,
@@ -118,7 +118,8 @@ struct Seat<B> {
 
 /// How far the flight of a seat came. An answer moves from `None` to
 /// `Flushed`, `Returned`, `Alone`, or `Prepared`. `Prepared` moves to `Commit`
-/// or `Abort`, and `Commit` moves to `Landed`.
+/// or `Abort`, and `Commit` moves to `Landed`. Each state of a flight writes
+/// only its own answers, so one enum serves every stage.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Answer {
     #[default]
@@ -145,14 +146,16 @@ enum Answer {
 pub struct Lanes {
     close: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
-    /// The longest wait of a close for the lane tasks.
+    /// The lane limit: the time that a flight has beyond its linger, and the
+    /// longest wait of a close for the lane tasks.
     limit: Duration,
 }
 
-impl<B> Lane<B> {
-    /// A lane with `places` seats, which the lane task serves until `close`
+impl<B: Batch> Lane<B> {
+    /// A lane with one seat for each member place of `subscription`. Only
+    /// [`Lanes::open`] builds one, with the task that serves it until `close`
     /// fires.
-    pub(super) fn new(
+    fn new(
         linger: Duration,
         limit: Duration,
         mock: bool,
@@ -181,22 +184,21 @@ impl<B> Lane<B> {
             failed: AtomicBool::new(false),
         })
     }
-}
 
-impl<B: Batch> Lane<B> {
     /// Seats `object` in the gathering. Gives the object back when the lane
     /// closed, or when the subscription has no free member place.
     pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
         let link = Span::current().context().span().span_context().clone();
         let seat = {
             let mut seats = self.seats.lock();
-            if seats.closed || !self.subscription.place() {
-                return Err(object);
-            }
-            let Some(index) = seats.free.pop() else {
-                self.subscription.unplace();
+            let Some(&index) = seats
+                .free
+                .last()
+                .filter(|_| !seats.closed && self.subscription.place())
+            else {
                 return Err(object);
             };
+            seats.free.pop();
             seats.seats[index] = Seat {
                 object: Some(object),
                 joined: Instant::now(),
@@ -296,7 +298,8 @@ impl<B> Seat<B> {
 }
 
 impl Lanes {
-    /// The lanes of a subscription, which wait up to `limit` at a close.
+    /// The lanes of a subscription with the lane limit `limit`. A close waits
+    /// up to `limit`.
     pub(super) fn new(limit: Duration) -> Self {
         Self {
             close: CancellationToken::new(),
@@ -305,14 +308,21 @@ impl Lanes {
         }
     }
 
-    /// The close signal of the lanes.
-    pub(super) fn token(&self) -> CancellationToken {
-        self.close.clone()
-    }
-
-    /// Adds the task of one lane.
-    pub(super) fn push(&mut self, task: JoinHandle<()>) {
-        self.tasks.push(task);
+    /// Builds a lane for the objects of `kind`, gives it to `table`, and
+    /// starts its task. So no lane exists without the task that serves it.
+    pub(super) fn open<K: Kind<Batch: Merge>>(
+        &mut self,
+        linger: Duration,
+        mock: bool,
+        subscription: &Arc<Subscription>,
+        table: impl FnOnce(Option<Arc<Lane<K::Batch>>>) -> Arc<Table<K, K::Batch>>,
+    ) -> Arc<Table<K, K::Batch>> {
+        let close = self.close.clone();
+        let lane = Lane::new(linger, self.limit, mock, subscription, close);
+        let table = table(Some(Arc::clone(&lane)));
+        self.tasks
+            .push(tokio::spawn(task::serve(lane, Arc::clone(&table))));
+        table
     }
 
     /// Closes each lane, and waits up to the lane limit for its task. A close

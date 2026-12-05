@@ -93,66 +93,6 @@ pub struct TimeoutHandler<T> {
     timeout: Duration,
 }
 
-impl<T> TimeoutHandler<T> {
-    /// Run an operation with timeout, signaling cancellation if exceeded.
-    ///
-    /// If the timeout fires before the operation completes, cancellation is
-    /// signaled via `context.cancel()` and we continue waiting for the
-    /// operation to finish. This ensures the handler has a chance to clean up
-    /// before returning its result.
-    async fn run_with_timeout<C, F, R, E>(
-        &self,
-        context: C,
-        operation: F,
-        event_type: &str,
-    ) -> Result<R, E>
-    where
-        C: EventContext,
-        F: Future<Output = Result<R, E>>,
-    {
-        let start = Instant::now();
-        // Pin the operation for the timeout race and cancellation cleanup.
-        let mut operation = pin!(operation);
-        let budget = budget(&context, self.timeout);
-
-        select! {
-            result = &mut operation => {
-                debug!(
-                    event_type,
-                    elapsed = ?start.elapsed(),
-                    "Handler completed within timeout"
-                );
-                result
-            }
-            () = budget => {
-                warn!(
-                    event_type,
-                    timeout = %format_duration(self.timeout),
-                    "Handler exceeded timeout, signaling cancellation"
-                );
-                context.cancel();
-
-                // Wait for handler to finish cleanup after cancellation
-                let cancel_start = Instant::now();
-                let result = operation.await;
-                let cleanup_elapsed = cancel_start.elapsed();
-
-                debug!(
-                    event_type,
-                    cleanup_time = ?cleanup_elapsed,
-                    total_elapsed = ?start.elapsed(),
-                    "Handler completed after cancellation signal"
-                );
-
-                // Reset cancellation flag so retry can continue with clean state
-                context.uncancel();
-
-                result
-            }
-        }
-    }
-}
-
 impl<T> TimeoutHandler<T>
 where
     T: FallibleHandler,
@@ -168,7 +108,8 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        self.run_with_timeout(
+        run_with_timeout(
+            self.timeout,
             context.clone(),
             H::call(&self.handler, context, message, demand_type),
             kind,
@@ -303,7 +244,8 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.run_with_timeout(
+        run_with_timeout(
+            self.timeout,
             context.clone(),
             self.handler.on_timer(context, trigger, demand_type),
             "timer",
@@ -353,6 +295,64 @@ where
     /// timeout surfaces as the inner's own cancellation-shaped error).
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         T::settlement(result)
+    }
+}
+
+/// Runs `operation` under the handler `timeout`. The time that the operation
+/// waits on a batch lane does not count.
+///
+/// When the timeout fires first, this signals cancellation through
+/// `context.cancel()`. It then waits for the operation to end, so that the
+/// handler can clean up, and clears the cancel signal.
+pub(crate) async fn run_with_timeout<C, F, R, E>(
+    timeout: Duration,
+    context: C,
+    operation: F,
+    event_type: &str,
+) -> Result<R, E>
+where
+    C: EventContext,
+    F: Future<Output = Result<R, E>>,
+{
+    let start = Instant::now();
+    // Pin the operation for the timeout race and cancellation cleanup.
+    let mut operation = pin!(operation);
+    let budget = budget(&context, timeout);
+
+    select! {
+        result = &mut operation => {
+            debug!(
+                event_type,
+                elapsed = ?start.elapsed(),
+                "Handler completed within timeout"
+            );
+            result
+        }
+        () = budget => {
+            warn!(
+                event_type,
+                timeout = %format_duration(timeout),
+                "Handler exceeded timeout, signaling cancellation"
+            );
+            context.cancel();
+
+            // Wait for handler to finish cleanup after cancellation
+            let cancel_start = Instant::now();
+            let result = operation.await;
+            let cleanup_elapsed = cancel_start.elapsed();
+
+            debug!(
+                event_type,
+                cleanup_time = ?cleanup_elapsed,
+                total_elapsed = ?start.elapsed(),
+                "Handler completed after cancellation signal"
+            );
+
+            // Reset cancellation flag so retry can continue with clean state
+            context.uncancel();
+
+            result
+        }
     }
 }
 

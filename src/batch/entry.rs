@@ -23,7 +23,8 @@ pub struct Entry<B: Batch> {
     step: Step<B>,
     /// The lane of the definition, if it has one.
     lane: Option<Arc<Lane<B>>>,
-    /// Whether a failed group returned the object.
+    /// The scope of the object's own steps: `Alone` once a failed group
+    /// returned the object.
     scope: Scope,
 }
 
@@ -87,10 +88,7 @@ impl<B: Batch> Entry<B> {
             && let Some(batch) = self.slot.take()
         {
             let (batch, vote) = match lane.join(batch) {
-                Ok(seated) => {
-                    let _wait = share.wait();
-                    seated.vote(signal).await
-                }
+                Ok(seated) => seated.vote(signal, &share.wait()).await,
                 Err(batch) => (batch, Vote::Returned),
             };
             *self.slot = Some(batch);
@@ -115,10 +113,7 @@ impl<B: Batch> Entry<B> {
     ) -> Tally {
         match replace(&mut self.step, Step::Fresh) {
             Step::Voted(voter) => {
-                let decision = {
-                    let _wait = share.wait();
-                    voter.ready(joined).await
-                };
+                let decision = voter.ready(joined, &share.wait()).await;
                 match decision {
                     Decision::Commit(committer) => self.step = Step::Committed(committer),
                     Decision::Abort => return self.alone(signal).await,
@@ -135,11 +130,7 @@ impl<B: Batch> Entry<B> {
     pub(super) async fn phase_two(&mut self, _ready: &Ready, share: Share<'_>, signal: Signal<'_>) {
         match replace(&mut self.step, Step::Fresh) {
             Step::Committed(committer) => {
-                let landed = {
-                    let _wait = share.wait();
-                    committer.landed().await
-                };
-                if landed {
+                if committer.landed(&share.wait()).await {
                     self.step = Step::Flushed;
                     return;
                 }
@@ -227,10 +218,7 @@ impl<B: Batch> Entry<B> {
     pub(super) async fn abort(mut self, gate: &HoldGate) {
         let flushed = match replace(&mut self.step, Step::Fresh) {
             Step::Flushed => true,
-            Step::Committed(committer) => {
-                let _wait = gate.wait();
-                committer.landed().await
-            }
+            Step::Committed(committer) => committer.landed(&gate.wait()).await,
             _ => false,
         };
         if let Some(batch) = self.slot.take()
