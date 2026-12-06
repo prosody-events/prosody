@@ -1,6 +1,6 @@
 //! Lanes: one flush for the objects of several keys.
 //!
-//! Each definition whose batch implements [`Merge`](super::Merge) and has a
+//! Each definition whose batch implements [`Merge`] and has a
 //! linger gets one lane and one lane task. At phase 1, an attempt's object
 //! joins the lane instead of its own steps. The lane gathers the objects of
 //! attempts on other keys, merges them into one group object at each join,
@@ -23,27 +23,24 @@ mod flight;
 mod member;
 mod task;
 
-pub(crate) use member::{Committer, Decision, Seated, Vote, Voter};
+pub(crate) use member::{Committer, Decision, Vote, Voter};
 
 use super::set::Kind;
 use super::step::{Scope, release};
 use super::table::{Subscription, Table};
 use super::{Batch, Merge};
-use crate::error::log_at;
 use futures::future::join_all;
-use opentelemetry::trace::{SpanContext, TraceContextExt};
+use opentelemetry::trace::SpanContext;
 use parking_lot::Mutex;
-use std::any::type_name;
 use std::mem::take;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::{Level, Span, error};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing::error;
 
 /// The lane of one definition.
 ///
@@ -74,8 +71,8 @@ pub(crate) struct Lane<B> {
 ///
 /// Each seat has one member, and each field of a seat has one writer: the
 /// member, or the lane. The mutex never crosses an await, and only Prosody's
-/// own tasks take it. The lane task merges a member's object outside it,
-/// because the merge of a language client's object waits for the client's
+/// own tasks take it. No batch method except `should_flush` runs under it,
+/// because a method of a language client's object can wait for the client's
 /// runtime. The mutex never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
@@ -101,8 +98,8 @@ struct Seating<B> {
 /// member's vote, or until the member takes it back. The lane takes the
 /// object when its member left, and for the length of a merge, while the
 /// member waits. A seat is free when neither its member nor the lane holds
-/// it. Each site that clears `held` or `named` calls [`Seating::release`],
-/// which decides how the object ends.
+/// it. A seat frees only through [`Seating::release`], which decides how
+/// the object ends.
 ///
 /// The `lane` module is the trust boundary of a seat: its child modules use
 /// the fields under the one mutex. Each writer of `answer` takes a typed
@@ -177,93 +174,6 @@ pub struct Lanes {
     limit: Duration,
 }
 
-impl<B: Batch> Lane<B> {
-    /// A lane with one seat for each member place of `subscription`. Only
-    /// [`Lanes::open`] builds one, with the task that serves it until `close`
-    /// fires.
-    fn new(
-        linger: Duration,
-        limit: Duration,
-        mock: bool,
-        subscription: &Arc<Subscription>,
-        close: CancellationToken,
-    ) -> Arc<Self> {
-        let places = subscription.places();
-        let now = Instant::now();
-        Arc::new(Self {
-            linger,
-            limit,
-            mock,
-            subscription: Arc::clone(subscription),
-            close,
-            seats: Mutex::new(Seating {
-                seats: (0..places).map(|_| Seat::new(now)).collect(),
-                free: (0..places).collect(),
-                gathering: Vec::with_capacity(places),
-                merged: 0,
-                stale: false,
-                flying: false,
-                closed: false,
-            }),
-            task: Notify::new(),
-            wakes: (0..places).map(|_| Notify::new()).collect(),
-            failed: AtomicBool::new(false),
-        })
-    }
-
-    /// Seats `object` in the gathering. Gives the object back when the lane
-    /// closed, or when the subscription has no free member place.
-    pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
-        let link = Span::current().context().span().span_context().clone();
-        let seat = {
-            let mut seats = self.seats.lock();
-            let Some(&index) = seats
-                .free
-                .last()
-                .filter(|_| !seats.closed && self.subscription.place())
-            else {
-                return Err(object);
-            };
-            seats.free.pop();
-            seats.seats[index] = Seat {
-                object: Some(object),
-                joined: Instant::now(),
-                link,
-                held: true,
-                ready: false,
-                named: true,
-                answer: Answer::None,
-            };
-            seats.gathering.push(index);
-            index
-        };
-        self.task.notify_one();
-        Ok(Seated::new(Arc::clone(self), seat))
-    }
-
-    /// Logs a failed group, with the factory's `error` when the factory
-    /// failed. The first failure of the lane logs at warn, and each later one
-    /// at debug, because each member flushes alone and decides its own
-    /// outcome. A close logs at debug. The span of a failed group step holds
-    /// that step's error.
-    fn failed(&self, step: &'static str, keys: usize, error: Option<&B::Error>) {
-        let level = if self.close.is_cancelled() || self.failed.swap(true, Ordering::Relaxed) {
-            Level::DEBUG
-        } else {
-            Level::WARN
-        };
-        log_at!(
-            level,
-            batch = type_name::<B>(),
-            step,
-            keys = i64::try_from(keys).unwrap_or(i64::MAX),
-            error = error.map(display),
-            "A shared flush of a batch failed, so each member flushes its own object alone. No \
-             event fails because of it. If it repeats, find why that step of the group failed."
-        );
-    }
-}
-
 impl<B> Seating<B> {
     /// Frees seat `index` when neither its member nor the lane holds it, and
     /// gives its place back. Returns the object that the seat still held when
@@ -279,14 +189,6 @@ impl<B> Seating<B> {
         self.free.push(index);
         subscription.unplace();
         object
-    }
-
-    /// The earliest join of the gathering. Members join the gathering in
-    /// time order, so the first member joined earliest.
-    fn earliest(&self) -> Option<Instant> {
-        self.gathering
-            .first()
-            .map(|&index| self.seats[index].joined)
     }
 
     /// Gives `answer` to each member of the gathering, and ends the
@@ -324,8 +226,7 @@ impl<B> Seat<B> {
 }
 
 impl Lanes {
-    /// The lanes of a subscription with the lane limit `limit`. A close waits
-    /// up to `limit`.
+    /// The lanes of a subscription with the lane limit `limit`.
     pub(super) fn new(limit: Duration) -> Self {
         Self {
             close: CancellationToken::new(),
@@ -334,8 +235,9 @@ impl Lanes {
         }
     }
 
-    /// Builds a lane for the objects of `kind`, gives it to `table`, and
-    /// starts its task. So no lane exists without the task that serves it.
+    /// Builds a lane for the objects of `kind`, with one seat for each member
+    /// place of `subscription`. Gives the lane to `table`, and starts its
+    /// task. So no lane exists without the task that serves it.
     pub(super) fn open<K: Kind<Batch: Merge>>(
         &mut self,
         linger: Duration,
@@ -343,8 +245,27 @@ impl Lanes {
         subscription: &Arc<Subscription>,
         table: impl FnOnce(Option<Arc<Lane<K::Batch>>>) -> Arc<Table<K, K::Batch>>,
     ) -> Arc<Table<K, K::Batch>> {
-        let close = self.close.clone();
-        let lane = Lane::new(linger, self.limit, mock, subscription, close);
+        let places = subscription.places();
+        let now = Instant::now();
+        let lane = Arc::new(Lane {
+            linger,
+            limit: self.limit,
+            mock,
+            subscription: Arc::clone(subscription),
+            close: self.close.clone(),
+            seats: Mutex::new(Seating {
+                seats: (0..places).map(|_| Seat::new(now)).collect(),
+                free: (0..places).collect(),
+                gathering: Vec::with_capacity(places),
+                merged: 0,
+                stale: false,
+                flying: false,
+                closed: false,
+            }),
+            task: Notify::new(),
+            wakes: (0..places).map(|_| Notify::new()).collect(),
+            failed: AtomicBool::new(false),
+        });
         let table = table(Some(Arc::clone(&lane)));
         self.tasks
             .push(tokio::spawn(task::serve(lane, Arc::clone(&table))));
@@ -378,7 +299,9 @@ impl Drop for Lanes {
     }
 }
 
-/// Aborts one object that no flush finished.
-fn abort<B: Batch>(object: B, scope: Scope) -> impl Future<Output = ()> + Send + 'static {
-    release::<B, _>("abort", scope, object.abort())
+/// Aborts each of `objects`, which no flush finished, on a detached task.
+fn abort<B: Batch>(objects: impl IntoIterator<Item = B>, scope: Scope) {
+    for object in objects {
+        tokio::spawn(release::<B, _>("abort", scope, object.abort()));
+    }
 }

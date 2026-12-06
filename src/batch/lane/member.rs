@@ -1,22 +1,25 @@
-//! The member side of a lane: tokens whose types give the order of the
-//! protocol. A member waits for its vote, reports `ready` only with
+//! The member side of a lane: the join, and tokens whose types give the
+//! order of the protocol. A member waits for its vote, reports `ready` only with
 //! [`Joined`], and waits for the group flush only after a commit. The drop of
 //! a token at any point leaves the lane.
 //!
 //! Each wait borrows a [`LaneWait`] for its whole length. So the session
 //! counts the wait as lane time, and no budget of the member counts it.
 
-use super::{Answer, Failure, Gathered, Lane, abort};
+use super::{Answer, Failure, Gathered, Lane, Seat, abort};
 use crate::batch::hold::LaneWait;
 use crate::batch::step::Scope;
 use crate::batch::tables::Joined;
 use crate::batch::{Batch, Signal};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
+use opentelemetry::trace::TraceContextExt;
 use std::pin::pin;
 use std::sync::{Arc, LazyLock};
 use tokio::select;
 use tokio::time::{Instant, sleep_until};
+use tracing::Span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The time from a member's join to its vote.
 static WAIT: LazyLock<Histogram<f64>> = LazyLock::new(|| {
@@ -62,11 +65,40 @@ struct Token<B: Batch> {
     seat: usize,
 }
 
-impl<B: Batch> Seated<B> {
-    pub(super) fn new(lane: Arc<Lane<B>>, seat: usize) -> Self {
-        Self(Token { lane, seat })
+impl<B: Batch> Lane<B> {
+    /// Seats `object` in the gathering. Gives the object back when the lane
+    /// closed, or when the subscription has no free member place.
+    pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
+        let link = Span::current().context().span().span_context().clone();
+        let seat = {
+            let mut seats = self.seats.lock();
+            let Some(&index) = seats
+                .free
+                .last()
+                .filter(|_| !seats.closed && self.subscription.place())
+            else {
+                return Err(object);
+            };
+            seats.free.pop();
+            seats.seats[index] = Seat {
+                object: Some(object),
+                link,
+                held: true,
+                named: true,
+                ..Seat::new(Instant::now())
+            };
+            seats.gathering.push(index);
+            index
+        };
+        self.task.notify_one();
+        Ok(Seated(Token {
+            lane: Arc::clone(self),
+            seat,
+        }))
     }
+}
 
+impl<B: Batch> Seated<B> {
     /// Waits for the lane's vote, and takes the object back.
     ///
     /// The member takes its object back from the gathering and runs alone
@@ -186,9 +218,7 @@ impl<B: Batch> Drop for Token<B> {
             seats.seats[self.seat].held = false;
             seats.release(self.seat, &self.lane.subscription)
         };
-        if let Some(object) = object {
-            tokio::spawn(abort(object, Scope::Attempt));
-        }
+        abort(object, Scope::Attempt);
         self.lane.task.notify_one();
     }
 }

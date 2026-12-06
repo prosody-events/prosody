@@ -6,9 +6,9 @@
 //! the group of a prepared flight flushes only after every member reported
 //! `ready`.
 
-use super::{Answer, Failure, Lane, abort};
+use super::{Answer, Failure, Lane};
 use crate::batch::error::Method;
-use crate::batch::step::{Scope, run};
+use crate::batch::step::{Scope, release, run};
 use crate::batch::{Batch, Merge, Signal};
 use futures::FutureExt;
 use opentelemetry::global::meter;
@@ -30,7 +30,7 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 });
 
 /// A flight whose group ran no step.
-pub(super) struct Flight<'a, B> {
+struct Flight<'a, B> {
     lane: &'a Lane<B>,
     /// The seats of the members, in join order.
     seats: &'a [usize],
@@ -41,31 +41,15 @@ pub(super) struct Flight<'a, B> {
 }
 
 /// A flight whose group prepared. Its members vote.
-pub(super) struct Prepared<'a, B>(Flight<'a, B>);
+struct Prepared<'a, B>(Flight<'a, B>);
 
 /// A flight whose members all reported `ready`. Its group flushes.
-pub(super) struct Committed<'a, B>(Flight<'a, B>);
+struct Committed<'a, B>(Flight<'a, B>);
 
 impl<'a, B: Merge> Flight<'a, B> {
-    pub(super) fn new(
-        lane: &'a Lane<B>,
-        seats: &'a [usize],
-        links: &'a [SpanContext],
-        signal: Signal<'a>,
-        group: B,
-    ) -> Self {
-        Self {
-            lane,
-            seats,
-            links,
-            signal,
-            group,
-        }
-    }
-
     /// Runs the group's first step. A group without a prepare flushes, and
     /// each member gets the result. A group that prepared goes to the vote.
-    pub(super) async fn start(mut self) -> Option<Prepared<'a, B>> {
+    async fn start(mut self) -> Option<Prepared<'a, B>> {
         let Self { links, signal, .. } = self;
         KEYS.record(u64::try_from(self.seats.len()).unwrap_or(u64::MAX), &[]);
         if self.lane.mock {
@@ -108,7 +92,7 @@ impl<'a, B: Merge> Flight<'a, B> {
             group,
             ..
         } = self;
-        let abort = tokio::spawn(abort(group, Scope::Group));
+        let abort = tokio::spawn(release::<B, _>("abort", Scope::Group, group.abort()));
         select! {
             _ = abort => {}
             () = signal.on_cancel() => {}
@@ -121,7 +105,7 @@ impl<'a, B: Merge> Prepared<'a, B> {
     /// Commits the flight when every member reported `ready`. A member that
     /// left before it reported `ready`, or the clock, fails the flight, and
     /// each member prepares alone.
-    pub(super) async fn vote(self) -> Option<Committed<'a, B>> {
+    async fn vote(self) -> Option<Committed<'a, B>> {
         let Flight {
             lane,
             seats,
@@ -139,7 +123,7 @@ impl<'a, B: Merge> Prepared<'a, B> {
 
 impl<B: Merge> Committed<'_, B> {
     /// Flushes the group, and gives each member the result.
-    pub(super) async fn land(mut self) {
+    async fn land(mut self) {
         let Flight {
             lane,
             seats,
@@ -191,6 +175,29 @@ impl<B> Lane<B> {
                 () = signal.on_cancel() => return false,
             }
         }
+    }
+}
+
+/// Runs the phases of `group` for the members of `seats`, and answers each
+/// member.
+pub(super) async fn fly<B: Merge>(
+    lane: &Lane<B>,
+    seats: &[usize],
+    links: &[SpanContext],
+    signal: Signal<'_>,
+    group: B,
+) {
+    let flight = Flight {
+        lane,
+        seats,
+        links,
+        signal,
+        group,
+    };
+    if let Some(prepared) = flight.start().await
+        && let Some(committed) = prepared.vote().await
+    {
+        committed.land().await;
     }
 }
 

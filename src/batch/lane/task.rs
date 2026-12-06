@@ -4,23 +4,25 @@
 //! The task merges the members that join behind a flight when the flight
 //! ends, in join order.
 
-use super::flight::Flight;
+use super::flight::fly;
 use super::{Gathered, Lane, abort};
 use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
 use crate::batch::step::Scope;
 use crate::batch::table::Table;
 use crate::batch::{Batch, Merge};
+use crate::error::log_at;
 use opentelemetry::trace::SpanContext;
 use std::any::type_name;
 use std::mem::take;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep_until};
-use tracing::error;
+use tracing::{Level, error};
 
 /// What the lane task does next.
 enum Next<'a, B: Batch> {
@@ -86,9 +88,6 @@ impl<B: Merge> Lane<B> {
         if closing {
             return (Next::Exit, stale.or_else(|| group.take()));
         }
-        let Some(earliest) = seats.earliest() else {
-            return (Next::Wait(None), stale);
-        };
         let full = seats.merged >= 2 && group.as_ref().is_some_and(B::should_flush);
         if group.is_some()
             && !full
@@ -103,7 +102,12 @@ impl<B: Merge> Lane<B> {
             return (Next::Merge(merging), stale);
         }
 
-        let lingered = earliest + self.linger;
+        // Members join the gathering in time order, so the first one joined
+        // earliest.
+        let Some(&first) = seats.gathering.first() else {
+            return (Next::Wait(None), stale);
+        };
+        let lingered = seats.seats[first].joined + self.linger;
         let deadline = lingered + self.limit;
         let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
         let next = match (group.is_some(), seats.gathering.len()) {
@@ -136,6 +140,28 @@ impl<B: Merge> Lane<B> {
         drop(seats);
         self.failed("open", keys, error);
     }
+
+    /// Logs a failed group, with the factory's `error` when the factory
+    /// failed. The first failure of the lane logs at warn, and each later one
+    /// at debug, because each member flushes alone and decides its own
+    /// outcome. A close logs at debug. The span of a failed group step holds
+    /// that step's error.
+    pub(super) fn failed(&self, step: &'static str, keys: usize, error: Option<&B::Error>) {
+        let level = if self.close.is_cancelled() || self.failed.swap(true, Ordering::Relaxed) {
+            Level::DEBUG
+        } else {
+            Level::WARN
+        };
+        log_at!(
+            level,
+            batch = type_name::<B>(),
+            step,
+            keys = i64::try_from(keys).unwrap_or(i64::MAX),
+            error = error.map(display),
+            "A shared flush of a batch failed, so each member flushes its own object alone. No \
+             event fails because of it. If it repeats, find why that step of the group failed."
+        );
+    }
 }
 
 impl<B: Batch> Drop for Merging<'_, B> {
@@ -154,19 +180,20 @@ impl<B: Batch> Drop for Merging<'_, B> {
 impl<B: Batch> Drop for Closing<'_, B> {
     fn drop(&mut self) {
         let lane = self.0;
-        {
+        let ended: Vec<_> = {
             let mut guard = lane.seats.lock();
             let seats = &mut *guard;
             seats.closed = true;
             seats.gathering.clear();
-            for index in 0..seats.seats.len() {
-                if take(&mut seats.seats[index].named)
-                    && let Some(object) = seats.release(index, &lane.subscription)
-                {
-                    tokio::spawn(abort(object, Scope::Attempt));
-                }
-            }
-        }
+            (0..seats.seats.len())
+                .filter_map(|index| {
+                    take(&mut seats.seats[index].named)
+                        .then(|| seats.release(index, &lane.subscription))
+                        .flatten()
+                })
+                .collect()
+        };
+        abort(ended, Scope::Attempt);
         lane.wakes.iter().for_each(Notify::notify_one);
         if !lane.close.is_cancelled() {
             error!(
@@ -208,11 +235,15 @@ where
                 () = lane.close.cancelled() => {}
             }
         };
-        let flying = Flight::new(lane, &flight, &links, clock.signal(), group);
-        clock.race(fire, pin!(fly(flying))).await;
+        clock
+            .race(
+                fire,
+                pin!(fly(lane, &flight, &links, clock.signal(), group)),
+            )
+            .await;
         land(lane, &mut flight, &mut ended);
         links.clear();
-        end(&mut ended);
+        abort(ended.drain(..), Scope::Attempt);
     }
 }
 
@@ -236,10 +267,8 @@ where
         let mut woken = pin!(lane.task.notified());
         woken.as_mut().enable();
         let (next, stale) = lane.next(&mut group, flight, links, ended);
-        end(ended);
-        if let Some(stale) = stale {
-            tokio::spawn(abort(stale, Scope::Group));
-        }
+        abort(ended.drain(..), Scope::Attempt);
+        abort(stale, Scope::Group);
         match next {
             Next::Merge(merging) => {
                 if let (Some(group), Some(other)) = (&mut group, &merging.object) {
@@ -271,23 +300,6 @@ where
                 };
             }
         }
-    }
-}
-
-/// Runs the group's phases, and answers each member.
-async fn fly<B: Merge>(flight: Flight<'_, B>) {
-    if let Some(prepared) = flight.start().await
-        && let Some(committed) = prepared.vote().await
-    {
-        committed.land().await;
-    }
-}
-
-/// Ends the objects of members that left: each gets `abort` on a detached
-/// task.
-fn end<B: Batch>(ended: &mut Vec<B>) {
-    for object in ended.drain(..) {
-        tokio::spawn(abort(object, Scope::Attempt));
     }
 }
 
