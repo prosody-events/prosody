@@ -6,6 +6,7 @@ use super::lane::{Committer, Decision, Lane, Vote, Voter};
 use super::step::{Scope, call, release};
 use super::tables::{Joined, Ready};
 use super::{Batch, Signal};
+use futures::future::Either;
 use std::any::type_name;
 use std::mem::replace;
 use std::sync::Arc;
@@ -153,15 +154,12 @@ impl<B: Batch> Entry<B> {
     /// Prepares the object when it has a prepare, and flushes it otherwise.
     async fn step_one(&mut self, signal: Signal<'_>) -> Tally {
         if let Some(batch) = self.slot.as_mut() {
-            let name = type_name::<B>();
-            let (method, result) = if let Some(prepare) = batch.pre_flush(signal) {
-                let result = call(name, Method::PreFlush, self.scope, signal, prepare).await;
-                (Method::PreFlush, result)
+            let (method, step) = if let Some(prepare) = batch.pre_flush(signal) {
+                (Method::PreFlush, Either::Left(prepare))
             } else {
-                let result =
-                    call(name, Method::Flush, self.scope, signal, batch.flush(signal)).await;
-                (Method::Flush, result)
+                (Method::Flush, Either::Right(batch.flush(signal)))
             };
+            let result = call(type_name::<B>(), method, self.scope, signal, step).await;
             self.step = Step::after(method, result);
         }
         self.tally()
@@ -212,7 +210,7 @@ impl<B: Batch> Entry<B> {
     /// flushed the object. A voted object leaves its lane first, which is a
     /// "no".
     pub(super) async fn abort(mut self, gate: &HoldGate) {
-        let flushed = match replace(&mut self.step, Step::Fresh) {
+        let flushed = match self.step {
             Step::Flushed => true,
             Step::Committed(committer) => committer.landed(&gate.wait()).await,
             _ => false,

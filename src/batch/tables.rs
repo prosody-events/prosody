@@ -146,7 +146,7 @@ impl Tables for () {
         None
     }
 
-    fn lock(&self, _row: &Row, _used: u8) -> ((), Option<&'static str>) {
+    fn lock(&self, _row: &Row, _used: u8) -> Locked<Self> {
         ((), None)
     }
 

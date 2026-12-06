@@ -71,22 +71,15 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
     demand == DemandType::Normal && !response
 }
 
-/// Runs one handler call, then ends its attempt.
+/// Runs one handler call, then ends its attempt with the two phases of
+/// [`phases`].
 ///
 /// The handler gets a context that holds its sends and application timer calls
 /// until a mid-handler commit or the end of the attempt. A failed call aborts
 /// every object, discards the held work, stages nothing, and returns the
-/// handler's error. After a successful call, phase 1 stages keyed state
-/// concurrently with each prepare, each flush of an object without a prepare,
-/// and the flush of the held work. Phase 2 flushes the prepared objects, and
-/// only the value that a fully successful phase 1 produces starts it. A failure
-/// of either phase aborts each object whose flush did not return `Ok`, and
-/// returns the most severe failure with the call's output. A failed
-/// mid-handler commit, or a live guard at one, fails the attempt the same
-/// way, with the failure that `serve` returns.
-///
-/// A rejected stage fails the attempt only when an object prepares. A stage
-/// that shutdown stopped fails the attempt `Terminal`. The phases get at least
+/// handler's error. A failed phase, a failed mid-handler commit, or a live
+/// guard at one aborts each object whose flush did not return `Ok`, and
+/// returns the failure with the call's output. The phases get at least
 /// `floor` of time outside lane waits, and their signal never fires before
 /// the attempt's cancel. `join` is whether its objects may join lanes.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
@@ -120,16 +113,8 @@ where
 
     let error = match (result, failed) {
         (Ok(output), None) => {
-            return finish(
-                lease,
-                output,
-                join,
-                &context,
-                outbox,
-                floor,
-                RunList::default(),
-            )
-            .await;
+            let list = RunList::default();
+            return finish(lease, output, join, &context, outbox, floor, list).await;
         }
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
