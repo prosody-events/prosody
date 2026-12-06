@@ -1,5 +1,6 @@
 //! The cancel signal of the phases, and the row pool of a subscription.
 
+use super::paused;
 use crate::batch::signal::Clock;
 use crate::batch::table::{Row, Subscription};
 use crate::consumer::event_context::EventContext;
@@ -7,13 +8,13 @@ use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use color_eyre::eyre::ensure;
 use futures::FutureExt;
 use futures::future::join;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
 use std::pin::pin;
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
 
 /// When the attempt's cancel and the shutdown come, the phase floor, and one
@@ -67,77 +68,63 @@ impl Arbitrary for Pool {
 /// time does not count toward the floor.
 #[test]
 fn prop_signal_floor() {
-    fn property(timing: Timing) -> TestResult {
-        let runtime = match Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => return TestResult::error(error.to_string()),
-        };
-        let context = MockEventContext::<()>::new();
-        let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
-            return TestResult::error("the mock context has no session");
-        };
-        let holds = session.holds();
-        let gate = holds.gate();
-        let fired = runtime.block_on(async {
-            let clock = Clock::default();
-            let signal = clock.signal();
-            let start = Instant::now();
-            let cancel = timing.cancel.map(|at| {
-                let context = context.clone();
-                tokio::spawn(async move {
-                    sleep(ms(at)).await;
-                    context.cancel();
-                })
-            });
-            let shutdown = timing.shutdown.map(|at| {
-                let context = context.clone();
-                tokio::spawn(async move {
-                    sleep(ms(at)).await;
-                    context.request_shutdown();
-                })
-            });
-            let fired = async {
-                tokio::select! {
-                    () = signal.on_cancel() => Some(start.elapsed()),
-                    () = sleep(Duration::from_secs(10)) => None,
-                }
-            };
-            let lane = async {
-                if let Some((begin, length)) = timing.lane {
-                    sleep(ms(begin)).await;
-                    let _wait = gate.wait();
-                    sleep(ms(length)).await;
-                }
-            };
-            let work = async { join(fired, lane).await.0 };
-            let fired = clock.watch(&context, ms(timing.floor), pin!(work)).await;
-            cancel
-                .into_iter()
-                .chain(shutdown)
-                .for_each(|task| task.abort());
-            fired
-        });
+    QuickCheck::new().quickcheck((|timing| paused(floor(timing))) as fn(Timing) -> TestResult);
+}
 
-        let floor = match timing.lane {
-            Some((begin, length)) if begin < timing.floor => ms(timing.floor) + ms(length),
-            _ => ms(timing.floor),
-        };
-        let floor = timing.cancel.map(|at| ms(at).max(floor));
-        let expected = match (floor, timing.shutdown.map(ms)) {
-            (Some(floor), Some(shutdown)) => Some(floor.min(shutdown)),
-            (floor, shutdown) => floor.or(shutdown),
-        };
-        if fired == expected {
-            TestResult::passed()
-        } else {
-            TestResult::error(format!("fired at {fired:?}, model {expected:?}"))
+/// Checks [`prop_signal_floor`] for one timing.
+async fn floor(timing: Timing) -> color_eyre::Result<()> {
+    let context = MockEventContext::<()>::new();
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let holds = session.holds();
+    let gate = holds.gate();
+    let clock = Clock::default();
+    let signal = clock.signal();
+    let start = Instant::now();
+    let cancel = timing.cancel.map(|at| {
+        let context = context.clone();
+        tokio::spawn(async move {
+            sleep(ms(at)).await;
+            context.cancel();
+        })
+    });
+    let shutdown = timing.shutdown.map(|at| {
+        let context = context.clone();
+        tokio::spawn(async move {
+            sleep(ms(at)).await;
+            context.request_shutdown();
+        })
+    });
+    let fired = async {
+        tokio::select! {
+            () = signal.on_cancel() => Some(start.elapsed()),
+            () = sleep(Duration::from_secs(10)) => None,
         }
-    }
-    QuickCheck::new().quickcheck(property as fn(Timing) -> TestResult);
+    };
+    let lane = async {
+        if let Some((begin, length)) = timing.lane {
+            sleep(ms(begin)).await;
+            let _wait = gate.wait();
+            sleep(ms(length)).await;
+        }
+    };
+    let work = async { join(fired, lane).await.0 };
+    let fired = clock.watch(&context, ms(timing.floor), pin!(work)).await;
+    cancel
+        .into_iter()
+        .chain(shutdown)
+        .for_each(|task| task.abort());
+
+    let floor = match timing.lane {
+        Some((begin, length)) if begin < timing.floor => ms(timing.floor) + ms(length),
+        _ => ms(timing.floor),
+    };
+    let floor = timing.cancel.map(|at| ms(at).max(floor));
+    let expected = match (floor, timing.shutdown.map(ms)) {
+        (Some(floor), Some(shutdown)) => Some(floor.min(shutdown)),
+        (floor, shutdown) => floor.or(shutdown),
+    };
+    ensure!(fired == expected, "fired at {fired:?}, model {expected:?}");
+    Ok(())
 }
 
 /// A claim gives a row that no live claim holds, and waits only when every

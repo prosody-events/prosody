@@ -1,10 +1,12 @@
 //! The hold gate: which accesses it allows, and the keyed-state commit that
 //! a handler makes in the middle of its call.
 
-use super::{Call, Log, Make, ProbeError, Steps, attempt, context, guarded, subscribe};
+use super::{
+    Call, Log, Make, PLAIN, ProbeError, STEPS, attempt, context, guarded, output, subscribe,
+};
 use crate::batch::{
-    ApplyError, AttemptError, Factory, Flushed, HoldError, HoldGate, Layout, OpenError,
-    PhaseFailure, batch_async, register,
+    ApplyError, AttemptError, Factory, HoldError, HoldGate, Layout, OpenError, PhaseFailure,
+    batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::{
@@ -26,25 +28,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
-
-/// An object without a prepare.
-pub(super) const PLAIN: Steps = Steps {
-    prepares: false,
-    prepare: None,
-    flush: None,
-    late: false,
-    full: false,
-};
-
-/// An object without a prepare, and an object with one.
-pub(super) const STEPS: [Steps; 3] = [
-    PLAIN,
-    Steps {
-        prepares: true,
-        ..PLAIN
-    },
-    PLAIN,
-];
 
 /// A keyed-state `commit()` that finds a live guard fails `Busy`, writes
 /// nothing, and fails the attempt.
@@ -224,11 +207,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn async_factory_opens_once() -> Result<()> {
     let log = Log::default();
-    let make = Make {
-        id: 0,
-        steps: PLAIN,
-        log: log.clone(),
-    };
+    let make = Make::new(0, PLAIN, &log);
     let failed = AtomicBool::new(false);
     let open = move || {
         ready(if failed.swap(true, Ordering::Relaxed) {
@@ -316,12 +295,4 @@ fn cart_context() -> Result<(
     };
     let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
     Ok((MockEventContext::new().with_session(session), cells, key))
-}
-
-/// The handler's output of an attempt that succeeded.
-fn output<O, P, E, F>(result: Result<Flushed<O, P>, AttemptError<E, O, F>>) -> Result<O> {
-    let Ok(flushed) = result else {
-        bail!("the attempt failed");
-    };
-    Ok(flushed.into_parts().0)
 }

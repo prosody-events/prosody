@@ -1,6 +1,7 @@
 //! The scripts of the lane property: keys over partitions, their attempts,
 //! and the events that cut a run short.
 
+use super::PLACES;
 use super::probe::{Script, Step};
 use crate::consumer::DemandType;
 use crate::state::session::StageVote;
@@ -67,7 +68,7 @@ impl Case {
     /// Whether no step, event, or rule keeps the first attempts of the keys
     /// from sharing flushes.
     pub(super) fn clean(&self) -> bool {
-        self.places == 128
+        self.places == PLACES
             && self.close.is_none()
             && self.revoke.is_none()
             && self.defs.iter().all(|def| def.fails.is_none() && !def.late)
@@ -188,9 +189,9 @@ impl Arbitrary for Case {
         Self {
             defs,
             places: if clean {
-                128
+                PLACES
             } else {
-                *g.choose(&[0, 1, 2, 3, 128]).unwrap_or(&2)
+                *g.choose(&[0, 1, 2, 3, PLACES]).unwrap_or(&2)
             },
             keys,
             close: rare(g).then(|| millis(g, 1_500)),

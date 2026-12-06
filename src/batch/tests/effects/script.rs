@@ -16,7 +16,7 @@ use quickcheck::{Arbitrary, Gen};
 use std::collections::{BTreeSet, HashSet};
 
 /// The number of distinct event ids that the records use.
-pub(super) const IDS: u8 = 3;
+const IDS: u8 = 3;
 
 /// The span of new timer times of each attempt. Each attempt schedules only
 /// new times, so a time that the store holds twice comes from one call that

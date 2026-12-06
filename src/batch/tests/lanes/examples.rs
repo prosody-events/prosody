@@ -1,11 +1,11 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
-use super::GUARD;
 use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace, Work};
+use super::{GUARD, LINGER, plain, shared};
 use crate::batch::tests::commit;
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, Factory, Layout, Merge, Signal, Tables, batch, batch_async,
-    register, run,
+    AsyncFactory, AsyncHandle, Batch, Factory, Merge, Signal, Tables, batch, batch_async, register,
+    run,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -20,9 +20,6 @@ use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
-
-/// The linger of each definition.
-const LINGER: Duration = Duration::from_millis(100);
 
 /// A batch whose second merge into a group waits until each member left.
 struct Slow(Arc<Merges>);
@@ -61,14 +58,11 @@ async fn left_member(fails: Step) -> Result<()> {
         def: 1,
         script: Script {
             late: true,
-            ..script(Some(fails))
+            ..plain(Some(fails))
         },
         trace: trace.clone(),
     };
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(3)
-    };
+    let layout = shared(3);
     let (leave, guard) = match fails {
         // The factory fails one step after the join. The guard comes before
         // the clock, so a lane that calls the factory again for the members
@@ -113,13 +107,10 @@ async fn a_group_needs_two_members() -> Result<()> {
     let trace = Trace::default();
     let make = Make {
         def: 0,
-        script: script(None),
+        script: plain(None),
         trace: trace.clone(),
     };
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(2)
-    };
+    let layout = shared(2);
     let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), layout)?;
     let left = async {
         select! {
@@ -158,10 +149,7 @@ async fn a_merge_blocks_no_member() -> Result<()> {
         blocked: AtomicBool::new(false),
     });
     let made = Arc::clone(&merges);
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(2)
-    };
+    let layout = shared(2);
     let (handle, tables, lanes) = register(
         batch(move || Slow(Arc::clone(&made))).linger(LINGER),
         layout,
@@ -209,13 +197,10 @@ async fn a_merge_blocks_no_member() -> Result<()> {
 async fn commit_never_joins_a_lane() -> Result<()> {
     let make = Make {
         def: 0,
-        script: script(None),
+        script: plain(None),
         trace: Trace::default(),
     };
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(1)
-    };
+    let layout = shared(1);
     let (handle, tables, lanes) = register(batch(make).linger(LINGER), layout)?;
     let context = MockEventContext::<Value>::new();
     let result = run(
@@ -292,15 +277,4 @@ where
     })
     .await
     .is_ok()
-}
-
-/// The script of a definition without a prepare that fails at `fails`.
-fn script(fails: Option<Step>) -> Script {
-    Script {
-        prepares: false,
-        threshold: 8,
-        fails,
-        late: false,
-        linger: LINGER,
-    }
 }

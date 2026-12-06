@@ -9,7 +9,7 @@
 //! cancelled context, and calls through a context after its attempt write at
 //! once.
 
-use super::{AttemptError, attempt, commit, guarded};
+use super::{AttemptError, attempt, commit, paused};
 use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::state::tests::support::UnavailableState;
@@ -17,13 +17,12 @@ use crate::timers::TimerType;
 use crate::timers::change::tests::{Call, TIMES, instants};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::test_support::setup_timer_manager;
-use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::join;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::mem::take;
-use tokio::runtime::Builder;
 use tokio::sync::watch;
 use tokio::task::yield_now;
 
@@ -111,20 +110,7 @@ impl Arbitrary for Attempts {
 /// at once.
 #[test]
 fn prop_held_timer_calls_follow_the_model() {
-    fn prop(attempts: Attempts) -> TestResult {
-        let result = Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .map_err(Report::from)
-            .and_then(|runtime| runtime.block_on(guarded(run(attempts)))?);
-        match result {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:?}")),
-        }
-    }
-
-    QuickCheck::new().quickcheck(prop as fn(Attempts) -> TestResult);
+    QuickCheck::new().quickcheck((|attempts| paused(run(attempts))) as fn(Attempts) -> TestResult);
 }
 
 /// Runs each attempt through the leaf over one key, then a schedule through

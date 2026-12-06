@@ -4,10 +4,9 @@
 
 mod definitions;
 
-use super::hold::PLAIN;
 use super::phases::Subject;
 use super::{
-    Call, Context, Log, Make, OBJECTS, ProbeError, Steps, attempt, commit, context, drain,
+    Call, Context, Log, Make, OBJECTS, PLAIN, ProbeError, Steps, attempt, commit, context, drain,
 };
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
@@ -161,11 +160,7 @@ impl Subject for Erased {
         steps: [Steps; OBJECTS],
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError> {
-        let makes: [Make; OBJECTS] = from_fn(|id| Make {
-            id,
-            steps: steps[id],
-            log: log.clone(),
-        });
+        let makes: [Make; OBJECTS] = from_fn(|id| Make::new(id, steps[id], log));
         let definitions = makes
             .iter()
             .map(|make| {
@@ -210,11 +205,7 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
         let (log, released) = (log.clone(), Arc::clone(&released));
         move || {
             let id = opened.fetch_add(1, Ordering::Relaxed);
-            let make = Make {
-                id,
-                steps: PLAIN,
-                log: log.clone(),
-            };
+            let make = Make::new(id, PLAIN, &log);
             let released = Arc::clone(&released);
             async move {
                 if id == 0 {
@@ -373,11 +364,7 @@ async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
 /// probe.
 fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn ForeignFactory> {
     let order = Arc::clone(order);
-    let make = Make {
-        id,
-        steps: PLAIN,
-        log: Log::default(),
-    };
+    let make = Make::new(id, PLAIN, &Log::default());
     Box::new(Maker(move || {
         order.lock().push(id);
         ready(Ok(boxed(Fake::new(make.make(), Methods::FLUSH)))).boxed()

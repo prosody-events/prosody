@@ -3,8 +3,8 @@
 
 use super::foreign::Erased;
 use super::{
-    Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, outcome, subscribe,
-    vote,
+    Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, outcome, paused,
+    subscribe, vote,
 };
 use crate::batch::tables::Tables;
 use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding, PhaseFailure};
@@ -12,11 +12,11 @@ use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
 use crate::test_util::{CapturedEvents, capture_events};
+use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{FutureExt, poll};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::pin::pin;
 use std::task::Poll;
-use tokio::runtime::Builder;
 use tracing::Level;
 
 /// The warning of a failed `abort` or `post_flush`. Each probe object ends
@@ -285,79 +285,62 @@ fn prop_foreign_batch_lifecycle() {
 
 /// The equivalence of one scripted attempt with the model of subject `S`.
 fn equivalence<S: Subject>(script: Script) -> TestResult {
-    let runtime = match Builder::new_current_thread().enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    let log = Log::default();
     let (events, _captured) = capture_events(Level::WARN);
-    // A client definition takes its runtime when it registers.
-    let _entered = runtime.enter();
-    let (handles, tables) = match S::subscribe(script.steps, &log) {
-        Ok(subscribed) => subscribed,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    let (outcome, classified) = runtime.block_on(async {
-        let ended = attempt::<S>(&tables, &handles, context(script.vote), &script).await;
+    paused(async move {
+        let log = Log::default();
+        let (handles, tables) = S::subscribe(script.steps, &log)?;
+        let (outcome, classified) =
+            attempt::<S>(&tables, &handles, context(script.vote), &script).await;
         drain(&log).await;
-        ended
-    });
 
-    let (expected, calls) = script.model::<S>();
-    if outcome != expected {
-        return TestResult::error(format!("outcome {outcome:?}, model {expected:?}"));
-    }
-    if classified != category(expected) {
-        return TestResult::error(format!("{outcome:?} classified as {classified:?}"));
-    }
-    if let Some(failed) = failed_end(&events) {
-        return TestResult::error(failed);
-    }
-    for (id, expected) in calls.iter().enumerate() {
-        let actual = log.calls(id);
-        if actual != *expected {
-            return TestResult::error(format!("object {id}: {actual:?}, model {expected:?}"));
+        let (expected, calls) = script.model::<S>();
+        ensure!(
+            outcome == expected,
+            "outcome {outcome:?}, model {expected:?}"
+        );
+        ensure!(
+            classified == category(expected),
+            "{outcome:?} classified as {classified:?}"
+        );
+        no_failed_end(&events)?;
+        for (id, expected) in calls.iter().enumerate() {
+            let actual = log.calls(id);
+            ensure!(
+                actual == *expected,
+                "object {id}: {actual:?}, model {expected:?}"
+            );
         }
-    }
-    let entries = log.entries();
-    let last_prepare = entries
-        .iter()
-        .rposition(|(_, call)| *call == Call::PreFlush);
-    let first_second = entries
-        .iter()
-        .position(|(id, call)| *call == Call::Flush && script.steps[*id].prepares);
-    if let (Some(prepare), Some(flush)) = (last_prepare, first_second)
-        && flush < prepare
-    {
-        return TestResult::error("a prepared object flushed before phase 1 ended");
-    }
-    TestResult::passed()
+        let entries = log.entries();
+        let last_prepare = entries
+            .iter()
+            .rposition(|(_, call)| *call == Call::PreFlush);
+        let first_second = entries
+            .iter()
+            .position(|(id, call)| *call == Call::Flush && script.steps[*id].prepares);
+        if let (Some(prepare), Some(flush)) = (last_prepare, first_second) {
+            ensure!(
+                prepare < flush,
+                "a prepared object flushed before phase 1 ended"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// The lifecycle of each object of subject `S` across `attempts`.
 fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
-    let runtime = match Builder::new_current_thread().enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    let log = Log::default();
     let (events, _captured) = capture_events(Level::WARN);
-    let Some(steps) = attempts.0.first().map(|(script, _)| script.steps) else {
-        return TestResult::discard();
-    };
-    let _entered = runtime.enter();
-    let (handles, tables) = match S::subscribe(steps, &log) {
-        Ok(subscribed) => subscribed,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
-        // The objects take their steps from the first script, so the
-        // handler cancels the attempt when those steps are late.
-        let script = Script { steps, ..script };
-        log.clear();
-        let context = context(script.vote);
-        let ended = runtime.block_on(async {
+    paused(async move {
+        let log = Log::default();
+        let steps = attempts.0.first().ok_or_eyre("no attempt")?.0.steps;
+        let (handles, tables) = S::subscribe(steps, &log)?;
+        for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
+            // The objects take their steps from the first script, so the
+            // handler cancels the attempt when those steps are late.
+            let script = Script { steps, ..script };
+            log.clear();
             let ended = {
+                let context = context(script.vote);
                 let mut attempt = pin!(attempt::<S>(&tables, &handles, context, &script));
                 match polls {
                     None => Some(attempt.await),
@@ -374,47 +357,41 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                 }
             };
             drain(&log).await;
-            ended
-        });
-        let entries = log.entries();
-        for (id, object) in steps.iter().enumerate() {
-            let calls = log.calls(id);
-            let count = |call| calls.iter().filter(|made| **made == call).count();
-            let made = count(Call::Made);
-            if made > 1 || made != count(Call::Dropped) {
-                return TestResult::error(format!("attempt {index}, object {id}: {calls:?}"));
-            }
-            let mut unflushed = calls.iter().take_while(|call| **call != Call::Flush);
-            if count(Call::Abort) + count(Call::PostFlush) > 1
-                || unflushed.any(|call| *call == Call::PostFlush)
-            {
-                return TestResult::error(format!("attempt {index}, object {id}: {calls:?}"));
-            }
-            if calls.last().is_some_and(|call| *call != Call::Dropped) {
-                return TestResult::error(format!("attempt {index}, object {id}: {calls:?}"));
-            }
-            let landed = calls.contains(&Call::Flush) && object.flush.is_none();
-            let owes = S::DROP_ABORTS && S::has(id, Call::Abort) && made == 1 && !landed;
-            if owes && count(Call::Abort) != 1 {
-                return TestResult::error(format!(
+
+            for (id, object) in steps.iter().enumerate() {
+                let calls = log.calls(id);
+                let count = |call| calls.iter().filter(|made| **made == call).count();
+                let made = count(Call::Made);
+                let mut unflushed = calls.iter().take_while(|call| **call != Call::Flush);
+                let broken = made > 1
+                    || made != count(Call::Dropped)
+                    || count(Call::Abort) + count(Call::PostFlush) > 1
+                    || unflushed.any(|call| *call == Call::PostFlush)
+                    || calls.last().is_some_and(|call| *call != Call::Dropped);
+                ensure!(!broken, "attempt {index}, object {id}: {calls:?}");
+                let landed = calls.contains(&Call::Flush) && object.flush.is_none();
+                let owes = S::DROP_ABORTS && S::has(id, Call::Abort) && made == 1 && !landed;
+                ensure!(
+                    !owes || count(Call::Abort) == 1,
                     "attempt {index}, object {id} did not land and did not abort: {calls:?}"
-                ));
+                );
             }
+            let posted = log
+                .entries()
+                .iter()
+                .any(|(_, call)| *call == Call::PostFlush);
+            ensure!(
+                ended.is_some() || !posted,
+                "attempt {index} dropped after post_flush"
+            );
+            no_failed_end(&events).wrap_err_with(|| format!("attempt {index}"))?;
+            let free = tables
+                .subscription()
+                .and_then(|subscription| subscription.claim().now_or_never());
+            ensure!(free.is_some(), "attempt {index} kept its row");
         }
-        if ended.is_none() && entries.iter().any(|(_, call)| *call == Call::PostFlush) {
-            return TestResult::error(format!("attempt {index} dropped after post_flush"));
-        }
-        if let Some(failed) = failed_end(&events) {
-            return TestResult::error(format!("attempt {index}: {failed}"));
-        }
-        let free = tables
-            .subscription()
-            .and_then(|subscription| subscription.claim().now_or_never());
-        if free.is_none() {
-            return TestResult::error(format!("attempt {index} kept its row"));
-        }
-    }
-    TestResult::passed()
+        Ok(())
+    })
 }
 
 /// Runs one scripted attempt of subject `S`, then calls `post_flush` of a
@@ -455,10 +432,11 @@ async fn attempt<S: Subject>(
     (outcome, classified)
 }
 
-/// The count of [`FAILED_END`] warnings in `events`, when it is not zero.
-fn failed_end(events: &CapturedEvents) -> Option<String> {
+/// Fails when `events` holds a [`FAILED_END`] warning.
+fn no_failed_end(events: &CapturedEvents) -> Result<()> {
     let count = events.count(FAILED_END);
-    (count > 0).then(|| format!("{count} calls of abort or post_flush failed"))
+    ensure!(count == 0, "{count} calls of abort or post_flush failed");
+    Ok(())
 }
 
 /// The calls of the model that subject `S` makes: none of an absent method.

@@ -1,6 +1,7 @@
 //! The mock check: in mock mode, each lane runs the group failure path, so a
 //! `merge` that breaks its contract shows in a test.
 
+use super::shared;
 use crate::batch::{Batch, Layout, Merge, Signal, batch, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -72,9 +73,8 @@ async fn landed_records(drains: bool) -> Result<usize> {
         }
     };
     let layout = Layout {
-        places: 128,
         mock: true,
-        ..Layout::alone(2)
+        ..shared(2)
     };
     let definition = batch(factory).linger(Duration::from_millis(100));
     let (handle, tables, lanes) = register(definition, layout)?;

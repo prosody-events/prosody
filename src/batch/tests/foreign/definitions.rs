@@ -3,8 +3,7 @@
 
 use super::{Fake, NO_KEYS, boxed, opener};
 use crate::batch::set::MAX_DEFINITIONS;
-use crate::batch::tests::hold::PLAIN;
-use crate::batch::tests::{Call, Log, Make, attempt, context, drain};
+use crate::batch::tests::{Call, Log, Make, PLAIN, attempt, context, drain};
 use crate::batch::{
     AttemptError, BatchConfigurationError, Factory, ForeignDefinition, ForeignError, HoldError,
     Layout, Methods, MissingMethod, OpenError, foreign_handles, foreign_set, register,
@@ -19,7 +18,6 @@ use quickcheck::{QuickCheck, TestResult};
 use std::sync::Arc;
 use std::thread::scope;
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tracing::Level;
 
 /// The option keys that a generated definition draws from.
@@ -83,9 +81,12 @@ fn prop_foreign_definitions() {
 
 /// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
 /// their handles in their order.
-#[test]
-fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
-    (0..=MAX_DEFINITIONS + 1).try_for_each(handed)
+#[tokio::test]
+async fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
+    for count in 0..=MAX_DEFINITIONS + 1 {
+        handed(count).await?;
+    }
+    Ok(())
 }
 
 /// An object that lacks a method that its definition needs fails its
@@ -105,11 +106,7 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
     ];
     for (linger, methods, missing) in shapes {
         let log = Log::default();
-        let make = Make {
-            id: 0,
-            steps: PLAIN,
-            log: log.clone(),
-        };
+        let make = Make::new(0, PLAIN, &log);
         let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger)?;
         let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
         let (handles, make) = (&foreign_handles(handles), &make);
@@ -150,11 +147,7 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
 #[tokio::test]
 async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
     let log = Log::default();
-    let make = Make {
-        id: 0,
-        steps: PLAIN,
-        log: log.clone(),
-    };
+    let make = Make::new(0, PLAIN, &log);
     let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None)?;
     let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
     let (handles, make) = (&foreign_handles(handles), &make);
@@ -176,7 +169,7 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
 /// Registers `count` definitions in one subscription. Checks that more than
 /// [`MAX_DEFINITIONS`] fail, and that each handle opens one object of its own
 /// definition for two accesses.
-fn handed(count: usize) -> Result<()> {
+async fn handed(count: usize) -> Result<()> {
     let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
     let definitions = (0..count)
         .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
@@ -188,21 +181,17 @@ fn handed(count: usize) -> Result<()> {
         ensure!(refused, "{count} definitions passed");
         return Ok(());
     }
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async {
-        let (handles, tables, _lanes) = register(set?, Layout::alone(1))?;
-        let handles = foreign_handles(handles);
-        ensure!(handles.len() == count, "{} handles", handles.len());
-        let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
-            for handle in handles.iter().flat_map(|handle| [handle, handle]) {
-                drop(DynEventContext::batch_async(&context, handle).await?);
-            }
-            Ok::<_, OpenError<ForeignError>>(())
-        })
-        .await;
-        ensure!(opened.is_ok(), "an access failed");
-        Ok(())
-    })?;
+    let (handles, tables, _lanes) = register(set?, Layout::alone(1))?;
+    let handles = foreign_handles(handles);
+    ensure!(handles.len() == count, "{} handles", handles.len());
+    let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
+        for handle in handles.iter().flat_map(|handle| [handle, handle]) {
+            drop(DynEventContext::batch_async(&context, handle).await?);
+        }
+        Ok::<_, OpenError<ForeignError>>(())
+    })
+    .await;
+    ensure!(opened.is_ok(), "an access failed");
     let order = order.lock().clone();
     ensure!(order == (0..count).collect::<Vec<_>>(), "opened {order:?}");
     Ok(())

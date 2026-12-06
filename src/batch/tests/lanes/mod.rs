@@ -25,7 +25,7 @@ use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::{join, join_all};
-use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Trace};
+use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Step, Trace};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
@@ -46,6 +46,13 @@ const SLACK: Duration = Duration::from_millis(10);
 
 /// The hang guard of one case. The bound oracle is the assertion.
 const GUARD: Duration = Duration::from_secs(120);
+
+/// The linger of each definition of an example.
+const LINGER: Duration = Duration::from_millis(100);
+
+/// The member places of a subscription whose lanes have room for every
+/// member.
+const PLACES: usize = 128;
 
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
@@ -390,26 +397,18 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Res
 /// limit passes.
 #[tokio::test]
 async fn linger_past_lane_limit_rejects() -> Result<()> {
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(1)
-    };
+    let layout = shared(1);
     let limit = layout.lane_limit();
-    let script = |linger| Script {
-        prepares: false,
-        threshold: 2,
-        fails: None,
-        late: false,
-        linger,
-    };
     let definition = |linger| {
-        let trace = Trace::default();
-        batch(Make {
+        let make = Make {
             def: 0,
-            script: script(linger),
-            trace,
-        })
-        .linger(linger)
+            script: Script {
+                linger,
+                ..plain(None)
+            },
+            trace: Trace::default(),
+        };
+        batch(make).linger(linger)
     };
 
     let linger = limit + Duration::from_millis(1);
@@ -426,4 +425,24 @@ async fn linger_past_lane_limit_rejects() -> Result<()> {
     let (_, _, lanes) = register(definition(limit), layout)?;
     lanes.close().await;
     Ok(())
+}
+
+/// A layout of `rows` rows whose lanes have room for every member.
+fn shared(rows: usize) -> Layout {
+    Layout {
+        places: PLACES,
+        ..Layout::alone(rows)
+    }
+}
+
+/// The script of an example definition without a prepare that fails at
+/// `fails`.
+fn plain(fails: Option<Step>) -> Script {
+    Script {
+        prepares: false,
+        threshold: 8,
+        fails,
+        late: false,
+        linger: LINGER,
+    }
 }

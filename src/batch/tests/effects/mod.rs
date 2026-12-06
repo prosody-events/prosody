@@ -5,15 +5,14 @@
 mod model;
 mod script;
 
-use super::hold::STEPS;
 use super::{
-    Call, Context, Log, Make, ProbeError, attempt, attempt_with, commit, context, guarded,
+    Call, Context, Log, Make, ProbeError, STEPS, attempt, commit, context, output, paused,
     subscribe,
 };
 use crate::batch::effects::Sends;
 use crate::batch::signal::Clock;
 use crate::batch::{
-    AttemptError, Flushed, Handle, HoldError, HoldSendError, Holding, PhaseFailure,
+    AttemptError, Flushed, Handle, HoldError, HoldSendError, Holding, PhaseFailure, run,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -34,7 +33,6 @@ use std::fmt::Display;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tokio::select;
 use tokio::task::yield_now;
 use tokio::time::sleep;
@@ -44,9 +42,6 @@ const TOPIC: &str = "effects";
 
 /// The key of every held record.
 const KEY: &str = "key";
-
-/// The context that a leaf without a producer gives to the handler.
-type Bare = Holding<Context, ()>;
 
 /// The context that the leaf gives to the handler of the property.
 type Held = Holding<Context, Model>;
@@ -90,21 +85,7 @@ struct Harness<'a> {
 /// - No attempt hangs.
 #[test]
 fn prop_commits_follow_the_model() {
-    fn prop(script: Script) -> TestResult {
-        let runtime = Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build();
-        let result = runtime
-            .map_err(Into::into)
-            .and_then(|runtime| runtime.block_on(guarded(run(script)))?);
-        match result {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:?}")),
-        }
-    }
-
-    QuickCheck::new().quickcheck(prop as fn(Script) -> TestResult);
+    QuickCheck::new().quickcheck((|script| paused(run_script(script))) as fn(Script) -> TestResult);
 }
 
 /// A delivery that is ready when the signal fires completes, so its record
@@ -137,14 +118,13 @@ async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
 /// A leaf without a producer refuses each send and excise.
 #[tokio::test]
 async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
-    let result = attempt(&(), context(StageVote::Ready), |context: Bare| async move {
+    let result = attempt(&(), context(StageVote::Ready), |context| async move {
         let sent = context.send(TOPIC.into(), KEY, json!({ "tag": 0_u8 }));
         let excised = context.excise(TOPIC.into(), KEY);
         Ok::<_, ProbeError>((sent, excised))
     })
     .await;
-    let flushed = result.map_err(|_| eyre!("the attempt failed"))?;
-    let (sent, excised) = flushed.into_parts().0;
+    let (sent, excised) = output(result)?;
     ensure!(sent == Err(HoldError::Unregistered));
     ensure!(excised == Err(HoldError::Unregistered));
     Ok(())
@@ -152,7 +132,7 @@ async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
 
 /// Runs the attempts of `script` against the model and checks the broker,
 /// the timer store, and the probe object.
-async fn run(script: Script) -> Result<()> {
+async fn run_script(script: Script) -> Result<()> {
     let clean = script.stop.is_none()
         && script.faults == 0
         && script
@@ -217,7 +197,8 @@ async fn run(script: Script) -> Result<()> {
             }
             Ok(())
         };
-        let (result, ()) = join(attempt_with(&tables, &model, context, handler), cancel).await;
+        let attempt = run(&tables, &model, Duration::ZERO, false, context, handler);
+        let (result, ()) = join(attempt, cancel).await;
 
         if waits {
             let Poll::Ready(answer) = poll!(tail.as_mut()) else {
@@ -356,7 +337,7 @@ impl Harness<'_> {
                 ledger.used,
             )
         };
-        let flushed = self.flushes();
+        let flushed = self.log.count(Call::Flush);
         let committed = commit(context).await;
         if committed.is_ok() {
             let confirmed = self.model.confirmed();
@@ -370,7 +351,7 @@ impl Harness<'_> {
                 "a commit returned with the timers {stored:?}"
             );
             ensure!(
-                !used || self.flushes() > flushed,
+                !used || self.log.count(Call::Flush) > flushed,
                 "a commit returned before the probe flushed"
             );
         }
@@ -433,15 +414,6 @@ impl Harness<'_> {
             }
             Err(AttemptError::Handler(error)) => Err(error),
         }
-    }
-
-    /// The flushes of the probe object.
-    fn flushes(&self) -> usize {
-        self.log
-            .calls(1)
-            .iter()
-            .filter(|call| **call == Call::Flush)
-            .count()
     }
 }
 

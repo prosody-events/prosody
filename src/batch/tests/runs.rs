@@ -5,8 +5,7 @@
 //! run drops each one. A call that leaves a used object asking to flush makes
 //! the run cut before its next call.
 
-use super::hold::PLAIN;
-use super::{Call, Log, ProbeError, Steps, Tables, context, subscribe};
+use super::{Call, Log, PLAIN, ProbeError, Steps, Tables, context, subscribe};
 use crate::batch::{Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
@@ -102,9 +101,7 @@ async fn run(script: Script) -> Result<()> {
         ensure!(called.is_ok(), "call {index} failed");
     }
 
-    let used: Vec<bool> = (0..2)
-        .map(|id| script.calls.iter().any(|call| call[id]))
-        .collect();
+    let used = [0, 1].map(|id| script.calls.iter().any(|call| call[id]));
     let asks = (0..2).any(|id| used[id] && script.full[id]);
     let due = context
         .state(Registered::new(LifecycleAccess))?

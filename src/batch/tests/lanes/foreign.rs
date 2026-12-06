@@ -1,10 +1,10 @@
 //! The lane probes as the batch objects of a language client, over fake
 //! client objects with every method.
 
-use super::Context;
-use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Trace, Work};
+use super::probe::{Call, HANDLER, Make, Open, ProbeError, Trace, Work};
 use super::script::Case;
 use super::subject::Subject;
+use super::{Context, LINGER, PLACES, plain, shared};
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
 use crate::batch::tests::foreign::{Fake, Maker, method};
@@ -91,27 +91,15 @@ impl Subject for Erased {
 /// Each member then runs alone, and only the refused one fails.
 #[tokio::test(start_paused = true)]
 async fn a_failed_merge_closes_its_gathering() -> Result<()> {
-    let linger = Duration::from_millis(100);
-    let script = Script {
-        prepares: false,
-        threshold: 8,
-        fails: None,
-        late: false,
-        linger,
-    };
     let case = Case {
-        defs: [script; 2],
-        places: 128,
+        defs: [plain(None); 2],
+        places: PLACES,
         keys: Vec::new(),
         close: None,
         revoke: None,
     };
-    let layout = Layout {
-        places: 128,
-        ..Layout::alone(2)
-    };
     let trace = Trace::default();
-    let (handles, tables, lanes) = Erased::register(&case, &trace, layout)?;
+    let (handles, tables, lanes) = Erased::register(&case, &trace, shared(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
         run(
@@ -138,7 +126,7 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
         .any(|entry| entry.call == Call::Merged);
     ensure!(merged, "no group formed");
     ensure!(
-        took < linger,
+        took < LINGER,
         "the members waited {took:?} for a failed group"
     );
     ensure!(

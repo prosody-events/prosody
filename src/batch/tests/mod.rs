@@ -15,8 +15,7 @@ mod timers;
 
 use super::{
     AsyncFactory, AsyncHandle, AttemptError, Batch, BatchConfigurationError, Definition, Factory,
-    Flushed, Handle, Holding, Layout, Merge, Now, Opens, Outbox, Signal, batch, batch_async,
-    register, run,
+    Flushed, Handle, Holding, Layout, Merge, Now, Opens, Signal, batch, batch_async, register, run,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -25,14 +24,16 @@ use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
+use color_eyre::eyre::{Report, bail};
 use parking_lot::Mutex;
-use quickcheck::{Arbitrary, Gen};
+use quickcheck::{Arbitrary, Gen, TestResult};
 use serde_json::Value;
 use std::future::ready;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -44,6 +45,25 @@ const OBJECTS: usize = 3;
 /// time jumps to the next timer when each task is idle. So a lost wake fails
 /// the test at once.
 const HANG: Duration = Duration::from_secs(3600);
+
+/// An object without a prepare.
+const PLAIN: Steps = Steps {
+    prepares: false,
+    prepare: None,
+    flush: None,
+    late: false,
+    full: false,
+};
+
+/// An object without a prepare, and an object with one.
+const STEPS: [Steps; OBJECTS] = [
+    PLAIN,
+    Steps {
+        prepares: true,
+        ..PLAIN
+    },
+    PLAIN,
+];
 
 /// The categories that a scripted failure can have.
 const CATEGORIES: [ErrorCategory; 3] = [
@@ -178,6 +198,17 @@ impl Log {
     }
 }
 
+impl Make {
+    /// The factory of definition `id`, whose objects log to `log`.
+    fn new(id: usize, steps: Steps, log: &Log) -> Self {
+        Self {
+            id,
+            steps,
+            log: log.clone(),
+        }
+    }
+}
+
 impl Batch for Probe {
     type Error = ProbeError;
 
@@ -262,15 +293,10 @@ fn subscribe(
     log: &Log,
 ) -> Result<(Handles, Tables), BatchConfigurationError> {
     let [a, b, c] = steps;
-    let make = |id, steps| Make {
-        id,
-        steps,
-        log: log.clone(),
-    };
     let definitions = (
-        batch(make(0, a)),
-        batch(make(1, b)),
-        batch_async(Open(make(2, c))),
+        batch(Make::new(0, a, log)),
+        batch(Make::new(1, b, log)),
+        batch_async(Open(Make::new(2, c, log))),
     );
     let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
     Ok((handles, tables))
@@ -288,24 +314,17 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(Holding<C, ()>) -> F,
 {
-    attempt_with(tables, &(), context, call).await
+    run(tables, &(), Duration::ZERO, false, context, call).await
 }
 
-/// Runs one attempt of `call` with `tables`, `outbox`, and no phase floor.
-async fn attempt_with<T, O, C, Out, E, F, K>(
-    tables: &T,
-    outbox: &O,
-    context: C,
-    call: K,
-) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
-where
-    T: super::Tables,
-    O: Outbox<C::Payload>,
-    C: EventContext,
-    F: Future<Output = Result<Out, E>>,
-    K: FnOnce(Holding<C, O>) -> F,
-{
-    run(tables, outbox, Duration::ZERO, false, context, call).await
+/// The handler's output of an attempt that succeeded.
+fn output<O, P, E, F>(
+    result: Result<Flushed<O, P>, AttemptError<E, O, F>>,
+) -> color_eyre::Result<O> {
+    let Ok(flushed) = result else {
+        bail!("the attempt failed");
+    };
+    Ok(flushed.into_parts().0)
 }
 
 /// Runs `work` on a paused runtime, and fails when it hangs. It boxes
@@ -313,6 +332,21 @@ where
 fn guarded<F: Future>(work: F) -> impl Future<Output = color_eyre::Result<F::Output>> {
     let work = Box::pin(work);
     async move { Ok(timeout(HANG, work).await?) }
+}
+
+/// Runs `work` as one case of a property, on a fresh runtime with paused
+/// time, under the hang guard.
+fn paused(work: impl Future<Output = color_eyre::Result<()>>) -> TestResult {
+    let ran = Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .map_err(Report::from)
+        .and_then(|runtime| runtime.block_on(guarded(work))?);
+    ran.map_or_else(
+        |error| TestResult::error(format!("{error:?}")),
+        |()| TestResult::passed(),
+    )
 }
 
 /// The flush step of a mid-handler commit, under the session gate.
