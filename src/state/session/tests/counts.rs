@@ -349,6 +349,7 @@ async fn stage_clears_only_issues_no_read() -> Result<()> {
 /// with distinct committed bases `A`/`B`, overwritten and then aborted, restore
 /// to `A`/`B` — a reversed base pairing would restore them swapped. The
 /// deterministic pairing falsifier (query counts stay green under a swap).
+/// Admission removes the aborted stage.
 #[tokio::test]
 async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     let fx = Fixture::new()?;
@@ -383,7 +384,14 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
         bail!("the overwriting event must stage");
     };
     drop(staged);
-    fx.admit_value().await?;
+    ensure!(fx.admit_value().await?, "admission must finish");
+    ensure!(
+        fx.cells
+            .provisional_coordinates(&fx.value_id())
+            .await
+            .is_empty(),
+        "admission left the aborted stage"
+    );
 
     assert_eq!(
         fx.committed(&fx.value_id(), &c0).await?,

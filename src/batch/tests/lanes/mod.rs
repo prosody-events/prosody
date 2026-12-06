@@ -17,7 +17,7 @@ use super::super::{
     AttemptError, BatchConfigurationError, Flushed, Holding, Layout, Tables, batch, register, run,
     shares,
 };
-use super::paused;
+use super::{no_failed_end, paused};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
@@ -25,6 +25,7 @@ use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
+use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures::future::{join, join_all};
 use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Step, Trace};
@@ -35,6 +36,7 @@ use std::time::Duration;
 use subject::{Subject, Typed};
 use tokio::select;
 use tokio::time::{Instant, sleep, timeout};
+use tracing::Level;
 
 /// The handler timeout.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -83,10 +85,11 @@ struct Harness<'a, S: Subject> {
 /// timeout cancels it. Each record of a successful attempt lands in exactly
 /// one successful flush. A prepared object flushes only after the stage of
 /// each attempt whose work it holds voted `Ready`. Each object ends once,
-/// and a group object gets no `post_flush`. A gathering of one never makes a
-/// group object. No attempt passes the timeout plus three lane limits. After
-/// the lanes close, every member place is free. An attempt that may not join
-/// a lane never reaches a group. A clean run shares at least one flush.
+/// no `abort` or `post_flush` fails, and a group object gets no `post_flush`.
+/// A gathering of one never makes a group object. No attempt passes the
+/// timeout plus three lane limits. After the lanes close, every member place
+/// is free. An attempt that may not join a lane never reaches a group. A
+/// clean run shares at least one flush.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
@@ -102,6 +105,7 @@ fn prop_foreign_lane_isolation() {
 
 /// The isolation of one case of subject `S`.
 fn isolation<S: Subject>(case: Case) -> TestResult {
+    let (events, _captured) = capture_events(Level::WARN);
     paused(async move {
         let trace = Trace::default();
         // A broken rule can stop the lane task from ever ending a flight, so
@@ -112,7 +116,9 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
             }
             () = trace.violated() => Err(eyre!("{:?}", trace.violations())),
         };
-        checked.wrap_err_with(|| format!("{:#?}", trace.entries()))
+        checked
+            .and_then(|()| no_failed_end(&events))
+            .wrap_err_with(|| format!("{:#?}", trace.entries()))
     })
 }
 

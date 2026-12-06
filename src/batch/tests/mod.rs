@@ -24,7 +24,8 @@ use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
-use color_eyre::eyre::{Report, bail};
+use crate::test_util::CapturedEvents;
+use color_eyre::eyre::{Report, bail, ensure};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, TestResult};
 use serde_json::Value;
@@ -45,6 +46,11 @@ const OBJECTS: usize = 3;
 /// time jumps to the next timer when each task is idle. So a lost wake fails
 /// the test at once.
 const HANG: Duration = Duration::from_secs(3600);
+
+/// The warning of a failed `abort` or `post_flush`. Each probe object ends
+/// without error, so this warning marks a call that Prosody must not make: a
+/// second end of one object, or the end of an absent method.
+const FAILED_END: &str = "failed in its last call";
 
 /// An object without a prepare.
 const PLAIN: Steps = Steps {
@@ -390,6 +396,13 @@ async fn drain(log: &Log) {
         }
         yield_now().await;
     }
+}
+
+/// Fails when `events` holds a [`FAILED_END`] warning.
+fn no_failed_end(events: &CapturedEvents) -> color_eyre::Result<()> {
+    let count = events.count(FAILED_END);
+    ensure!(count == 0, "{count} calls of abort or post_flush failed");
+    Ok(())
 }
 
 /// Yields once, waits for the signal of a late step, then returns the

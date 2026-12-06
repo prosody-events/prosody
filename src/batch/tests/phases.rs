@@ -3,26 +3,21 @@
 
 use super::foreign::Erased;
 use super::{
-    Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, outcome, paused,
-    subscribe, vote,
+    Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, no_failed_end,
+    outcome, paused, subscribe, vote,
 };
 use crate::batch::tables::Tables;
 use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
-use crate::test_util::{CapturedEvents, capture_events};
+use crate::test_util::capture_events;
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{FutureExt, poll};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::pin::pin;
 use std::task::Poll;
 use tracing::Level;
-
-/// The warning of a failed `abort` or `post_flush`. Each probe object ends
-/// without error, so this warning marks a call that Prosody must not make: a
-/// second end of one object, or the end of an absent method.
-const FAILED_END: &str = "failed in its last call";
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
 /// of a language client over a fake client object. It stays apart from the
@@ -267,7 +262,8 @@ fn prop_foreign_batch_attempt_equivalence() {
 /// Across attempts that end in any way, also by a dropped future, Prosody
 /// makes each object once per attempt and drops it once. No object both
 /// aborts and reaches `post_flush`, and an object reaches `post_flush` only
-/// after its flush. No `abort` or `post_flush` fails. Each attempt returns
+/// after its flush. In an attempt that ends, an object whose flush returned
+/// `Ok` never aborts. No `abort` or `post_flush` fails. Each attempt returns
 /// its row and empties its slots, so the next attempt on the single row
 /// starts at once.
 #[test]
@@ -370,6 +366,10 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     || calls.last().is_some_and(|call| *call != Call::Dropped);
                 ensure!(!broken, "attempt {index}, object {id}: {calls:?}");
                 let landed = calls.contains(&Call::Flush) && object.flush.is_none();
+                ensure!(
+                    ended.is_none() || !landed || count(Call::Abort) == 0,
+                    "attempt {index}, object {id} aborted after its flush landed: {calls:?}"
+                );
                 let owes = S::DROP_ABORTS && S::has(id, Call::Abort) && made == 1 && !landed;
                 ensure!(
                     !owes || count(Call::Abort) == 1,
@@ -430,13 +430,6 @@ async fn attempt<S: Subject>(
         },
     };
     (outcome, classified)
-}
-
-/// Fails when `events` holds a [`FAILED_END`] warning.
-fn no_failed_end(events: &CapturedEvents) -> Result<()> {
-    let count = events.count(FAILED_END);
-    ensure!(count == 0, "{count} calls of abort or post_flush failed");
-    Ok(())
 }
 
 /// The calls of the model that subject `S` makes: none of an absent method.

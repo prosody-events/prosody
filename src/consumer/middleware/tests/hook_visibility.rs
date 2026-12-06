@@ -12,6 +12,7 @@ use crate::state::dirty::DirtyStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::store::CellStore;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison, PoisonHandle, value_cell};
@@ -186,8 +187,9 @@ impl DeduplicationStore for FlushTripDedup {
     }
 }
 
-/// A dedup failure after promote aborts the source.
-/// The abort hook reads the promoted value.
+/// A dedup failure after promote aborts the source. A later call advanced
+/// the epoch, so the context of the settle holds an old pin. The abort hook
+/// still reads the promoted value.
 #[tokio::test(start_paused = true)]
 async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
     type TripBackend = MemoryBackend<FlushTripDedup, MemoryCellStore>;
@@ -239,12 +241,14 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
             Some(b"staged"),
         )
         .await;
-    let context = base.with_session(session);
+    let context = base.with_session(session.clone());
+    session.next_call(RepinProof::for_test()).await;
 
     let handler = HookProbe::new(vec![cart]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
-    let _ = end_attempt(&context, RunList::default()).await;
+    let live = context.redispatch(RepinProof::for_test());
+    let _ = end_attempt(&live, RunList::default()).await;
     settle(&handler, context, guard, Ok(0)).await;
 
     assert_eq!(
