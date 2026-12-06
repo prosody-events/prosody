@@ -13,7 +13,8 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    RecordingTimer, ScriptedHandler, committed_json_value, create_test_trigger, recording_session,
+    RecordingTimer, ScriptedHandler, committed_json_value, create_test_trigger, paused,
+    recording_session,
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
@@ -36,7 +37,6 @@ use quickcheck::QuickCheck;
 use rows::{Ends, Make};
 use script::{After, Expect, Fault, Kind, Model, Script};
 use serde_json::{Value, json};
-use tokio::runtime::Builder;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -179,15 +179,7 @@ impl FallibleHandler for Scripted {
 /// own paused runtime, so each one-second retry delay costs nothing.
 #[test]
 fn prop_attempt_stage_equivalence() {
-    fn property(script: Script) -> Result<bool> {
-        Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()?
-            .block_on(run(script))?;
-        Ok(true)
-    }
-    QuickCheck::new().quickcheck(property as fn(Script) -> Result<bool>);
+    QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
 }
 
 async fn run(script: Script) -> Result<()> {

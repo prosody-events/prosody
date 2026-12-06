@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tracing::Span;
 use uuid::Uuid;
@@ -169,6 +170,16 @@ pub async fn committed_value(
         .map(|(committed, _)| committed)
         .map(Committed::into_inner)
         .map_err(|error| color_eyre::eyre::eyre!("read committed: {error}"))
+}
+
+/// Runs `work` on a new current-thread runtime with paused time. A property
+/// makes one runtime for each case, because a paused runtime keeps state.
+pub fn paused<T>(work: impl Future<Output = color_eyre::Result<T>>) -> color_eyre::Result<T> {
+    Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(work)
 }
 
 /// Mock context with timer, shutdown, and state controls.

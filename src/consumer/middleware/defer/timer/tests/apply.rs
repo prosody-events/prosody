@@ -23,7 +23,7 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerType, Trigger};
 use color_eyre::eyre::{Result, ensure};
-use quickcheck::{QuickCheck, TestResult};
+use quickcheck::QuickCheck;
 use serde_json::Value;
 use tokio::sync::watch;
 use tracing::Span;
@@ -35,14 +35,10 @@ const APPLICATION: TimerType = TimerType::Application;
 /// at once, on a deferred key and on a key without deferral.
 #[test]
 fn prop_held_timers_apply_after_cancel() {
-    fn prop(deferred: bool, calls: Vec<Call>) -> TestResult {
-        match TEST_RUNTIME.block_on(held_apply_after_cancel(deferred, calls)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:?}")),
-        }
+    fn prop(deferred: bool, calls: Vec<Call>) -> Result<()> {
+        TEST_RUNTIME.block_on(held_apply_after_cancel(deferred, calls))
     }
-
-    QuickCheck::new().quickcheck(prop as fn(bool, Vec<Call>) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(bool, Vec<Call>) -> Result<()>);
 }
 
 /// Runs `calls` at once on one key and as a held change on another. With

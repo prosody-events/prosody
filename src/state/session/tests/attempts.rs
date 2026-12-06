@@ -95,11 +95,11 @@ impl Arbitrary for LateTrace {
                     let value = u8::arbitrary(g);
                     (u8::arbitrary(g) % odds == 0).then_some((cell, value))
                 })
-                .collect::<Vec<_>>()
+                .collect::<BTreeMap<_, _>>()
         };
-        let base = pick(2).into_iter().collect();
-        let second = pick(3).into_iter().collect();
-        let mut first: BTreeMap<_, _> = pick(2).into_iter().collect();
+        let base = pick(2);
+        let second = pick(3);
+        let mut first = pick(2);
         for collection in 0..COLLECTIONS.len() {
             let coordinate = u8::arbitrary(g) % COORDINATES;
             first.entry((collection, coordinate)).or_insert(1);
@@ -158,11 +158,8 @@ impl Arbitrary for LateTrace {
 /// accepts a provisional cell only when the certified Staged row lists it.
 #[test]
 fn prop_late_stage_write_never_commits() {
-    fn property(trace: LateTrace) -> Result<bool> {
-        TEST_RUNTIME.block_on(run(trace))?;
-        Ok(true)
-    }
-    QuickCheck::new().quickcheck(property as fn(LateTrace) -> Result<bool>);
+    QuickCheck::new()
+        .quickcheck((|trace| TEST_RUNTIME.block_on(run(trace))) as fn(LateTrace) -> Result<()>);
 }
 
 async fn run(trace: LateTrace) -> Result<()> {

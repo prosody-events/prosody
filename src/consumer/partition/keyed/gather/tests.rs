@@ -51,6 +51,14 @@ struct Limit(usize);
 #[derive(Clone, Debug)]
 struct Entries(Vec<Entry>);
 
+impl Entry {
+    /// Whether a member can follow this entry: only a message that requests
+    /// no result.
+    fn open(self) -> bool {
+        matches!(self, Self::Message(Message { request: false, .. }))
+    }
+}
+
 impl Keyed for Entry {
     type Key = u8;
 
@@ -130,10 +138,10 @@ impl Arbitrary for Entries {
 /// only when it holds two or more messages.
 #[test]
 fn prop_gather_takes_a_valid_prefix() {
-    fn property(entries: Entries, limit: Limit, cut: usize) -> Result<bool> {
+    fn property(entries: Entries, limit: Limit, cut: usize) -> Result<()> {
         let mut original: VecDeque<Entry> = entries.0.into_iter().collect();
         let Some(head) = original.pop_front() else {
-            return Ok(true);
+            return Ok(());
         };
 
         let mut queue = original.clone();
@@ -181,11 +189,9 @@ fn prop_gather_takes_a_valid_prefix() {
             members.iter().all(|m| m.key() == head.key()),
             "a run mixes keys"
         );
-        // Only a message that requests no result can have a member after it.
-        let open = |entry: &Entry| matches!(entry, Entry::Message(Message { request: false, .. }));
         let last = members[taken];
         ensure!(
-            members[..taken].iter().all(open),
+            members[..taken].iter().copied().all(Entry::open),
             "a member before the last requests a result"
         );
         let blocked = queue.front().is_none_or(|front| match front {
@@ -193,12 +199,12 @@ fn prop_gather_takes_a_valid_prefix() {
             Entry::Other { .. } => true,
         });
         ensure!(
-            members.len() == limit.0 || !open(&last) || blocked,
+            members.len() == limit.0 || !last.open() || blocked,
             "the unit stopped before a message that could join it"
         );
-        Ok(true)
+        Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(Entries, Limit, usize) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Entries, Limit, usize) -> Result<()>);
 }
 
 /// A key manager under `Runs` dispatches each key's entries in arrival order,
@@ -208,11 +214,10 @@ fn prop_gather_takes_a_valid_prefix() {
 /// equal the model of a queue drain.
 #[test]
 fn prop_key_manager_forms_runs() {
-    fn property(entries: Entries, limit: Limit) -> Result<bool> {
-        TEST_RUNTIME.block_on(drive(entries.0, limit.0))?;
-        Ok(true)
+    fn property(entries: Entries, limit: Limit) -> Result<()> {
+        TEST_RUNTIME.block_on(drive(entries.0, limit.0))
     }
-    QuickCheck::new().quickcheck(property as fn(Entries, Limit) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Entries, Limit) -> Result<()>);
 }
 
 async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
@@ -273,10 +278,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
             }
         }
         ensure!(
-            actual
-                .iter()
-                .map(|unit| (&unit.0, unit.1))
-                .eq(expected.iter().map(|u| (&u.0, u.1))),
+            actual.iter().copied().eq(&expected),
             "key {key}: units {actual:?}, expected {expected:?}"
         );
     }
@@ -287,10 +289,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
 fn model(head: Entry, queue: &mut VecDeque<Entry>, limit: usize) -> Vec<Entry> {
     let mut members = vec![head];
     loop {
-        let open = matches!(
-            members[members.len() - 1],
-            Entry::Message(Message { request: false, .. })
-        );
+        let open = members[members.len() - 1].open();
         match queue.front() {
             Some(&Entry::Message(next)) if open && members.len() < limit => {
                 queue.pop_front();
@@ -305,15 +304,10 @@ fn model(head: Entry, queue: &mut VecDeque<Entry>, limit: usize) -> Vec<Entry> {
 fn entry(g: &mut Gen, key: u8, id: u16) -> Entry {
     match u8::arbitrary(g) % 8 {
         0 => Entry::Other { key, id },
-        1 | 2 => Entry::Message(Message {
+        draw => Entry::Message(Message {
             key,
             id,
-            request: true,
-        }),
-        _ => Entry::Message(Message {
-            key,
-            id,
-            request: false,
+            request: draw < 3,
         }),
     }
 }

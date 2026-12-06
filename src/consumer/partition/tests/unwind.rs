@@ -22,7 +22,7 @@ use crate::state::tests::cell_suite::value_cell;
 use crate::state::{EventRef, StateKey, StateName, StateType};
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -406,12 +406,10 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         .await
         .map_err(|_| eyre!("leaked commit never reported"))?
         .map_err(|_| eyre!("tag sender dropped"))?;
-    if tag != "SessionClosed" {
-        bail!(
-            "leaked current-pin commit through the production catch must be SessionClosed, got \
-             {tag}"
-        );
-    }
+    ensure!(
+        tag == "SessionClosed",
+        "leaked current-pin commit through the production catch must be SessionClosed, got {tag}"
+    );
     Ok(())
 }
 

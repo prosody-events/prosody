@@ -6,40 +6,30 @@
 //! message share one abort alert for each partition assignment. No case
 //! leaves a staged row.
 
-use std::collections::VecDeque;
 use std::iter::repeat;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail, ensure};
+use color_eyre::eyre::{Result, ensure};
 use futures::join;
 use quickcheck::QuickCheck;
 use serde_json::Value;
-use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::Level;
 use uuid::Uuid;
 
-use super::{COUNT, Event, IDENTITY, Leaf, POISON, Script, Stack, Step, events, tracker};
-use crate::codec::JsonCodec;
-use crate::consumer::middleware::deduplication::{
-    DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
-};
-use crate::consumer::middleware::providers::LeafHandler;
-use crate::consumer::middleware::tests::test_support::faults::retry;
+use super::{COUNT, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
+use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
+use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Arrival, Gather, Runs, Unit};
-use crate::consumer::partition::run::{Alerts, process_run};
+use crate::consumer::partition::dispatch::Services;
+use crate::consumer::partition::keyed::{Arrival, Runs};
 use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
-use crate::otel::SpanRelation;
-use crate::state::descriptor::value_state;
 use crate::state::manager::test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::store::CellStore;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::{CollectionId, StateKey, StateName, StateType};
@@ -73,7 +63,7 @@ struct Signaled {
 /// replays. The rest of the run drops, as the key manager drops its queue.
 #[test]
 fn prop_drain_stops_a_run() {
-    fn property(kinds: Vec<u8>, at: u8) -> Result<bool> {
+    fn property(kinds: Vec<u8>, at: u8) -> Result<()> {
         const STEPS: [Step; 3] = [Step::Count, Step::Pass, Step::Poison];
         let length = kinds.len().clamp(2, 8);
         let steps: Vec<Step> = kinds
@@ -86,7 +76,7 @@ fn prop_drain_stops_a_run() {
         let poison =
             Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent);
         let signal = Some((at, ShutdownPhase::Draining));
-        let ran = paused()?.block_on(signaled_run(&steps, length, signal, Some(poison), None))?;
+        let ran = paused(signaled_run(&steps, length, signal, Some(poison), None))?;
 
         let rejected = steps[..at].contains(&Step::Poison);
         let (watermark, records) = match (rejected, at) {
@@ -110,20 +100,20 @@ fn prop_drain_stops_a_run() {
             !ran.residue,
             "{steps:?} drained at call {at} left a staged row"
         );
-        Ok(true)
+        Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(Vec<u8>, u8) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Vec<u8>, u8) -> Result<()>);
 }
 
 /// A run whose promote shutdown stops commits no source and records no id.
 /// The next owner rolls the stage back, so every message runs again.
 #[test]
 fn prop_shutdown_in_promote_commits_nothing() {
-    fn property(length: u8) -> Result<bool> {
+    fn property(length: u8) -> Result<()> {
         let length = usize::from(length % 7 + 2);
         let poison = Poison::Collection(StateName::try_new(COUNT)?, ErrorCategory::Transient);
         let steps = vec![Step::Count; length];
-        let ran = paused()?.block_on(signaled_run(
+        let ran = paused(signaled_run(
             &steps,
             length,
             None,
@@ -137,9 +127,9 @@ fn prop_shutdown_in_promote_commits_nothing() {
             ran.watermark
         );
         ensure!(ran.records == 0, "{} ids recorded", ran.records);
-        Ok(true)
+        Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(u8) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(u8) -> Result<()>);
 }
 
 /// A run that a terminal error abandons shares the partition's message abort
@@ -157,8 +147,7 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
             ] {
                 let (events, _guard) = capture_events(level);
                 let steps = vec![Step::Terminal; length];
-                let ran =
-                    paused()?.block_on(signaled_run(&steps, 2, Some((1, phase)), None, None))?;
+                let ran = paused(signaled_run(&steps, 2, Some((1, phase)), None, None))?;
                 ensure!(
                     ran.watermark.is_none(),
                     "offset {:?} committed",
@@ -178,14 +167,6 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
     Ok(())
 }
 
-/// A current-thread runtime with paused time.
-fn paused() -> Result<Runtime> {
-    Ok(Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()?)
-}
-
 /// Processes one message of one key for each of `steps`, in the runs of up
 /// to `limit` that they form on one partition assignment. The leaf sends the
 /// phase of a `signal` at the call that it names, and the cell store applies
@@ -201,15 +182,11 @@ async fn signaled_run(
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     cell.set_poison(poison);
     let dedup = MemoryDeduplicationStore::new();
-    let mut registry = CollectionDefRegistry::default();
-    for name in [COUNT, POISON] {
-        registry.register(&value_state::<JsonCodec>(name), CollectionDef::new(None))?;
-    }
     let segment = Uuid::new_v4();
     let manager = test_manager(
         cell,
         dedup.clone(),
-        Arc::new(registry),
+        registry()?,
         segment,
         (),
         MemoryLoader::<Value>::new(),
@@ -229,38 +206,16 @@ async fn signaled_run(
         shutdown: shutdown.clone(),
     });
     let leaf = Leaf::new(Arc::new(script.clone()), signal);
-    let handler: Stack = retry(DeduplicationHandler {
-        inner: LeafHandler::new(leaf.clone()),
-        store: dedup.clone(),
-    })?;
+    let handler = stack(leaf.clone(), dedup.clone())?;
     let tracker = tracker(steps.len());
-    let (events, ids) = events(&script, &tracker).await?;
-    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
-    let Some(runs) = Runs::new(limit) else {
-        bail!("a run limit of {limit} forms no run");
-    };
+    let ([queue, ..], ids) = events(&script, &tracker).await?;
 
     let services = Services {
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
     };
-    let alerts = Alerts::default();
-    let process = async {
-        while let Some(head) = queue.pop_front() {
-            match runs.gather(head, &mut queue) {
-                Unit::Run(run) => {
-                    Box::pin(process_run(run, &handler, services, IDENTITY, &alerts)).await;
-                }
-                Unit::One(event) => {
-                    let (arrival, relation) = (Arrival::Queued, SpanRelation::default());
-                    let event =
-                        process_event(event, arrival, &handler, services, IDENTITY, relation);
-                    Box::pin(event).await;
-                }
-            }
-        }
-    };
+    let process = drain(queue, Runs::new(limit), Arrival::Queued, &handler, services);
     let cancel = async {
         if let Some(outage) = outage {
             sleep(outage).await;

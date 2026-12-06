@@ -15,8 +15,8 @@ use crate::state::{CollectionRef, EventRef, StateName, StateType, StoreOutcome};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, bail, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 
 /// Cap on ops per event: enough for commit/rollback/mutate interleavings,
 /// small enough that a failing trace stays readable.
@@ -296,9 +296,10 @@ async fn checked_seal(
         bail!("{reason}");
     }
     let permit = session.close_gate().await;
-    if session.take_stage(&permit).is_some() {
-        bail!("the slot kept a stage result after the take");
-    }
+    ensure!(
+        session.take_stage(&permit).is_none(),
+        "the slot kept a stage result after the take"
+    );
     drop(permit);
     Ok(stage)
 }
@@ -405,18 +406,21 @@ async fn run(trace: Trace) -> Result<()> {
         .await?;
 
         // The shared dirty buffer is empty for the key — no per-event leak.
-        if !fx.dirty.touched(&key).is_empty() {
-            bail!("the shared dirty buffer leaked past the event");
-        }
+        ensure!(
+            fx.dirty.touched(&key).is_empty(),
+            "the shared dirty buffer leaked past the event"
+        );
         // A fresh overlay read (the dirty short-circuit path) tracks the model:
         // a leaked dirty cell would surface here as a read of uncommitted state.
-        if fx.overlay_value().await? != model {
-            bail!("the overlay read diverged from the model");
-        }
+        ensure!(
+            fx.overlay_value().await? == model,
+            "the overlay read diverged from the model"
+        );
         // The committed projection still tracks the model.
-        if fx.committed_value().await? != model {
-            bail!("the committed projection diverged from the model");
-        }
+        ensure!(
+            fx.committed_value().await? == model,
+            "the committed projection diverged from the model"
+        );
     }
     Ok(())
 }
@@ -425,11 +429,8 @@ async fn run(trace: Trace) -> Result<()> {
 /// random mixed-outcome traces — the module doc lists the clauses.
 #[test]
 fn prop_value_lifecycle_equivalence() {
-    fn prop(trace: Trace) -> TestResult {
-        match TEST_RUNTIME.block_on(run(trace)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(trace: Trace) -> Result<()> {
+        TEST_RUNTIME.block_on(run(trace))
     }
-    QuickCheck::new().quickcheck(prop as fn(Trace) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(Trace) -> Result<()>);
 }

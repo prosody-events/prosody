@@ -30,8 +30,8 @@ use crate::state::{
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, bail, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -153,9 +153,10 @@ impl CountingFixture {
         match stage {
             StageResult::Staged(staged) => {
                 self.dedup.insert(self.dedup_id).await?;
-                if !staged.promote(&RetryAlert::default(), || false).await {
-                    bail!("promote incomplete on a healthy store");
-                }
+                ensure!(
+                    staged.promote(&RetryAlert::default(), || false).await,
+                    "promote incomplete on a healthy store"
+                );
                 Ok(())
             }
             StageResult::Clean => Ok(()),
@@ -210,19 +211,17 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
 
     // Query-count law: never a visible point read; RC issues exactly the
     // per-section batch count, RU reads no bases at all.
-    if fx.counting.visible_point_reads() != 0 {
-        bail!(
-            "stage issued {} visible point reads, must be 0",
-            fx.counting.visible_point_reads()
-        );
-    }
+    ensure!(
+        fx.counting.visible_point_reads() == 0,
+        "stage issued {} visible point reads, must be 0",
+        fx.counting.visible_point_reads()
+    );
     let expected_reads = if pop.ru { 0 } else { expected_batches };
-    if fx.counting.batch_reads() != expected_reads {
-        bail!(
-            "stage issued {} batch reads, expected {expected_reads}",
-            fx.counting.batch_reads()
-        );
-    }
+    ensure!(
+        fx.counting.batch_reads() == expected_reads,
+        "stage issued {} batch reads, expected {expected_reads}",
+        fx.counting.batch_reads()
+    );
 
     // Committed projection parity: settle, then every touched cell equals the
     // model's `into_data` (Set → its bytes, Clear / cleared-section / untouched
@@ -235,9 +234,10 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
             Some(DirtyVal::Cleared) | None => None,
         };
         let committed = fx.committed(cell).await?;
-        if committed != expected {
-            bail!("committed {cell:?} = {committed:?}, expected {expected:?}");
-        }
+        ensure!(
+            committed == expected,
+            "committed {cell:?} = {committed:?}, expected {expected:?}"
+        );
     }
     Ok(())
 }
@@ -248,13 +248,10 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
 /// committed projection tracks the model regardless.
 #[test]
 fn prop_stage_query_counts() {
-    fn prop(pop: StagePop) -> TestResult {
-        match TEST_RUNTIME.block_on(run_stage_query_counts(pop)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(pop: StagePop) -> Result<()> {
+        TEST_RUNTIME.block_on(run_stage_query_counts(pop))
     }
-    QuickCheck::new().quickcheck(prop as fn(StagePop) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(StagePop) -> Result<()>);
 }
 
 /// `n` distinct cells in one section stage in `ceil(n / CELL_BATCH)` batches

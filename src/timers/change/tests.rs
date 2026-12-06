@@ -36,7 +36,7 @@ use crate::timers::{FiringTimer, PendingTimer, TimerManager};
 use color_eyre::eyre::{OptionExt, Result, bail, ensure};
 use futures::{Stream, StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
@@ -361,8 +361,8 @@ async fn scheduled<T: TriggerStore>(
 /// memory store.
 #[test]
 fn prop_held_timers_match_immediate_calls() {
-    fn prop(attempts: Attempts) -> TestResult {
-        let result = TEST_RUNTIME.block_on(async {
+    fn prop(attempts: Attempts) -> Result<()> {
+        TEST_RUNTIME.block_on(async {
             let telemetry = Telemetry::new();
             let store = memory_store(test_segment("test-segment", 300_u32));
             let past = own_past_slabs(&store).await?;
@@ -371,12 +371,7 @@ fn prop_held_timers_match_immediate_calls() {
                     .await?;
             let (shutdown, events) = (shutdown.subscribe(), telemetry.subscribe());
             held_matches_immediate(&manager, &store, stream, past, shutdown, events, attempts).await
-        });
-        match result {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:?}")),
-        }
+        })
     }
-
-    QuickCheck::new().quickcheck(prop as fn(Attempts) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(Attempts) -> Result<()>);
 }

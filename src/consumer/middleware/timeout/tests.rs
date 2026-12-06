@@ -49,31 +49,25 @@ struct MockHandler {
 impl MockHandler {
     fn success() -> Self {
         Self {
-            call_count: Arc::new(AtomicUsize::new(0)),
+            call_count: Arc::default(),
             delay: None,
             result: Ok(()),
-            observed_cancellation: Arc::new(AtomicBool::new(false)),
+            observed_cancellation: Arc::default(),
             lane: false,
         }
     }
 
     fn with_delay(delay: Duration) -> Self {
         Self {
-            call_count: Arc::new(AtomicUsize::new(0)),
             delay: Some(delay),
-            result: Ok(()),
-            observed_cancellation: Arc::new(AtomicBool::new(false)),
-            lane: false,
+            ..Self::success()
         }
     }
 
     fn failing() -> Self {
         Self {
-            call_count: Arc::new(AtomicUsize::new(0)),
-            delay: None,
             result: Err(TestError("handler failed")),
-            observed_cancellation: Arc::new(AtomicBool::new(false)),
-            lane: false,
+            ..Self::success()
         }
     }
 

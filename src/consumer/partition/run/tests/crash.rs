@@ -8,38 +8,32 @@
 //! prefix in offset order. The next owner then gets every message again, and
 //! processes them alone or in runs.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail, ensure};
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
-use tokio::runtime::Builder;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::shutdown::Signal;
-use super::{Adapter, COUNT, Event, IDENTITY, Leaf, Script, Step, drain, events, tracker};
-use crate::codec::JsonCodec;
-use crate::consumer::middleware::deduplication::{
-    DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
+use super::{
+    Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
 };
-use crate::consumer::middleware::providers::LeafHandler;
-use crate::consumer::middleware::tests::test_support::committed_json_value;
-use crate::consumer::middleware::tests::test_support::faults::retry;
+use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
+use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::keyed::{Gather, Runs, Unit};
+use crate::consumer::partition::keyed::{Arrival, Runs};
 use crate::consumer::partition::run::{Alerts, process_run};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
-use crate::state::descriptor::value_state;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::EventSession;
 use crate::timers::test_support::setup_timer_manager;
 
@@ -73,26 +67,19 @@ impl DeduplicationStore for Stalled {
 /// every id has a record and each message counted once.
 #[test]
 fn prop_crashed_run_records_every_id() {
-    fn property(length: u8, ran: u8, recorded: u8, clean: bool, runs: bool) -> Result<bool> {
+    fn property(length: u8, ran: u8, recorded: u8, clean: bool, runs: bool) -> Result<()> {
         let length = usize::from(length % 7 + 2);
         let ran = usize::from(ran) % length + 1;
         let recorded = usize::from(recorded) % ran;
-        Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()?
-            .block_on(crash(length, ran, recorded, clean, runs))?;
-        Ok(true)
+        paused(crash(length, ran, recorded, clean, runs))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, bool, bool) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, bool, bool) -> Result<()>);
 }
 
 async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bool) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
-    let mut registry = CollectionDefRegistry::default();
-    registry.register(&value_state::<JsonCodec>(COUNT), CollectionDef::new(None))?;
-    let registry = Arc::new(registry);
+    let registry = registry()?;
     let segment = Uuid::new_v4();
     let script = Arc::new(Script {
         messages: vec![(0, if clean { Step::Pass } else { Step::Count }); length],
@@ -100,8 +87,7 @@ async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bo
         heals: 0,
     });
     let tracker = tracker(length);
-    let (events, ids) = events(&script, &tracker).await?;
-    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
+    let ([queue, ..], ids) = events(&script, &tracker).await?;
     let stalled = Stalled {
         inner: dedup.clone(),
         blocked: Arc::new(ids.iter().skip(recorded).copied().collect()),
@@ -122,20 +108,8 @@ async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bo
         phase: ShutdownPhase::Draining,
         shutdown: shutdown.clone(),
     };
-    let handler = retry(DeduplicationHandler {
-        inner: LeafHandler::new(Leaf::new(script.clone(), Some(signal))),
-        store: stalled,
-    })?;
-
-    let Some(limit) = Runs::new(length) else {
-        bail!("a run limit of {length} forms no run");
-    };
-    let Some(head) = queue.pop_front() else {
-        bail!("the run has no head");
-    };
-    let Unit::Run(run) = limit.gather(head, &mut queue) else {
-        bail!("the queue formed no run");
-    };
+    let handler = stack(Leaf::new(script.clone(), Some(signal)), stalled)?;
+    let run = one_run(queue, length)?;
     let services = Services {
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
@@ -181,7 +155,8 @@ async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bo
         timer_manager: &timers,
         state_manager: &next,
     };
-    redeliver(&script, runs.then_some(limit), &dedup, services).await?;
+    let limit = Runs::new(length).filter(|_| runs);
+    redeliver(&script, limit, &dedup, services).await?;
     check_ids(&dedup, &ids, length, "the next owner").await?;
     let count = committed_json_value(&raw, state, COUNT).await?;
     ensure!(
@@ -204,14 +179,10 @@ async fn redeliver<M>(
 where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
-    let handler = retry(DeduplicationHandler {
-        inner: LeafHandler::new(Leaf::new(script.clone(), None)),
-        store: dedup.clone(),
-    })?;
+    let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let tracker = tracker(script.messages.len());
-    let (events, _ids) = events(script, &tracker).await?;
-    let queue = events.into_iter().map(|(_, event)| event).collect();
-    drain(queue, runs, &handler, services).await;
+    let ([queue, ..], _ids) = events(script, &tracker).await?;
+    drain(queue, runs, Arrival::Free, &handler, services).await;
     Ok(())
 }
 

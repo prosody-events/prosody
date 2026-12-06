@@ -9,31 +9,25 @@
 //! records nothing.
 use super::*;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::middleware::tests::test_support::{committed_value, is_provisional, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
-use crate::state::cell::Committed;
-use crate::state::cell::Values;
-use crate::state::cell_key::{CellKey, Coordinate, Section};
 use crate::state::descriptor::{Registered, ValueDescriptor, value_state};
 use crate::state::dirty::DirtyStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
-use crate::state::store::CellRead;
-use crate::state::tests::support::StageInspection;
 use crate::state::{
     CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType, TimerEventRef,
 };
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
-use color_eyre::eyre::{Result, eyre};
-use futures::StreamExt;
-use quickcheck::{QuickCheck, TestResult};
+use color_eyre::eyre::{Result, ensure};
+use quickcheck::QuickCheck;
 use serde_json::json;
 use std::future::ready;
 use thiserror::Error;
-use tokio::runtime::Builder;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -147,22 +141,12 @@ async fn assert_no_durable_cart(
     cell_store: &MemoryCellStore,
     cart_id: &CollectionId,
 ) -> Result<()> {
-    let provisional = cell_store.staged_cells(cart_id);
-    futures::pin_mut!(provisional);
     assert!(
-        provisional.next().await.transpose()?.is_none(),
+        !is_provisional(cell_store, cart_id).await?,
         "no provisional cell may exist",
     );
-    let cell = CellKey {
-        section: Section::new(0),
-        coordinate: Coordinate::empty(),
-    };
     assert_eq!(
-        Committed::into_inner(
-            CellRead::<Values>::read(cell_store, cart_id, cell.as_ref())
-                .await?
-                .0
-        ),
+        committed_value(cell_store, cart_id).await?,
         None,
         "no committed value may exist",
     );
@@ -181,9 +165,7 @@ async fn err_permanent_records_the_marker_with_no_stage() -> Result<()> {
         flaky_session(dedup.clone(), EventRef::Message { dedup_id: DEDUP_ID })?;
     let context = MockEventContext::new().with_session(session);
     // Stage a dirty write so "no stage" is a real claim, not vacuous.
-    let handle = context
-        .state(Registered::new(cart()))
-        .map_err(|e| eyre!("bind cart: {e}"))?;
+    let handle = context.state(Registered::new(cart()))?;
     handle.set(json!({ "x": 1_i32 })).await?;
 
     let handler = ProbeHandler::ok(0);
@@ -217,9 +199,7 @@ async fn err_transient_never_records_the_marker() -> Result<()> {
     let (session, cell_store, cart_id) =
         flaky_session(dedup.clone(), EventRef::Message { dedup_id: DEDUP_ID })?;
     let context = MockEventContext::new().with_session(session);
-    let handle = context
-        .state(Registered::new(cart()))
-        .map_err(|e| eyre!("bind cart: {e}"))?;
+    let handle = context.state(Registered::new(cart()))?;
     handle.set(json!({ "x": 1_i32 })).await?;
 
     let handler = ProbeHandler::ok(0);
@@ -286,34 +266,20 @@ async fn pure_timer_never_records_a_message_marker() -> Result<()> {
 /// Each iteration uses paused time for retry backoff.
 #[test]
 fn prop_marker_record_self_heals_to_certified_commit() {
-    fn property(fail_count: u8, category_sel: u8) -> TestResult {
+    fn property(fail_count: u8, category_sel: u8) -> Result<()> {
         let fail_count = usize::from(fail_count % 6);
         let category = match category_sel % 3 {
             0 => ErrorCategory::Transient,
             1 => ErrorCategory::Permanent,
             _ => ErrorCategory::Terminal,
         };
-        let runtime = Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build();
-        let Ok(runtime) = runtime else {
-            return TestResult::error("failed to build paused runtime");
-        };
-        runtime.block_on(async move {
+        paused(async move {
             let dedup = FlakyMarkerDedup::new(fail_count, category);
             let event = EventRef::Message { dedup_id: DEDUP_ID };
-            let (session, cell_store, cart_id) = match flaky_session(dedup.clone(), event) {
-                Ok(parts) => parts,
-                Err(e) => return TestResult::error(format!("setup: {e}")),
-            };
+            let (session, cell_store, cart_id) = flaky_session(dedup.clone(), event)?;
             let context = MockEventContext::new().with_session(session);
-            let Ok(handle) = context.state(Registered::new(cart())) else {
-                return TestResult::error("bind failed");
-            };
-            if let Err(e) = handle.set(json!({ "x": 1_i32 })).await {
-                return TestResult::error(format!("set: {e}"));
-            }
+            let handle = context.state(Registered::new(cart()))?;
+            handle.set(json!({ "x": 1_i32 })).await?;
 
             let handler = ProbeHandler::ok(0);
             let (guard, committed, aborted) = RecordingGuard::new();
@@ -324,40 +290,20 @@ fn prop_marker_record_self_heals_to_certified_commit() {
             let committed = committed.load(Ordering::SeqCst);
             let aborted = aborted.load(Ordering::SeqCst);
             let recorded = dedup.recorded();
-            let provisional = cell_store.staged_cells(&cart_id);
-            futures::pin_mut!(provisional);
-            let still_provisional = matches!(provisional.next().await, Some(Ok(_)));
-            let value = match CellRead::<Values>::read(
-                &cell_store,
-                &cart_id,
-                (CellKey {
-                    section: Section::new(0),
-                    coordinate: Coordinate::empty(),
-                })
-                .as_ref(),
-            )
-            .await
-            .map(|(committed, _)| committed)
-            {
-                Ok(committed) => Committed::into_inner(committed),
-                Err(e) => return TestResult::error(format!("read back: {e}")),
-            };
-
-            if committed != 1
-                || aborted != 0
-                || recorded != vec![DEDUP_ID]
-                || still_provisional
-                || value.is_none()
-            {
-                return TestResult::error(format!(
-                    "category={category:?} fail_count={fail_count}: committed={committed} \
-                     aborted={aborted} recorded={recorded:?} provisional={still_provisional} \
-                     promoted={}",
-                    value.is_some()
-                ));
-            }
-            TestResult::passed()
+            let provisional = is_provisional(&cell_store, &cart_id).await?;
+            let promoted = committed_value(&cell_store, &cart_id).await?.is_some();
+            ensure!(
+                committed == 1
+                    && aborted == 0
+                    && recorded == vec![DEDUP_ID]
+                    && !provisional
+                    && promoted,
+                "category={category:?} fail_count={fail_count}: committed={committed} \
+                 aborted={aborted} recorded={recorded:?} provisional={provisional} \
+                 promoted={promoted}"
+            );
+            Ok(())
         })
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<()>);
 }

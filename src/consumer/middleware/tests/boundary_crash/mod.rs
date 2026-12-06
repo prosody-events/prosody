@@ -37,7 +37,7 @@ mod admission;
 mod rejection;
 
 /// Replays a source at a selected durable cut, with a new event on either side.
-async fn run(kind: u8, cut: u8, value: u8) -> Result<bool> {
+async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     let cell = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
     let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
@@ -133,7 +133,7 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<bool> {
     .await?;
     ensure!(cell.marker_state(collection.id()).await?.staged.is_none());
     shutdown.send_replace(ShutdownPhase::Cancelling);
-    Ok(true)
+    Ok(())
 }
 
 struct Delivery {
@@ -318,8 +318,8 @@ async fn redeliver<
 
 #[test]
 fn prop_boundary_crash_exactly_once() {
-    fn property(kind: u8, cut: u8, value: u8) -> Result<bool> {
+    fn property(kind: u8, cut: u8, value: u8) -> Result<()> {
         TEST_RUNTIME.block_on(run(kind, cut, value))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, u8) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8) -> Result<()>);
 }

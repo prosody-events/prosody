@@ -33,7 +33,7 @@ use crate::state::{
 };
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use std::sync::Arc;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -405,9 +405,10 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
 /// Promotes a stage on a healthy store. No settlement residue may remain.
 async fn promote_staged(fx: &Fixture, staged: super::sealed::Staged<TestStore, ()>) -> Result<()> {
-    if !staged.promote(&RetryAlert::default(), || false).await {
-        bail!("promote incomplete on a healthy store");
-    }
+    ensure!(
+        staged.promote(&RetryAlert::default(), || false).await,
+        "promote incomplete on a healthy store"
+    );
     assert_no_settlement_residue(&fx.cells, &fx.value_id()).await
 }
 

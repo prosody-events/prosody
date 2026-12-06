@@ -14,7 +14,6 @@ use color_eyre::eyre::{Result, bail, ensure};
 use crossbeam_utils::CachePadded;
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
-use tokio::runtime::Builder;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -22,7 +21,7 @@ use super::{Alerts, process_run};
 use crate::Key;
 use crate::codec::JsonCodec;
 use crate::consumer::EventHandler;
-use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent};
+use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::{
     DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
     dedup_uuid_for_message,
@@ -32,10 +31,10 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    committed_json_value, create_test_message_from,
+    committed_json_value, create_test_message_from, paused,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Arrival, Gather, Runs, Singles, Unit};
+use crate::consumer::partition::keyed::{Arrival, Gather, Run, Runs, Singles, Unit};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::partition::{ShutdownPhase, Strategy};
 use crate::error::ErrorCategory;
@@ -58,11 +57,14 @@ use leaf::{Leaf, Script, Step, Times, fire_time};
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
 
-/// The handler stack of the harness.
-type Stack = RetryHandler<DeduplicationHandler<LeafHandler<Leaf>, MemoryDeduplicationStore>>;
+/// The handler stack of the harness, over the dedup store `D`.
+type Stack<D = MemoryDeduplicationStore> = RetryHandler<DeduplicationHandler<LeafHandler<Leaf>, D>>;
 
 /// A queue entry of the test partition.
 type Event = UncommittedEvent<Adapter, Value>;
+
+/// The queue of each key.
+type Queues = [VecDeque<Event>; KEYS as usize];
 
 /// The count of keys in a script.
 const KEYS: u8 = 3;
@@ -92,15 +94,7 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// split a run, and the split loses no message's writes.
 #[test]
 fn prop_run_settles_as_singles() {
-    fn property(script: Script) -> Result<bool> {
-        Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()?
-            .block_on(run(script))?;
-        Ok(true)
-    }
-    QuickCheck::new().quickcheck(property as fn(Script) -> Result<bool>);
+    QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
 }
 
 /// A stage rejection splits the run of the timer and the poison after the
@@ -108,16 +102,11 @@ fn prop_run_settles_as_singles() {
 /// the timer message sees that timer, and the key still settles as singles.
 #[test]
 fn split_run_lands_its_timer() -> Result<()> {
-    let script = Script {
+    paused(run(Script {
         messages: vec![(0, Step::Count), (0, Step::Timer), (0, Step::Poison)],
         limit: 2,
         heals: 0,
-    };
-    Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()?
-        .block_on(run(script))
+    }))
 }
 
 async fn run(script: Script) -> Result<()> {
@@ -131,15 +120,11 @@ async fn run(script: Script) -> Result<()> {
         Poison::Limited(Box::new(rejected), script.heals.into())
     }));
     let dedup = MemoryDeduplicationStore::new();
-    let mut registry = CollectionDefRegistry::default();
-    for name in [COUNT, POISON] {
-        registry.register(&value_state::<JsonCodec>(name), CollectionDef::new(None))?;
-    }
     let segment = Uuid::new_v4();
     let manager = test_manager(
         cell,
         dedup.clone(),
-        Arc::new(registry),
+        registry()?,
         segment,
         (),
         MemoryLoader::<Value>::new(),
@@ -155,20 +140,13 @@ async fn run(script: Script) -> Result<()> {
     let script = Arc::new(script);
     let total = script.messages.len();
     let leaf = Leaf::new(script.clone(), None);
-    let handler: Stack = retry(DeduplicationHandler {
-        inner: LeafHandler::new(leaf.clone()),
-        store: dedup.clone(),
-    })?;
+    let handler = stack(leaf.clone(), dedup.clone())?;
 
     let tracker = tracker(total);
-    let (events, ids) = events(&script, &tracker).await?;
-    let mut queues: [VecDeque<Event>; KEYS as usize] = Default::default();
-    for (key, event) in events {
-        queues[usize::from(key)].push_back(event);
-    }
+    let (queues, ids) = events(&script, &tracker).await?;
     let runs = Runs::new(script.limit);
     for queue in queues {
-        drain(queue, runs, &handler, services).await;
+        drain(queue, runs, Arrival::Free, &handler, services).await;
     }
 
     let last = i64::try_from(total)? - 1;
@@ -296,6 +274,23 @@ fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
     model
 }
 
+/// The registry of the count and the poison collections.
+fn registry() -> Result<Arc<CollectionDefRegistry>> {
+    let mut registry = CollectionDefRegistry::default();
+    for name in [COUNT, POISON] {
+        registry.register(&value_state::<JsonCodec>(name), CollectionDef::new(None))?;
+    }
+    Ok(Arc::new(registry))
+}
+
+/// The handler stack over `leaf`, with the dedup `store`.
+fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
+    retry(DeduplicationHandler {
+        inner: LeafHandler::new(leaf),
+        store,
+    })
+}
+
 /// An offset tracker for `total` messages.
 fn tracker(total: usize) -> OffsetTracker {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
@@ -308,12 +303,12 @@ fn tracker(total: usize) -> OffsetTracker {
     )
 }
 
-/// One uncommitted message for each message of `script`, with its key, and
-/// the dedup ids in offset order. A message's event id names its own offset,
-/// and a repeat takes the event id of its key's previous message.
-async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Vec<(u8, Event)>, Vec<Uuid>)> {
-    let total = script.messages.len();
-    let (mut events, mut ids) = (Vec::with_capacity(total), Vec::with_capacity(total));
+/// One uncommitted message for each message of `script` in its key's queue,
+/// and the dedup ids in offset order. A message's event id names its own
+/// offset, and a repeat takes the event id of its key's previous message.
+async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec<Uuid>)> {
+    let mut queues = Queues::default();
+    let mut ids = Vec::with_capacity(script.messages.len());
     let mut roots = [None; KEYS as usize];
     for (offset, &(key, step)) in script.messages.iter().enumerate() {
         let root = &mut roots[usize::from(key)];
@@ -331,9 +326,20 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Vec<(u8, Ev
         })?;
         ids.push(dedup_uuid_for_message(IDENTITY, &message));
         let message = message.into_uncommitted(tracker.take(offset).await?);
-        events.push((key, UncommittedEvent::Message(message)));
+        queues[usize::from(key)].push_back(UncommittedEvent::Message(message));
     }
-    Ok((events, ids))
+    Ok((queues, ids))
+}
+
+/// The run that a limit of `limit` gathers from the head of `queue`.
+fn one_run(mut queue: VecDeque<Event>, limit: usize) -> Result<Run<UncommittedMessage<Value>>> {
+    let (Some(runs), Some(head)) = (Runs::new(limit), queue.pop_front()) else {
+        bail!("a limit of {limit} forms no run");
+    };
+    let Unit::Run(run) = runs.gather(head, &mut queue) else {
+        bail!("the queue formed no run");
+    };
+    Ok(run)
 }
 
 /// The messages of one run of `count` counting messages of one key.
@@ -347,30 +353,26 @@ pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
         limit: count,
         heals: 0,
     };
-    let (events, _ids) = events(&script, &tracker(count)).await?;
-    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
-    let (Some(runs), Some(head)) = (Runs::new(count), queue.pop_front()) else {
-        bail!("the script forms no run");
-    };
-    let Unit::Run(run) = runs.gather(head, &mut queue) else {
-        bail!("the queue formed no run");
-    };
+    let ([queue, ..], _ids) = events(&script, &tracker(count)).await?;
+    let run = one_run(queue, count)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
     Ok(RunMessages::new(&run, IDENTITY, shutdown))
 }
 
-/// Processes one key's queue as a key manager does: the first message alone,
-/// then each unit that `runs` takes from the queue.
+/// Processes one key's queue as a key manager does. The head arrives as
+/// `arrival`, and each later message waits in the queue. A queued head
+/// starts the unit that `runs` takes from the queue.
 async fn drain<T, M>(
     mut queue: VecDeque<Event>,
     runs: Option<Runs>,
+    mut arrival: Arrival,
     handler: &T,
     services: Services<'_, Adapter, M>,
 ) where
     T: RunHandler<Payload = Value> + EventHandler<Payload = Value>,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
-    let mut arrival = Arrival::Free;
+    let alerts = Alerts::default();
     while let Some(head) = queue.pop_front() {
         let unit = match runs {
             Some(runs) if arrival == Arrival::Queued => runs.gather(head, &mut queue),
@@ -389,7 +391,6 @@ async fn drain<T, M>(
                 .await;
             }
             Unit::Run(run) => {
-                let alerts = Alerts::default();
                 Box::pin(process_run(run, handler, services, IDENTITY, &alerts)).await;
             }
         }

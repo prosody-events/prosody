@@ -72,7 +72,7 @@ fn prop_admit_dispatch_soundness() {
     use crate::test_util::GlobalMetrics;
     use std::sync::LazyLock;
     static METRICS: LazyLock<GlobalMetrics> = LazyLock::new(GlobalMetrics::install_global);
-    fn property(poisoned: bool) -> Result<bool> {
+    fn property(poisoned: bool) -> Result<()> {
         TEST_RUNTIME.block_on(async {
             let count = || -> Result<i64> {
                 Ok(METRICS
@@ -87,8 +87,8 @@ fn prop_admit_dispatch_soundness() {
                 count()? - before == i64::from(poisoned),
                 "corrupt marker repair did not increment its counter"
             );
-            Ok(true)
+            Ok(())
         })
     }
-    QuickCheck::new().quickcheck(property as fn(bool) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(bool) -> Result<()>);
 }

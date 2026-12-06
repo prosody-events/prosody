@@ -2,9 +2,9 @@
 //! promote repeats until it succeeds or shutdown stops it.
 
 use super::*;
+use crate::consumer::middleware::tests::test_support::paused;
 use std::sync::atomic::AtomicBool;
 use tokio::join;
-use tokio::runtime::Builder;
 use tokio::time::sleep;
 
 /// The paused time after which mode 3 stops a promote that never heals. It
@@ -81,7 +81,7 @@ async fn check_outcome(
 /// retry delay costs nothing.
 #[test]
 fn prop_boundary_permanent_rejection() {
-    async fn run(mode: u8, value: u8) -> Result<bool> {
+    async fn run(mode: u8, value: u8) -> Result<()> {
         use crate::codec::JsonCodec;
         use crate::state::descriptor::value_state;
         use crate::state::tests::cell_suite::{FailingCellStore, Poison};
@@ -174,14 +174,8 @@ fn prop_boundary_permanent_rejection() {
         ensure!(admit().await == Admission::Fresh);
         check_outcome(&raw, &dedup, &key, id, &names[..count], mode != 0).await?;
         shutdown.send_replace(ShutdownPhase::Cancelling);
-        Ok(true)
+        Ok(())
     }
-    fn property(mode: u8, value: u8) -> Result<bool> {
-        Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()?
-            .block_on(run(mode, value))
-    }
-    QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<bool>);
+    QuickCheck::new()
+        .quickcheck((|mode, value| paused(run(mode, value))) as fn(u8, u8) -> Result<()>);
 }

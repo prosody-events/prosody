@@ -15,8 +15,8 @@ use crate::state::tests::support::admit_collection;
 use crate::state::{CollectionRef, StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::{HashMap, HashSet};
 
 /// One event's outcome in the multi-section equivalence trace.
@@ -254,12 +254,10 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                     .0
                     .into_inner();
             let expected = model.get(cell).cloned();
-            if committed != expected {
-                bail!(
-                    "after event {index}, committed {cell:?} = {committed:?}, expected \
-                     {expected:?}"
-                );
-            }
+            ensure!(
+                committed == expected,
+                "after event {index}, committed {cell:?} = {committed:?}, expected {expected:?}"
+            );
         }
     }
     Ok(())
@@ -270,11 +268,8 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
 /// with distinct per-cell bases so a reversed base pairing diverges.
 #[test]
 fn prop_multi_section_rc_equivalence() {
-    fn prop(trace: MultiTrace) -> TestResult {
-        match TEST_RUNTIME.block_on(run_multi_section(trace)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(trace: MultiTrace) -> Result<()> {
+        TEST_RUNTIME.block_on(run_multi_section(trace))
     }
-    QuickCheck::new().quickcheck(prop as fn(MultiTrace) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(MultiTrace) -> Result<()>);
 }
