@@ -175,8 +175,8 @@ impl Sends {
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
     /// waits for each delivery in flight. When the signal fires, the flush
-    /// completes each delivery that is ready, so `sent` knows its record, and
-    /// stops.
+    /// completes each delivery that is ready, so `sent` knows its record. The
+    /// result of each other delivery is unknown, so it fails `stopped`.
     ///
     /// # Errors
     ///
@@ -207,24 +207,21 @@ impl Sends {
 
         // A fired signal completes `on_cancel` at once, so each later
         // delivery only polls.
-        let mut stopped = false;
         for (delivery, span) in waits {
             let mut delivery = pin!(delivery);
             let result = select! {
                 biased;
                 result = cooperative(delivery.as_mut()) => Some(result),
-                () = signal.on_cancel() => {
-                    stopped = true;
-                    delivery.now_or_never()
-                }
+                () = signal.on_cancel() => delivery.now_or_never(),
             };
-            if let Some(Err(error)) = result {
-                mark_failed(&span, &error);
-                failure = Some(worst(failure, error));
+            match result {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    mark_failed(&span, &error);
+                    failure = Some(worst(failure, error));
+                }
+                None => failure = Some(worst(failure, outbox.stopped())),
             }
-        }
-        if stopped {
-            failure = Some(worst(failure, outbox.stopped()));
         }
         failure.map_or(Ok(()), Err)
     }
