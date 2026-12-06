@@ -84,9 +84,9 @@ fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
 }
 
-/// [`prop_lane_isolation`] through the batch of a language client. Also,
-/// each object that no landed flush covers aborts once, also when its
-/// attempt's future dropped.
+/// [`prop_lane_isolation`] through the batch of a language client. Each
+/// object that no landed flush covers aborts once, also when the future of
+/// its attempt drops.
 #[test]
 fn prop_foreign_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<foreign::Erased> as fn(Case) -> TestResult);

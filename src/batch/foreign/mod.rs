@@ -13,12 +13,13 @@ pub(crate) use definition::ForeignSet;
 pub use definition::{ForeignDefinition, ForeignHandle};
 pub(crate) use definition::{handles, set};
 
-use super::error::BatchConfigurationError;
+use super::error::MissingMethod;
 use super::step::{Scope, release};
 use super::{Batch, Merge, Signal};
 use crate::consumer::event_context::ErasedCategory;
 use crate::error::{ClassifyError, ErrorCategory};
-use futures::future::BoxFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, OptionFuture};
 use std::any::Any;
 use std::error::Error;
 use std::iter::once;
@@ -86,6 +87,14 @@ pub trait ForeignFactory: Send + Sync + 'static {
 pub struct Methods(u8);
 
 /// A client batch object, as a Rust batch.
+///
+/// The abort of an object runs at most once. It never runs after a flush
+/// that covers the object's work returned `Ok`. The make, each access, and
+/// each prepare mark the object as holding work that no such flush covers.
+/// A landed flush and an explicit abort clear the mark. When the last holder
+/// drops a marked object, its abort runs on a detached task, best-effort.
+/// Work that the client adds through a kept reference after a mid-handler
+/// commit gets that abort only when an access follows the commit.
 pub struct ForeignBatch {
     held: Arc<Held>,
     /// The members that merged into this group object. A group holds each
@@ -96,14 +105,8 @@ pub struct ForeignBatch {
     broken: Option<ForeignError>,
 }
 
-/// One client object, and whether its drop owes an abort.
-///
-/// The abort of an object runs at most once, and never after a flush that
-/// covers the object's work returned `Ok`. An object owes its abort while it
-/// can hold work that no such flush covers: from its make, and again from
-/// each access and each prepare. A landed flush and an explicit abort settle
-/// it. When the last holder drops an object that owes its abort, the abort
-/// runs on a detached task, best-effort.
+/// One client object, and whether its drop owes an abort, by the rule of
+/// [`ForeignBatch`].
 struct Held {
     object: Box<dyn Foreign>,
     methods: Methods,
@@ -131,15 +134,14 @@ impl Methods {
 
     /// Checks that an object with these methods can serve a definition that
     /// `lingers` or not.
-    pub(crate) fn check(self, lingers: bool) -> Result<(), BatchConfigurationError> {
-        let missing = if !self.has(Self::FLUSH) {
-            "flush"
+    pub(crate) fn check(self, lingers: bool) -> Result<(), MissingMethod> {
+        if !self.has(Self::FLUSH) {
+            Err(MissingMethod::Flush)
         } else if lingers && !self.has(Self::MERGE) {
-            "merge"
+            Err(MissingMethod::Merge)
         } else {
-            return Ok(());
-        };
-        Err(BatchConfigurationError::Methods { missing })
+            Ok(())
+        }
     }
 }
 
@@ -227,12 +229,7 @@ impl Batch for ForeignBatch {
         let step = self
             .has(Methods::POST_FLUSH)
             .then(|| self.held.object.post_flush());
-        async move {
-            match step {
-                Some(step) => step.await,
-                None => Ok(()),
-            }
-        }
+        OptionFuture::from(step).map(|result| result.unwrap_or(Ok(())))
     }
 
     fn abort(self) -> impl Future<Output = Result<(), ForeignError>> + Send {
@@ -240,17 +237,14 @@ impl Batch for ForeignBatch {
         let task = self
             .has(Methods::ABORT)
             .then(|| spawn(self.held.object.abort()));
-        async move {
-            match task {
-                Some(task) => task.await.unwrap_or_else(|error| {
-                    Err(ForeignError::Method {
-                        category: ErasedCategory::Transient,
-                        source: Box::new(error),
-                    })
-                }),
-                None => Ok(()),
-            }
-        }
+        OptionFuture::from(task).map(|joined| {
+            joined.unwrap_or(Ok(Ok(()))).unwrap_or_else(|error| {
+                Err(ForeignError::Method {
+                    category: ErasedCategory::Transient,
+                    source: Box::new(error),
+                })
+            })
+        })
     }
 }
 
@@ -303,7 +297,7 @@ pub enum ForeignError {
     /// The object lacks a method that its definition needs. It classifies
     /// `Transient`, so the event retries and a fixed deploy can process it.
     #[error(transparent)]
-    Shape(BatchConfigurationError),
+    Shape(MissingMethod),
 }
 
 impl ClassifyError for ForeignError {

@@ -32,7 +32,8 @@ impl Error for BoxEventContextError {}
 /// (boxed by `#[async_trait]`), `should_cancel` is a synchronous `bool`, and
 /// the seven keyed-state vend methods are synchronous fallible `fn`s returning
 /// a boxed erased handle (`Result<Box<dyn Dyn*State>, ErasedStateError>`).
-/// The two batch accessors take the definition's handle and return a guard.
+/// `batch` takes its factory as `&mut dyn FnMut`, and `batch_async` is an
+/// `async fn` boxed by `#[async_trait]`.
 #[async_trait]
 pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The message payload type events on this context carry; mirrors
@@ -84,12 +85,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch`] for a language client.
     /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread.
-    ///
-    /// Each access marks the object as holding work that no flush covers, so
-    /// its drop before a flush runs its abort. Work that the client adds
-    /// through a kept reference after a mid-handler commit gets that abort
-    /// only when an access follows the commit.
+    /// caller's thread. The object ends by the drop rule of [`ForeignBatch`].
     ///
     /// # Errors
     ///
@@ -104,7 +100,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch_async`] for a language
     /// client. The definition's factory opens the object at the first access
-    /// in the attempt.
+    /// in the attempt. The object ends by the drop rule of [`ForeignBatch`].
     ///
     /// # Errors
     ///

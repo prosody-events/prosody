@@ -154,7 +154,7 @@ impl Setup {
                 stall,
             });
         }
-        let places = self.subscription.places();
+        let places = self.places();
         let lane = places >= 2 && !limit.is_zero();
         info!(
             batch = type_name::<B>(),

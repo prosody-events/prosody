@@ -4,7 +4,7 @@
 use super::Context;
 use super::probe::{Make, Open, ProbeError, Trace};
 use super::script::Case;
-use crate::batch::set::sealed::Register;
+use crate::batch::set::Register;
 use crate::batch::{
     BatchConfigurationError, Definition, Holding, Lanes, Layout, Lingers, Now, Opens, Tables,
     batch, batch_async, register,

@@ -6,7 +6,7 @@ use super::probe::{Make, Open, ProbeError, Trace, Work};
 use super::script::Case;
 use super::subject::Subject;
 use crate::batch::foreign::ForeignSet;
-use crate::batch::set::sealed::Register;
+use crate::batch::set::Register;
 use crate::batch::tests::foreign::{Fake, Maker, method};
 use crate::batch::{
     AsyncFactory, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignFactory,
@@ -19,7 +19,9 @@ use std::any::Any;
 use std::sync::Arc;
 
 /// The lane subject through the batch of a language client. Definition 0
-/// makes its objects at once, and definition 1 opens them.
+/// makes its objects at once, and definition 1 opens them. A poisoned object
+/// also fails its merge into a group, because a merge is a step of a client
+/// object.
 pub(super) struct Erased;
 
 impl Subject for Erased {
@@ -71,9 +73,13 @@ impl Subject for Erased {
             _ => DynEventContext::batch_async(holding, &handles[1]).await,
         };
         let guard = guard.map_err(|_| ProbeError)?;
-        let fake = (guard.object() as &dyn Any).downcast_ref::<Fake<Work>>();
-        fake.and_then(|fake| fake.with(|work| work.hold(id, poison)))
-            .ok_or(ProbeError)
+        let fake = (guard.object() as &dyn Any)
+            .downcast_ref::<Fake<Work>>()
+            .ok_or(ProbeError)?;
+        if poison {
+            fake.refuse();
+        }
+        fake.with(|work| work.hold(id, poison)).ok_or(ProbeError)
     }
 }
 

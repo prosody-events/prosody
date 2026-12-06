@@ -16,9 +16,9 @@ use std::future::ready;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// The tables of one subscription's definitions, as a list: `()`, or a table
-/// and the rest of the list. Each step visits only the definitions that the
-/// attempt used, and joins the steps of all objects, so they run
+/// The tables of one subscription's definitions, as a list: `()`, or a
+/// [`Head`] and the rest of the list. Each step visits only the definitions
+/// that the attempt used, and joins the steps of all objects, so they run
 /// concurrently. The list is static, so the joins allocate nothing.
 pub trait Tables: Clone + Send + Sync + 'static {
     /// The locked objects of one attempt: one entry for each definition.
@@ -30,7 +30,7 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// The error of any batch in the list.
     type Error: Error + ClassifyError + Send + Sync + 'static;
 
-    /// The subscription of the list. An empty list has none.
+    /// The subscription of the list. A list with no table has none.
     fn subscription(&self) -> Option<&Arc<Subscription>>;
 
     /// Locks each used slot in `row`. Also returns the batch of a slot that a
@@ -86,8 +86,9 @@ pub trait Tables: Clone + Send + Sync + 'static {
     fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
 }
 
-/// The table at the head of a list. A typed list always has it. The list of
-/// a language client has it only for each definition that the client gave.
+/// The table at the head of a list. A typed list always has its table. The
+/// list of a language client has a table only where the client gave a
+/// definition.
 pub trait Head: Clone + Send + Sync + 'static {
     /// The kind of the definition.
     type Kind: Send + Sync + 'static;

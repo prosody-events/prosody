@@ -8,11 +8,11 @@ use super::{
     Call, Context, Log, Make, OBJECTS, ProbeError, Steps, attempt, commit, context, drain,
 };
 use crate::batch::foreign::ForeignSet;
-use crate::batch::set::Register;
+use crate::batch::set::{MAX_DEFINITIONS, Register};
 use crate::batch::{
     AttemptError, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignError,
-    ForeignFactory, ForeignHandle, HoldError, Holding, Layout, Merge, Methods, OpenError, Signal,
-    foreign_handles, foreign_set, register,
+    ForeignFactory, ForeignHandle, HoldError, Holding, Layout, Merge, Methods, MissingMethod,
+    OpenError, Signal, foreign_handles, foreign_set, register,
 };
 use crate::consumer::event_context::{DynEventContext, ErasedCategory};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -24,8 +24,10 @@ use futures::future::{BoxFuture, pending, ready};
 use parking_lot::Mutex as SyncMutex;
 use quickcheck::{QuickCheck, TestResult};
 use std::any::Any;
+use std::array::from_fn;
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Builder;
@@ -51,10 +53,11 @@ const METHODS: [Methods; 5] = [
 
 /// A client object over a Rust batch. Each method locks the batch, and
 /// `post_flush` and `abort` take it. Those two yield once first, as a call
-/// into another runtime does.
+/// into another runtime does. A merge of an object that refuses fails.
 pub(super) struct Fake<T> {
     batch: Arc<Mutex<Option<T>>>,
     methods: Methods,
+    refuses: AtomicBool,
 }
 
 /// A factory that calls its closure.
@@ -75,7 +78,13 @@ impl<T> Fake<T> {
         Self {
             batch: Arc::new(Mutex::new(Some(batch))),
             methods,
+            refuses: AtomicBool::new(false),
         }
+    }
+
+    /// Makes each later merge of this object fail.
+    pub(super) fn refuse(&self) {
+        self.refuses.store(true, Ordering::Relaxed);
     }
 
     /// Runs `with` on the batch. `None` when a call holds it.
@@ -117,6 +126,7 @@ impl<T: Merge> Foreign for Fake<T> {
     fn merge(&self, other: &dyn Foreign) -> Result<(), ForeignError> {
         let other = (other as &dyn Any)
             .downcast_ref::<Self>()
+            .filter(|other| !other.refuses.load(Ordering::Relaxed))
             .ok_or_else(gone)?;
         let Ok(other) = other.batch.try_lock() else {
             return Err(gone());
@@ -166,7 +176,7 @@ impl Subject for Erased {
         steps: [Steps; OBJECTS],
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError> {
-        let makes = [0, 1, 2].map(|id| Make {
+        let makes: [Make; OBJECTS] = from_fn(|id| Make {
             id,
             steps: steps[id],
             log: log.clone(),
@@ -202,21 +212,20 @@ impl Subject for Erased {
     }
 }
 
-/// A definition passes exactly when each key is `linger`, and its class,
-/// when it has one, has `flush`, and also `merge` when it lingers. The
-/// first unknown key fails it, then a missing `flush`, then a missing
-/// `merge`. A subscription takes at most eight definitions, and gives their
-/// handles in their order.
+/// A definition passes exactly when each key is `linger` and its class, when
+/// it has one, has the methods that it needs. The first unknown key fails
+/// it. Then a class without `flush` fails it. Then a class of a definition
+/// with a linger fails it when the class has no `merge`.
 #[test]
 fn prop_foreign_definitions() {
-    fn property(class: Option<u8>, keys: Vec<u8>, lingers: bool, count: u8) -> TestResult {
+    fn property(class: Option<u8>, keys: Vec<u8>, lingers: bool) -> TestResult {
         let keys: Vec<&str> = keys
             .into_iter()
-            .map(|key| KEYS[usize::from(key) % 4])
+            .map(|key| KEYS[usize::from(key) % KEYS.len()])
             .collect();
-        let class = class.map(|bits| bits % 32);
+        let class = class.map(|bits| bits % (1 << METHODS.len()));
         let methods = class.map(|bits| {
-            (0..5)
+            (0..METHODS.len())
                 .filter(|bit| bits & (1 << bit) != 0)
                 .fold(Methods::default(), |methods, bit| methods | METHODS[bit])
         });
@@ -226,83 +235,85 @@ fn prop_foreign_definitions() {
             })
         } else {
             match class {
-                Some(bits) if bits & 1 == 0 => Err("flush"),
-                Some(bits) if lingers && bits & 2 == 0 => Err("merge"),
+                Some(bits) if bits & 1 == 0 => Err(MissingMethod::Flush),
+                Some(bits) if lingers && bits & 2 == 0 => Err(MissingMethod::Merge),
                 _ => Ok(()),
             }
-            .map_err(|missing| BatchConfigurationError::Methods { missing })
+            .map_err(BatchConfigurationError::Methods)
         };
         let linger = lingers.then_some(Duration::ZERO);
         let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, keys, linger);
-        if made.as_ref().map(drop).map_err(Clone::clone) != expected {
-            return TestResult::error(format!("{:?}, oracle {expected:?}", made.err()));
-        }
-
-        match handed(usize::from(count % 11)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
+        let made = made.map(drop);
+        if made == expected {
+            TestResult::passed()
+        } else {
+            TestResult::error(format!("{made:?}, oracle {expected:?}"))
         }
     }
-    QuickCheck::new().quickcheck(property as fn(Option<u8>, Vec<u8>, bool, u8) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(Option<u8>, Vec<u8>, bool) -> TestResult);
 }
 
-/// An object that lacks `flush` fails its attempt `Transient` with the shape
-/// error, and ends by its abort. The first such object of the definition
-/// logs at error, and each later one at warn.
+/// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
+/// their handles in their order.
+#[test]
+fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
+    (0..=MAX_DEFINITIONS + 1).try_for_each(handed)
+}
+
+/// An object that lacks a method that its definition needs fails its
+/// attempt `Transient` with the shape error, and ends by its abort. One
+/// object lacks `flush`. One object of a definition with a linger lacks
+/// `merge`. The first such object of the definition logs at error, and each
+/// later one at warn.
 #[tokio::test]
 async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
-    let log = Log::default();
-    let make = Make {
-        id: 0,
-        steps: PLAIN,
-        log: log.clone(),
-    };
-    let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None)?;
-    let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
-    let (handles, make) = (&foreign_handles(handles), &make);
-    let attempt = || {
-        attempt(&tables, context(StageVote::Ready), |context| async move {
-            let mut make = || Ok(boxed(Fake::new(make.make(), Methods::ABORT)));
-            DynEventContext::batch(&context, &handles[0], &mut make).map(drop)
-        })
-    };
-    let misshaped = |result: &Result<_, AttemptError<_, _, _>>| {
-        let shape = BatchConfigurationError::Methods { missing: "flush" };
-        matches!(
-            result,
-            Err(error @ AttemptError::Handler(OpenError::Open(ForeignError::Shape(found))))
-                if *found == shape && error.classify_error() == ErrorCategory::Transient
-        )
-    };
+    let shapes = [
+        (None, Methods::ABORT, MissingMethod::Flush),
+        (
+            Some(Duration::ZERO),
+            Methods::FLUSH | Methods::ABORT,
+            MissingMethod::Merge,
+        ),
+    ];
+    for (linger, methods, missing) in shapes {
+        let log = Log::default();
+        let make = Make {
+            id: 0,
+            steps: PLAIN,
+            log: log.clone(),
+        };
+        let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger)?;
+        let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
+        let (handles, make) = (&foreign_handles(handles), &make);
 
-    let (errors, guard) = capture_events(Level::ERROR);
-    for _ in 0..2_u8 {
-        ensure!(
-            misshaped(&attempt().await),
-            "a misshaped object did not fail"
-        );
-        drain(&log).await;
+        for (level, logs) in [(Level::ERROR, 1), (Level::ERROR, 0), (Level::WARN, 1)] {
+            let (events, _guard) = capture_events(level);
+            let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+                let mut make = || Ok(boxed(Fake::new(make.make(), methods)));
+                DynEventContext::batch(&context, &handles[0], &mut make).map(drop)
+            })
+            .await;
+            let misshaped = matches!(
+                &result,
+                Err(error @ AttemptError::Handler(OpenError::Open(ForeignError::Shape(found))))
+                    if *found == missing && error.classify_error() == ErrorCategory::Transient
+            );
+            ensure!(
+                misshaped,
+                "an object without {missing:?} gave {:?}",
+                result.err()
+            );
+            drain(&log).await;
+            let count = events.count("lacks a method");
+            ensure!(
+                count == logs,
+                "{missing:?}: {count} logs at {level}, not {logs}"
+            );
+        }
+
+        let ended = [Call::Made, Call::Abort, Call::Dropped];
+        ensure!(log.calls(0) == ended.repeat(3), "calls {:?}", log.calls(0));
     }
-    ensure!(
-        errors.count("lacks a method") == 1,
-        "two misshaped objects logged {} errors",
-        errors.count("lacks a method")
-    );
-    drop(guard);
-    let (warnings, _guard) = capture_events(Level::WARN);
-    ensure!(
-        misshaped(&attempt().await),
-        "a misshaped object did not fail"
-    );
-    drain(&log).await;
-    ensure!(
-        warnings.count("lacks a method") == 1,
-        "a repeat logged {} warnings",
-        warnings.count("lacks a method")
-    );
-
-    let ended = [Call::Made, Call::Abort, Call::Dropped];
-    ensure!(log.calls(0) == ended.repeat(3), "calls {:?}", log.calls(0));
     Ok(())
 }
 
@@ -324,10 +335,7 @@ async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
         Ok::<_, ProbeError>((context, refused))
     })
     .await;
-    let Ok(kept) = kept else {
-        bail!("the attempt failed");
-    };
-    let (context, inside) = kept.into_parts().0;
+    let (context, inside) = kept?.into_parts().0;
 
     let unregistered = |error: &Option<OpenError<ForeignError>>| {
         matches!(error, Some(OpenError::Hold(HoldError::Unregistered)))
@@ -384,14 +392,15 @@ async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
 }
 
 /// Registers `count` definitions in one subscription. Checks that more than
-/// eight fail, and that each handle opens an object of its own definition.
+/// [`MAX_DEFINITIONS`] fail, and that each handle opens an object of its own
+/// definition.
 fn handed(count: usize) -> Result<()> {
     let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
     let definitions = (0..count)
         .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
         .collect::<Result<_, _>>()?;
     let set = foreign_set(definitions);
-    if count > 8 {
+    if count > MAX_DEFINITIONS {
         let refused =
             matches!(set, Err(BatchConfigurationError::TooMany { count: found }) if found == count);
         ensure!(refused, "{count} definitions passed");

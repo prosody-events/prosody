@@ -30,16 +30,10 @@ pub enum BatchConfigurationError {
         stall: Duration,
     },
 
-    /// A batch object of a language client lacks a method that its
+    /// A batch class or object of a language client lacks a method that its
     /// definition needs.
-    #[error(
-        "a batch object has no {missing} method, which its definition needs. Add the method, or \
-         remove the linger when the method is merge."
-    )]
-    Methods {
-        /// The name of the missing method.
-        missing: &'static str,
-    },
+    #[error(transparent)]
+    Methods(#[from] MissingMethod),
 
     /// A language client gave an option that no batch has.
     #[error("the batch option {key} is not known. The only batch option is linger.")]
@@ -49,11 +43,26 @@ pub enum BatchConfigurationError {
     },
 
     /// A language client gave more definitions than one subscription can hold.
-    #[error("a subscription has {count} batch definitions, and the maximum is {MAX_DEFINITIONS}")]
+    #[error("a subscription has {count} batch definitions. Give it at most {MAX_DEFINITIONS}.")]
     TooMany {
         /// The number of definitions.
         count: usize,
     },
+}
+
+/// A method that a batch class or object of a language client lacks.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum MissingMethod {
+    /// The class or object has no `flush`.
+    #[error("a batch of a language client has no flush method. Add a flush method.")]
+    Flush,
+
+    /// The definition has a linger, and the class or object has no `merge`.
+    #[error(
+        "a batch of a language client has a linger and no merge method. Add a merge method, or \
+         remove the linger."
+    )]
+    Merge,
 }
 
 /// A batch access that Prosody refused. Every variant is `Transient`, so a

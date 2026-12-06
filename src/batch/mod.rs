@@ -103,7 +103,7 @@ pub(crate) use effects::{Enqueue, Outbox, Record};
 use entry::Entry;
 pub use error::{
     ApplyError, AttemptError, BatchConfigurationError, BatchFailure, Cause, HoldError,
-    HoldSendError, Method, OpenError, PhaseFailure,
+    HoldSendError, Method, MissingMethod, OpenError, PhaseFailure,
 };
 pub use foreign::{
     Foreign, ForeignBatch, ForeignDefinition, ForeignError, ForeignFactory, ForeignHandle, Methods,

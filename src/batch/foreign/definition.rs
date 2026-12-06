@@ -85,8 +85,9 @@ impl ForeignDefinition {
 impl ForeignKind {
     /// Wraps an object that the definition made in `scope`. An object that
     /// lacks a method that the definition needs fails `Transient`. It then
-    /// ends by the drop rule of [`ForeignBatch`]. The first such object of
-    /// the definition logs at error, and each later one at warn.
+    /// ends by the drop rule of [`ForeignBatch`]. The first such attempt
+    /// object of the definition logs at error, and each later one at warn.
+    /// The lane logs the error of a group object.
     fn wrap(
         &self,
         made: Result<Box<dyn Foreign>, ForeignError>,
@@ -99,13 +100,15 @@ impl ForeignKind {
         };
         let batch = ForeignBatch::new(made?, scope, members);
         batch.held.methods.check(self.lingers).map_err(|error| {
-            log_at!(
-                self.alert.once(),
-                %error,
-                "A batch object of a language client lacks a method that its definition needs, \
-                 so its event fails and Prosody retries it. Add the method to each object that \
-                 the factory returns."
-            );
+            if scope == Scope::Attempt {
+                log_at!(
+                    self.alert.once(),
+                    %error,
+                    "A batch object of a language client lacks a method that its definition \
+                     needs, so its event fails and Prosody retries it. Add the method to each \
+                     object that the factory returns."
+                );
+            }
             ForeignError::Shape(error)
         })?;
         Ok(batch)

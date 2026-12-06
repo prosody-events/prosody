@@ -96,7 +96,7 @@ type Definitions = (Def, Def, Definition<Opens<Open>>);
 type Def = Definition<Now<Make>>;
 
 /// The tables of a probe subscription.
-type Tables = <Definitions as super::set::sealed::Register>::Tables;
+type Tables = <Definitions as super::set::Register>::Tables;
 
 /// The factory of one probe definition.
 #[derive(Clone)]

@@ -18,7 +18,8 @@ use std::task::Poll;
 use tokio::runtime::Builder;
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
-/// of a language client over a fake client object.
+/// of a language client over a fake client object. It stays apart from the
+/// lane `Subject`, because the two share no method.
 pub(super) trait Subject {
     /// The handles of a probe subscription.
     type Handles;
@@ -265,9 +266,9 @@ fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Typed> as fn(Attempts) -> TestResult);
 }
 
-/// [`prop_batch_lifecycle`] through the batch of a language client. Also,
-/// each object with `abort` whose flush did not land aborts once, also when
-/// its attempt's future dropped.
+/// [`prop_batch_lifecycle`] through the batch of a language client. Each
+/// object with `abort` whose flush did not land aborts once, also when the
+/// future of its attempt drops.
 #[test]
 fn prop_foreign_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Erased> as fn(Attempts) -> TestResult);
