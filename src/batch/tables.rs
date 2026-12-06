@@ -86,6 +86,24 @@ pub trait Tables: Clone + Send + Sync + 'static {
     fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
 }
 
+/// The table at the head of a list. A typed list always has it. The list of
+/// a language client has it only for each definition that the client gave.
+pub trait Head: Clone + Send + Sync + 'static {
+    /// The kind of the definition.
+    type Kind: Send + Sync + 'static;
+
+    /// The batch type.
+    type Batch: Batch;
+
+    /// The table, when the list has it.
+    fn table(&self) -> Option<&Table<Self::Kind, Self::Batch>>;
+
+    /// The table, when the list has it and the attempt `used` it.
+    fn used(&self, used: u8) -> Option<&Table<Self::Kind, Self::Batch>> {
+        self.table().filter(|table| used & (1 << table.bit()) != 0)
+    }
+}
+
 /// Proof that every phase-1 step of a run returned `Ok`. Only `phases` makes
 /// it. An object reports `ready` to its lane only with it.
 pub struct Joined(());
@@ -96,6 +114,24 @@ pub struct Joined(());
 /// object flushes only after every other step of phase 1 succeeded, and
 /// after each prepared lane of the run decided.
 pub struct Ready(());
+
+impl<K: Send + Sync + 'static, B: Batch> Head for Arc<Table<K, B>> {
+    type Batch = B;
+    type Kind = K;
+
+    fn table(&self) -> Option<&Table<K, B>> {
+        Some(self)
+    }
+}
+
+impl<K: Send + Sync + 'static, B: Batch> Head for Option<Arc<Table<K, B>>> {
+    type Batch = B;
+    type Kind = K;
+
+    fn table(&self) -> Option<&Table<K, B>> {
+        self.as_deref()
+    }
+}
 
 impl Tables for () {
     type Error = Infallible;
@@ -152,34 +188,29 @@ impl Tables for () {
     async fn post_flush((): ()) {}
 }
 
-impl<K, B, T> Tables for (Arc<Table<K, B>>, T)
-where
-    K: Send + Sync + 'static,
-    B: Batch,
-    T: Tables,
-{
-    type Error = Cause<B::Error, T::Error>;
-    type Held = (Option<Entry<B>>, T::Held);
-    type Objects = (Option<B>, T::Objects);
+impl<H: Head, T: Tables> Tables for (H, T) {
+    type Error = Cause<<H::Batch as Batch>::Error, T::Error>;
+    type Held = (Option<Entry<H::Batch>>, T::Held);
+    type Objects = (Option<H::Batch>, T::Objects);
 
     fn subscription(&self) -> Option<&Arc<Subscription>> {
-        Some(self.0.subscription())
+        (self.0.table().map(Table::subscription)).or_else(|| self.1.subscription())
     }
 
     fn lock(&self, row: &Row, used: u8) -> (Self::Held, Option<&'static str>) {
         let (tail, lent) = self.1.lock(row, used);
-        if used & (1 << self.0.bit()) == 0 {
+        let Some(table) = self.0.used(used) else {
             return ((None, tail), lent);
-        }
-        match self.0.entry(row) {
+        };
+        match table.entry(row) {
             Ok(entry) => ((entry, tail), lent),
             Err(batch) => ((None, tail), Some(batch)),
         }
     }
 
     fn clear(&self, row: &Row, used: u8) {
-        if used & (1 << self.0.bit()) != 0 {
-            self.0.clear(row);
+        if let Some(table) = self.0.used(used) {
+            table.clear(row);
         }
         self.1.clear(row, used);
     }
@@ -253,8 +284,8 @@ where
     }
 
     async fn post_flush((head, tail): Self::Objects) {
-        let head =
-            head.map(|batch| release::<B, _>("post_flush", Scope::Attempt, batch.post_flush()));
+        let head = head
+            .map(|batch| release::<H::Batch, _>("post_flush", Scope::Attempt, batch.post_flush()));
         join(OptionFuture::from(head), T::post_flush(tail)).await;
     }
 }

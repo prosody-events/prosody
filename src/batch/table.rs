@@ -173,7 +173,7 @@ impl<K, B: Batch> Table<K, B> {
     }
 
     /// Locks the attempt's slot under the gate mutex.
-    fn hold(&self, holds: &Holds<'_>) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
+    pub(super) fn hold(&self, holds: &Holds<'_>) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
         let locked = holds.lock(&self.subscription, self.bit, |row| {
             self.slot(row).try_lock_owned()
         });

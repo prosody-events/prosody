@@ -85,6 +85,7 @@ mod context;
 mod effects;
 mod entry;
 mod error;
+mod foreign;
 mod hold;
 mod lane;
 mod set;
@@ -104,6 +105,10 @@ pub use error::{
     ApplyError, AttemptError, BatchConfigurationError, BatchFailure, Cause, HoldError,
     HoldSendError, Method, OpenError, PhaseFailure,
 };
+pub use foreign::{
+    Foreign, ForeignBatch, ForeignDefinition, ForeignError, ForeignFactory, ForeignHandle, Methods,
+};
+pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
 #[cfg(test)]
 pub(crate) use hold::in_lane;
 pub(crate) use hold::{HoldGate, Holds, RunGate, budget, lane_time, with_gate};
@@ -126,8 +131,8 @@ pub trait Batch: Send + 'static {
 
     /// Returns `true` when the object holds enough work to flush now. In a
     /// shared flush, the lane asks the group object after each merge from the
-    /// second member on, and `true` closes the gathering at once. It is fast, does no I/O, and
-    /// changes nothing. The default is `false`.
+    /// second member on, and `true` closes the gathering at once. It is fast,
+    /// does no I/O, and changes nothing. The default is `false`.
     fn should_flush(&self) -> bool {
         false
     }

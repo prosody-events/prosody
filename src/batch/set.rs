@@ -13,10 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
+/// The most definitions of one subscription, because an attempt marks the
+/// definitions that it used in eight bits.
+pub(super) const MAX_DEFINITIONS: usize = 8;
+
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
 /// or a flat tuple of up to eight definitions. `subscribe_with` builds the
-/// handler from its handles, which come in the same order. A subscription holds at most eight definitions, because an attempt
-/// marks the definitions that it used in eight bits.
+/// handler from its handles, which come in the same order.
 ///
 /// Prosody implements this trait, and no other crate can.
 pub trait DefinitionSet: Register {}
@@ -133,6 +136,11 @@ impl Layout {
 }
 
 impl Setup {
+    /// The member places of the subscription's lanes.
+    pub(super) fn places(&self) -> usize {
+        self.subscription.places()
+    }
+
     /// Whether a definition whose objects share flushes forms a lane. None
     /// forms when the subscription has fewer than two member places, or when
     /// the lane limit is zero, because no flight can then finish in time.

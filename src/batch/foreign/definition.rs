@@ -1,0 +1,234 @@
+//! The definitions and handles of client batches, and the erased definition
+//! set of one subscription.
+
+use super::{Foreign, ForeignBatch, ForeignError, ForeignFactory, Methods};
+use crate::batch::error::BatchConfigurationError;
+use crate::batch::hold::Holds;
+use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single};
+use crate::batch::step::Scope;
+use crate::batch::table::Table;
+use crate::batch::{BatchGuard, Definition, Lingers, OpenError};
+use crate::error::{RetryAlert, log_at};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
+
+/// The erased definitions of one subscription: the client's definitions in
+/// order, then `None`.
+pub(crate) type ForeignSet = (
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+    Option<ForeignDefinition>,
+);
+
+/// A batch definition of a language client: its factory, and its linger.
+/// The erased client's `subscribe_with` takes it by value, so no
+/// subscription can register one definition twice.
+pub struct ForeignDefinition {
+    factory: Box<dyn ForeignFactory>,
+    linger: Option<Duration>,
+}
+
+/// How a client definition makes its objects, and checks each one.
+pub struct ForeignKind {
+    factory: Box<dyn ForeignFactory>,
+    lingers: bool,
+    /// The member places of the subscription: the most members of a group.
+    places: usize,
+    alert: RetryAlert,
+}
+
+/// Proof that a subscription registered a client definition. Only the
+/// erased client's `subscribe_with` makes it.
+#[derive(Clone)]
+pub struct ForeignHandle(Arc<Table<ForeignKind, ForeignBatch>>);
+
+impl ForeignDefinition {
+    /// A definition whose `factory` makes the group objects of its lane and
+    /// the objects of its async accesses. `keys` are the option keys that
+    /// the user gave, and `linger` is the value of the `linger` key.
+    ///
+    /// `class` is the method set of a class factory, and Prosody checks it
+    /// here. A function factory passes `None`, and Prosody checks each object
+    /// that it makes.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchConfigurationError::UnknownOption`] for a key other than
+    /// `linger`, and [`BatchConfigurationError::Methods`] for a class that
+    /// lacks a method that the definition needs.
+    pub fn new<I>(
+        factory: Box<dyn ForeignFactory>,
+        class: Option<Methods>,
+        keys: I,
+        linger: Option<Duration>,
+    ) -> Result<Self, BatchConfigurationError>
+    where
+        I: IntoIterator<Item: AsRef<str>>,
+    {
+        if let Some(key) = keys.into_iter().find(|key| key.as_ref() != "linger") {
+            let key = key.as_ref().to_owned();
+            return Err(BatchConfigurationError::UnknownOption { key });
+        }
+        if let Some(class) = class {
+            class.check(linger.is_some())?;
+        }
+        Ok(Self { factory, linger })
+    }
+}
+
+impl ForeignKind {
+    /// Wraps an object that the definition made in `scope`. An object that
+    /// lacks a method that the definition needs fails `Transient`. It then
+    /// ends by the drop rule of [`ForeignBatch`]. The first such object of
+    /// the definition logs at error, and each later one at warn.
+    fn wrap(
+        &self,
+        made: Result<Box<dyn Foreign>, ForeignError>,
+        scope: Scope,
+    ) -> Result<ForeignBatch, ForeignError> {
+        let members = if scope == Scope::Group {
+            self.places
+        } else {
+            0
+        };
+        let batch = ForeignBatch::new(made?, scope, members);
+        batch.held.methods.check(self.lingers).map_err(|error| {
+            log_at!(
+                self.alert.once(),
+                %error,
+                "A batch object of a language client lacks a method that its definition needs, \
+                 so its event fails and Prosody retries it. Add the method to each object that \
+                 the factory returns."
+            );
+            ForeignError::Shape(error)
+        })?;
+        Ok(batch)
+    }
+}
+
+impl Kind for ForeignKind {
+    type Batch = ForeignBatch;
+    type Handle = ForeignHandle;
+
+    fn handle(table: &Arc<Table<Self, ForeignBatch>>) -> ForeignHandle {
+        ForeignHandle(Arc::clone(table))
+    }
+
+    async fn make(&self) -> Result<ForeignBatch, ForeignError> {
+        self.wrap(self.factory.make().await, Scope::Group)
+    }
+}
+
+impl ForeignHandle {
+    /// The attempt's object. `make` makes it at the first access.
+    pub(crate) fn get<'a>(
+        &self,
+        holds: &Holds<'_>,
+        make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
+    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+        let mut slot = self.0.hold(holds)?;
+        let object = match slot.take() {
+            Some(object) => object,
+            None => (self.0.kind())
+                .wrap(make(), Scope::Attempt)
+                .map_err(OpenError::Open)?,
+        };
+        Ok(guard(slot, object))
+    }
+
+    /// The attempt's object. The definition's factory opens it at the first
+    /// access, outside the gate mutex and under the slot's lock.
+    pub(crate) async fn open<'a>(
+        &self,
+        holds: &Holds<'_>,
+    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+        let kind = self.0.kind();
+        let mut slot = self.0.hold(holds)?;
+        let object = match slot.take() {
+            Some(object) => object,
+            None => {
+                (kind.wrap(kind.factory.make().await, Scope::Attempt)).map_err(OpenError::Open)?
+            }
+        };
+        Ok(guard(slot, object))
+    }
+}
+
+impl Single for Option<ForeignDefinition> {
+    type Handle = Option<ForeignHandle>;
+    type Table = Option<Arc<Table<ForeignKind, ForeignBatch>>>;
+
+    fn register(
+        self,
+        setup: &mut Setup,
+        bit: u8,
+    ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError> {
+        let Some(ForeignDefinition { factory, linger }) = self else {
+            return Ok((None, None));
+        };
+        let kind = ForeignKind {
+            factory,
+            lingers: linger.is_some(),
+            places: setup.places(),
+            alert: RetryAlert::default(),
+        };
+        let (handle, table) = match linger {
+            None => Single::register(Definition(kind), setup, bit)?,
+            Some(linger) => Single::register(Definition(Lingers { kind, linger }), setup, bit)?,
+        };
+        Ok((Some(handle), Some(table)))
+    }
+}
+
+/// The set of a client's `definitions`.
+///
+/// # Errors
+///
+/// [`BatchConfigurationError::TooMany`] for more definitions than an attempt
+/// can mark.
+pub(crate) fn set(
+    definitions: Vec<ForeignDefinition>,
+) -> Result<ForeignSet, BatchConfigurationError> {
+    let count = definitions.len();
+    if count > MAX_DEFINITIONS {
+        return Err(BatchConfigurationError::TooMany { count });
+    }
+    let mut definitions = definitions.into_iter();
+    let mut next = || definitions.next();
+    Ok((
+        next(),
+        next(),
+        next(),
+        next(),
+        next(),
+        next(),
+        next(),
+        next(),
+    ))
+}
+
+/// The handles of a registered [`ForeignSet`], in the order of its
+/// definitions.
+pub(crate) fn handles(handles: <ForeignSet as Register>::Handles) -> Vec<ForeignHandle> {
+    let (h0, h1, h2, h3, h4, h5, h6, h7) = handles;
+    [h0, h1, h2, h3, h4, h5, h6, h7]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The guard of an accessed object. An access can add work that no flush
+/// covers yet, so the object owes its abort again.
+fn guard<'a>(
+    slot: OwnedMutexGuard<Option<ForeignBatch>>,
+    object: ForeignBatch,
+) -> BatchGuard<'a, ForeignBatch> {
+    object.owe();
+    BatchGuard::new(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
+}

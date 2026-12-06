@@ -1,9 +1,10 @@
 //! Tests of batch objects at one key and one attempt: the phases against a
 //! one-attempt model, the lifecycle of each object, the hold gate, the cancel
-//! signal of the phases, the row pool, the held sends and timer calls, and
-//! the producer outbox.
+//! signal of the phases, the row pool, the held sends and timer calls, the
+//! producer outbox, and the batch of a language client.
 
 mod effects;
+mod foreign;
 mod hold;
 mod lanes;
 mod phases;
@@ -14,8 +15,8 @@ mod timers;
 
 use super::{
     AsyncFactory, AsyncHandle, AttemptError, Batch, BatchConfigurationError, Definition, Factory,
-    Flushed, Handle, Holding, Layout, Now, Opens, Outbox, Signal, batch, batch_async, register,
-    run,
+    Flushed, Handle, Holding, Layout, Merge, Now, Opens, Outbox, Signal, batch, batch_async,
+    register, run,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -138,6 +139,15 @@ impl Log {
         self.0.lock().clone()
     }
 
+    /// The number of logged calls of `call`.
+    fn count(&self, call: Call) -> usize {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(_, made)| *made == call)
+            .count()
+    }
+
     fn clear(&self) {
         self.0.lock().clear();
     }
@@ -174,6 +184,12 @@ impl Batch for Probe {
         self.log.push(self.id, Call::Abort);
         ready(Ok(()))
     }
+}
+
+impl Merge for Probe {
+    /// The phase tests form no lane, so no merge runs. A fake client object
+    /// over a probe needs the bound.
+    fn merge(&mut self, _other: &Self) {}
 }
 
 impl Drop for Probe {
@@ -294,6 +310,17 @@ fn vote(g: &mut Gen) -> StageVote {
         StageVote::Abandoned,
     ])
     .unwrap_or(&StageVote::Ready)
+}
+
+/// Runs the detached aborts until each made object dropped. The bound is a
+/// hang guard, and the oracles are the assertions.
+async fn drain(log: &Log) {
+    for _ in 0..64_u8 {
+        if log.count(Call::Made) == log.count(Call::Dropped) {
+            return;
+        }
+        yield_now().await;
+    }
 }
 
 /// Yields once, waits for the signal of a late step, then returns the

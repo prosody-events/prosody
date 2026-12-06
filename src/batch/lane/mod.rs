@@ -74,8 +74,10 @@ pub(crate) struct Lane<B> {
 ///
 /// Each seat has one member, and each field of a seat has one writer: the
 /// member, or the lane. The mutex never crosses an await, and only Prosody's
-/// own tasks take it. Under it, the lane task merges a member's object, which
-/// is sync and does no I/O. It never nests with the mutex of a hold gate.
+/// own tasks take it. Under it, the lane task merges a member's object. A
+/// Rust merge is sync and does no I/O. The merge of a language client's
+/// object waits for the client's runtime, and each user of the lane waits
+/// behind it. The mutex never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.

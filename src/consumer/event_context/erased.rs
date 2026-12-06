@@ -1,6 +1,11 @@
 //! The event context adapter used by language clients.
 
+use crate::batch::{
+    BatchGuard, Foreign, ForeignBatch, ForeignError, ForeignHandle, HoldError, OpenError,
+};
 use crate::state::erased::Erased;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
 
 use super::{
     BoxDequeState, BoxMapState, BoxSetState, BoxValueState, CompactDateTime, ConsumerMessage,
@@ -27,6 +32,7 @@ impl Error for BoxEventContextError {}
 /// (boxed by `#[async_trait]`), `should_cancel` is a synchronous `bool`, and
 /// the seven keyed-state vend methods are synchronous fallible `fn`s returning
 /// a boxed erased handle (`Result<Box<dyn Dyn*State>, ErasedStateError>`).
+/// The two batch accessors take the definition's handle and return a guard.
 #[async_trait]
 pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The message payload type events on this context carry; mirrors
@@ -75,6 +81,38 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// Synchronously check if message cancellation has been requested (includes
     /// partition shutdown).
     fn should_cancel(&self) -> bool;
+
+    /// The erased form of [`EventContext::batch`] for a language client.
+    /// `make` makes the object at the first access in the attempt, on the
+    /// caller's thread.
+    ///
+    /// Each access marks the object as holding work that no flush covers, so
+    /// its drop before a flush runs its abort. Work that the client adds
+    /// through a kept reference after a mid-handler commit gets that abort
+    /// only when an access follows the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Hold`] for the reasons of [`EventContext::batch`],
+    /// and [`OpenError::Open`] when `make` fails or its object lacks a method
+    /// that the definition needs.
+    fn batch(
+        &self,
+        handle: &ForeignHandle,
+        make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
+    ) -> Result<BatchGuard<'_, ForeignBatch>, OpenError<ForeignError>>;
+
+    /// The erased form of [`EventContext::batch_async`] for a language
+    /// client. The definition's factory opens the object at the first access
+    /// in the attempt.
+    ///
+    /// # Errors
+    ///
+    /// See [`batch`](Self::batch).
+    async fn batch_async<'a>(
+        &'a self,
+        handle: &ForeignHandle,
+    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>>;
 
     // Keyed-state vend methods — the FFI seam the bindings wrap. Each mints a
     // boxed erased handle
@@ -220,6 +258,27 @@ where
 
     fn should_cancel(&self) -> bool {
         EventContext::should_cancel(self)
+    }
+
+    fn batch(
+        &self,
+        handle: &ForeignHandle,
+        make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
+    ) -> Result<BatchGuard<'_, ForeignBatch>, OpenError<ForeignError>> {
+        let session = self
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| HoldError::Terminated)?;
+        handle.get(&session.holds(), make)
+    }
+
+    async fn batch_async<'a>(
+        &'a self,
+        handle: &ForeignHandle,
+    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+        let session = self
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| HoldError::Terminated)?;
+        handle.open(&session.holds()).await
     }
 
     fn value_state(&self, name: &str) -> Result<BoxValueState<Self::Payload>, ErasedStateError> {

@@ -6,15 +6,15 @@
 //! with a run of its key alone, and check the trace of every object.
 
 mod examples;
+mod foreign;
 mod mock;
 mod probe;
 mod script;
+mod subject;
 mod time;
 
-use super::super::set::sealed::Register;
 use super::super::{
-    BatchConfigurationError, Definition, Holding, Layout, Lingers, Now, Opens, Tables, batch,
-    batch_async, register, run, shares,
+    BatchConfigurationError, Holding, Layout, Tables, batch, register, run, shares,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -25,11 +25,12 @@ use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::{join, join_all};
-use probe::{Call, Entry, HANDLER, Make, Open, ProbeError, Script, Trace};
+use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Trace};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
 use std::time::Duration;
+use subject::{Subject, Typed};
 use tokio::runtime::Builder;
 use tokio::select;
 use tokio::time::{Instant, sleep, timeout};
@@ -46,16 +47,6 @@ const SLACK: Duration = Duration::from_millis(10);
 /// The hang guard of one case. The bound oracle is the assertion.
 const GUARD: Duration = Duration::from_secs(120);
 
-/// The definitions of the property: one that makes its objects, and one that
-/// opens them.
-type Definitions = (
-    Definition<Lingers<Now<Make>>>,
-    Definition<Lingers<Opens<Open>>>,
-);
-
-/// The handles of the definitions.
-type Handles = <Definitions as Register>::Handles;
-
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
@@ -71,9 +62,9 @@ struct Ended {
 }
 
 /// The parts of one case that each attempt borrows.
-struct Harness<'a, T> {
-    tables: &'a T,
-    handles: &'a Handles,
+struct Harness<'a, S: Subject> {
+    tables: &'a S::Tables,
+    handles: &'a S::Handles,
     layout: Layout,
     trace: &'a Trace,
 }
@@ -90,33 +81,43 @@ struct Harness<'a, T> {
 /// a lane never reaches a group. A clean run shares at least one flush.
 #[test]
 fn prop_lane_isolation() {
-    fn property(case: Case) -> TestResult {
-        let runtime = match Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => return TestResult::error(error.to_string()),
-        };
-        let trace = Trace::default();
-        let traced = trace.clone();
-        let checked = runtime.block_on(async move {
-            match timeout(GUARD, run_case(&case, &traced)).await {
-                Ok(checked) => checked,
-                Err(_) => Err(eyre!("the case hung")),
-            }
-        });
-        match checked {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}\n{:#?}", trace.entries())),
+    QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
+}
+
+/// [`prop_lane_isolation`] through the batch of a language client. Also,
+/// each object that no landed flush covers aborts once, also when its
+/// attempt's future dropped.
+#[test]
+fn prop_foreign_lane_isolation() {
+    QuickCheck::new().quickcheck(isolation::<foreign::Erased> as fn(Case) -> TestResult);
+}
+
+/// The isolation of one case of subject `S`.
+fn isolation<S: Subject>(case: Case) -> TestResult {
+    let runtime = match Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return TestResult::error(error.to_string()),
+    };
+    let trace = Trace::default();
+    let traced = trace.clone();
+    let checked = runtime.block_on(async move {
+        match timeout(GUARD, run_case::<S>(&case, &traced)).await {
+            Ok(checked) => checked,
+            Err(_) => Err(eyre!("the case hung")),
         }
+    });
+    match checked {
+        Ok(()) => TestResult::passed(),
+        Err(error) => TestResult::error(format!("{error:#}\n{:#?}", trace.entries())),
     }
-    QuickCheck::new().quickcheck(property as fn(Case) -> TestResult);
 }
 
 /// Runs every key of `case`, closes the lanes, and checks every oracle.
-async fn run_case(case: &Case, trace: &Trace) -> Result<()> {
+async fn run_case<S: Subject>(case: &Case, trace: &Trace) -> Result<()> {
     let layout = Layout {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
         timeout: TIMEOUT,
@@ -124,17 +125,8 @@ async fn run_case(case: &Case, trace: &Trace) -> Result<()> {
         places: case.places,
         mock: false,
     };
-    let make = |def| Make {
-        def,
-        script: case.defs[def],
-        trace: trace.clone(),
-    };
-    let definitions = (
-        batch(make(0)).linger(case.defs[0].linger),
-        batch_async(Open(make(1))).linger(case.defs[1].linger),
-    );
-    let (handles, tables, lanes) = register(definitions, layout)?;
-    let harness = Harness {
+    let (handles, tables, lanes) = S::register(case, trace, layout)?;
+    let harness = Harness::<S> {
         tables: &tables,
         handles: &handles,
         layout,
@@ -175,7 +167,7 @@ async fn run_case(case: &Case, trace: &Trace) -> Result<()> {
     sleep(GUARD / 4).await;
 
     check_attempts(case, &ended, layout)?;
-    check_objects(case, &ended, trace)?;
+    check_objects::<S>(case, &ended, trace)?;
     let violations = trace.violations();
     ensure!(violations.is_empty(), "{violations:?}");
     let subscription = Tables::subscription(&tables);
@@ -186,7 +178,7 @@ async fn run_case(case: &Case, trace: &Trace) -> Result<()> {
     Ok(())
 }
 
-impl<T: Tables> Harness<'_, T> {
+impl<S: Subject> Harness<'_, S> {
     /// Runs the attempts of one key in order. `first` is the id of its first
     /// attempt.
     async fn run_key(&self, key: &Key, first: usize, partition: &Context) -> Vec<Ended> {
@@ -225,20 +217,13 @@ impl<T: Tables> Harness<'_, T> {
         attempt: &Attempt,
         context: &Context,
     ) -> (Option<bool>, bool) {
-        let (a, b) = self.handles;
+        let objects = self.handles;
         let join = shares(attempt.demand(), attempt.route == Route::Response);
         let handler = |holding: Holding<Context, ()>| {
             HANDLER.scope((), async move {
                 sleep(attempt.work).await;
-                if attempt.uses[0] {
-                    holding
-                        .batch(a)
-                        .map_err(|_| ProbeError)?
-                        .hold(id, attempt.poison[0]);
-                }
-                if attempt.uses[1] {
-                    let mut object = holding.batch_async(b).await.map_err(|_| ProbeError)?;
-                    object.hold(id, attempt.poison[1]);
+                for def in (0..2).filter(|&def| attempt.uses[def]) {
+                    S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
                 }
                 if attempt.fails {
                     Err(ProbeError)
@@ -258,7 +243,7 @@ impl<T: Tables> Harness<'_, T> {
             };
             match run_with_timeout(TIMEOUT, context.clone(), work, "message").await {
                 Ok(flushed) => {
-                    T::post_flush(flushed.into_parts().1).await;
+                    S::Tables::post_flush(flushed.into_parts().1).await;
                     true
                 }
                 Err(_) => false,
@@ -295,8 +280,8 @@ fn check_attempts(case: &Case, ended: &[Ended], layout: Layout) -> Result<()> {
     Ok(())
 }
 
-/// Checks the trace of every object.
-fn check_objects(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
+/// Checks the trace of every object of subject `S`.
+fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
     let entries = trace.entries();
     let objects = entries.iter().map(|entry| entry.object).max().unwrap_or(0);
     let calls = |object: usize| entries.iter().filter(move |entry| entry.object == object);
@@ -326,6 +311,10 @@ fn check_objects(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
         ensure!(
             !(covered && count(Call::Abort) > 0),
             "object {object} aborted after it landed"
+        );
+        ensure!(
+            !S::DROP_ABORTS || covered || count(Call::Abort) == 1,
+            "object {object} did not land and did not abort"
         );
         if calls(object).any(group) {
             ensure!(

@@ -1,6 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
+use super::set::MAX_DEFINITIONS;
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
 use std::error::Error;
@@ -8,8 +9,8 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
 use thiserror::Error;
 
-/// A batch definition that `subscribe_with` refused.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+/// A batch definition that Prosody refused.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum BatchConfigurationError {
     /// The linger is above the lane limit.
     #[error(
@@ -27,6 +28,31 @@ pub enum BatchConfigurationError {
         timeout: Duration,
         /// The stall threshold.
         stall: Duration,
+    },
+
+    /// A batch object of a language client lacks a method that its
+    /// definition needs.
+    #[error(
+        "a batch object has no {missing} method, which its definition needs. Add the method, or \
+         remove the linger when the method is merge."
+    )]
+    Methods {
+        /// The name of the missing method.
+        missing: &'static str,
+    },
+
+    /// A language client gave an option that no batch has.
+    #[error("the batch option {key} is not known. The only batch option is linger.")]
+    UnknownOption {
+        /// The option key.
+        key: String,
+    },
+
+    /// A language client gave more definitions than one subscription can hold.
+    #[error("a subscription has {count} batch definitions, and the maximum is {MAX_DEFINITIONS}")]
+    TooMany {
+        /// The number of definitions.
+        count: usize,
     },
 }
 
