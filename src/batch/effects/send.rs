@@ -205,19 +205,17 @@ impl Sends {
             }
         }
 
+        // A fired signal completes `on_cancel` at once, so each later
+        // delivery only polls.
         let mut stopped = false;
         for (delivery, span) in waits {
             let mut delivery = pin!(delivery);
-            let result = if stopped {
-                delivery.now_or_never()
-            } else {
-                select! {
-                    biased;
-                    result = cooperative(delivery.as_mut()) => Some(result),
-                    () = signal.on_cancel() => {
-                        stopped = true;
-                        delivery.now_or_never()
-                    }
+            let result = select! {
+                biased;
+                result = cooperative(delivery.as_mut()) => Some(result),
+                () = signal.on_cancel() => {
+                    stopped = true;
+                    delivery.now_or_never()
                 }
             };
             if let Some(Err(error)) = result {
@@ -291,12 +289,8 @@ async fn enqueue<'a, P, O: Outbox<P>>(
 
 /// The more severe of two failures. The earlier one wins a tie.
 fn worst<E: ClassifyError>(failure: Option<E>, error: E) -> E {
-    match failure {
-        Some(failure)
-            if failure.classify_error().severity() >= error.classify_error().severity() =>
-        {
-            failure
-        }
-        _ => error,
-    }
+    let severity = |error: &E| error.classify_error().severity();
+    failure
+        .filter(|failure| severity(failure) >= severity(&error))
+        .unwrap_or(error)
 }

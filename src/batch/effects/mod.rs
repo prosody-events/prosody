@@ -17,12 +17,6 @@ use crate::timers::datetime::CompactDateTime;
 use futures::future::{OptionFuture, join};
 use std::mem::take;
 
-/// The batch name of the held sends.
-const SENDS: &str = "prosody::send";
-
-/// The batch name of the held timers.
-const TIMERS: &str = "prosody::timer";
-
 /// The held work of one attempt.
 ///
 /// A mid-handler commit moves the work since the last commit out as one
@@ -93,10 +87,11 @@ impl Owed {
         O: Outbox<C::Payload>,
     {
         let Self { sends, timers } = self;
-        let sends = (!sends.is_empty()).then(|| effect(SENDS, signal, sends.flush(outbox, signal)));
+        let sends = (!sends.is_empty())
+            .then(|| effect("prosody::send", signal, sends.flush(outbox, signal)));
         let timers = timers
             .as_ref()
-            .map(|timers| effect(TIMERS, signal, context.apply_timers(timers)));
+            .map(|timers| effect("prosody::timer", signal, context.apply_timers(timers)));
         let (sends, timers) = join(OptionFuture::from(sends), OptionFuture::from(timers)).await;
         sends
             .flatten()
