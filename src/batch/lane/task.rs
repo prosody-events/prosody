@@ -22,9 +22,11 @@ use tokio::time::{Instant, sleep_until};
 use tracing::error;
 
 /// What the lane task does next.
-enum Next {
+enum Next<'a, B: Batch> {
     /// Waits for a join, a leave, or the deadline.
     Wait(Option<Instant>),
+    /// Merges the object of the next member into the group.
+    Merge(Merging<'a, B>),
     /// Makes the group object. The clock fires at the deadline.
     Make(Instant),
     /// Flies the group. The clock fires at the deadline.
@@ -37,18 +39,27 @@ enum Next {
 /// member.
 struct Closing<'a, B: Batch>(&'a Lane<B>);
 
+/// The object of the member at `index`, out of its seat while the lane task
+/// merges it outside the seat mutex. The member waits until the object is
+/// back. The drop puts the object back, also when the merge panics.
+struct Merging<'a, B: Batch> {
+    lane: &'a Lane<B>,
+    index: usize,
+    object: Option<B>,
+}
+
 impl<B: Merge> Lane<B> {
     /// Decides the next step of the gathering, under the seat mutex. Takes
-    /// out the members that left, merges the members that joined, and moves
-    /// a due gathering into `flight`. Also returns a stale group object, for
-    /// a detached abort.
+    /// out the members that left, gives out the next member that joined for
+    /// a merge, and moves a due gathering into `flight`. Also returns a stale
+    /// group object, for a detached abort.
     fn next(
         &self,
         group: &mut Option<B>,
         flight: &mut Vec<usize>,
         links: &mut Vec<SpanContext>,
         ended: &mut Vec<B>,
-    ) -> (Next, Option<B>) {
+    ) -> (Next<'_, B>, Option<B>) {
         let closing = self.close.is_cancelled();
         let mut guard = self.seats.lock();
         let seats = &mut *guard;
@@ -77,17 +88,18 @@ impl<B: Merge> Lane<B> {
         let Some(earliest) = seats.earliest() else {
             return (Next::Wait(None), stale);
         };
-        let mut full = false;
-        if let Some(group) = group.as_mut() {
-            while let Some(&index) = seats.gathering.get(seats.merged)
-                && !full
-            {
-                if let Some(other) = &seats.seats[index].object {
-                    group.merge(other);
-                }
-                seats.merged += 1;
-                full = seats.merged >= 2 && group.should_flush();
-            }
+        let full = seats.merged >= 2 && group.as_ref().is_some_and(B::should_flush);
+        if group.is_some()
+            && !full
+            && let Some(&index) = seats.gathering.get(seats.merged)
+        {
+            let object = seats.seats[index].object.take();
+            let merging = Merging {
+                lane: self,
+                index,
+                object,
+            };
+            return (Next::Merge(merging), stale);
         }
 
         let lingered = earliest + self.linger;
@@ -122,6 +134,19 @@ impl<B: Merge> Lane<B> {
         seats.answer(&self.wakes, Gathered::Alone, &self.subscription, ended);
         drop(seats);
         self.failed("open", keys, error);
+    }
+}
+
+impl<B: Batch> Drop for Merging<'_, B> {
+    /// Puts the object back, and counts it as merged. A member that left
+    /// the front of the gathering meanwhile made the group stale, so the
+    /// count is right whenever the group stays.
+    fn drop(&mut self) {
+        let mut seats = self.lane.seats.lock();
+        seats.seats[self.index].object = self.object.take();
+        seats.merged += 1;
+        drop(seats);
+        self.lane.wakes[self.index].notify_one();
     }
 }
 
@@ -213,6 +238,11 @@ where
             tokio::spawn(abort(stale, Scope::Group));
         }
         match next {
+            Next::Merge(merging) => {
+                if let (Some(group), Some(other)) = (&mut group, &merging.object) {
+                    group.merge(other);
+                }
+            }
             Next::Exit => return None,
             Next::Fly(deadline) => return group.map(|group| (group, deadline)),
             Next::Wait(until) => select! {

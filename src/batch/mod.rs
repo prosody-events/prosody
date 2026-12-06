@@ -106,7 +106,7 @@ pub use error::{
     HoldSendError, Method, MissingMethod, OpenError, PhaseFailure,
 };
 pub use foreign::{
-    Foreign, ForeignBatch, ForeignDefinition, ForeignError, ForeignFactory, ForeignHandle, Methods,
+    Foreign, ForeignDefinition, ForeignError, ForeignFactory, ForeignGuard, ForeignHandle, Methods,
 };
 pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
 #[cfg(test)]

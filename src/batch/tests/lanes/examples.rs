@@ -1,19 +1,37 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
+use super::GUARD;
 use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace};
 use crate::batch::tests::commit;
-use crate::batch::{Layout, Tables, batch, batch_async, register, run};
+use crate::batch::{Batch, Layout, Merge, Signal, Tables, batch, batch_async, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, bail, ensure};
-use futures::future::join3;
+use futures::future::{join3, ready};
+use parking_lot::Mutex;
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use tokio::select;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
 /// The linger of each definition.
 const LINGER: Duration = Duration::from_millis(100);
+
+/// A batch whose second merge into a group waits until each member left.
+struct Slow(Arc<Merges>);
+
+/// The merges of [`Slow`] objects, and whether the second one waited in
+/// vain.
+struct Merges {
+    count: AtomicUsize,
+    second: Notify,
+    left: Mutex<Receiver<()>>,
+    blocked: AtomicBool,
+}
 
 /// A member that leaves a gathering whose factory fails ends its object with
 /// `abort` and frees its place, and the members that stay run alone.
@@ -94,6 +112,64 @@ async fn left_member(fails: Step) -> Result<()> {
     Ok(())
 }
 
+/// The lane task merges outside the seat mutex. So a member can leave while
+/// a merge waits for it, and the merge then ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_blocks_no_member() -> Result<()> {
+    let (leave, left) = channel();
+    let merges = Arc::new(Merges {
+        count: AtomicUsize::new(0),
+        second: Notify::new(),
+        left: Mutex::new(left),
+        blocked: AtomicBool::new(false),
+    });
+    let made = Arc::clone(&merges);
+    let layout = Layout {
+        places: 128,
+        ..Layout::alone(2)
+    };
+    let (handle, tables, lanes) = register(
+        batch(move || Slow(Arc::clone(&made))).linger(LINGER),
+        layout,
+    )?;
+    let handle = &handle;
+    let attempt = || {
+        let context = MockEventContext::<Value>::new();
+        Box::pin(run(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            context,
+            move |holding| async move {
+                drop(holding.batch(handle).map_err(|_| ProbeError)?);
+                Ok::<_, ProbeError>(())
+            },
+        ))
+    };
+    let (mut first, mut second) = (attempt(), attempt());
+    let merging = timeout(GUARD, async {
+        select! {
+            _ = &mut first => false,
+            _ = &mut second => false,
+            () = merges.second.notified() => true,
+        }
+    });
+    ensure!(
+        merging.await == Ok(true),
+        "the group never merged both members"
+    );
+
+    drop((first, second));
+    leave.send(())?;
+    lanes.close().await;
+    ensure!(
+        !merges.blocked.load(Ordering::Relaxed),
+        "a member waited for the seat mutex while a merge held it"
+    );
+    Ok(())
+}
+
 /// A mid-handler commit never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
@@ -133,6 +209,25 @@ async fn commit_never_joins_a_lane() -> Result<()> {
     let waited = *flushed.output();
     ensure!(waited.is_zero(), "the commit waited {waited:?}");
     Ok(())
+}
+
+impl Batch for Slow {
+    type Error = ProbeError;
+
+    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
+        ready(Ok(()))
+    }
+}
+
+impl Merge for Slow {
+    fn merge(&mut self, _other: &Self) {
+        let merges = &self.0;
+        if merges.count.fetch_add(1, Ordering::Relaxed) == 1 {
+            merges.second.notify_one();
+            let left = merges.left.lock().recv_timeout(GUARD);
+            merges.blocked.store(left.is_err(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// The script of a definition without a prepare that fails at `fails`.

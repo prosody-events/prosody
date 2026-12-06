@@ -1,7 +1,7 @@
 //! The definitions and handles of client batches, and the erased definition
 //! set of one subscription.
 
-use super::{Foreign, ForeignBatch, ForeignError, ForeignFactory, Methods};
+use super::{Foreign, ForeignBatch, ForeignError, ForeignFactory, ForeignGuard, Methods};
 use crate::batch::error::BatchConfigurationError;
 use crate::batch::hold::Holds;
 use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single};
@@ -11,6 +11,7 @@ use crate::batch::{BatchGuard, Definition, Lingers, OpenError};
 use crate::error::{RetryAlert, log_at};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::sync::OwnedMutexGuard;
 
 /// The erased definitions of one subscription: the client's definitions in
@@ -41,6 +42,9 @@ pub struct ForeignKind {
     /// The member places of the subscription: the most members of a group.
     places: usize,
     alert: RetryAlert,
+    /// The runtime that registered the definition. It runs the abort of
+    /// each object, so registration runs on the runtime, as a lane does.
+    runtime: Handle,
 }
 
 /// Proof that a subscription registered a client definition. Only the
@@ -98,7 +102,7 @@ impl ForeignKind {
         } else {
             0
         };
-        let batch = ForeignBatch::new(made?, scope, members);
+        let batch = ForeignBatch::new(made?, scope, members, self.runtime.clone());
         batch.held.methods.check(self.lingers).map_err(|error| {
             if scope == Scope::Attempt {
                 log_at!(
@@ -134,7 +138,7 @@ impl ForeignHandle {
         &self,
         holds: &Holds<'_>,
         make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
-    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>> {
         let mut slot = self.0.hold(holds)?;
         let object = match slot.take() {
             Some(object) => object,
@@ -146,20 +150,24 @@ impl ForeignHandle {
     }
 
     /// The attempt's object. The definition's factory opens it at the first
-    /// access, outside the gate mutex and under the slot's lock.
+    /// access, outside the gate mutex and outside the slot's lock. So
+    /// concurrent first accesses can each open an object. The first one in
+    /// the slot wins, and each other one drops.
     pub(crate) async fn open<'a>(
         &self,
         holds: &Holds<'_>,
-    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>> {
         let kind = self.0.kind();
-        let mut slot = self.0.hold(holds)?;
-        let object = match slot.take() {
-            Some(object) => object,
-            None => {
-                (kind.wrap(kind.factory.make().await, Scope::Attempt)).map_err(OpenError::Open)?
+        let mut made = None;
+        loop {
+            let mut slot = self.0.hold(holds)?;
+            if let Some(object) = slot.take().or_else(|| made.take()) {
+                return Ok(guard(slot, object));
             }
-        };
-        Ok(guard(slot, object))
+            drop(slot);
+            let opened = kind.wrap(kind.factory.make().await, Scope::Attempt);
+            made = Some(opened.map_err(OpenError::Open)?);
+        }
     }
 }
 
@@ -180,6 +188,7 @@ impl Single for Option<ForeignDefinition> {
             lingers: linger.is_some(),
             places: setup.places(),
             alert: RetryAlert::default(),
+            runtime: Handle::current(),
         };
         let (handle, table) = match linger {
             None => Single::register(Definition(kind), setup, bit)?,
@@ -231,7 +240,9 @@ pub(crate) fn handles(handles: <ForeignSet as Register>::Handles) -> Vec<Foreign
 fn guard<'a>(
     slot: OwnedMutexGuard<Option<ForeignBatch>>,
     object: ForeignBatch,
-) -> BatchGuard<'a, ForeignBatch> {
+) -> ForeignGuard<'a> {
     object.owe();
-    BatchGuard::new(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
+    ForeignGuard(BatchGuard::new(OwnedMutexGuard::map(slot, |slot| {
+        slot.insert(object)
+    })))
 }

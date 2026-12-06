@@ -281,6 +281,8 @@ fn equivalence<S: Subject>(script: Script) -> TestResult {
         Err(error) => return TestResult::error(error.to_string()),
     };
     let log = Log::default();
+    // A client definition takes its runtime when it registers.
+    let _entered = runtime.enter();
     let (handles, tables) = match S::subscribe(script.steps, &log) {
         Ok(subscribed) => subscribed,
         Err(error) => return TestResult::error(error.to_string()),
@@ -329,6 +331,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
     let Some(steps) = attempts.0.first().map(|(script, _)| script.steps) else {
         return TestResult::discard();
     };
+    let _entered = runtime.enter();
     let (handles, tables) = match S::subscribe(steps, &log) {
         Ok(subscribed) => subscribed,
         Err(error) => return TestResult::error(error.to_string()),

@@ -108,6 +108,9 @@ impl<B: Batch> Seated<B> {
         let seats = &mut *guard;
         let answer = seats.seats[*seat].answer;
         if answer == Answer::None {
+            // An object out of its seat is in a merge. The lane task wakes
+            // the member when the object is back.
+            seats.seats[*seat].object.as_ref()?;
             let gathered = seats.gathering.iter().position(|index| index == seat);
             let leave = cancelled || (seats.flying && Instant::now() >= deadline);
             match gathered {

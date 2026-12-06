@@ -20,14 +20,15 @@ use crate::state::session::StageVote;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
-use futures::future::{BoxFuture, pending, ready};
+use futures::future::{BoxFuture, join, pending, ready};
 use parking_lot::Mutex as SyncMutex;
 use quickcheck::{QuickCheck, TestResult};
 use std::any::Any;
 use std::array::from_fn;
 use std::error::Error;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::scope;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Builder;
@@ -314,6 +315,83 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
         let ended = [Call::Made, Call::Abort, Call::Dropped];
         ensure!(log.calls(0) == ended.repeat(3), "calls {:?}", log.calls(0));
     }
+    Ok(())
+}
+
+/// A misshaped object that drops on a thread outside the runtime, as on the
+/// thread of a language client, still ends by its abort.
+#[tokio::test]
+async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
+    let log = Log::default();
+    let make = Make {
+        id: 0,
+        steps: PLAIN,
+        log: log.clone(),
+    };
+    let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None)?;
+    let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
+    let (handles, make) = (&foreign_handles(handles), &make);
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+        let mut misshaped = || Ok(boxed(Fake::new(make.make(), Methods::ABORT)));
+        let access = || DynEventContext::batch(&context, &handles[0], &mut misshaped).map(drop);
+        let accessed = scope(|scope| scope.spawn(access).join());
+        accessed.unwrap_or(Err(OpenError::Hold(HoldError::Terminated)))
+    })
+    .await;
+    ensure!(result.is_err(), "a misshaped object served its attempt");
+
+    drain(&log).await;
+    let ended = [Call::Made, Call::Abort, Call::Dropped];
+    ensure!(log.calls(0) == ended, "calls {:?}", log.calls(0));
+    Ok(())
+}
+
+/// Two concurrent first opens in one attempt each make an object and both
+/// get the first one in the slot. The other one ends by its abort, and the
+/// attempt flushes only the first one.
+#[tokio::test]
+async fn concurrent_opens_share_one_object() -> Result<()> {
+    let log = Log::default();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let factory = Maker({
+        let log = log.clone();
+        move || {
+            let make = Make {
+                id: opened.fetch_add(1, Ordering::Relaxed),
+                steps: PLAIN,
+                log: log.clone(),
+            };
+            async move {
+                yield_now().await;
+                Ok(boxed(Fake::new(
+                    make.make(),
+                    Methods::FLUSH | Methods::ABORT,
+                )))
+            }
+            .boxed()
+        }
+    });
+    let definition = ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None)?;
+    let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
+    let handles = &foreign_handles(handles);
+    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+        let open = || async {
+            DynEventContext::batch_async(&context, &handles[0])
+                .await
+                .map(drop)
+        };
+        let (first, second) = join(open(), open()).await;
+        first.and(second)
+    })
+    .await
+    .map(drop);
+    ensure!(result.is_ok(), "an open failed: {:?}", result.err());
+
+    drain(&log).await;
+    let flushed = [Call::Made, Call::Flush, Call::Dropped];
+    let lost = [Call::Made, Call::Abort, Call::Dropped];
+    ensure!(log.calls(0) == flushed, "the winner: {:?}", log.calls(0));
+    ensure!(log.calls(1) == lost, "the loser: {:?}", log.calls(1));
     Ok(())
 }
 

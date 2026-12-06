@@ -1,8 +1,6 @@
 //! The event context adapter used by language clients.
 
-use crate::batch::{
-    BatchGuard, Foreign, ForeignBatch, ForeignError, ForeignHandle, HoldError, OpenError,
-};
+use crate::batch::{Foreign, ForeignError, ForeignGuard, ForeignHandle, HoldError, OpenError};
 use crate::state::erased::Erased;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -85,7 +83,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch`] for a language client.
     /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread. The object ends by the drop rule of [`ForeignBatch`].
+    /// caller's thread. The object ends by the rule of [`Foreign::abort`].
     ///
     /// # Errors
     ///
@@ -96,11 +94,13 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
         &self,
         handle: &ForeignHandle,
         make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
-    ) -> Result<BatchGuard<'_, ForeignBatch>, OpenError<ForeignError>>;
+    ) -> Result<ForeignGuard<'_>, OpenError<ForeignError>>;
 
     /// The erased form of [`EventContext::batch_async`] for a language
     /// client. The definition's factory opens the object at the first access
-    /// in the attempt. The object ends by the drop rule of [`ForeignBatch`].
+    /// in the attempt. Concurrent first accesses can each open an object.
+    /// Each access then gets the same object, and each other object ends by
+    /// the rule of [`Foreign::abort`].
     ///
     /// # Errors
     ///
@@ -108,7 +108,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     async fn batch_async<'a>(
         &'a self,
         handle: &ForeignHandle,
-    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>>;
+    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>>;
 
     // Keyed-state vend methods — the FFI seam the bindings wrap. Each mints a
     // boxed erased handle
@@ -260,7 +260,7 @@ where
         &self,
         handle: &ForeignHandle,
         make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
-    ) -> Result<BatchGuard<'_, ForeignBatch>, OpenError<ForeignError>> {
+    ) -> Result<ForeignGuard<'_>, OpenError<ForeignError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| HoldError::Terminated)?;
@@ -270,7 +270,7 @@ where
     async fn batch_async<'a>(
         &'a self,
         handle: &ForeignHandle,
-    ) -> Result<BatchGuard<'a, ForeignBatch>, OpenError<ForeignError>> {
+    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| HoldError::Terminated)?;

@@ -74,10 +74,9 @@ pub(crate) struct Lane<B> {
 ///
 /// Each seat has one member, and each field of a seat has one writer: the
 /// member, or the lane. The mutex never crosses an await, and only Prosody's
-/// own tasks take it. Under it, the lane task merges a member's object. A
-/// Rust merge is sync and does no I/O. The merge of a language client's
-/// object waits for the client's runtime, and each user of the lane waits
-/// behind it. The mutex never nests with the mutex of a hold gate.
+/// own tasks take it. The lane task merges a member's object outside it,
+/// because the merge of a language client's object waits for the client's
+/// runtime. The mutex never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.
@@ -100,9 +99,10 @@ struct Seating<B> {
 ///
 /// The object stays in the seat from the join until the lane answers the
 /// member's vote, or until the member takes it back. The lane takes the
-/// object only when its member left. A seat is free when neither its member
-/// nor the lane holds it. Each site that clears `held` or `named` calls
-/// [`Seating::release`], which decides how the object ends.
+/// object when its member left, and for the length of a merge, while the
+/// member waits. A seat is free when neither its member nor the lane holds
+/// it. Each site that clears `held` or `named` calls [`Seating::release`],
+/// which decides how the object ends.
 ///
 /// The `lane` module is the trust boundary of a seat: its child modules use
 /// the fields under the one mutex. Each writer of `answer` takes a typed

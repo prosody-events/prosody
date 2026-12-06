@@ -15,7 +15,7 @@ pub(crate) use definition::{handles, set};
 
 use super::error::MissingMethod;
 use super::step::{Scope, release};
-use super::{Batch, Merge, Signal};
+use super::{Batch, BatchGuard, Merge, Signal};
 use crate::consumer::event_context::ErasedCategory;
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::FutureExt;
@@ -23,13 +23,11 @@ use futures::future::{BoxFuture, OptionFuture};
 use std::any::Any;
 use std::error::Error;
 use std::iter::once;
-use std::ops::BitOr;
+use std::ops::{BitOr, Deref};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tokio::spawn;
-use tracing::warn;
 
 /// One batch object of a language client. The object stays in its own
 /// runtime, and Rust holds only a reference to it.
@@ -53,9 +51,9 @@ pub trait Foreign: Any + Send + Sync {
     fn should_flush(&self) -> bool;
 
     /// Adds the work of `other`, an object of the same definition. Upcast
-    /// `other` to `&dyn Any` to downcast it. A lane calls it on a Tokio
-    /// worker while it holds the lane lock, and each user of the lane waits
-    /// for it. So keep it short.
+    /// `other` to `&dyn Any` to downcast it. Renew the kept `should_flush`
+    /// answer before the merge returns, because the lane asks for it next.
+    /// The lane task waits for the merge on a Tokio worker, so keep it short.
     ///
     /// # Errors
     ///
@@ -65,16 +63,26 @@ pub trait Foreign: Any + Send + Sync {
     /// Runs after the source commits.
     fn post_flush(&self) -> BoxFuture<'static, Result<(), ForeignError>>;
 
-    /// Releases the work of a failed attempt. The future keeps its own
-    /// reference to the object. Prosody runs it on its own task, so the
+    /// Releases the work that no landed flush covers. The future keeps its
+    /// own reference to the object. Prosody runs it on its own task, so the
     /// call runs to its end.
+    ///
+    /// Prosody calls it at most once for each object, and never after a
+    /// flush that covers the object's work returned `Ok`. A failed attempt
+    /// calls it. The make, each access, and each prepare mark the object as
+    /// holding work that no such flush covers. A landed flush and an abort
+    /// clear the mark. When the last holder drops a marked object, Prosody
+    /// calls its abort on a detached task, best-effort. Work that the client
+    /// adds through a kept reference after a mid-handler commit gets that
+    /// abort only when an access follows the commit.
     fn abort(&self) -> BoxFuture<'static, Result<(), ForeignError>>;
 }
 
 /// The factory of a client batch definition.
 pub trait ForeignFactory: Send + Sync + 'static {
     /// Makes one object: the group object of a lane, or the object of an
-    /// async access.
+    /// async access. Prosody can drop this future before it returns. The
+    /// binding then ends the object that the client factory still returns.
     fn make(&self) -> BoxFuture<'static, Result<Box<dyn Foreign>, ForeignError>>;
 }
 
@@ -86,15 +94,15 @@ pub trait ForeignFactory: Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Methods(u8);
 
-/// A client batch object, as a Rust batch.
-///
-/// The abort of an object runs at most once. It never runs after a flush
-/// that covers the object's work returned `Ok`. The make, each access, and
-/// each prepare mark the object as holding work that no such flush covers.
-/// A landed flush and an explicit abort clear the mark. When the last holder
-/// drops a marked object, its abort runs on a detached task, best-effort.
-/// Work that the client adds through a kept reference after a mid-handler
-/// commit gets that abort only when an access follows the commit.
+/// Access to the client object of one attempt. It dereferences to the
+/// object, which a binding downcasts to its own type. Drop it at once: an
+/// access of the same definition fails `Busy` while it lives, and a guard
+/// that is alive when the handler returns fails the attempt.
+#[derive(Debug)]
+pub struct ForeignGuard<'a>(BatchGuard<'a, ForeignBatch>);
+
+/// A client batch object, as a Rust batch. It calls the client's `abort` by
+/// the rule of [`Foreign::abort`]. Only the lane merges it.
 pub struct ForeignBatch {
     held: Arc<Held>,
     /// The members that merged into this group object. A group holds each
@@ -106,12 +114,14 @@ pub struct ForeignBatch {
 }
 
 /// One client object, and whether its drop owes an abort, by the rule of
-/// [`ForeignBatch`].
+/// [`Foreign::abort`]. The drop spawns the abort on `runtime`, so it also
+/// runs when the object drops on a thread of the client.
 struct Held {
     object: Box<dyn Foreign>,
     methods: Methods,
     scope: Scope,
     owes: AtomicBool,
+    runtime: Handle,
 }
 
 impl Methods {
@@ -154,8 +164,9 @@ impl BitOr for Methods {
 }
 
 impl ForeignBatch {
-    /// Wraps `object` in `scope`. A group object has room for `members`.
-    fn new(object: Box<dyn Foreign>, scope: Scope, members: usize) -> Self {
+    /// Wraps `object` in `scope`, with its aborts on `runtime`. A group
+    /// object has room for `members`.
+    fn new(object: Box<dyn Foreign>, scope: Scope, members: usize, runtime: Handle) -> Self {
         let methods = object.methods();
         Self {
             held: Arc::new(Held {
@@ -163,17 +174,11 @@ impl ForeignBatch {
                 methods,
                 scope,
                 owes: AtomicBool::new(true),
+                runtime,
             }),
             merged: Vec::with_capacity(members),
             broken: None,
         }
-    }
-
-    /// The client object. A binding downcasts it to its own type to give the
-    /// object to the handler.
-    #[must_use]
-    pub fn object(&self) -> &dyn Foreign {
-        &*self.held.object
     }
 
     /// Whether the client object has `method`.
@@ -236,7 +241,7 @@ impl Batch for ForeignBatch {
         self.held.settle();
         let task = self
             .has(Methods::ABORT)
-            .then(|| spawn(self.held.object.abort()));
+            .then(|| self.held.runtime.spawn(self.held.object.abort()));
         OptionFuture::from(task).map(|joined| {
             joined.unwrap_or(Ok(Ok(()))).unwrap_or_else(|error| {
                 Err(ForeignError::Method {
@@ -262,20 +267,20 @@ impl Merge for ForeignBatch {
     }
 }
 
+impl Deref for ForeignGuard<'_> {
+    type Target = dyn Foreign;
+
+    fn deref(&self) -> &dyn Foreign {
+        &*self.0.held.object
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
-        if !self.methods.has(Methods::ABORT) || !*self.owes.get_mut() {
-            return;
-        }
-        if let Ok(runtime) = Handle::try_current() {
+        if self.methods.has(Methods::ABORT) && *self.owes.get_mut() {
             let abort = self.object.abort();
-            runtime.spawn(release::<ForeignBatch, _>("abort", self.scope, abort));
-        } else {
-            warn!(
-                "A batch object of a language client dropped outside the Tokio runtime, so \
-                 Prosody cannot run its abort. Do not keep a batch guard after the handler \
-                 returns."
-            );
+            self.runtime
+                .spawn(release::<ForeignBatch, _>("abort", self.scope, abort));
         }
     }
 }

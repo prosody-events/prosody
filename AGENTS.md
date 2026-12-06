@@ -490,7 +490,7 @@ A definition whose batch implements `Merge` can linger. Its objects from differe
 One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
 A member starts phase 2 only after each of its prepared lanes decided. A queued event, failure demand, a response request, and a mid-handler commit never join a lane.
 The time that an attempt waits on a lane does not count against its handler timeout, its phase floor, or its telemetry interval. Lanes close after the consumer stops.
-Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. It, the erased context, and the erased client are the only homes of `dyn` for batches.
+Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. A binding reaches only the client object, through `ForeignGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
 Core checks the methods of each client object. An object that lacks one fails its attempt `Transient`, and the first such object of a definition logs at error.
 A client object that drops while it holds work that no landed flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
 Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.

@@ -73,7 +73,7 @@ impl Subject for Erased {
             _ => DynEventContext::batch_async(holding, &handles[1]).await,
         };
         let guard = guard.map_err(|_| ProbeError)?;
-        let fake = (guard.object() as &dyn Any)
+        let fake = (&*guard as &dyn Any)
             .downcast_ref::<Fake<Work>>()
             .ok_or(ProbeError)?;
         if poison {
