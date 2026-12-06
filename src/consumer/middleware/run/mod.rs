@@ -230,14 +230,6 @@ impl<O, E> Ran<O, E> {
         Self::Split(cause, Vec::new())
     }
 
-    /// The count of calls of a run that ended, and its cut.
-    pub(crate) fn ended(&self) -> Option<(usize, Option<Cut>)> {
-        match self {
-            Self::Ended { rest, cut, .. } => Some((rest.len() + 1, *cut)),
-            Self::Split(..) | Self::Abandoned(_) => None,
-        }
-    }
-
     /// Maps each call's result into an outer layer's shape.
     pub(crate) fn map<O2, E2>(self, ok: impl Fn(O) -> O2, err: impl Fn(E) -> E2) -> Ran<O2, E2> {
         let calls = |calls: Vec<Result<O, E>>| {

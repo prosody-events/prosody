@@ -22,7 +22,7 @@ pub(crate) trait Gather<M>: Copy {
 }
 
 /// One message for each attempt. It contains no run code.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Singles;
 
 /// Up to `limit` queued messages of one key for each attempt.
@@ -65,8 +65,6 @@ pub(crate) struct Run<T> {
 }
 
 /// The messages of a run after a cut: one message, or a run.
-#[derive(Educe)]
-#[educe(Debug(bound(T: Debug + Keyed<Key: Debug>)))]
 pub(crate) enum Rest<T> {
     /// One message, processed alone.
     One(T),
@@ -115,9 +113,7 @@ impl<M: Member> Gather<M> for Runs {
         let mut messages = Vec::with_capacity(self.limit.min(queue.len() + 2));
         messages.extend([head, second]);
         while messages.len() < self.limit
-            && messages
-                .last()
-                .is_some_and(|last| !M::requests_result(last))
+            && !messages.last().is_some_and(M::requests_result)
             && let Some(message) = next::<M>(queue, &messages[0])
         {
             messages.push(message);
@@ -180,18 +176,13 @@ impl<T: Keyed<Key: Debug>> Debug for Run<T> {
 /// Takes the queue front when it is a message with the exact key of `head`.
 /// Any other entry stays at the front.
 fn next<M: Member>(queue: &mut VecDeque<M>, head: &M::Message) -> Option<M::Message> {
-    let front = queue.pop_front()?;
-    match front.into_message() {
-        Ok(message) if message.key() == head.key() => Some(message),
-        Ok(message) => {
-            queue.push_front(message.into());
-            None
-        }
-        Err(entry) => {
-            queue.push_front(entry);
-            None
-        }
-    }
+    let entry = match queue.pop_front()?.into_message() {
+        Ok(message) if message.key() == head.key() => return Some(message),
+        Ok(message) => message.into(),
+        Err(entry) => entry,
+    };
+    queue.push_front(entry);
+    None
 }
 
 mod event;

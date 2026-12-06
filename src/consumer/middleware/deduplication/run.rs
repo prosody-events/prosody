@@ -124,8 +124,7 @@ where
         let ran = rest.len() + 1;
         match self.inner.end(call_context.clone(), run, ran, first).await {
             Ok(first) => Ran::Ended { first, rest, cut }.map(Some, DeduplicationError::Inner),
-            Err(error) => {
-                let ended = Err(error);
+            ended @ Err(_) => {
                 let stop = if abandons(&ended) {
                     Stop::Abandon
                 } else {
@@ -195,18 +194,11 @@ fn step<T: RunCall>(
     result: Result<T::Output, T::Error>,
     gate: RunGate<'_>,
 ) -> Step<T::Output, T::Error> {
-    let stop = if abandons(&result) {
-        Stop::Abandon
-    } else if gate.run_refused() {
-        Stop::Split(SplitCause::Commit)
-    } else {
-        match result {
-            Ok(output) if T::settlement(Ok(&output)) == Settlement::Final => {
-                return Step::Next(output);
-            }
-            Ok(output) => return Step::Stop(Stop::Split(SplitCause::Output), Ok(output)),
-            Err(error) => return Step::Stop(Stop::Split(SplitCause::Call), Err(error)),
-        }
-    };
-    Step::Stop(stop, result)
+    match result {
+        result if abandons(&result) => Step::Stop(Stop::Abandon, result),
+        result if gate.run_refused() => Step::Stop(Stop::Split(SplitCause::Commit), result),
+        Ok(output) if T::settlement(Ok(&output)) == Settlement::Final => Step::Next(output),
+        Ok(output) => Step::Stop(Stop::Split(SplitCause::Output), Ok(output)),
+        Err(error) => Step::Stop(Stop::Split(SplitCause::Call), Err(error)),
+    }
 }

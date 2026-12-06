@@ -20,6 +20,7 @@ use tracing::{Instrument, debug, debug_span, warn};
 use super::ShutdownPhase;
 use super::dispatch::{Services, guarded_dispatch, process_event};
 use super::keyed::{Arrival, Rest, Run};
+use crate::EventIdentity;
 use crate::consumer::event_context::{PartitionEventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DedupIdentity;
@@ -36,7 +37,6 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::timers::store::TriggerStore;
-use crate::{EventIdentity, Key};
 
 /// The length of each run, by how the run ended.
 static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
@@ -84,8 +84,6 @@ pub(crate) async fn process_run<T, S, M, P>(
     let replays = loop {
         match run_once(run, handler, services, identity, alerts).await {
             None => return,
-            // A drain drops the rest of the work, as the key manager drops its
-            // queue.
             Some(_) if draining() => return,
             Some(Next::Rest(Rest::Run(rest))) => run = rest,
             Some(Next::Rest(Rest::One(message))) => {
@@ -125,27 +123,15 @@ async fn replay<T, S, M, P>(
     .await;
 }
 
-/// Admits `key` before its next dispatch.
-async fn admit<S, M>(key: &Key, services: Services<'_, S, M>) -> Admission
-where
-    S: TriggerStore,
-    M: PartitionStateManager,
-{
-    let Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    } = services;
-    state_manager
-        .admit(key.clone(), timer_manager, shutdown_rx)
-        .await
-}
-
 /// Processes one run attempt, and returns what the dispatch does next.
 async fn run_once<T, S, M, P>(
     run: Run<UncommittedMessage<P>>,
     handler: &T,
-    services: Services<'_, S, M>,
+    Services {
+        shutdown_rx,
+        timer_manager,
+        state_manager,
+    }: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
     alerts: &Alerts,
 ) -> Option<Next<P>>
@@ -155,11 +141,6 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    } = services;
     let calls = RunMessages::new(&run, identity, shutdown_rx.clone());
     let key = calls.key();
     if repeats(calls.ids()) {
@@ -167,7 +148,8 @@ where
                the run have the same ID");
         return Some(Next::Replay(run.into_messages()));
     }
-    if admit(key, services).await == Admission::Abandoned {
+    let admission = state_manager.admit(key.clone(), timer_manager, shutdown_rx);
+    if admission.await == Admission::Abandoned {
         for message in run.into_messages() {
             message.abort().await;
         }
@@ -204,12 +186,14 @@ where
         }
         // A run that ended settles one source for each call. The messages
         // after the calls start a new attempt.
-        let (guards, rest) = match ran.ended() {
-            Some((count, cut)) => {
-                let (guards, rest) = run.cut(count);
-                (guards, rest.map(|rest| (cut, rest)))
+        let (guards, rest) = match &ran {
+            Ran::Ended {
+                rest: later, cut, ..
+            } => {
+                let (guards, after) = run.cut(later.len() + 1);
+                (guards, after.map(|after| (*cut, after)))
             }
-            None => (run.into_messages(), None),
+            Ran::Split(..) | Ran::Abandoned(_) => (run.into_messages(), None),
         };
         let settled = guards.len();
         let outcome = settle_run(handler, context, calls.ids(), guards, ran).await;
