@@ -22,7 +22,6 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, OptionFuture};
 use std::any::Any;
 use std::error::Error;
-use std::iter::once;
 use std::ops::{BitOr, Deref};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,9 +204,8 @@ impl Batch for ForeignBatch {
 
     async fn flush(&mut self, signal: Signal<'_>) -> Result<(), ForeignError> {
         self.held.object.flush(signal).await?;
-        for held in once(&self.held).chain(&self.merged) {
-            held.settle();
-        }
+        self.held.settle();
+        self.merged.iter().for_each(|held| held.settle());
         Ok(())
     }
 
@@ -259,12 +257,11 @@ impl Merge for ForeignBatch {
     /// Merges `other` through the client. A lane forms only for a definition
     /// with a linger, and every object of such a definition has `merge`.
     fn merge(&mut self, other: &Self) {
-        if self.broken.is_some() {
-            return;
-        }
-        match self.held.object.merge(&*other.held.object) {
-            Ok(()) => self.merged.push(Arc::clone(&other.held)),
-            Err(error) => self.broken = Some(error),
+        if self.broken.is_none() {
+            match self.held.object.merge(&*other.held.object) {
+                Ok(()) => self.merged.push(Arc::clone(&other.held)),
+                Err(error) => self.broken = Some(error),
+            }
         }
     }
 }
