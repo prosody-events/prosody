@@ -19,19 +19,10 @@
 //!    handler invocation as observed at this layer
 //! 3. Pass original result through unchanged
 //!
-//! Note: the `Succeeded`/`Failed` events recorded here reflect the outcome of
-//! the wrapped `on_message` / `on_timer` invocation as it returns to this
-//! layer. They are work-level signals only; they do NOT indicate whether the
-//! framework will treat the dispatch as final (commit) or non-final (retry of
-//! the same logical event). The framework's `FallibleHandler` invariant
-//! guarantees that for every `on_message`/`on_timer` call that runs and
-//! returns, exactly one of `after_commit` or `after_abort` will subsequently
-//! fire on the same handler instance — `after_commit` marking the dispatch as
-//! final, `after_abort` marking it as non-final with a retry to come.
-//! `TelemetryHandler` forwards both apply hooks verbatim to the inner handler
-//! and does not currently emit dedicated events distinguishing the two. The
-//! inner is invoked at most once per call; per-invocation invariant trivially
-//! upheld.
+//! The `Succeeded` and `Failed` events show the result of the wrapped call as
+//! it returns to this layer. They do not show whether the dispatch is final.
+//! The handler forwards both apply hooks to the inner handler unchanged, and
+//! records no event for them.
 //!
 //! # Telemetry Events
 //!
@@ -65,9 +56,10 @@ use crate::error::ClassifyError;
 use crate::telemetry::event::TimerEventType;
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
-use crate::{Partition, Topic};
+use crate::{Key, Offset, Partition, Topic};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Middleware that records telemetry events during message processing.
 #[derive(Clone, Debug)]
@@ -161,26 +153,48 @@ where
         self.sender
             .message_dispatched(key.clone(), offset, demand_type, self.source.clone());
         let result = H::call(&self.handler, context, message, demand_type).await;
-        match &result {
-            Ok(_) => {
-                self.sender
-                    .handler_succeeded(key.clone(), demand_type, lane());
-                self.sender
-                    .message_succeeded(key, offset, demand_type, self.source.clone());
-            }
-            Err(error) => {
-                self.sender.handler_failed(key.clone(), demand_type, lane());
-                self.sender.message_failed(
-                    key,
-                    offset,
-                    demand_type,
-                    self.source.clone(),
-                    error.classify_error(),
-                    format!("{error:?}").into_boxed_str(),
-                );
-            }
-        }
+        self.handler_ended(key.clone(), demand_type, lane(), &result);
+        self.message_ended(key, offset, demand_type, &result);
         result
+    }
+
+    /// Reports how a handler call ended. `lane` is its wait on batch lanes.
+    fn handler_ended(
+        &self,
+        key: Key,
+        demand_type: DemandType,
+        lane: Duration,
+        result: &Result<T::Output, T::Error>,
+    ) {
+        if result.is_ok() {
+            self.sender.handler_succeeded(key, demand_type, lane);
+        } else {
+            self.sender.handler_failed(key, demand_type, lane);
+        }
+    }
+
+    /// Reports how the message at `offset` ended.
+    fn message_ended(
+        &self,
+        key: Key,
+        offset: Offset,
+        demand_type: DemandType,
+        result: &Result<T::Output, T::Error>,
+    ) {
+        let source = self.source.clone();
+        match result {
+            Ok(_) => self
+                .sender
+                .message_succeeded(key, offset, demand_type, source),
+            Err(error) => self.sender.message_failed(
+                key,
+                offset,
+                demand_type,
+                source,
+                error.classify_error(),
+                format!("{error:?}").into_boxed_str(),
+            ),
+        }
     }
 }
 
@@ -209,10 +223,7 @@ where
             self.source.clone(),
         );
         let result = self.handler.call(context, message).await;
-        match &result {
-            Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
-            Err(_) => self.sender.handler_failed(key, demand_type, lane()),
-        }
+        self.handler_ended(key, demand_type, lane(), &result);
         result
     }
 
@@ -232,26 +243,14 @@ where
         self.sender.handler_invoked(key.clone(), demand_type);
         let result = self.handler.end(context, run, ran, first).await;
         for message in &run.messages()[..ran] {
-            let (key, offset) = (message.key().clone(), message.offset());
-            match &result {
-                Ok(_) => {
-                    self.sender
-                        .message_succeeded(key, offset, demand_type, self.source.clone());
-                }
-                Err(error) => self.sender.message_failed(
-                    key,
-                    offset,
-                    demand_type,
-                    self.source.clone(),
-                    error.classify_error(),
-                    format!("{error:?}").into_boxed_str(),
-                ),
-            }
+            self.message_ended(
+                message.key().clone(),
+                message.offset(),
+                demand_type,
+                &result,
+            );
         }
-        match &result {
-            Ok(_) => self.sender.handler_succeeded(key, demand_type, lane()),
-            Err(_) => self.sender.handler_failed(key, demand_type, lane()),
-        }
+        self.handler_ended(key, demand_type, lane(), &result);
         result
     }
 
@@ -340,48 +339,31 @@ where
         let result = self.handler.on_timer(context, trigger, demand_type).await;
 
         // Record success or failure
+        self.handler_ended(key.clone(), demand_type, lane(), &result);
         match &result {
-            Ok(_) => {
-                self.sender
-                    .handler_succeeded(key.clone(), demand_type, lane());
-                self.sender.timer_succeeded(
-                    key,
-                    scheduled_time,
-                    timer_type,
+            Ok(_) => self.sender.timer_succeeded(
+                key,
+                scheduled_time,
+                timer_type,
+                demand_type,
+                self.source.clone(),
+            ),
+            Err(e) => self.sender.emit_timer(
+                TimerEventType::Failed {
                     demand_type,
-                    self.source.clone(),
-                );
-            }
-            Err(e) => {
-                self.sender.handler_failed(key.clone(), demand_type, lane());
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type,
-                        error_category: e.classify_error(),
-                        exception: format!("{e:?}").into_boxed_str(),
-                    },
-                    key,
-                    scheduled_time,
-                    timer_type,
-                    self.source.clone(),
-                );
-            }
+                    error_category: e.classify_error(),
+                    exception: format!("{e:?}").into_boxed_str(),
+                },
+                key,
+                scheduled_time,
+                timer_type,
+                self.source.clone(),
+            ),
         }
 
         result
     }
 
-    /// Pass-through forwarder for the framework's terminal apply hook.
-    ///
-    /// `TelemetryHandler` is a pure pass-through middleware
-    /// (`Output = T::Output`, `Error = T::Error`) and therefore cannot change
-    /// the dispatch's final outcome. The framework calls this hook to mark
-    /// the dispatch as FINAL: no retry of the same logical event will follow
-    /// through this consumer. Per the `FallibleHandler` invariant, exactly
-    /// one of `after_commit` or `after_abort` fires for each `on_message` /
-    /// `on_timer` call that runs and returns; this layer simply forwards the
-    /// hook verbatim so the inner handler observes the framework-level
-    /// commit/abort decision unchanged.
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
@@ -389,17 +371,6 @@ where
         self.handler.after_commit(context, result).await;
     }
 
-    /// Pass-through forwarder for the framework's non-terminal apply hook.
-    ///
-    /// `TelemetryHandler` is a pure pass-through middleware
-    /// (`Output = T::Output`, `Error = T::Error`) and therefore cannot change
-    /// the dispatch's final outcome. The framework calls this hook to mark
-    /// the dispatch as NOT final: a retry of the same logical event is coming
-    /// through this consumer. Per the `FallibleHandler` invariant, exactly
-    /// one of `after_commit` or `after_abort` fires for each `on_message` /
-    /// `on_timer` call that runs and returns; this layer simply forwards the
-    /// hook verbatim so the inner handler observes the framework-level
-    /// commit/abort decision unchanged.
     async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,

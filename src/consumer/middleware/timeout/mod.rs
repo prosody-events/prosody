@@ -18,16 +18,6 @@
 //! 3. Reset the cancellation flag on the way out so a retry of the same logical
 //!    event starts with a clean context.
 //!
-//! # Apply-hook invariant
-//!
-//! Because this middleware never short-circuits the inner handler with a
-//! synthetic result and never swallows its return, the framework's
-//! exactly-one apply-hook contract is preserved by simple delegation: every
-//! `on_message` / `on_timer` invocation that runs to completion produces an
-//! inner outcome that is forwarded to exactly one of `after_commit` or
-//! `after_abort` on this handler. The inner is invoked at most once per call;
-//! per-invocation invariant trivially upheld.
-//!
 //! # Configuration
 //!
 //! - `timeout`: Fixed timeout duration (default: 80% of stall threshold)
@@ -254,13 +244,6 @@ where
         .await
     }
 
-    /// Forward the final-dispatch apply hook to the inner handler verbatim.
-    ///
-    /// `TimeoutHandler` is a pure pass-through: it never short-circuits the
-    /// inner handler with a synthetic result. The inner handler is always
-    /// given a chance to return (even after cancellation), so `result` here
-    /// reflects the inner's actual return value and `after_commit` fires on
-    /// the inner exactly when it would have absent this middleware.
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = T::Payload>,
@@ -268,13 +251,6 @@ where
         self.handler.after_commit(context, result).await;
     }
 
-    /// Forward the non-final-dispatch apply hook to the inner handler verbatim.
-    ///
-    /// `TimeoutHandler` is a pure pass-through: it never short-circuits the
-    /// inner handler with a synthetic result. The inner handler is always
-    /// given a chance to return (even after cancellation), so `result` here
-    /// reflects the inner's actual return value and `after_abort` fires on
-    /// the inner exactly when it would have absent this middleware.
     async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = T::Payload>,

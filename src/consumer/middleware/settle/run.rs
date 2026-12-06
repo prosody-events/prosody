@@ -25,8 +25,8 @@ use tokio::task::coop::cooperative;
 use tracing::error;
 
 use super::{
-    MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, abandon_all, abandon_closed,
-    fire_apply_hooks,
+    MarkerWrite, RECORD_REQUIRED, SettlementHandler, abandon_all, abandon_closed, fire_apply_hooks,
+    settle_lifecycle,
 };
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
@@ -87,7 +87,7 @@ where
 
     // Every live context carries a lifecycle, so only an invalidated context
     // has none. It has no state to settle.
-    let Ok(lifecycle) = context.settle_lifecycle() else {
+    let Ok(lifecycle) = settle_lifecycle(&context) else {
         for guard in guards {
             guard.commit().await;
         }
@@ -176,7 +176,7 @@ where
     C: EventContext<Payload = T::Payload>,
     G: Uncommitted + Send,
 {
-    if let Ok(lifecycle) = context.settle_lifecycle() {
+    if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_gate().await;
         let stage = lifecycle.take_stage(&permit).unwrap_or(StageResult::Clean);
         if !stage

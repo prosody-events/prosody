@@ -240,31 +240,22 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         proof: MarkerWrite,
     ) -> impl Future<Output = Result<(), StateAccessError>> + Send + use<'_, Self>;
 
-    /// Discards just this event's buffered dirty cells — the isolation step
-    /// of the attempt-boundary [`Self::reset`] transition (which then bumps
-    /// the epoch under the same gate hold), and the failure-path backstop
-    /// that [`EventStateScope`](crate::state::manager::EventStateScope)'s
-    /// `Drop` runs on every exit path (error, abandon, panic unwind).
-    ///
-    /// The dirty workspace is partition-lifetime (manager-owned, shared by
-    /// every session clone), so it must be cleared explicitly per event.
-    /// The reload identity override is deliberately **not** cleared here
-    /// (never cleared at all — see [`MarkerIdentity::set_reload_marker`]).
-    /// On the success path [`Self::seal`] has already drained the buffer,
-    /// so the scope-drop clear is a no-op there. Promote and restore read
-    /// only data that the stage result owns, never the dirty buffer.
+    /// Discards this event's dirty cells. The dirty store lives as long as
+    /// the partition, so each event must clear its own cells. [`Self::reset`]
+    /// calls it before the epoch bump, and the `Drop` of
+    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it on
+    /// every exit. A successful [`Self::seal`] drained the buffer already.
+    /// Promote and restore never read the dirty buffer. The reload marker
+    /// stays.
     fn discard_dirty(&self);
 
-    /// Flips this session terminated, synchronously and idempotently — the
-    /// teardown half of the session's `is_terminated`.
-    /// The [`EventStateScope`](crate::state::manager::EventStateScope)'s
-    /// `Drop` calls it on every dispatch exit (including a future dropped
-    /// mid-flight, where no gated teardown runs), and the panic-unwind
-    /// catch calls it under the held closed gate. After it, every op on any
-    /// clone of this session errors — reads/inits `Terminated`, and a
-    /// current-pin mutation past the closed gate `SessionClosed` (the gate
-    /// closes first in the catch). Writes no epoch: a genuinely-leaked
-    /// stale clone stays fenced by its old pin regardless.
+    /// Marks this session terminated. It is sync and idempotent. The `Drop`
+    /// of [`EventStateScope`](crate::state::manager::EventStateScope) calls it
+    /// on every dispatch exit, also when a future drops mid-flight. The panic
+    /// unwind calls it under the held closed gate. After it, every op on any
+    /// clone fails: a read fails `Terminated`, and a mutation past the closed
+    /// gate fails `SessionClosed`. It writes no epoch, so a leaked stale clone
+    /// stays fenced by its old pin.
     fn terminate(&self);
 
     /// The attempt-boundary transition. Under **one** gate hold it reopens
@@ -290,35 +281,27 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn repin(&self, proof: RepinProof) -> Self;
 }
 
-/// The message commit-marker identity surface — the sole home of
-/// `set_reload_marker`/`message_marker` (they are deliberately **not** on
-/// [`StateLifecycle`], so the settlement surface carries no marker
-/// vocabulary). Exactly three audiences reach it, each through the narrow
-/// [`MarkerHandle`](super::MarkerHandle) rather than a raw session: the
-/// message-defer reload path *sets* the override, and the dedup filter and
-/// the settle boundary *read* it.
+/// The message dedup id of a session. It is not on [`StateLifecycle`], so
+/// the settlement interface has no marker methods. Three users reach it
+/// through [`MarkerHandle`](super::MarkerHandle), never through a raw
+/// session: the message-defer reload sets the override, and the dedup
+/// filter and the settle boundary read it.
 pub trait MarkerIdentity {
-    /// Sets the deferred-reload identity override: the dedup id of the
-    /// message the current dispatch loaded from the defer queue, set at
-    /// exactly one site — the message-defer reload path, immediately
-    /// after the load succeeds and before the inner dispatch.
+    /// Sets the reload override: the dedup id of the message that the
+    /// current dispatch loaded from the defer queue. Only the message-defer
+    /// reload calls it, after the load and before the inner dispatch.
     ///
-    /// **Last-wins and never cleared.** Last-wins is load-bearing: a
-    /// retry re-dispatch of the same defer timer after an ambiguous
-    /// durable queue advance loads the *next* queued message — a
-    /// different id — and the override must re-point at it (a set-once
-    /// cell would dispatch message B under message A's identity). Never
-    /// cleared is safe because every settle arm that consults
-    /// [`Self::message_marker`] implies the final attempt's inner ran,
-    /// which implies that attempt's reload performed the set — a stale
-    /// read is unreachable, not merely forbidden.
+    /// The last call wins, and nothing clears the override. After an unclear
+    /// queue advance, a retry of the same defer timer can load the next
+    /// queued message, so the override must move to that id. A clear is not
+    /// necessary: each settle path that reads [`Self::message_marker`] ran
+    /// the inner handler of the final attempt, so that attempt's reload set
+    /// the override.
     fn set_reload_marker(&self, marker: MessageMarker);
 
-    /// The message commit-marker identity for this event: a message
-    /// session's [`EventRef::Message`](crate::state::EventRef) dedup id;
-    /// on a timer session, the reload override; else `None` (a pure
-    /// timer, whose trigger commit is its dedup). A message session
-    /// never reads the override — the match arm structurally ignores it,
-    /// so a divergent override is unreadable rather than forbidden.
+    /// The dedup id of this event: the id of a message session, the reload
+    /// override of a timer session, or `None` for a pure timer, whose
+    /// trigger commit is its dedup. A message session never reads the
+    /// override.
     fn message_marker(&self) -> Option<MessageMarker>;
 }

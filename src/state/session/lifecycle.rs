@@ -122,12 +122,8 @@ where
     }
 
     fn discard_dirty(&self) {
-        // Sync and ungated, because Drop paths cannot await. Reset calls it
-        // under its reopen permit. Settle, `abandon_closed`, and the panic
-        // unwind call it under the closed permit. The ungated caller is the
-        // `Drop` of `EventStateScope`. A clone that outlives its attempt cannot
-        // write into the next attempt: `reset` bumps the epoch under the same
-        // hold, so the stale write fails `Terminated`.
+        // Sync, because `Drop` paths cannot await. Only the `Drop` of
+        // `EventStateScope` calls it without a gate permit.
         self.inner
             .overlay
             .dirty()
@@ -180,15 +176,11 @@ where
     B: StateBackend,
 {
     fn set_reload_marker(&self, marker: MessageMarker) {
-        // Only the deferred-message reload sets the override, under a timer
-        // event. `message_marker` never reads it on a message session.
         *self.inner.reload_marker.lock() = Some(marker);
     }
 
     fn message_marker(&self) -> Option<MessageMarker> {
         match self.inner.event {
-            // The message's own id — the override is never read here, so a
-            // divergent override on a message session is unreadable.
             EventRef::Message { dedup_id } => Some(MessageMarker::new(dedup_id)),
             EventRef::Timer(_) => *self.inner.reload_marker.lock(),
         }

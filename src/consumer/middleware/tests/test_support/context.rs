@@ -305,10 +305,8 @@ where
     }
 }
 
-/// Test-only access to the full settlement session of an event. Shipping code
-/// reaches the settlement surface only through the private
-/// `SettlementAccess` of settle. Tests that drive `seal` and `get` through
-/// the event's own session use this one-call binder instead.
+/// Test-only access to the full settlement session of an event. Tests that
+/// drive `seal` and `get` through the event's own session use this binder.
 pub trait TestLifecycleAccess: EventContext {
     /// Binds the event's session through [`LifecycleAccess`], returning it so
     /// the test drives the sealed lifecycle. Fails only when the context is

@@ -16,9 +16,8 @@ use crate::state::registry::CollectionDef;
 /// settlement boundary drives the full sealed [`StateLifecycle`] on it.
 ///
 /// This is the **settlement surface**: the sealed [`StateLifecycle`] verbs.
-/// It stays `pub(crate)` because the settle-module-private
-/// [`SettlementAccess`](crate::consumer::middleware::settle) extension must
-/// name it. No crate-wide accessor exists. Code outside settle must write
+/// It is `pub(crate)` so that framework code in other modules can name it.
+/// No crate-wide accessor exists. Code outside settle must write
 /// `context.state(Registered::new(LifecycleAccess))` and
 /// `use sealed::StateLifecycle` by hand, so each use stays easy to find. Dedup
 /// / defer-reload reach only the marker identity, through the narrow

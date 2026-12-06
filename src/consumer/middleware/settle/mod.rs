@@ -52,19 +52,6 @@ const RECORD_BEST_EFFORT: Step<'static> = Step {
                    handler again.",
 };
 
-/// Gives the settlement boundary access to the sealed session lifecycle.
-/// Other middleware uses the narrower message-marker interface.
-pub(super) trait SettlementAccess: EventContext {
-    /// Binds the event's session through the settlement tunnel. Fails only
-    /// when the context is terminated; [`LifecycleAccess`] is otherwise
-    /// registration-independent.
-    fn settle_lifecycle(&self) -> Result<Self::State, StateAccessError> {
-        self.state(Registered::new(LifecycleAccess))
-    }
-}
-
-impl<C: EventContext> SettlementAccess for C {}
-
 /// How the settlement boundary treats the stack's final result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Settlement {
@@ -102,49 +89,31 @@ pub(crate) trait SettlementHandler: FallibleHandler {
 /// it in its write signature.
 pub struct MarkerWrite(());
 
-/// The attempt-boundary re-pin privilege. Opaque (the `MarkerWrite` idiom):
-/// its tuple field is private to this module, so `RepinProof(())` is
-/// constructible only here — the production mint sites are the
-/// `next_attempt` verb, the `next_call` verb, and the `fire_apply_hooks`
-/// settle stamp.
-/// A partial reset (a lone epoch bump with no matching re-pin, or a re-pin with
-/// no reset) is therefore unwritable anywhere else, and a leaked stale context
-/// clone can never re-pin itself back to life.
+/// The privilege to move a session epoch and to re-pin a context to it.
+/// Only this module can construct it, in [`next_attempt`], [`next_call`],
+/// and `fire_apply_hooks`. No other code can bump an epoch without a re-pin,
+/// and a leaked stale context clone cannot re-pin itself.
 ///
-/// Nominally `pub` — and re-exported publicly — because
-/// [`EventContext::redispatch`]
-/// names it in a public signature; its effective visibility stays
-/// crate-internal because no one outside this module can construct one.
+/// It is `pub` because the public [`EventContext::redispatch`] names it.
 pub struct RepinProof(());
 
 impl RepinProof {
-    /// Mints a proof for in-crate typed-layer tests that drive
-    /// `reset`/`repin`/`redispatch` directly (the production mint sites are
-    /// the ones above). Test-only, so the privilege stays unforgeable in
-    /// shipping code.
+    /// Mints a proof for tests that call `reset`, `repin`, or `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
     }
 }
 
-/// The single middleware-facing attempt-boundary verb. Consumes the stale
-/// dispatch context, runs the gate-held [`reset`](crate::state::session)
-/// transition (restore the stage, discard the dirty overlay, bump the epoch,
-/// and reopen the gate under one gate hold), and returns the re-pinned
-/// attempt-N+1 dispatch context. With [`next_call`], it is one of the epoch's
-/// two bump sites.
-///
-/// The re-pin runs strictly after the reset, so a partial reset is
-/// unrepresentable, and the cancellation flag is deliberately NOT cleared here
-/// — outer cancellers own the sticky flag.
+/// The verb between two attempts. Consumes the context of attempt N, runs
+/// the session reset, and returns the context of attempt N + 1, re-pinned
+/// after the reset. It keeps the cancel flag, because the outer layers that
+/// cancel own it. An invalidated context has no session, so it only
+/// rebuilds.
 pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
-    // A stateless / invalidated context has no lifecycle to reset; the
-    // re-pin below is then a no-op rebuild. Mint site 1a (reset/bump).
-    if let Ok(session) = context.settle_lifecycle() {
+    if let Ok(session) = settle_lifecycle(&context) {
         session.reset(RepinProof(())).await;
     }
-    // Mint site 1b (re-pin to the just-bumped epoch).
     context.redispatch(RepinProof(()))
 }
 
@@ -153,7 +122,7 @@ pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
 /// re-pinned context of call k + 1. A handle of call k then fails
 /// `Terminated`.
 pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
-    if let Ok(session) = context.settle_lifecycle() {
+    if let Ok(session) = settle_lifecycle(&context) {
         session.next_call(RepinProof(())).await;
     }
     context.redispatch(RepinProof(()))
@@ -164,7 +133,7 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 /// a run's later messages, and a single event passes an empty list. Only the
 /// leaf calls it. An invalidated context has no state, so it votes `Ready`.
 pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> StageVote {
-    match context.settle_lifecycle() {
+    match settle_lifecycle(context) {
         Ok(lifecycle) => lifecycle.seal(run).await,
         Err(_) => StageVote::Ready,
     }
@@ -216,7 +185,7 @@ pub(crate) async fn settle<T, C, G>(
 
     // Every live context carries a lifecycle, so only an invalidated context
     // has none. It has no state to settle.
-    let Ok(lifecycle) = context.settle_lifecycle() else {
+    let Ok(lifecycle) = settle_lifecycle(&context) else {
         guard.commit().await;
         fire_apply_hooks(handler, &context, true, [result]).await;
         return;
@@ -319,7 +288,7 @@ async fn abandon_all<T, C, G>(
 {
     // Close the session gate here too — retry calls `abandon` directly, so
     // the fence must not depend on routing through `settle`.
-    if let Ok(lifecycle) = context.settle_lifecycle() {
+    if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_gate().await;
         abandon_closed(handler, context, guards, results, &lifecycle, permit).await;
     } else {
@@ -357,9 +326,17 @@ async fn abandon_closed<'a, T, C, G>(
     fire_apply_hooks(handler, &context, false, results).await;
 }
 
+/// Binds the sealed session lifecycle of `context` for the settlement
+/// boundary. Fails only when the context is terminated, because
+/// [`LifecycleAccess`] ignores registration. Other middleware uses the
+/// narrower marker interface.
+fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, StateAccessError> {
+    context.state(Registered::new(LifecycleAccess))
+}
+
 /// Calls the apply hook of each result in order. This is the only site that
 /// fires an apply hook. Each hook gets the context re-pinned to the current
-/// epoch, the second [`RepinProof`] mint site. Inner retry resets advance the
+/// epoch, through a [`RepinProof`]. Inner retry resets advance the
 /// shared epoch, so the final context can hold an old pin, and each hook read
 /// would fail `Terminated`. The re-pin writes no epoch, because the closed
 /// gate lets no further attempt begin. A leaked clone keeps its old pin.
