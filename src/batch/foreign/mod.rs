@@ -95,8 +95,9 @@ pub trait ForeignFactory: Send + Sync + 'static {
 pub struct Methods(u8);
 
 /// Access to the client object of one attempt. It dereferences to the
-/// object, which a binding downcasts to its own type. Drop it at once: an
-/// access of the same definition fails `Busy` while it lives, and a guard
+/// object, which a binding downcasts to its own type. Drop it at once, and
+/// never keep it across an await. While it lives, a sync access of the same
+/// definition fails `Busy`, and an async access waits for its drop. A guard
 /// that is alive when the handler returns fails the attempt.
 #[derive(Debug)]
 pub struct ForeignGuard<'a>(BatchGuard<'a, ForeignBatch>);

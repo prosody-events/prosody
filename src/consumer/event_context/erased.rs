@@ -100,7 +100,8 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// client. The definition's factory opens the object at the first access
     /// in the attempt. Concurrent first accesses can each open an object.
     /// Each access then gets the same object, and each other object ends by
-    /// the rule of [`Foreign::abort`].
+    /// the rule of [`Foreign::abort`]. An access waits while a guard of
+    /// another access lives, so concurrent accesses do not fail `Busy`.
     ///
     /// # Errors
     ///

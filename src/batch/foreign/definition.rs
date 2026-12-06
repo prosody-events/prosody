@@ -89,7 +89,7 @@ impl ForeignDefinition {
 impl ForeignKind {
     /// Wraps an object that the definition made in `scope`. An object that
     /// lacks a method that the definition needs fails `Transient`. It then
-    /// ends by the drop rule of [`ForeignBatch`]. The first such attempt
+    /// ends by the rule of [`Foreign::abort`]. The first such attempt
     /// object of the definition logs at error, and each later one at warn.
     /// The lane logs the error of a group object.
     fn wrap(
@@ -152,7 +152,8 @@ impl ForeignHandle {
     /// The attempt's object. The definition's factory opens it at the first
     /// access, outside the gate mutex and outside the slot's lock. So
     /// concurrent first accesses can each open an object. The first one in
-    /// the slot wins, and each other one drops.
+    /// the slot wins, and each other one drops. An access waits while
+    /// another task of the attempt holds the slot.
     pub(crate) async fn open<'a>(
         &self,
         holds: &Holds<'_>,
@@ -160,7 +161,7 @@ impl ForeignHandle {
         let kind = self.0.kind();
         let mut made = None;
         loop {
-            let mut slot = self.0.hold(holds)?;
+            let mut slot = self.0.wait(holds).await?;
             if let Some(object) = slot.take().or_else(|| made.take()) {
                 return Ok(guard(slot, object));
             }

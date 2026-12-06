@@ -7,6 +7,7 @@ use crate::error::{RetryAlert, log_at};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex as SyncMutex;
 use std::any::type_name;
+use std::convert::Infallible;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,6 +182,23 @@ impl<K, B: Batch> Table<K, B> {
             self.subscription.busy(type_name::<B>());
         }
         locked
+    }
+
+    /// Locks the attempt's slot like [`hold`](Self::hold), but waits while
+    /// another task holds the lock. The wait runs outside the gate mutex, so
+    /// the lock counts only when the attempt is still open after the wait.
+    /// The task must not hold a guard of the slot, because it then waits for
+    /// itself.
+    pub(super) async fn wait(
+        &self,
+        holds: &Holds<'_>,
+    ) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
+        let slot = holds.lock(&self.subscription, self.bit, |row| {
+            Ok::<_, Infallible>(self.slot(row))
+        })?;
+        let locked = slot.lock_owned().await;
+        holds.lock(&self.subscription, self.bit, |_| Ok::<_, Infallible>(()))?;
+        Ok(locked)
     }
 
     /// Locks the slot in `row` for the phases. A slot without an object gives

@@ -25,8 +25,9 @@ use tokio::time::{Instant, sleep_until};
 /// access checks the gate under its mutex: a use from an ended call, a hook,
 /// or a leaked task fails `Terminated`.
 ///
-/// A slot lock starts only under the gate mutex while the gate is open. So
-/// after the close, no new guard can appear, and the leaf sees each live
+/// A guard starts only under the gate mutex while the gate is open. An
+/// access that waits for a slot lock checks the gate again after the wait.
+/// So after the close, no new guard can appear, and the leaf sees each live
 /// guard.
 ///
 /// A mid-handler commit takes a ticket, and the leaf serves the tickets in

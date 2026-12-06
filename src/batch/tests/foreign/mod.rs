@@ -1,6 +1,8 @@
-//! The batch of a language client: a fake client object over a Rust batch,
-//! the phase subject over it, and the rules of client definitions, accesses,
-//! and object shapes.
+//! The batch of a language client. This module holds a fake client object
+//! over a Rust batch, and the phase subject over it. Its tests check the
+//! rules of client accesses and object shapes.
+
+mod definitions;
 
 use super::hold::PLAIN;
 use super::phases::Subject;
@@ -8,49 +10,31 @@ use super::{
     Call, Context, Log, Make, OBJECTS, ProbeError, Steps, attempt, commit, context, drain,
 };
 use crate::batch::foreign::ForeignSet;
-use crate::batch::set::{MAX_DEFINITIONS, Register};
+use crate::batch::set::Register;
 use crate::batch::{
-    AttemptError, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignError,
-    ForeignFactory, ForeignHandle, HoldError, Holding, Layout, Merge, Methods, MissingMethod,
-    OpenError, Signal, foreign_handles, foreign_set, register,
+    BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignError, ForeignFactory,
+    ForeignHandle, HoldError, Holding, Layout, Merge, Methods, OpenError, Signal, foreign_handles,
+    foreign_set, register,
 };
 use crate::consumer::event_context::{DynEventContext, ErasedCategory};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
-use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
 use futures::future::{BoxFuture, join, pending, ready};
 use parking_lot::Mutex as SyncMutex;
-use quickcheck::{QuickCheck, TestResult};
 use std::any::Any;
 use std::array::from_fn;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::scope;
-use std::time::Duration;
 use thiserror::Error;
-use tokio::runtime::Builder;
 use tokio::select;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::yield_now;
-use tracing::Level;
 
 /// No option keys.
 const NO_KEYS: [&str; 0] = [];
-
-/// The option keys that a generated definition draws from.
-const KEYS: [&str; 4] = ["linger", "lingerMs", "", "LINGER"];
-
-/// The methods, in the order of the bits of a generated class.
-const METHODS: [Methods; 5] = [
-    Methods::FLUSH,
-    Methods::MERGE,
-    Methods::PRE_FLUSH,
-    Methods::POST_FLUSH,
-    Methods::ABORT,
-];
 
 /// A client object over a Rust batch. Each method locks the batch, and
 /// `post_flush` and `abort` take it. Those two yield once first, as a call
@@ -213,156 +197,29 @@ impl Subject for Erased {
     }
 }
 
-/// A definition passes exactly when each key is `linger` and its class, when
-/// it has one, has the methods that it needs. The first unknown key fails
-/// it. Then a class without `flush` fails it. Then a class of a definition
-/// with a linger fails it when the class has no `merge`.
-#[test]
-fn prop_foreign_definitions() {
-    fn property(class: Option<u8>, keys: Vec<u8>, lingers: bool) -> TestResult {
-        let keys: Vec<&str> = keys
-            .into_iter()
-            .map(|key| KEYS[usize::from(key) % KEYS.len()])
-            .collect();
-        let class = class.map(|bits| bits % (1 << METHODS.len()));
-        let methods = class.map(|bits| {
-            (0..METHODS.len())
-                .filter(|bit| bits & (1 << bit) != 0)
-                .fold(Methods::default(), |methods, bit| methods | METHODS[bit])
-        });
-        let expected = if let Some(key) = keys.iter().find(|key| **key != "linger") {
-            Err(BatchConfigurationError::UnknownOption {
-                key: (*key).to_owned(),
-            })
-        } else {
-            match class {
-                Some(bits) if bits & 1 == 0 => Err(MissingMethod::Flush),
-                Some(bits) if lingers && bits & 2 == 0 => Err(MissingMethod::Merge),
-                _ => Ok(()),
-            }
-            .map_err(BatchConfigurationError::Methods)
-        };
-        let linger = lingers.then_some(Duration::ZERO);
-        let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, keys, linger);
-        let made = made.map(drop);
-        if made == expected {
-            TestResult::passed()
-        } else {
-            TestResult::error(format!("{made:?}, oracle {expected:?}"))
-        }
-    }
-    QuickCheck::new().quickcheck(property as fn(Option<u8>, Vec<u8>, bool) -> TestResult);
-}
-
-/// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
-/// their handles in their order.
-#[test]
-fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
-    (0..=MAX_DEFINITIONS + 1).try_for_each(handed)
-}
-
-/// An object that lacks a method that its definition needs fails its
-/// attempt `Transient` with the shape error, and ends by its abort. One
-/// object lacks `flush`. One object of a definition with a linger lacks
-/// `merge`. The first such object of the definition logs at error, and each
-/// later one at warn.
-#[tokio::test]
-async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
-    let shapes = [
-        (None, Methods::ABORT, MissingMethod::Flush),
-        (
-            Some(Duration::ZERO),
-            Methods::FLUSH | Methods::ABORT,
-            MissingMethod::Merge,
-        ),
-    ];
-    for (linger, methods, missing) in shapes {
-        let log = Log::default();
-        let make = Make {
-            id: 0,
-            steps: PLAIN,
-            log: log.clone(),
-        };
-        let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger)?;
-        let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
-        let (handles, make) = (&foreign_handles(handles), &make);
-
-        for (level, logs) in [(Level::ERROR, 1), (Level::ERROR, 0), (Level::WARN, 1)] {
-            let (events, _guard) = capture_events(level);
-            let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-                let mut make = || Ok(boxed(Fake::new(make.make(), methods)));
-                DynEventContext::batch(&context, &handles[0], &mut make).map(drop)
-            })
-            .await;
-            let misshaped = matches!(
-                &result,
-                Err(error @ AttemptError::Handler(OpenError::Open(ForeignError::Shape(found))))
-                    if *found == missing && error.classify_error() == ErrorCategory::Transient
-            );
-            ensure!(
-                misshaped,
-                "an object without {missing:?} gave {:?}",
-                result.err()
-            );
-            drain(&log).await;
-            let count = events.count("lacks a method");
-            ensure!(
-                count == logs,
-                "{missing:?}: {count} logs at {level}, not {logs}"
-            );
-        }
-
-        let ended = [Call::Made, Call::Abort, Call::Dropped];
-        ensure!(log.calls(0) == ended.repeat(3), "calls {:?}", log.calls(0));
-    }
-    Ok(())
-}
-
-/// A misshaped object that drops on a thread outside the runtime, as on the
-/// thread of a language client, still ends by its abort.
-#[tokio::test]
-async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
-    let log = Log::default();
-    let make = Make {
-        id: 0,
-        steps: PLAIN,
-        log: log.clone(),
-    };
-    let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None)?;
-    let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
-    let (handles, make) = (&foreign_handles(handles), &make);
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-        let mut misshaped = || Ok(boxed(Fake::new(make.make(), Methods::ABORT)));
-        let access = || DynEventContext::batch(&context, &handles[0], &mut misshaped).map(drop);
-        let accessed = scope(|scope| scope.spawn(access).join());
-        accessed.unwrap_or(Err(OpenError::Hold(HoldError::Terminated)))
-    })
-    .await;
-    ensure!(result.is_err(), "a misshaped object served its attempt");
-
-    drain(&log).await;
-    let ended = [Call::Made, Call::Abort, Call::Dropped];
-    ensure!(log.calls(0) == ended, "calls {:?}", log.calls(0));
-    Ok(())
-}
-
-/// Two concurrent first opens in one attempt each make an object and both
-/// get the first one in the slot. The other one ends by its abort, and the
-/// attempt flushes only the first one.
+/// Two first opens in one attempt each make an object, and both get the
+/// first one in the slot. The waiter's object comes second, so it finds the
+/// slot locked by the holder's guard and waits for the guard's drop. Its
+/// own object ends by its abort, and the attempt flushes only the other one.
 #[tokio::test]
 async fn concurrent_opens_share_one_object() -> Result<()> {
     let log = Log::default();
-    let opened = Arc::new(AtomicUsize::new(0));
+    let opened = AtomicUsize::new(0);
+    let released = Arc::new(Notify::new());
     let factory = Maker({
-        let log = log.clone();
+        let (log, released) = (log.clone(), Arc::clone(&released));
         move || {
+            let id = opened.fetch_add(1, Ordering::Relaxed);
             let make = Make {
-                id: opened.fetch_add(1, Ordering::Relaxed),
+                id,
                 steps: PLAIN,
                 log: log.clone(),
             };
+            let released = Arc::clone(&released);
             async move {
-                yield_now().await;
+                if id == 0 {
+                    released.notified().await;
+                }
                 Ok(boxed(Fake::new(
                     make.make(),
                     Methods::FLUSH | Methods::ABORT,
@@ -373,15 +230,19 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
     });
     let definition = ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None)?;
     let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
-    let handles = &foreign_handles(handles);
+    let (handles, released) = (&foreign_handles(handles), &released);
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {
-        let open = || async {
-            DynEventContext::batch_async(&context, &handles[0])
-                .await
-                .map(drop)
+        let open = || DynEventContext::batch_async(&context, &handles[0]);
+        let waiter = async { open().await.map(drop) };
+        let holder = async {
+            let guard = open().await?;
+            released.notify_one();
+            yield_now().await;
+            drop(guard);
+            Ok(())
         };
-        let (first, second) = join(open(), open()).await;
-        first.and(second)
+        let (second, first) = join(waiter, holder).await;
+        second.and(first)
     })
     .await
     .map(drop);
@@ -390,8 +251,47 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
     drain(&log).await;
     let flushed = [Call::Made, Call::Flush, Call::Dropped];
     let lost = [Call::Made, Call::Abort, Call::Dropped];
-    ensure!(log.calls(0) == flushed, "the winner: {:?}", log.calls(0));
-    ensure!(log.calls(1) == lost, "the loser: {:?}", log.calls(1));
+    ensure!(log.calls(1) == flushed, "the winner: {:?}", log.calls(1));
+    ensure!(log.calls(0) == lost, "the loser: {:?}", log.calls(0));
+    Ok(())
+}
+
+/// An async access that waits for the slot past the end of its attempt
+/// gets no guard. The handler drops its guard while the access waits, and
+/// returns before the access runs again. The access then fails
+/// `Terminated`, and the object ends by its abort.
+#[tokio::test]
+async fn a_wait_past_the_attempt_fails() -> Result<()> {
+    let log = Log::default();
+    let ((handles, _), tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
+    let mut kept = None;
+    let (handle, keep) = (&handles[2], &mut kept);
+    let ended = attempt(&tables, context(StageVote::Ready), |context| async move {
+        let guard = DynEventContext::batch_async(&context, handle).await?;
+        let (context, handle) = (context.clone(), handle.clone());
+        let mut waiting = Box::pin(async move {
+            DynEventContext::batch_async(&context, &handle)
+                .await
+                .map(drop)
+        });
+        let early = (&mut waiting).now_or_never();
+        drop(guard);
+        *keep = Some((waiting, early.is_none()));
+        Ok::<_, OpenError<ForeignError>>(())
+    })
+    .await;
+    ensure!(ended.is_err(), "the attempt ended with a waiting access");
+
+    let Some((waiting, waited)) = kept else {
+        bail!("the handler kept no access");
+    };
+    ensure!(waited, "the access did not wait for the guard");
+    let late = waiting.await;
+    let terminated = matches!(late, Err(OpenError::Hold(HoldError::Terminated)));
+    ensure!(terminated, "a late access gave {late:?}");
+    drain(&log).await;
+    let lost = [Call::Made, Call::Abort, Call::Dropped];
+    ensure!(log.calls(2) == lost, "the object: {:?}", log.calls(2));
     Ok(())
 }
 
@@ -438,8 +338,8 @@ async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
 }
 
 /// A mid-handler commit flushes each object. When the attempt's future then
-/// drops, an object that the handler accessed again after the commit aborts,
-/// and one that it did not access again does not.
+/// drops, an object that the handler accessed again after the commit aborts.
+/// An object that the handler did not access again does not abort.
 #[tokio::test]
 async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
     let log = Log::default();
@@ -466,41 +366,6 @@ async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
     let once = [Call::Made, Call::Flush, Call::Dropped];
     ensure!(log.calls(0) == again, "object 0: {:?}", log.calls(0));
     ensure!(log.calls(2) == once, "object 2: {:?}", log.calls(2));
-    Ok(())
-}
-
-/// Registers `count` definitions in one subscription. Checks that more than
-/// [`MAX_DEFINITIONS`] fail, and that each handle opens an object of its own
-/// definition.
-fn handed(count: usize) -> Result<()> {
-    let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
-    let definitions = (0..count)
-        .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
-        .collect::<Result<_, _>>()?;
-    let set = foreign_set(definitions);
-    if count > MAX_DEFINITIONS {
-        let refused =
-            matches!(set, Err(BatchConfigurationError::TooMany { count: found }) if found == count);
-        ensure!(refused, "{count} definitions passed");
-        return Ok(());
-    }
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async {
-        let (handles, tables, _lanes) = register(set?, Layout::alone(1))?;
-        let handles = foreign_handles(handles);
-        ensure!(handles.len() == count, "{} handles", handles.len());
-        let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
-            for handle in &handles {
-                drop(DynEventContext::batch_async(&context, handle).await?);
-            }
-            Ok::<_, OpenError<ForeignError>>(())
-        })
-        .await;
-        ensure!(opened.is_ok(), "an access failed");
-        Ok(())
-    })?;
-    let order = order.lock().clone();
-    ensure!(order == (0..count).collect::<Vec<_>>(), "opened {order:?}");
     Ok(())
 }
 
