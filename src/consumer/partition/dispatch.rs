@@ -25,7 +25,7 @@ use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
-use crate::{EventIdentity, EventType, ProcessScope};
+use crate::{EventIdentity, EventType, Key, ProcessScope};
 
 /// The shutdown signal, the timer manager, and the state manager of one
 /// partition, which each event's dispatch borrows.
@@ -35,6 +35,43 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
     pub(crate) shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
     pub(crate) timer_manager: &'a TimerManager<S>,
     pub(crate) state_manager: &'a M,
+}
+
+impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// Opens the keyed-state session of one dispatch on `key`, and its
+    /// context. The session of an event that waited in its key's queue gets
+    /// a mark. The mark is not an argument of the session constructor,
+    /// because that constructor has over a hundred callers.
+    ///
+    /// The scope owns the dispatch's state lifetime. Its `Drop` clears the
+    /// dirty buffer. Keep it bound, and never use `let _`. It must drop after
+    /// the dispatch and `invalidate`, while per-key serialization still holds
+    /// the key. Thus, the next event for this key cannot observe stale dirty
+    /// state.
+    pub(super) fn open(
+        self,
+        key: Key,
+        event: EventRef,
+        arrival: Arrival,
+    ) -> (
+        EventStateScope<M::Session>,
+        PartitionEventContext<S, M::Session>,
+    ) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
+        let scope = self.state_manager.session(key.clone(), event, watch);
+        if arrival == Arrival::Queued {
+            scope.handle().holds().mark_queued();
+        }
+        let context = PartitionEventContext::new(
+            key,
+            self.shutdown_rx.clone(),
+            (cancel_tx, cancel_rx),
+            self.timer_manager.clone(),
+            scope.handle(),
+        );
+        (scope, context)
+    }
 }
 
 /// Processes one event in a fresh keyed-state session.
@@ -51,13 +88,10 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    } = services;
-    let admission = state_manager
-        .admit(event.key().clone(), timer_manager, shutdown_rx)
+    let key = event.key().clone();
+    let admission = services
+        .state_manager
+        .admit(key, services.timer_manager, services.shutdown_rx)
         .await;
     match event {
         UncommittedEvent::Message(message) => {
@@ -91,11 +125,7 @@ pub(crate) async fn process_event<T, S, M, P>(
 async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
-    Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    }: Services<'_, S, M>,
+    services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     admission: Admission,
     arrival: Arrival,
@@ -110,30 +140,13 @@ async fn process_record<S, M, Q, F, Fut>(
         message.abort().await;
         return;
     }
-    let (cancel_tx, cancel_rx) = watch::channel(false);
     // Derive the dedup id for every message — even when no descriptors are
     // registered — because the EventRef must exist before state access. This
     // derivation matches the marker that the settle boundary records.
     // Recovery resolves the message with this exact recorded ID.
-    let msg = message.message();
-    let dedup_id = dedup_uuid_for_message(dedup_identity, msg);
-    // The scope owns the event's state lifetime. Its `Drop` clears the dirty
-    // buffer. Keep it bound, and never use `let _`. It must drop after dispatch
-    // and `invalidate`, while per-key serialization still holds the key. Thus,
-    // the next event for this key cannot observe stale dirty state.
-    let scope = state_manager.session(
-        msg.key().clone(),
-        EventRef::Message { dedup_id },
-        TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
-    );
-    mark_queued(&scope.handle(), arrival);
-    let context = PartitionEventContext::new(
-        message.key().clone(),
-        shutdown_rx.clone(),
-        (cancel_tx, cancel_rx),
-        timer_manager.clone(),
-        scope.handle(),
-    );
+    let dedup_id = dedup_uuid_for_message(dedup_identity, message.message());
+    let event = EventRef::Message { dedup_id };
+    let (scope, context) = services.open(message.key().clone(), event, arrival);
     let cloned_context = context.clone();
     let _guard = message.process_scope();
     // Use the receive span so handler spans and `Span::current()` captures nest
@@ -146,11 +159,7 @@ async fn process_record<S, M, Q, F, Fut>(
 async fn process_timer<T, S, M, P>(
     timer: PendingTimer<S>,
     handler: &T,
-    Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    }: Services<'_, S, M>,
+    services: Services<'_, S, M>,
     timer_spans: SpanRelation,
     admission: Admission,
     arrival: Arrival,
@@ -174,26 +183,13 @@ async fn process_timer<T, S, M, P>(
         return;
     }
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
     let trigger = firing.trigger();
     let event = EventRef::Timer(TimerEventRef::new(
         trigger.timer_type,
         trigger.time,
         trigger.tag,
     ));
-    let scope = state_manager.session(
-        firing.key().clone(),
-        event,
-        TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
-    );
-    mark_queued(&scope.handle(), arrival);
-    let context = PartitionEventContext::new(
-        firing.key().clone(),
-        shutdown_rx.clone(),
-        (cancel_tx, cancel_rx),
-        timer_manager.clone(),
-        scope.handle(),
-    );
+    let (scope, context) = services.open(firing.key().clone(), event, arrival);
     let cloned_context = context.clone();
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
@@ -207,36 +203,17 @@ async fn process_timer<T, S, M, P>(
     cloned_context.invalidate();
 }
 
-/// Marks the session of an event that waited in its key's queue. The arrival
-/// is a mark on the session, not an argument of the session constructor,
-/// because that constructor has over a hundred callers.
-fn mark_queued<S: StateLifecycle>(session: &S, arrival: Arrival) {
-    if arrival == Arrival::Queued {
-        session.holds().mark_queued();
-    }
-}
-
-/// Runs one event's dispatch under a panic-unwind guard — the single catch
-/// site above every [`EventHandler`] impl (the
-/// blanket durability-boundary impl *and*
-/// [`RetryHandler`](crate::consumer::middleware::retry::RetryHandler), since
-/// retry is outermost and its own `on_message`/`on_timer` is `dispatch` here).
+/// Runs the dispatch of one unit under a panic-unwind guard. It is the one
+/// catch site above every [`EventHandler`] impl, retry included.
 ///
-/// On the normal path this returns the dispatch's output: the event's teardown
-/// (`invalidate`) is hoisted to the two `process_event` call sites, run after
-/// this returns. On an unwind it runs the gate-held terminal
-/// transition on the scope's own session — acquire the closed-gate permit
-/// (which FIFO-serializes *after* any already-admitted mutator, so a detached
-/// op in flight lands fully before the discard), discard the uncommitted
-/// overlay, flip the session terminated, release — then resumes the unwind so
-/// a panic still kills the partition task. It writes **no** epoch: a leaked
-/// current-pin handle is fenced for reads by termination and for mutations
-/// (including `commit()`) by the closed gate, and a genuinely-stale clone stays
-/// fenced by its old pin.
+/// On the normal path it returns the dispatch's output, and the caller then
+/// invalidates the context. On an unwind it closes the gate, discards the
+/// dirty overlay, and terminates the session. The gate permit waits for each
+/// admitted mutation, so a detached operation lands before the discard. Then
+/// it resumes the unwind, so a panic still stops the partition task.
 ///
-/// `process_event` legitimately owns the scope, so reaching the sealed
-/// lifecycle through [`EventStateScope::handle`] here is not the tunnel the
-/// settlement/marker split restricts — no `context` accessor is used.
+/// It writes no epoch. Termination fences the reads of a leaked handle, and
+/// the closed gate fences its mutations, `commit()` included.
 pub(super) async fn guarded_dispatch<S, F>(scope: &EventStateScope<S>, dispatch: F) -> F::Output
 where
     S: EventSession,

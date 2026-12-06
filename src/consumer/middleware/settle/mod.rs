@@ -317,7 +317,7 @@ pub(crate) async fn abandon<T, C, G>(
 /// stage result to admission, discards the dirty overlay, then releases the
 /// gate and calls `after_abort`. The permit proves that the caller holds a
 /// session gate, which is not reentrant.
-pub(super) async fn abandon_closed<'a, T, C, G>(
+async fn abandon_closed<'a, T, C, G>(
     handler: &T,
     context: C,
     guard: G,

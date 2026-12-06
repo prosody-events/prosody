@@ -24,10 +24,7 @@ use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
 use tracing::error;
 
-use super::{
-    MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, abandon_closed,
-    fire_apply_hook,
-};
+use super::{MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, fire_apply_hook};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::{Ran, RunIds, SplitCause};
@@ -240,8 +237,9 @@ where
     }
 }
 
-/// Abandons every source of the run under the held closed gate. Leaves the
-/// stage result to admission, and fires `after_abort` for each call.
+/// Abandons every source of the run under the held closed gate, in the order
+/// of [`abandon_closed`](super::abandon_closed). Leaves the stage result to
+/// admission, and fires `after_abort` for each call.
 ///
 /// After a promote, admission records the rest of the ids from the run list.
 /// Without a stage, the recorded prefix filters its messages, and the rest
@@ -249,8 +247,8 @@ where
 async fn abandon_held<'a, T, C, G>(
     handler: &T,
     context: C,
-    mut guards: Vec<G>,
-    mut calls: Vec<Result<T::Output, T::Error>>,
+    guards: Vec<G>,
+    calls: Vec<Result<T::Output, T::Error>>,
     lifecycle: &'a C::State,
     permit: OpPermit<'a>,
 ) -> RunOutcome<G>
@@ -259,28 +257,15 @@ where
     C: EventContext<Payload = T::Payload>,
     G: Uncommitted + Send,
 {
-    // The last source and the last call go through the single-event abandon,
-    // which takes the stage and drops the permit.
-    if let Some(result) = calls.pop()
-        && let Some(last) = guards.pop()
-    {
-        for guard in guards {
-            guard.abort().await;
-        }
-        abandon_closed(handler, context.clone(), last, result, lifecycle, permit).await;
-        hooks_newest_first(handler, &context, calls).await;
-        return RunOutcome::Abandoned;
-    }
-
-    // A run that no call reached still aborts its sources.
     if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }
-    lifecycle.discard_dirty();
-    drop(permit);
     for guard in guards {
         guard.abort().await;
     }
+    lifecycle.discard_dirty();
+    drop(permit);
+    hooks_newest_first(handler, &context, calls).await;
     RunOutcome::Abandoned
 }
 

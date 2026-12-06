@@ -14,14 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
-use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, warn};
 
 use super::ShutdownPhase;
 use super::dispatch::{Services, guarded_dispatch, process_event};
 use super::keyed::{Arrival, Rest, Run};
 use crate::EventIdentity;
-use crate::consumer::event_context::{PartitionEventContext, TerminationSignals};
+use crate::consumer::event_context::TerminationSignals;
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
@@ -34,8 +33,8 @@ use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
+use crate::state::session::EventSession;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{EventSession, TerminationWatch};
 use crate::timers::store::TriggerStore;
 
 /// The length of each run, by how the run ended.
@@ -127,11 +126,7 @@ async fn replay<T, S, M, P>(
 async fn run_once<T, S, M, P>(
     run: Run<UncommittedMessage<P>>,
     handler: &T,
-    Services {
-        shutdown_rx,
-        timer_manager,
-        state_manager,
-    }: Services<'_, S, M>,
+    services: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
     alerts: &Alerts,
 ) -> Option<Next<P>>
@@ -141,15 +136,18 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let calls = RunMessages::new(&run, identity, shutdown_rx.clone());
+    let calls = RunMessages::new(&run, identity, services.shutdown_rx.clone());
     let key = calls.key();
     if repeats(calls.ids()) {
         debug!(%key, "Prosody processes each message of a run alone, because two messages of \
                the run have the same ID");
         return Some(Next::Replay(run.into_messages()));
     }
-    let admission = state_manager.admit(key.clone(), timer_manager, shutdown_rx);
-    if admission.await == Admission::Abandoned {
+    let admission = services
+        .state_manager
+        .admit(key.clone(), services.timer_manager, services.shutdown_rx)
+        .await;
+    if admission == Admission::Abandoned {
         for message in run.into_messages() {
             message.abort().await;
         }
@@ -161,22 +159,11 @@ where
     for message in calls.messages() {
         span.follows_from(message.span().id());
     }
-    let (cancel_tx, cancel_rx) = watch::channel(false);
     let event = EventRef::Message {
         dedup_id: calls.ids().head(),
     };
-    let watch = TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone());
-    let scope = state_manager.session(key.clone(), event, watch);
-    let session = scope.handle();
-    session.holds().mark_queued();
-    session.holds().run_gate().open_run();
-    let context = PartitionEventContext::new(
-        key.clone(),
-        shutdown_rx.clone(),
-        (cancel_tx, cancel_rx),
-        timer_manager.clone(),
-        scope.handle(),
-    );
+    let (scope, context) = services.open(key.clone(), event, Arrival::Queued);
+    scope.handle().holds().run_gate().open_run();
     let cloned_context = context.clone();
 
     let dispatch = async {
