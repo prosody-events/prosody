@@ -167,8 +167,8 @@ impl BitOr for Methods {
 
 impl ForeignBatch {
     /// Wraps `object` in `scope`, with its aborts on `runtime`. A group
-    /// object has room for `members`.
-    fn new(object: Box<dyn Foreign>, scope: Scope, members: usize, runtime: Handle) -> Self {
+    /// object has room for the `places` members of its lane.
+    fn new(object: Box<dyn Foreign>, scope: Scope, places: usize, runtime: Handle) -> Self {
         let methods = object.methods();
         Self {
             held: Arc::new(Held {
@@ -178,7 +178,7 @@ impl ForeignBatch {
                 owes: AtomicBool::new(true),
                 runtime,
             }),
-            merged: Vec::with_capacity(members),
+            merged: Vec::with_capacity(if scope == Scope::Group { places } else { 0 }),
             broken: None,
         }
     }

@@ -9,6 +9,7 @@ use crate::batch::step::Scope;
 use crate::batch::table::Table;
 use crate::batch::{BatchGuard, Definition, Lingers, OpenError};
 use crate::error::{RetryAlert, log_at};
+use std::array::from_fn;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -98,12 +99,7 @@ impl ForeignKind {
         made: Result<Box<dyn Foreign>, ForeignError>,
         scope: Scope,
     ) -> Result<ForeignBatch, ForeignError> {
-        let members = if scope == Scope::Group {
-            self.places
-        } else {
-            0
-        };
-        let batch = ForeignBatch::new(made?, scope, members, self.runtime.clone());
+        let batch = ForeignBatch::new(made?, scope, self.places, self.runtime.clone());
         batch.held.methods.check(self.lingers).map_err(|error| {
             if scope == Scope::Attempt {
                 log_at!(
@@ -214,16 +210,8 @@ pub(crate) fn set(
         return Err(BatchConfigurationError::TooMany { count });
     }
     let mut definitions = definitions.into_iter();
-    Ok((
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-        definitions.next(),
-    ))
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = from_fn(|_| definitions.next());
+    Ok((d0, d1, d2, d3, d4, d5, d6, d7))
 }
 
 /// The handles of a registered [`ForeignSet`], in the order of its
