@@ -10,7 +10,7 @@ use crate::batch::{
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, bail, ensure};
-use futures::future::{join, join3, ready};
+use futures::future::{join, join3, pending, ready};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
@@ -26,6 +26,9 @@ struct Slow(Arc<Merges>);
 
 /// A factory whose group open takes half a linger, and then succeeds.
 struct Delayed(Make);
+
+/// A batch whose flush never ends, and that counts the aborts of its objects.
+struct Stuck(Arc<AtomicUsize>);
 
 /// The merges of [`Slow`] objects, and whether the second one waited in
 /// vain.
@@ -96,6 +99,72 @@ async fn left_member(fails: Step) -> Result<()> {
         .iter()
         .any(|entry| entry.call == Call::Abort && entry.records == [0] && entry.members.is_empty());
     ensure!(aborted, "the object of the member that left got no abort");
+    Ok(())
+}
+
+/// A member whose future drops after its lane closed ends its object with
+/// `abort` at the drop.
+#[tokio::test(start_paused = true)]
+async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
+    let trace = Trace::default();
+    let make = Make {
+        def: 1,
+        script: plain(None),
+        trace: trace.clone(),
+    };
+    let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), shared(1))?;
+    let mut member = Box::pin(hold_one(&tables, &handle, 0));
+    let seated = timeout(LINGER / 4, &mut member).await.is_err();
+    ensure!(seated, "the member did not wait in the gathering");
+    lanes.close().await;
+    drop(member);
+    sleep(LINGER).await;
+
+    let aborted =
+        (trace.entries().iter()).any(|entry| entry.call == Call::Abort && entry.records == [0]);
+    ensure!(aborted, "the object of the dropped member got no abort");
+    Ok(())
+}
+
+/// The close stops a lane task whose flight ignores its signal. The objects
+/// of the members that left the flight then end with `abort` at the exit of
+/// the task.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_lane_aborts_its_left_members() -> Result<()> {
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let made = Arc::clone(&aborts);
+    let layout = shared(2);
+    let (handle, tables, lanes) = register(
+        batch(move || Stuck(Arc::clone(&made))).linger(LINGER),
+        layout,
+    )?;
+    let handle = &handle;
+    let attempt = || {
+        let context = MockEventContext::<Value>::new();
+        Box::pin(run(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            context,
+            move |holding| async move {
+                drop(holding.batch(handle).map_err(|_| ProbeError)?);
+                Ok::<_, ProbeError>(())
+            },
+        ))
+    };
+    let (mut first, mut second) = (attempt(), attempt());
+    let flying = timeout(LINGER * 2, join(&mut first, &mut second)).await;
+    ensure!(flying.is_err(), "the members did not wait for the flight");
+    drop((first, second));
+    lanes.close().await;
+    sleep(LINGER).await;
+
+    let aborts = aborts.load(Ordering::Relaxed);
+    ensure!(
+        aborts == 2,
+        "{aborts} objects of the left members aborted, not 2"
+    );
     Ok(())
 }
 
@@ -236,6 +305,23 @@ impl Batch for Slow {
     fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
         ready(Ok(()))
     }
+}
+
+impl Batch for Stuck {
+    type Error = ProbeError;
+
+    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
+        pending()
+    }
+
+    fn abort(self) -> impl Future<Output = Result<(), ProbeError>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        ready(Ok(()))
+    }
+}
+
+impl Merge for Stuck {
+    fn merge(&mut self, _other: &Self) {}
 }
 
 impl Merge for Slow {

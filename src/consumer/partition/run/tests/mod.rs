@@ -91,7 +91,8 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// the timers of the key's earlier messages. A later call can see the timers
 /// of a run that split, because the work of a failed attempt can land. Stage
 /// rejections inside runs, failed calls, and refused commits and rollbacks
-/// split a run, and the split loses no message's writes.
+/// split a run, and the split loses no message's writes. A call ignores a
+/// refused commit, and its message still commits alone.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
@@ -193,8 +194,8 @@ async fn run(script: Script) -> Result<()> {
 
 /// Checks what each call of `leaf` read against the model's `settled`
 /// counts, and what each first call read against the `visible` timers. Also
-/// checks that each call got one apply hook, and that
-/// the commit hooks of each key fire in offset order.
+/// checks that each call got one apply hook, that each commit step committed,
+/// and that the commit hooks of each key fire in offset order.
 fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) -> Result<()> {
     for &(index, read) in leaf.reads.lock().iter() {
         ensure!(
@@ -215,6 +216,15 @@ fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) 
         leaf.hooks.load(Ordering::SeqCst),
     );
     ensure!(calls == hooks, "{calls} calls got {hooks} apply hooks");
+    let committed = leaf.committed.lock();
+    for (index, _) in
+        (script.messages.iter().enumerate()).filter(|(_, (_, step))| *step == Step::Commit)
+    {
+        ensure!(
+            committed.contains(&index),
+            "message {index}: no mid-handler commit returned Ok"
+        );
+    }
     let commits = leaf.commits.lock();
     for key in 0..KEYS {
         let order = commits

@@ -16,6 +16,7 @@ use crate::batch::{
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::error::ClassifyError;
 use crate::state::access::StateAccessError;
 use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
@@ -24,7 +25,7 @@ use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::{OptionFuture, join, join3};
 use futures::poll;
-use model::{Answer, Model, record};
+use model::{Answer, Model, ModelError, record};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Commit, Ledger, Op, Script, Step};
 use serde_json::{Value, json};
@@ -76,8 +77,8 @@ struct Harness<'a> {
 ///   error, and the probe object aborts.
 /// - A successful attempt confirmed each expected record, its store holds
 ///   the held timers, and the probe object flushed at its end.
-/// - An attempt that fails at its end aborts the probe object after its
-///   prepare, without a flush.
+/// - An attempt that fails at its end names the send or the timer flush, and
+///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
 ///   through the attempt's context fail `Terminated`.
 /// - Without a fault, a stop, or a guard, each commit and the first attempt
@@ -112,6 +113,47 @@ async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
     sends().flush(&model, Clock::default().signal()).await?;
     let flushes = model.flushes();
     ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
+    Ok(())
+}
+
+/// A failed flush returns its most severe failure, and the earliest one of
+/// equal severity. A failed enqueue ends the enqueues, and it comes before
+/// each failed delivery.
+#[test]
+fn prop_flush_returns_the_worst_failure() {
+    QuickCheck::new()
+        .quickcheck((|answers| paused(worst_failure(answers))) as fn(Vec<Answer>) -> TestResult);
+}
+
+/// Flushes one record for each of `answers`. A full queue fails at once.
+async fn worst_failure(answers: Vec<Answer>) -> Result<()> {
+    let mut sends = Sends::default();
+    for tag in 0..answers.len() {
+        sends.push(record(TOPIC.into(), KEY, u8::try_from(tag)?, None));
+    }
+    let model = Model::new(&answers, Some(Duration::ZERO));
+    let flushed = sends.flush(&model, Clock::default().signal()).await;
+
+    let stop = answers
+        .iter()
+        .position(|answer| matches!(answer, Answer::Full | Answer::Failed));
+    let enqueue = stop.map(|at| match answers[at] {
+        Answer::Full => ModelError::Full,
+        _ => ModelError::Failed,
+    });
+    let lost = answers[..stop.unwrap_or(answers.len())]
+        .iter()
+        .filter(|answer| matches!(answer, Answer::Fails(_)))
+        .map(|_| ModelError::Lost);
+    // `max_by_key` keeps the last maximum, so the reverse order keeps the
+    // earliest one.
+    let expected = (enqueue.into_iter().chain(lost))
+        .rev()
+        .max_by_key(|error| error.classify_error().severity());
+    ensure!(
+        flushed.as_ref().err() == expected.as_ref(),
+        "{answers:?} gave {flushed:?}, expected {expected:?}"
+    );
     Ok(())
 }
 
@@ -406,7 +448,14 @@ impl Harness<'_> {
                     );
                     &[Call::Abort, Call::Dropped]
                 } else {
-                    ensure!(matches!(failure, PhaseFailure::Effect { .. }), "{failure}");
+                    let effect = matches!(
+                        failure,
+                        PhaseFailure::Effect {
+                            batch: "prosody::send" | "prosody::timer",
+                            ..
+                        }
+                    );
+                    ensure!(effect, "{failure}");
                     &[Call::PreFlush, Call::Abort, Call::Dropped]
                 };
                 ensure!(calls.ends_with(aborted), "the probe ran {calls:?}");

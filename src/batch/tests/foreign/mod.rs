@@ -374,13 +374,19 @@ fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn ForeignFacto
 /// A fake over a probe of `make`, with the methods of its definition in
 /// [`Erased`].
 fn fake(make: &Make) -> Box<dyn Foreign> {
-    let id = make.id;
-    let when = |has: bool, method| if has { method } else { Methods::default() };
-    let methods = Methods::FLUSH
-        | when(make.steps.prepares, Methods::PRE_FLUSH)
-        | when(Erased::has(id, Call::Abort), Methods::ABORT)
-        | when(Erased::has(id, Call::PostFlush), Methods::POST_FLUSH);
-    boxed(Fake::new(make.make(), methods))
+    // Do not derive the methods from `Erased::has`. The model reads `has`,
+    // so the fake must not share it.
+    let ends = match make.id {
+        0 => Methods::ABORT | Methods::POST_FLUSH,
+        1 => Methods::POST_FLUSH,
+        _ => Methods::ABORT,
+    };
+    let prepare = if make.steps.prepares {
+        Methods::PRE_FLUSH
+    } else {
+        Methods::default()
+    };
+    boxed(Fake::new(make.make(), Methods::FLUSH | ends | prepare))
 }
 
 /// The fake as a client object.

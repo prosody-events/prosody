@@ -18,7 +18,8 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::error::ErrorCategory;
-use crate::state::descriptor::{Registered, value_state};
+use crate::state::access::StateAccessError;
+use crate::state::descriptor::{CellStateError, Registered, value_state};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 
@@ -75,6 +76,8 @@ pub(super) struct Leaf {
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
+    /// The messages whose mid-handler commit returned `Ok`.
+    pub(super) committed: Arc<Mutex<Vec<usize>>>,
     signal: Option<Signal>,
 }
 
@@ -91,6 +94,7 @@ impl Leaf {
             calls: Arc::default(),
             hooks: Arc::default(),
             commits: Arc::default(),
+            committed: Arc::default(),
             signal,
         }
     }
@@ -155,13 +159,16 @@ impl Leaf {
             Step::Permanent => Err(TestError(ErrorCategory::Permanent)),
             Step::Terminal => Err(TestError(ErrorCategory::Terminal)),
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
-            // A refused commit in a run fails the call. The run splits, and
-            // the message commits alone.
-            Step::Commit => count
-                .commit()
-                .await
-                .map(drop)
-                .map_err(|_| TestError(ErrorCategory::Transient)),
+            // The call ignores a refused commit in a run. The refusal still
+            // splits the run, and the message commits alone.
+            Step::Commit => match count.commit().await {
+                Ok(_) => {
+                    self.committed.lock().push(index);
+                    Ok(())
+                }
+                Err(CellStateError::Access(StateAccessError::CommitInRun)) => Ok(()),
+                Err(_) => Err(TestError(ErrorCategory::Transient)),
+            },
             // A refused rollback in a run splits it. Alone, the rollback
             // discards the increment.
             Step::Rollback => {

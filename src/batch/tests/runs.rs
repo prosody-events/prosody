@@ -3,10 +3,11 @@
 //! The calls of a run share one slot for each object. The end of the run
 //! flushes each used object once, a split aborts each one once, and a dropped
 //! run drops each one. A call that leaves a used object asking to flush makes
-//! the run cut before its next call.
+//! the run cut before its next call. A handle of one call fails `Terminated`
+//! in the next call.
 
 use super::{Call, Log, PLAIN, ProbeError, Steps, Tables, context, subscribe};
-use crate::batch::{Tables as _, abort, call, clear, end};
+use crate::batch::{HoldError, Holding, Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
 use crate::error::ErrorCategory;
@@ -58,6 +59,7 @@ impl Arbitrary for Script {
 /// Each object that a run used ends exactly once. The end flushes it once and
 /// aborts nothing, a split aborts it once and flushes nothing, and a dropped
 /// run only drops it. The run asks to flush exactly when a used object asks.
+/// A handle that a call keeps fails `Terminated` in the next call.
 #[test]
 fn prop_run_ends_each_object_once() {
     fn property(script: Script) -> Result<bool> {
@@ -79,13 +81,23 @@ async fn run(script: Script) -> Result<()> {
         .run_gate()
         .open_run();
 
+    let mut leaked = None;
     for (index, used) in script.calls.iter().enumerate() {
         if index > 0 {
             context = next_call(context).await;
         }
+        if let Some(earlier) = leaked.take() {
+            let access = Holding::batch(&earlier, &a).map(drop);
+            ensure!(
+                access == Err(HoldError::Terminated),
+                "a handle of call {} gave {access:?} in call {index}",
+                index - 1
+            );
+        }
         let used = *used;
-        let (a, b) = (&a, &b);
+        let (a, b, kept) = (&a, &b, &mut leaked);
         let called = call(&tables, &(), context.clone(), |holding| async move {
+            *kept = Some(holding.clone());
             for (handle, used) in [a, b].into_iter().zip(used) {
                 if used {
                     drop(

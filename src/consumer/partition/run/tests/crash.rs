@@ -2,11 +2,11 @@
 //!
 //! The first owner settles a run, records a prefix of its ids, and then its
 //! future drops, as at a crash. A drain can cut the run first. The next owner
-//! admits the key. After a promote, the Committed row lists the ids of the
-//! calls, so admission records each of them, and the run's writes stay
-//! committed. A clean run has no Committed row, so its recorded ids stay a
-//! prefix in offset order. The next owner then gets every message again, and
-//! processes them alone or in runs.
+//! admits the key, or its first run admits it. After a promote, the
+//! Committed row lists the ids of the calls, so admission records each of
+//! them, and the run's writes stay committed. A clean run has no Committed
+//! row, so its recorded ids stay a prefix in offset order. The next owner
+//! then gets every message again, and processes them alone or in runs.
 
 use std::collections::HashSet;
 use std::future::pending;
@@ -64,19 +64,25 @@ impl DeduplicationStore for Stalled {
 /// call of a run that wrote is in the dedup store, and no other id is. A
 /// clean run keeps its recorded prefix. A second admission changes nothing.
 /// After the next owner processes the messages again, with `runs` or alone,
-/// every id has a record and each message counted once.
+/// every id has a record and each message counted once. Without `admits`,
+/// the next owner's first dispatch admits the key.
 #[test]
 fn prop_crashed_run_records_every_id() {
-    fn property(length: u8, ran: u8, recorded: u8, clean: bool, runs: bool) -> Result<()> {
+    fn property(length: u8, ran: u8, recorded: u8, flags: [bool; 3]) -> Result<()> {
         let length = usize::from(length % 7 + 2);
         let ran = usize::from(ran) % length + 1;
         let recorded = usize::from(recorded) % ran;
-        paused(crash(length, ran, recorded, clean, runs))
+        paused(crash(length, ran, recorded, flags))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, bool, bool) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, [bool; 3]) -> Result<()>);
 }
 
-async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bool) -> Result<()> {
+async fn crash(
+    length: usize,
+    ran: usize,
+    recorded: usize,
+    [clean, runs, admits]: [bool; 3],
+) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
     let registry = registry()?;
@@ -136,7 +142,7 @@ async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bo
         if clean { recorded } else { ran },
         (!clean).then(|| json!(ran)),
     );
-    for admission in 0..2_u8 {
+    for admission in (0..2_u8).filter(|_| admits) {
         let admitted = next.admit(Arc::from("k0"), &timers, &next_rx).await;
         ensure!(
             admitted == Admission::Fresh,
@@ -169,7 +175,7 @@ async fn crash(length: usize, ran: usize, recorded: usize, clean: bool, runs: bo
 
 /// Delivers every message of `script` again to the owner of `services`, as
 /// after a crash before any offset commit. It processes them alone, or in
-/// runs up to `runs`.
+/// runs up to `runs`, so a run can be the key's first dispatch.
 async fn redeliver<M>(
     script: &Arc<Script>,
     runs: Option<Runs>,
@@ -182,7 +188,7 @@ where
     let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let tracker = tracker(script.messages.len());
     let ([queue, ..], _ids) = events(script, &tracker).await?;
-    drain(queue, runs, Arrival::Free, &handler, services).await;
+    drain(queue, runs, Arrival::Queued, &handler, services).await;
     Ok(())
 }
 

@@ -179,7 +179,7 @@ pub(super) fn record(topic: Topic, key: &str, tag: u8, id: Option<u128>) -> Reco
     Record::new(topic, key, Some(Box::new([tag])), id)
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Eq, Error, PartialEq)]
 pub(super) enum ModelError {
     #[error("the queue is full")]
     Full,
