@@ -369,7 +369,7 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
 /// Final hook reads settled state — nested: an inner retry bumps the epoch
 /// during the outer attempt, leaving the outer's final context pinned
 /// stale; the settle stamp re-pins it current so `after_commit`'s read still
-/// sees the settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hook`
+/// sees the settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hooks`
 /// makes this read `Terminated` (the stale pin no longer matches the
 /// inner-bumped epoch).
 #[tokio::test]

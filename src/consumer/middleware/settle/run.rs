@@ -25,7 +25,7 @@ use tokio::task::coop::cooperative;
 use tracing::error;
 
 use super::{
-    MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, abandon, abandon_closed,
+    MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, abandon_all, abandon_closed,
     fire_apply_hooks,
 };
 use crate::consumer::Uncommitted;
@@ -78,7 +78,7 @@ where
         Ran::Ended { first, rest, .. } => (first, rest),
         Ran::Split(cause, calls) => return split(handler, context, cause, guards, calls).await,
         Ran::Abandoned(calls) => {
-            abandon(handler, context, guards, calls.into_iter().rev()).await;
+            abandon_all(handler, context, guards, calls.into_iter().rev()).await;
             return RunOutcome::Abandoned;
         }
     };

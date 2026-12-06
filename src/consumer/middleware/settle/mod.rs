@@ -210,7 +210,7 @@ pub(crate) async fn settle<T, C, G>(
     // before the settlement classification so a Terminal error abandons even
     // when a wrapper classifies it Bypassed.
     if category == Some(ErrorCategory::Terminal) {
-        abandon(handler, context, [guard], [result]).await;
+        abandon(handler, context, guard, result).await;
         return;
     }
 
@@ -287,12 +287,27 @@ pub(crate) async fn settle<T, C, G>(
     fire_apply_hooks(handler, &context, true, [result]).await;
 }
 
+/// Abandons the source of one event, and calls `after_abort` once.
+pub(crate) async fn abandon<T, C, G>(
+    handler: &T,
+    context: C,
+    guard: G,
+    result: Result<T::Output, T::Error>,
+) where
+    T: FallibleHandler,
+    C: EventContext<Payload = T::Payload>,
+    G: Uncommitted + Send,
+{
+    abandon_all(handler, context, [guard], [result]).await;
+}
+
 /// Abandons each source, and calls `after_abort` for each result in order.
+/// A run has a source for each message and a result for each call.
 ///
 /// The closed gate protects the dirty overlay discard. Admission resolves
 /// durable residue before the next dispatch. Hook reads project committed
 /// values, including any successful mid-handler `commit()`.
-pub(crate) async fn abandon<T, C, G>(
+async fn abandon_all<T, C, G>(
     handler: &T,
     context: C,
     guards: impl IntoIterator<Item = G>,
@@ -319,7 +334,7 @@ pub(crate) async fn abandon<T, C, G>(
 /// stage result to admission, discards the dirty overlay, then releases the
 /// gate and calls `after_abort` for each result in order. The permit proves
 /// that the caller holds a session gate, which is not reentrant.
-pub(super) async fn abandon_closed<'a, T, C, G>(
+async fn abandon_closed<'a, T, C, G>(
     handler: &T,
     context: C,
     guards: impl IntoIterator<Item = G>,
@@ -342,17 +357,13 @@ pub(super) async fn abandon_closed<'a, T, C, G>(
     fire_apply_hooks(handler, &context, false, results).await;
 }
 
-/// The single site both apply hooks fire through, one hook for each result in
-/// order. Stamps each hook's context view **current** — one bump-free re-pin (the second [`RepinProof`] mint
-/// site) — before invoking, so a final hook's reads see settled state
-/// regardless of how many attempts ran or how deeply retry was nested. Inner
-/// resets advance the shared epoch during the outer attempt, leaving the
-/// boundary-owned final context pinned at a stale epoch; threading that context
-/// through unchanged would fail every hook read `Terminated`. The stamp writes
-/// **no** epoch — settlement has closed the gate and no further attempt can
-/// begin, so re-pinning to the live epoch only re-enables the boundary's own
-/// context, never a genuinely-leaked stale clone (which keeps its old pin).
-pub(super) async fn fire_apply_hooks<T, C>(
+/// Calls the apply hook of each result in order. This is the only site that
+/// fires an apply hook. Each hook gets the context re-pinned to the current
+/// epoch, the second [`RepinProof`] mint site. Inner retry resets advance the
+/// shared epoch, so the final context can hold an old pin, and each hook read
+/// would fail `Terminated`. The re-pin writes no epoch, because the closed
+/// gate lets no further attempt begin. A leaked clone keeps its old pin.
+async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,
     commit: bool,

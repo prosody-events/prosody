@@ -208,9 +208,9 @@ impl<B: Batch> Entry<B> {
     /// `Ok`. A flushed object ends by a drop. An object whose lane commits
     /// waits for the group flush first: a group flush that returned `Ok`
     /// flushed the object. A voted object leaves its lane first, which is a
-    /// "no".
+    /// "no". Keep the `replace`: it drops the voter before the abort starts.
     pub(super) async fn abort(mut self, gate: &HoldGate) {
-        let flushed = match self.step {
+        let flushed = match replace(&mut self.step, Step::Fresh) {
             Step::Flushed => true,
             Step::Committed(committer) => committer.landed(&gate.wait()).await,
             _ => false,

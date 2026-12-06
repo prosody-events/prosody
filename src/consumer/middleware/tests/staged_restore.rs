@@ -88,7 +88,7 @@ impl SettlementHandler for SkipReadProbe {
     }
 }
 
-/// The rejected-stage arm fires `after_commit` through `fire_apply_hook`. A
+/// The rejected-stage arm fires `after_commit` through `fire_apply_hooks`. A
 /// nested retry's epoch bump leaves the settle context stale, and the stamp
 /// makes it current before the hook reads. Without the stamp, the hook's read
 /// fails `Terminated`. The read must also return the committed base, not the

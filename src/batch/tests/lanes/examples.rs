@@ -1,19 +1,22 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
 use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace, Work};
-use super::{GUARD, LINGER, joined, plain, shared};
+use super::{Context, GUARD, LINGER, joined, plain, shared};
 use crate::batch::tests::commit;
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
-    register,
+    register, run,
 };
 use crate::consumer::event_context::EventContext;
+use crate::state::session::StageVote;
+use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::{join, join3, pending, ready};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
@@ -26,6 +29,13 @@ struct Delayed(Make);
 
 /// A batch whose flush never ends, and that counts the aborts of its objects.
 struct Stuck(Arc<AtomicUsize>);
+
+/// A batch that prepares. When `waits` is set, its `abort` waits until the
+/// test frees it.
+struct Aborting {
+    waits: bool,
+    freed: Arc<Notify>,
+}
 
 /// The merges of [`Slow`] objects, and whether the second one waited in
 /// vain.
@@ -212,6 +222,55 @@ async fn a_merge_blocks_no_member() -> Result<()> {
     Ok(())
 }
 
+/// A member whose stage rejects leaves its flight before its object aborts.
+/// So the other member flushes alone at once, and does not wait for that
+/// abort or for the clock of the flight.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
+    let freed = Arc::new(Notify::new());
+    let made = Arc::clone(&freed);
+    let definition = batch(move || Aborting {
+        waits: false,
+        freed: Arc::clone(&made),
+    });
+    let layout = shared(2);
+    let (handle, tables, lanes) = register(definition.linger(LINGER), layout)?;
+    let handle = &handle;
+    let attempt = |vote, waits| {
+        let context = Context::new().with_session(UnavailableState::new().with_vote(vote));
+        run(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            context,
+            move |holding| {
+                let object = holding.batch(handle).map(|mut object| object.waits = waits);
+                ready(object.map_err(|_| ProbeError))
+            },
+        )
+    };
+    let ready_member = async {
+        let begun = Instant::now();
+        let ok = attempt(StageVote::Ready, false).await.is_ok();
+        freed.notify_one();
+        (ok, begun.elapsed())
+    };
+    let rejected = attempt(StageVote::Rejected, true);
+    let ended = timeout(GUARD, Box::pin(join(rejected, ready_member))).await;
+    lanes.close().await;
+
+    let Ok((_, (ok, took))) = ended else {
+        bail!("the attempts did not end");
+    };
+    ensure!(ok, "the member whose stage voted Ready failed");
+    ensure!(
+        took < LINGER + layout.lane_limit(),
+        "the member waited {took:?} for the abort of the rejected member"
+    );
+    Ok(())
+}
+
 /// A mid-handler commit never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
@@ -256,6 +315,32 @@ impl Batch for Stuck {
         self.0.fetch_add(1, Ordering::Relaxed);
         ready(Ok(()))
     }
+}
+
+impl Batch for Aborting {
+    type Error = ProbeError;
+
+    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
+        ready(Ok(()))
+    }
+
+    fn pre_flush(
+        &mut self,
+        _signal: Signal<'_>,
+    ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
+        Some(ready(Ok(())))
+    }
+
+    async fn abort(self) -> Result<(), ProbeError> {
+        if self.waits {
+            self.freed.notified().await;
+        }
+        Ok(())
+    }
+}
+
+impl Merge for Aborting {
+    fn merge(&mut self, _other: &Self) {}
 }
 
 impl Merge for Stuck {

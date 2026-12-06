@@ -108,6 +108,8 @@ struct Seat<B> {
     object: Option<B>,
     joined: Instant,
     /// The span of the member's attempt, for the links of the group spans.
+    /// Only the join of a free seat writes it, so it stays fixed while the
+    /// seat is named.
     link: SpanContext,
     /// Written by the member: a token of the seat is alive.
     held: bool,
