@@ -12,7 +12,6 @@ use crate::batch::step::Scope;
 use crate::batch::table::Table;
 use crate::batch::{Batch, Merge};
 use crate::error::log_at;
-use opentelemetry::trace::SpanContext;
 use std::any::type_name;
 use std::mem::take;
 use std::pin::pin;
@@ -60,7 +59,6 @@ impl<B: Merge> Lane<B> {
         &self,
         group: &mut Option<B>,
         flight: &mut Vec<usize>,
-        links: &mut Vec<SpanContext>,
         ended: &mut Vec<B>,
     ) -> (Next<'_, B>, Option<B>) {
         let closing = self.close.is_cancelled();
@@ -113,7 +111,6 @@ impl<B: Merge> Lane<B> {
         let next = match (group.is_some(), seats.gathering.len()) {
             (true, _) if due => {
                 flight.extend(seats.gathering.drain(..take(&mut seats.merged)));
-                links.extend(flight.iter().map(|&index| seats.seats[index].link.clone()));
                 seats.flying = true;
                 for &index in &seats.gathering {
                     self.wakes[index].notify_one();
@@ -223,11 +220,8 @@ where
     let _closing = Closing(lane);
     let places = lane.wakes.len();
     let mut flight = Vec::with_capacity(places);
-    let mut links = Vec::with_capacity(places);
     let mut ended = Vec::with_capacity(places);
-    while let Some((group, deadline)) =
-        gather(lane, table.kind(), &mut flight, &mut links, &mut ended).await
-    {
+    while let Some((group, deadline)) = gather(lane, table.kind(), &mut flight, &mut ended).await {
         let clock = Clock::default();
         let fire = async {
             select! {
@@ -236,13 +230,9 @@ where
             }
         };
         clock
-            .race(
-                fire,
-                pin!(fly(lane, &flight, &links, clock.signal(), group)),
-            )
+            .race(fire, pin!(fly(lane, &flight, clock.signal(), group)))
             .await;
         land(lane, &mut flight, &mut ended);
-        links.clear();
         abort(ended.drain(..), Scope::Attempt);
     }
 }
@@ -254,7 +244,6 @@ async fn gather<K>(
     lane: &Lane<K::Batch>,
     kind: &K,
     flight: &mut Vec<usize>,
-    links: &mut Vec<SpanContext>,
     ended: &mut Vec<K::Batch>,
 ) -> Option<(K::Batch, Instant)>
 where
@@ -266,7 +255,7 @@ where
     loop {
         let mut woken = pin!(lane.task.notified());
         woken.as_mut().enable();
-        let (next, stale) = lane.next(&mut group, flight, links, ended);
+        let (next, stale) = lane.next(&mut group, flight, ended);
         abort(ended.drain(..), Scope::Attempt);
         abort(stale, Scope::Group);
         match next {

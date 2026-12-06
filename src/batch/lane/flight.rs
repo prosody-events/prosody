@@ -13,12 +13,11 @@ use crate::batch::{Batch, Merge, Signal};
 use futures::FutureExt;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
-use opentelemetry::trace::SpanContext;
 use std::any::type_name;
 use std::pin::pin;
 use std::sync::LazyLock;
 use tokio::select;
-use tracing::{Span, info_span};
+use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The member count of each flight.
@@ -34,8 +33,6 @@ struct Flight<'a, B> {
     lane: &'a Lane<B>,
     /// The seats of the members, in join order.
     seats: &'a [usize],
-    /// The spans of the members' attempts.
-    links: &'a [SpanContext],
     signal: Signal<'a>,
     group: B,
 }
@@ -50,25 +47,30 @@ impl<'a, B: Merge> Flight<'a, B> {
     /// Runs the group's first step. A group without a prepare flushes, and
     /// each member gets the result. A group that prepared goes to the vote.
     async fn start(mut self) -> Option<Prepared<'a, B>> {
-        let Self { links, signal, .. } = self;
-        KEYS.record(u64::try_from(self.seats.len()).unwrap_or(u64::MAX), &[]);
-        if self.lane.mock {
+        let Self {
+            lane,
+            seats,
+            signal,
+            ..
+        } = self;
+        KEYS.record(u64::try_from(seats.len()).unwrap_or(u64::MAX), &[]);
+        if lane.mock {
             self.end(Failure::Alone).await;
             return None;
         }
 
         let prepared = match self.group.pre_flush(signal) {
-            Some(prepare) => Some(step::<B, _>(Method::PreFlush, links, signal, prepare).await),
+            Some(prepare) => Some(step(Method::PreFlush, lane, seats, signal, prepare).await),
             None => None,
         };
         match prepared {
-            None if step::<B, _>(Method::Flush, links, signal, self.group.flush(signal)).await => {
-                self.lane.give(self.seats, Answer::Flushed);
+            None if step(Method::Flush, lane, seats, signal, self.group.flush(signal)).await => {
+                lane.give(seats, Answer::Flushed);
             }
             None => self.fail("flush", Failure::Alone).await,
             Some(false) => self.fail("pre_flush", Failure::Alone).await,
             Some(true) => {
-                self.lane.give(self.seats, Answer::Prepared);
+                lane.give(seats, Answer::Prepared);
                 return Some(Prepared(self));
             }
         }
@@ -90,7 +92,6 @@ impl<'a, B: Merge> Flight<'a, B> {
             seats,
             signal,
             group,
-            ..
         } = self;
         let abort = tokio::spawn(release::<B, _>("abort", Scope::Group, group.abort()));
         select! {
@@ -127,11 +128,11 @@ impl<B: Merge> Committed<'_, B> {
         let Flight {
             lane,
             seats,
-            links,
             signal,
             ..
         } = self.0;
-        if step::<B, _>(Method::Flush, links, signal, self.0.group.flush(signal)).await {
+        let flush = self.0.group.flush(signal);
+        if step(Method::Flush, lane, seats, signal, flush).await {
             lane.give(seats, Answer::Landed);
         } else {
             self.0.fail("flush", Failure::Unlanded).await;
@@ -180,17 +181,10 @@ impl<B> Lane<B> {
 
 /// Runs the phases of `group` for the members of `seats`, and answers each
 /// member.
-pub(super) async fn fly<B: Merge>(
-    lane: &Lane<B>,
-    seats: &[usize],
-    links: &[SpanContext],
-    signal: Signal<'_>,
-    group: B,
-) {
+pub(super) async fn fly<B: Merge>(lane: &Lane<B>, seats: &[usize], signal: Signal<'_>, group: B) {
     let flight = Flight {
         lane,
         seats,
-        links,
         signal,
         group,
     };
@@ -201,31 +195,30 @@ pub(super) async fn fly<B: Merge>(
     }
 }
 
-/// Runs one step of the group in a root span. Returns `true` when the step
-/// returned `Ok`.
+/// Runs one step of the group in a root span, with a link to the span of
+/// each member's attempt. Returns `true` when the step returned `Ok`.
 fn step<B: Batch, S>(
     method: Method,
-    links: &[SpanContext],
+    lane: &Lane<B>,
+    seats: &[usize],
     signal: Signal<'_>,
     step: S,
 ) -> impl Future<Output = bool>
 where
     S: Future<Output = Result<(), B::Error>>,
 {
-    let span = span::<B>(method, links);
-    run(span, type_name::<B>(), method, Scope::Group, signal, step).map(|result| result.is_ok())
-}
-
-/// A root span of one group step, with a link to each member's span.
-fn span<B>(method: Method, links: &[SpanContext]) -> Span {
     let batch = type_name::<B>();
-    let keys = i64::try_from(links.len()).unwrap_or(i64::MAX);
+    let keys = i64::try_from(seats.len()).unwrap_or(i64::MAX);
     let span = match method {
         Method::PreFlush => info_span!(parent: None, "batch.pre_flush", batch, batch.keys = keys),
         Method::Flush => info_span!(parent: None, "batch.flush", batch, batch.keys = keys),
     };
-    for link in links.iter().filter(|link| link.is_valid()) {
+    let seating = lane.seats.lock();
+    let links = seats.iter().map(|&index| &seating.seats[index].link);
+    for link in links.filter(|link| link.is_valid()) {
         span.add_link(link.clone());
     }
-    span
+    drop(seating);
+
+    run(span, batch, method, Scope::Group, signal, step).map(|result| result.is_ok())
 }
