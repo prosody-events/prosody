@@ -6,7 +6,7 @@
 //! call's epoch, so a handle of an earlier call fails `Terminated`.
 
 use super::{Hold, HoldGate};
-use crate::batch::table::Row;
+use crate::batch::tables::{Locked, Tables};
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -25,7 +25,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
-    refused: bool,
+    pub(super) refused: bool,
     /// Whether a batch object asked to flush.
     flush: bool,
     /// The handler timeout, which the first call sets.
@@ -38,14 +38,7 @@ pub(super) struct RunState {
 
 /// The run view of a hold gate.
 #[derive(Clone, Copy)]
-pub(crate) struct RunGate<'a>(pub(in crate::batch) &'a HoldGate);
-
-impl RunState {
-    /// Marks a refused `commit()` or `rollback()`.
-    pub(super) fn refuse(&mut self) {
-        self.refused = true;
-    }
-}
+pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
 impl RunGate<'_> {
     /// Puts the session in a run. The dispatch of a run calls it once, when
@@ -66,14 +59,11 @@ impl RunGate<'_> {
         self.with_run(|run| run.refused).unwrap_or(false)
     }
 
-    /// Locks the used slots of the open attempt with `lock`.
-    pub(in crate::batch) fn lock_used<R: Default>(self, lock: impl FnOnce(&Row, u8) -> R) -> R {
+    /// Locks the used slots of the open attempt in `tables`.
+    pub(in crate::batch) fn lock_used<T: Tables>(self, tables: &T) -> Locked<T> {
         match &self.0.state.lock().hold {
-            Hold::Open(armed) => armed
-                .row
-                .as_ref()
-                .map_or_else(R::default, |row| lock(row, armed.used)),
-            Hold::Unarmed | Hold::Closed => R::default(),
+            Hold::Open(armed) => armed.lock(tables),
+            Hold::Unarmed | Hold::Closed => Default::default(),
         }
     }
 

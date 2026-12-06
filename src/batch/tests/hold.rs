@@ -81,10 +81,10 @@ async fn busy_commit_writes_nothing() -> Result<()> {
     Ok(())
 }
 
-/// A keyed-state `commit()` holds the session gate from its flush to its
-/// write. A change that waits for the gate during the flush gets it only
-/// after the write. So the commit never writes a change whose batch work did
-/// not flush.
+/// A keyed-state `commit()` flushes its batch work before its write, and
+/// holds the session gate from its flush to its write. A change that waits
+/// for the gate during the flush gets it only after the write. So the commit
+/// never writes a change whose batch work did not flush.
 #[tokio::test(start_paused = true)]
 async fn commit_writes_no_change_after_its_flush() -> Result<()> {
     let log = Log::default();
@@ -95,7 +95,9 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
         let cart = context.state(Registered::new(cart()))?;
         let later = async {
             view.called(0, Call::Flush).await;
-            cart.set(json!(2_u8)).await
+            let early = committed_json_value(stored, key.clone(), "cart").await?;
+            cart.set(json!(2_u8)).await?;
+            Ok::<_, color_eyre::Report>(early)
         };
         let first = async {
             drop(context.batch(&a)?);
@@ -103,14 +105,17 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
             cart.commit().await?;
             Ok::<_, color_eyre::Report>(())
         };
-        let (later, first) = join(later, first).await;
-        later?;
+        let (early, first) = join(later, first).await;
         first?;
-        committed_json_value(stored, key, "cart").await
+        Ok::<_, color_eyre::Report>((early?, committed_json_value(stored, key, "cart").await?))
     }))
     .await?;
 
-    let written = output(result)?;
+    let (early, written) = output(result)?;
+    ensure!(
+        early.is_none(),
+        "the commit wrote {early:?} before its flush"
+    );
     ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
     Ok(())
 }

@@ -7,14 +7,12 @@ use super::attempt::{Lease, finish};
 use super::context::Holding;
 use super::effects::Outbox;
 use super::error::{AttemptError, PhaseFailure};
-use super::table::Subscription;
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
-use futures::future::OptionFuture;
 use std::time::Duration;
 
 /// One call of a run. The first call arms the hold gate, and every call
@@ -44,14 +42,13 @@ where
     };
     let holds = session.holds();
     if !holds.is_open() {
-        let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
-        holds.arm(claim.await);
+        holds.arm(tables).await;
     }
     let output = call(holding).await.map_err(AttemptError::Handler)?;
 
     // The slots lock under the gate mutex, and the objects answer outside it.
     let gate = holds.run_gate();
-    let (held, lent) = gate.lock_used(|row, used| tables.lock(row, used));
+    let (held, lent) = gate.lock_used(tables);
     if let Some(batch) = lent {
         let failure = PhaseFailure::Lent { batch };
         return Err(AttemptError::Phase { output, failure });

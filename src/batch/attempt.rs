@@ -7,7 +7,6 @@ use super::effects::{Outbox, Owed};
 use super::error::{AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate, Share};
 use super::signal::Clock;
-use super::table::Subscription;
 use super::tables::{Tables, phases};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -16,7 +15,6 @@ use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
-use futures::future::OptionFuture;
 use std::future::ready;
 use std::pin::{Pin, pin};
 use std::time::Duration;
@@ -47,11 +45,7 @@ impl<'a, T: Tables> Lease<'a, T> {
         let Some((armed, owed)) = self.gate.close() else {
             return Default::default();
         };
-        let armed = self.armed.insert(armed);
-        let (held, lent) = armed
-            .row
-            .as_ref()
-            .map_or_else(Default::default, |row| self.tables.lock(row, armed.used));
+        let (held, lent) = self.armed.insert(armed).lock(self.tables);
         (held, lent, owed)
     }
 }
@@ -120,8 +114,7 @@ where
             .map_err(AttemptError::Handler);
     };
     let holds = session.holds();
-    let claim = OptionFuture::from(tables.subscription().map(Subscription::claim));
-    holds.arm(claim.await);
+    holds.arm(tables).await;
     let mut lease = Lease::new(holds.gate(), tables);
     let (result, failed) = serve(&lease, &context, outbox, pin!(call(holding))).await;
 
@@ -205,7 +198,7 @@ where
         let ((mut held, lent), owed, ticket) = select! {
             biased;
             output = &mut call => return (output, None),
-            asked = gate.asked(|row, used| tables.lock(row, used)) => asked,
+            asked = gate.asked(tables) => asked,
         };
         // The serve releases the slot locks before it answers, so a commit
         // that returns finds its objects free.

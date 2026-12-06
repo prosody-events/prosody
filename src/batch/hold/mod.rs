@@ -4,10 +4,12 @@
 
 use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
+use super::tables::{Locked, Tables};
 use super::{ApplyError, HoldError};
 use crate::state::access::StateAccessError;
 use crate::state::session::{AttemptEpoch, OpPermit};
 use budget::LaneTime;
+use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
 use std::mem::{replace, take};
@@ -86,9 +88,7 @@ pub struct Holds<'a> {
 pub(super) struct Ticket(u32);
 
 /// The open attempt: its row, the definitions that it used, and its tickets.
-/// Only an attempt of a subscription with definitions has a row. The leaf
-/// reads the fields itself, because a shared lock method costs more lines
-/// than it saves.
+/// Only an attempt of a subscription with definitions has a row.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
     epoch: AttemptEpoch,
@@ -156,7 +156,7 @@ impl HoldGate {
     }
 
     /// The session's lane time so far.
-    pub(crate) fn lane_time(&self) -> Duration {
+    fn lane_time(&self) -> Duration {
         self.state.lock().lane.total(Instant::now())
     }
 
@@ -203,13 +203,9 @@ impl HoldGate {
     }
 
     /// Waits for a ticket that no serve answered. Then, under the gate
-    /// mutex, locks the used slots of the open row with `lock` and moves the
+    /// mutex, locks the used slots of the open row in `tables` and moves the
     /// held work out. Returns the last ticket, which the serve answers.
-    pub(super) async fn asked<R, L>(&self, lock: L) -> (R, Owed, Ticket)
-    where
-        L: Fn(&Row, u8) -> R,
-        R: Default,
-    {
+    pub(super) async fn asked<T: Tables>(&self, tables: &T) -> (Locked<T>, Owed, Ticket) {
         loop {
             let mut asked = pin!(self.asked.notified());
             asked.as_mut().enable();
@@ -219,11 +215,8 @@ impl HoldGate {
                 if let Hold::Open(armed) = &state.hold
                     && armed.done.is_ok_and(|done| done < armed.asked)
                 {
-                    let held = armed
-                        .row
-                        .as_ref()
-                        .map_or_else(R::default, |row| lock(row, armed.used));
-                    return (held, state.effects.take_owed(), Ticket(armed.asked));
+                    let ticket = Ticket(armed.asked);
+                    return (armed.lock(tables), state.effects.take_owed(), ticket);
                 }
             }
             asked.await;
@@ -240,6 +233,14 @@ impl HoldGate {
                 .and_then(|done| failed.map_or(Ok(done.max(ticket)), Err));
         }
         self.served.notify_waiters();
+    }
+}
+
+impl Armed {
+    /// Locks the used slots of the attempt's row in `tables`. An attempt
+    /// without a row locks nothing.
+    pub(super) fn lock<T: Tables>(&self, tables: &T) -> Locked<T> {
+        (self.row.as_ref()).map_or_else(Default::default, |row| tables.lock(row, self.used))
     }
 }
 
@@ -351,7 +352,7 @@ impl<'a> Holds<'a> {
                     Hold::Open(_) | Hold::Closed => return Err(StateAccessError::Terminated),
                 };
                 if let Some(run) = &mut state.run {
-                    run.refuse();
+                    run.refused = true;
                     return Err(StateAccessError::CommitInRun);
                 }
                 let done = armed.done?;
@@ -370,11 +371,12 @@ impl<'a> Holds<'a> {
         }
     }
 
-    /// Opens the gate for this view's attempt with its claimed `row`. Only
-    /// the leaf calls it: at the start of a single attempt, and at the first
-    /// call of a run. The attempt's end, a run's end, `abort`, or `clear`
-    /// closes it, so no earlier attempt is open.
-    pub(super) fn arm(&self, row: Option<Row>) {
+    /// Claims a row of the subscription of `tables`, and opens the gate for
+    /// this view's attempt with it. Only the leaf calls it: at the start of a
+    /// single attempt, and at the first call of a run. The attempt's end, a
+    /// run's end, `abort`, or `clear` closes it, so no earlier attempt is open.
+    pub(super) async fn arm<T: Tables>(&self, tables: &T) {
+        let row = OptionFuture::from(tables.subscription().map(Subscription::claim)).await;
         let mut state = self.gate.state.lock();
         state.hold = Hold::Open(Armed {
             row,

@@ -33,10 +33,9 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// The subscription of the list. A list with no table has none.
     fn subscription(&self) -> Option<&Arc<Subscription>>;
 
-    /// Locks each used slot in `row`. Also returns the batch of a slot that a
-    /// live guard locks. The object of a lent slot ends by a drop with its
-    /// guard, without `abort`.
-    fn lock(&self, row: &Row, used: u8) -> (Self::Held, Option<&'static str>);
+    /// Locks each used slot in `row`. The object of a lent slot ends by a
+    /// drop with its guard, without `abort`.
+    fn lock(&self, row: &Row, used: u8) -> Locked<Self>;
 
     /// Empties each used slot in `row`.
     fn clear(&self, row: &Row, used: u8);
@@ -104,6 +103,10 @@ pub trait Head: Clone + Send + Sync + 'static {
         self.table().filter(|table| used & (1 << table.bit()) != 0)
     }
 }
+
+/// The locked objects of one attempt, and the batch of a slot that a live
+/// guard locks.
+pub(crate) type Locked<T> = (<T as Tables>::Held, Option<&'static str>);
 
 /// Proof that every phase-1 step of a run returned `Ok`. Only `phases` makes
 /// it. An object reports `ready` to its lane only with it.
@@ -198,7 +201,7 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         (self.0.table().map(Table::subscription)).or_else(|| self.1.subscription())
     }
 
-    fn lock(&self, row: &Row, used: u8) -> (Self::Held, Option<&'static str>) {
+    fn lock(&self, row: &Row, used: u8) -> Locked<Self> {
         let (tail, lent) = self.1.lock(row, used);
         let Some(table) = self.0.used(used) else {
             return ((None, tail), lent);
@@ -255,20 +258,12 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 
     fn worst((head, tail): &mut Self::Held) -> Option<BatchFailure<Self::Error>> {
         let tail = T::worst(tail).map(|failure| failure.map(Cause::Tail));
-        let head_wins = head
-            .as_ref()
-            .and_then(Entry::category)
-            .is_some_and(|category| {
-                tail.as_ref()
-                    .is_none_or(|tail| category.severity() >= tail.category.severity())
-            });
-        if head_wins {
-            head.as_mut()
-                .and_then(Entry::take_failure)
-                .map(|failure| failure.map(Cause::Head))
-        } else {
-            tail
-        }
+        let head = head.as_mut().and_then(Entry::take_failure);
+        // The head comes last, so it wins a tie of severity.
+        [tail, head.map(|failure| failure.map(Cause::Head))]
+            .into_iter()
+            .flatten()
+            .max_by_key(|failure| failure.category.severity())
     }
 
     fn should_flush((head, tail): &Self::Held) -> bool {

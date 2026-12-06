@@ -6,7 +6,6 @@ use super::lane::{Committer, Decision, Lane, Vote, Voter};
 use super::step::{Scope, call, release};
 use super::tables::{Joined, Ready};
 use super::{Batch, Signal};
-use crate::error::ErrorCategory;
 use std::any::type_name;
 use std::mem::replace;
 use std::sync::Arc;
@@ -185,14 +184,6 @@ impl<B: Batch> Entry<B> {
                 self.step,
                 Step::Prepared | Step::Flushed | Step::Voted(_) | Step::Committed(_)
             ),
-        }
-    }
-
-    /// The category of a failed step.
-    pub(super) fn category(&self) -> Option<ErrorCategory> {
-        match &self.step {
-            Step::Failed(failure) => Some(failure.category),
-            _ => None,
         }
     }
 
