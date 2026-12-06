@@ -6,9 +6,8 @@
 //! Each wait borrows a [`LaneWait`] for its whole length. So the session
 //! counts the wait as lane time, and no budget of the member counts it.
 
-use super::{Answer, Failure, Gathered, Lane, Seat, abort};
+use super::{Answer, Failure, Gathered, Lane, Seat};
 use crate::batch::hold::LaneWait;
-use crate::batch::step::Scope;
 use crate::batch::tables::Joined;
 use crate::batch::{Batch, Signal};
 use opentelemetry::global::meter;
@@ -213,12 +212,10 @@ impl<B: Batch> Token<B> {
 
 impl<B: Batch> Drop for Token<B> {
     fn drop(&mut self) {
-        let object = {
-            let mut seats = self.lane.seats.lock();
-            seats.seats[self.seat].held = false;
-            seats.release(self.seat, &self.lane.subscription)
-        };
-        abort(object, Scope::Attempt);
+        let mut seats = self.lane.seats.lock();
+        seats.seats[self.seat].held = false;
+        seats.release(self.seat, &self.lane.subscription);
+        drop(seats);
         self.lane.task.notify_one();
     }
 }

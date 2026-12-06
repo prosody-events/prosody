@@ -157,19 +157,14 @@ impl<B> Lane<B> {
         loop {
             let mut woken = pin!(self.task.notified());
             woken.as_mut().enable();
-            {
+            let (ready, left) = {
                 let seating = self.seats.lock();
-                let mut ready = true;
-                for &index in seats {
-                    let seat = &seating.seats[index];
-                    if !seat.ready && !seat.held {
-                        return false;
-                    }
-                    ready &= seat.ready;
-                }
-                if ready {
-                    return true;
-                }
+                let mut members = seats.iter().map(|&index| &seating.seats[index]);
+                let ready = members.clone().all(|seat| seat.ready);
+                (ready, members.any(|seat| !seat.ready && !seat.held))
+            };
+            if ready || left {
+                return ready;
             }
             select! {
                 () = woken => {}

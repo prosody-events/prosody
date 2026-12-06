@@ -176,39 +176,32 @@ pub struct Lanes {
     limit: Duration,
 }
 
-impl<B> Seating<B> {
+impl<B: Batch> Seating<B> {
     /// Frees seat `index` when neither its member nor the lane holds it, and
-    /// gives its place back. Returns the object that the seat still held when
+    /// gives its place back. Aborts the object that the seat still held when
     /// no flush covered its work. A covered object drops.
-    fn release(&mut self, index: usize, subscription: &Subscription) -> Option<B> {
+    fn release(&mut self, index: usize, subscription: &Subscription) {
         let seat = &mut self.seats[index];
         if seat.held || seat.named {
-            return None;
+            return;
         }
         let covered = matches!(seat.answer, Answer::Flushed | Answer::Landed);
-        let object = seat.object.take().filter(|_| !covered);
+        abort(seat.object.take().filter(|_| !covered), Scope::Attempt);
         *seat = Seat::new(seat.joined);
         self.free.push(index);
         subscription.unplace();
-        object
     }
 
     /// Gives `answer` to each member of the gathering, and ends the
-    /// gathering. Takes the object of each member that left into `ended`.
-    fn answer(
-        &mut self,
-        wakes: &[Notify],
-        answer: Gathered,
-        subscription: &Subscription,
-        ended: &mut Vec<B>,
-    ) {
+    /// gathering. Aborts the object of each member that left.
+    fn answer(&mut self, wakes: &[Notify], answer: Gathered, subscription: &Subscription) {
         self.merged = 0;
         while let Some(index) = self.gathering.pop() {
             let seat = &mut self.seats[index];
             seat.answer = Answer::Gathered(answer);
             seat.named = false;
             wakes[index].notify_one();
-            ended.extend(self.release(index, subscription));
+            self.release(index, subscription);
         }
     }
 }
@@ -302,8 +295,9 @@ impl Drop for Lanes {
 }
 
 /// Aborts each of `objects`, which no flush finished, on a detached task.
+/// The task calls `abort`, so a caller can hold the seat mutex.
 fn abort<B: Batch>(objects: impl IntoIterator<Item = B>, scope: Scope) {
     for object in objects {
-        tokio::spawn(release::<B, _>("abort", scope, object.abort()));
+        tokio::spawn(async move { release::<B, _>("abort", scope, object.abort()).await });
     }
 }
