@@ -241,6 +241,7 @@ type Guard<B> = OwnedMappedMutexGuard<Option<B>, B>;
 /// The success of an attempt: the handler's output, and the flushed batch
 /// objects. After the source commits, the leaf calls `post_flush` of each
 /// object. Any other end drops them.
+#[cfg_attr(test, derive(Default))]
 pub struct Flushed<O, P> {
     output: O,
     objects: P,
@@ -368,13 +369,6 @@ impl<B> Debug for BatchGuard<'_, B> {
         f.debug_tuple("BatchGuard")
             .field(&type_name::<B>())
             .finish()
-    }
-}
-
-#[cfg(test)]
-impl<O: Default, P: Default> Default for Flushed<O, P> {
-    fn default() -> Self {
-        Self::new(O::default(), P::default())
     }
 }
 

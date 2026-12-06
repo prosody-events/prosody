@@ -250,7 +250,7 @@ impl<'a> Holds<'a> {
         self.gate.run()
     }
 
-    /// The gate itself, for the end of a run.
+    /// The gate itself, for the lease of an attempt or a run.
     pub(in crate::batch) fn gate(&self) -> &'a HoldGate {
         self.gate
     }

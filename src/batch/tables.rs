@@ -152,30 +152,15 @@ impl Tables for () {
 
     fn clear(&self, _row: &Row, _used: u8) {}
 
-    fn phase_one<'a>(
-        (): &'a mut (),
-        _share: Share<'a>,
-        _signal: Signal<'a>,
-    ) -> impl Future<Output = Tally> + Send + 'a {
+    fn phase_one((): &mut (), _: Share<'_>, _: Signal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    fn decide<'a>(
-        (): &'a mut (),
-        _joined: &'a Joined,
-        _share: Share<'a>,
-        _signal: Signal<'a>,
-    ) -> impl Future<Output = Tally> + Send + 'a {
+    fn decide((): &mut (), _: &Joined, _: Share<'_>, _: Signal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    async fn phase_two<'a>(
-        (): &'a mut (),
-        _ready: &'a Ready,
-        _share: Share<'a>,
-        _signal: Signal<'a>,
-    ) {
-    }
+    async fn phase_two((): &mut (), _: &Ready, _: Share<'_>, _: Signal<'_>) {}
 
     fn worst((): &mut ()) -> Option<BatchFailure<Infallible>> {
         None
@@ -235,11 +220,11 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         share: Share<'a>,
         signal: Signal<'a>,
     ) -> Tally {
-        let head = OptionFuture::from(
-            head.as_mut()
-                .map(|entry| entry.decide(joined, share, signal)),
-        );
-        let (head, tail) = join(head, T::decide(tail, joined, share, signal)).await;
+        let head = head
+            .as_mut()
+            .map(|entry| entry.decide(joined, share, signal));
+        let tail = T::decide(tail, joined, share, signal);
+        let (head, tail) = join(OptionFuture::from(head), tail).await;
         head.unwrap_or_default().with(tail)
     }
 
@@ -249,11 +234,14 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         share: Share<'a>,
         signal: Signal<'a>,
     ) {
-        let head = OptionFuture::from(
-            head.as_mut()
-                .map(|entry| entry.phase_two(ready, share, signal)),
-        );
-        join(head, T::phase_two(tail, ready, share, signal)).await;
+        let head = head
+            .as_mut()
+            .map(|entry| entry.phase_two(ready, share, signal));
+        join(
+            OptionFuture::from(head),
+            T::phase_two(tail, ready, share, signal),
+        )
+        .await;
     }
 
     fn worst((head, tail): &mut Self::Held) -> Option<BatchFailure<Self::Error>> {
