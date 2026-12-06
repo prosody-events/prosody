@@ -8,9 +8,9 @@ use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
-use color_eyre::eyre::ensure;
+use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
-use futures::future::join;
+use futures::future::{join, join3};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
 use std::pin::pin;
@@ -72,7 +72,7 @@ fn prop_signal_floor() {
 }
 
 /// Checks [`prop_signal_floor`] for one timing.
-async fn floor(timing: Timing) -> color_eyre::Result<()> {
+async fn floor(timing: Timing) -> Result<()> {
     let context = MockEventContext::<()>::new();
     let session = context.state(Registered::new(LifecycleAccess))?;
     let holds = session.holds();
@@ -80,20 +80,15 @@ async fn floor(timing: Timing) -> color_eyre::Result<()> {
     let clock = Clock::default();
     let signal = clock.signal();
     let start = Instant::now();
-    let cancel = timing.cancel.map(|at| {
-        let context = context.clone();
-        tokio::spawn(async move {
-            sleep(ms(at)).await;
-            context.cancel();
-        })
-    });
-    let shutdown = timing.shutdown.map(|at| {
-        let context = context.clone();
-        tokio::spawn(async move {
-            sleep(ms(at)).await;
-            context.request_shutdown();
-        })
-    });
+    let at = |time: Option<u16>, act: fn(&MockEventContext<()>)| {
+        let context = &context;
+        async move {
+            if let Some(time) = time {
+                sleep(ms(time)).await;
+                act(context);
+            }
+        }
+    };
     let fired = async {
         tokio::select! {
             () = signal.on_cancel() => Some(start.elapsed()),
@@ -107,12 +102,11 @@ async fn floor(timing: Timing) -> color_eyre::Result<()> {
             sleep(ms(length)).await;
         }
     };
-    let work = async { join(fired, lane).await.0 };
-    let fired = clock.watch(&context, ms(timing.floor), pin!(work)).await;
-    cancel
-        .into_iter()
-        .chain(shutdown)
-        .for_each(|task| task.abort());
+    let work = pin!(async { join(fired, lane).await.0 });
+    let watched = clock.watch(&context, ms(timing.floor), work);
+    let cancel = at(timing.cancel, MockEventContext::cancel);
+    let shutdown = at(timing.shutdown, MockEventContext::request_shutdown);
+    let (fired, (), ()) = join3(watched, cancel, shutdown).await;
 
     let floor = match timing.lane {
         Some((begin, length)) if begin < timing.floor => ms(timing.floor) + ms(length),
@@ -132,7 +126,7 @@ async fn floor(timing: Timing) -> color_eyre::Result<()> {
 /// that waits.
 #[test]
 fn prop_row_pool() {
-    fn property(pool: Pool) -> TestResult {
+    fn property(pool: Pool) -> Result<bool> {
         let rows = usize::from(pool.rows);
         let subscription = Subscription::new(rows, 0);
         let mut held: Vec<Row> = Vec::new();
@@ -143,10 +137,8 @@ fn prop_row_pool() {
                     let mut claim = Box::pin(subscription.claim());
                     match claim.as_mut().now_or_never() {
                         Some(row) if held.len() < rows => held.push(row),
-                        Some(_) => return TestResult::error("a claim beyond the pool succeeded"),
-                        None if held.len() < rows => {
-                            return TestResult::error("a claim waited while a row was free");
-                        }
+                        Some(_) => bail!("a claim beyond the pool succeeded"),
+                        None if held.len() < rows => bail!("a claim waited while a row was free"),
                         None => {
                             waiting.get_or_insert(claim);
                         }
@@ -156,20 +148,21 @@ fn prop_row_pool() {
                     held.swap_remove(usize::from(index) % held.len());
                     if let Some(mut claim) = waiting.take() {
                         let Some(row) = claim.as_mut().now_or_never() else {
-                            return TestResult::error("a release did not wake the waiting claim");
+                            bail!("a release did not wake the waiting claim");
                         };
                         held.push(row);
                     }
                 }
             }
             let indices: BTreeSet<usize> = held.iter().map(|row| row.index).collect();
-            if indices.len() != held.len() {
-                return TestResult::error(format!("two claims hold one row: {indices:?}"));
-            }
+            ensure!(
+                indices.len() == held.len(),
+                "two claims hold one row: {indices:?}"
+            );
         }
-        TestResult::passed()
+        Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(Pool) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(Pool) -> Result<bool>);
 }
 
 /// A duration of `value` milliseconds.

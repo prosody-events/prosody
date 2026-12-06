@@ -61,11 +61,7 @@ impl Subject for Typed {
         trace: &Trace,
         layout: Layout,
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError> {
-        let make = |def| Make {
-            def,
-            script: case.defs[def],
-            trace: trace.clone(),
-        };
+        let make = |def| Make::new(def, case.defs[def], trace);
         let definitions = (
             batch(make(0)).linger(case.defs[0].linger),
             batch_async(Open(make(1))).linger(case.defs[1].linger),

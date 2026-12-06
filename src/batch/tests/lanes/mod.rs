@@ -14,8 +14,10 @@ mod subject;
 mod time;
 
 use super::super::{
-    BatchConfigurationError, Holding, Layout, Tables, batch, register, run, shares,
+    AttemptError, BatchConfigurationError, Flushed, Holding, Layout, Tables, batch, register, run,
+    shares,
 };
+use super::paused;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
@@ -23,7 +25,7 @@ use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
-use color_eyre::eyre::{Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures::future::{join, join_all};
 use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Step, Trace};
 use quickcheck::{QuickCheck, TestResult};
@@ -31,7 +33,6 @@ use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
 use std::time::Duration;
 use subject::{Subject, Typed};
-use tokio::runtime::Builder;
 use tokio::select;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -101,30 +102,18 @@ fn prop_foreign_lane_isolation() {
 
 /// The isolation of one case of subject `S`.
 fn isolation<S: Subject>(case: Case) -> TestResult {
-    let runtime = match Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    let trace = Trace::default();
-    let traced = trace.clone();
-    // A broken rule can stop the lane task from ever ending a flight, so a
-    // probe's report ends the case at once.
-    let checked = runtime.block_on(async move {
-        select! {
-            checked = timeout(GUARD, run_case::<S>(&case, &traced)) => {
+    paused(async move {
+        let trace = Trace::default();
+        // A broken rule can stop the lane task from ever ending a flight, so
+        // a probe's report ends the case at once.
+        let checked = select! {
+            checked = timeout(GUARD, run_case::<S>(&case, &trace)) => {
                 checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
             }
-            () = traced.violated() => Err(eyre!("{:?}", traced.violations())),
-        }
-    });
-    match checked {
-        Ok(()) => TestResult::passed(),
-        Err(error) => TestResult::error(format!("{error:#}\n{:#?}", trace.entries())),
-    }
+            () = trace.violated() => Err(eyre!("{:?}", trace.violations())),
+        };
+        checked.wrap_err_with(|| format!("{:#?}", trace.entries()))
+    })
 }
 
 /// Runs every key of `case`, closes the lanes, and checks every oracle.
@@ -301,15 +290,10 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Res
 
     for object in 1..=objects {
         let count = |call: Call| calls(object).filter(|entry| entry.call == call).count();
+        let (made, dropped) = (count(Call::Made), count(Call::Dropped));
         ensure!(
-            count(Call::Made) == 1,
-            "object {object} made {} times",
-            count(Call::Made)
-        );
-        ensure!(
-            count(Call::Dropped) == 1,
-            "object {object} dropped {} times",
-            count(Call::Dropped)
+            made == 1 && dropped == 1,
+            "object {object} made {made} and dropped {dropped} times"
         );
         ensure!(
             count(Call::Abort) + count(Call::PostFlush) <= 1,
@@ -400,15 +384,11 @@ async fn linger_past_lane_limit_rejects() -> Result<()> {
     let layout = shared(1);
     let limit = layout.lane_limit();
     let definition = |linger| {
-        let make = Make {
-            def: 0,
-            script: Script {
-                linger,
-                ..plain(None)
-            },
-            trace: Trace::default(),
+        let script = Script {
+            linger,
+            ..plain(None)
         };
-        batch(make).linger(linger)
+        batch(Make::new(0, script, &Trace::default())).linger(linger)
     };
 
     let linger = limit + Duration::from_millis(1);
@@ -425,6 +405,19 @@ async fn linger_past_lane_limit_rejects() -> Result<()> {
     let (_, _, lanes) = register(definition(limit), layout)?;
     lanes.close().await;
     Ok(())
+}
+
+/// Runs one attempt that may join a lane, on a fresh context.
+async fn joined<T, Out, E, F, K>(
+    tables: &T,
+    call: K,
+) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
+where
+    T: Tables,
+    F: Future<Output = Result<Out, E>>,
+    K: FnOnce(Holding<Context, ()>) -> F,
+{
+    run(tables, &(), Duration::ZERO, true, Context::new(), call).await
 }
 
 /// A layout of `rows` rows whose lanes have room for every member.

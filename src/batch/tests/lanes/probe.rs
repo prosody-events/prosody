@@ -199,6 +199,18 @@ impl Work {
     }
 }
 
+impl Make {
+    /// The factory of definition `def`, whose objects follow `script` and
+    /// log to `trace`.
+    pub(super) fn new(def: usize, script: Script, trace: &Trace) -> Self {
+        Self {
+            def,
+            script,
+            trace: trace.clone(),
+        }
+    }
+}
+
 impl Batch for Work {
     type Error = ProbeError;
 

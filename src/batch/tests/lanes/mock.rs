@@ -1,18 +1,15 @@
 //! The mock check: in mock mode, each lane runs the group failure path, so a
 //! `merge` that breaks its contract shows in a test.
 
-use super::shared;
-use crate::batch::{Batch, Layout, Merge, Signal, batch, register, run};
+use super::{LINGER, joined, shared};
+use crate::batch::{Batch, HoldError, Layout, Merge, Signal, batch, register};
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, ensure};
 use futures::future::join_all;
 use parking_lot::Mutex;
-use serde_json::Value;
 use std::convert::Infallible;
 use std::future::ready;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// A batch whose `merge` copies the other object's records, or moves them
 /// out when it `drains`. A draining merge breaks the `Merge` contract: its
@@ -76,27 +73,15 @@ async fn landed_records(drains: bool) -> Result<usize> {
         mock: true,
         ..shared(2)
     };
-    let definition = batch(factory).linger(Duration::from_millis(100));
+    let definition = batch(factory).linger(LINGER);
     let (handle, tables, lanes) = register(definition, layout)?;
+    let handle = &handle;
     let attempts = (0..2).map(|id| {
-        let handle = &handle;
-        let tables = &tables;
-        run(
-            tables,
-            &(),
-            Duration::ZERO,
-            true,
-            MockEventContext::<Value>::new(),
-            move |context| async move {
-                context
-                    .batch(handle)
-                    .map_err(|_| ())?
-                    .records
-                    .get_mut()
-                    .push(id);
-                Ok::<_, ()>(())
-            },
-        )
+        joined(&tables, move |context| async move {
+            let mut object = context.batch(handle)?;
+            object.records.get_mut().push(id);
+            Ok::<_, HoldError>(())
+        })
     });
     let ended = join_all(attempts).await;
     lanes.close().await;

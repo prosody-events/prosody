@@ -1,22 +1,19 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
 use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace, Work};
-use super::{GUARD, LINGER, plain, shared};
+use super::{GUARD, LINGER, joined, plain, shared};
 use crate::batch::tests::commit;
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, Factory, Merge, Signal, Tables, batch, batch_async, register,
-    run,
+    AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
+    register,
 };
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::{join, join3, pending, ready};
 use parking_lot::Mutex;
-use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
@@ -57,14 +54,11 @@ async fn failed_flight_ends_a_left_member() -> Result<()> {
 /// attempt leaves while the factory or the flight runs.
 async fn left_member(fails: Step) -> Result<()> {
     let trace = Trace::default();
-    let make = Make {
-        def: 1,
-        script: Script {
-            late: true,
-            ..plain(Some(fails))
-        },
-        trace: trace.clone(),
+    let script = Script {
+        late: true,
+        ..plain(Some(fails))
     };
+    let make = Make::new(1, script, &trace);
     let layout = shared(3);
     let (leave, guard) = match fails {
         // The factory fails one step after the join. The guard comes before
@@ -107,11 +101,7 @@ async fn left_member(fails: Step) -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     let trace = Trace::default();
-    let make = Make {
-        def: 1,
-        script: plain(None),
-        trace: trace.clone(),
-    };
+    let make = Make::new(1, plain(None), &trace);
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), shared(1))?;
     let mut member = Box::pin(hold_one(&tables, &handle, 0));
     let seated = timeout(LINGER / 4, &mut member).await.is_err();
@@ -133,26 +123,9 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
 async fn a_stopped_lane_aborts_its_left_members() -> Result<()> {
     let aborts = Arc::new(AtomicUsize::new(0));
     let made = Arc::clone(&aborts);
-    let layout = shared(2);
-    let (handle, tables, lanes) = register(
-        batch(move || Stuck(Arc::clone(&made))).linger(LINGER),
-        layout,
-    )?;
-    let handle = &handle;
-    let attempt = || {
-        let context = MockEventContext::<Value>::new();
-        Box::pin(run(
-            &tables,
-            &(),
-            Duration::ZERO,
-            true,
-            context,
-            move |holding| async move {
-                drop(holding.batch(handle).map_err(|_| ProbeError)?);
-                Ok::<_, ProbeError>(())
-            },
-        ))
-    };
+    let definition = batch(move || Stuck(Arc::clone(&made))).linger(LINGER);
+    let (handle, tables, lanes) = register(definition, shared(2))?;
+    let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second) = (attempt(), attempt());
     let flying = timeout(LINGER * 2, join(&mut first, &mut second)).await;
     ensure!(flying.is_err(), "the members did not wait for the flight");
@@ -174,13 +147,8 @@ async fn a_stopped_lane_aborts_its_left_members() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn a_group_needs_two_members() -> Result<()> {
     let trace = Trace::default();
-    let make = Make {
-        def: 0,
-        script: plain(None),
-        trace: trace.clone(),
-    };
-    let layout = shared(2);
-    let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), layout)?;
+    let make = Make::new(0, plain(None), &trace);
+    let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), shared(2))?;
     let left = async {
         select! {
             _ = hold_one(&tables, &handle, 0) => {}
@@ -218,26 +186,9 @@ async fn a_merge_blocks_no_member() -> Result<()> {
         blocked: AtomicBool::new(false),
     });
     let made = Arc::clone(&merges);
-    let layout = shared(2);
-    let (handle, tables, lanes) = register(
-        batch(move || Slow(Arc::clone(&made))).linger(LINGER),
-        layout,
-    )?;
-    let handle = &handle;
-    let attempt = || {
-        let context = MockEventContext::<Value>::new();
-        Box::pin(run(
-            &tables,
-            &(),
-            Duration::ZERO,
-            true,
-            context,
-            move |holding| async move {
-                drop(holding.batch(handle).map_err(|_| ProbeError)?);
-                Ok::<_, ProbeError>(())
-            },
-        ))
-    };
+    let definition = batch(move || Slow(Arc::clone(&made))).linger(LINGER);
+    let (handle, tables, lanes) = register(definition, shared(2))?;
+    let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second) = (attempt(), attempt());
     let merging = timeout(GUARD, async {
         select! {
@@ -264,30 +215,17 @@ async fn a_merge_blocks_no_member() -> Result<()> {
 /// A mid-handler commit never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
-    let make = Make {
-        def: 0,
-        script: plain(None),
-        trace: Trace::default(),
-    };
-    let layout = shared(1);
-    let (handle, tables, lanes) = register(batch(make).linger(LINGER), layout)?;
-    let context = MockEventContext::<Value>::new();
-    let result = run(
-        &tables,
-        &(),
-        Duration::ZERO,
-        true,
-        context,
-        |holding| async move {
-            holding
-                .batch(&handle)
-                .map_err(|_| ProbeError)?
-                .hold(0, false);
-            let begun = Instant::now();
-            commit(&holding).await.map_err(|_| ProbeError)?;
-            Ok::<_, ProbeError>(begun.elapsed())
-        },
-    )
+    let make = Make::new(0, plain(None), &Trace::default());
+    let (handle, tables, lanes) = register(batch(make).linger(LINGER), shared(1))?;
+    let result = joined(&tables, |holding| async move {
+        holding
+            .batch(&handle)
+            .map_err(|_| ProbeError)?
+            .hold(0, false);
+        let begun = Instant::now();
+        commit(&holding).await.map_err(|_| ProbeError)?;
+        Ok::<_, ProbeError>(begun.elapsed())
+    })
     .await;
     lanes.close().await;
 
@@ -353,8 +291,7 @@ where
     F: AsyncFactory<Batch = Work>,
     T: Tables,
 {
-    let context = MockEventContext::<Value>::new();
-    run(tables, &(), Duration::ZERO, true, context, |holding| {
+    joined(tables, |holding| {
         HANDLER.scope((), async move {
             let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
             object.hold(id, false);
@@ -363,4 +300,14 @@ where
     })
     .await
     .is_ok()
+}
+
+/// Runs one attempt that accesses the object of `handle`. Returns whether
+/// the attempt succeeded.
+async fn access<F: Factory, T: Tables>(tables: &T, handle: &Handle<F>) -> bool {
+    let attempt = joined(
+        tables,
+        |holding| async move { holding.batch(handle).map(drop) },
+    );
+    attempt.await.is_ok()
 }

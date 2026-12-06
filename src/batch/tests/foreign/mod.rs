@@ -293,11 +293,16 @@ async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
     let log = Log::default();
     let ((handles, makes), tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
     let ((other, _), _) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
+    // The refusal of the sync and of the async access. An access that waits
+    // or does not fail with a hold error gives `None`.
     let refused = |context: &Holding<Context, ()>, handles: &[ForeignHandle]| {
         let mut make = || Ok(fake(&makes[0]));
         let held = DynEventContext::batch(context, &handles[0], &mut make).map(drop);
         let opened = DynEventContext::batch_async(context, &handles[2]).now_or_never();
-        (held.err(), opened.map(|opened| opened.map(drop).err()))
+        [Some(held), opened.map(|opened| opened.map(drop))].map(|access| match access {
+            Some(Err(OpenError::Hold(error))) => Some(error),
+            _ => None,
+        })
     };
     let kept = attempt(&tables, context(StageVote::Ready), |context| async move {
         let refused = refused(&context, &other);
@@ -306,24 +311,11 @@ async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
     .await;
     let (context, inside) = kept?.into_parts().0;
 
-    let unregistered = |error: &Option<OpenError<ForeignError>>| {
-        matches!(error, Some(OpenError::Hold(HoldError::Unregistered)))
-    };
-    ensure!(unregistered(&inside.0), "a sync access gave {:?}", inside.0);
-    ensure!(
-        inside.1.as_ref().is_some_and(unregistered),
-        "an async access gave {:?}",
-        inside.1
-    );
-    let (held, opened) = refused(&context, &handles);
-    let terminated = |error: &Option<OpenError<ForeignError>>| {
-        matches!(error, Some(OpenError::Hold(HoldError::Terminated)))
-    };
-    ensure!(terminated(&held), "a late sync access gave {held:?}");
-    ensure!(
-        opened.as_ref().is_some_and(terminated),
-        "a late async access gave {opened:?}"
-    );
+    let unregistered = [Some(HoldError::Unregistered); 2];
+    ensure!(inside == unregistered, "the accesses gave {inside:?}");
+    let late = refused(&context, &handles);
+    let terminated = [Some(HoldError::Terminated); 2];
+    ensure!(late == terminated, "the late accesses gave {late:?}");
     ensure!(log.entries().is_empty(), "an access made an object");
     Ok(())
 }

@@ -4,13 +4,13 @@
 use super::probe::{Call, HANDLER, Make, Open, ProbeError, Trace, Work};
 use super::script::Case;
 use super::subject::Subject;
-use super::{Context, LINGER, PLACES, plain, shared};
+use super::{Context, LINGER, PLACES, joined, plain, shared};
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
 use crate::batch::tests::foreign::{Fake, Maker, method};
 use crate::batch::{
     AsyncFactory, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignFactory,
-    ForeignHandle, Holding, Lanes, Layout, Methods, foreign_handles, foreign_set, register, run,
+    ForeignHandle, Holding, Lanes, Layout, Methods, foreign_handles, foreign_set, register,
 };
 use crate::consumer::event_context::DynEventContext;
 use color_eyre::eyre::{Result, ensure};
@@ -18,7 +18,6 @@ use futures::FutureExt;
 use futures::future::{join, ready};
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::Instant;
 
 /// The lane subject through the batch of a language client. Definition 0
@@ -38,11 +37,7 @@ impl Subject for Erased {
         trace: &Trace,
         layout: Layout,
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError> {
-        let make = |def| Make {
-            def,
-            script: case.defs[def],
-            trace: trace.clone(),
-        };
+        let make = |def| Make::new(def, case.defs[def], trace);
         let first = make(0);
         let at_once = Maker(move || ready(Ok(fake(first.make(), &first))).boxed());
         let open = Arc::new(Open(make(1)));
@@ -102,18 +97,11 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
     let (handles, tables, lanes) = Erased::register(&case, &trace, shared(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
-        run(
-            tables,
-            &(),
-            Duration::ZERO,
-            true,
-            Context::new(),
-            move |holding| {
-                HANDLER.scope((), async move {
-                    Erased::hold(&holding, handles, 0, id, id == 1).await
-                })
-            },
-        )
+        joined(tables, move |holding| {
+            HANDLER.scope((), async move {
+                Erased::hold(&holding, handles, 0, id, id == 1).await
+            })
+        })
     };
     let begun = Instant::now();
     let (kept, refused) = Box::pin(join(attempt(0), attempt(1))).await;

@@ -14,7 +14,7 @@ use crate::state::session::StageVote;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, ensure};
 use parking_lot::Mutex as SyncMutex;
-use quickcheck::{QuickCheck, TestResult};
+use quickcheck::QuickCheck;
 use std::sync::Arc;
 use std::thread::scope;
 use std::time::Duration;
@@ -40,7 +40,7 @@ const METHODS: [Methods; 5] = [
 /// is `linger`, so the class checks decide half of the cases.
 #[test]
 fn prop_foreign_definitions() {
-    fn property(keys: Vec<u8>, unknown: bool) -> TestResult {
+    fn property(keys: Vec<u8>, unknown: bool) -> Result<bool> {
         let keys: Vec<&str> = keys
             .into_iter()
             .map(|key| KEYS[usize::from(key) % KEYS.len()])
@@ -69,14 +69,14 @@ fn prop_foreign_definitions() {
             let linger = lingers.then_some(Duration::ZERO);
             let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, &keys, linger);
             let made = made.map(drop);
-            if made != expected {
-                let case = format!("class {class:?}, linger {lingers}");
-                return TestResult::error(format!("{case}: {made:?}, oracle {expected:?}"));
-            }
+            ensure!(
+                made == expected,
+                "class {class:?}, linger {lingers}: {made:?}, oracle {expected:?}"
+            );
         }
-        TestResult::passed()
+        Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool) -> Result<bool>);
 }
 
 /// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
