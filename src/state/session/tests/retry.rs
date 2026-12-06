@@ -6,7 +6,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::error::ErrorCategory;
 use crate::state::session::StageResult;
 use crate::state::tests::cell_suite::{Poison, value_cell};
-use crate::state::{CollectionId, StateName, StateType};
+use crate::state::{StateName, StateType};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail};
 
@@ -51,9 +51,8 @@ async fn failed_stage_repeats_with_the_buffer_whole() -> Result<()> {
     fx.dedup.insert(dedup_id).await?;
     promote_staged(&fx, staged).await?;
     for (name, expected) in [(&cart, b"c1"), (&wishlist, b"w1")] {
-        let id = CollectionId::new(fx.state_key.clone(), StateType::Application, name.clone());
         assert_eq!(
-            fx.committed(&id, &value_cell()).await?,
+            fx.committed(&fx.id(name), &value_cell()).await?,
             Some(Bytes::from_static(expected)),
             "{name:?} must commit its buffered value after the repeat",
         );

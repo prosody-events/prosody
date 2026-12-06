@@ -153,19 +153,17 @@ impl Arbitrary for Script {
             next.steps.pop();
             smaller.push(next);
         }
-        for next in [
-            Self {
+        if self.fault.is_some() {
+            smaller.push(Self {
                 fault: None,
                 ..self.clone()
-            },
-            Self {
+            });
+        }
+        if self.stop.is_some() {
+            smaller.push(Self {
                 stop: None,
                 ..self.clone()
-            },
-        ] {
-            if next.fault.is_some() != self.fault.is_some() || next.stop != self.stop {
-                smaller.push(next);
-            }
+            });
         }
         Box::new(smaller.into_iter())
     }

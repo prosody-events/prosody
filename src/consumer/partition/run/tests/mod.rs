@@ -103,11 +103,8 @@ fn prop_run_settles_as_singles() {
 /// the timer message sees that timer, and the key still settles as singles.
 #[test]
 fn split_run_lands_its_timer() -> Result<()> {
-    paused(run(Script {
-        messages: vec![(0, Step::Count), (0, Step::Timer), (0, Step::Poison)],
-        limit: 2,
-        heals: 0,
-    }))
+    let steps = [Step::Count, Step::Timer, Step::Poison];
+    paused(run(Script::one_key(&steps, 2)))
 }
 
 async fn run(script: Script) -> Result<()> {
@@ -358,11 +355,7 @@ fn one_run(mut queue: VecDeque<Event>, limit: usize) -> Result<Run<UncommittedMe
 ///
 /// Returns an error when the messages form no run.
 pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
-    let script = Script {
-        messages: vec![(0, Step::Count); count],
-        limit: count,
-        heals: 0,
-    };
+    let script = Script::one_key(&vec![Step::Count; count], count);
     let ([queue, ..], _ids) = events(&script, &tracker(count)).await?;
     let run = one_run(queue, count)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);

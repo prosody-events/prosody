@@ -81,6 +81,17 @@ pub(super) struct Leaf {
     signal: Option<Signal>,
 }
 
+impl Script {
+    /// The messages of key 0 that take `steps`, in runs of up to `limit`.
+    pub(super) fn one_key(steps: &[Step], limit: usize) -> Self {
+        Self {
+            messages: steps.iter().map(|&step| (0, step)).collect(),
+            limit,
+            heals: 0,
+        }
+    }
+}
+
 impl Leaf {
     pub(super) fn new(script: Arc<Script>, signal: Option<Signal>) -> Self {
         let attempts = (0..script.messages.len())

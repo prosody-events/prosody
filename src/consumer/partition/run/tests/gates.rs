@@ -30,20 +30,12 @@ use crate::timers::TimerType;
 #[test]
 fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
     TEST_RUNTIME.block_on(async {
-        let script = Script {
-            messages: vec![(0, Step::Count); 2],
-            limit: 2,
-            heals: 0,
-        };
         let calls = run_messages(2).await?;
 
         let store = MemoryTimerDeferStore::new(SpanRelation::default());
         let (topic, partition) = ("test-topic".into(), Partition::from(0_i32));
         let handler = TimerDeferHandler {
-            handler: DeduplicationHandler {
-                inner: LeafHandler::new(Leaf::new(Arc::new(script), None)),
-                store: MemoryDeduplicationStore::new(),
-            },
+            handler: fold(Step::Count),
             store: store.clone(),
             decider: AlwaysDefer,
             config: DeferConfiguration::builder()
@@ -81,16 +73,8 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
 #[test]
 fn failed_end_stops_the_run() -> Result<()> {
     TEST_RUNTIME.block_on(async {
-        let script = Script {
-            messages: vec![(0, Step::Timer); 2],
-            limit: 2,
-            heals: 0,
-        };
         let calls = run_messages(2).await?;
-        let handler = DeduplicationHandler {
-            inner: LeafHandler::new(Leaf::new(Arc::new(script), None)),
-            store: MemoryDeduplicationStore::new(),
-        };
+        let handler = fold(Step::Timer);
         for category in [
             ErrorCategory::Permanent,
             ErrorCategory::Transient,
@@ -112,4 +96,13 @@ fn failed_end_stops_the_run() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// The dedup fold over a leaf whose two messages of one key take `step`.
+fn fold(step: Step) -> DeduplicationHandler<LeafHandler<Leaf>, MemoryDeduplicationStore> {
+    let script = Script::one_key(&[step; 2], 2);
+    DeduplicationHandler {
+        inner: LeafHandler::new(Leaf::new(Arc::new(script), None)),
+        store: MemoryDeduplicationStore::new(),
+    }
 }

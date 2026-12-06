@@ -2,7 +2,7 @@
 //! promote repeats until it succeeds or shutdown stops it.
 
 use super::*;
-use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::middleware::tests::test_support::{committed_value, paused};
 use std::sync::atomic::AtomicBool;
 use tokio::join;
 use tokio::time::sleep;
@@ -45,8 +45,6 @@ async fn check_outcome(
     names: &[StateName],
     committed: bool,
 ) -> Result<()> {
-    use crate::state::tests::cell_suite::value_cell;
-
     ensure!(
         dedup.exists(id).await? == committed,
         "the dedup record does not match the outcome"
@@ -55,12 +53,7 @@ async fn check_outcome(
         let collection = CollectionId::new(key.clone(), StateType::Application, name.clone());
         ensure!(raw.marker_state(&collection).await?.staged.is_none());
         ensure!(
-            CellRead::<Values>::read(raw, &collection, value_cell().as_ref())
-                .await?
-                .0
-                .get()
-                .is_some()
-                == committed,
+            committed_value(raw, &collection).await?.is_some() == committed,
             "the committed state does not match the outcome"
         );
     }
@@ -131,17 +124,11 @@ fn prop_boundary_permanent_rejection() {
                 .set(json!(value))
                 .await?;
         }
-        let failures = 1 + u32::from(value % 3);
+        let promote = Poison::Collection(names[0].clone(), ErrorCategory::Permanent);
         cell.set_poison(Some(match mode {
             0 => Poison::WriteProvisional(names[0].clone(), ErrorCategory::Permanent),
-            3 => Poison::Collection(names[0].clone(), ErrorCategory::Permanent),
-            _ => Poison::Limited(
-                Box::new(Poison::Collection(
-                    names[0].clone(),
-                    ErrorCategory::Permanent,
-                )),
-                failures,
-            ),
+            3 => promote,
+            _ => Poison::Limited(Box::new(promote), 1 + u32::from(value % 3)),
         }));
 
         // The stopper bounds every mode. Only mode 3 needs it before settle

@@ -195,11 +195,7 @@ async fn signaled_run(
     let shutdown = Arc::new(shutdown);
     let shutdown_rx = shutdown.subscribe();
 
-    let script = Script {
-        messages: steps.iter().map(|&step| (0, step)).collect(),
-        limit,
-        heals: 0,
-    };
+    let script = Script::one_key(steps, limit);
     let signal = signal.map(|(at, phase)| Signal {
         at,
         phase,

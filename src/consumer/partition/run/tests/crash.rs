@@ -87,11 +87,8 @@ async fn crash(
     let dedup = MemoryDeduplicationStore::new();
     let registry = registry()?;
     let segment = Uuid::new_v4();
-    let script = Arc::new(Script {
-        messages: vec![(0, if clean { Step::Pass } else { Step::Count }); length],
-        limit: length,
-        heals: 0,
-    });
+    let step = if clean { Step::Pass } else { Step::Count };
+    let script = Arc::new(Script::one_key(&vec![step; length], length));
     let tracker = tracker(length);
     let ([queue, ..], ids) = events(&script, &tracker).await?;
     let stalled = Stalled {

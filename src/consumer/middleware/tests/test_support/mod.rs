@@ -36,7 +36,6 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{MemoryLoader, MessageLoader};
-use crate::state::cell::Committed;
 use crate::state::descriptor::tests::{TestSession, test_session_parts};
 use crate::state::descriptor::{Registered, StateDescriptor, ValueDescriptor, value_state};
 use crate::state::dirty::DirtyStore;
@@ -160,16 +159,13 @@ pub async fn is_provisional(
     Ok(stream.next().await.transpose()?.is_some())
 }
 
-/// Returns the resolved value from a settled `cart` cell.
+/// Returns the committed bytes of the Value cell of `id`.
 pub async fn committed_value(
     cell_store: &MemoryCellStore,
     id: &CollectionId,
 ) -> color_eyre::Result<Option<Bytes>> {
-    CellRead::<Values>::read(cell_store, id, value_cell().as_ref())
-        .await
-        .map(|(committed, _)| committed)
-        .map(Committed::into_inner)
-        .map_err(|error| color_eyre::eyre::eyre!("read committed: {error}"))
+    let (committed, _) = CellRead::<Values>::read(cell_store, id, value_cell().as_ref()).await?;
+    Ok(committed.into_inner())
 }
 
 /// Runs `work` on a new current-thread runtime with paused time. A property

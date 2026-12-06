@@ -167,10 +167,7 @@ async fn run(trace: LateTrace) -> Result<()> {
         .iter()
         .map(|name| StateName::try_new(*name))
         .collect::<Result<Vec<_>, _>>()?;
-    let ids: Vec<_> = names
-        .iter()
-        .map(|name| CollectionId::new(fx.state_key.clone(), StateType::Application, name.clone()))
-        .collect();
+    let ids: Vec<_> = names.iter().map(|name| fx.id(name)).collect();
     let refs: Vec<_> = ids
         .iter()
         .map(|id| CollectionRef::new(id.clone(), None))

@@ -10,7 +10,6 @@ use crate::error::RetryAlert;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::state::backend::AdmissionChecks;
-use crate::state::cell::Values;
 use crate::state::descriptor::Registered;
 use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
@@ -18,7 +17,7 @@ use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::MarkerIdentity;
 use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
-use crate::state::store::{CellRead, CellStore};
+use crate::state::store::CellStore;
 use crate::state::tests::support::{seal_attempt, seed_commit_evidence};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,

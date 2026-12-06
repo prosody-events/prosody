@@ -1,7 +1,5 @@
 use super::*;
-use crate::state::cell::Values;
 use crate::state::publisher::TopicRoutes;
-use crate::state::store::CellRead;
 use std::future::ready;
 
 // =========================================================================
@@ -126,14 +124,10 @@ pub async fn committed_json_value(
     name: &str,
 ) -> color_eyre::Result<Option<Value>> {
     let id = CollectionId::new(state_key, StateType::Application, StateName::try_new(name)?);
-    match Committed::into_inner(
-        CellRead::<Values>::read(cell_store, &id, value_cell().as_ref())
-            .await?
-            .0,
-    ) {
-        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        None => Ok(None),
-    }
+    let committed = committed_value(cell_store, &id).await?;
+    Ok(committed
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?)
 }
 
 /// Error of a [`StagingTransientHandler`] attempt, carrying its

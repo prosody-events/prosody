@@ -130,26 +130,13 @@ impl Fixture {
     /// Mints the per-event scope for `event` over clones of the shared store,
     /// dedup store, and the one partition-shared dirty workspace.
     fn session(&self, event: EventRef) -> EventStateScope<Session> {
-        EventStateScope::new(KeyedStateSession::new(SessionParts {
-            cell: self.cell_store(),
-            dirty: self.dirty.clone(),
-            dedup: self.dedup.clone(),
-            loader: (),
-            registry: self.registry.clone(),
-            state_key: self.state_key.clone(),
-            event,
-            dedup_ttl: CompactDuration::new(30),
-            checks: (),
-            routes: TopicRoutes::Unpublished,
-            termination: TerminationWatch::new(self.shutdown_rx.clone(), self.cancel_rx.clone()),
-        }))
+        self.session_with_cancel(event, self.cancel_rx.clone())
     }
 
-    /// Mints a session for `event` over a caller-owned cancel watch (sharing
-    /// the fixture's store, dedup store, dirty workspace, and key). Production
-    /// gives each event its own per-event cancel signal; the fixture's
-    /// shared channel cannot terminate one event alone, which the
-    /// stale-clone containment test needs.
+    /// Mints a session for `event` over a caller-owned cancel watch. Production
+    /// gives each event its own cancel signal. The fixture's shared channel
+    /// cannot terminate one event alone, which the stale-clone containment
+    /// test needs.
     fn session_with_cancel(
         &self,
         event: EventRef,
@@ -191,12 +178,13 @@ impl Fixture {
             .await?)
     }
 
+    /// The id of the application collection `name` of the fixture's key.
+    fn id(&self, name: &StateName) -> CollectionId {
+        CollectionId::new(self.state_key.clone(), StateType::Application, name.clone())
+    }
+
     fn value_id(&self) -> CollectionId {
-        CollectionId::new(
-            self.state_key.clone(),
-            StateType::Application,
-            self.value_name.clone(),
-        )
+        self.id(&self.value_name)
     }
 
     /// The durable committed bytes of `cell` in the collection `id`.
@@ -248,24 +236,12 @@ async fn commit_drains_only_its_collection() -> Result<()> {
     assert_eq!(outcome, StoreOutcome::Applied);
 
     // Cart's write is committed durably; wishlist's is still only buffered.
-    let cart_id = CollectionId::new(fx.state_key.clone(), StateType::Application, cart);
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &cart_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.id(&cart), &value_cell()).await?,
         Some(Bytes::from_static(b"a")),
     );
-    let wishlist_id = CollectionId::new(
-        fx.state_key.clone(),
-        StateType::Application,
-        wishlist.clone(),
-    );
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &wishlist_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.id(&wishlist), &value_cell()).await?,
         None,
         "the sibling collection's buffered op must not be written through",
     );
@@ -327,12 +303,9 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
 
     // Zero durable writes by the rollback: the committed row is still V, and
     // no provisional cell or event marker was created.
-    let cart_id = CollectionId::new(fx.state_key.clone(), StateType::Application, cart);
+    let cart_id = fx.id(&cart);
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &cart_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&cart_id, &value_cell()).await?,
         Some(Bytes::from_static(b"V")),
     );
     assert_eq!(fx.cells.provisional_coordinates(&cart_id).await, []);
