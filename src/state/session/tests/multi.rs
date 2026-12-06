@@ -5,14 +5,11 @@ use super::stage::{StageOp, cell_in};
 use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::marker::RunList;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::store::CellRead;
-use crate::state::tests::support::admit_collection;
-use crate::state::{CollectionRef, StateName, StateType};
+use crate::state::{StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
@@ -241,18 +238,9 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
             }
         }
 
-        admit_collection(
-            &fx.cell_store(),
-            &fx.dedup,
-            &CollectionRef::new(fx.value_id(), None),
-        )
-        .await?;
+        fx.admit_value().await?;
         for cell in &all {
-            let committed =
-                CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), cell.as_ref())
-                    .await?
-                    .0
-                    .into_inner();
+            let committed = fx.committed(&fx.value_id(), cell).await?;
             let expected = model.get(cell).cloned();
             ensure!(
                 committed == expected,

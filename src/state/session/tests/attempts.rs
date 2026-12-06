@@ -8,16 +8,14 @@
 use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::error::RetryAlert;
-use crate::state::cell::{Committed, ProvisionalWrite, Values};
+use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::CellKey;
 use crate::state::marker::RunList;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::store::{CellRead, CellStore};
+use crate::state::store::CellStore;
 use crate::state::tests::cell_suite::{bytes, cell_in};
-use crate::state::tests::support::{
-    admit_collection, admit_registered, listed, seed_commit_evidence,
-};
+use crate::state::tests::support::{admit_registered, listed, seed_commit_evidence};
 use crate::state::{CollectionId, CollectionRef, StateAccessError, StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
@@ -262,14 +260,8 @@ async fn run(trace: LateTrace) -> Result<()> {
 /// restores the base.
 #[tokio::test(start_paused = true)]
 async fn second_seal_abandons_the_event() -> Result<()> {
-    let fx = Fixture::with_collections(&COLLECTIONS[..1])?;
-    let names = [StateName::try_new(COLLECTIONS[0])?];
-    let id = CollectionId::new(
-        fx.state_key.clone(),
-        StateType::Application,
-        names[0].clone(),
-    );
-    let store = fx.cell_store();
+    let fx = Fixture::new()?;
+    let names = [fx.value_name.clone()];
     let cell = (0, 0);
 
     let base = fx.session(message(1).0);
@@ -288,15 +280,8 @@ async fn second_seal_abandons_the_event() -> Result<()> {
         "the second seal must store an abandoned stage result"
     );
 
-    let collection = CollectionRef::new(id.clone(), None);
-    ensure!(
-        admit_collection(&store, &fx.dedup, &collection).await?,
-        "admission must finish"
-    );
-    let committed = CellRead::<Values>::read(&store, &id, cell_in(0, 0).as_ref())
-        .await?
-        .0
-        .into_inner();
+    ensure!(fx.admit_value().await?, "admission must finish");
+    let committed = fx.committed(&fx.value_id(), &cell_in(0, 0)).await?;
     ensure!(
         committed == Some(bytes(1)),
         "the first stage committed {committed:?}"
@@ -309,8 +294,8 @@ async fn second_seal_abandons_the_event() -> Result<()> {
 /// next pin reads the write of the earlier call.
 #[tokio::test]
 async fn next_call_fences_the_earlier_call() -> Result<()> {
-    let fx = Fixture::with_collections(&COLLECTIONS[..1])?;
-    let names = [StateName::try_new(COLLECTIONS[0])?];
+    let fx = Fixture::new()?;
+    let names = [fx.value_name.clone()];
     let scope = fx.session(message(1).0);
     let first = scope.handle();
     write(&first, &names, &BTreeMap::from([((0, 0), 7)])).await;
@@ -357,10 +342,7 @@ async fn check_reads(
         let (id, key) = (&ids[cell.0], cell_in(0, cell.1));
         let expected = trace.expected(cell);
         let reader = fx.cells.read_committed(id, key.as_ref()).await;
-        let owner = CellRead::<Values>::read(&fx.cell_store(), id, key.as_ref())
-            .await?
-            .0
-            .into_inner();
+        let owner = fx.committed(id, &key).await?;
         ensure!(
             reader == expected && owner == expected,
             "{when}, {cell:?} reads {reader:?} and {owner:?}, expected {expected:?}"

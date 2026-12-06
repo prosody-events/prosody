@@ -134,129 +134,60 @@ fn flaky_session(
     Ok((session, cell_store, cart_id))
 }
 
-/// Asserts the `cart` cell has no durable residue — neither a
-/// provisional cell nor a committed value — via raw probes that no
-/// resolving read can heal.
-async fn assert_no_durable_cart(
-    cell_store: &MemoryCellStore,
-    cart_id: &CollectionId,
-) -> Result<()> {
-    assert!(
-        !is_provisional(cell_store, cart_id).await?,
-        "no provisional cell may exist",
-    );
-    assert_eq!(
-        committed_value(cell_store, cart_id).await?,
-        None,
-        "no committed value may exist",
-    );
-    Ok(())
-}
-
-/// The error-path marker gate, Permanent direction: a **final** Permanent
-/// error records the session's message marker best-effort — with NO stage
-/// (the buffered write must leave no durable residue) — so the
-/// failed-but-final message deduplicates instead of re-running its
-/// failure on every redelivery.
+/// The error-path marker gate. A final Permanent error of a message records
+/// its marker best-effort, so the failure deduplicates on redelivery. A final
+/// Transient error records no marker. A pure timer records no message marker
+/// on any path, because its session has no `message_marker()`. No final error
+/// stages the buffered write, and only a timer success promotes it. Every
+/// final commits its source.
 #[tokio::test]
-async fn err_permanent_records_the_marker_with_no_stage() -> Result<()> {
-    let dedup = FlakyMarkerDedup::new(0, ErrorCategory::Transient);
-    let (session, cell_store, cart_id) =
-        flaky_session(dedup.clone(), EventRef::Message { dedup_id: DEDUP_ID })?;
-    let context = MockEventContext::new().with_session(session);
-    // Stage a dirty write so "no stage" is a real claim, not vacuous.
-    let handle = context.state(Registered::new(cart()))?;
-    handle.set(json!({ "x": 1_i32 })).await?;
-
-    let handler = ProbeHandler::ok(0);
-    let (guard, committed, aborted) = RecordingGuard::new();
-
-    settle(
-        &handler,
-        context,
-        guard,
-        Err(TestError(ErrorCategory::Permanent, "final")),
-    )
-    .await;
-
-    assert_eq!(
-        dedup.recorded(),
-        vec![DEDUP_ID],
-        "a final Permanent error must record the message marker so the failure deduplicates",
-    );
-    assert_no_durable_cart(&cell_store, &cart_id).await?;
-    assert_eq!(committed.load(Ordering::SeqCst), 1, "final errors commit");
-    assert_eq!(aborted.load(Ordering::SeqCst), 0);
-    Ok(())
-}
-
-/// The error-path marker gate, Transient direction: the record is gated
-/// to Permanent. A Transient final (no retry layer below took it) is not
-/// handled, so its marker must not certify anything.
-#[tokio::test]
-async fn err_transient_never_records_the_marker() -> Result<()> {
-    let dedup = FlakyMarkerDedup::new(0, ErrorCategory::Transient);
-    let (session, cell_store, cart_id) =
-        flaky_session(dedup.clone(), EventRef::Message { dedup_id: DEDUP_ID })?;
-    let context = MockEventContext::new().with_session(session);
-    let handle = context.state(Registered::new(cart()))?;
-    handle.set(json!({ "x": 1_i32 })).await?;
-
-    let handler = ProbeHandler::ok(0);
-    let (guard, committed, aborted) = RecordingGuard::new();
-
-    settle(
-        &handler,
-        context,
-        guard,
-        Err(TestError(ErrorCategory::Transient, "final")),
-    )
-    .await;
-
-    assert!(
-        dedup.recorded().is_empty(),
-        "a Transient final error must NOT record a marker over never-staged state",
-    );
-    assert_no_durable_cart(&cell_store, &cart_id).await?;
-    assert_eq!(committed.load(Ordering::SeqCst), 1, "final errors commit");
-    assert_eq!(aborted.load(Ordering::SeqCst), 0);
-    Ok(())
-}
-
-/// A pure timer never records a message marker on any path:
-/// `message_marker()` is `None` on a timer session with no reload
-/// override, so the Ok, Permanent, and Transient finals all settle
-/// marker-free (the trigger commit is the timer's dedup).
-#[tokio::test]
-async fn pure_timer_never_records_a_message_marker() -> Result<()> {
-    let finals: [Result<u64, TestError>; 3] = [
-        Ok(0),
-        Err(TestError(ErrorCategory::Permanent, "final")),
-        Err(TestError(ErrorCategory::Transient, "final")),
+async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
+    let message = EventRef::Message { dedup_id: DEDUP_ID };
+    let timer = EventRef::Timer(TimerEventRef::new(
+        TimerType::Application,
+        CompactDateTime::from(1000_u32),
+        0,
+    ));
+    let (permanent, transient) = (ErrorCategory::Permanent, ErrorCategory::Transient);
+    let cases = [
+        (message, Err(permanent), vec![DEDUP_ID]),
+        (message, Err(transient), vec![]),
+        (timer, Ok(0), vec![]),
+        (timer, Err(permanent), vec![]),
+        (timer, Err(transient), vec![]),
     ];
-    for result in finals {
+    for (event, category, expected) in cases {
         let dedup = FlakyMarkerDedup::new(0, ErrorCategory::Transient);
-        let timer = EventRef::Timer(TimerEventRef::new(
-            TimerType::Application,
-            CompactDateTime::from(1000_u32),
-            0,
-        ));
-        let (session, _cell_store, _cart_id) = flaky_session(dedup.clone(), timer)?;
+        let (session, cell_store, cart_id) = flaky_session(dedup.clone(), event)?;
         let context = MockEventContext::new().with_session(session);
-        let handler = ProbeHandler::ok(0);
+        let handle = context.state(Registered::new(cart()))?;
+        handle.set(json!({ "x": 1_i32 })).await?;
         let (guard, committed, aborted) = RecordingGuard::new();
 
-        if result.is_ok() {
+        let result = category.map_err(|category| TestError(category, "final"));
+        let success = result.is_ok();
+        if success {
             let _ = end_attempt(&context, RunList::default()).await;
         }
-        settle(&handler, context, guard, result).await;
+        settle(&ProbeHandler::ok(0), context, guard, result).await;
 
-        assert!(
-            dedup.recorded().is_empty(),
-            "a pure timer must never record a message marker",
+        let case = format!("{event:?} with {category:?}");
+        ensure!(
+            dedup.recorded() == expected,
+            "{case} recorded {:?}",
+            dedup.recorded()
         );
-        assert_eq!(committed.load(Ordering::SeqCst), 1, "the trigger commits");
-        assert_eq!(aborted.load(Ordering::SeqCst), 0);
+        ensure!(
+            !is_provisional(&cell_store, &cart_id).await?,
+            "{case} left a provisional cell"
+        );
+        let promoted = committed_value(&cell_store, &cart_id).await?.is_some();
+        ensure!(promoted == success, "{case} promoted {promoted}");
+        let ends = (
+            committed.load(Ordering::SeqCst),
+            aborted.load(Ordering::SeqCst),
+        );
+        ensure!(ends == (1, 0), "{case} committed and aborted {ends:?}");
     }
     Ok(())
 }

@@ -22,10 +22,9 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead};
 use crate::state::tests::cell_suite::{MemoryDeduplicationStore, cell_at};
-use crate::state::tests::support::{CountingCellStore, admit_collection};
+use crate::state::tests::support::CountingCellStore;
 use crate::state::{
-    CollectionId, CollectionRef, CommitMode, EventRef, MemoryBackend, StateKey, StateName,
-    StateType,
+    CollectionId, CommitMode, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
@@ -384,26 +383,15 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
         bail!("the overwriting event must stage");
     };
     drop(staged);
-    admit_collection(
-        &fx.cell_store(),
-        &fx.dedup,
-        &CollectionRef::new(fx.value_id(), None),
-    )
-    .await?;
+    fx.admit_value().await?;
 
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), c0.as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.value_id(), &c0).await?,
         Some(Bytes::from_static(b"A")),
         "c0 restored to its own base",
     );
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), c1.as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.value_id(), &c1).await?,
         Some(Bytes::from_static(b"B")),
         "c1 restored to its own base",
     );

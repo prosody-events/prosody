@@ -211,7 +211,8 @@ async fn after_commit_or_abort_fires_with_expected_log_per_outcome() -> color_ey
     // distinguishes; each row's exact-log assertion also proves the
     // 1:1 invariant (exactly one apply hook fires per dispatch) for
     // that category, since the expected log contains exactly one
-    // `AfterCommit`/`AfterAbort` entry.
+    // `AfterCommit`/`AfterAbort` entry. Each row also runs through the
+    // pass-through middleware, which must forward the typed result unchanged.
     let permanent = TestError(ErrorCategory::Permanent, "permanent");
     let transient = TestError(ErrorCategory::Transient, "transient");
     let terminal = TestError(ErrorCategory::Terminal, "terminal");
@@ -242,14 +243,25 @@ async fn after_commit_or_abort_fires_with_expected_log_per_outcome() -> color_ey
 
     for (handler, expected_log, description) in cases {
         let log = handler.log.clone();
-        let context = MockEventContext::new();
-        let tracker = make_offset_tracker();
-        let uncommitted_offset = tracker.take(0).await?;
-        let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-        EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
-
-        assert_eq!(log.lock().clone(), expected_log, "{description}");
+        let wrapped = PassThroughMiddleware {
+            inner: handler.clone(),
+        };
+        for wrap in [false, true] {
+            log.lock().clear();
+            let context = MockEventContext::new();
+            let tracker = make_offset_tracker();
+            let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
+            if wrap {
+                EventHandler::on_message(&wrapped, context, message, DemandType::Normal).await;
+            } else {
+                EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
+            }
+            assert_eq!(
+                log.lock().clone(),
+                expected_log,
+                "{description}, wrapped: {wrap}"
+            );
+        }
     }
     Ok(())
 }
@@ -413,49 +425,6 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         T::settlement(result)
     }
-}
-
-#[tokio::test]
-async fn pass_through_middleware_forwards_output_to_inner_after_commit() -> color_eyre::Result<()> {
-    let inner = ProbeHandler::ok(7);
-    let log = inner.log.clone();
-    let middleware = PassThroughMiddleware { inner };
-    let context = MockEventContext::new();
-    let tracker = make_offset_tracker();
-    let uncommitted_offset = tracker.take(0).await?;
-    let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-    EventHandler::on_message(&middleware, context, message, DemandType::Normal).await;
-
-    // The inner handler observes both Handler (it ran) and AfterCommit
-    // (the middleware forwarded with Ok(7)).
-    assert_eq!(
-        log.lock().clone(),
-        vec![HookEvent::Handler, HookEvent::AfterCommit(Ok(7))],
-        "pass-through middleware forwards typed output unchanged",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn pass_through_middleware_forwards_after_abort_on_terminal() -> color_eyre::Result<()> {
-    let err = TestError(ErrorCategory::Terminal, "terminal");
-    let inner = ProbeHandler::err(0, err.clone());
-    let log = inner.log.clone();
-    let middleware = PassThroughMiddleware { inner };
-    let context = MockEventContext::new();
-    let tracker = make_offset_tracker();
-    let uncommitted_offset = tracker.take(0).await?;
-    let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-    EventHandler::on_message(&middleware, context, message, DemandType::Normal).await;
-
-    assert_eq!(
-        log.lock().clone(),
-        vec![HookEvent::Handler, HookEvent::AfterAbort(Err(err))],
-        "pass-through middleware forwards after_abort on terminal",
-    );
-    Ok(())
 }
 
 /// A permanent stage failure preserves committed state for the apply hook.

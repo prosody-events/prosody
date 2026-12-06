@@ -2,13 +2,15 @@ use super::*;
 use crate::batch::in_lane;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
-    MockEventContext, create_test_message, create_test_trigger,
+    MockEventContext, create_test_message, create_test_trigger, paused,
 };
 use crate::consumer::partition::run_messages;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use color_eyre::eyre::ensure;
+use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -60,13 +62,6 @@ impl MockHandler {
     fn with_delay(delay: Duration) -> Self {
         Self {
             delay: Some(delay),
-            ..Self::success()
-        }
-    }
-
-    fn failing() -> Self {
-        Self {
-            result: Err(TestError("handler failed")),
             ..Self::success()
         }
     }
@@ -219,171 +214,72 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn handler_completes_before_timeout_returns_ok() -> color_eyre::Result<()> {
-    let handler = MockHandler::success();
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_secs(10),
-    };
-    let context = MockEventContext::new();
-    let message = create_test_message()?;
+/// The timeout cancels a handler only when it overruns the timeout outside a
+/// lane, and the handler still returns its own result. A lane wait and a
+/// timeout past the range of the clock never cancel. The handler runs once,
+/// the event ends when the handler or the cancel ends it, and the cancel flag
+/// is clear afterwards. A delay is even and a timeout is odd, so no case ties.
+#[test]
+fn prop_timeout_cancels_only_an_overrun() {
+    fn property(
+        delay: Option<u8>,
+        timeout: Option<u8>,
+        failing: bool,
+        lane: bool,
+        timer: bool,
+    ) -> color_eyre::Result<()> {
+        let delay = delay.map(|ms| Duration::from_millis(2 * u64::from(ms)));
+        let timeout = timeout.map_or(Duration::MAX, |ms| {
+            Duration::from_millis(2 * u64::from(ms) + 1)
+        });
+        let handler = MockHandler {
+            delay,
+            lane,
+            result: if failing {
+                Err(TestError("handler failed"))
+            } else {
+                Ok(())
+            },
+            ..MockHandler::success()
+        };
+        let subject = TimeoutHandler {
+            handler: handler.clone(),
+            timeout,
+        };
+        let context = MockEventContext::new();
+        let (result, elapsed) = paused(async {
+            let start = Instant::now();
+            let result = if timer {
+                let trigger = create_test_trigger();
+                subject
+                    .on_timer(context.clone(), trigger, DemandType::Normal)
+                    .await
+            } else {
+                let message = create_test_message()?;
+                subject
+                    .on_message(context.clone(), message, DemandType::Normal)
+                    .await
+            };
+            Ok((result.map_err(|error| error.0), start.elapsed()))
+        })?;
 
-    let result = timeout_handler
-        .on_message(context, message, DemandType::Normal)
-        .await;
-
-    assert!(result.is_ok());
-    assert_eq!(handler.call_count(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn handler_completes_before_timeout_returns_handler_error() -> color_eyre::Result<()> {
-    let handler = MockHandler::failing();
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_secs(10),
-    };
-    let context = MockEventContext::new();
-    let message = create_test_message()?;
-
-    let result = timeout_handler
-        .on_message(context, message, DemandType::Normal)
-        .await;
-
-    assert!(result.is_err());
-    assert_eq!(handler.call_count(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn handler_exceeds_timeout_signals_cancellation_and_then_uncancels() -> color_eyre::Result<()>
-{
-    // Handler takes 100ms but timeout is 10ms
-    // After timeout, cancellation is signaled and we wait for handler
-    let handler = MockHandler::with_delay(Duration::from_millis(100));
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_millis(10),
-    };
-    let context = MockEventContext::new();
-    let message = create_test_message()?;
-
-    let result = timeout_handler
-        .on_message(context.clone(), message, DemandType::Normal)
-        .await;
-
-    // Handler should return error after seeing cancellation
-    assert!(result.is_err());
-    // Handler was invoked and responded to cancellation
-    assert_eq!(handler.call_count(), 1);
-    // Handler observed the cancellation signal during execution
-    assert!(handler.observed_cancellation());
-    // Cancellation flag should be reset after operation completes
-    assert!(!context.should_cancel());
-    Ok(())
-}
-
-/// Lane time does not count against the timeout: a handler that waits on a
-/// batch lane for twice the timeout is never cancelled.
-#[tokio::test(start_paused = true)]
-async fn lane_wait_never_times_out() -> color_eyre::Result<()> {
-    let timeout = Duration::from_millis(10);
-    let handler = MockHandler {
-        lane: true,
-        ..MockHandler::with_delay(timeout * 2)
-    };
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout,
-    };
-    let message = create_test_message()?;
-
-    let result = timeout_handler
-        .on_message(MockEventContext::new(), message, DemandType::Normal)
-        .await;
-
-    assert!(result.is_ok(), "the lane wait ended in {result:?}");
-    assert!(!handler.observed_cancellation());
-    Ok(())
-}
-
-/// A timeout past the range of the clock never fires.
-#[tokio::test(start_paused = true)]
-async fn unbounded_timeout_never_fires() -> color_eyre::Result<()> {
-    let handler = MockHandler::with_delay(Duration::from_secs(3600));
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::MAX,
-    };
-    let message = create_test_message()?;
-
-    let result = timeout_handler
-        .on_message(MockEventContext::new(), message, DemandType::Normal)
-        .await;
-
-    assert!(result.is_ok(), "the handler ended in {result:?}");
-    assert!(!handler.observed_cancellation());
-    Ok(())
-}
-
-#[tokio::test]
-async fn timer_handler_completes_before_timeout_returns_ok() {
-    let handler = MockHandler::success();
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_secs(10),
-    };
-    let context = MockEventContext::new();
-    let trigger = create_test_trigger();
-
-    let result = timeout_handler
-        .on_timer(context, trigger, DemandType::Normal)
-        .await;
-
-    assert!(result.is_ok());
-    assert_eq!(handler.call_count(), 1);
-}
-
-#[tokio::test]
-async fn timer_handler_exceeds_timeout_signals_cancellation_and_then_uncancels() {
-    // Timer handler takes 100ms but timeout is 10ms
-    let handler = MockHandler::with_delay(Duration::from_millis(100));
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_millis(10),
-    };
-    let context = MockEventContext::new();
-    let trigger = create_test_trigger();
-
-    let result = timeout_handler
-        .on_timer(context.clone(), trigger, DemandType::Normal)
-        .await;
-
-    // Handler should return error after seeing cancellation
-    assert!(result.is_err());
-    assert_eq!(handler.call_count(), 1);
-    // Handler observed the cancellation signal during execution
-    assert!(handler.observed_cancellation());
-    // Cancellation flag should be reset after operation completes
-    assert!(!context.should_cancel());
-}
-
-#[tokio::test]
-async fn timer_handler_error_passed_through() {
-    let handler = MockHandler::failing();
-    let timeout_handler = TimeoutHandler {
-        handler: handler.clone(),
-        timeout: Duration::from_secs(10),
-    };
-    let context = MockEventContext::new();
-    let trigger = create_test_trigger();
-
-    let result = timeout_handler
-        .on_timer(context, trigger, DemandType::Normal)
-        .await;
-
-    assert!(result.is_err());
-    assert_eq!(handler.call_count(), 1);
+        let overrun = !lane && delay.is_some_and(|delay| delay > timeout);
+        let expected = if overrun {
+            (Err("cancelled"), timeout)
+        } else {
+            let result = handler.result.clone().map_err(|error| error.0);
+            (result, delay.unwrap_or_default())
+        };
+        ensure!(
+            (result, elapsed) == expected,
+            "the handler ended in {result:?} after {elapsed:?}, expected {expected:?}"
+        );
+        ensure!(handler.observed_cancellation() == overrun);
+        ensure!(handler.call_count() == 1);
+        ensure!(!context.should_cancel(), "the cancel flag stayed set");
+        Ok(())
+    }
+    QuickCheck::new().quickcheck(
+        property as fn(Option<u8>, Option<u8>, bool, bool, bool) -> color_eyre::Result<()>,
+    );
 }

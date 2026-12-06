@@ -27,9 +27,10 @@ use crate::state::tests::cell_suite::{
     FailingCellStore, MemoryDeduplicationStore, Poison, PoisonHandle, value_cell,
 };
 pub(super) use crate::state::tests::support::seal_attempt as seal;
-use crate::state::tests::support::{assert_no_settlement_residue, probe};
+use crate::state::tests::support::{admit_collection, assert_no_settlement_residue, probe};
 use crate::state::{
-    CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType, StoreOutcome,
+    CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
+    StoreOutcome,
 };
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
@@ -172,7 +173,7 @@ impl Fixture {
     /// The Value bytes a fresh session reads **through its overlay** — the
     /// dirty short-circuit then the committed fall-through — minted over the
     /// shared dirty workspace. Unlike
-    /// [`committed_value`](Self::committed_value), a dirty cell left behind
+    /// [`committed`](Self::committed), a dirty cell left behind
     /// by a prior event surfaces here, so this is what catches the
     /// read-of-uncommitted corruption.
     async fn overlay_value(&self) -> Result<Option<Bytes>> {
@@ -198,14 +199,16 @@ impl Fixture {
         )
     }
 
-    /// Returns the durable committed Value bytes.
-    async fn committed_value(&self) -> Result<Option<Bytes>> {
-        Ok(
-            CellRead::<Values>::read(&self.cell_store(), &self.value_id(), value_cell().as_ref())
-                .await?
-                .0
-                .into_inner(),
-        )
+    /// The durable committed bytes of `cell` in the collection `id`.
+    async fn committed(&self, id: &CollectionId, cell: &CellKey) -> Result<Option<Bytes>> {
+        let read = CellRead::<Values>::read(&self.cell_store(), id, cell.as_ref()).await?;
+        Ok(read.0.into_inner())
+    }
+
+    /// Admits the Value collection. Returns whether admission finished.
+    async fn admit_value(&self) -> Result<bool> {
+        let collection = CollectionRef::new(self.value_id(), None);
+        admit_collection(&self.cell_store(), &self.dedup, &collection).await
     }
 }
 

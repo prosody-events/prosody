@@ -27,23 +27,17 @@ fn passthrough_wrappers_delegate_settlement() {
     {
         let ok: Result<(), SupportError> = Ok(());
         let err: Result<(), SupportError> = Err(SupportError(ErrorCategory::Permanent));
-        assert_eq!(W::settlement(ok.as_ref()), Settlement::Final, "{label} Ok");
+        // Over a Bypassed probe, both sides stay Bypassed, so the wrapper
+        // delegates and does not hardcode Final.
+        let sides = |settle: fn(Result<&(), &SupportError>) -> Settlement| {
+            [settle(ok.as_ref()), settle(err.as_ref())]
+        };
+        let (wrapped, probed) = (sides(W::settlement), sides(P::settlement));
+        assert_eq!(wrapped, [Settlement::Final; 2], "{label} over a final leaf");
         assert_eq!(
-            W::settlement(err.as_ref()),
-            Settlement::Final,
-            "{label} Err"
-        );
-        // Over a Bypassed probe, both sides stay Bypassed — the wrapper
-        // is delegating, not hardcoding Final.
-        assert_eq!(
-            P::settlement(ok.as_ref()),
-            Settlement::Bypassed,
-            "{label} probe Ok"
-        );
-        assert_eq!(
-            P::settlement(err.as_ref()),
-            Settlement::Bypassed,
-            "{label} probe Err"
+            probed,
+            [Settlement::Bypassed; 2],
+            "{label} over a bypassed probe"
         );
     }
 

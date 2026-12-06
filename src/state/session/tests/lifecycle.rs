@@ -10,8 +10,8 @@ use crate::state::marker::{EventEvidence, EventMarker, RunList};
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::cell_suite::value_cell;
-use crate::state::tests::support::{admit_collection, assert_no_settlement_residue};
-use crate::state::{CollectionRef, EventRef, StateName, StateType, StoreOutcome};
+use crate::state::tests::support::assert_no_settlement_residue;
+use crate::state::{EventRef, StateName, StateType, StoreOutcome};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
@@ -365,12 +365,7 @@ async fn run(trace: Trace) -> Result<()> {
                         checked_seal(&fx, &session, event, ev_model.buffered).await?
                     {
                         drop(staged);
-                        admit_collection(
-                            &fx.cell_store(),
-                            &fx.dedup,
-                            &CollectionRef::new(fx.value_id(), None),
-                        )
-                        .await?;
+                        fx.admit_value().await?;
                         // A raw probe: a rollback that skipped its store call
                         // would be healed to identical bytes by the loop-tail
                         // resolving reads and masked.
@@ -398,12 +393,7 @@ async fn run(trace: Trace) -> Result<()> {
             }
         }
 
-        admit_collection(
-            &fx.cell_store(),
-            &fx.dedup,
-            &CollectionRef::new(fx.value_id(), None),
-        )
-        .await?;
+        fx.admit_value().await?;
 
         // The shared dirty buffer is empty for the key — no per-event leak.
         ensure!(
@@ -418,7 +408,7 @@ async fn run(trace: Trace) -> Result<()> {
         );
         // The committed projection still tracks the model.
         ensure!(
-            fx.committed_value().await? == model,
+            fx.committed(&fx.value_id(), &value_cell()).await? == model,
             "the committed projection diverged from the model"
         );
     }
