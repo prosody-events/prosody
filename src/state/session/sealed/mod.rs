@@ -282,10 +282,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 }
 
 /// The message dedup id of a session. It is not on [`StateLifecycle`], so
-/// the settlement interface has no marker methods. Three users reach it
-/// through [`MarkerHandle`](super::MarkerHandle), never through a raw
-/// session: the message-defer reload sets the override, and the dedup
-/// filter and the settle boundary read it.
+/// the settlement interface has no marker methods. The message-defer reload
+/// sets the override and the dedup filter reads it, both through
+/// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
+/// lifecycle session.
 pub trait MarkerIdentity {
     /// Sets the reload override: the dedup id of the message that the
     /// current dispatch loaded from the defer queue. Only the message-defer
@@ -294,9 +294,9 @@ pub trait MarkerIdentity {
     /// The last call wins, and nothing clears the override. After an unclear
     /// queue advance, a retry of the same defer timer can load the next
     /// queued message, so the override must move to that id. A clear is not
-    /// necessary: each settle path that reads [`Self::message_marker`] ran
-    /// the inner handler of the final attempt, so that attempt's reload set
-    /// the override.
+    /// necessary. Each settle path that reads [`Self::message_marker`] ran the
+    /// inner handler of the final attempt. That attempt's reload set the
+    /// override.
     fn set_reload_marker(&self, marker: MessageMarker);
 
     /// The dedup id of this event: the id of a message session, the reload

@@ -19,9 +19,8 @@ use crate::state::registry::CollectionDef;
 /// It is `pub(crate)` so that framework code in other modules can name it.
 /// No crate-wide accessor exists. Code outside settle must write
 /// `context.state(Registered::new(LifecycleAccess))` and
-/// `use sealed::StateLifecycle` by hand, so each use stays easy to find. Dedup
-/// / defer-reload reach only the marker identity, through the narrow
-/// [`MarkerHandle`].
+/// `use sealed::StateLifecycle` by hand, so each use stays easy to find. The
+/// batch module, the event contexts, and the dedup run fold bind it too.
 ///
 /// [`EventContext::state`]: crate::consumer::event_context::EventContext::state
 #[derive(Clone, Copy, Debug)]
@@ -68,13 +67,10 @@ impl StateDescriptor for LifecycleAccess {
     }
 }
 
-/// The narrow marker-identity handle handed to the three
-/// [`MarkerIdentity`] audiences (defer-reload set,
-/// dedup read, settle read). Wraps a session clone but exposes **only** the
-/// two marker methods — never the raw session, so it cannot reach the
-/// settlement surface. This is the tunnel-narrowing enforcement: dedup and
-/// defer-reload bind [`MarkerAccess`] and get one of these, so they cannot
-/// import `sealed::StateLifecycle` and call `close_gate` / `seal`.
+/// The marker-identity handle of the defer reload and the dedup filter.
+/// It wraps a session clone but exposes only the two [`MarkerIdentity`]
+/// methods. It never gives the raw session, so it cannot reach the
+/// settlement surface.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
@@ -139,8 +135,8 @@ impl StateDescriptor for MarkerAccess {
     }
 }
 
-/// Crate-private extension giving the marker-identity audiences (defer-reload,
-/// dedup, and settle) one-call access to their event's [`MarkerHandle`]
+/// Crate-private extension giving the defer reload and the dedup filter
+/// one-call access to their event's [`MarkerHandle`]
 /// through the public [`EventContext::state`] method.
 pub(crate) trait MarkerAccessExt: EventContext {
     /// Binds the event's marker-identity handle. Fails with

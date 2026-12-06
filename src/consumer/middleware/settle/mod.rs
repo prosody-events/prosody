@@ -90,8 +90,8 @@ pub(crate) trait SettlementHandler: FallibleHandler {
 pub struct MarkerWrite(());
 
 /// The privilege to move a session epoch and to re-pin a context to it.
-/// Only this module can construct it, in [`next_attempt`], [`next_call`],
-/// and `fire_apply_hooks`. No other code can bump an epoch without a re-pin,
+/// Only this module can construct it, in `next_attempt`, `next_call`, and
+/// `fire_apply_hooks`. No other code can bump an epoch without a re-pin,
 /// and a leaked stale context clone cannot re-pin itself.
 ///
 /// It is `pub` because the public [`EventContext::redispatch`] names it.
@@ -328,8 +328,7 @@ async fn abandon_closed<'a, T, C, G>(
 
 /// Binds the sealed session lifecycle of `context` for the settlement
 /// boundary. Fails only when the context is terminated, because
-/// [`LifecycleAccess`] ignores registration. Other middleware uses the
-/// narrower marker interface.
+/// [`LifecycleAccess`] ignores registration.
 fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, StateAccessError> {
     context.state(Registered::new(LifecycleAccess))
 }
