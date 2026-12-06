@@ -24,14 +24,17 @@ use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
 use tracing::error;
 
-use super::{MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, fire_apply_hook};
+use super::{
+    MarkerWrite, RECORD_REQUIRED, SettlementAccess, SettlementHandler, abandon, abandon_closed,
+    fire_apply_hooks,
+};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::{Ran, RunIds, SplitCause};
 use crate::error::RetryAlert;
 use crate::state::retry::retry_until_done;
+use crate::state::session::StageResult;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
-use crate::state::session::{OpPermit, StageResult};
 
 /// What the dispatch of a run does next with its sources.
 pub(crate) enum RunOutcome<G> {
@@ -74,7 +77,10 @@ where
     let (first, rest) = match ran {
         Ran::Ended { first, rest, .. } => (first, rest),
         Ran::Split(cause, calls) => return split(handler, context, cause, guards, calls).await,
-        Ran::Abandoned(calls) => return abandon(handler, context, guards, calls).await,
+        Ran::Abandoned(calls) => {
+            abandon(handler, context, guards, calls.into_iter().rev()).await;
+            return RunOutcome::Abandoned;
+        }
     };
     let count = rest.len() + 1;
     let calls = || once(first).chain(rest).map(Ok);
@@ -85,9 +91,7 @@ where
         for guard in guards {
             guard.commit().await;
         }
-        for result in calls() {
-            fire_apply_hook(handler, context.clone(), true, result).await;
-        }
+        fire_apply_hooks(handler, &context, true, calls()).await;
         return RunOutcome::Settled;
     };
 
@@ -102,20 +106,15 @@ where
             .await
             .then_some(Records::Concurrent),
         Some(StageResult::Clean) => Some(Records::Ordered),
+        // A restore that shutdown stopped abandons the run.
         Some(stage @ StageResult::Rejected(_)) if count >= 2 => {
-            let restored = stage.restore(&alert, shutdown).await;
-            lifecycle.discard_dirty();
-            drop(permit);
-            let calls = calls().collect();
-            return split_end(
-                handler,
-                &context,
-                SplitCause::Stage,
-                guards,
-                calls,
-                restored,
-            )
-            .await;
+            if stage.restore(&alert, shutdown).await {
+                lifecycle.discard_dirty();
+                drop(permit);
+                fire_apply_hooks(handler, &context, false, calls().rev()).await;
+                return RunOutcome::Split(SplitCause::Stage, guards);
+            }
+            None
         }
         Some(stage @ StageResult::Rejected(_)) => stage
             .restore(&alert, shutdown)
@@ -130,8 +129,8 @@ where
         }
     };
     let Some(records) = records else {
-        let calls = calls().collect();
-        return abandon_held(handler, context, guards, calls, &lifecycle, permit).await;
+        abandon_closed(handler, context, guards, calls().rev(), &lifecycle, permit).await;
+        return RunOutcome::Abandoned;
     };
 
     let held = &lifecycle;
@@ -152,8 +151,8 @@ where
         Records::Skip => true,
     };
     if !recorded {
-        let calls = calls().collect();
-        return abandon_held(handler, context, guards, calls, &lifecycle, permit).await;
+        abandon_closed(handler, context, guards, calls().rev(), &lifecycle, permit).await;
+        return RunOutcome::Abandoned;
     }
 
     for guard in guards {
@@ -161,14 +160,13 @@ where
     }
     lifecycle.discard_dirty();
     drop(permit);
-    for result in calls() {
-        fire_apply_hook(handler, context.clone(), true, result).await;
-    }
+    fire_apply_hooks(handler, &context, true, calls()).await;
     RunOutcome::Settled
 }
 
 /// Restores the run's stage and discards its overlay, so each message can
-/// process again, alone. The batch objects of the run already aborted.
+/// process again, alone. The batch objects of the run already aborted. A
+/// restore that shutdown stopped abandons the run.
 async fn split<T, C, G>(
     handler: &T,
     context: C,
@@ -181,121 +179,19 @@ where
     C: EventContext<Payload = T::Payload>,
     G: Uncommitted + Send,
 {
-    let Ok(lifecycle) = context.settle_lifecycle() else {
-        return split_end(handler, &context, cause, guards, calls, true).await;
-    };
-    let permit = lifecycle.close_gate().await;
-    let stage = lifecycle.take_stage(&permit).unwrap_or(StageResult::Clean);
-    let restored = stage
-        .restore(&RetryAlert::default(), || context.is_shutdown())
-        .await;
-    lifecycle.discard_dirty();
-    drop(permit);
-    split_end(handler, &context, cause, guards, calls, restored).await
-}
-
-/// Splits a run whose stage `restored`, so each message processes again,
-/// alone. A stage that did not restore aborts every source.
-async fn split_end<T, C, G>(
-    handler: &T,
-    context: &C,
-    cause: SplitCause,
-    guards: Vec<G>,
-    calls: Vec<Result<T::Output, T::Error>>,
-    restored: bool,
-) -> RunOutcome<G>
-where
-    T: SettlementHandler,
-    C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
-{
-    if !restored {
-        return abort_all(handler, context, guards, calls).await;
-    }
-    hooks_newest_first(handler, context, calls).await;
-    RunOutcome::Split(cause, guards)
-}
-
-/// Abandons every source of the run under a new gate hold.
-async fn abandon<T, C, G>(
-    handler: &T,
-    context: C,
-    guards: Vec<G>,
-    calls: Vec<Result<T::Output, T::Error>>,
-) -> RunOutcome<G>
-where
-    T: SettlementHandler,
-    C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
-{
-    match context.settle_lifecycle() {
-        Ok(lifecycle) => {
-            let permit = lifecycle.close_gate().await;
-            abandon_held(handler, context, guards, calls, &lifecycle, permit).await
+    if let Ok(lifecycle) = context.settle_lifecycle() {
+        let permit = lifecycle.close_gate().await;
+        let stage = lifecycle.take_stage(&permit).unwrap_or(StageResult::Clean);
+        if !stage
+            .restore(&RetryAlert::default(), || context.is_shutdown())
+            .await
+        {
+            let calls = calls.into_iter().rev();
+            abandon_closed(handler, context, guards, calls, &lifecycle, permit).await;
+            return RunOutcome::Abandoned;
         }
-        Err(_) => abort_all(handler, &context, guards, calls).await,
+        lifecycle.discard_dirty();
     }
-}
-
-/// Abandons every source of the run under the held closed gate, in the order
-/// of [`abandon_closed`](super::abandon_closed). Leaves the stage result to
-/// admission, and fires `after_abort` for each call.
-///
-/// After a promote, admission records the rest of the ids from the run list.
-/// Without a stage, the recorded prefix filters its messages, and the rest
-/// runs again.
-async fn abandon_held<'a, T, C, G>(
-    handler: &T,
-    context: C,
-    guards: Vec<G>,
-    calls: Vec<Result<T::Output, T::Error>>,
-    lifecycle: &'a C::State,
-    permit: OpPermit<'a>,
-) -> RunOutcome<G>
-where
-    T: SettlementHandler,
-    C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
-{
-    if let Some(stage) = lifecycle.take_stage(&permit) {
-        stage.abandon().await;
-    }
-    for guard in guards {
-        guard.abort().await;
-    }
-    lifecycle.discard_dirty();
-    drop(permit);
-    hooks_newest_first(handler, &context, calls).await;
-    RunOutcome::Abandoned
-}
-
-/// Aborts every source of a run that has no gate to hold, and fires
-/// `after_abort` for each call.
-async fn abort_all<T, C, G>(
-    handler: &T,
-    context: &C,
-    guards: Vec<G>,
-    calls: Vec<Result<T::Output, T::Error>>,
-) -> RunOutcome<G>
-where
-    T: SettlementHandler,
-    C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
-{
-    for guard in guards {
-        guard.abort().await;
-    }
-    hooks_newest_first(handler, context, calls).await;
-    RunOutcome::Abandoned
-}
-
-/// Fires `after_abort` for each call, newest first.
-async fn hooks_newest_first<T, C>(handler: &T, context: &C, calls: Vec<Result<T::Output, T::Error>>)
-where
-    T: SettlementHandler,
-    C: EventContext<Payload = T::Payload>,
-{
-    for result in calls.into_iter().rev() {
-        fire_apply_hook(handler, context.clone(), false, result).await;
-    }
+    fire_apply_hooks(handler, &context, false, calls.into_iter().rev()).await;
+    RunOutcome::Split(cause, guards)
 }

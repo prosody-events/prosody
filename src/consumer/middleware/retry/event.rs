@@ -54,7 +54,7 @@ async fn finish<T, C, G>(
         Resolution::Abort(error) => {
             // Abort, from a terminal error or shutdown: abandon leaves any
             // stage result to admission.
-            abandon(handler, final_ctx, uncommitted, Err(error)).await;
+            abandon(handler, final_ctx, [uncommitted], [Err(error)]).await;
         }
     }
 }

@@ -105,7 +105,7 @@ pub struct MarkerWrite(());
 /// The attempt-boundary re-pin privilege. Opaque (the `MarkerWrite` idiom):
 /// its tuple field is private to this module, so `RepinProof(())` is
 /// constructible only here — the production mint sites are the
-/// `next_attempt` verb, the `next_call` verb, and the `fire_apply_hook`
+/// `next_attempt` verb, the `next_call` verb, and the `fire_apply_hooks`
 /// settle stamp.
 /// A partial reset (a lone epoch bump with no matching re-pin, or a re-pin with
 /// no reset) is therefore unwritable anywhere else, and a leaked stale context
@@ -210,7 +210,7 @@ pub(crate) async fn settle<T, C, G>(
     // before the settlement classification so a Terminal error abandons even
     // when a wrapper classifies it Bypassed.
     if category == Some(ErrorCategory::Terminal) {
-        abandon(handler, context, guard, result).await;
+        abandon(handler, context, [guard], [result]).await;
         return;
     }
 
@@ -218,7 +218,7 @@ pub(crate) async fn settle<T, C, G>(
     // has none. It has no state to settle.
     let Ok(lifecycle) = context.settle_lifecycle() else {
         guard.commit().await;
-        fire_apply_hook(handler, context, true, result).await;
+        fire_apply_hooks(handler, &context, true, [result]).await;
         return;
     };
 
@@ -258,7 +258,7 @@ pub(crate) async fn settle<T, C, G>(
         (_, _, stage) => restore(stage).await.then_some(Record::Skip),
     };
     let Some(record) = record else {
-        abandon_closed(handler, context, guard, result, &lifecycle, permit).await;
+        abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;
         return;
     };
 
@@ -268,7 +268,7 @@ pub(crate) async fn settle<T, C, G>(
             Record::Required => {
                 if !retry_until_done(&alert, shutdown, RECORD_REQUIRED, write).await {
                     // Admission completes any residue after source redelivery.
-                    abandon_closed(handler, context, guard, result, &lifecycle, permit).await;
+                    abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;
                     return;
                 }
             }
@@ -284,10 +284,10 @@ pub(crate) async fn settle<T, C, G>(
     guard.commit().await;
     lifecycle.discard_dirty();
     drop(permit);
-    fire_apply_hook(handler, context, true, result).await;
+    fire_apply_hooks(handler, &context, true, [result]).await;
 }
 
-/// Abandons the source and calls `after_abort`.
+/// Abandons each source, and calls `after_abort` for each result in order.
 ///
 /// The closed gate protects the dirty overlay discard. Admission resolves
 /// durable residue before the next dispatch. Hook reads project committed
@@ -295,8 +295,8 @@ pub(crate) async fn settle<T, C, G>(
 pub(crate) async fn abandon<T, C, G>(
     handler: &T,
     context: C,
-    guard: G,
-    result: Result<T::Output, T::Error>,
+    guards: impl IntoIterator<Item = G>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
@@ -306,22 +306,24 @@ pub(crate) async fn abandon<T, C, G>(
     // the fence must not depend on routing through `settle`.
     if let Ok(lifecycle) = context.settle_lifecycle() {
         let permit = lifecycle.close_gate().await;
-        abandon_closed(handler, context, guard, result, &lifecycle, permit).await;
+        abandon_closed(handler, context, guards, results, &lifecycle, permit).await;
     } else {
-        guard.abort().await;
-        fire_apply_hook(handler, context, false, result).await;
+        for guard in guards {
+            guard.abort().await;
+        }
+        fire_apply_hooks(handler, &context, false, results).await;
     }
 }
 
-/// Abandons the source under the held closed gate. Leaves the attempt's
+/// Abandons each source under the held closed gate. Leaves the attempt's
 /// stage result to admission, discards the dirty overlay, then releases the
-/// gate and calls `after_abort`. The permit proves that the caller holds a
-/// session gate, which is not reentrant.
-async fn abandon_closed<'a, T, C, G>(
+/// gate and calls `after_abort` for each result in order. The permit proves
+/// that the caller holds a session gate, which is not reentrant.
+pub(super) async fn abandon_closed<'a, T, C, G>(
     handler: &T,
     context: C,
-    guard: G,
-    result: Result<T::Output, T::Error>,
+    guards: impl IntoIterator<Item = G>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
     lifecycle: &'a C::State,
     permit: OpPermit<'a>,
 ) where
@@ -332,14 +334,16 @@ async fn abandon_closed<'a, T, C, G>(
     if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }
-    guard.abort().await;
+    for guard in guards {
+        guard.abort().await;
+    }
     lifecycle.discard_dirty();
     drop(permit);
-    fire_apply_hook(handler, context, false, result).await;
+    fire_apply_hooks(handler, &context, false, results).await;
 }
 
-/// The single site both apply hooks fire through. Stamps the hook's context
-/// view **current** — one bump-free re-pin (the second [`RepinProof`] mint
+/// The single site both apply hooks fire through, one hook for each result in
+/// order. Stamps each hook's context view **current** — one bump-free re-pin (the second [`RepinProof`] mint
 /// site) — before invoking, so a final hook's reads see settled state
 /// regardless of how many attempts ran or how deeply retry was nested. Inner
 /// resets advance the shared epoch during the outer attempt, leaving the
@@ -348,19 +352,21 @@ async fn abandon_closed<'a, T, C, G>(
 /// **no** epoch — settlement has closed the gate and no further attempt can
 /// begin, so re-pinning to the live epoch only re-enables the boundary's own
 /// context, never a genuinely-leaked stale clone (which keeps its old pin).
-pub(super) async fn fire_apply_hook<T, C>(
+pub(super) async fn fire_apply_hooks<T, C>(
     handler: &T,
-    context: C,
+    context: &C,
     commit: bool,
-    result: Result<T::Output, T::Error>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
-    let stamped = context.redispatch(RepinProof(()));
-    if commit {
-        handler.after_commit(stamped, result).await;
-    } else {
-        handler.after_abort(stamped, result).await;
+    for result in results {
+        let stamped = context.redispatch(RepinProof(()));
+        if commit {
+            handler.after_commit(stamped, result).await;
+        } else {
+            handler.after_abort(stamped, result).await;
+        }
     }
 }
