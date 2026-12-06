@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
-use crate::consumer::middleware::NextAttempt;
+use crate::consumer::middleware::next_attempt;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::tests::TestSession;
@@ -198,7 +198,7 @@ async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
     expect_unwind(scope, async move {
         // Advance the attempt boundary via the real verb — exactly what
         // retry runs between attempts — then panic mid-loop.
-        let context = context.next_attempt().await;
+        let context = next_attempt(context).await;
         let _hold = context;
         panic!("intermediate after_abort boom");
     })

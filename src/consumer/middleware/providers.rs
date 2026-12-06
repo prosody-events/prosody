@@ -1,11 +1,8 @@
-//! Basic handler providers for partition processing.
+//! The leaf adapter and the basic handler providers.
 //!
-//! Provides simple cloning-based providers that create handler instances for
-//! each Kafka topic-partition. These are the fundamental building blocks used
-//! by middleware to create per-partition handlers.
-//!
-//! These providers do not wrap an inner `FallibleHandler`; they vend a handler
-//! instance per partition.
+//! [`LeafHandler`] wraps the user's handler at the inner end of the
+//! middleware chain. The cloning providers vend one handler instance for each
+//! Kafka topic-partition.
 //!
 //! # Available Providers
 //!

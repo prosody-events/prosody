@@ -9,7 +9,7 @@ use super::hold::PLAIN;
 use super::{Call, Log, ProbeError, Steps, Tables, context, subscribe};
 use crate::batch::{Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::NextCall;
+use crate::consumer::middleware::next_call;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
@@ -82,7 +82,7 @@ async fn run(script: Script) -> Result<()> {
 
     for (index, used) in script.calls.iter().enumerate() {
         if index > 0 {
-            context = context.next_call().await;
+            context = next_call(context).await;
         }
         let used = *used;
         let (a, b) = (&a, &b);

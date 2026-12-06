@@ -11,7 +11,7 @@ use super::{RetryHandler, RetryWaitResult, wait_with_cancellation};
 use crate::Offset;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::{ClassifyError, ErrorCategory, NextAttempt};
+use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt};
 use crate::error::{RetryAlert, log_at};
 use crate::timers::Trigger;
 
@@ -251,7 +251,7 @@ impl<T> RetryHandler<T> {
                     // `after_abort` is the matching hook. Message cancellation
                     // counts as transient.
                     let expired = current.clone();
-                    current = current.next_attempt().await;
+                    current = next_attempt(current).await;
                     apply_abort(expired, error).await;
                 }
                 ErrorCategory::Permanent => {

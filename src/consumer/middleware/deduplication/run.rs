@@ -35,7 +35,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::run::{
     Cut, Ran, RunCall, RunHandler, RunMessages, SplitCause, abandons,
 };
-use crate::consumer::middleware::{FallibleHandler, NextCall, Settlement};
+use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -108,7 +108,7 @@ where
             if cut.is_some() {
                 break;
             }
-            call_context = call_context.next_call().await;
+            call_context = next_call(call_context).await;
             match step::<T>(call(&call_context, message).await, gate) {
                 Step::Next(output) => rest.push(output),
                 Step::Stop(stop, result) => {

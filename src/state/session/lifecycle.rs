@@ -2,8 +2,7 @@
 
 use super::KeyedStateSession;
 use super::sealed::{
-    MarkerIdentity, MessageMarker, OpPermit, Rejection, SessionGate, StageResult, StageVote,
-    StateLifecycle,
+    MarkerIdentity, MessageMarker, OpPermit, Rejection, StageResult, StageVote, StateLifecycle,
 };
 use super::stage::{committed_touched, stage_event};
 use crate::batch::Holds;
@@ -11,7 +10,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
-use crate::state::marker::{RunList, StageId};
+use crate::state::marker::{EventEvidence, RunList, StageId};
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
 use std::sync::Arc;
@@ -25,10 +24,6 @@ where
 {
     type Cell = B::Cell;
     type Checks = B::Checks;
-
-    fn gate(&self) -> &SessionGate {
-        &self.inner.gate
-    }
 
     async fn close_gate(&self) -> OpPermit<'_> {
         let event = self.inner.event;
@@ -69,9 +64,13 @@ where
         if names.is_empty() {
             return store(self, StageResult::Clean);
         }
-        let stage = StageId::new();
-        let dedup = self.message_marker().map(MessageMarker::into_uuid);
-        let touched = committed_touched(&inner.registry, names);
+        let evidence = EventEvidence {
+            stage: StageId::new(),
+            touched: committed_touched(&inner.registry, names),
+            evidence_ttl: inner.dedup_ttl,
+            dedup: self.message_marker().map(MessageMarker::into_uuid),
+            run,
+        };
         let step = Step {
             action: "stage the changes of the event",
             key: None,
@@ -83,7 +82,7 @@ where
             &RetryAlert::default(),
             || inner.termination.is_shutdown(),
             step,
-            || stage_event(inner, stage, dedup, &run, &touched),
+            || stage_event(inner, &evidence),
         )
         .await;
         store(
@@ -95,7 +94,7 @@ where
                     store: inner.overlay.lower().clone(),
                     registry: Arc::clone(&inner.registry),
                     key: inner.state_key.clone(),
-                    touched,
+                    touched: evidence.touched,
                 }),
                 StepOutcome::Abandon => StageResult::Abandoned,
             },

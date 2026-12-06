@@ -249,6 +249,7 @@ impl<'a> Deref for MutatePermit<'a> {
     }
 }
 
+// `WriteEngine::WriteInner` requires `DerefMut`, so keep this impl.
 impl<'a> DerefMut for MutatePermit<'a> {
     fn deref_mut(&mut self) -> &mut OpPermit<'a> {
         &mut self.0

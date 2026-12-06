@@ -16,8 +16,6 @@
 //! Apply hooks run after the permit drops. The boundary re-pins their context
 //! so reads observe the settled state.
 
-use std::future::Future;
-
 use tracing::error;
 
 use super::FallibleHandler;
@@ -134,45 +132,31 @@ impl RepinProof {
 /// dispatch context, runs the gate-held [`reset`](crate::state::session)
 /// transition (restore the stage, discard the dirty overlay, bump the epoch,
 /// and reopen the gate under one gate hold), and returns the re-pinned
-/// attempt-N+1 dispatch context. With [`NextCall`], it is one of the epoch's
+/// attempt-N+1 dispatch context. With [`next_call`], it is one of the epoch's
 /// two bump sites.
 ///
 /// The re-pin runs strictly after the reset, so a partial reset is
 /// unrepresentable, and the cancellation flag is deliberately NOT cleared here
 /// — outer cancellers own the sticky flag.
-pub(crate) trait NextAttempt: EventContext {
-    /// Advances this dispatch to its next attempt: reset then re-pin.
-    fn next_attempt(self) -> impl Future<Output = Self> + Send;
-}
-
-impl<C: EventContext> NextAttempt for C {
-    async fn next_attempt(self) -> Self {
-        // A stateless / invalidated context has no lifecycle to reset; the
-        // re-pin below is then a no-op rebuild. Mint site 1a (reset/bump).
-        if let Ok(session) = self.settle_lifecycle() {
-            session.reset(RepinProof(())).await;
-        }
-        // Mint site 1b (re-pin to the just-bumped epoch).
-        self.redispatch(RepinProof(()))
+pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
+    // A stateless / invalidated context has no lifecycle to reset; the
+    // re-pin below is then a no-op rebuild. Mint site 1a (reset/bump).
+    if let Ok(session) = context.settle_lifecycle() {
+        session.reset(RepinProof(())).await;
     }
+    // Mint site 1b (re-pin to the just-bumped epoch).
+    context.redispatch(RepinProof(()))
 }
 
 /// The run's verb between two calls. Consumes the context of call k, moves
 /// the session to the next epoch with its dirty overlay kept, and returns the
 /// re-pinned context of call k + 1. A handle of call k then fails
 /// `Terminated`.
-pub(crate) trait NextCall: EventContext {
-    /// Advances this dispatch to the next call of its run.
-    fn next_call(self) -> impl Future<Output = Self> + Send;
-}
-
-impl<C: EventContext> NextCall for C {
-    async fn next_call(self) -> Self {
-        if let Ok(session) = self.settle_lifecycle() {
-            session.next_call(RepinProof(())).await;
-        }
-        self.redispatch(RepinProof(()))
+pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
+    if let Ok(session) = context.settle_lifecycle() {
+        session.next_call(RepinProof(())).await;
     }
+    context.redispatch(RepinProof(()))
 }
 
 /// Ends one successful attempt: stages its keyed state for the settle
@@ -243,6 +227,12 @@ pub(crate) async fn settle<T, C, G>(
     let permit = lifecycle.close_gate().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
+    // A path that never sealed has no stage result to restore.
+    let restore = |stage: Option<StageResult<_, _>>| {
+        stage
+            .unwrap_or(StageResult::Clean)
+            .restore(&alert, shutdown)
+    };
     let record = match (
         T::settlement(result.as_ref()),
         category,
@@ -262,17 +252,10 @@ pub(crate) async fn settle<T, C, G>(
             None
         }
         // A rejected stage, a failure, or a bypassed result: restore first.
-        // A path that never sealed has no stage result to restore.
-        (settlement, category, stage) => {
-            let record =
-                if settlement == Settlement::Final && category == Some(ErrorCategory::Permanent) {
-                    Record::BestEffort
-                } else {
-                    Record::Skip
-                };
-            let stage = stage.unwrap_or(StageResult::Clean);
-            stage.restore(&alert, shutdown).await.then_some(record)
+        (Settlement::Final, Some(ErrorCategory::Permanent), stage) => {
+            restore(stage).await.then_some(Record::BestEffort)
         }
+        (_, _, stage) => restore(stage).await.then_some(Record::Skip),
     };
     let Some(record) = record else {
         abandon_closed(handler, context, guard, result, &lifecycle, permit).await;

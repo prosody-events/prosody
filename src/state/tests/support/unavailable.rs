@@ -34,7 +34,7 @@ use tokio::time::sleep;
 #[derive(Clone)]
 pub struct UnavailableState<P> {
     loader: MemoryLoader<P>,
-    /// Inert but present: the sealed lifecycle requires a gate accessor.
+    /// The session gate. Clones share it.
     gate: Arc<SessionGate>,
     /// The hold gate that a test leaf with batch tables arms.
     hold: Arc<HoldGate>,
@@ -90,6 +90,12 @@ where
     #[must_use]
     pub fn with_stage(self, stage: Duration) -> Self {
         Self { stage, ..self }
+    }
+
+    /// The session gate.
+    #[must_use]
+    pub fn gate(&self) -> &SessionGate {
+        &self.gate
     }
 
     /// Whether a seal of this stub or a clone returned.
@@ -290,10 +296,6 @@ where
 {
     type Cell = MemoryCellStore;
     type Checks = ();
-
-    fn gate(&self) -> &SessionGate {
-        &self.gate
-    }
 
     async fn close_gate(&self) -> OpPermit<'_> {
         // Inert session: nothing contends, so no wait tags are needed.

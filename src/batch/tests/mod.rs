@@ -316,7 +316,10 @@ fn guarded<F: Future>(work: F) -> impl Future<Output = color_eyre::Result<F::Out
 }
 
 /// The flush step of a mid-handler commit, under the session gate.
-async fn commit<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+async fn commit<C>(context: &C) -> Result<(), StateAccessError>
+where
+    C: EventContext<State = UnavailableState<Value>>,
+{
     let session = context.state(Registered::new(LifecycleAccess))?;
     let permit = session.gate().read().await;
     session.holds().commit(&permit).await

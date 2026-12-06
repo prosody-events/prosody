@@ -45,10 +45,6 @@ impl MessageMarker {
 /// clear-only collection has no cell writes. The durable marker stores
 /// coordinates. The stage result retains values so promote needs no cell
 /// reload.
-// `Vec`, not `SmallVec`: four inline entries make `Staged` 408 bytes, and
-// clippy's `large_enum_variant` then fires on `StageResult`. A boxed variant
-// would allocate once per staged event, as the `Vec` does. The fold at the
-// build site sizes the `Vec` once.
 pub struct StagedCollection {
     pub(super) collection: CollectionRef,
     pub(super) stage: FrozenStage,
@@ -93,6 +89,10 @@ pub enum StageVote {
 #[must_use]
 pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(super) store: S,
+    // `Vec`, not `SmallVec`: four inline entries make `Staged` 408 bytes, and
+    // clippy's `large_enum_variant` then fires on `StageResult`. A boxed
+    // variant would allocate once per staged event, as the `Vec` does. The
+    // fold at the build site sizes the `Vec` once.
     pub(super) collections: Vec<StagedCollection>,
     pub(super) checks: K,
     pub(super) key: Key,
@@ -205,12 +205,6 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// The admission proof store.
     type Checks: AdmissionChecks;
-
-    /// The session's operation gate (KV4) — the engine acquires each
-    /// operation's permit through this accessor. On the sealed lifecycle
-    /// trait, not on [`EventSession`](super::EventSession): the gate is
-    /// framework plumbing, never a handler surface.
-    fn gate(&self) -> &SessionGate;
 
     /// Closes the session's gate with one acquire and returns the permit. The
     /// gate phase becomes `Closed`. The wait warnings name this session's

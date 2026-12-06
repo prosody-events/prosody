@@ -11,7 +11,7 @@ use crate::state::dirty::{
     CellSnapshot, ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames,
 };
 use crate::state::identity::{CollectionId, CollectionRef};
-use crate::state::marker::{EventEvidence, FrozenStage, RunList, SectionClear, StageId};
+use crate::state::marker::{EventEvidence, FrozenStage, SectionClear};
 use crate::state::publication::PublicationStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
@@ -27,7 +27,6 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use std::iter::from_fn;
 use std::sync::Arc;
 use tokio::task::coop::cooperative;
-use uuid::Uuid;
 
 /// What a rejected restore costs.
 const STAGED_CELLS_STAY: &str = "The store rejected the restore. The staged changes stay until \
@@ -80,7 +79,7 @@ fn stage_chunks<I: Iterator<Item = (CellKey, Option<Bytes>)>>(
 /// collection, which writes resolved values at stage time.
 /// A `Cleared` cell in a cleared section is dropped on both arms. The clear's
 /// gap erase covers it, so the write stays row-disjoint.
-pub(super) async fn stage_collection<B: StateBackend, L>(
+async fn stage_collection<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     id: CollectionId,
     cleared: ClearedSections,
@@ -224,7 +223,7 @@ pub(super) fn committed_touched(
     Arc::from(&names[..])
 }
 
-/// Stages one attempt's buffered changes under `stage`.
+/// Stages one attempt's buffered changes under the stage id of `evidence`.
 ///
 /// Every collection stages concurrently, and each stage call returns before
 /// this function returns. A chunk write that failed or timed out can still
@@ -235,31 +234,20 @@ pub(super) fn committed_touched(
 /// whole for a repeat.
 pub(super) async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
-    stage: StageId,
-    dedup: Option<Uuid>,
-    run: &RunList,
-    touched: &Arc<[(StateType, StateName)]>,
+    evidence: &EventEvidence,
 ) -> Result<Option<Staged<B::Cell, B::Checks>>, StateAccessError> {
     let SessionInner {
         overlay,
         state_key,
-        dedup_ttl,
         checks,
         ..
     } = session;
-    let evidence = EventEvidence {
-        stage,
-        touched: Arc::clone(touched),
-        evidence_ttl: *dedup_ttl,
-        dedup,
-        run: run.clone(),
-    };
     let collections = overlay.dirty().touched(&state_key.key);
     let capacity = collections.len();
     let collections = stream::iter(collections)
         .map(|((state_type, name), cleared, cells)| {
             let id = CollectionId::new(state_key.clone(), state_type, name);
-            cooperative(stage_collection(session, id, cleared, cells, &evidence))
+            cooperative(stage_collection(session, id, cleared, cells, evidence))
         })
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)
         // Fold without a short circuit, so every stage call returns before a
