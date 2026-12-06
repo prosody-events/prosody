@@ -214,16 +214,15 @@ pub(crate) fn set(
         return Err(BatchConfigurationError::TooMany { count });
     }
     let mut definitions = definitions.into_iter();
-    let mut next = || definitions.next();
     Ok((
-        next(),
-        next(),
-        next(),
-        next(),
-        next(),
-        next(),
-        next(),
-        next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
+        definitions.next(),
     ))
 }
 
@@ -243,7 +242,7 @@ fn guard<'a>(
     slot: OwnedMutexGuard<Option<ForeignBatch>>,
     object: ForeignBatch,
 ) -> ForeignGuard<'a> {
-    object.owe();
+    object.held.owe();
     ForeignGuard(BatchGuard::new(OwnedMutexGuard::map(slot, |slot| {
         slot.insert(object)
     })))

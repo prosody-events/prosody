@@ -187,14 +187,14 @@ impl ForeignBatch {
     fn has(&self, method: Methods) -> bool {
         self.held.methods.has(method)
     }
-
-    /// Marks the object as holding work that no landed flush covers.
-    fn owe(&self) {
-        self.held.owes.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Held {
+    /// Marks the object as holding work that no landed flush covers.
+    fn owe(&self) {
+        self.owes.store(true, Ordering::Relaxed);
+    }
+
     fn settle(&self) {
         self.owes.store(false, Ordering::Relaxed);
     }
@@ -221,7 +221,7 @@ impl Batch for ForeignBatch {
     ) -> Option<impl Future<Output = Result<(), ForeignError>> + Send> {
         let broken = self.broken.take();
         (broken.is_some() || self.has(Methods::PRE_FLUSH)).then(|| {
-            self.owe();
+            self.held.owe();
             let object = &self.held.object;
             async move {
                 match broken {
