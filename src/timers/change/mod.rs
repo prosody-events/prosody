@@ -92,13 +92,12 @@ impl TimerChange {
     pub(crate) fn unschedule(&mut self, time: CompactDateTime) {
         match &mut self.0 {
             Change::Keep(entries) => set(entries, time, Entry::Unschedule),
-            Change::Scheduled(entries) => remove(entries, time),
             Change::Replace {
                 time: replaced,
                 unscheduled,
                 ..
             } if *replaced == time => *unscheduled = true,
-            Change::Replace { others, .. } => remove(others, time),
+            Change::Scheduled(others) | Change::Replace { others, .. } => remove(others, time),
         }
     }
 
@@ -148,22 +147,18 @@ impl TimerChange {
                     }
                 }
             }
-            Change::Scheduled(entries) => {
-                times.clear();
-                times.extend(entries.iter().map(|(time, _)| *time));
-            }
-            Change::Replace {
-                time,
-                unscheduled,
-                others,
-                ..
-            } => {
+            Change::Scheduled(others) | Change::Replace { others, .. } => {
                 times.clear();
                 times.extend(others.iter().map(|(time, _)| *time));
-                if !unscheduled {
-                    times.push(*time);
-                }
             }
+        }
+        if let Change::Replace {
+            time,
+            unscheduled: false,
+            ..
+        } = &self.0
+        {
+            times.push(*time);
         }
         times.sort_unstable();
         times.dedup();
@@ -307,11 +302,10 @@ where
     F: Future<Output = Result<(), E>>,
     E: Display,
 {
-    let result = write.instrument(span.clone()).await;
-    if let Err(error) = &result {
-        mark_failed(span, error);
-    }
-    result
+    write
+        .instrument(span.clone())
+        .await
+        .inspect_err(|error| mark_failed(span, error))
 }
 
 /// Sets the entry at `time`.
