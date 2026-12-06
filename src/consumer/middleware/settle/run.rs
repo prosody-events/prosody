@@ -107,19 +107,16 @@ where
             .then_some(Records::Concurrent),
         Some(StageResult::Clean) => Some(Records::Ordered),
         // A restore that shutdown stopped abandons the run.
-        Some(stage @ StageResult::Rejected(_)) if count >= 2 => {
-            if stage.restore(&alert, shutdown).await {
+        Some(stage @ StageResult::Rejected(_)) => {
+            let restored = stage.restore(&alert, shutdown).await;
+            if restored && count >= 2 {
                 lifecycle.discard_dirty();
                 drop(permit);
                 fire_apply_hooks(handler, &context, false, calls().rev()).await;
                 return RunOutcome::Split(SplitCause::Stage, guards);
             }
-            None
+            restored.then_some(Records::Skip)
         }
-        Some(stage @ StageResult::Rejected(_)) => stage
-            .restore(&alert, shutdown)
-            .await
-            .then_some(Records::Skip),
         Some(StageResult::Abandoned) | None => {
             error!(
                 "Prosody found no complete stage for a successful run. This is a defect. Prosody \

@@ -17,7 +17,7 @@ use opentelemetry::metrics::Histogram;
 use tracing::{Instrument, debug, debug_span, warn};
 
 use super::ShutdownPhase;
-use super::dispatch::{Services, guarded_dispatch, process_event};
+use super::dispatch::{Services, process_event};
 use super::keyed::{Arrival, Rest, Run};
 use crate::EventIdentity;
 use crate::consumer::event_context::TerminationSignals;
@@ -34,7 +34,6 @@ use crate::otel::SpanRelation;
 use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::EventSession;
-use crate::state::session::sealed::StateLifecycle;
 use crate::timers::store::TriggerStore;
 
 /// The length of each run, by how the run ended.
@@ -162,32 +161,31 @@ where
     let event = EventRef::Message {
         dedup_id: calls.ids().head(),
     };
-    let (scope, context) = services.open(key.clone(), event, Arrival::Queued);
-    scope.handle().holds().run_gate().open_run();
-    let cloned_context = context.clone();
-
-    let dispatch = async {
-        let ran = RunHandler::on_run(handler, context.clone(), &calls).await;
-        if !context.is_shutdown() {
-            alerts.abandoned(handler.abort_alert(), &calls, &ran);
-        }
-        // A run that ended settles one source for each call. The messages
-        // after the calls start a new attempt.
-        let (guards, rest) = match &ran {
-            Ran::Ended {
-                rest: later, cut, ..
-            } => {
-                let (guards, after) = run.cut(later.len() + 1);
-                (guards, after.map(|after| (*cut, after)))
+    let (outcome, settled, rest) = services
+        .dispatch(key.clone(), event, Arrival::Queued, |context| {
+            async {
+                let ran = RunHandler::on_run(handler, context.clone(), &calls).await;
+                if !context.is_shutdown() {
+                    alerts.abandoned(handler.abort_alert(), &calls, &ran);
+                }
+                // A run that ended settles one source for each call. The messages
+                // after the calls start a new attempt.
+                let (guards, rest) = match &ran {
+                    Ran::Ended {
+                        rest: later, cut, ..
+                    } => {
+                        let (guards, after) = run.cut(later.len() + 1);
+                        (guards, after.map(|after| (*cut, after)))
+                    }
+                    Ran::Split(..) | Ran::Abandoned(_) => (run.into_messages(), None),
+                };
+                let settled = guards.len();
+                let outcome = settle_run(handler, context, calls.ids(), guards, ran).await;
+                (outcome, settled, rest)
             }
-            Ran::Split(..) | Ran::Abandoned(_) => (run.into_messages(), None),
-        };
-        let settled = guards.len();
-        let outcome = settle_run(handler, context, calls.ids(), guards, ran).await;
-        (outcome, settled, rest)
-    };
-    let (outcome, settled, rest) = guarded_dispatch(&scope, dispatch.instrument(span)).await;
-    cloned_context.invalidate();
+            .instrument(span)
+        })
+        .await;
 
     let (settled, end) = match (&outcome, &rest) {
         (RunOutcome::Settled, None) => (settled, "settled"),

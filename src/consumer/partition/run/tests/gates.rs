@@ -8,7 +8,6 @@ use color_eyre::eyre::{Result, ensure, eyre};
 
 use super::{Leaf, Script, Step, run_messages};
 use crate::Partition;
-use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
@@ -21,9 +20,6 @@ use crate::consumer::middleware::tests::test_support::{
 };
 use crate::error::ErrorCategory;
 use crate::otel::SpanRelation;
-use crate::state::descriptor::Registered;
-use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
@@ -103,11 +99,6 @@ fn failed_end_stops_the_run() -> Result<()> {
             let context = MockEventContext::new()
                 .with_session(UnavailableState::new())
                 .with_timer_failures(1, category);
-            context
-                .state(Registered::new(LifecycleAccess))?
-                .holds()
-                .run_gate()
-                .open_run();
             let terminal = category == ErrorCategory::Terminal;
             let stopped = match handler.on_run(context, &calls).await {
                 Ran::Split(SplitCause::Phase, calls) => !terminal && calls.len() == 2,

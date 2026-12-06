@@ -41,8 +41,8 @@ pub(super) struct RunState {
 pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
 impl RunGate<'_> {
-    /// Puts the session in a run. The dispatch of a run calls it once, when
-    /// it creates the run's session.
+    /// Puts the session in a run. The fold of a run calls it once, before
+    /// the run's first call.
     pub(crate) fn open_run(self) {
         self.0.state.lock().run = Some(RunState::default());
     }

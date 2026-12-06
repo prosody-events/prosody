@@ -38,25 +38,27 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
-    /// Opens the keyed-state session of one dispatch on `key`, and its
+    /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
+    /// on its context under [`guarded_dispatch`], and then invalidates the
     /// context. The session of an event that waited in its key's queue gets
     /// a mark. The mark is not an argument of the session constructor,
     /// because that constructor has over a hundred callers.
     ///
-    /// The scope owns the dispatch's state lifetime. Its `Drop` clears the
-    /// dirty buffer. Keep it bound, and never use `let _`. It must drop after
-    /// the dispatch and `invalidate`, while per-key serialization still holds
-    /// the key. Thus, the next event for this key cannot observe stale dirty
-    /// state.
-    pub(super) fn open(
+    /// The session's scope drops last, while per-key serialization still
+    /// holds the key. Its `Drop` clears the dirty buffer, so the next event
+    /// for this key cannot observe stale dirty state.
+    pub(super) async fn dispatch<F, Fut>(
         self,
         key: Key,
         event: EventRef,
         arrival: Arrival,
-    ) -> (
-        EventStateScope<M::Session>,
-        PartitionEventContext<S, M::Session>,
-    ) {
+        dispatch: F,
+    ) -> Fut::Output
+    where
+        M::Session: EventSession<Loader: MessageLoader>,
+        F: FnOnce(PartitionEventContext<S, M::Session>) -> Fut,
+        Fut: Future,
+    {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
         let scope = self.state_manager.session(key.clone(), event, watch);
@@ -70,7 +72,9 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
             self.timer_manager.clone(),
             scope.handle(),
         );
-        (scope, context)
+        let output = guarded_dispatch(&scope, dispatch(context.clone())).await;
+        context.invalidate();
+        output
     }
 }
 
@@ -146,14 +150,15 @@ async fn process_record<S, M, Q, F, Fut>(
     // Recovery resolves the message with this exact recorded ID.
     let dedup_id = dedup_uuid_for_message(dedup_identity, message.message());
     let event = EventRef::Message { dedup_id };
-    let (scope, context) = services.open(message.key().clone(), event, arrival);
-    let cloned_context = context.clone();
     let _guard = message.process_scope();
     // Use the receive span so handler spans and `Span::current()` captures nest
     // below it.
     let receive_span = message.span();
-    guarded_dispatch(&scope, dispatch(context, message).instrument(receive_span)).await;
-    cloned_context.invalidate();
+    services
+        .dispatch(message.key().clone(), event, arrival, |context| {
+            dispatch(context, message).instrument(receive_span)
+        })
+        .await;
 }
 
 async fn process_timer<T, S, M, P>(
@@ -189,18 +194,15 @@ async fn process_timer<T, S, M, P>(
         trigger.time,
         trigger.tag,
     ));
-    let (scope, context) = services.open(firing.key().clone(), event, arrival);
-    let cloned_context = context.clone();
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
-    guarded_dispatch(
-        &scope,
-        handler
-            .on_timer(context, firing, DemandType::Normal)
-            .instrument(dispatch_span),
-    )
-    .await;
-    cloned_context.invalidate();
+    services
+        .dispatch(firing.key().clone(), event, arrival, |context| {
+            handler
+                .on_timer(context, firing, DemandType::Normal)
+                .instrument(dispatch_span)
+        })
+        .await;
 }
 
 /// Runs the dispatch of one unit under a panic-unwind guard. It is the one
