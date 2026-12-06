@@ -80,11 +80,34 @@ fn prop_foreign_definitions() {
 }
 
 /// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
-/// their handles in their order.
+/// their handles in their order. Each handle opens one object of its own
+/// definition for two accesses.
 #[tokio::test]
 async fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
     for count in 0..=MAX_DEFINITIONS + 1 {
-        handed(count).await?;
+        let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
+        let definitions = (0..count)
+            .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
+            .collect::<Result<_, _>>()?;
+        let set = foreign_set(definitions);
+        if count > MAX_DEFINITIONS {
+            let refused = Err(BatchConfigurationError::TooMany { count });
+            ensure!(set.map(drop) == refused, "{count} definitions passed");
+            continue;
+        }
+        let (handles, tables, _lanes) = register(set?, Layout::alone(1))?;
+        let handles = foreign_handles(handles);
+        ensure!(handles.len() == count, "{} handles", handles.len());
+        let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
+            for handle in handles.iter().flat_map(|handle| [handle, handle]) {
+                drop(DynEventContext::batch_async(&context, handle).await?);
+            }
+            Ok::<_, OpenError<ForeignError>>(())
+        })
+        .await;
+        ensure!(opened.is_ok(), "an access failed");
+        let order = order.lock().clone();
+        ensure!(order == (0..count).collect::<Vec<_>>(), "opened {order:?}");
     }
     Ok(())
 }
@@ -163,36 +186,5 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
     drain(&log).await;
     let ended = [Call::Made, Call::Abort, Call::Dropped];
     ensure!(log.calls(0) == ended, "calls {:?}", log.calls(0));
-    Ok(())
-}
-
-/// Registers `count` definitions in one subscription. Checks that more than
-/// [`MAX_DEFINITIONS`] fail, and that each handle opens one object of its own
-/// definition for two accesses.
-async fn handed(count: usize) -> Result<()> {
-    let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
-    let definitions = (0..count)
-        .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
-        .collect::<Result<_, _>>()?;
-    let set = foreign_set(definitions);
-    if count > MAX_DEFINITIONS {
-        let refused =
-            matches!(set, Err(BatchConfigurationError::TooMany { count: found }) if found == count);
-        ensure!(refused, "{count} definitions passed");
-        return Ok(());
-    }
-    let (handles, tables, _lanes) = register(set?, Layout::alone(1))?;
-    let handles = foreign_handles(handles);
-    ensure!(handles.len() == count, "{} handles", handles.len());
-    let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
-        for handle in handles.iter().flat_map(|handle| [handle, handle]) {
-            drop(DynEventContext::batch_async(&context, handle).await?);
-        }
-        Ok::<_, OpenError<ForeignError>>(())
-    })
-    .await;
-    ensure!(opened.is_ok(), "an access failed");
-    let order = order.lock().clone();
-    ensure!(order == (0..count).collect::<Vec<_>>(), "opened {order:?}");
     Ok(())
 }

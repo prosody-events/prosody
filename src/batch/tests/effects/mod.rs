@@ -7,7 +7,7 @@ mod script;
 
 use super::{
     Call, Context, Log, Make, ProbeError, STEPS, attempt, commit, context, output, paused,
-    subscribe,
+    subscribe, within,
 };
 use crate::batch::effects::Sends;
 use crate::batch::signal::Clock;
@@ -34,7 +34,6 @@ use std::fmt::Display;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::select;
 use tokio::task::yield_now;
 use tokio::time::sleep;
 
@@ -198,13 +197,10 @@ async fn run_script(script: Script) -> Result<()> {
         outer.uncancel();
         let context = outer.clone().with_session(state.clone());
         let stop = script.stop.filter(|_| attempt == 0);
-        let cancel = {
-            let context = context.clone();
-            async move {
-                if let Some(ms) = stop {
-                    sleep(Duration::from_millis(ms.into())).await;
-                    context.cancel();
-                }
+        let cancel = async {
+            if let Some(ms) = stop {
+                sleep(Duration::from_millis(ms.into())).await;
+                outer.cancel();
             }
         };
         let ledger = RefCell::new(Ledger::new(attempt, &stored(&outer))?);
@@ -334,17 +330,7 @@ impl Harness<'_> {
                 "a second access gave {second:?}"
             );
         }
-        let first = async {
-            let commit = self.commit(context);
-            let Some(yields) = step.dropped else {
-                return Some(commit.await);
-            };
-            select! {
-                biased;
-                committed = commit => Some(committed),
-                () = async { for _ in 0..yields { yield_now().await; } } => None,
-            }
-        };
+        let first = within(self.commit(context), step.dropped);
         let ops = async {
             yield_now().await;
             for op in &step.during {

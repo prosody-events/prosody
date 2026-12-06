@@ -257,18 +257,13 @@ async fn issue<C: EventContext>(
 
 /// Applies `call` to the model set of time indexes.
 fn change(set: &mut BTreeSet<u8>, call: Call) {
-    match call {
-        Call::Schedule(index) => {
-            set.insert(index);
-        }
-        Call::Unschedule(index) => {
-            set.remove(&index);
-        }
-        Call::Clear => set.clear(),
-        Call::Replace(index) => {
-            set.clear();
-            set.insert(index);
-        }
+    if matches!(call, Call::Clear | Call::Replace(_)) {
+        set.clear();
+    }
+    if let Call::Schedule(index) | Call::Replace(index) = call {
+        set.insert(index);
+    } else if let Call::Unschedule(index) = call {
+        set.remove(&index);
     }
 }
 

@@ -79,17 +79,12 @@ async fn left_member(fails: Step) -> Result<()> {
         Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + layout.lane_limit()),
     };
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
-    let left = async {
-        select! {
-            _ = hold_one(&tables, &handle, 0) => {}
-            () = sleep(leave) => {}
-        }
-    };
+    let left = timeout(leave, hold_one(&tables, &handle, 0));
     let (first, second) = (hold_one(&tables, &handle, 1), hold_one(&tables, &handle, 2));
     let stayed = timeout(guard, Box::pin(join3(left, first, second))).await;
     lanes.close().await;
 
-    let Ok(((), first, second)) = stayed else {
+    let Ok((_, first, second)) = stayed else {
         bail!("the members that stayed did not end");
     };
     ensure!(first && second, "a member that stayed failed");
@@ -159,16 +154,11 @@ async fn a_group_needs_two_members() -> Result<()> {
     let trace = Trace::default();
     let make = Make::new(0, plain(None), &trace);
     let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), shared(2))?;
-    let left = async {
-        select! {
-            _ = hold_one(&tables, &handle, 0) => {}
-            () = sleep(LINGER / 4) => {}
-        }
-    };
+    let left = timeout(LINGER / 4, hold_one(&tables, &handle, 0));
     let stayed = timeout(GUARD, Box::pin(join(left, hold_one(&tables, &handle, 1)))).await;
     lanes.close().await;
 
-    let Ok(((), stayed)) = stayed else {
+    let Ok((_, stayed)) = stayed else {
         bail!("the member that stayed did not end");
     };
     ensure!(stayed, "the member that stayed failed");

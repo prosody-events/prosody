@@ -4,7 +4,7 @@
 use super::foreign::Erased;
 use super::{
     Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, no_failed_end,
-    outcome, paused, subscribe, vote,
+    outcome, paused, subscribe, vote, within,
 };
 use crate::batch::tables::Tables;
 use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding, PhaseFailure};
@@ -13,10 +13,8 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
-use futures::{FutureExt, poll};
+use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-use std::pin::pin;
-use std::task::Poll;
 use tracing::Level;
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
@@ -79,7 +77,7 @@ enum Outcome {
 }
 
 /// A sequence of attempts on one subscription with one row. Each attempt
-/// runs to its end, or its future drops after `polls` polls.
+/// runs to its end, or its future drops after that many yields.
 #[derive(Clone, Debug)]
 struct Attempts(Vec<(Script, Option<u8>)>);
 
@@ -135,12 +133,12 @@ impl Script {
     /// each object.
     fn model<S: Subject>(&self) -> (Outcome, [Vec<Call>; OBJECTS]) {
         let mut calls: [Vec<Call>; OBJECTS] = Default::default();
-        let used = |id: usize| self.used[id];
-        for id in (0..OBJECTS).filter(|&id| used(id)) {
+        let used = || (0..OBJECTS).filter(|&id| self.used[id]);
+        for id in used() {
             calls[id].push(Call::Made);
         }
         if let Some(category) = self.handler {
-            for id in (0..OBJECTS).filter(|&id| used(id)) {
+            for id in used() {
                 calls[id].extend([Call::Abort, Call::Dropped]);
             }
             return (Outcome::Handler(category), only::<S>(calls));
@@ -148,29 +146,25 @@ impl Script {
 
         let mut failures = Vec::new();
         let mut flushed = [false; OBJECTS];
-        for id in (0..OBJECTS).filter(|&id| used(id)) {
+        for id in used() {
             let steps = self.steps[id];
-            let result = if steps.prepares {
-                steps.prepare
+            let (call, result) = if steps.prepares {
+                (Call::PreFlush, steps.prepare)
             } else {
-                steps.flush
+                (Call::Flush, steps.flush)
             };
-            calls[id].push(if steps.prepares {
-                Call::PreFlush
-            } else {
-                Call::Flush
-            });
+            calls[id].push(call);
             failures.extend(self.failure::<S>(result));
             flushed[id] = !steps.prepares && result.is_none();
         }
-        let prepared = (0..OBJECTS).any(|id| used(id) && self.steps[id].prepares);
+        let prepared = used().any(|id| self.steps[id].prepares);
         let stage = match self.vote {
             StageVote::Ready => None,
             StageVote::Rejected => prepared.then_some(Outcome::StageRejected),
             StageVote::Abandoned => Some(Outcome::StageAbandoned),
         };
         if stage.is_none() && failures.is_empty() {
-            for id in (0..OBJECTS).filter(|&id| used(id) && self.steps[id].prepares) {
+            for id in used().filter(|&id| self.steps[id].prepares) {
                 calls[id].push(Call::Flush);
                 failures.extend(self.failure::<S>(self.steps[id].flush));
                 flushed[id] = self.steps[id].flush.is_none();
@@ -190,7 +184,7 @@ impl Script {
             (None, Some(batch)) => Outcome::Batch(batch),
             (None, None) => Outcome::Ok,
         };
-        for id in (0..OBJECTS).filter(|&id| used(id)) {
+        for id in used() {
             if outcome == Outcome::Ok {
                 calls[id].push(Call::PostFlush);
             } else if !flushed[id] {
@@ -335,23 +329,8 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
             // handler cancels the attempt when those steps are late.
             let script = Script { steps, ..script };
             log.clear();
-            let ended = {
-                let context = context(script.vote);
-                let mut attempt = pin!(attempt::<S>(&tables, &handles, context, &script));
-                match polls {
-                    None => Some(attempt.await),
-                    Some(polls) => {
-                        let mut ended = None;
-                        for _ in 0..polls {
-                            if let Poll::Ready(outcome) = poll!(attempt.as_mut()) {
-                                ended = Some(outcome);
-                                break;
-                            }
-                        }
-                        ended
-                    }
-                }
-            };
+            let context = context(script.vote);
+            let ended = within(attempt::<S>(&tables, &handles, context, &script), polls).await;
             drain(&log).await;
 
             for (id, object) in steps.iter().enumerate() {

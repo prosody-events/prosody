@@ -3,6 +3,7 @@
 
 use super::PLACES;
 use super::probe::{Script, Step};
+use crate::batch::tests::vote;
 use crate::consumer::DemandType;
 use crate::state::session::StageVote;
 use quickcheck::{Arbitrary, Gen};
@@ -122,12 +123,6 @@ impl Attempt {
 
     fn arbitrary(g: &mut Gen, clean: bool, first: bool) -> Self {
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 6 == 0;
-        let votes = [
-            StageVote::Ready,
-            StageVote::Ready,
-            StageVote::Rejected,
-            StageVote::Abandoned,
-        ];
         let routes = [
             Route::Normal,
             Route::Normal,
@@ -153,11 +148,7 @@ impl Attempt {
                 millis(g, 650)
             },
             stage: millis(g, 300),
-            vote: if clean {
-                StageVote::Ready
-            } else {
-                *g.choose(&votes).unwrap_or(&StageVote::Ready)
-            },
+            vote: if clean { StageVote::Ready } else { vote(g) },
             route: if eligible {
                 Route::Normal
             } else {

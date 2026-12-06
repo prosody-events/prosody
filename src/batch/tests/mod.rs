@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Builder;
+use tokio::select;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -395,6 +396,19 @@ async fn drain(log: &Log) {
             return;
         }
         yield_now().await;
+    }
+}
+
+/// Runs `work` to its end, or drops it after `yields` yields of the caller.
+/// Each yield first polls `work` again. Gives `None` when `work` dropped.
+async fn within<F: Future>(work: F, yields: Option<u8>) -> Option<F::Output> {
+    let Some(yields) = yields else {
+        return Some(work.await);
+    };
+    select! {
+        biased;
+        output = work => Some(output),
+        () = async { for _ in 0..yields { yield_now().await; } } => None,
     }
 }
 
