@@ -37,42 +37,48 @@ const METHODS: [Methods; 5] = [
 /// A definition passes exactly when each key is `linger` and its class, when
 /// it has one, has the methods that it needs. The first unknown key fails
 /// it. Then a class without `flush` fails it. Then a class of a definition
-/// with a linger fails it when the class has no `merge`.
+/// with a linger fails it when the class has no `merge`. Each case checks
+/// every class, with and without a linger. When `unknown` is false, each key
+/// is `linger`, so the class checks decide half of the cases.
 #[test]
 fn prop_foreign_definitions() {
-    fn property(class: Option<u8>, keys: Vec<u8>, lingers: bool) -> TestResult {
+    fn property(keys: Vec<u8>, unknown: bool) -> TestResult {
         let keys: Vec<&str> = keys
             .into_iter()
             .map(|key| KEYS[usize::from(key) % KEYS.len()])
+            .filter(|key| unknown || *key == "linger")
             .collect();
-        let class = class.map(|bits| bits % (1 << METHODS.len()));
-        let methods = class.map(|bits| {
-            (0..METHODS.len())
-                .filter(|bit| bits & (1 << bit) != 0)
-                .fold(Methods::default(), |methods, bit| methods | METHODS[bit])
-        });
-        let expected = if let Some(key) = keys.iter().find(|key| **key != "linger") {
-            Err(BatchConfigurationError::UnknownOption {
-                key: (*key).to_owned(),
-            })
-        } else {
-            match class {
-                Some(bits) if bits & 1 == 0 => Err(MissingMethod::Flush),
-                Some(bits) if lingers && bits & 2 == 0 => Err(MissingMethod::Merge),
-                _ => Ok(()),
+        let unknown = keys.iter().find(|key| **key != "linger");
+        let classes = (0..1 << METHODS.len()).map(Some).chain([None]);
+        for (class, lingers) in classes.flat_map(|class| [(class, false), (class, true)]) {
+            let methods = class.map(|bits: u8| {
+                (0..METHODS.len())
+                    .filter(|bit| bits & (1 << bit) != 0)
+                    .fold(Methods::default(), |methods, bit| methods | METHODS[bit])
+            });
+            let expected = if let Some(key) = unknown {
+                Err(BatchConfigurationError::UnknownOption {
+                    key: (*key).to_owned(),
+                })
+            } else {
+                match class {
+                    Some(bits) if bits & 1 == 0 => Err(MissingMethod::Flush),
+                    Some(bits) if lingers && bits & 2 == 0 => Err(MissingMethod::Merge),
+                    _ => Ok(()),
+                }
+                .map_err(BatchConfigurationError::Methods)
+            };
+            let linger = lingers.then_some(Duration::ZERO);
+            let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, &keys, linger);
+            let made = made.map(drop);
+            if made != expected {
+                let case = format!("class {class:?}, linger {lingers}");
+                return TestResult::error(format!("{case}: {made:?}, oracle {expected:?}"));
             }
-            .map_err(BatchConfigurationError::Methods)
-        };
-        let linger = lingers.then_some(Duration::ZERO);
-        let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, keys, linger);
-        let made = made.map(drop);
-        if made == expected {
-            TestResult::passed()
-        } else {
-            TestResult::error(format!("{made:?}, oracle {expected:?}"))
         }
+        TestResult::passed()
     }
-    QuickCheck::new().quickcheck(property as fn(Option<u8>, Vec<u8>, bool) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool) -> TestResult);
 }
 
 /// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
@@ -168,8 +174,8 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
 }
 
 /// Registers `count` definitions in one subscription. Checks that more than
-/// [`MAX_DEFINITIONS`] fail, and that each handle opens an object of its own
-/// definition.
+/// [`MAX_DEFINITIONS`] fail, and that each handle opens one object of its own
+/// definition for two accesses.
 fn handed(count: usize) -> Result<()> {
     let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
     let definitions = (0..count)
@@ -188,7 +194,7 @@ fn handed(count: usize) -> Result<()> {
         let handles = foreign_handles(handles);
         ensure!(handles.len() == count, "{} handles", handles.len());
         let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
-            for handle in &handles {
+            for handle in handles.iter().flat_map(|handle| [handle, handle]) {
                 drop(DynEventContext::batch_async(&context, handle).await?);
             }
             Ok::<_, OpenError<ForeignError>>(())

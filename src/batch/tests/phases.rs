@@ -11,11 +11,18 @@ use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding,
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
+use crate::test_util::{CapturedEvents, capture_events};
 use futures::{FutureExt, poll};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::pin::pin;
 use std::task::Poll;
 use tokio::runtime::Builder;
+use tracing::Level;
+
+/// The warning of a failed `abort` or `post_flush`. Each probe object ends
+/// without error, so this warning marks a call that Prosody must not make: a
+/// second end of one object, or the end of an absent method.
+const FAILED_END: &str = "failed in its last call";
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
 /// of a language client over a fake client object. It stays apart from the
@@ -242,7 +249,8 @@ impl Arbitrary for Attempts {
 /// that the model gives it. A prepared object flushes only after every step
 /// of phase 1 returned. The most severe failure decides the category, and the
 /// attempt's error classifies as the model's category. An error after the
-/// cancel signal fired classifies `Transient`.
+/// cancel signal fired classifies `Transient`. No `abort` or `post_flush`
+/// fails.
 #[test]
 fn prop_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Typed> as fn(Script) -> TestResult);
@@ -259,8 +267,9 @@ fn prop_foreign_batch_attempt_equivalence() {
 /// Across attempts that end in any way, also by a dropped future, Prosody
 /// makes each object once per attempt and drops it once. No object both
 /// aborts and reaches `post_flush`, and an object reaches `post_flush` only
-/// after its flush. Each attempt returns its row and empties its slots, so
-/// the next attempt on the single row starts at once.
+/// after its flush. No `abort` or `post_flush` fails. Each attempt returns
+/// its row and empties its slots, so the next attempt on the single row
+/// starts at once.
 #[test]
 fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Typed> as fn(Attempts) -> TestResult);
@@ -281,6 +290,7 @@ fn equivalence<S: Subject>(script: Script) -> TestResult {
         Err(error) => return TestResult::error(error.to_string()),
     };
     let log = Log::default();
+    let (events, _captured) = capture_events(Level::WARN);
     // A client definition takes its runtime when it registers.
     let _entered = runtime.enter();
     let (handles, tables) = match S::subscribe(script.steps, &log) {
@@ -299,6 +309,9 @@ fn equivalence<S: Subject>(script: Script) -> TestResult {
     }
     if classified != category(expected) {
         return TestResult::error(format!("{outcome:?} classified as {classified:?}"));
+    }
+    if let Some(failed) = failed_end(&events) {
+        return TestResult::error(failed);
     }
     for (id, expected) in calls.iter().enumerate() {
         let actual = log.calls(id);
@@ -328,6 +341,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
         Err(error) => return TestResult::error(error.to_string()),
     };
     let log = Log::default();
+    let (events, _captured) = capture_events(Level::WARN);
     let Some(steps) = attempts.0.first().map(|(script, _)| script.steps) else {
         return TestResult::discard();
     };
@@ -390,6 +404,9 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
         if ended.is_none() && entries.iter().any(|(_, call)| *call == Call::PostFlush) {
             return TestResult::error(format!("attempt {index} dropped after post_flush"));
         }
+        if let Some(failed) = failed_end(&events) {
+            return TestResult::error(format!("attempt {index}: {failed}"));
+        }
         let free = tables
             .subscription()
             .and_then(|subscription| subscription.claim().now_or_never());
@@ -436,6 +453,12 @@ async fn attempt<S: Subject>(
         },
     };
     (outcome, classified)
+}
+
+/// The count of [`FAILED_END`] warnings in `events`, when it is not zero.
+fn failed_end(events: &CapturedEvents) -> Option<String> {
+    let count = events.count(FAILED_END);
+    (count > 0).then(|| format!("{count} calls of abort or post_flush failed"))
 }
 
 /// The calls of the model that subject `S` makes: none of an absent method.
