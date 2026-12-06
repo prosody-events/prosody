@@ -103,7 +103,8 @@ pub struct Methods(u8);
 pub struct ForeignGuard<'a>(BatchGuard<'a, ForeignBatch>);
 
 /// A client batch object, as a Rust batch. It calls the client's `abort` by
-/// the rule of [`Foreign::abort`]. Only the lane merges it.
+/// the rule of [`Foreign::abort`]. Only the lane merges it. It stays `pub`,
+/// because the sealed definition traits name it in an associated type.
 pub struct ForeignBatch {
     held: Arc<Held>,
     /// The members that merged into this group object. A group holds each

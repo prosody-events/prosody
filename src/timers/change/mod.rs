@@ -30,7 +30,8 @@ const APPLICATION: TimerType = TimerType::Application;
 /// writes no such row. The timers of both paths are equal again when the
 /// delivery commits.
 ///
-/// Only the leaf builds a change, as the handler calls its context.
+/// Only the leaf builds a change, as the handler calls its context. A key
+/// with deferred timers also builds the change of its unschedules.
 #[derive(Debug, Default)]
 pub struct TimerChange(Change);
 
@@ -54,7 +55,7 @@ enum Change {
 
 /// The last call at one time, without a clear after it.
 #[derive(Debug)]
-enum Entry {
+pub(crate) enum Entry {
     Schedule(Context),
     Unschedule,
 }
@@ -127,6 +128,14 @@ impl TimerChange {
         };
     }
 
+    /// The calls at each time, or `None` when the change clears the timers.
+    pub(crate) fn kept(&self) -> Option<&[(CompactDateTime, Entry)]> {
+        match &self.0 {
+            Change::Keep(entries) => Some(entries),
+            Change::Scheduled(_) | Change::Replace { .. } => None,
+        }
+    }
+
     /// Applies the change to `times`, a read of the scheduled times before
     /// the change.
     pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
@@ -162,8 +171,9 @@ impl TimerChange {
 }
 
 /// Applies `change` to the timers of `key`. It writes new rows before it
-/// deletes old ones, except where only `clear_and_schedule` can delete: that
-/// call writes its own timer first, and the other schedules follow it.
+/// deletes old ones. The one exception is a change that only
+/// `clear_and_schedule` can delete with. That call writes its own timer
+/// first, and the other schedules follow it.
 ///
 /// # Errors
 ///

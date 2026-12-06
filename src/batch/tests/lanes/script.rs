@@ -168,14 +168,25 @@ impl Attempt {
 }
 
 impl Arbitrary for Case {
+    /// A quarter of the cases are clean. Another quarter are clean except
+    /// that the first attempt poisons one definition, and the other
+    /// definition prepares. That attempt fails phase 1 while its prepared
+    /// object waits in a lane with the work of other keys.
     fn arbitrary(g: &mut Gen) -> Self {
-        let clean = u8::arbitrary(g) % 4 == 0;
-        let keys = (0..2 + usize::from(u8::arbitrary(g) % 7))
+        let kind = u8::arbitrary(g) % 4;
+        let clean = kind < 2;
+        let mut keys: Vec<Key> = (0..2 + usize::from(u8::arbitrary(g) % 7))
             .map(|_| Key::arbitrary(g, clean))
             .collect();
+        let mut defs = [script(g, clean), script(g, clean)];
+        if kind == 1 {
+            let poisoned = usize::from(bool::arbitrary(g));
+            keys[0].attempts[0].poison[poisoned] = true;
+            defs[1 - poisoned].prepares = true;
+        }
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {
-            defs: [script(g, clean), script(g, clean)],
+            defs,
             places: if clean {
                 128
             } else {

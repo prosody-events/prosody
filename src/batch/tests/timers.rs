@@ -4,11 +4,12 @@
 //! time, an unschedule removes it, a clear empties the set, and a replace
 //! leaves only its time. A handler call reads its own calls at once, and the
 //! store gets them only at a commit or at the end of a successful call.
-//! A failed call keeps only what its last commit wrote. Framework timers,
-//! calls on a cancelled context, and calls through a context after its
-//! attempt write at once.
+//! A failed call keeps only what its last commit wrote. The attempts share
+//! one session, as the retries of one event do. Framework timers, calls on a
+//! cancelled context, and calls through a context after its attempt write at
+//! once.
 
-use super::{AttemptError, attempt, commit};
+use super::{AttemptError, attempt, commit, guarded};
 use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::state::tests::support::UnavailableState;
@@ -113,9 +114,10 @@ fn prop_held_timer_calls_follow_the_model() {
     fn prop(attempts: Attempts) -> TestResult {
         let result = Builder::new_current_thread()
             .enable_all()
+            .start_paused(true)
             .build()
             .map_err(Report::from)
-            .and_then(|runtime| runtime.block_on(run(attempts)));
+            .and_then(|runtime| runtime.block_on(guarded(run(attempts)))?);
         match result {
             Ok(()) => TestResult::passed(),
             Err(error) => TestResult::error(format!("{error:?}")),
@@ -133,6 +135,7 @@ async fn run(attempts: Attempts) -> Result<()> {
     let key = Key::from("held");
     let mut stored = BTreeSet::new();
     let mut leaked = None;
+    let mut session = UnavailableState::<Value>::new();
 
     for Attempt { steps, fails } in attempts.0 {
         let context = PartitionEventContext::new(
@@ -140,8 +143,9 @@ async fn run(attempts: Attempts) -> Result<()> {
             shutdown.subscribe(),
             watch::channel(false),
             manager.clone(),
-            UnavailableState::<Value>::new(),
+            session.clone(),
         );
+        session = session.next_attempt();
         let (manager, key, instants) = (&manager, &key, &instants);
         let mut written = stored.clone();
         let committed = &mut written;

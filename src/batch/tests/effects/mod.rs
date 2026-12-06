@@ -7,7 +7,8 @@ mod script;
 
 use super::hold::STEPS;
 use super::{
-    Call, Context, Log, Make, ProbeError, attempt, attempt_with, commit, context, subscribe,
+    Call, Context, Log, Make, ProbeError, attempt, attempt_with, commit, context, guarded,
+    subscribe,
 };
 use crate::batch::effects::Sends;
 use crate::batch::signal::Clock;
@@ -36,17 +37,13 @@ use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::select;
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 /// The topic of every held record.
 const TOPIC: &str = "effects";
 
 /// The key of every held record.
 const KEY: &str = "key";
-
-/// The paused time after which the attempts of one script count as hung. A
-/// commit that never gets its answer then fails the property at once.
-const HANG: Duration = Duration::from_secs(3600);
 
 /// The context that a leaf without a producer gives to the handler.
 type Bare = Holding<Context, ()>;
@@ -100,7 +97,7 @@ fn prop_commits_follow_the_model() {
             .build();
         let result = runtime
             .map_err(Into::into)
-            .and_then(|runtime| runtime.block_on(async { timeout(HANG, run(script)).await })?);
+            .and_then(|runtime| runtime.block_on(guarded(run(script)))?);
         match result {
             Ok(()) => TestResult::passed(),
             Err(error) => TestResult::error(format!("{error:?}")),
@@ -277,6 +274,7 @@ impl Harness<'_> {
     async fn act(&self, context: &Held, op: Op) -> Result<()> {
         match op {
             Op::Send(id) => self.ledger.borrow_mut().send(context, self.model, id)?,
+            Op::Excise => self.ledger.borrow_mut().excise(context)?,
             Op::Timer(_) if context.should_cancel() => {}
             Op::Timer(call) => {
                 let time = self.ledger.borrow_mut().timer(call);

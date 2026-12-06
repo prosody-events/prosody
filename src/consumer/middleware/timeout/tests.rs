@@ -4,7 +4,12 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger,
 };
+use crate::consumer::partition::run_messages;
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
+use serde_json::Value;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
@@ -84,7 +89,7 @@ impl MockHandler {
     /// the scripted result. The delay is a lane wait when `lane` is set.
     async fn run<C>(&self, context: C) -> Result<(), TestError>
     where
-        C: EventContext<Payload = serde_json::Value>,
+        C: EventContext<Payload = Value>,
     {
         self.call_count.fetch_add(1, Ordering::Relaxed);
         let Some(delay) = self.delay else {
@@ -111,7 +116,7 @@ impl MockHandler {
 impl FallibleHandler for MockHandler {
     type Error = TestError;
     type Output = ();
-    type Payload = serde_json::Value;
+    type Payload = Value;
 
     async fn on_excise<C>(
         &self,
@@ -150,6 +155,74 @@ impl FallibleHandler for MockHandler {
     }
 
     async fn shutdown(self) {}
+}
+
+impl SettlementHandler for MockHandler {
+    fn settlement(_result: Result<&(), &TestError>) -> Settlement {
+        Settlement::Final
+    }
+}
+
+impl RunCall for MockHandler {
+    async fn call<C>(&self, context: C, _message: ConsumerMessage<Value>) -> Result<(), TestError>
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.run(context).await
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        _run: &RunMessages<Value>,
+        _ran: usize,
+        _first: (),
+    ) -> Result<(), TestError>
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.run(context).await
+    }
+
+    async fn abort<C>(&self, _context: C)
+    where
+        C: EventContext<Payload = Value>,
+    {
+    }
+
+    fn clear<C: EventContext>(&self, _context: &C) {}
+}
+
+/// The end of a run gets what is left of the handler timeout after its calls.
+/// An end that overruns that allowance gets the cancel signal at once.
+#[tokio::test(start_paused = true)]
+async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
+    let timeout = Duration::from_millis(10);
+    let spent = Duration::from_millis(3);
+    let context = MockEventContext::new();
+    context
+        .state(Registered::new(LifecycleAccess))?
+        .holds()
+        .run_gate()
+        .open_run();
+    let call = TimeoutHandler {
+        handler: MockHandler::with_delay(spent),
+        timeout,
+    };
+    call.call(context.clone(), create_test_message()?).await?;
+
+    let handler = MockHandler::with_delay(timeout * 100);
+    let end = TimeoutHandler {
+        handler: handler.clone(),
+        timeout,
+    };
+    let start = Instant::now();
+    let result = end.end(context, &run_messages(2).await?, 1, ()).await;
+
+    assert!(result.is_err(), "the end ended in {result:?}");
+    assert!(handler.observed_cancellation());
+    assert_eq!(start.elapsed(), timeout.saturating_sub(spent));
+    Ok(())
 }
 
 #[tokio::test]

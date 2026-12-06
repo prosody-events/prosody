@@ -34,6 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::span::Id;
 
+/// A held change applies after the message cancel.
+mod apply;
 mod capture;
 mod context;
 /// A bypassed deferred timer commits its source without state or dedup.

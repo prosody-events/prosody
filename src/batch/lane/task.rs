@@ -18,6 +18,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use tokio::select;
 use tokio::sync::Notify;
+use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep_until};
 use tracing::error;
 
@@ -228,6 +229,8 @@ async fn gather<K>(
 where
     K: Kind<Batch: Merge>,
 {
+    // The group stays a plain `Option`. `serve` is its only user, so a
+    // gathering type would add a type and close no reachable state.
     let mut group = None;
     loop {
         let mut woken = pin!(lane.task.notified());
@@ -242,6 +245,9 @@ where
                 if let (Some(group), Some(other)) = (&mut group, &merging.object) {
                     group.merge(other);
                 }
+                drop(merging);
+                // The merges of a large gathering yield to other tasks.
+                consume_budget().await;
             }
             Next::Exit => return None,
             Next::Fly(deadline) => return group.map(|group| (group, deadline)),

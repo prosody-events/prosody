@@ -104,10 +104,14 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
     };
     let trace = Trace::default();
     let traced = trace.clone();
+    // A broken rule can stop the lane task from ever ending a flight, so a
+    // probe's report ends the case at once.
     let checked = runtime.block_on(async move {
-        match timeout(GUARD, run_case::<S>(&case, &traced)).await {
-            Ok(checked) => checked,
-            Err(_) => Err(eyre!("the case hung")),
+        select! {
+            checked = timeout(GUARD, run_case::<S>(&case, &traced)) => {
+                checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
+            }
+            () = traced.violated() => Err(eyre!("{:?}", traced.violations())),
         }
     });
     match checked {

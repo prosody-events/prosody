@@ -15,9 +15,13 @@ use std::time::Duration;
 
 /// The state of the session's run.
 ///
-/// The calls of a run leave at least half of the handler timeout to the end:
-/// a call after the first starts only while the calls so far and one more as
-/// long as the longest stay under half the budget.
+/// The calls of a run leave at least half of the handler timeout to the end.
+/// A call after the first starts only while two sums stay under half the
+/// budget: the time of the calls so far, and one more call as long as the
+/// longest.
+///
+/// The run state lives on the hold gate, because every handle reaches that
+/// gate. A typed run session would add a second session type to every handle.
 #[derive(Default)]
 pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
@@ -44,7 +48,8 @@ impl RunState {
 }
 
 impl RunGate<'_> {
-    /// Puts the session in a run. The fold calls it once, before call 1.
+    /// Puts the session in a run. The dispatch of a run calls it once, when
+    /// it creates the run's session.
     pub(crate) fn open_run(self) {
         self.0.state.lock().run = Some(RunState::default());
     }

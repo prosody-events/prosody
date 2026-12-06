@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, warn};
 
 use super::ShutdownPhase;
-use super::dispatch::{Services, guarded_dispatch, mark_queued, process_event};
+use super::dispatch::{Services, guarded_dispatch, process_event};
 use super::keyed::{Arrival, Rest, Run};
 use crate::consumer::event_context::{PartitionEventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
@@ -33,6 +33,7 @@ use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::timers::store::TriggerStore;
 use crate::{EventIdentity, Key};
@@ -184,7 +185,9 @@ where
     };
     let watch = TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone());
     let scope = state_manager.session(key.clone(), event, watch);
-    mark_queued(&scope.handle(), Arrival::Queued);
+    let session = scope.handle();
+    session.holds().mark_queued();
+    session.holds().run_gate().open_run();
     let context = PartitionEventContext::new(
         key.clone(),
         shutdown_rx.clone(),
@@ -321,4 +324,4 @@ impl Alerts {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,5 +1,6 @@
 //! Lane time: the union of a session's lane waits, which no budget counts.
 
+use super::GUARD;
 use crate::batch::{budget, lane_time};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -11,7 +12,7 @@ use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::runtime::Builder;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 /// The budget that each case measures.
 const BUDGET: u64 = 300;
@@ -45,22 +46,28 @@ fn prop_lane_time_excluded() {
         };
         let holds = session.holds();
         let gate = holds.gate();
-        let (fired, lane) = runtime.block_on(async {
-            let start = Instant::now();
-            let measured = async {
-                sleep(Duration::from_millis(at)).await;
-                let lane = lane_time(&context);
-                budget(&context, Duration::from_millis(BUDGET)).await;
-                (start.elapsed(), lane)
-            };
-            let waits = join_all(waits.iter().map(|&(begin, length)| async move {
-                sleep(Duration::from_millis(begin)).await;
-                let _wait = gate.wait();
-                sleep(Duration::from_millis(length)).await;
-            }));
-            let ((fired, lane), _) = join(measured, waits).await;
-            (fired, lane())
+        let guarded = runtime.block_on(async {
+            timeout(GUARD, async {
+                let start = Instant::now();
+                let measured = async {
+                    sleep(Duration::from_millis(at)).await;
+                    let lane = lane_time(&context);
+                    budget(&context, Duration::from_millis(BUDGET)).await;
+                    (start.elapsed(), lane)
+                };
+                let waits = join_all(waits.iter().map(|&(begin, length)| async move {
+                    sleep(Duration::from_millis(begin)).await;
+                    let _wait = gate.wait();
+                    sleep(Duration::from_millis(length)).await;
+                }));
+                let ((fired, lane), _) = join(measured, waits).await;
+                (fired, lane())
+            })
+            .await
         });
+        let Ok((fired, lane)) = guarded else {
+            return TestResult::error("the budget never fired");
+        };
 
         let end = waits
             .iter()

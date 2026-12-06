@@ -29,13 +29,21 @@ use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
 use std::future::ready;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::yield_now;
+use tokio::time::timeout;
 
 /// The number of definitions in a probe subscription.
 const OBJECTS: usize = 3;
+
+/// The paused time after which a test counts as hung. On a paused runtime,
+/// time jumps to the next timer when each task is idle. So a lost wake fails
+/// the test at once.
+const HANG: Duration = Duration::from_secs(3600);
 
 /// The categories that a scripted failure can have.
 const CATEGORIES: [ErrorCategory; 3] = [
@@ -63,7 +71,11 @@ enum Call {
 /// The calls on every probe object, in order. The definition's index names
 /// the object.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<(usize, Call)>>>);
+struct Log {
+    calls: Arc<Mutex<Vec<(usize, Call)>>>,
+    /// Wakes each wait for a call.
+    pushed: Arc<Notify>,
+}
 
 /// The scripted results of one object's steps. `None` is success.
 #[derive(Clone, Copy, Debug)]
@@ -121,12 +133,25 @@ impl ClassifyError for ProbeError {
 
 impl Log {
     fn push(&self, id: usize, call: Call) {
-        self.0.lock().push((id, call));
+        self.calls.lock().push((id, call));
+        self.pushed.notify_waiters();
+    }
+
+    /// Completes when the object of definition `id` got `call`.
+    async fn called(&self, id: usize, call: Call) {
+        loop {
+            let mut pushed = pin!(self.pushed.notified());
+            pushed.as_mut().enable();
+            if self.calls(id).contains(&call) {
+                return;
+            }
+            pushed.await;
+        }
     }
 
     /// The calls on the object of definition `id`.
     fn calls(&self, id: usize) -> Vec<Call> {
-        self.0
+        self.calls
             .lock()
             .iter()
             .filter(|(object, _)| *object == id)
@@ -136,12 +161,12 @@ impl Log {
 
     /// Every call with its object, in order.
     fn entries(&self) -> Vec<(usize, Call)> {
-        self.0.lock().clone()
+        self.calls.lock().clone()
     }
 
     /// The number of logged calls of `call`.
     fn count(&self, call: Call) -> usize {
-        self.0
+        self.calls
             .lock()
             .iter()
             .filter(|(_, made)| *made == call)
@@ -149,7 +174,7 @@ impl Log {
     }
 
     fn clear(&self) {
-        self.0.lock().clear();
+        self.calls.lock().clear();
     }
 }
 
@@ -281,6 +306,13 @@ where
     K: FnOnce(Holding<C, O>) -> F,
 {
     run(tables, outbox, Duration::ZERO, false, context, call).await
+}
+
+/// Runs `work` on a paused runtime, and fails when it hangs. It boxes
+/// `work`, because the futures of the tests are large.
+fn guarded<F: Future>(work: F) -> impl Future<Output = color_eyre::Result<F::Output>> {
+    let work = Box::pin(work);
+    async move { Ok(timeout(HANG, work).await?) }
 }
 
 /// The flush step of a mid-handler commit, under the session gate.

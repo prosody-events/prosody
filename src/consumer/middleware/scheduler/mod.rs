@@ -181,12 +181,12 @@ pub struct SchedulerConfiguration {
     /// The most messages of one key that one attempt processes.
     ///
     /// A key with a backlog processes up to this many queued messages as one
-    /// run: one handler call for each message, in offset order, on one
-    /// keyed-state transaction, with one flush of its batch objects and one
-    /// settle. A failed run processes each of its messages again, alone. 1
-    /// turns runs off. A run and the backlog behind it share
-    /// `max_uncommitted`, so set `max_uncommitted` to at least twice this
-    /// value. In pipeline mode, a value above 1 needs monopolization
+    /// run. A run calls the handler once for each message, in offset order.
+    /// All calls share one keyed-state transaction, one flush of the batch
+    /// objects, and one settle. A failed run processes each of its messages
+    /// again, alone. The value 1 turns runs off. A run and the backlog behind
+    /// it share `max_uncommitted`. So set `max_uncommitted` to at least twice
+    /// this value. In pipeline mode, a value above 1 needs monopolization
     /// detection off.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`

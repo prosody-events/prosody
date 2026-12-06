@@ -35,7 +35,8 @@ pub struct ForeignDefinition {
     linger: Option<Duration>,
 }
 
-/// How a client definition makes its objects, and checks each one.
+/// How a client definition makes its objects, and checks each one. It stays
+/// `pub`, because the sealed definition traits name it in an associated type.
 pub struct ForeignKind {
     factory: Box<dyn ForeignFactory>,
     lingers: bool,

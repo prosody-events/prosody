@@ -385,7 +385,7 @@ impl<C: Codec> ProsodyProducer<C> {
 }
 
 /// The duplicate hash of a record with `event_id` for `topic` and `key`.
-pub(crate) fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
+fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
     let mut hasher = Xxh3Default::new();
     hasher.write_u32(topic.len() as u32);
     hasher.write(topic.as_bytes());

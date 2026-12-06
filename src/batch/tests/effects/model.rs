@@ -30,7 +30,8 @@ pub(super) enum Answer {
 
 /// A model producer. It answers each enqueue with the next scripted answer,
 /// and with an immediate delivery when the script ran out. A delivery wakes
-/// once before it completes, as a delivery report does.
+/// once before it completes, as a delivery report does. The tag of a send is
+/// its payload, and the tag of an excise is the text of its key.
 #[derive(Clone, Default)]
 pub(super) struct Model(Arc<Mutex<Broker>>);
 
@@ -124,7 +125,10 @@ impl Outbox<Value> for Model {
         record: &'a Record,
         _span: &Span,
     ) -> Result<impl Future<Output = Result<(), ModelError>> + Send + 'a, Enqueue<ModelError>> {
-        let tag = record.payload.as_deref().and_then(<[u8]>::first).copied();
+        let tag = match record.payload.as_deref() {
+            Some(payload) => payload.first().copied(),
+            None => record.key.parse().ok(),
+        };
         let mut broker = self.0.lock();
         let (delay, delivers) = match broker.answers.pop_front() {
             None => (0, true),

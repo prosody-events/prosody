@@ -5,19 +5,21 @@
 //! The stack is retry, the dedup filter with its fold, and the leaf adapter.
 //! The model processes each message alone, in offset order.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, bail, ensure};
 use crossbeam_utils::CachePadded;
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{Alerts, process_run};
+use crate::Key;
 use crate::codec::JsonCodec;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent};
@@ -27,7 +29,7 @@ use crate::consumer::middleware::deduplication::{
 };
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::retry::RetryHandler;
-use crate::consumer::middleware::run::RunHandler;
+use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
     committed_json_value, create_test_message_from,
@@ -46,11 +48,12 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::EventSession;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::{StateKey, StateName};
+use crate::timers::TimerType;
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
-use leaf::{Leaf, Script, Step};
+use leaf::{Leaf, Script, Step, Times, fire_time};
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
@@ -78,13 +81,15 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
     partition: 0,
 };
 
-/// Each key's count, the dedup records, the committed offsets, and the
-/// apply hooks equal the model of messages processed alone. The commit hooks
-/// of each key fire in offset order. Every call reads the count that the
-/// key's earlier messages settled, so each call of a run reads the writes of
-/// the calls before it. Stage rejections inside runs, failed calls, and
-/// refused commits and rollbacks split a run, and the split loses no
-/// message's writes.
+/// Each key's count and timers, the dedup records, the committed offsets,
+/// and the apply hooks equal the model of messages processed alone. The
+/// commit hooks of each key fire in offset order. Every call reads the count
+/// that the key's earlier messages settled, so each call of a run reads the
+/// writes of the calls before it. The first call of each message also reads
+/// the timers of the key's earlier messages. A later call can see the timers
+/// of a run that split, because the work of a failed attempt can land. Stage
+/// rejections inside runs, failed calls, and refused commits and rollbacks
+/// split a run, and the split loses no message's writes.
 #[test]
 fn prop_run_settles_as_singles() {
     fn property(script: Script) -> Result<bool> {
@@ -98,13 +103,33 @@ fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck(property as fn(Script) -> Result<bool>);
 }
 
+/// A stage rejection splits the run of the timer and the poison after the
+/// run flushed the timer, as the work of a failed attempt can. The replay of
+/// the timer message sees that timer, and the key still settles as singles.
+#[test]
+fn split_run_lands_its_timer() -> Result<()> {
+    let script = Script {
+        messages: vec![(0, Step::Count), (0, Step::Timer), (0, Step::Poison)],
+        limit: 2,
+        heals: 0,
+    };
+    Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(run(script))
+}
+
 async fn run(script: Script) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
-    cell.set_poison(Some(Poison::WriteProvisional(
-        StateName::try_new(POISON)?,
-        ErrorCategory::Permanent,
-    )));
+    let poisoned = script.heals == 0;
+    cell.set_poison(Some(if poisoned {
+        Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent)
+    } else {
+        let rejected = Poison::Collection(StateName::try_new(COUNT)?, ErrorCategory::Transient);
+        Poison::Limited(Box::new(rejected), script.heals.into())
+    }));
     let dedup = MemoryDeduplicationStore::new();
     let mut registry = CollectionDefRegistry::default();
     for name in [COUNT, POISON] {
@@ -151,33 +176,60 @@ async fn run(script: Script) -> Result<()> {
         tracker.shutdown().await == Some(last),
         "an offset never committed"
     );
-    let mut counts = [0_i64; KEYS as usize];
-    let mut settled = Vec::with_capacity(total);
-    for (index, &(key, step)) in script.messages.iter().enumerate() {
-        settled.push(counts[usize::from(key)]);
-        let records = step != Step::Poison;
+    let Model {
+        counts,
+        scheduled,
+        settled,
+        visible,
+        recorded,
+    } = model(&script, &ids, poisoned);
+    for (index, id) in ids.iter().enumerate() {
         ensure!(
-            dedup.exists(ids[index]).await? == records,
+            dedup.exists(*id).await? == recorded.contains(id),
             "message {index}: the dedup record differs"
         );
-        if matches!(step, Step::Count | Step::Heals(_) | Step::Commit) {
-            counts[usize::from(key)] += 1;
-        }
     }
     for (key, count) in counts.iter().enumerate() {
-        let state = StateKey::new(segment, Arc::from(format!("k{key}")));
+        let name: Key = Arc::from(format!("k{key}"));
+        let state = StateKey::new(segment, name.clone());
         let stored = committed_json_value(&raw, state, COUNT).await?;
         let expected = (*count > 0).then(|| json!(count));
         ensure!(
             stored == expected,
             "key {key}: count {stored:?}, model {expected:?}"
         );
+        let mut stored = timers
+            .scheduled_times(&name, TimerType::Application)
+            .await?;
+        stored.sort_unstable();
+        ensure!(
+            stored == scheduled[key],
+            "key {key}: timers {stored:?}, model {:?}",
+            scheduled[key]
+        );
     }
+    check_leaf(&leaf, &script, &settled, &visible)?;
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
+}
+
+/// Checks what each call of `leaf` read against the model's `settled`
+/// counts, and what each first call read against the `visible` timers. Also
+/// checks that each call got one apply hook, and that
+/// the commit hooks of each key fire in offset order.
+fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) -> Result<()> {
     for &(index, read) in leaf.reads.lock().iter() {
         ensure!(
             read == settled[index],
             "message {index} read {read}, model {}",
             settled[index]
+        );
+    }
+    for (index, read) in leaf.timers.lock().iter() {
+        ensure!(
+            *read == visible[*index],
+            "message {index} read the timers {read:?}, model {:?}",
+            visible[*index]
         );
     }
     let (calls, hooks) = (
@@ -195,8 +247,53 @@ async fn run(script: Script) -> Result<()> {
             "key {key}: the commit hooks {commits:?} are not in offset order"
         );
     }
-    shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
+}
+
+/// What the messages of a script leave when each processes alone, in
+/// offset order.
+struct Model {
+    /// The count of each key.
+    counts: [i64; KEYS as usize],
+    /// The application timers of each key.
+    scheduled: [Times; KEYS as usize],
+    /// The count that each message reads.
+    settled: Vec<i64>,
+    /// The timers that each message reads.
+    visible: Vec<Times>,
+    /// The dedup ids with a record.
+    recorded: HashSet<Uuid>,
+}
+
+/// The model of `script`, whose messages have the dedup `ids`. A message
+/// whose id has a record is a duplicate and does nothing. With `poisoned`,
+/// the stage of a poison step fails, so it records nothing.
+fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
+    let total = script.messages.len();
+    let mut model = Model {
+        counts: [0; KEYS as usize],
+        scheduled: [const { Vec::new() }; KEYS as usize],
+        settled: Vec::with_capacity(total),
+        visible: Vec::with_capacity(total),
+        recorded: HashSet::with_capacity(total),
+    };
+    for (index, &(key, step)) in script.messages.iter().enumerate() {
+        let key = usize::from(key);
+        model.settled.push(model.counts[key]);
+        model.visible.push(model.scheduled[key].clone());
+        if model.recorded.contains(&ids[index]) {
+            continue;
+        }
+        if step != Step::Poison || !poisoned {
+            model.recorded.insert(ids[index]);
+        }
+        match step {
+            Step::Count | Step::Heals(_) | Step::Commit | Step::Repeat => model.counts[key] += 1,
+            Step::Timer => model.scheduled[key].push(fire_time(index)),
+            _ => {}
+        }
+    }
+    model
 }
 
 /// An offset tracker for `total` messages.
@@ -212,16 +309,24 @@ fn tracker(total: usize) -> OffsetTracker {
 }
 
 /// One uncommitted message for each message of `script`, with its key, and
-/// the dedup ids in offset order.
+/// the dedup ids in offset order. A message's event id names its own offset,
+/// and a repeat takes the event id of its key's previous message.
 async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Vec<(u8, Event)>, Vec<Uuid>)> {
     let total = script.messages.len();
     let (mut events, mut ids) = (Vec::with_capacity(total), Vec::with_capacity(total));
-    for (offset, &(key, _)) in script.messages.iter().enumerate() {
+    let mut roots = [None; KEYS as usize];
+    for (offset, &(key, step)) in script.messages.iter().enumerate() {
+        let root = &mut roots[usize::from(key)];
+        let id = match (step, *root) {
+            (Step::Repeat, Some(previous)) => previous,
+            _ => offset,
+        };
+        *root = Some(id);
         let offset = i64::try_from(offset)?;
         let message = create_test_message_from(ConsumerMessageValue {
             key: Arc::from(format!("k{key}")),
             offset,
-            payload: Value::Null,
+            payload: json!({ "id": format!("e{id}") }),
             ..Default::default()
         })?;
         ids.push(dedup_uuid_for_message(IDENTITY, &message));
@@ -229,6 +334,29 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Vec<(u8, Ev
         events.push((key, UncommittedEvent::Message(message)));
     }
     Ok((events, ids))
+}
+
+/// The messages of one run of `count` counting messages of one key.
+///
+/// # Errors
+///
+/// Returns an error when the messages form no run.
+pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
+    let script = Script {
+        messages: vec![(0, Step::Count); count],
+        limit: count,
+        heals: 0,
+    };
+    let (events, _ids) = events(&script, &tracker(count)).await?;
+    let mut queue: VecDeque<Event> = events.into_iter().map(|(_, event)| event).collect();
+    let (Some(runs), Some(head)) = (Runs::new(count), queue.pop_front()) else {
+        bail!("the script forms no run");
+    };
+    let Unit::Run(run) = runs.gather(head, &mut queue) else {
+        bail!("the queue formed no run");
+    };
+    let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
+    Ok(RunMessages::new(&run, IDENTITY, shutdown))
 }
 
 /// Processes one key's queue as a key manager does: the first message alone,

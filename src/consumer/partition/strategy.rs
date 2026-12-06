@@ -52,7 +52,7 @@ pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static 
 
 impl<T: EventHandler + Sync> Strategy<T> for Singles {
     fn layout(self) -> SegmentVersion {
-        SegmentVersion::V4
+        layout(None)
     }
 
     async fn process<S, M, Q>(

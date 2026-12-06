@@ -131,8 +131,9 @@ pub trait Batch: Send + 'static {
 
     /// Returns `true` when the object holds enough work to flush now. In a
     /// shared flush, the lane asks the group object after each merge from the
-    /// second member on, and `true` closes the gathering at once. It is fast,
-    /// does no I/O, and changes nothing. The default is `false`.
+    /// second member on, and `true` closes the gathering at once. The lane
+    /// calls it while it holds a lock, so it is fast, does no I/O, and changes
+    /// nothing. The default is `false`.
     fn should_flush(&self) -> bool {
         false
     }

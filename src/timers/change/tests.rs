@@ -330,7 +330,7 @@ async fn write<T: TriggerStore>(
 }
 
 /// Holds `call` in `change`.
-fn hold(change: &mut TimerChange, instants: &[CompactDateTime; TIMES], call: Call) {
+pub(crate) fn hold(change: &mut TimerChange, instants: &[CompactDateTime; TIMES], call: Call) {
     let time = |index: u8| instants[usize::from(index)];
     match call {
         Call::Schedule(index) => change.schedule(time(index), Context::new()),

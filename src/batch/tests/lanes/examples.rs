@@ -1,13 +1,16 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
 use super::GUARD;
-use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace};
+use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace, Work};
 use crate::batch::tests::commit;
-use crate::batch::{Batch, Layout, Merge, Signal, Tables, batch, batch_async, register, run};
+use crate::batch::{
+    AsyncFactory, AsyncHandle, Batch, Factory, Layout, Merge, Signal, Tables, batch, batch_async,
+    register, run,
+};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, bail, ensure};
-use futures::future::{join3, ready};
+use futures::future::{join, join3, ready};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
@@ -23,6 +26,9 @@ const LINGER: Duration = Duration::from_millis(100);
 
 /// A batch whose second merge into a group waits until each member left.
 struct Slow(Arc<Merges>);
+
+/// A factory whose group open takes half a linger, and then succeeds.
+struct Delayed(Make);
 
 /// The merges of [`Slow`] objects, and whether the second one waited in
 /// vain.
@@ -72,33 +78,20 @@ async fn left_member(fails: Step) -> Result<()> {
         Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + layout.lane_limit()),
     };
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
-    let attempt = |id| {
-        let (handle, tables) = (&handle, &tables);
-        let context = MockEventContext::<Value>::new();
-        run(tables, &(), Duration::ZERO, true, context, move |holding| {
-            HANDLER.scope((), async move {
-                let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
-                object.hold(id, false);
-                Ok::<_, ProbeError>(())
-            })
-        })
-    };
     let left = async {
         select! {
-            _ = attempt(0) => {}
+            _ = hold_one(&tables, &handle, 0) => {}
             () = sleep(leave) => {}
         }
     };
-    let stayed = timeout(guard, Box::pin(join3(left, attempt(1), attempt(2)))).await;
+    let (first, second) = (hold_one(&tables, &handle, 1), hold_one(&tables, &handle, 2));
+    let stayed = timeout(guard, Box::pin(join3(left, first, second))).await;
     lanes.close().await;
 
     let Ok(((), first, second)) = stayed else {
         bail!("the members that stayed did not end");
     };
-    ensure!(
-        first.is_ok() && second.is_ok(),
-        "a member that stayed failed"
-    );
+    ensure!(first && second, "a member that stayed failed");
     let subscription = Tables::subscription(&tables);
     ensure!(
         subscription.is_some_and(|subscription| subscription.unplaced() == subscription.places()),
@@ -109,6 +102,47 @@ async fn left_member(fails: Step) -> Result<()> {
         .iter()
         .any(|entry| entry.call == Call::Abort && entry.records == [0] && entry.members.is_empty());
     ensure!(aborted, "the object of the member that left got no abort");
+    Ok(())
+}
+
+/// A member that leaves while the factory makes the group object leaves a
+/// gathering of one. The group object then ends unused, and the member that
+/// stays flushes alone.
+#[tokio::test(start_paused = true)]
+async fn a_group_needs_two_members() -> Result<()> {
+    let trace = Trace::default();
+    let make = Make {
+        def: 0,
+        script: script(None),
+        trace: trace.clone(),
+    };
+    let layout = Layout {
+        places: 128,
+        ..Layout::alone(2)
+    };
+    let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), layout)?;
+    let left = async {
+        select! {
+            _ = hold_one(&tables, &handle, 0) => {}
+            () = sleep(LINGER / 4) => {}
+        }
+    };
+    let stayed = timeout(GUARD, Box::pin(join(left, hold_one(&tables, &handle, 1)))).await;
+    lanes.close().await;
+
+    let Ok(((), stayed)) = stayed else {
+        bail!("the member that stayed did not end");
+    };
+    ensure!(stayed, "the member that stayed failed");
+    let entries = trace.entries();
+    let lone = entries
+        .iter()
+        .find(|entry| matches!(entry.call, Call::Flush(_)) && entry.members.len() == 1);
+    ensure!(lone.is_none(), "a group of one member ran: {lone:?}");
+    let alone = entries.iter().any(|entry| {
+        entry.call == Call::Flush(true) && entry.records == [1] && entry.members.is_empty()
+    });
+    ensure!(alone, "the member that stayed did not flush alone");
     Ok(())
 }
 
@@ -228,6 +262,36 @@ impl Merge for Slow {
             merges.blocked.store(left.is_err(), Ordering::Relaxed);
         }
     }
+}
+
+impl AsyncFactory for Delayed {
+    type Batch = Work;
+
+    async fn open(&self) -> Result<Work, ProbeError> {
+        if HANDLER.try_with(|()| ()).is_err() {
+            sleep(LINGER / 2).await;
+        }
+        Ok(self.0.make())
+    }
+}
+
+/// Runs attempt `id`, which holds one record in the object of `handle`.
+/// Returns whether the attempt succeeded.
+async fn hold_one<F, T>(tables: &T, handle: &AsyncHandle<F>, id: usize) -> bool
+where
+    F: AsyncFactory<Batch = Work>,
+    T: Tables,
+{
+    let context = MockEventContext::<Value>::new();
+    run(tables, &(), Duration::ZERO, true, context, |holding| {
+        HANDLER.scope((), async move {
+            let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
+            object.hold(id, false);
+            Ok::<_, ProbeError>(())
+        })
+    })
+    .await
+    .is_ok()
 }
 
 /// The script of a definition without a prepare that fails at `fails`.

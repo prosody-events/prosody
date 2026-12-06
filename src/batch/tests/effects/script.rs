@@ -4,7 +4,7 @@
 
 use super::super::CATEGORIES;
 use super::model::{Answer, Model};
-use super::{Held, send};
+use super::{Held, TOPIC, send};
 use crate::batch::{ApplyError, Outbox};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;
@@ -39,6 +39,8 @@ pub(super) enum Timer {
 pub(super) enum Op {
     /// A send with an optional event id.
     Send(Option<u8>),
+    /// An excise. Its key is the text of its tag.
+    Excise,
     /// An application timer call.
     Timer(Timer),
     /// A read of the application timers.
@@ -120,6 +122,15 @@ impl Ledger {
             self.expected.push(self.tag);
         }
         send(context, self.tag, id)?;
+        self.tag += 1;
+        Ok(())
+    }
+
+    /// Excises the key whose text is the next tag through `context`. An
+    /// excise has no event id, so the record is always expected.
+    pub(super) fn excise(&mut self, context: &Held) -> Result<()> {
+        self.expected.push(self.tag);
+        context.excise(TOPIC.into(), &self.tag.to_string())?;
         self.tag += 1;
         Ok(())
     }
@@ -213,10 +224,11 @@ impl Timer {
 impl Op {
     /// An operation. One `during` a commit never uses the probe object.
     fn pick(g: &mut Gen, during: bool) -> Self {
-        match u8::arbitrary(g) % if during { 3 } else { 8 } {
-            0 | 3 | 4 => Self::Send(bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS)),
-            1 | 5 | 6 => Self::Timer(Timer::arbitrary(g)),
+        match u8::arbitrary(g) % if during { 4 } else { 9 } {
+            0 | 4 | 5 => Self::Send(bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS)),
+            1 | 6 | 7 => Self::Timer(Timer::arbitrary(g)),
             2 => Self::Read,
+            3 => Self::Excise,
             _ => Self::Use,
         }
     }

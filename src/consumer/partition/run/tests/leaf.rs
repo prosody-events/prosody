@@ -19,7 +19,8 @@ use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::{Registered, value_state};
-use crate::timers::Trigger;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::{TimerType, Trigger};
 
 /// What a message does in each of its attempts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,15 +41,25 @@ pub(super) enum Step {
     Rollback,
     /// Increments the count, then fails `Terminal`.
     Terminal,
+    /// Schedules an application timer at [`fire_time`] of its index.
+    Timer,
+    /// Takes the event id of the key's previous message, and increments the
+    /// count when that id has no record.
+    Repeat,
 }
 
 /// The messages of the partition in offset order, as (key, step), and the
-/// run limit.
+/// run limit. With `heals` above zero, the first `heals` promotes of the
+/// count fail `Transient`, and no stage write fails.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) messages: Vec<(u8, Step)>,
     pub(super) limit: usize,
+    pub(super) heals: u8,
 }
+
+/// Sorted application timer times.
+pub(super) type Times = Vec<CompactDateTime>;
 
 /// The leaf: runs each message's step, and records what each call read, how
 /// many calls and hooks ran, and the order of the commit hooks. Each call
@@ -58,6 +69,9 @@ pub(super) struct Leaf {
     script: Arc<Script>,
     attempts: Arc<[AtomicUsize]>,
     pub(super) reads: Arc<Mutex<Vec<(usize, i64)>>>,
+    /// The application timers that the first call of each message read,
+    /// sorted.
+    pub(super) timers: Arc<Mutex<Vec<(usize, Times)>>>,
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
@@ -73,6 +87,7 @@ impl Leaf {
             script,
             attempts,
             reads: Arc::default(),
+            timers: Arc::default(),
             calls: Arc::default(),
             hooks: Arc::default(),
             commits: Arc::default(),
@@ -107,6 +122,21 @@ impl Leaf {
                 .map_err(|_| TestError(ErrorCategory::Terminal));
         }
 
+        let mut timers = context
+            .scheduled(TimerType::Application)
+            .await
+            .map_err(|_| TestError(ErrorCategory::Terminal))?;
+        timers.sort_unstable();
+        if attempt == 1 {
+            self.timers.lock().push((index, timers));
+        }
+        if step == Step::Timer {
+            return context
+                .schedule(fire_time(index), TimerType::Application)
+                .await
+                .map_err(|_| TestError(ErrorCategory::Terminal));
+        }
+
         let count = context
             .state(Registered::new(value_state::<JsonCodec>(COUNT)))
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
@@ -138,8 +168,8 @@ impl Leaf {
                 count.rollback().await;
                 Ok(())
             }
-            // A count or a healed step. A pass or a poison step returned
-            // above.
+            // A count, a healed, or a repeat step. A pass, a poison, or a
+            // timer step returned above.
             _ => Ok(()),
         }
     }
@@ -217,13 +247,15 @@ impl FallibleHandler for Leaf {
 
 impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 11 {
+        match u8::arbitrary(g) % 13 {
             0 => Self::Permanent,
             1 => Self::Heals(usize::arbitrary(g) % 2 + 2),
             2 => Self::Poison,
             3 => Self::Commit,
             4 => Self::Rollback,
             5 => Self::Pass,
+            6 => Self::Timer,
+            7 => Self::Repeat,
             _ => Self::Count,
         }
     }
@@ -244,16 +276,31 @@ impl Arbitrary for Script {
                 .map(|_| (u8::arbitrary(g) % KEYS, Step::arbitrary(g)))
                 .collect(),
             limit: usize::arbitrary(g) % 6 + 1,
+            heals: if u8::arbitrary(g) % 4 == 0 {
+                u8::arbitrary(g) % 3 + 1
+            } else {
+                0
+            },
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let limit = self.limit;
+        let (limit, heals) = (self.limit, self.heals);
         Box::new(
             self.messages
                 .shrink()
                 .filter(|m| !m.is_empty())
-                .map(move |messages| Self { messages, limit }),
+                .map(move |messages| Self {
+                    messages,
+                    limit,
+                    heals,
+                }),
         )
     }
+}
+
+/// The fire time of the timer of message `index`: one minute apart, far
+/// beyond the paused clock of a test.
+pub(super) fn fire_time(index: usize) -> CompactDateTime {
+    CompactDateTime::from(4_000_000_000_u32 + 60 * index as u32)
 }

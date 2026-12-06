@@ -458,11 +458,12 @@ terminates the chain with the handler as the **INNERMOST** component.
   cross-mode concern — including the mandatory `dedup` filter — so modes
   layer only their mode-specific middleware OUTSIDE it. Within the block
   OUTER→INNER is
-  `dedup → cancellation → scheduler → timeout → telemetry → handler`.
+  `dedup → cancellation → scheduler → timeout → telemetry → leaf adapter`.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
-  dedup → (cancellation → scheduler → timeout → telemetry) → hold`.
-  The `hold` leaf calls the handler and ends each attempt, inside retry. The
+  dedup → (cancellation → scheduler → timeout → telemetry) → leaf adapter`.
+  The leaf adapter (`LeafHandler`) calls the handler and ends each attempt,
+  inside retry. The
   handler's context holds its sends and its application timer calls. After
   a successful call, phase 1 stages keyed state concurrently with the prepare
   or flush of each batch object and the flush of the held work. Phase 2
@@ -471,7 +472,7 @@ terminates the chain with the handler as the **INNERMOST** component.
 
 **Only the stage of the keyed-state durability sequence runs in the stack.**
 The rest runs once after the stack returns, owned by the `settle` boundary in
-`src/consumer/middleware/settle.rs` (called from the blanket
+`src/consumer/middleware/settle/mod.rs` (called from the blanket
 `FallibleEventHandler → EventHandler` impl; `retry` routes its final outcome
 through the same `settle`/`abandon`). Whether a dispatch settles the event at
 all is a pure function of the stack's final result: the crate-internal

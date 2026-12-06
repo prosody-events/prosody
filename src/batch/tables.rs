@@ -313,6 +313,8 @@ where
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
     let (vote, tally, effect) = join3(stage(), T::phase_one(held, share, signal), effects).await;
+    // The tally of `decide` repeats the phase-1 check. This check comes first
+    // so that a run with a failed step reports `ready` to no lane.
     if vote == StageVote::Ready
         && !tally.failed
         && effect.is_none()

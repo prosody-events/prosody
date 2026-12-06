@@ -11,6 +11,7 @@ use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::sleep;
 
@@ -73,7 +74,11 @@ pub(super) struct Entry {
 
 /// The calls on every probe object, and the stage of every attempt.
 #[derive(Clone, Default)]
-pub(super) struct Trace(Arc<Mutex<State>>);
+pub(super) struct Trace {
+    state: Arc<Mutex<State>>,
+    /// Wakes when a probe sees a broken rule.
+    violated: Arc<Notify>,
+}
 
 #[derive(Default)]
 struct State {
@@ -110,7 +115,7 @@ pub(super) struct Open(pub(super) Make);
 impl Trace {
     /// Adds the stage of attempt `attempt`.
     pub(super) fn stage(&self, attempt: usize, session: UnavailableState<Value>, vote: StageVote) {
-        let stages = &mut self.0.lock().stages;
+        let stages = &mut self.state.lock().stages;
         if stages.len() <= attempt {
             stages.resize_with(attempt + 1, || None);
         }
@@ -119,21 +124,27 @@ impl Trace {
 
     /// Every logged call, in order.
     pub(super) fn entries(&self) -> Vec<Entry> {
-        self.0.lock().entries.clone()
+        self.state.lock().entries.clone()
     }
 
     /// Every broken rule that a probe saw.
     pub(super) fn violations(&self) -> Vec<String> {
-        self.0.lock().violations.clone()
+        self.state.lock().violations.clone()
+    }
+
+    /// Waits until a probe sees a broken rule.
+    pub(super) async fn violated(&self) {
+        self.violated.notified().await;
     }
 
     fn violate(&self, violation: String) {
-        self.0.lock().violations.push(violation);
+        self.state.lock().violations.push(violation);
+        self.violated.notify_one();
     }
 
     fn push(&self, work: &Work, call: Call) {
         let entry = work.entry(call);
-        self.0.lock().entries.push(entry);
+        self.state.lock().entries.push(entry);
     }
 }
 
@@ -170,7 +181,7 @@ impl Work {
     /// holds voted `Ready` before the object flushes.
     fn check_order(&self) {
         let unsealed = {
-            let state = self.trace.0.lock();
+            let state = self.trace.state.lock();
             self.records.iter().copied().find(|&attempt| {
                 state
                     .stages
@@ -223,7 +234,7 @@ impl Batch for Work {
             );
             async move {
                 step(late.then_some(signal)).await;
-                trace.0.lock().entries.push(entry);
+                trace.state.lock().entries.push(entry);
                 result
             }
         })
@@ -273,7 +284,7 @@ impl Factory for Make {
 
     fn make(&self) -> Work {
         let id = {
-            let mut state = self.trace.0.lock();
+            let mut state = self.trace.state.lock();
             state.objects += 1;
             state.objects
         };

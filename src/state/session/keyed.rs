@@ -433,12 +433,12 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> StoreOutcome {
-        // The gate acquire for rollback lives HERE, not in the engine (every
-        // handle path is a single delegating call): the drain must serialize
-        // with commit()'s snapshot→write→drain (KV4), and rollback's
-        // infallible contract needs the gate's phase — a CLOSED session (the
-        // seal or the settle boundary closed it) discards nothing, expressed
-        // as a NoOp because the signature cannot surface `SessionClosed`.
+        // Rollback takes the session gate here, not in the engine. Each handle
+        // path is one delegating call. The gate serializes the drain with the
+        // snapshot, write, and drain of commit(). The gate's phase also keeps
+        // the infallible contract. A closed session discards nothing. The seal
+        // or the settle boundary closes it. The signature cannot return
+        // `SessionClosed`, so a closed session gives `NoOp`.
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.
         if self.check_write_admission(&permit).is_err() {

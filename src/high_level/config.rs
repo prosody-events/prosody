@@ -265,11 +265,11 @@ impl ModeConfiguration {
     /// The layout of a batch subscription.
     ///
     /// Each in-flight event holds one row. The consumer holds at most
-    /// `max_uncommitted` messages, and as many timers of each type. The
-    /// members of the subscription's lanes number at most 128, half the
-    /// concurrency, and half of `max_uncommitted`, so half of each permit
-    /// stays for other work. 128 keeps the span links of a group within the
-    /// default OpenTelemetry link limit.
+    /// `max_uncommitted` messages, and the same count of timers of each type.
+    /// The lanes of the subscription have at most this many members: the
+    /// smallest of 128, half the concurrency, and half of `max_uncommitted`.
+    /// So half of each permit stays for other work. The bound of 128 keeps
+    /// the span links of a group in the default OpenTelemetry link limit.
     pub(crate) fn batch_layout(&self) -> Layout {
         let consumer = self.consumer_config();
         let (Self::Pipeline { common, .. }

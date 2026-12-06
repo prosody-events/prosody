@@ -221,6 +221,7 @@ async fn signaled_run(
     let script = Script {
         messages: steps.iter().map(|&step| (0, step)).collect(),
         limit,
+        heals: 0,
     };
     let signal = signal.map(|(at, phase)| Signal {
         at,

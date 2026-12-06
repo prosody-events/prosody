@@ -116,7 +116,8 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
 
 /// A pipeline consumer rejects a run limit outside 1 to 128 as a
 /// configuration error. With monopolization detection on, it rejects every
-/// limit above 1. Both checks fail before any I/O.
+/// limit above 1. Both checks fail before any I/O. A consumer that builds
+/// shuts down before the test fails, so its drop does not hang the test.
 #[tokio::test]
 async fn pipeline_rejects_run_configurations() -> Result<()> {
     let consumer_config = consumer_config("responding-wiring-runs")?;
@@ -143,7 +144,11 @@ async fn pipeline_rejects_run_configurations() -> Result<()> {
             Err(ConsumerError::Runs(RunConfigurationError::Monopolization(at))) => {
                 at == limit && (2..=128).contains(&limit)
             }
-            _ => false,
+            Ok(consumer) => {
+                consumer.shutdown().await;
+                false
+            }
+            Err(_) => false,
         };
         ensure!(rejected, "the pipeline gave the wrong result for {limit}");
     }

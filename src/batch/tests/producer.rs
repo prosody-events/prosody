@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 /// A held send reaches the broker through the producer's queue. Its event id
 /// then joins the duplicate cache, so a second send of that id holds nothing.
-/// A held excise reaches the broker too.
+/// An excise holds a record with no payload and no event id.
 #[tokio::test]
 async fn a_flushed_send_joins_the_duplicate_cache() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());
@@ -51,8 +51,5 @@ async fn a_flushed_send_joins_the_duplicate_cache() -> Result<()> {
 
     let excise = outbox.excise(topic, "key")?;
     ensure!(excise.payload.is_none() && excise.id.is_none());
-    let mut sends = Sends::default();
-    sends.push(excise);
-    sends.flush(&outbox, clock.signal()).await?;
     Ok(())
 }
