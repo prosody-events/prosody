@@ -4,8 +4,8 @@
 //! linger gets one lane and one lane task. At phase 1, an attempt's object
 //! joins the lane instead of its own steps. The lane gathers the objects of
 //! attempts on other keys, merges them into one group object, and runs the
-//! group's phases in a [`flight`]. Each member then gets its object back with
-//! the group's result, through the tokens of [`member`].
+//! group's phases in a [`flight`]. Each member follows the protocol of
+//! [`member`], and gets its object back with the group's result.
 //!
 //! The lane holds objects and returns only answers and objects. It has no
 //! access to a handler, so a failed group never fails or reprocesses another
@@ -15,7 +15,7 @@ mod flight;
 mod member;
 mod task;
 
-pub(crate) use member::{Committer, Decision, Vote, Voter};
+pub(crate) use member::{Committer, Out, Voter};
 
 use super::set::Kind;
 use super::step::{Scope, release};
@@ -37,9 +37,9 @@ use tracing::error;
 
 /// The lane of one definition.
 ///
-/// Every member wait ends: the lane answers it, or the lane closes. The lane
-/// task marks the lane closed on every exit, also a panic or an abort, and
-/// wakes each member. A member of a closed lane runs its object alone.
+/// Every member wait ends, because the lane answers it. On every exit, also
+/// a panic or an abort, the lane task answers each seat that it holds and
+/// wakes each member. A member of a closed lane runs its object on its own.
 pub(crate) struct Lane<B> {
     /// The longest wait of a member for other members.
     linger: Duration,
@@ -62,11 +62,12 @@ pub(crate) struct Lane<B> {
 
 /// The seats of a lane, and the members that gather for the next flight.
 ///
-/// Each seat has one member, and each field of a seat has one writer: the
-/// member, or the lane. The mutex never crosses an await, and only Prosody's
-/// own tasks take it. No batch method except `should_flush` runs under it,
-/// because a method of a language client's object can wait for the client's
-/// runtime. The mutex never nests with the mutex of a hold gate.
+/// Each seat has one member. Only the member writes a seat's `report`, and
+/// only the lane writes its `answer`. The mutex never crosses an await, and
+/// only Prosody's own tasks take it. No batch method except `should_flush`
+/// runs under it, because a method of a language client's object can wait
+/// for the client's runtime. The mutex never nests with the mutex of a hold
+/// gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.
@@ -79,84 +80,75 @@ struct Seating<B> {
     /// Whether the group object must go: a member that it holds left, or
     /// fewer than two members remain.
     stale: bool,
-    /// Whether a flight runs.
-    flying: bool,
-    /// Whether the lane task ended.
+    /// The seats of the flight that runs, in join order. Empty while no
+    /// flight runs.
+    flight: Vec<usize>,
+    /// Whether the lane task ended. Only a join reads it.
     closed: bool,
 }
 
 /// One member's seat.
 ///
-/// The object stays in the seat from the join until the lane answers the
-/// member's vote, or until the member takes it back. The lane takes the
-/// object when its member left, and for the length of a merge, while the
-/// member waits. A seat is free when neither its member nor the lane holds
-/// it. A seat frees only through [`Seating::release`], which decides how
+/// The object stays in the seat from the join until an answer gives it
+/// back, or until the member takes it back. A prepared object stays while
+/// its member votes and waits for the group flush. The lane takes the object
+/// when its member left, and for the length of a merge, while the member
+/// waits. The lane holds a seat while the seat is in the gathering or the
+/// flight. A seat frees only through [`Seating::release`], which decides how
 /// the object ends.
 ///
 /// The `lane` module is the trust boundary of a seat: its child modules use
-/// the fields under the one mutex. Each writer of `answer` takes a typed
-/// answer, so only the moves of a flight give a success answer.
+/// the fields under the one mutex.
 struct Seat<B> {
     object: Option<B>,
     joined: Instant,
     /// The span of the member's attempt, for the links of the group spans.
-    /// Only the join of a free seat writes it, so it stays fixed while the
-    /// seat is named.
+    /// Only the join of a free seat writes it, so it stays fixed until the
+    /// seat frees.
     link: SpanContext,
-    /// Written by the member: a token of the seat is alive.
-    held: bool,
-    /// Written by the member: it reported `ready`. The vote stands after the
-    /// member leaves. A member that leaves before it reports votes no.
-    ready: bool,
-    /// Written by the lane: a gathering or a flight holds the seat.
-    named: bool,
-    /// Written by the lane: how far the seat's flight came.
+    report: Report,
     answer: Answer,
 }
 
-/// How far the flight of a seat came. An answer moves from `None` to
-/// `Flushed`, `Prepared`, `Gathered`, or `Failed`. `Prepared` moves to
-/// `Commit` or `Failed`, and `Commit` moves to `Landed` or `Failed`. Only the
-/// moves of a flight write `Flushed` or `Landed`. So a gathering or a failed
-/// group cannot tell a member that a flush covered its work.
+/// What a member reported to its lane. Only the member writes it.
+#[derive(Clone, Copy, Default)]
+struct Report {
+    /// The member reported `ready`. The vote stands after the member leaves.
+    ready: bool,
+    /// The member's token dropped. A leave before `ready` votes no.
+    left: bool,
+}
+
+/// The lane's answer to one member. Only the lane writes it.
+///
+/// An answer moves from `Waiting` to `Prepared`, `Flushed`, or `Back`.
+/// `Prepared` moves to `Commit` or `Back`, and `Commit` moves to `Flushed`
+/// or `Back`. Each writer outside a flight takes a [`Back`]. So a gathering
+/// or a failed group cannot tell a member that a flush covered its work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Answer {
     #[default]
-    None,
-    /// The group had no prepare, and its flush returned `Ok`.
-    Flushed,
-    /// The group prepared.
+    Waiting,
+    /// The group prepared, and the member votes.
     Prepared,
     /// Every member reported `ready`, and the group flushes.
     Commit,
-    /// The group flush returned `Ok`.
-    Landed,
-    /// The gathering ended with no flight.
-    Gathered(Gathered),
-    /// The group failed.
-    Failed(Failure),
+    /// A group flush that returned `Ok` covered the member's work.
+    Flushed,
+    /// The lane gives the object back with no flush.
+    Back(Back),
 }
 
-/// How a gathering ends with no flight.
+/// Why a lane gives an object back with no flush.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Gathered {
-    /// The lane returned the object with no group, and the member runs it as
-    /// its own.
+enum Back {
+    /// The gathering ended with no group. The member runs its object as its
+    /// own.
     Returned,
-    /// The factory failed, and the member runs its object alone.
-    Alone,
-}
-
-/// How a failed group ends for its members.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Failure {
-    /// The group failed before it prepared, and the member runs its object
-    /// alone.
-    Alone,
-    /// The group failed after it prepared, and the member prepares alone.
-    Abort,
-    /// The group flush failed after the commit.
+    /// The group failed before a commit. The member runs its object alone.
+    Failed,
+    /// The group flush failed after the commit. The member prepares and
+    /// flushes its object alone in its phase 2.
     Unlanded,
 }
 
@@ -170,30 +162,51 @@ pub struct Lanes {
     limit: LaneLimit,
 }
 
+impl Answer {
+    /// How the object leaves the lane after this answer. `None` while the
+    /// lane holds the object.
+    fn out(self) -> Option<Out> {
+        match self {
+            Self::Waiting | Self::Prepared | Self::Commit => None,
+            Self::Flushed => Some(Out::Flushed),
+            Self::Back(Back::Returned) => Some(Out::Returned),
+            Self::Back(Back::Failed | Back::Unlanded) => Some(Out::Alone),
+        }
+    }
+}
+
+impl<B> Seating<B> {
+    /// Takes the object of seat `index` out with `out`. `None` while a merge
+    /// holds the object.
+    fn leave(&mut self, index: usize, out: Out) -> Option<(B, Out)> {
+        self.seats[index].object.take().map(|object| (object, out))
+    }
+}
+
 impl<B: Batch> Seating<B> {
-    /// Frees seat `index` when neither its member nor the lane holds it, and
-    /// gives its place back. Aborts the object that the seat still held when
-    /// no flush covered its work. A covered object drops.
+    /// Frees seat `index` once its member left and the lane holds the seat in
+    /// no gathering and no flight, and gives its place back. Aborts the
+    /// object that the seat still held when no flush covered its work. A
+    /// covered object drops.
     fn release(&mut self, index: usize, subscription: &Subscription) {
+        let held = self.gathering.contains(&index) || self.flight.contains(&index);
         let seat = &mut self.seats[index];
-        if seat.held || seat.named {
+        if held || !seat.report.left {
             return;
         }
-        let covered = matches!(seat.answer, Answer::Flushed | Answer::Landed);
+        let covered = seat.answer == Answer::Flushed;
         abort(seat.object.take().filter(|_| !covered), Scope::Attempt);
         *seat = Seat::new(seat.joined);
         self.free.push(index);
         subscription.unplace();
     }
 
-    /// Gives `answer` to each member of the gathering, and ends the
+    /// Gives `back` to each member of the gathering, and ends the
     /// gathering. Aborts the object of each member that left.
-    fn answer(&mut self, wakes: &[Notify], answer: Gathered, subscription: &Subscription) {
+    fn answer(&mut self, wakes: &[Notify], back: Back, subscription: &Subscription) {
         self.merged = 0;
         while let Some(index) = self.gathering.pop() {
-            let seat = &mut self.seats[index];
-            seat.answer = Answer::Gathered(answer);
-            seat.named = false;
+            self.seats[index].answer = Answer::Back(back);
             wakes[index].notify_one();
             self.release(index, subscription);
         }
@@ -206,10 +219,8 @@ impl<B> Seat<B> {
             object: None,
             joined,
             link: SpanContext::empty_context(),
-            held: false,
-            ready: false,
-            named: false,
-            answer: Answer::None,
+            report: Report::default(),
+            answer: Answer::Waiting,
         }
     }
 }
@@ -246,9 +257,9 @@ impl Lanes {
                 seats: (0..places).map(|_| Seat::new(now)).collect(),
                 free: (0..places).collect(),
                 gathering: Vec::with_capacity(places),
+                flight: Vec::with_capacity(places),
                 merged: 0,
                 stale: false,
-                flying: false,
                 closed: false,
             }),
             task: Notify::new(),

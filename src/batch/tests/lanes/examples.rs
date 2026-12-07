@@ -6,14 +6,14 @@ use crate::batch::tests::probe::{
     Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
-    register, run,
+    AsyncFactory, AsyncHandle, Batch, Factory, Handle, HoldError, Merge, Signal, Tables, batch,
+    batch_async, register, run,
 };
 use crate::consumer::event_context::EventContext;
 use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{Result, bail, ensure};
-use futures::future::{join, join3, pending, ready};
+use futures::future::{join, join3, ready};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,8 +29,15 @@ struct Slow(Arc<Merges>);
 /// A factory whose group open takes half a linger, and then succeeds.
 struct Delayed(Make);
 
-/// A batch whose flush never ends, and that counts the aborts of its objects.
-struct Stuck(Arc<AtomicUsize>);
+/// A batch that prepares, and that counts the aborts of its member objects.
+/// A group flush waits until the test opens `gate`. The own prepare of a
+/// member fails when `refuses` is set.
+struct Gated {
+    group: bool,
+    refuses: bool,
+    gate: Arc<Notify>,
+    aborts: Arc<AtomicUsize>,
+}
 
 /// A batch that prepares. When `waits` is set, its `abort` waits until the
 /// test frees it.
@@ -124,21 +131,24 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     Ok(())
 }
 
-/// The close stops a lane task whose flight ignores its signal. The objects
-/// of the members that left the flight then end with `abort` at the exit of
-/// the task.
+/// The close stops a lane task whose group flush ignores its signal. At the
+/// exit of the task, the objects of the members that left the flight end
+/// with `abort`, and the member that stayed gets its object back and runs it
+/// alone.
 #[tokio::test(start_paused = true)]
-async fn a_stopped_lane_aborts_its_left_members() -> Result<()> {
-    let aborts = Arc::new(AtomicUsize::new(0));
-    let made = Arc::clone(&aborts);
-    let definition = batch(move || Stuck(Arc::clone(&made))).linger(LINGER);
-    let (handle, tables, lanes) = register(definition, shared(2))?;
+async fn a_stopped_lane_answers_each_member() -> Result<()> {
+    let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let definition = batch(gated(&gate, &aborts, false)).linger(LINGER);
+    let (handle, tables, lanes) = register(definition, shared(3))?;
     let attempt = || Box::pin(access(&tables, &handle));
-    let (mut first, mut second) = (attempt(), attempt());
-    let flying = timeout(LINGER * 2, join(&mut first, &mut second)).await;
+    let (mut first, mut second, mut stayed) = (attempt(), attempt(), attempt());
+    let flying = timeout(LINGER * 2, join3(&mut first, &mut second, &mut stayed)).await;
     ensure!(flying.is_err(), "the members did not wait for the flight");
     drop((first, second));
-    lanes.close().await;
+    let Ok((stayed, ())) = timeout(GUARD, join(stayed, lanes.close())).await else {
+        bail!("the member that stayed did not end");
+    };
+    ensure!(stayed, "the member that stayed failed");
     sleep(LINGER).await;
 
     let aborts = aborts.load(Ordering::Relaxed);
@@ -264,6 +274,68 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     Ok(())
 }
 
+/// An attempt whose own prepare fails after a lane committed its other
+/// object waits for that group flush. The flush then lands, and the object
+/// gets no `abort`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
+    let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let definitions = (
+        batch(gated(&gate, &aborts, false)).linger(LINGER),
+        batch(gated(&gate, &Arc::default(), true)).linger(LINGER),
+    );
+    let ((a, b), tables, lanes) = register(definitions, shared(3))?;
+    let (a, b) = (&a, &b);
+    let attempt = |uses: [bool; 2], stage, vote| {
+        let session = UnavailableState::new().with_stage(stage).with_vote(vote);
+        run(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            Context::new().with_session(session),
+            move |holding| async move {
+                if uses[0] {
+                    holding.batch(a)?;
+                }
+                if uses[1] {
+                    holding.batch(b)?;
+                }
+                Ok::<_, HoldError>(())
+            },
+        )
+    };
+    // The first attempt shares lane `a` with the second, and lane `b` with
+    // the third. The third leaves lane `b` after the first voted, so the
+    // first prepares its object of `b` alone, and that prepare fails.
+    let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageVote::Ready));
+    let mut landed = Box::pin(attempt([true, false], Duration::ZERO, StageVote::Ready));
+    let rejected = attempt([false, true], LINGER * 3, StageVote::Rejected);
+    let early = timeout(LINGER * 5, &mut failed);
+    let (early, ..) = join3(early, timeout(LINGER * 5, &mut landed), rejected).await;
+    ensure!(
+        early.is_err(),
+        "the attempt returned before the group flush of its other object"
+    );
+    gate.notify_one();
+    let ended = timeout(GUARD, join(failed, landed)).await;
+    lanes.close().await;
+
+    let Ok((failed, landed)) = ended else {
+        bail!("the attempts did not end after the group flush");
+    };
+    ensure!(
+        failed.is_err() && landed.is_ok(),
+        "an attempt had a wrong outcome"
+    );
+    let aborts = aborts.load(Ordering::Relaxed);
+    ensure!(
+        aborts == 0,
+        "{aborts} objects aborted after their group flush"
+    );
+    Ok(())
+}
+
 /// A mid-handler commit never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
@@ -297,15 +369,28 @@ impl Batch for Slow {
     }
 }
 
-impl Batch for Stuck {
+impl Batch for Gated {
     type Error = ProbeError;
 
-    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
-        pending()
+    async fn flush(&mut self, _signal: Signal<'_>) -> Result<(), ProbeError> {
+        if self.group {
+            self.gate.notified().await;
+        }
+        Ok(())
+    }
+
+    fn pre_flush(
+        &mut self,
+        _signal: Signal<'_>,
+    ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
+        let refused = self.refuses && !self.group;
+        Some(ready(if refused { Err(FAILED) } else { Ok(()) }))
     }
 
     fn abort(self) -> impl Future<Output = Result<(), ProbeError>> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        if !self.group {
+            self.aborts.fetch_add(1, Ordering::Relaxed);
+        }
         ready(Ok(()))
     }
 }
@@ -336,8 +421,10 @@ impl Merge for Aborting {
     fn merge(&mut self, _other: &Self) {}
 }
 
-impl Merge for Stuck {
-    fn merge(&mut self, _other: &Self) {}
+impl Merge for Gated {
+    fn merge(&mut self, _other: &Self) {
+        self.group = true;
+    }
 }
 
 impl Merge for Slow {
@@ -359,6 +446,22 @@ impl AsyncFactory for Delayed {
             sleep(LINGER / 2).await;
         }
         Ok(self.0.make())
+    }
+}
+
+/// A factory of [`Gated`] objects that share `gate` and count their aborts
+/// in `aborts`.
+fn gated(
+    gate: &Arc<Notify>,
+    aborts: &Arc<AtomicUsize>,
+    refuses: bool,
+) -> impl Factory<Batch = Gated> {
+    let (gate, aborts) = (Arc::clone(gate), Arc::clone(aborts));
+    move || Gated {
+        group: false,
+        refuses,
+        gate: Arc::clone(&gate),
+        aborts: Arc::clone(&aborts),
     }
 }
 

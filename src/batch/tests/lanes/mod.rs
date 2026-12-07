@@ -89,13 +89,14 @@ struct Harness<'a, S: Subject> {
 /// Each attempt has the outcome of its key's run alone, and the handler timeout
 /// never cuts a handler call. Each record of a successful attempt lands in
 /// exactly one successful flush. A prepared object flushes only after the stage
-/// of each attempt whose work it holds voted `Ready`. Each object ends once, no
-/// `abort` or `post_flush` fails, and a group object gets no `post_flush`. A
-/// gathering of one never makes a group object. No attempt passes the timeout
-/// plus three lane limits. After the lanes close, every member place is free.
-/// An attempt that may not join a lane never reaches a group. A clean run
-/// shares at least one flush. A subscription with fewer than two member
-/// places refuses each definition with a linger.
+/// of each attempt whose work it holds voted `Ready`. Each object ends once,
+/// and each object of a finished attempt that no landed flush covered ends by
+/// `abort`. No `abort` or `post_flush` fails, and a group object gets no
+/// `post_flush`. A gathering of one never makes a group object. No attempt
+/// passes the timeout plus three lane limits. After the lanes close, every
+/// member place is free. An attempt that may not join a lane never reaches a
+/// group. A clean run shares at least one flush. A subscription with fewer
+/// than two member places refuses each definition with a linger.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
@@ -314,11 +315,17 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
             !(covered && count(Call::Abort) > 0),
             "object {object} aborted after it landed"
         );
+        // The ended attempts keep the order of their ids.
+        let grouped = calls(object).any(group);
+        let finished = calls(object)
+            .find_map(|entry| entry.records.first())
+            .and_then(|&id| ended.get(id))
+            .is_some_and(|end| end.ok.is_some());
         ensure!(
-            !S::DROP_ABORTS || covered || count(Call::Abort) == 1,
+            !(S::DROP_ABORTS || (finished && !grouped)) || covered || count(Call::Abort) == 1,
             "object {object} did not land and did not abort"
         );
-        if calls(object).any(group) {
+        if grouped {
             ensure!(
                 count(Call::PostFlush) == 0,
                 "group object {object} got post_flush"

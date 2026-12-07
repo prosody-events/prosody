@@ -5,7 +5,7 @@
 //! ends, in join order.
 
 use super::flight::fly;
-use super::{Gathered, Lane, abort};
+use super::{Answer, Back, Lane, abort};
 use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
 use crate::batch::step::Scope;
@@ -37,8 +37,8 @@ enum Next<'a, B: Batch> {
     Exit,
 }
 
-/// Marks its lane closed on every exit of the lane task, and wakes each
-/// member.
+/// Marks its lane closed on every exit of the lane task. Answers each seat
+/// that the lane holds, and wakes each member.
 struct Closing<'a, B: Batch>(&'a Lane<B>);
 
 /// The object of the member at `index`, out of its seat while the lane task
@@ -53,22 +53,21 @@ struct Merging<'a, B: Batch> {
 impl<B: Merge> Lane<B> {
     /// Decides the next step of the gathering, under the seat mutex. Takes
     /// out the members that left, gives out the next member that joined for
-    /// a merge, and moves a due gathering into `flight`. Aborts a stale group
-    /// object.
-    fn next(&self, group: &mut Option<B>, flight: &mut Vec<usize>) -> Next<'_, B> {
+    /// a merge, and moves a due gathering into the flight. Aborts a stale
+    /// group object.
+    fn next(&self, group: &mut Option<B>) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
         let mut guard = self.seats.lock();
         let seats = &mut *guard;
 
         let mut position = 0;
         while let Some(&index) = seats.gathering.get(position) {
-            if seats.seats[index].held {
+            if !seats.seats[index].report.left {
                 position += 1;
                 continue;
             }
             seats.gathering.remove(position);
             seats.stale |= position < seats.merged;
-            seats.seats[index].named = false;
             seats.release(index, &self.subscription);
         }
         if closing || seats.stale || seats.gathering.len() < 2 {
@@ -104,15 +103,15 @@ impl<B: Merge> Lane<B> {
         let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
         match (group.is_some(), seats.gathering.len()) {
             (true, _) if due => {
-                flight.extend(seats.gathering.drain(..take(&mut seats.merged)));
-                seats.flying = true;
+                let merged = take(&mut seats.merged);
+                seats.flight.extend(seats.gathering.drain(..merged));
                 for &index in &seats.gathering {
                     self.wakes[index].notify_one();
                 }
                 Next::Fly(deadline)
             }
             (false, 1) if due => {
-                seats.answer(&self.wakes, Gathered::Returned, &self.subscription);
+                seats.answer(&self.wakes, Back::Returned, &self.subscription);
                 Next::Wait(None)
             }
             (false, 2..) => Next::Make(deadline),
@@ -126,7 +125,7 @@ impl<B: Merge> Lane<B> {
     fn alone(&self, error: Option<&B::Error>) {
         let mut seats = self.seats.lock();
         let keys = seats.gathering.len();
-        seats.answer(&self.wakes, Gathered::Alone, &self.subscription);
+        seats.answer(&self.wakes, Back::Failed, &self.subscription);
         drop(seats);
         self.failed("open", keys, error);
     }
@@ -172,11 +171,15 @@ impl<B: Batch> Drop for Closing<'_, B> {
         let lane = self.0;
         let mut seats = lane.seats.lock();
         seats.closed = true;
-        seats.gathering.clear();
-        for index in 0..seats.seats.len() {
-            if take(&mut seats.seats[index].named) {
-                seats.release(index, &lane.subscription);
+        seats.answer(&lane.wakes, Back::Returned, &lane.subscription);
+        // A final answer of the flight stays, so a covered object never
+        // aborts.
+        while let Some(index) = seats.flight.pop() {
+            let answer = &mut seats.seats[index].answer;
+            if answer.out().is_none() {
+                *answer = Answer::Back(Back::Failed);
             }
+            seats.release(index, &lane.subscription);
         }
         drop(seats);
         lane.wakes.iter().for_each(Notify::notify_one);
@@ -205,8 +208,7 @@ where
 {
     let lane = &*lane;
     let _closing = Closing(lane);
-    let mut flight = Vec::with_capacity(lane.wakes.len());
-    while let Some((group, deadline)) = gather(lane, table.kind(), &mut flight).await {
+    while let Some((group, deadline)) = gather(lane, table.kind()).await {
         let clock = Clock::default();
         let fire = async {
             select! {
@@ -215,20 +217,15 @@ where
             }
         };
         clock
-            .race(fire, pin!(fly(lane, &flight, clock.signal(), group)))
+            .race(fire, pin!(fly(lane, clock.signal(), group)))
             .await;
-        land(lane, &mut flight);
+        land(lane);
     }
 }
 
-/// Gathers the next flight into `flight` and builds its group object.
-/// Returns the group and the deadline of the flight's clock, or `None` when
-/// the lane closes.
-async fn gather<K>(
-    lane: &Lane<K::Batch>,
-    kind: &K,
-    flight: &mut Vec<usize>,
-) -> Option<(K::Batch, Instant)>
+/// Gathers the next flight and builds its group object. Returns the group
+/// and the deadline of the flight's clock, or `None` when the lane closes.
+async fn gather<K>(lane: &Lane<K::Batch>, kind: &K) -> Option<(K::Batch, Instant)>
 where
     K: Kind<Batch: Merge>,
 {
@@ -238,7 +235,7 @@ where
     loop {
         let mut woken = pin!(lane.task.notified());
         woken.as_mut().enable();
-        match lane.next(&mut group, flight) {
+        match lane.next(&mut group) {
             Next::Merge(merging) => {
                 if let (Some(group), Some(other)) = (&mut group, &merging.object) {
                     group.merge(other);
@@ -274,11 +271,9 @@ where
 
 /// Ends a flight: frees the seats of members that left, and aborts the
 /// objects that no group flush covered.
-fn land<B: Batch>(lane: &Lane<B>, flight: &mut Vec<usize>) {
+fn land<B: Batch>(lane: &Lane<B>) {
     let mut seats = lane.seats.lock();
-    seats.flying = false;
-    for index in flight.drain(..) {
-        seats.seats[index].named = false;
+    while let Some(index) = seats.flight.pop() {
         seats.release(index, &lane.subscription);
     }
 }
