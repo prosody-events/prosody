@@ -8,6 +8,7 @@ use super::{
 use crate::cassandra::CassandraStore;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::high_level::config::ModeConfigurationBuildParams;
+use crate::high_level::ignored::warn_ignored;
 use crate::high_level::topics::missing_topics;
 use crate::peer::Router;
 use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
@@ -29,6 +30,7 @@ where
     T::Payload: crate::EventIdentity,
     B: super::ClientBackend<MessageCodec<T>>,
 {
+    warn_ignored(mode, consumer_builders, producer_builder);
     producer_builder.mock(mock);
     let mut consumer_builders = consumer_builders.clone();
     consumer_builders.consumer.mock(mock);

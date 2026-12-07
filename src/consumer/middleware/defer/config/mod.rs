@@ -11,7 +11,7 @@ use validator::Validate;
 /// Uses separate environment variables from `RetryMiddleware` to allow
 /// different backoff parameters for persistent vs transient failures.
 #[derive(Builder, Clone, Debug, Validate)]
-#[builder(build_fn(private, name = "build_internal"))]
+#[builder(build_fn(private, name = "build_internal"), field(vis = "pub(crate)"))]
 #[validate(schema(function = "validate_delays"))]
 pub struct DeferConfiguration {
     /// Whether deferral is enabled for new messages.
