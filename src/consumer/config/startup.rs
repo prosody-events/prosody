@@ -18,18 +18,12 @@ use thiserror::Error;
 /// attempt that uses lanes ends within the timeout plus three lane limits.
 /// That bound is below the stall threshold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LaneLimit {
-    timeout: Duration,
-    stall: Duration,
-}
+pub(crate) struct LaneLimit(Duration);
 
 impl LaneLimit {
     /// The lane limit of the default configuration: 15 s.
     #[cfg(test)]
-    pub(crate) const DEFAULT: Self = Self {
-        timeout: Duration::from_mins(4),
-        stall: Duration::from_mins(5),
-    };
+    pub(crate) const DEFAULT: Self = Self(Duration::from_secs(15));
 
     /// The lane limit of `timeout` and `stall`, for a test without a
     /// configuration.
@@ -41,26 +35,16 @@ impl LaneLimit {
     /// The lane limit of `timeout` and `stall`, or the rule that a zero limit
     /// breaks.
     fn new(timeout: Duration, stall: Duration) -> Result<Self, StartupRule> {
-        let limit = Self { timeout, stall };
-        if limit.get().is_zero() {
+        let limit = timeout.min(stall.saturating_sub(timeout)) / 4;
+        if limit.is_zero() {
             return Err(StartupRule::LaneLimit { timeout, stall });
         }
-        Ok(limit)
+        Ok(Self(limit))
     }
 
     /// The limit. It is above zero.
     pub(crate) fn get(self) -> Duration {
-        self.timeout.min(self.stall.saturating_sub(self.timeout)) / 4
-    }
-
-    /// The handler timeout that gives the limit.
-    pub(crate) fn timeout(self) -> Duration {
-        self.timeout
-    }
-
-    /// The stall threshold that gives the limit.
-    pub(crate) fn stall(self) -> Duration {
-        self.stall
+        self.0
     }
 }
 

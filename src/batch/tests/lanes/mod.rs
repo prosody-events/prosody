@@ -389,21 +389,17 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
 #[tokio::test]
 async fn linger_past_lane_limit_rejects() -> Result<()> {
     let layout = shared(1);
-    let limit = layout.lane_limit;
+    let limit = layout.lane_limit.get();
     let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
 
-    let linger = limit.get() + Duration::from_millis(1);
+    let linger = limit + Duration::from_millis(1);
     let past = register(definition(linger), layout).map(drop);
-    let expected = Err(BatchConfigurationError::Linger {
-        linger,
-        timeout: limit.timeout(),
-        stall: limit.stall(),
-    });
+    let expected = Err(BatchConfigurationError::Linger { linger, limit });
     ensure!(
         past == expected,
         "a linger past the lane limit gave {past:?}"
     );
-    let (_, _, lanes) = register(definition(limit.get()), layout)?;
+    let (_, _, lanes) = register(definition(limit), layout)?;
     lanes.close().await;
     Ok(())
 }

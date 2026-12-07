@@ -14,21 +14,18 @@ use thiserror::Error;
 pub enum BatchConfigurationError {
     /// The linger is above the lane limit.
     #[error(
-        "the linger {} of a batch is above its lane limit. The lane limit is a quarter of the \
-         smaller of two values: the timeout {}, and the stall threshold {} less the timeout. Use \
-         a shorter linger. Or set PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD to give a lane \
-         limit of at least the linger.",
+        "the linger {} of a batch is above its lane limit {}. The lane limit is a quarter of the \
+         smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less \
+         PROSODY_TIMEOUT. Use a shorter linger. Or set both to give a lane limit of at least the \
+         linger.",
         format_duration(*linger),
-        format_duration(*timeout),
-        format_duration(*stall)
+        format_duration(*limit)
     )]
     Linger {
         /// The linger of the definition.
         linger: Duration,
-        /// The handler timeout.
-        timeout: Duration,
-        /// The stall threshold.
-        stall: Duration,
+        /// The lane limit.
+        limit: Duration,
     },
 
     /// A definition has a linger, and its subscription has fewer than two

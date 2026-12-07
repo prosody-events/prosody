@@ -492,7 +492,6 @@ One clock covers each flight of a lane: the factory, the merges, each group step
 A member starts phase 2 only after each of its prepared lanes decided. A queued event, failure demand, a response request, and a mid-handler commit never join a lane.
 Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.
 The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the lane limit, plus the longest lane wait when the objects can join a lane. A leaf without batches has a floor of zero. Lanes close after the consumer stops.
-The consumer does not start when its lane limit is zero. A definition with a linger needs a subscription with at least two member places.
 Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. A binding reaches only the client object, through `ForeignGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
 Core checks the methods of each client object. An object that lacks one fails its attempt `Transient`, and the first such object of a definition logs at error.
 A client object that drops while it holds work that no landed flush covers runs its abort on a detached task. A group holds each member's object until the group ends.

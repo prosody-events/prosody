@@ -139,13 +139,9 @@ impl Setup {
     /// at most the lane limit, and the subscription has at least two member
     /// places.
     fn check_lane<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
-        let limit = self.layout.lane_limit;
-        if linger > limit.get() {
-            return Err(BatchConfigurationError::Linger {
-                linger,
-                timeout: limit.timeout(),
-                stall: limit.stall(),
-            });
+        let limit = self.layout.lane_limit.get();
+        if linger > limit {
+            return Err(BatchConfigurationError::Linger { linger, limit });
         }
         let places = self.places();
         if places < 2 {
@@ -154,7 +150,7 @@ impl Setup {
         info!(
             batch = type_name::<B>(),
             ?linger,
-            lane_limit = ?limit.get(),
+            lane_limit = ?limit,
             places = i64::try_from(places).unwrap_or(i64::MAX),
             "A batch whose objects can share flushes registered."
         );
