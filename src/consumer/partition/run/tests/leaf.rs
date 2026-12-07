@@ -66,7 +66,7 @@ pub(super) struct Script {
 pub(super) type Times = Vec<CompactDateTime>;
 
 /// The leaf: runs each message's step, and records what each call read, how
-/// many calls and hooks ran, and the order of the commit hooks. Each call
+/// many calls and hooks ran, and the order of the commit and abort hooks. Each call
 /// returns its message's offset. With a signal, call `at` sends its phase.
 /// It scripts a handler and holds no batch object, so the batch probe cannot
 /// replace it.
@@ -81,6 +81,9 @@ pub(super) struct Leaf {
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
+    /// The count of calls before each abort hook of an `Ok` result, and the
+    /// result. The hooks of one discarded run share the count.
+    pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
     /// The messages whose mid-handler commit returned `Ok`.
     pub(super) committed: Arc<Mutex<Vec<usize>>>,
     signal: Option<Signal>,
@@ -110,6 +113,7 @@ impl Leaf {
             calls: Arc::default(),
             hooks: Arc::default(),
             commits: Arc::default(),
+            aborts: Arc::default(),
             committed: Arc::default(),
             signal,
         }
@@ -258,11 +262,20 @@ impl FallibleHandler for Leaf {
         ready(())
     }
 
-    async fn after_abort<C>(&self, _context: C, _result: Result<usize, TestError>)
+    fn after_abort<C>(
+        &self,
+        _context: C,
+        result: Result<usize, TestError>,
+    ) -> impl Future<Output = ()> + Send
     where
         C: EventContext<Payload = Value>,
     {
         self.hooks.fetch_add(1, Ordering::SeqCst);
+        if let Ok(index) = result {
+            let calls = self.calls.load(Ordering::SeqCst);
+            self.aborts.lock().push((calls, index));
+        }
+        ready(())
     }
 
     async fn shutdown(self) {}

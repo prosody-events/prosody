@@ -25,6 +25,11 @@ use crate::{EventIdentity, EventType};
 /// [`Singles`] fits every handler, and it contains no run code. `Option<Runs>`
 /// fits a handler of the framework stack, which can process runs. `None`
 /// dispatches singles. The choice is made once for each partition.
+///
+/// Each strategy builds only the settle shapes that it dispatches, so
+/// `Singles` settles only single events. A strategy that is generic over the
+/// middleware protocol is a possible later change. Adopt it only if it
+/// removes more lines than it adds and checks no run length at runtime.
 pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static {
     /// The lowest timer segment layout of the partition. A partition that
     /// can write a run list needs V5, so a release that does not know run

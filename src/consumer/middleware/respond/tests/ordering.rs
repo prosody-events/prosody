@@ -5,10 +5,10 @@ use crate::consumer::DemandType;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::RespondHandler;
-use crate::consumer::middleware::settle::settle;
 use crate::consumer::middleware::tests::test_support::{
     GatedGuard, ScriptedHandler, buffered, committed_value, is_provisional,
 };
+use crate::consumer::middleware::{One, settle};
 use crate::peer::router::loopback::paused;
 use color_eyre::eyre::bail;
 use color_eyre::{Report, Result};
@@ -32,10 +32,10 @@ fn the_response_leaves_only_after_the_durable_commit() -> Result<()> {
 
         let (guard, entered, release, committed, aborted) = GatedGuard::new();
         async {
-            let settled = settle(&handler, context, guard, result);
+            let settled = settle(&handler, context, One(guard, result));
             tokio::pin!(settled);
             tokio::select! {
-                () = &mut settled => bail!("settle finished before the commit gate"),
+                _ = &mut settled => bail!("settle finished before the commit gate"),
                 report = entered => if report.is_err() {
                     bail!("the guard aborted before the commit gate");
                 },

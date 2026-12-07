@@ -54,7 +54,7 @@ use dispatch::guarded_dispatch;
 pub(crate) use run::tests::run_messages;
 use runtime::handle_messages;
 
-pub(crate) use keyed::{Run, Runs, Singles};
+pub(crate) use keyed::{Rest, Run, Runs, Singles};
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]

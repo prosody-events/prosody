@@ -169,7 +169,7 @@ async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
         if success {
             let _ = end_attempt(&context, RunList::default()).await;
         }
-        settle(&ProbeHandler::ok(0), context, guard, result).await;
+        settle(&ProbeHandler::ok(0), context, One(guard, result)).await;
 
         let case = format!("{event:?} with {category:?}");
         ensure!(
@@ -216,7 +216,7 @@ fn prop_marker_record_self_heals_to_certified_commit() {
             let (guard, committed, aborted) = RecordingGuard::new();
 
             let _ = end_attempt(&context, RunList::default()).await;
-            settle(&handler, context, guard, Ok(0)).await;
+            settle(&handler, context, One(guard, Ok(0))).await;
 
             let committed = committed.load(Ordering::SeqCst);
             let aborted = aborted.load(Ordering::SeqCst);

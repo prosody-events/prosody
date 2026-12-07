@@ -1,14 +1,15 @@
 //! A run whose settle stops in its records keeps every message's id.
 //!
-//! The first owner settles a run, records a prefix of its ids, and then its
-//! future drops, as at a crash. A drain can cut the run first. The next owner
-//! admits the key, or its first run admits it. After a promote, the
-//! Committed row lists the ids of the calls, so admission records each of
-//! them, and the run's writes stay committed. A clean run has no Committed
-//! row, so its recorded ids stay a prefix in offset order. The next owner
-//! then gets every message again, and processes them alone or in runs.
+//! The first owner settles a run. The record of one id stalls, and then the
+//! run's future drops, as at a crash. A drain can cut the run first. A clean
+//! run records its ids in offset order, so it stops at the stalled id and
+//! leaves a prefix. A run that promoted records its ids concurrently, so
+//! every other id of its calls lands. The next owner admits the key, or its
+//! first run admits it. After a promote, the Committed row lists the ids of
+//! the calls, so admission records each of them, and the run's writes stay
+//! committed. A clean run has no Committed row, so its prefix stays. The next
+//! owner then gets every message again, and processes them alone or in runs.
 
-use std::collections::HashSet;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +38,11 @@ use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
 use crate::timers::test_support::setup_timer_manager;
 
-/// A dedup store whose inserts of `blocked` ids never finish.
+/// A dedup store whose insert of the `blocked` id never finishes.
 #[derive(Clone)]
 struct Stalled {
     inner: MemoryDeduplicationStore,
-    blocked: Arc<HashSet<Uuid>>,
+    blocked: Uuid,
 }
 
 impl DeduplicationStore for Stalled {
@@ -52,17 +53,19 @@ impl DeduplicationStore for Stalled {
     }
 
     async fn insert(&self, id: Uuid) -> Result<(), Self::Error> {
-        if self.blocked.contains(&id) {
+        if id == self.blocked {
             pending::<()>().await;
         }
         self.inner.insert(id).await
     }
 }
 
-/// A run of `length` messages drains at call `ran`, and its records stop
-/// after `recorded` ids. After the next owner's admission, the id of each
-/// call of a run that wrote is in the dedup store, and no other id is. A
-/// clean run keeps its recorded prefix. A second admission changes nothing.
+/// A run of `length` messages drains at call `ran`, and the record of id
+/// `recorded` stalls. Before admission, a clean run holds the ids before the
+/// stalled one, and a run that wrote holds every other id of its calls.
+/// After the next owner's admission, the id of each call of a run that wrote
+/// is in the dedup store, and no other id is. A clean run keeps its recorded
+/// prefix. A second admission changes nothing.
 /// After the next owner processes the messages again, with `runs` or alone,
 /// every id has a record and each message counted once. Without `admits`,
 /// the next owner's first dispatch admits the key.
@@ -93,7 +96,7 @@ async fn crash(
     let ([queue, ..], ids) = events(&script, &tracker).await?;
     let stalled = Stalled {
         inner: dedup.clone(),
-        blocked: Arc::new(ids.iter().skip(recorded).copied().collect()),
+        blocked: ids[recorded],
     };
     let first = test_manager(
         raw.clone(),
@@ -131,21 +134,23 @@ async fn crash(
         (),
         MemoryLoader::<Value>::new(),
     );
-    check_ids(&dedup, &ids, recorded, "before admission").await?;
-    let state = StateKey::new(segment, Arc::from("k0"));
-    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
     // A clean run promoted nothing, so admission keeps the recorded prefix.
     let (kept, expected) = (
         if clean { recorded } else { ran },
         (!clean).then(|| json!(ran)),
     );
+    let before = |index| index < kept && index != recorded;
+    check_ids(&dedup, &ids, before, "before admission").await?;
+    let state = StateKey::new(segment, Arc::from("k0"));
+    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
     for admission in (0..2_u8).filter(|_| admits) {
         let admitted = next.admit(Arc::from("k0"), &timers, &next_rx).await;
         ensure!(
             admitted == Admission::Fresh,
             "admission {admission}: {admitted:?}"
         );
-        check_ids(&dedup, &ids, kept, &format!("admission {admission}")).await?;
+        let after = |index| index < kept;
+        check_ids(&dedup, &ids, after, &format!("admission {admission}")).await?;
         let count = committed_json_value(&raw, state.clone(), COUNT).await?;
         ensure!(
             count == expected,
@@ -160,7 +165,7 @@ async fn crash(
     };
     let limit = Runs::new(length).filter(|_| runs);
     redeliver(&script, limit, &dedup, services).await?;
-    check_ids(&dedup, &ids, length, "the next owner").await?;
+    check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     let count = committed_json_value(&raw, state, COUNT).await?;
     ensure!(
         count == (!clean).then(|| json!(length)),
@@ -189,17 +194,17 @@ where
     Ok(())
 }
 
-/// Checks that `dedup` holds the first `kept` of `ids`, and no other id.
+/// Checks that `dedup` holds exactly the ids of `ids` whose index is `kept`.
 async fn check_ids(
     dedup: &MemoryDeduplicationStore,
     ids: &[Uuid],
-    kept: usize,
+    kept: impl Fn(usize) -> bool,
     when: &str,
 ) -> Result<()> {
     for (index, id) in ids.iter().enumerate() {
         ensure!(
-            dedup.exists(*id).await? == (index < kept),
-            "{when}: id {index} differs from a prefix of {kept} ids"
+            dedup.exists(*id).await? == kept(index),
+            "{when}: id {index} differs from the expected set"
         );
     }
     Ok(())

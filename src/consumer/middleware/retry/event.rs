@@ -5,6 +5,7 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
+use crate::consumer::middleware::One;
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
 use crate::error::RetryAlert;
 
@@ -50,11 +51,13 @@ async fn finish<T, C, G>(
     // could have invalidated the original's shared Arc, which would strand
     // the real attempt's dirty overlay at settle.
     match resolution {
-        Resolution::Commit(result) => settle(handler, final_ctx, uncommitted, result).await,
+        Resolution::Commit(result) => {
+            settle(handler, final_ctx, One(uncommitted, result)).await;
+        }
         Resolution::Abort(error) => {
             // Abort, from a terminal error or shutdown: abandon leaves any
             // stage result to admission.
-            abandon(handler, final_ctx, uncommitted, Err(error)).await;
+            abandon(handler, final_ctx, [uncommitted], [Err(error)]).await;
         }
     }
 }

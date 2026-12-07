@@ -85,7 +85,8 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 
 /// Each key's count and timers, the dedup records, the committed offsets,
 /// and the apply hooks equal the model of messages processed alone. The
-/// commit hooks of each key fire in offset order. Every call reads the count
+/// commit hooks of each key fire in offset order, and the abort hooks of a
+/// discarded run fire newest first. Every call reads the count
 /// that the key's earlier messages settled, so each call of a run reads the
 /// writes of the calls before it. The first call of each message also reads
 /// the timers of the key's earlier messages. A later call can see the timers
@@ -195,7 +196,8 @@ async fn run(script: Script) -> Result<()> {
 /// Checks what each call of `leaf` read against the model's `settled`
 /// counts, and what each first call read against the `visible` timers. Also
 /// checks that each call got one apply hook, that each commit step committed,
-/// and that the commit hooks of each key fire in offset order.
+/// that the commit hooks of each key fire in offset order, and that the abort
+/// hooks of a discarded run fire newest first.
 fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) -> Result<()> {
     for &(index, read) in leaf.reads.lock().iter() {
         ensure!(
@@ -235,6 +237,13 @@ fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) 
             "key {key}: the commit hooks {commits:?} are not in offset order"
         );
     }
+    let aborts = leaf.aborts.lock();
+    ensure!(
+        aborts
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || pair[0].1 > pair[1].1),
+        "the abort hooks {aborts:?} of a run are not newest first"
+    );
     Ok(())
 }
 

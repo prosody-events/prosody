@@ -20,13 +20,13 @@ use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
 use super::keyed::{Arrival, Rest, Run};
 use crate::EventIdentity;
-use crate::consumer::event_context::TerminationSignals;
+use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
     Ran, RunHandler, RunIds, RunMessages, SplitCause, abandons,
 };
-use crate::consumer::middleware::{RunOutcome, settle_run};
+use crate::consumer::middleware::{Many, Settled, abandon, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
@@ -161,37 +161,46 @@ where
     let event = EventRef::Message {
         dedup_id: calls.ids().head(),
     };
-    let (outcome, settled, rest) = services
+    let (outcome, ended, rest) = services
         .dispatch(key.clone(), event, Arrival::Queued, |context| {
             async {
                 let ran = RunHandler::on_run(handler, context.clone(), &calls).await;
                 if !context.is_shutdown() {
                     alerts.abandoned(handler.abort_alert(), &calls, &ran);
                 }
-                // A run that ended settles one source for each call. The messages
-                // after the calls start a new attempt.
-                let (guards, rest) = match &ran {
-                    Ran::Ended {
-                        rest: later, cut, ..
-                    } => {
-                        let (guards, after) = run.cut(later.len() + 1);
-                        (guards, after.map(|after| (*cut, after)))
+                // Clear a stale cancel flag before the sources resolve, as
+                // settle does.
+                context.uncancel();
+                match ran {
+                    // A run that ended settles one source for each call. The
+                    // messages after the calls start a new attempt.
+                    Ran::Ended { first, rest, cut } => {
+                        let ended = rest.len() + 1;
+                        let (sources, after) = Many::pair(run, calls.ids(), first, rest);
+                        let settled = settle(handler, context, sources).await;
+                        (settled, ended, after.map(|after| (cut, after)))
                     }
-                    Ran::Split(..) | Ran::Abandoned(_) => (run.into_messages(), None),
-                };
-                let settled = guards.len();
-                let outcome = settle_run(handler, context, calls.ids(), guards, ran).await;
-                (outcome, settled, rest)
+                    Ran::Split(cause, results) => {
+                        let messages = run.into_messages();
+                        let settled = split(handler, context, cause, messages, results).await;
+                        (settled, 0, None)
+                    }
+                    Ran::Abandoned(results) => {
+                        let results = results.into_iter().rev();
+                        abandon(handler, context, run.into_messages(), results).await;
+                        (Settled::Abandoned, 0, None)
+                    }
+                }
             }
             .instrument(span)
         })
         .await;
 
     let (settled, end) = match (&outcome, &rest) {
-        (RunOutcome::Settled, None) => (settled, "settled"),
-        (RunOutcome::Settled, Some(_)) => (settled, "cut"),
-        (RunOutcome::Split(..), _) => (0, "split"),
-        (RunOutcome::Abandoned, _) => (length, "abandoned"),
+        (Settled::Committed, None) => (ended, "settled"),
+        (Settled::Committed, Some(_)) => (ended, "cut"),
+        (Settled::Split(..), _) => (0, "split"),
+        (Settled::Abandoned, _) => (length, "abandoned"),
     };
     for message in &calls.messages()[..settled] {
         message.release();
@@ -200,7 +209,7 @@ where
     debug!(length, settled, "Prosody processed a run of messages");
     let head = calls.head();
     match outcome {
-        RunOutcome::Settled => {
+        Settled::Committed => {
             let (cut, rest) = rest?;
             debug!(
                 ?cut,
@@ -211,13 +220,13 @@ where
             );
             Some(Next::Rest(rest))
         }
-        RunOutcome::Split(cause, mut messages) => {
+        Settled::Split((cause, mut messages)) => {
             alerts.split(cause, head);
             let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_messages());
             messages.extend(rest);
             Some(Next::Replay(messages))
         }
-        RunOutcome::Abandoned => {
+        Settled::Abandoned => {
             for message in rest.into_iter().flat_map(|(_, rest)| rest.into_messages()) {
                 message.abort().await;
             }

@@ -410,7 +410,7 @@ async fn final_success_without_a_stage_abandons() -> Result<()> {
 
     let (guard, committed, aborted) = RecordingGuard::new();
     let handler = LeafHandler::new(ScriptedHandler::success());
-    settle(&handler, context, guard, Ok(Flushed::default())).await;
+    settle(&handler, context, One(guard, Ok(Flushed::default()))).await;
 
     ensure!(aborted.load(Ordering::SeqCst) == 1);
     ensure!(committed.load(Ordering::SeqCst) == 0);

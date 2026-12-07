@@ -47,12 +47,14 @@ pub(crate) struct RunIds {
 /// How the calls of one run ended in the stack.
 ///
 /// Each variant holds one result for each call that ran, in offset order.
-/// The run settle gives each of them exactly one apply hook.
+/// Settle gives each of them exactly one apply hook.
 pub(crate) enum Ran<O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. `first` is the output of the end, which
     /// carries the run's flushed objects. `rest` holds the outputs of calls 2
     /// onward. A cut leaves the messages after the calls for a new attempt.
+    /// The dispatch pairs each output with its source through
+    /// [`Many::pair`](super::Many::pair).
     Ended {
         first: O,
         rest: Vec<O>,

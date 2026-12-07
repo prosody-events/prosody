@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::io::Error as IoError;
 
-use super::{ClassifyError, ErrorCategory, FallibleHandler, SettlementHandler, settle};
+use super::{ClassifyError, ErrorCategory, FallibleHandler, One, SettlementHandler, settle};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::{DemandType, EventHandler};
@@ -48,7 +48,7 @@ where
         if let Err(error) = &result {
             self.on_message_error(error);
         }
-        settle(self, context, uncommitted_offset, result).await;
+        settle(self, context, One(uncommitted_offset, result)).await;
     }
 
     async fn on_excise<C>(
@@ -64,7 +64,7 @@ where
         if let Err(error) = &result {
             self.on_message_error(error);
         }
-        settle(self, context, uncommitted_offset, result).await;
+        settle(self, context, One(uncommitted_offset, result)).await;
     }
 
     async fn on_timer<C, U>(&self, context: C, timer: U, demand_type: DemandType)
@@ -77,7 +77,7 @@ where
         if let Err(error) = &result {
             self.on_timer_error(error);
         }
-        settle(self, context, uncommitted_timer, result).await;
+        settle(self, context, One(uncommitted_timer, result)).await;
     }
 
     async fn shutdown(self) {

@@ -515,7 +515,9 @@ A run is one attempt with one session, one stage, and one settle.
 Each message of the run gets its own handler call, and each call reads what the earlier calls wrote.
 The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup`, and admission records each id.
 A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
-The dedup filter folds the calls of a run in `deduplication/run.rs`, and the run settle lives in `settle/run.rs`.
+The dedup filter folds the calls of a run in `deduplication/run.rs`.
+One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
+`Many::pair` cuts the run after its calls, so each source commits only with the output of its own call.
 A failed call, a permanent stage rejection in a run of two or more, and a refused mid-handler `commit()` split the run, and each message then processes again, alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.

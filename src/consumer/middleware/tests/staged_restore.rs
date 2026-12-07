@@ -157,7 +157,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     let (guard, committed, _aborted) = RecordingGuard::new();
 
     let _ = end_attempt(&context, RunList::default()).await;
-    settle(&handler, context, guard, Ok(0)).await;
+    settle(&handler, context, One(guard, Ok(0))).await;
 
     assert_eq!(
         committed.load(Ordering::SeqCst),

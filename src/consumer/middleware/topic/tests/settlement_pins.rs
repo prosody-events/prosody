@@ -110,7 +110,7 @@ async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Resu
 #[tokio::test]
 async fn dlq_send_failed_with_transient_inner_records_no_marker() -> color_eyre::Result<()> {
     use crate::codec::JsonCodecError;
-    use crate::consumer::middleware::settle;
+    use crate::consumer::middleware::{One, settle};
 
     let ((session, _cell_store, _dirty, recorded), _state_key) = session_fixture()?;
     let scope = EventStateScope::new(session);
@@ -136,7 +136,7 @@ async fn dlq_send_failed_with_transient_inner_records_no_marker() -> color_eyre:
         producer: permanent_producer()?,
     });
 
-    settle(&handler, context, guard, result).await;
+    settle(&handler, context, One(guard, result)).await;
 
     assert!(
         recorded.lock().is_empty(),

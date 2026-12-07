@@ -4,14 +4,15 @@
 //! retry, concurrently with the first phase of the attempt's batch objects.
 //! The boundary closes the session gate after the middleware stack returns.
 //! Then it takes that stage result. A successful final result promotes the
-//! stage, records the message dedup id, and commits the source. Every other
-//! non-terminal result restores the stage before the source commits. A
-//! terminal result abandons the source and leaves the stage to admission. The
-//! blanket `EventHandler` implementation and `RetryHandler` use this same
-//! boundary.
+//! stage, records the dedup ids, and commits the sources. Every other
+//! non-terminal result restores the stage before the sources commit. A
+//! terminal result abandons the sources and leaves the stage to admission.
+//! The blanket `EventHandler` implementation, `RetryHandler`, and the
+//! dispatch of a run use this same boundary.
 //!
-//! A rejected stage records no dedup id. The source commits only after state
-//! resolution.
+//! One `settle` resolves a single event or a run that ended, through the
+//! shapes in [`sources`]. A rejected stage records no dedup id. The sources
+//! commit only after state resolution.
 //!
 //! Apply hooks run after the permit drops. The boundary re-pins their context
 //! so reads observe the settled state.
@@ -21,21 +22,25 @@ use tracing::error;
 use super::FallibleHandler;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::run::SplitCause;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
-use crate::state::session::sealed::{MarkerIdentity, Promoted, Restored, StateLifecycle, restore};
+use crate::state::session::sealed::{
+    MarkerIdentity, MessageMarker, Promoted, Restored, StateLifecycle, restore,
+};
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
 
-mod run;
+mod sources;
 
-pub(crate) use run::{RunOutcome, settle_run};
+pub(crate) use sources::{Many, One};
+use sources::{Order, Sources};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
-pub(super) const RECORD_REQUIRED: Step<'static> = Step {
+const RECORD_REQUIRED: Step<'static> = Step {
     action: "record the message ID for deduplication",
     key: None,
     collection: None,
@@ -64,6 +69,16 @@ pub(crate) enum Settlement {
     /// source, and discard the dirty overlay. This dispatch records no dedup
     /// id.
     Bypassed,
+}
+
+/// How one settle ended.
+pub(crate) enum Settled<S> {
+    /// Every source committed.
+    Committed,
+    /// Every source processes again, alone. A single event never splits.
+    Split(S),
+    /// Every source aborted.
+    Abandoned,
 }
 
 /// Crate-internal middleware-chain surface: classifies the final result for
@@ -139,82 +154,107 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> S
     }
 }
 
-/// How settle records the message dedup id. Each record holds the proof of
-/// how the attempt's stage ended.
+/// How settle records the dedup ids of its sources. Each record holds the
+/// proof of how the attempt's stage ended. A promote and a clean stage give
+/// the same proof, and the stage result chooses the order.
 enum Record {
-    /// Repeat every failure until the record lands or shutdown stops it.
-    Required(Promoted),
+    /// Repeat every failure until each record lands or shutdown stops it.
+    Required(Promoted, Order),
     /// Repeat transient failures. A rejection skips the record.
     BestEffort(Restored),
     /// Record nothing.
     Skip(Restored),
 }
 
-/// Settles one final result and calls one apply hook.
+/// Settles the final result of each source, and calls one apply hook for
+/// each result.
 ///
-/// A final success promotes the attempt's stage, records dedup, and commits
-/// the source. Every other result restores the stage first. A permanent
-/// failure then records dedup best-effort. A bypassed or transient result
-/// commits the source without dedup. A terminal result abandons the source
-/// before classification. A final success without a stage, or with an
-/// abandoned stage, breaks an invariant: the leaf stages every successful
-/// attempt and fails one whose stage shutdown stopped. Settle logs it and
-/// abandons the source.
-pub(crate) async fn settle<T, C, G>(
-    handler: &T,
-    context: C,
-    guard: G,
-    result: Result<T::Output, T::Error>,
-) where
+/// A final success promotes the attempt's stage, records the dedup ids, and
+/// commits the sources. A rejected stage restores, and the sources commit
+/// with no record. A run of two or more calls splits instead, so the
+/// rejection reaches only the message that causes it. Every other result
+/// restores the stage first. A permanent failure then records dedup
+/// best-effort. A bypassed or transient result commits the source without
+/// dedup. A terminal result abandons the sources before classification. A
+/// final success without a stage, or with an abandoned stage, breaks an
+/// invariant: the leaf stages every successful attempt and fails one whose
+/// stage shutdown stopped. Settle logs it and abandons the sources.
+pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled<S::Split>
+where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
+    S: Sources<T::Output, T::Error>,
 {
-    // The inner work is done; clear any stale message-level cancel flag so
-    // the durability steps' cancel-guarded timer ops aren't short-circuited
-    // (mirrors the timeout middleware uncancelling after the inner returns).
+    // The inner work is done. Clear a stale cancel flag, so that the cancel
+    // checks of the durability steps do not stop them. The timeout layer does
+    // the same after its inner call returns.
     context.uncancel();
 
-    let category = result.as_ref().err().map(ClassifyError::classify_error);
-    // Terminal: the marker aborts; the event redelivers and re-runs. Checked
-    // before the settlement classification so a Terminal error abandons even
-    // when a wrapper classifies it Bypassed.
+    let result = sources.result();
+    let settlement = result.map_or(Settlement::Final, T::settlement);
+    let category = result
+        .and_then(Result::err)
+        .map(ClassifyError::classify_error);
+    // A terminal error abandons the sources, and the events run again after
+    // redelivery. This check comes before the settlement, so a terminal error
+    // abandons also when a wrapper classifies it `Bypassed`.
     if category == Some(ErrorCategory::Terminal) {
-        abandon(handler, context, guard, result).await;
-        return;
+        let (guards, results) = sources.into_parts();
+        abandon(handler, context, guards, results.rev()).await;
+        return Settled::Abandoned;
     }
 
     // Every live context carries a lifecycle, so only an invalidated context
     // has none. It has no state to settle.
     let Ok(lifecycle) = settle_lifecycle(&context) else {
-        guard.commit().await;
-        fire_apply_hooks(handler, &context, true, [result]).await;
-        return;
+        let (guards, results) = sources.into_parts();
+        for guard in guards {
+            guard.commit().await;
+        }
+        fire_apply_hooks(handler, &context, true, results).await;
+        return Settled::Committed;
     };
 
-    // Hold the closed gate until the source commits, so a queued read sees
+    // Hold the closed gate until the sources commit, so a queued read sees
     // the settled state.
     let permit = lifecycle.close_gate().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
-    let record = match (
-        T::settlement(result.as_ref()),
-        category,
-        lifecycle.take_stage(&permit),
-    ) {
+    let record = match (settlement, category, lifecycle.take_stage(&permit)) {
         // The first successful promote is the commit point.
-        (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
-            staged.promote(&alert, shutdown).await.map(Record::Required)
+        (Settlement::Final, None, Some(StageResult::Staged(staged))) => staged
+            .promote(&alert, shutdown)
+            .await
+            .map(|promoted| Record::Required(promoted, Order::Concurrent)),
+        (Settlement::Final, None, Some(StageResult::Clean(clean))) => {
+            Some(Record::Required(clean, Order::Offset))
         }
-        (Settlement::Final, None, Some(StageResult::Clean(clean))) => Some(Record::Required(clean)),
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
-                "Prosody found no complete stage for a successful event. This is a defect. \
-                 Prosody abandons the event, so it runs again."
+                "Prosody found no complete stage for a successful attempt. This is a defect. \
+                 Prosody abandons the attempt, so its events run again."
             );
             None
         }
-        // A rejected stage, a failure, or a bypassed result: restore first.
+        // A rejected stage restores. A run of two or more calls then splits.
+        (Settlement::Final, None, stage @ Some(StageResult::Rejected(_))) => {
+            match restore(stage, &alert, shutdown).await {
+                None => None,
+                Some(restored) => match sources.into_split() {
+                    Ok((split, results)) => {
+                        lifecycle.discard_dirty();
+                        drop(permit);
+                        fire_apply_hooks(handler, &context, false, results.rev()).await;
+                        return Settled::Split(split);
+                    }
+                    Err(whole) => {
+                        sources = whole;
+                        Some(Record::Skip(restored))
+                    }
+                },
+            }
+        }
+        // A failure or a bypassed result: restore first.
         (Settlement::Final, Some(ErrorCategory::Permanent), stage) => {
             restore(stage, &alert, shutdown)
                 .await
@@ -222,48 +262,70 @@ pub(crate) async fn settle<T, C, G>(
         }
         (_, _, stage) => restore(stage, &alert, shutdown).await.map(Record::Skip),
     };
-    let Some(record) = record else {
-        abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;
-        return;
-    };
 
-    if let Some(marker) = lifecycle.message_marker() {
-        let write = || lifecycle.record_marker(marker, MarkerWrite(()));
-        match record {
-            Record::Required(_) => {
-                if !retry_until_done(&alert, shutdown, RECORD_REQUIRED, write).await {
-                    // Admission completes any residue after source redelivery.
-                    abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;
-                    return;
-                }
-            }
-            // A rejection or shutdown is tolerated: the failed message is not
-            // deduplicated and runs again.
-            Record::BestEffort(_) => {
+    let recorded = match record {
+        Some(Record::Required(_, order)) => {
+            sources.record(&lifecycle, order, &alert, shutdown).await
+        }
+        // A rejection or shutdown is tolerated: the failed message is not
+        // deduplicated and runs again. Only a single event fails, so the
+        // session's id is its only id.
+        Some(Record::BestEffort(_)) => {
+            if let Some(marker) = lifecycle.message_marker() {
+                let write = || lifecycle.record_marker(marker, MarkerWrite(()));
                 let _ = retry_step(&alert, shutdown, RECORD_BEST_EFFORT, write).await;
             }
-            Record::Skip(_) => {}
+            true
         }
+        Some(Record::Skip(_)) => true,
+        None => false,
+    };
+    let (guards, results) = sources.into_parts();
+    if !recorded {
+        // Admission completes any residue after source redelivery.
+        abandon_closed(handler, context, guards, results.rev(), &lifecycle, permit).await;
+        return Settled::Abandoned;
     }
 
-    guard.commit().await;
+    for guard in guards {
+        guard.commit().await;
+    }
     lifecycle.discard_dirty();
     drop(permit);
-    fire_apply_hooks(handler, &context, true, [result]).await;
+    fire_apply_hooks(handler, &context, true, results).await;
+    Settled::Committed
 }
 
-/// Abandons the source of one event, and calls `after_abort` once.
-pub(crate) async fn abandon<T, C, G>(
+/// Restores the stage of a run that split before its end, and discards its
+/// overlay, so each message can process again, alone. The batch objects of
+/// the run already aborted. A restore that shutdown stopped abandons the run.
+pub(crate) async fn split<T, C, G>(
     handler: &T,
     context: C,
-    guard: G,
-    result: Result<T::Output, T::Error>,
-) where
-    T: FallibleHandler,
+    cause: SplitCause,
+    guards: Vec<G>,
+    results: Vec<Result<T::Output, T::Error>>,
+) -> Settled<(SplitCause, Vec<G>)>
+where
+    T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
     G: Uncommitted + Send,
 {
-    abandon_all(handler, context, [guard], [result]).await;
+    if let Ok(lifecycle) = settle_lifecycle(&context) {
+        let permit = lifecycle.close_gate().await;
+        let stage = lifecycle.take_stage(&permit);
+        if restore(stage, &RetryAlert::default(), || context.is_shutdown())
+            .await
+            .is_none()
+        {
+            let results = results.into_iter().rev();
+            abandon_closed(handler, context, guards, results, &lifecycle, permit).await;
+            return Settled::Abandoned;
+        }
+        lifecycle.discard_dirty();
+    }
+    fire_apply_hooks(handler, &context, false, results.into_iter().rev()).await;
+    Settled::Split((cause, guards))
 }
 
 /// Abandons each source, and calls `after_abort` for each result in order.
@@ -272,7 +334,7 @@ pub(crate) async fn abandon<T, C, G>(
 /// The closed gate protects the dirty overlay discard. Admission resolves
 /// durable residue before the next dispatch. Hook reads project committed
 /// values, including any successful mid-handler `commit()`.
-async fn abandon_all<T, C, G>(
+pub(crate) async fn abandon<T, C, G>(
     handler: &T,
     context: C,
     guards: impl IntoIterator<Item = G>,
@@ -320,6 +382,18 @@ async fn abandon_closed<'a, T, C, G>(
     lifecycle.discard_dirty();
     drop(permit);
     fire_apply_hooks(handler, &context, false, results).await;
+}
+
+/// Records `marker` for a final success. It repeats every failure until the
+/// record lands, and returns `false` when shutdown stops it.
+fn record_required<L: StateLifecycle>(
+    lifecycle: &L,
+    marker: MessageMarker,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool,
+) -> impl Future<Output = bool> {
+    let write = move || lifecycle.record_marker(marker, MarkerWrite(()));
+    retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
 }
 
 /// Binds the sealed session lifecycle of `context` for the settlement
