@@ -42,13 +42,13 @@ impl<'a, T: Tables> Lease<'a, T> {
     }
 
     /// Closes the hold gate, locks the used slots for the phases, and takes
-    /// the work that no serve moved out.
-    pub(super) fn close(&mut self) -> (T::Held, Option<&'static str>, Owed) {
-        let Some((armed, owed)) = self.gate.close() else {
+    /// the work that no serve moved out and the [`Share`] of the phases.
+    pub(super) fn close(&mut self) -> (T::Held, Option<&'static str>, Owed, Share) {
+        let Some((armed, owed, share)) = self.gate.close() else {
             return Default::default();
         };
         let (held, lent) = self.armed.insert(armed).lock(self.tables);
-        (held, lent, owed)
+        (held, lent, owed, share)
     }
 }
 
@@ -61,7 +61,7 @@ impl<T: Tables> Drop for Lease<'_, T> {
         }) = self
             .armed
             .take()
-            .or_else(|| self.gate.close().map(|(armed, _)| armed))
+            .or_else(|| self.gate.close().map(|(armed, ..)| armed))
         {
             self.tables.clear(&row, used);
         }
@@ -121,7 +121,7 @@ where
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
     };
-    let (held, _lent, _owed) = lease.close();
+    let (held, ..) = lease.close();
     T::abort(held).await;
     Err(error)
 }
@@ -145,11 +145,11 @@ where
     C: EventContext,
 {
     let started = Instant::now();
-    let (mut held, lent, owed) = lease.close();
+    let (mut held, lent, owed, share) = lease.close();
     let failure = if let Some(batch) = lent {
         Some(PhaseFailure::Lent { batch })
     } else {
-        let share = lease.gate.share(join);
+        let share = share.only_if(join);
         let stage = || end_attempt(context, list);
         apply::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
     };
@@ -203,8 +203,7 @@ where
                 // The objects stay in their slots, so the end of the attempt
                 // flushes them again.
                 let stage = || ready(StageVote::Ready);
-                let share = gate.share(false);
-                let floor = Duration::ZERO;
+                let (share, floor) = (Share::default(), Duration::ZERO);
                 apply::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
             };
             drop(held);

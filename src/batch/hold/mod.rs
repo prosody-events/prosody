@@ -60,7 +60,11 @@ pub struct HoldGate {
 /// that requests a result, one that its key's queue held, and a mid-handler
 /// commit never join. So a failing key does not fail each group, an answer
 /// never waits for another key, and a key with a backlog never pays a linger.
-#[derive(Clone, Copy)]
+///
+/// The default never joins. Only [`HoldGate::close`] makes a `Share` that may
+/// join, so a lane wait occurs only in the phases at the end of an attempt,
+/// and never counts as handler time.
+#[derive(Clone, Copy, Default)]
 pub struct Share {
     join: bool,
 }
@@ -116,14 +120,6 @@ enum Hold {
 }
 
 impl HoldGate {
-    /// Whether a run of the phases may join a lane, per [`Share`]. `join` is
-    /// whether its attempt may join.
-    pub(super) fn share(&self, join: bool) -> Share {
-        Share {
-            join: join && !self.state.lock().queued,
-        }
-    }
-
     /// The view from a context clone pinned at `pinned`.
     pub(crate) fn holds(&self, pinned: AttemptEpoch) -> Holds<'_> {
         Holds { gate: self, pinned }
@@ -135,10 +131,11 @@ impl HoldGate {
     }
 
     /// Closes the gate of the open attempt, records the start of its phases,
-    /// and returns the attempt's row and the work that no serve moved out. A
-    /// gate without an open attempt stays as it is. Only the leaf calls it. A
-    /// commit that still waits gets `Terminated`.
-    pub(super) fn close(&self) -> Option<(Armed, Owed)> {
+    /// and returns the attempt's row, the work that no serve moved out, and
+    /// the [`Share`] of its phases. That share joins unless the key's queue
+    /// held the event. A gate without an open attempt stays as it is. Only
+    /// the leaf calls it. A commit that still waits gets `Terminated`.
+    pub(super) fn close(&self) -> Option<(Armed, Owed, Share)> {
         let closed = {
             let mut state = self.state.lock();
             let owed = take(&mut state.effects).take_owed();
@@ -146,7 +143,10 @@ impl HoldGate {
                 Hold::Open(armed) => {
                     let (epoch, start) = (armed.epoch, Instant::now());
                     state.hold = Hold::Closed { epoch, start };
-                    Some((armed, owed))
+                    let share = Share {
+                        join: !state.queued,
+                    };
+                    Some((armed, owed, share))
                 }
                 hold => {
                     state.hold = hold;
@@ -352,6 +352,13 @@ impl<'a> Holds<'a> {
 }
 
 impl Share {
+    /// This share, which joins only when `join` also lets it.
+    pub(super) fn only_if(self, join: bool) -> Self {
+        Self {
+            join: self.join && join,
+        }
+    }
+
     /// Whether the run may join a lane.
     pub(super) fn join(self) -> bool {
         self.join

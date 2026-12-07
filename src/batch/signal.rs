@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
+use tokio::task::coop::unconstrained;
 use tokio::time::sleep;
 
 /// The cancel signal of one step. A step that gets it should stop soon. An
@@ -77,7 +78,8 @@ impl Clock {
     }
 
     /// Runs `work` to its end, and fires the signal when `fire` completes
-    /// first.
+    /// first. `fire` runs outside the task budget, so work that uses the
+    /// whole budget in each poll still gets its signal.
     pub(crate) async fn race<F: Future>(
         &self,
         fire: impl Future,
@@ -86,7 +88,7 @@ impl Clock {
         select! {
             biased;
             output = &mut work => return output,
-            _ = fire => {}
+            _ = unconstrained(fire) => {}
         }
         self.fired.store(true, Ordering::Release);
         self.notify.notify_waiters();

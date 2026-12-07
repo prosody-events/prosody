@@ -88,7 +88,7 @@ pub(crate) async fn abort<T: Tables, C: EventContext>(tables: &T, context: &C) {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return;
     };
-    let (held, _lent, _owed) = Lease::new(session.holds().gate(), tables).close();
+    let (held, ..) = Lease::new(session.holds().gate(), tables).close();
     T::abort(held).await;
 }
 

@@ -61,7 +61,7 @@ impl TelemetryPartitionSender {
     }
 
     /// Emits a handler invoked event for the given key.
-    pub fn handler_invoked(&self, key: Key, demand_type: DemandType) {
+    pub(crate) fn handler_invoked(&self, key: Key, demand_type: DemandType) {
         let timestamp = self.clock.now();
         let _ = self.tx.send(TelemetryEvent {
             timestamp,

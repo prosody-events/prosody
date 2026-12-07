@@ -1,5 +1,6 @@
 use super::*;
 use crate::batch::tests::in_phases;
+use crate::batch::tests::signal::spin;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger, paused,
@@ -217,6 +218,19 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     assert!(result.is_err(), "the end ended in {result:?}");
     assert!(handler.observed_cancellation());
     assert_eq!(start.elapsed(), timeout.saturating_sub(spent));
+    Ok(())
+}
+
+/// The timeout cancels a handler that uses the whole task budget in each
+/// poll.
+#[tokio::test(start_paused = true)]
+async fn timeout_cancels_a_handler_that_uses_the_whole_budget() -> color_eyre::Result<()> {
+    let timeout = Duration::from_millis(10);
+    let context = MockEventContext::<Value>::new();
+    let operation =
+        async { Ok::<_, TestError>(spin(timeout * 2, || context.should_cancel()).await) };
+    let cancelled = run_with_timeout(timeout, context.clone(), operation, "message").await?;
+    ensure!(cancelled, "the handler never saw the cancel");
     Ok(())
 }
 

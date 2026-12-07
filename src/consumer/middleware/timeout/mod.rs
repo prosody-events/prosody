@@ -28,6 +28,7 @@ use derive_builder::Builder;
 use humantime::format_duration;
 use thiserror::Error;
 use tokio::select;
+use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
@@ -347,7 +348,9 @@ where
     let mut operation = pin!(operation);
 
     // The operation comes first. So the end of a run with no time left closes
-    // its hold gate before the timeout reads the phase start.
+    // its hold gate before the timeout reads the phase start. The sleep runs
+    // outside the task budget, so an operation that uses the whole budget in
+    // each poll still gets its cancel.
     select! {
         biased;
         result = &mut operation => {
@@ -358,7 +361,7 @@ where
             );
             result
         }
-        () = sleep(timeout) => {
+        () = unconstrained(sleep(timeout)) => {
             if phase_start(&context).is_none() {
                 warn!(
                     event_type,
