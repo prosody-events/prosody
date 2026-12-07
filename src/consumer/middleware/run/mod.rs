@@ -118,10 +118,10 @@ pub(crate) trait RunHandler: SettlementHandler {
 
 /// A layer below the dedup filter on the run path.
 ///
-/// [`call`](Self::call) carries one call of a run. The calls hold their batch
-/// work, sends, and timer changes, and [`end`](Self::end) applies all of it
-/// once. A run that splits before its end calls [`abort`](Self::abort). A run
-/// future that drops calls [`clear`](Self::clear).
+/// The calls hold their batch work, sends, and timer changes, and
+/// [`end`](Self::end) applies all of it once. Do not fold [`call`](Self::call)
+/// into `on_message`: the leaf, timeout, and telemetry layers would then read
+/// session state to choose, so the single-event path would hold run code.
 pub(crate) trait RunCall: SettlementHandler {
     /// One call of a run.
     fn call<C>(

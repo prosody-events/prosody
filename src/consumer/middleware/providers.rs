@@ -216,9 +216,8 @@ where
     }
 }
 
-/// The leaf holds each call's work, and applies all of it once at the end of
-/// the run. The end returns the run's objects, so `post_flush` runs before
-/// the first `after_commit` of the run.
+/// The end returns the run's objects, so `post_flush` runs before the first
+/// `after_commit` of the run.
 impl<H, T, O> RunCall for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
