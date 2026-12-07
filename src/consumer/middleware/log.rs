@@ -203,8 +203,8 @@ where
     fn on_run<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
-    ) -> impl Future<Output = Ran<Self::Output, Self::Error>> + Send
+        run: RunMessages<Self::Payload>,
+    ) -> impl Future<Output = Ran<Self::Payload, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
     {

@@ -374,7 +374,7 @@ pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
     let ([queue, ..], _ids) = events(&script, &tracker(count)).await?;
     let run = one_run(queue, count)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
-    Ok(RunMessages::new(run, IDENTITY, shutdown).0)
+    Ok(RunMessages::new(run, IDENTITY, shutdown))
 }
 
 /// Processes one key's queue as a key manager does. The head arrives as

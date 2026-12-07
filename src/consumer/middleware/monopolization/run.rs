@@ -16,8 +16,8 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
-    ) -> Ran<T::Output, Self::Error>
+        run: RunMessages<Self::Payload>,
+    ) -> Ran<Self::Payload, T::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {

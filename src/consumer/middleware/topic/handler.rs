@@ -279,8 +279,8 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
-    ) -> Ran<Self::Output, Self::Error>
+        run: RunMessages<Self::Payload>,
+    ) -> Ran<Self::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {

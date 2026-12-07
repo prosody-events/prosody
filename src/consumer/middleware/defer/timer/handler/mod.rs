@@ -245,8 +245,8 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
-    ) -> Ran<Self::Output, Self::Error>
+        run: RunMessages<Self::Payload>,
+    ) -> Ran<Self::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
@@ -257,7 +257,7 @@ where
                 let ran = self.handler.on_run(context, run).await;
                 ran.map(TimerDeferOutput::Inner, DeferError::Handler)
             }
-            _ => Ran::split(SplitCause::Deferred),
+            _ => Ran::split(SplitCause::Deferred, run),
         }
     }
 

@@ -31,20 +31,14 @@ use tracing::Instrument;
 use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
 use crate::batch::RunGate;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::run::{
-    Cut, Ran, RunCall, RunHandler, RunMessages, SplitCause, abandons,
+    Cut, Ran, RunCall, RunHandler, RunMessages, Source, SplitCause, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
-
-/// The outputs of a run's calls after the first, in offset order. Only the
-/// fold makes it, with at most one output for each message after the head,
-/// so each output has its own source.
-pub(crate) struct Outputs<O>(Vec<O>);
 
 /// Empties the run's slots if the run's future drops before its end.
 struct Clear<'a, T: RunCall, C: EventContext> {
@@ -71,8 +65,8 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: &RunMessages<T::Payload>,
-    ) -> Ran<Self::Output, Self::Error>
+        run: RunMessages<T::Payload>,
+    ) -> Ran<T::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
@@ -83,10 +77,10 @@ where
             .any(|exists| ready(!matches!(exists, Ok(false))))
             .await;
         if seen {
-            return Ran::split(SplitCause::Seen);
+            return Ran::split(SplitCause::Seen, run);
         }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
-            return Ran::split(SplitCause::Session);
+            return Ran::split(SplitCause::Session, run);
         };
         let gate = session.holds().run_gate();
         gate.open_run();
@@ -95,46 +89,40 @@ where
             context: &context,
         };
 
-        let (head, tail) = (run.head(), &run.messages()[1..]);
         let mut call_context = context.clone();
-        let call = |context: &C, message: &ConsumerMessage<T::Payload>| {
-            let call = self.inner.call(context.clone(), message.clone());
+        let call = |context: &C, message: &Source<T::Payload>| {
+            let call = self.inner.call(context.clone(), message.message().clone());
             call.instrument(message.span())
         };
-        let first = match step::<T>(call(&call_context, head).await, gate) {
+        let first = match step::<T>(call(&call_context, run.head()).await, gate) {
             Step::Next(output) => output,
             Step::Stop(stop, result) => {
-                return stopped(&self.inner, call_context, stop, vec![result]).await;
+                return stopped(&self.inner, call_context, stop, run, vec![result]).await;
             }
         };
-        let mut rest = Vec::with_capacity(tail.len());
+        let mut rest = Vec::with_capacity(len - 1);
         let mut cut = None;
-        for message in tail {
-            cut = cut_before(run, gate);
+        for index in 1..len {
+            cut = cut_before(&run, gate);
             if cut.is_some() {
                 break;
             }
             call_context = next_call(call_context).await;
-            match step::<T>(call(&call_context, message).await, gate) {
+            match step::<T>(call(&call_context, &run.messages()[index]).await, gate) {
                 Step::Next(output) => rest.push(output),
                 Step::Stop(stop, result) => {
                     let calls = once(Ok(first))
                         .chain(rest.into_iter().map(Ok))
                         .chain(once(result))
                         .collect();
-                    return stopped(&self.inner, call_context, stop, calls).await;
+                    return stopped(&self.inner, call_context, stop, run, calls).await;
                 }
             }
         }
 
         let ran = rest.len() + 1;
-        match self.inner.end(call_context.clone(), run, ran, first).await {
-            Ok(first) => Ran::Ended {
-                first,
-                rest: Outputs(rest),
-                cut,
-            }
-            .map(Some, DeduplicationError::Inner),
+        match self.inner.end(call_context.clone(), &run, ran, first).await {
+            Ok(first) => Ran::map(run.ended(first, rest, cut), Some, DeduplicationError::Inner),
             ended @ Err(_) => {
                 let stop = if abandons(&ended) {
                     Stop::Abandon
@@ -142,7 +130,7 @@ where
                     Stop::Split(SplitCause::Phase)
                 };
                 let calls = once(ended).chain(rest.into_iter().map(Ok)).collect();
-                stopped(&self.inner, call_context, stop, calls).await
+                stopped(&self.inner, call_context, stop, run, calls).await
             }
         }
     }
@@ -150,24 +138,6 @@ where
     /// No retry layer sits below the filter on the run path.
     fn abort_alert(&self) -> Option<&RetryAlert> {
         None
-    }
-}
-
-impl<O> Outputs<O> {
-    /// The count of outputs.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Maps each output into an outer layer's shape. The count stays.
-    pub(crate) fn map<O2>(self, f: impl FnMut(O) -> O2) -> Outputs<O2> {
-        Outputs(self.0.into_iter().map(f).collect())
-    }
-}
-
-impl<O> From<Outputs<O>> for Vec<O> {
-    fn from(outputs: Outputs<O>) -> Self {
-        outputs.0
     }
 }
 
@@ -183,16 +153,18 @@ async fn stopped<T, C>(
     inner: &T,
     context: C,
     stop: Stop,
+    run: RunMessages<T::Payload>,
     calls: Calls<T>,
-) -> Ran<Option<T::Output>, DeduplicationError<T::Error>>
+) -> Ran<T::Payload, Option<T::Output>, DeduplicationError<T::Error>>
 where
     T: RunCall,
     C: EventContext<Payload = T::Payload>,
 {
     inner.abort(context).await;
+    let sources = run.into_sources();
     let ran = match stop {
-        Stop::Abandon => Ran::Abandoned(calls),
-        Stop::Split(cause) => Ran::Split(cause, calls),
+        Stop::Abandon => Ran::Abandoned(sources, calls),
+        Stop::Split(cause) => Ran::Split(cause, sources, calls),
     };
     ran.map(Some, DeduplicationError::Inner)
 }

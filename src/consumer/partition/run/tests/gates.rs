@@ -30,8 +30,6 @@ use crate::timers::TimerType;
 #[test]
 fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
     TEST_RUNTIME.block_on(async {
-        let calls = run_messages(2).await?;
-
         let store = MemoryTimerDeferStore::new(SpanRelation::default());
         let (topic, partition) = ("test-topic".into(), Partition::from(0_i32));
         let handler = TimerDeferHandler {
@@ -51,16 +49,20 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             source: Arc::from("test"),
         };
 
-        let ran = handler.on_run(MockEventContext::new(), &calls).await;
+        let ran = handler
+            .on_run(MockEventContext::new(), run_messages(2).await?)
+            .await;
         ensure!(
-            !matches!(ran, Ran::Split(SplitCause::Deferred, _)),
+            !matches!(ran, Ran::Split(SplitCause::Deferred, ..)),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
         store.defer_first_timer(&trigger).await?;
-        let ran = handler.on_run(MockEventContext::new(), &calls).await;
+        let ran = handler
+            .on_run(MockEventContext::new(), run_messages(2).await?)
+            .await;
         ensure!(
-            matches!(&ran, Ran::Split(SplitCause::Deferred, calls) if calls.is_empty()),
+            matches!(&ran, Ran::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
             "a run of a key with a deferred timer did not split before its calls"
         );
         Ok(())
@@ -73,7 +75,6 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
 #[test]
 fn failed_end_stops_the_run() -> Result<()> {
     TEST_RUNTIME.block_on(async {
-        let calls = run_messages(2).await?;
         let handler = fold(Step::Timer);
         for category in [
             ErrorCategory::Permanent,
@@ -84,9 +85,9 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_session(UnavailableState::new())
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
-            let stopped = match handler.on_run(context, &calls).await {
-                Ran::Split(SplitCause::Phase, calls) => !terminal && calls.len() == 2,
-                Ran::Abandoned(calls) => terminal && calls.len() == 2,
+            let stopped = match handler.on_run(context, run_messages(2).await?).await {
+                Ran::Split(SplitCause::Phase, _, calls) => !terminal && calls.len() == 2,
+                Ran::Abandoned(_, calls) => terminal && calls.len() == 2,
                 _ => false,
             };
             ensure!(

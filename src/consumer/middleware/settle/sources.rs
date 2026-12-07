@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::future::{Future, ready};
-use std::iter::{Chain, Map, Once, once};
+use std::iter::{Once, once};
 use std::vec::IntoIter;
 
 use futures::future::OptionFuture;
@@ -13,9 +13,7 @@ use tokio::task::coop::cooperative;
 use super::{abort, record_required};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::deduplication::Outputs;
-use crate::consumer::middleware::run::{RunSources, SplitCause};
-use crate::consumer::partition::Rest;
+use crate::consumer::middleware::run::SplitCause;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
@@ -83,20 +81,16 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
 pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 
 /// The sources of a run that ended, each with the output of its own call, in
-/// offset order.
+/// offset order. The head holds the output of the end, which carries the
+/// run's flushed objects. `later` holds the dedup ids of the other sources.
 ///
-/// [`Many::pair`] is the only constructor. It takes the guards and their ids
-/// from one [`RunSources`]. Only the fold of the calls makes the [`Outputs`],
-/// so each guard gets the output of its own call.
+/// [`RunMessages::ended`](crate::consumer::middleware::run::RunMessages::ended)
+/// makes it in the fold that ran the calls.
 pub(crate) struct Many<G, O> {
-    guards: Vec<G>,
-    first: O,
-    rest: Vec<O>,
-    later: RunList,
+    pub(crate) first: (G, O),
+    pub(crate) rest: Vec<(G, O)>,
+    pub(crate) later: RunList,
 }
-
-/// The results of a run that ended. Every call of the run succeeded.
-type Ended<O, E> = Map<Chain<Once<O>, IntoIter<O>>, fn(O) -> Result<O, E>>;
 
 impl From<Restored> for Recorded {
     fn from(_: Restored) -> Self {
@@ -145,29 +139,16 @@ where
 }
 
 impl<G, O> Many<G, O> {
-    /// Pairs `first` with the head of `sources`, and each output of `rest`
-    /// with the next message. Returns the messages after the calls, which a
-    /// cut leaves for a new attempt.
-    pub(crate) fn pair(
-        sources: RunSources<G>,
-        first: O,
-        rest: Outputs<O>,
-    ) -> (Self, Option<Rest<G>>) {
-        let rest = Vec::from(rest);
-        let (guards, later, after) = sources.cut(rest.len() + 1);
-        let many = Self {
-            guards,
-            first,
-            rest,
-            later,
-        };
-        (many, after)
-    }
-
-    /// The guards and the result of each call.
-    fn into_parts<E>(self) -> (Vec<G>, Ended<O, E>) {
-        let ok: fn(O) -> Result<O, E> = Ok;
-        (self.guards, once(self.first).chain(self.rest).map(ok))
+    /// Ends each source with `end`, in offset order, and gives back the
+    /// result of each call. The results take one allocation, because each
+    /// source leaves its pair.
+    async fn end<E, F: Future<Output = ()>>(self, end: impl Fn(G) -> F) -> IntoIter<Result<O, E>> {
+        let mut results = Vec::with_capacity(self.rest.len() + 1);
+        for (source, output) in once(self.first).chain(self.rest) {
+            end(source).await;
+            results.push(Ok(output));
+        }
+        results.into_iter()
     }
 }
 
@@ -175,13 +156,14 @@ impl<G, O, E> Sources<O, E> for Many<G, O>
 where
     G: Uncommitted + Send,
     O: Send,
+    E: Send,
 {
-    type Results = Ended<O, E>;
+    type Results = IntoIter<Result<O, E>>;
     type Split = (SplitCause, Vec<G>);
 
     /// The output of the end, which settles every call of the run.
     fn result(&self) -> Result<&O, &E> {
-        Ok(&self.first)
+        Ok(&self.first.1)
     }
 
     fn record<L: StateLifecycle + MarkerIdentity>(
@@ -211,21 +193,18 @@ where
         if self.rest.is_empty() {
             return Err(self);
         }
-        let (guards, results) = self.into_parts();
-        Ok(((SplitCause::Stage, guards), results))
+        let pairs = once(self.first).chain(self.rest);
+        let (guards, results): (_, Vec<_>) =
+            pairs.map(|(guard, output)| (guard, Ok(output))).unzip();
+        Ok(((SplitCause::Stage, guards), results.into_iter()))
     }
 
-    async fn commit(self, _: Recorded) -> Self::Results {
-        let (guards, results) = self.into_parts();
-        for guard in guards {
-            guard.commit().await;
-        }
-        results
+    fn commit(self, _: Recorded) -> impl Future<Output = Self::Results> + Send {
+        self.end(G::commit)
     }
 
     fn abort(self) -> impl Future<Output = Self::Results> + Send {
-        let (guards, results) = self.into_parts();
-        abort(guards, results)
+        self.end(G::abort)
     }
 }
 

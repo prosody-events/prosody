@@ -26,7 +26,7 @@ use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
     Ran, RunHandler, RunIds, RunMessages, SplitCause, abandons,
 };
-use crate::consumer::middleware::{Many, Settled, abandon, abort, settle, split};
+use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
@@ -135,27 +135,33 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let (calls, sources) = RunMessages::new(run, identity, services.shutdown_rx.clone());
-    let key = calls.key();
+    let calls = RunMessages::new(run, identity, services.shutdown_rx.clone());
+    let key = calls.key().clone();
     if repeats(calls.ids()) {
         debug!(%key, "Prosody processes each message of a run alone, because two messages of \
                the run have the same ID");
-        return Some(Next::Replay(sources.into_messages()));
+        return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services
         .state_manager
         .admit(key.clone(), services.timer_manager, services.shutdown_rx)
         .await;
     if admission == Admission::Abandoned {
-        for message in sources.into_messages() {
+        for message in calls.into_sources() {
             message.abort().await;
         }
         return None;
     }
 
-    let length = calls.messages().len();
+    // The stack takes the sources, so keep each message to release it.
+    let messages: Vec<_> = calls
+        .messages()
+        .iter()
+        .map(|m| m.message().clone())
+        .collect();
+    let length = messages.len();
     let span = debug_span!("message.run", run.length = length as i64);
-    for message in calls.messages() {
+    for message in &messages {
         span.follows_from(message.span().id());
     }
     let event = EventRef::Message {
@@ -164,9 +170,9 @@ where
     let (outcome, ended, rest) = services
         .dispatch(key.clone(), event, Arrival::Queued, |context| {
             async {
-                let ran = RunHandler::on_run(handler, context.clone(), &calls).await;
+                let ran = RunHandler::on_run(handler, context.clone(), calls).await;
                 if !context.is_shutdown() {
-                    alerts.abandoned(handler.abort_alert(), &calls, &ran);
+                    alerts.abandoned(handler.abort_alert(), &ran);
                 }
                 // Clear a stale cancel flag before the sources resolve, as
                 // settle does.
@@ -174,20 +180,17 @@ where
                 match ran {
                     // A run that ended settles one source for each call. The
                     // messages after the calls start a new attempt.
-                    Ran::Ended { first, rest, cut } => {
-                        let ended = rest.len() + 1;
-                        let (sources, after) = Many::pair(sources, first, rest);
+                    Ran::Ended(sources, rest) => {
+                        let ended = sources.rest.len() + 1;
                         let settled = settle(handler, context, sources).await;
-                        (settled, ended, after.map(|after| (cut, after)))
+                        (settled, ended, rest)
                     }
-                    Ran::Split(cause, results) => {
-                        let messages = sources.into_messages();
-                        let settled = split(handler, context, cause, messages, results).await;
+                    Ran::Split(cause, sources, results) => {
+                        let settled = split(handler, context, cause, sources, results).await;
                         (settled, 0, None)
                     }
-                    Ran::Abandoned(results) => {
-                        let aborted = abort(sources.into_messages(), results);
-                        abandon(handler, context, aborted).await;
+                    Ran::Abandoned(sources, results) => {
+                        abandon(handler, context, abort(sources, results)).await;
                         (Settled::Abandoned, 0, None)
                     }
                 }
@@ -202,12 +205,12 @@ where
         (Settled::Split(..), _) => (0, "split"),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };
-    for message in calls.messages().iter().take(settled) {
+    for message in messages.iter().take(settled) {
         message.release();
     }
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
     debug!(length, settled, "Prosody processed a run of messages");
-    let head = calls.head();
+    let head = &messages[0];
     match outcome {
         Settled::Committed => {
             let (cut, rest) = rest?;
@@ -268,20 +271,18 @@ impl Alerts {
         );
     }
 
-    /// Logs the terminal error that abandoned a run of `calls`. The first
-    /// message abort of the partition assignment logs at error, and a later
-    /// one at warn. A retry layer's `aborts` alert, if any, counts the aborts.
+    /// Logs the terminal error that abandoned a run. The first message abort
+    /// of the partition assignment logs at error, and a later one at warn. A
+    /// retry layer's `aborts` alert, if any, counts the aborts.
     fn abandoned<P, O, E: ClassifyError + Error>(
         &self,
         aborts: Option<&RetryAlert>,
-        calls: &RunMessages<P>,
-        ran: &Ran<O, E>,
+        ran: &Ran<P, O, E>,
     ) {
-        let Ran::Abandoned(results) = ran else {
+        let Ran::Abandoned(sources, results) = ran else {
             return;
         };
-        let Some((message, Err(error))) = calls
-            .messages()
+        let Some((message, Err(error))) = sources
             .iter()
             .zip(results)
             .find(|(_, result)| abandons(result))

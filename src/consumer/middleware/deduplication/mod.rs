@@ -67,7 +67,6 @@ pub use self::config::{
     DeduplicationConfigurationBuilderError, IDEMPOTENCE_VERSION_ENV,
 };
 pub use self::memory::{MemoryDeduplicationStore, MemoryDeduplicationStoreProvider};
-pub(crate) use self::run::Outputs;
 pub use self::store::{DeduplicationStore, DeduplicationStoreProvider};
 
 /// Shared state for the deduplication middleware.
