@@ -142,8 +142,10 @@ where
     ///
     /// Pipeline processing emphasizes reliability with automatic retries on
     /// failure. Messages that fail processing will be retried with
-    /// exponential backoff. Monopolization detection, when its configuration
-    /// turns it on, stops one key from using most of the processing time.
+    /// exponential backoff. A transient error retries without a limit, and a
+    /// permanent error gives up on the message. Monopolization detection,
+    /// when its configuration turns it on, stops one key from using most of
+    /// the processing time.
     ///
     /// # Errors
     ///

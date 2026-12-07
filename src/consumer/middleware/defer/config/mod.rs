@@ -54,13 +54,14 @@ pub struct DeferConfiguration {
     )]
     pub max_delay: Duration,
 
-    /// Failure rate threshold for disabling deferral (0.0 to 1.0).
+    /// Failure rate threshold for disabling deferral, as a fraction from 0 to
+    /// 1.
     ///
-    /// When failure rate exceeds this threshold within the failure window,
-    /// deferral is disabled to prevent cascading failures.
+    /// When the failure rate in the failure window reaches this fraction,
+    /// deferral turns off to prevent cascading failures.
     ///
     /// Environment variable: `PROSODY_DEFER_FAILURE_THRESHOLD`
-    /// Default: 0.9 (90%)
+    /// Default: 0.9
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_DEFER_FAILURE_THRESHOLD\", 0.9)?",
         setter(into)
