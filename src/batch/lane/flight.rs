@@ -1,12 +1,11 @@
 //! A flight: one group object and its members, through the group's phases.
 //!
-//! The states of a flight are types, and each state gives its members only
-//! the answers of that state. Only a group that prepared makes a
+//! The states of a flight are types. Only a group that prepared makes a
 //! [`Prepared`] flight, and only its vote makes a [`Committed`] flight. So
 //! the group of a prepared flight flushes only after every member reported
 //! `ready`.
 
-use super::{Answer, Back, Lane, Seating};
+use super::{Answer, Back, Lane, Report, Seating};
 use crate::batch::error::Method;
 use crate::batch::step::{Scope, release, run};
 use crate::batch::{Batch, Merge, Signal};
@@ -28,11 +27,14 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
+/// The lane's answer in one seat. Only a flight writes an answer other than
+/// [`Back`]. So no other writer can tell a member that its group prepared,
+/// commits, or flushed its work.
+pub(super) struct Reply(Answer);
+
 /// A flight whose group ran no step.
 struct Flight<'a, B> {
     lane: &'a Lane<B>,
-    /// The member count.
-    keys: usize,
     signal: Signal<'a>,
     group: B,
 }
@@ -43,25 +45,35 @@ struct Prepared<'a, B>(Flight<'a, B>);
 /// A flight whose members all reported `ready`. Its group flushes.
 struct Committed<'a, B>(Flight<'a, B>);
 
+impl Reply {
+    pub(super) const WAITING: Self = Self(Answer::Waiting);
+
+    pub(super) fn get(&self) -> Answer {
+        self.0
+    }
+
+    /// Gives the object back with no flush, for `back`.
+    pub(super) fn back(&mut self, back: Back) {
+        self.0 = Answer::Back(back);
+    }
+}
+
 impl<'a, B: Merge> Flight<'a, B> {
     /// Runs the group's first step. A group without a prepare flushes, and
     /// each member gets the result. A group that prepared goes to the vote.
     async fn start(mut self) -> Option<Prepared<'a, B>> {
-        let Self {
-            lane, keys, signal, ..
-        } = self;
-        KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);
+        let Self { lane, signal, .. } = self;
         if lane.mock {
             self.end(Back::Failed).await;
             return None;
         }
 
         let prepared = match self.group.pre_flush(signal) {
-            Some(prepare) => Some(step(Method::PreFlush, lane, keys, signal, prepare).await),
+            Some(prepare) => Some(step(Method::PreFlush, lane, signal, prepare).await),
             None => None,
         };
         match prepared {
-            None if step(Method::Flush, lane, keys, signal, self.group.flush(signal)).await => {
+            None if step(Method::Flush, lane, signal, self.group.flush(signal)).await => {
                 lane.give(Answer::Flushed);
             }
             None => self.fail("flush", Back::Failed).await,
@@ -76,7 +88,8 @@ impl<'a, B: Merge> Flight<'a, B> {
 
     /// Logs the failed `step` of the group, and ends the flight with `back`.
     async fn fail(self, step: &'static str, back: Back) {
-        self.lane.failed(step, self.keys, None);
+        let keys = self.lane.seats.lock().flight.len();
+        self.lane.failed(step, keys, None);
         self.end(back).await;
     }
 
@@ -116,11 +129,9 @@ impl<'a, B: Merge> Prepared<'a, B> {
 impl<B: Merge> Committed<'_, B> {
     /// Flushes the group, and gives each member the result.
     async fn land(mut self) {
-        let Flight {
-            lane, keys, signal, ..
-        } = self.0;
+        let Flight { lane, signal, .. } = self.0;
         let flush = self.0.group.flush(signal);
-        if step(Method::Flush, lane, keys, signal, flush).await {
+        if step(Method::Flush, lane, signal, flush).await {
             lane.give(Answer::Flushed);
         } else {
             self.0.fail("flush", Back::Unlanded).await;
@@ -134,7 +145,7 @@ impl<B> Lane<B> {
         let mut guard = self.seats.lock();
         let Seating { seats, flight, .. } = &mut *guard;
         for &index in &*flight {
-            seats[index].answer = answer;
+            seats[index].answer = Reply(answer);
             self.wakes[index].notify_one();
         }
     }
@@ -149,8 +160,11 @@ impl<B> Lane<B> {
             let (ready, left) = {
                 let seating = self.seats.lock();
                 let mut reports = (seating.flight.iter()).map(|&index| seating.seats[index].report);
-                let ready = reports.clone().all(|report| report.ready);
-                (ready, reports.any(|report| report.left && !report.ready))
+                let ready = reports.clone().all(Report::ready);
+                (
+                    ready,
+                    reports.any(|report| report.left() && !report.ready()),
+                )
             };
             if ready || left {
                 return ready;
@@ -166,9 +180,10 @@ impl<B> Lane<B> {
 /// Runs the phases of `group` for the members of the flight, and answers
 /// each member.
 pub(super) async fn fly<B: Merge>(lane: &Lane<B>, signal: Signal<'_>, group: B) {
+    let keys = lane.seats.lock().flight.len();
+    KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);
     let flight = Flight {
         lane,
-        keys: lane.seats.lock().flight.len(),
         signal,
         group,
     };
@@ -179,13 +194,11 @@ pub(super) async fn fly<B: Merge>(lane: &Lane<B>, signal: Signal<'_>, group: B) 
     }
 }
 
-/// Runs one step of the group of `keys` members in a root span, with a link
-/// to the span of each member's attempt. Returns `true` when the step
-/// returned `Ok`.
+/// Runs one step of the group in a root span, with a link to the span of
+/// each member's attempt. Returns `true` when the step returned `Ok`.
 fn step<B: Batch, S>(
     method: Method,
     lane: &Lane<B>,
-    keys: usize,
     signal: Signal<'_>,
     step: S,
 ) -> impl Future<Output = bool>
@@ -193,12 +206,12 @@ where
     S: Future<Output = Result<(), B::Error>>,
 {
     let batch = type_name::<B>();
-    let keys = i64::try_from(keys).unwrap_or(i64::MAX);
+    let seating = lane.seats.lock();
+    let keys = i64::try_from(seating.flight.len()).unwrap_or(i64::MAX);
     let span = match method {
         Method::PreFlush => info_span!(parent: None, "batch.pre_flush", batch, batch.keys = keys),
         Method::Flush => info_span!(parent: None, "batch.flush", batch, batch.keys = keys),
     };
-    let seating = lane.seats.lock();
     let links = (seating.flight.iter()).map(|&index| &seating.seats[index].link);
     for link in links.filter(|link| link.is_valid()) {
         span.add_link(link.clone());

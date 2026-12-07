@@ -17,6 +17,9 @@ mod task;
 
 pub(crate) use member::{Committer, Out, Voter};
 
+use flight::Reply;
+use member::Report;
+
 use super::set::Kind;
 use super::step::{Scope, release};
 use super::table::{Subscription, Table};
@@ -105,25 +108,14 @@ struct Seat<B> {
     /// seat frees.
     link: SpanContext,
     report: Report,
-    answer: Answer,
+    answer: Reply,
 }
 
-/// What a member reported to its lane. While its token lives, only the member
-/// writes it.
-#[derive(Clone, Copy, Default)]
-struct Report {
-    /// The member reported `ready`. The vote stands after the member leaves.
-    ready: bool,
-    /// The member's token dropped. A leave before `ready` votes no.
-    left: bool,
-}
-
-/// The lane's answer to one member. Only the lane writes it.
+/// The lane's answer to one member.
 ///
 /// An answer moves from `Waiting` to `Prepared`, `Flushed`, or `Back`.
 /// `Prepared` moves to `Commit` or `Back`, and `Commit` moves to `Flushed`
-/// or `Back`. Each writer outside a flight takes a [`Back`]. So a gathering
-/// or a failed group cannot tell a member that a flush covered its work.
+/// or `Back`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Waiting,
@@ -165,7 +157,7 @@ impl<B> Seating<B> {
     /// `None` while the answer is not final.
     fn out(&mut self, index: usize) -> Option<(B, Out)> {
         let seat = &mut self.seats[index];
-        let out = match seat.answer {
+        let out = match seat.answer.get() {
             Answer::Waiting | Answer::Prepared | Answer::Commit => return None,
             Answer::Flushed => Out::Flushed,
             Answer::Back(Back::Returned) => Out::Returned,
@@ -183,10 +175,10 @@ impl<B: Batch> Seating<B> {
     fn release(&mut self, index: usize, subscription: &Subscription) {
         let held = self.gathering.contains(&index) || self.flight.contains(&index);
         let seat = &mut self.seats[index];
-        if held || !seat.report.left {
+        if held || !seat.report.left() {
             return;
         }
-        let covered = seat.answer == Answer::Flushed;
+        let covered = seat.answer.get() == Answer::Flushed;
         abort(seat.object.take().filter(|_| !covered), Scope::Attempt);
         *seat = Seat::new(seat.joined);
         self.free.push(index);
@@ -198,7 +190,7 @@ impl<B: Batch> Seating<B> {
     fn answer(&mut self, wakes: &[Notify], back: Back, subscription: &Subscription) {
         self.merged = 0;
         while let Some(index) = self.gathering.pop() {
-            self.seats[index].answer = Answer::Back(back);
+            self.seats[index].answer.back(back);
             wakes[index].notify_one();
             self.release(index, subscription);
         }
@@ -212,7 +204,7 @@ impl<B> Seat<B> {
             joined,
             link: SpanContext::empty_context(),
             report: Report::default(),
-            answer: Answer::Waiting,
+            answer: Reply::WAITING,
         }
     }
 }

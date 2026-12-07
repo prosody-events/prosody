@@ -1,6 +1,6 @@
 //! The member side of a lane: the join, and tokens whose types give the
-//! order of the protocol. A member waits for its vote, reports `ready` only with
-//! [`Joined`], and waits for the group flush only after a commit.
+//! order of the protocol. A member waits for its vote, reports `ready` only
+//! with [`Joined`], and waits for the group flush only after a commit.
 
 use super::{Answer, Back, Lane, Seat, Seating};
 use crate::batch::tables::Joined;
@@ -34,7 +34,9 @@ pub(crate) struct Voter<B: Batch>(Token<B>);
 /// A member whose lane commits the group. It waits for the group flush.
 pub(crate) struct Committer<B: Batch>(Token<B>);
 
-/// How an object leaves its lane, back to its member.
+/// How an object leaves its lane, back to its member. All three steps give
+/// this type, because a type for each step still needs a case for an answer
+/// that the lane never gives that step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Out {
     /// A group flush covered the object's work.
@@ -46,6 +48,16 @@ pub(crate) enum Out {
     Alone,
 }
 
+/// What a member reported to its lane. Its fields are private to this
+/// module, so only the member writes a report.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Report {
+    /// The member reported `ready`. The vote stands after the member leaves.
+    ready: bool,
+    /// The member's token dropped. A leave before `ready` votes no.
+    left: bool,
+}
+
 /// The member's hold on its seat, and the only record of its place in the
 /// protocol. Each step consumes the state that wraps the token, and gives
 /// the next state or the object back. Until then the object waits in its
@@ -54,6 +66,16 @@ pub(crate) enum Out {
 struct Token<B: Batch> {
     lane: Arc<Lane<B>>,
     seat: usize,
+}
+
+impl Report {
+    pub(super) fn ready(self) -> bool {
+        self.ready
+    }
+
+    pub(super) fn left(self) -> bool {
+        self.left
+    }
 }
 
 impl<B: Batch> Lane<B> {
@@ -128,7 +150,7 @@ impl<B: Batch> Seated<B> {
         let Token { lane, seat } = &self.0;
         let mut guard = lane.seats.lock();
         let seats = &mut *guard;
-        match seats.seats[*seat].answer {
+        match seats.seats[*seat].answer.get() {
             Answer::Prepared | Answer::Commit => Some(Ok(())),
             Answer::Waiting => {
                 // An object out of its seat is in a merge. The lane task
@@ -155,10 +177,12 @@ impl<B: Batch> Voter<B> {
     pub(crate) async fn ready(self, _joined: &Joined) -> Result<Committer<B>, (B, Out)> {
         self.0.lane.seats.lock().seats[self.0.seat].report.ready = true;
         self.0.lane.task.notify_one();
-        let decided = self.0.until(|seats, seat| match seats.seats[seat].answer {
-            Answer::Commit | Answer::Flushed | Answer::Back(Back::Unlanded) => Some(Ok(())),
-            _ => seats.out(seat).map(Err),
-        });
+        let decided = self
+            .0
+            .until(|seats, seat| match seats.seats[seat].answer.get() {
+                Answer::Commit | Answer::Flushed | Answer::Back(Back::Unlanded) => Some(Ok(())),
+                _ => seats.out(seat).map(Err),
+            });
         decided.await.map(|()| Committer(self.0))
     }
 }

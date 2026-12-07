@@ -62,7 +62,7 @@ impl<B: Merge> Lane<B> {
 
         let mut position = 0;
         while let Some(&index) = seats.gathering.get(position) {
-            if !seats.seats[index].report.left {
+            if !seats.seats[index].report.left() {
                 position += 1;
                 continue;
             }
@@ -176,11 +176,11 @@ impl<B: Batch> Drop for Closing<'_, B> {
         // aborts.
         while let Some(index) = seats.flight.pop() {
             let answer = &mut seats.seats[index].answer;
-            *answer = match *answer {
-                Answer::Waiting | Answer::Prepared => Answer::Back(Back::Failed),
-                Answer::Commit => Answer::Back(Back::Unlanded),
-                last @ (Answer::Flushed | Answer::Back(_)) => last,
-            };
+            match answer.get() {
+                Answer::Waiting | Answer::Prepared => answer.back(Back::Failed),
+                Answer::Commit => answer.back(Back::Unlanded),
+                Answer::Flushed | Answer::Back(_) => {}
+            }
             seats.release(index, &lane.subscription);
         }
         drop(seats);
