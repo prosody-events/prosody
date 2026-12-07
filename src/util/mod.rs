@@ -14,6 +14,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
 use std::{env, fs};
+use validator::ValidationError;
 
 /// Retrieves and parses an environment variable into the specified type.
 ///
@@ -202,6 +203,15 @@ pub fn from_option_duration_env_with_fallback(
     }
 
     parse_duration_with_error(env_var, &value_str).map(Some)
+}
+
+/// Rejects a zero duration. Give each use a message that names the
+/// environment variable and the fix.
+pub(crate) fn validate_non_zero(duration: &Duration) -> Result<(), ValidationError> {
+    if duration.is_zero() {
+        return Err(ValidationError::new("zero"));
+    }
+    Ok(())
 }
 
 /// Parses a string value into the specified type, providing a formatted error

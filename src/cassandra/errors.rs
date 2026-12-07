@@ -33,6 +33,7 @@ use scylla::statement::prepared::{
     PartitionKeyError, PartitionKeyExtractionError, TokenCalculationError,
 };
 use thiserror::Error;
+use validator::ValidationErrors;
 
 /// Error type for Cassandra store operations.
 #[derive(Debug, Error)]
@@ -99,6 +100,16 @@ pub enum CassandraStoreError {
     /// [`NextRow`](Self::NextRow) error the streaming path surfaces.
     #[error("Failed to deserialize row: {0:#}")]
     Deserialization(Box<DeserializationError>),
+
+    /// The Cassandra configuration is invalid.
+    #[error("invalid cassandra configuration: {0:#}")]
+    Configuration(Box<ValidationErrors>),
+}
+
+impl From<ValidationErrors> for CassandraStoreError {
+    fn from(error: ValidationErrors) -> Self {
+        Self::Configuration(Box::new(error))
+    }
 }
 
 impl From<NewSessionError> for CassandraStoreError {
@@ -171,10 +182,11 @@ impl ClassifyError for CassandraStoreError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Schema mismatch: code expects integer but database has different type.
-            // An invalid retention is a configuration error.
-            Self::IntExpected | Self::TinyIntExpected | Self::Retention(_) => {
-                ErrorCategory::Terminal
-            }
+            // An invalid retention or configuration is a configuration error.
+            Self::IntExpected
+            | Self::TinyIntExpected
+            | Self::Retention(_)
+            | Self::Configuration(_) => ErrorCategory::Terminal,
             Self::Session(e) => e.classify_error(),
             Self::Migration(e) => e.classify_error(),
             Self::UseKeyspace(e) => e.classify_error(),

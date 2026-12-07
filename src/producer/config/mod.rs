@@ -11,7 +11,7 @@ use crate::kafka::{base_config, validate_connections_max_idle};
 use crate::mock_cluster_bootstrap;
 use crate::util::{
     from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_duration_env_with_fallback, from_vec_env,
+    from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
 };
 
 #[cfg(test)]
@@ -55,12 +55,18 @@ pub struct ProducerConfiguration {
     /// Default: 1 second
     ///
     /// If set to `None`, the sender will retry indefinitely, and the Kafka
-    /// producer never expires a queued record.
+    /// producer never expires a queued record. A set value must be above
+    /// zero. Pipeline mode always sends without a time limit and ignores
+    /// this value.
     #[builder(
         default = "from_option_duration_env_with_fallback(\"PROSODY_SEND_TIMEOUT\", \
                    Duration::from_secs(1))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_SEND_TIMEOUT above zero"
+    ))]
     pub send_timeout: Option<Duration>,
 
     /// Name of producing system.

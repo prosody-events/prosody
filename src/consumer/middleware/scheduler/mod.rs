@@ -41,7 +41,9 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, from_option_env};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, from_option_env, validate_non_zero,
+};
 use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
@@ -114,6 +116,8 @@ pub struct SchedulerConfiguration {
     /// virtual time fairness. This improves long-term fairness but may allow
     /// longer wait times before intervention.
     ///
+    /// The value must be above zero.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_MAX_WAIT`
     /// Default: 2 minutes
     #[builder(
@@ -121,6 +125,10 @@ pub struct SchedulerConfiguration {
                    Duration::from_mins(2))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_SCHEDULER_MAX_WAIT above zero"
+    ))]
     pub max_wait: Duration,
 
     /// Maximum urgency boost (in seconds of virtual time) for waiting tasks.

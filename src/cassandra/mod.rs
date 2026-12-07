@@ -26,6 +26,7 @@ use std::future::Future;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
+use validator::Validate;
 
 pub mod config;
 pub(crate) mod encoding;
@@ -125,9 +126,11 @@ impl CassandraStore {
     /// # Errors
     ///
     /// Returns [`CassandraStoreError`] if:
+    /// - The configuration is invalid
     /// - Connection to Cassandra fails
     /// - Schema migration fails
     pub async fn new(config: &CassandraConfiguration) -> Result<Self, CassandraStoreError> {
+        config.validate()?;
         let session = create_session(config).await?;
 
         // Run all migrations
