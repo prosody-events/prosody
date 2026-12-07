@@ -33,7 +33,7 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats) = build_typed_state(&setup, 0).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,

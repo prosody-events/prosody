@@ -3,6 +3,7 @@
 use derive_builder::Builder;
 use rdkafka::ClientConfig;
 use std::env::var;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use validator::Validate;
 use whoami::hostname;
@@ -11,7 +12,7 @@ use crate::kafka::{base_config, validate_connections_max_idle};
 use crate::mock_cluster_bootstrap;
 use crate::util::{
     DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_duration_env_with_fallback, from_vec_env,
+    from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
 };
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
 /// Kafka producer. It uses the Builder pattern for flexible initialization and
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct ProducerConfiguration {
     /// List of Kafka bootstrap servers.
     ///
@@ -54,26 +56,34 @@ pub struct ProducerConfiguration {
     /// Environment variable: `PROSODY_SEND_TIMEOUT`
     /// Default: 1 second
     ///
-    /// If set to `None`, the sender will retry indefinitely.
+    /// If set to `None`, the sender will retry indefinitely. A set value must
+    /// be above zero. Pipeline mode always sends without a time limit and
+    /// ignores this value.
     #[builder(
         default = "from_option_duration_env_with_fallback(\"PROSODY_SEND_TIMEOUT\", \
                    Duration::from_secs(1))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_SEND_TIMEOUT above zero"
+    ))]
     pub send_timeout: Option<Duration>,
 
-    /// Idempotence cache size.
+    /// Capacity of the producer idempotence cache, in entries. The cache
+    /// remembers the sent event ids of this producer, so a repeated send of
+    /// one event is skipped. The capacity cannot be zero, so
+    /// `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` fails when the configuration is
+    /// built. Consumer deduplication reads the same variable.
     ///
     /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
     /// Default: 8192
-    ///
-    /// Set to 0 to disable the producer idempotence cache.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_IDEMPOTENCE_CACHE_SIZE\", \
                    DEFAULT_IDEMPOTENCE_CACHE_SIZE)?",
         setter(into)
     )]
-    pub idempotence_cache_size: usize,
+    pub idempotence_cache_size: NonZeroUsize,
 
     /// Name of producing system.
     ///

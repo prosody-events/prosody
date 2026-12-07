@@ -139,8 +139,10 @@ where
     ///
     /// Pipeline processing emphasizes reliability with automatic retries on
     /// failure. Messages that fail processing will be retried with
-    /// exponential backoff. Includes monopolization detection to prevent
-    /// single keys from consuming excessive processing time.
+    /// exponential backoff. A transient error retries without a limit, and a
+    /// permanent error gives up on the message. Includes monopolization
+    /// detection to prevent single keys from consuming excessive processing
+    /// time.
     ///
     /// # Errors
     ///
@@ -264,7 +266,8 @@ where
         if max_run_length > 1 && monopolization.enabled {
             return Err(RunConfigurationError::Monopolization(max_run_length).into());
         }
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, defer.store_cache_size).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,

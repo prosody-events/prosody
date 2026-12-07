@@ -1,6 +1,6 @@
 //! Configuration for defer middleware.
 
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 use derive_builder::Builder;
 use std::time::Duration;
 use thiserror::Error;
@@ -11,7 +11,7 @@ use validator::Validate;
 /// Uses separate environment variables from `RetryMiddleware` to allow
 /// different backoff parameters for persistent vs transient failures.
 #[derive(Builder, Clone, Debug, Validate)]
-#[builder(build_fn(private, name = "build_internal"))]
+#[builder(build_fn(private, name = "build_internal"), field(vis = "pub(crate)"))]
 #[validate(schema(function = "validate_delays"))]
 pub struct DeferConfiguration {
     /// Whether deferral is enabled for new messages.
@@ -54,13 +54,14 @@ pub struct DeferConfiguration {
     )]
     pub max_delay: Duration,
 
-    /// Failure rate threshold for disabling deferral (0.0 to 1.0).
+    /// Failure rate threshold for disabling deferral, as a fraction from 0 to
+    /// 1.
     ///
-    /// When failure rate exceeds this threshold within the failure window,
-    /// deferral is disabled to prevent cascading failures.
+    /// When the failure rate in the failure window reaches this fraction,
+    /// deferral turns off to prevent cascading failures.
     ///
     /// Environment variable: `PROSODY_DEFER_FAILURE_THRESHOLD`
-    /// Default: 0.9 (90%)
+    /// Default: 0.9
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_DEFER_FAILURE_THRESHOLD\", 0.9)?",
         setter(into)
@@ -71,7 +72,7 @@ pub struct DeferConfiguration {
     /// Time window for failure rate tracking.
     ///
     /// Failures are counted within this sliding window to determine
-    /// whether deferral remains enabled.
+    /// whether deferral remains enabled. The value must be above zero.
     ///
     /// Environment variable: `PROSODY_DEFER_FAILURE_WINDOW`
     /// Default: 5 minutes
@@ -80,14 +81,18 @@ pub struct DeferConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_DEFER_FAILURE_WINDOW above zero"
+    ))]
     pub failure_window: Duration,
 
-    /// Cache size for the per-partition Cassandra defer store cache.
+    /// Capacity, in entries, of each Cassandra defer store cache.
     ///
-    /// Controls the `(key → Option<(next_offset, retry_count)>)` cache inside
-    /// each `CassandraMessageDeferStore` / `CassandraTimerDeferStore`. Larger
-    /// values reduce `read_next_static` round-trips for wide-fan-out workloads
-    /// at the cost of memory (~128 B/entry × 2 stores/partition × partitions).
+    /// The process has two caches: one for deferred messages and one for
+    /// deferred timers. Every partition of the process shares them, so memory
+    /// does not grow with the assigned partitions. A larger value saves
+    /// Cassandra reads when many keys defer at once.
     ///
     /// Environment variable: `PROSODY_DEFER_STORE_CACHE_SIZE`
     /// Default: 8,192 entries

@@ -164,12 +164,14 @@ where
         store.clone(),
         Arc::new(message_queries),
         segment.clone(),
+        inputs.defer_cache_size,
     );
     let timers = CassandraTimerDeferStoreProvider::new(
         store.clone(),
         Arc::new(timer_queries),
         segment,
         inputs.timer_spans,
+        inputs.defer_cache_size,
     );
     let dedup = CassandraDeduplicationStoreProvider::new(
         store,

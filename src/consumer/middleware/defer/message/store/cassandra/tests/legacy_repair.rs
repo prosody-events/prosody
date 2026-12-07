@@ -125,10 +125,7 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     // Cache is populated after the first call; second call must not
     // re-probe or re-repair. We verify by asserting the cache now holds
     // the synthesized entry — a subsequent read served from cache.
-    assert_eq!(
-        store.cache.get(k.as_ref()),
-        Some(Some((Offset::from(11_i64), 5)))
-    );
+    assert_eq!(store.cache.get(&k), Some(Some((Offset::from(11_i64), 5))));
 
     let second = store.get_next_deferred_message(&k).await?;
     assert_eq!(second, Some((Offset::from(11_i64), 5)));
@@ -209,6 +206,6 @@ async fn test_legacy_none_none_returns_none_without_repair() -> color_eyre::Resu
     // No repair UPDATE was issued; next_offset stays NULL. Cache is
     // populated with Some(None) so subsequent reads stay on the fast path.
     assert_next_offset(&store, &k, None).await?;
-    assert_eq!(store.cache.get(k.as_ref()), Some(None));
+    assert_eq!(store.cache.get(&k), Some(None));
     Ok(())
 }

@@ -164,7 +164,7 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats) = build_typed_state(&setup, 0).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,

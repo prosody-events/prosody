@@ -99,6 +99,7 @@ const EXCISE_SOURCE_KIND: &str = "excise";
 
 /// Configuration for failure topic middleware.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct FailureTopicConfiguration {
     /// Failure topic name.
     ///

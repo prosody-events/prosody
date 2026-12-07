@@ -30,7 +30,7 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 use crate::{Key, Partition, Topic, TopicPartitionKey};
 
 mod event_loop;
@@ -44,6 +44,7 @@ type KeyIntervals = Arc<Cache<TopicPartitionKey, IntervalSet<u64>>>;
 
 /// Configuration for monopolization detection.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct MonopolizationConfiguration {
     /// Whether monopolization detection is enabled.
     ///
@@ -58,15 +59,17 @@ pub struct MonopolizationConfiguration {
     /// Threshold for monopolization detection.
     ///
     /// If a key's execution time exceeds this fraction of the window duration,
-    /// it is considered to be monopolizing execution.
+    /// it is considered to be monopolizing execution. The value is a fraction
+    /// from 0 to 1.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_THRESHOLD`
-    /// Default: 0.9 (90%)
+    /// Default: 0.9
     #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_THRESHOLD\", 0.9)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub monopolization_threshold: f64,
 
-    /// Rolling window duration for monopolization detection.
+    /// Rolling window duration for monopolization detection. The value must
+    /// be above zero.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_WINDOW`
     /// Default: 5 minutes
@@ -75,6 +78,10 @@ pub struct MonopolizationConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_MONOPOLIZATION_WINDOW above zero"
+    ))]
     pub window_duration: Duration,
 
     /// LRU cache size for tracking key execution intervals.

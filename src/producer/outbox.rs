@@ -44,9 +44,7 @@ where
     }
 
     fn sent(&self, id: u128) -> bool {
-        self.idempotence_cache
-            .as_ref()
-            .is_some_and(|cache| cache.get(&id).is_some())
+        self.idempotence_cache.get(&id).is_some()
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -87,8 +85,8 @@ where
                 .await
                 .map_err(|_| KafkaError::Canceled)?
                 .map_err(|(error, _)| error)?;
-            if let (Some(cache), Some(id)) = (&self.idempotence_cache, record.id) {
-                cache.insert(id, ());
+            if let Some(id) = record.id {
+                self.idempotence_cache.insert(id, ());
             }
             self.delivered(&span, record.topic, record.key.clone(), &delivery);
             Ok(())

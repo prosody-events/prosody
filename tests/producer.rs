@@ -18,6 +18,7 @@ use prosody::{JsonCodec, Topic};
 use serde_json::{Value, json};
 
 type Payload = Value;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, channel};
 use tokio::time::timeout;
@@ -244,7 +245,7 @@ async fn test_producer_deduplication() -> Result<()> {
         &ProducerConfiguration::builder()
             .bootstrap_servers(brokers.clone())
             .source_system("test-producer")
-            .idempotence_cache_size(20usize)
+            .idempotence_cache_size(NonZeroUsize::MIN.saturating_add(19))
             .build()?,
         Telemetry::new().sender(),
     )?;
