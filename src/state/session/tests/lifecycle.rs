@@ -365,11 +365,9 @@ async fn run(trace: Trace) -> Result<()> {
                         checked_seal(&fx, &session, event, ev_model.buffered).await?
                     {
                         drop(staged);
+                        // Admission probes the raw cells. The loop-tail reads
+                        // would heal a rollback that skipped its store call.
                         fx.admit_value().await?;
-                        // A raw probe: a rollback that skipped its store call
-                        // would be healed to identical bytes by the loop-tail
-                        // resolving reads and masked.
-                        assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
                     }
                     // Post-commit ops roll back to their `prev`, which the
                     // stage captured *after* the `commit()` landed — the

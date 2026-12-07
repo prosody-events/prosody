@@ -277,7 +277,7 @@ async fn second_seal_abandons_the_event() -> Result<()> {
         "the second seal must store an abandoned stage result"
     );
 
-    ensure!(fx.admit_value().await?, "admission must finish");
+    fx.admit_value().await?;
     let committed = fx.committed(&fx.value_id(), &cell_in(0, 0)).await?;
     ensure!(
         committed == Some(bytes(1)),

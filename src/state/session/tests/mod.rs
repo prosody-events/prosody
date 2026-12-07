@@ -193,10 +193,13 @@ impl Fixture {
         Ok(read.0.into_inner())
     }
 
-    /// Admits the Value collection. Returns whether admission finished.
-    async fn admit_value(&self) -> Result<bool> {
+    /// Admits the Value collection. Fails when admission does not finish, or
+    /// leaves a provisional cell or an unsettled marker.
+    async fn admit_value(&self) -> Result<()> {
         let collection = CollectionRef::new(self.value_id(), None);
-        admit_collection(&self.cell_store(), &self.dedup, &collection).await
+        let admitted = admit_collection(&self.cell_store(), &self.dedup, &collection).await?;
+        ensure!(admitted, "admission did not finish");
+        assert_no_settlement_residue(&self.cells, &self.value_id()).await
     }
 }
 

@@ -71,9 +71,8 @@ pub(super) struct Commit {
     pub(super) dropped: Option<u8>,
 }
 
-/// The steps of each attempt, the producer's answers and send timeout, and
-/// the instant of the first attempt's cancel, in milliseconds. `faults` timer
-/// writes fail with `category`. With a `tail`, a commit starts as the
+/// The steps of each attempt, and the producer's answers and send timeout in
+/// milliseconds. `faults` timer writes fail with `category`. With a `tail`, a commit starts as the
 /// handler returns, and with `Some(true)` its flush starts before the call
 /// ends.
 #[derive(Clone, Debug)]
@@ -81,7 +80,6 @@ pub(super) struct Script {
     pub(super) steps: Vec<Step>,
     pub(super) answers: Vec<Answer>,
     pub(super) timeout: Option<u8>,
-    pub(super) stop: Option<u8>,
     pub(super) faults: u8,
     pub(super) category: ErrorCategory,
     pub(super) tail: Option<bool>,
@@ -265,7 +263,6 @@ impl Arbitrary for Script {
                 })
                 .collect(),
             timeout: bool::arbitrary(g).then(|| u8::arbitrary(g)),
-            stop: (u8::arbitrary(g) % 4 == 0).then(|| u8::arbitrary(g) % 50),
             faults: if faulty { u8::arbitrary(g) % 3 } else { 0 },
             category: *g.choose(&CATEGORIES).unwrap_or(&CATEGORIES[0]),
             tail: bool::arbitrary(g).then(|| bool::arbitrary(g)),

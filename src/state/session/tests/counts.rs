@@ -384,14 +384,7 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
         bail!("the overwriting event must stage");
     };
     drop(staged);
-    ensure!(fx.admit_value().await?, "admission must finish");
-    ensure!(
-        fx.cells
-            .provisional_coordinates(&fx.value_id())
-            .await
-            .is_empty(),
-        "admission left the aborted stage"
-    );
+    fx.admit_value().await?;
 
     assert_eq!(
         fx.committed(&fx.value_id(), &c0).await?,

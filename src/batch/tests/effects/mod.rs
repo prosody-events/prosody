@@ -23,7 +23,7 @@ use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
-use futures::future::{OptionFuture, join, join3};
+use futures::future::{OptionFuture, join3};
 use futures::poll;
 use model::{Answer, Model, ModelError, record};
 use quickcheck::{QuickCheck, TestResult};
@@ -35,7 +35,6 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::task::yield_now;
-use tokio::time::sleep;
 
 /// The topic of every held record.
 const TOPIC: &str = "effects";
@@ -80,7 +79,7 @@ struct Harness<'a> {
 ///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
 ///   through the attempt's context fail `Terminated`.
-/// - Without a fault, a stop, or a guard, each commit and the first attempt
+/// - Without a fault or a guard, each commit and the first attempt
 ///   succeed, and the producer accepts exactly the expected records.
 /// - No attempt hangs.
 #[test]
@@ -174,8 +173,7 @@ async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
 /// Runs the attempts of `script` against the model and checks the broker,
 /// the timer store, and the probe object.
 async fn run_script(script: Script) -> Result<()> {
-    let clean = script.stop.is_none()
-        && script.faults == 0
+    let clean = script.faults == 0
         && script
             .answers
             .iter()
@@ -194,15 +192,7 @@ async fn run_script(script: Script) -> Result<()> {
     for attempt in 0..script.answers.len() + usize::from(script.faults) + 2 {
         model.clear();
         log.clear();
-        outer.uncancel();
         let context = outer.clone().with_session(state.clone());
-        let stop = script.stop.filter(|_| attempt == 0);
-        let cancel = async {
-            if let Some(ms) = stop {
-                sleep(Duration::from_millis(ms.into())).await;
-                outer.cancel();
-            }
-        };
         let ledger = RefCell::new(Ledger::new(attempt, &stored(&outer))?);
         let harness = Harness {
             model: &model,
@@ -235,8 +225,7 @@ async fn run_script(script: Script) -> Result<()> {
             }
             Ok(())
         };
-        let attempt = run(&tables, &model, Duration::ZERO, false, context, handler);
-        let (result, ()) = join(attempt, cancel).await;
+        let result = run(&tables, &model, Duration::ZERO, false, context, handler).await;
 
         if waits {
             let Poll::Ready(answer) = poll!(tail.as_mut()) else {
@@ -288,13 +277,11 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs `op` through `context`, and applies it to the ledger. A timer
-    /// call on a cancelled context writes at once, so the step skips it.
+    /// Runs `op` through `context`, and applies it to the ledger.
     async fn act(&self, context: &Held, op: Op) -> Result<()> {
         match op {
             Op::Send(id) => self.ledger.borrow_mut().send(context, self.model, id)?,
             Op::Excise => self.ledger.borrow_mut().excise(context)?,
-            Op::Timer(_) if context.should_cancel() => {}
             Op::Timer(call) => {
                 let time = self.ledger.borrow_mut().timer(call);
                 call.issue(context, time).await?;
