@@ -253,9 +253,9 @@ async fn stage_matches_model(
     buffered: bool,
 ) -> Option<&'static str> {
     match stage {
-        StageResult::Clean if buffered => Some("the seal stored Clean over a buffered op"),
+        StageResult::Clean(_) if buffered => Some("the seal stored Clean over a buffered op"),
         StageResult::Staged(_) if !buffered => Some("the seal staged a drained buffer"),
-        StageResult::Clean => None,
+        StageResult::Clean(_) => None,
         StageResult::Staged(staged) => {
             let [collection] = staged.collections.as_slice() else {
                 return Some("the single-collection trace staged more than one record");

@@ -50,6 +50,12 @@ pub struct StagedCollection {
     pub(super) stage: FrozenStage,
 }
 
+/// Shows that the keyed state of an attempt is durable. A promote that
+/// finishes returns one, and a clean stage result carries one. Only keyed
+/// state makes this value. Settle makes the required dedup record of a
+/// success only with it.
+pub struct Promoted(pub(in crate::state) ());
+
 /// The result of one attempt's stage.
 ///
 /// Every stage result is promoted or restored once, or left to admission.
@@ -61,8 +67,9 @@ pub struct StagedCollection {
 /// Settle, the attempt reset, and an abandon each take the result out.
 #[must_use]
 pub enum StageResult<S: CellStore, K: AdmissionChecks> {
-    /// The attempt buffered no `ReadCommitted` change.
-    Clean,
+    /// The attempt buffered no `ReadCommitted` change, so its state is
+    /// durable with no promote.
+    Clean(Promoted),
     /// The stage wrote provisional cells and a Staged row for each collection.
     Staged(Staged<S, K>),
     /// The store rejected the stage. The touched collections need a restore
@@ -112,7 +119,7 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
     /// The vote that this result casts at the end of an attempt.
     pub(crate) fn vote(&self) -> StageVote {
         match self {
-            Self::Clean | Self::Staged(_) => StageVote::Ready,
+            Self::Clean(_) | Self::Staged(_) => StageVote::Ready,
             Self::Rejected(_) => StageVote::Rejected,
             Self::Abandoned => StageVote::Abandoned,
         }
@@ -130,7 +137,7 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
         shutdown: impl Fn() -> bool + Sync,
     ) -> bool {
         match self {
-            Self::Clean => true,
+            Self::Clean(_) => true,
             Self::Staged(staged) => {
                 let complete =
                     abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
@@ -165,19 +172,19 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
 impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
     /// Commits every staged collection. Promote writes only framework evidence
     /// and the cells that the stage wrote, so it repeats each failure until
-    /// the store accepts it. Returns `false` when shutdown stopped it, after
+    /// the store accepts it. Returns `None` when shutdown stopped it, after
     /// it removes the admission proof.
     #[must_use]
     pub(crate) async fn promote(
         self,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Sync,
-    ) -> bool {
+    ) -> Option<Promoted> {
         if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
-            return true;
+            return Some(Promoted(()));
         }
         unmark(&self.checks, &self.key).await;
-        false
+        None
     }
 }
 

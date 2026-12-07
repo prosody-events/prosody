@@ -4,8 +4,9 @@
 //! `identity_suite`; this module holds the standalone doubles they don't own.
 
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
+use crate::state::backend::AdmissionChecks;
 use crate::state::cell::{Committed, Presence, Projection, ProvisionalCell, ProvisionalWrite};
 use crate::state::cell_key::{CellKey, Coordinate, Scan, Section};
 use crate::state::descriptor::CellResolver;
@@ -16,7 +17,7 @@ use crate::state::marker::{
 use crate::state::memory::MemoryPublicationStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
-use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::sealed::{Staged, StateLifecycle};
 use crate::state::session::{StageResult, StageVote};
 use crate::state::store::{
     CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
@@ -127,7 +128,7 @@ pub(crate) async fn seal_attempt<L: StateLifecycle>(
         .take_stage(&permit)
         .ok_or_else(|| eyre!("the seal stored no stage result"))?;
     let expected = match stage {
-        StageResult::Clean | StageResult::Staged(_) => StageVote::Ready,
+        StageResult::Clean(_) | StageResult::Staged(_) => StageVote::Ready,
         StageResult::Rejected(_) => StageVote::Rejected,
         StageResult::Abandoned => StageVote::Abandoned,
     };
@@ -136,6 +137,16 @@ pub(crate) async fn seal_attempt<L: StateLifecycle>(
         "the seal voted {vote:?}, but its result votes {expected:?}"
     );
     Ok(stage)
+}
+
+/// Promotes `staged` with no shutdown, and fails when the promote does not
+/// finish.
+pub(crate) async fn promote_fully<S: CellStore, K: AdmissionChecks>(
+    staged: Staged<S, K>,
+) -> Result<()> {
+    let promoted = staged.promote(&RetryAlert::default(), || false).await;
+    ensure!(promoted.is_some(), "promote incomplete on a healthy store");
+    Ok(())
 }
 
 mod admission;

@@ -92,7 +92,9 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// of a run that split, because the work of a failed attempt can land. Stage
 /// rejections inside runs, failed calls, and refused commits and rollbacks
 /// split a run, and the split loses no message's writes. A call ignores a
-/// refused commit, and its message still commits alone.
+/// refused commit, and its message still commits alone. The store can fail
+/// the first promotes of the count collection with any error category, and
+/// each promote repeats until it lands.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
@@ -110,12 +112,13 @@ fn split_run_lands_its_timer() -> Result<()> {
 async fn run(script: Script) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
-    let poisoned = script.heals == 0;
-    cell.set_poison(Some(if poisoned {
-        Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent)
-    } else {
-        let rejected = Poison::Collection(StateName::try_new(COUNT)?, ErrorCategory::Transient);
-        Poison::Limited(Box::new(rejected), script.heals.into())
+    let poisoned = script.promotes.is_none();
+    cell.set_poison(Some(match script.promotes {
+        None => Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent),
+        Some((count, category)) => Poison::Limited(
+            Box::new(Poison::Collection(StateName::try_new(COUNT)?, category)),
+            count.into(),
+        ),
     }));
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();

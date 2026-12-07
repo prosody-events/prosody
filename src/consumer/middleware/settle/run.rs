@@ -34,7 +34,7 @@ use crate::consumer::middleware::run::{Ran, RunIds, SplitCause};
 use crate::error::RetryAlert;
 use crate::state::retry::retry_until_done;
 use crate::state::session::StageResult;
-use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use crate::state::session::sealed::{MessageMarker, Promoted, StateLifecycle};
 
 /// What the dispatch of a run does next with its sources.
 pub(crate) enum RunOutcome<G> {
@@ -49,10 +49,10 @@ pub(crate) enum RunOutcome<G> {
 /// How a settled run records the dedup ids of its calls.
 enum Records {
     /// After a promote: concurrently, because admission completes them.
-    Concurrent,
+    Concurrent(Promoted),
     /// Without a stage: in offset order, so an interrupted record leaves a
     /// prefix.
-    Ordered,
+    Ordered(Promoted),
     /// A rejected stage of a run of one: no record, as a single event.
     Skip,
 }
@@ -99,13 +99,11 @@ where
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let records = match lifecycle.take_stage(&permit) {
-        // A promote fails only at shutdown, where the records stop too. The
-        // check keeps that rule visible here.
         Some(StageResult::Staged(staged)) => staged
             .promote(&alert, shutdown)
             .await
-            .then_some(Records::Concurrent),
-        Some(StageResult::Clean) => Some(Records::Ordered),
+            .map(Records::Concurrent),
+        Some(StageResult::Clean(clean)) => Some(Records::Ordered(clean)),
         // A restore that shutdown stopped abandons the run.
         Some(stage @ StageResult::Rejected(_)) => {
             let restored = stage.restore(&alert, shutdown).await;
@@ -138,13 +136,13 @@ where
     };
     let ids = stream::iter(ids.iter().take(count));
     let recorded = match records {
-        Records::Concurrent => {
+        Records::Concurrent(_) => {
             ids.map(|id| cooperative(write(id)))
                 .buffer_unordered(count)
                 .all(ready)
                 .await
         }
-        Records::Ordered => ids.then(|id| cooperative(write(id))).all(ready).await,
+        Records::Ordered(_) => ids.then(|id| cooperative(write(id))).all(ready).await,
         Records::Skip => true,
     };
     if !recorded {
@@ -178,10 +176,10 @@ where
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_gate().await;
-        let stage = lifecycle.take_stage(&permit).unwrap_or(StageResult::Clean);
-        if !stage
-            .restore(&RetryAlert::default(), || context.is_shutdown())
-            .await
+        if let Some(stage) = lifecycle.take_stage(&permit)
+            && !stage
+                .restore(&RetryAlert::default(), || context.is_shutdown())
+                .await
         {
             let calls = calls.into_iter().rev();
             abandon_closed(handler, context, guards, calls, &lifecycle, permit).await;

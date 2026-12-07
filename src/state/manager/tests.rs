@@ -350,7 +350,7 @@ async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
             let StageResult::Staged(staged) = stage else {
                 return Ok(false);
             };
-            ensure!(staged.promote(&alert, || outcome == 1).await == (outcome == 2));
+            ensure!(staged.promote(&alert, || outcome == 1).await.is_some() == (outcome == 2));
         }
         cell.set_poison(None);
         ensure!(

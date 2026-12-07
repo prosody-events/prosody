@@ -6,7 +6,6 @@ use crate::consumer::middleware::deduplication::{
 };
 use crate::consumer::middleware::tests::test_support::{GatedGuard, cart};
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::state::backend::AdmissionChecks;
@@ -18,7 +17,7 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::MarkerIdentity;
 use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::support::{seal_attempt, seed_commit_evidence};
+use crate::state::tests::support::{promote_fully, seal_attempt, seed_commit_evidence};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
@@ -168,7 +167,7 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
                 let StageResult::Staged(staged) = stage else {
                     return Err(eyre!("the handler did not stage"));
                 };
-                ensure!(staged.promote(&RetryAlert::default(), || false).await);
+                promote_fully(staged).await?;
             }
         }
         4 => {

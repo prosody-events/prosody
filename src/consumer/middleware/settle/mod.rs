@@ -26,7 +26,7 @@ use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, Promoted, StateLifecycle};
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
 
 mod run;
@@ -142,7 +142,8 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> S
 /// How settle records the message dedup id.
 enum Record {
     /// Repeat every failure until the record lands or shutdown stops it.
-    Required,
+    /// Only a [`Promoted`] value makes this record.
+    Required(Promoted),
     /// Repeat transient failures. A rejection skips the record.
     BestEffort,
     /// Record nothing.
@@ -197,10 +198,9 @@ pub(crate) async fn settle<T, C, G>(
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     // A path that never sealed has no stage result to restore.
-    let restore = |stage: Option<StageResult<_, _>>| {
-        stage
-            .unwrap_or(StageResult::Clean)
-            .restore(&alert, shutdown)
+    let restore = async |stage: Option<StageResult<_, _>>| match stage {
+        Some(stage) => stage.restore(&alert, shutdown).await,
+        None => true,
     };
     let record = match (
         T::settlement(result.as_ref()),
@@ -208,11 +208,10 @@ pub(crate) async fn settle<T, C, G>(
         lifecycle.take_stage(&permit),
     ) {
         // The first successful promote is the commit point.
-        (Settlement::Final, None, Some(StageResult::Staged(staged))) => staged
-            .promote(&alert, shutdown)
-            .await
-            .then_some(Record::Required),
-        (Settlement::Final, None, Some(StageResult::Clean)) => Some(Record::Required),
+        (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
+            staged.promote(&alert, shutdown).await.map(Record::Required)
+        }
+        (Settlement::Final, None, Some(StageResult::Clean(clean))) => Some(Record::Required(clean)),
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
                 "Prosody found no complete stage for a successful event. This is a defect. \
@@ -234,7 +233,7 @@ pub(crate) async fn settle<T, C, G>(
     if let Some(marker) = lifecycle.message_marker() {
         let write = || lifecycle.record_marker(marker, MarkerWrite(()));
         match record {
-            Record::Required => {
+            Record::Required(_) => {
                 if !retry_until_done(&alert, shutdown, RECORD_REQUIRED, write).await {
                     // Admission completes any residue after source redelivery.
                     abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;

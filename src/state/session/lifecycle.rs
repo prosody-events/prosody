@@ -2,7 +2,8 @@
 
 use super::KeyedStateSession;
 use super::sealed::{
-    MarkerIdentity, MessageMarker, OpPermit, Rejection, StageResult, StageVote, StateLifecycle,
+    MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection, StageResult, StageVote,
+    StateLifecycle,
 };
 use super::stage::{committed_touched, stage_event};
 use crate::batch::Holds;
@@ -62,7 +63,7 @@ where
             .dirty()
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
-            return store(self, StageResult::Clean);
+            return store(self, StageResult::Clean(Promoted(())));
         }
         let evidence = EventEvidence {
             stage: StageId::new(),
@@ -89,7 +90,7 @@ where
             self,
             match outcome {
                 StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
-                StepOutcome::Done(None) => StageResult::Clean,
+                StepOutcome::Done(None) => StageResult::Clean(Promoted(())),
                 StepOutcome::Skip => StageResult::Rejected(Rejection {
                     store: inner.overlay.lower().clone(),
                     registry: Arc::clone(&inner.registry),

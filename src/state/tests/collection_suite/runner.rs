@@ -269,10 +269,8 @@ async fn resolve_event(
     );
     match outcome {
         Outcome::Commit => {
-            if let StageResult::Staged(staged) = stage
-                && !staged.promote(&RetryAlert::default(), || false).await
-            {
-                return Err(eyre!("promote incomplete on a healthy store"));
+            if let StageResult::Staged(staged) = stage {
+                promote_fully(staged).await?;
             }
         }
         Outcome::Abort => {

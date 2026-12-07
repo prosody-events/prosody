@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::{Value, json};
+use strum::VariantArray;
 
 use super::shutdown::Signal;
 use super::{COUNT, KEYS, POISON};
@@ -49,14 +50,16 @@ pub(super) enum Step {
     Repeat,
 }
 
-/// The messages of the partition in offset order, as (key, step), and the
-/// run limit. With `heals` above zero, the first `heals` promotes of the
-/// count fail `Transient`, and no stage write fails.
+/// The messages of the partition in offset order, as (key, step), the run
+/// limit, and the store fault.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) messages: Vec<(u8, Step)>,
     pub(super) limit: usize,
-    pub(super) heals: u8,
+    /// The number and the category of the failed first promotes of the count
+    /// collection. No stage write then fails. Without it, the store rejects
+    /// every stage write of the poison collection.
+    pub(super) promotes: Option<(u8, ErrorCategory)>,
 }
 
 /// Sorted application timer times.
@@ -89,7 +92,7 @@ impl Script {
         Self {
             messages: steps.iter().map(|&step| (0, step)).collect(),
             limit,
-            heals: 0,
+            promotes: None,
         }
     }
 }
@@ -296,16 +299,15 @@ impl Arbitrary for Script {
                 .map(|_| (u8::arbitrary(g) % KEYS, Step::arbitrary(g)))
                 .collect(),
             limit: usize::arbitrary(g) % 6 + 1,
-            heals: if u8::arbitrary(g) % 4 == 0 {
-                u8::arbitrary(g) % 3 + 1
-            } else {
-                0
-            },
+            promotes: (u8::arbitrary(g) % 4 == 0).then(|| {
+                let category = usize::arbitrary(g) % ErrorCategory::VARIANTS.len();
+                (u8::arbitrary(g) % 3 + 1, ErrorCategory::VARIANTS[category])
+            }),
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let (limit, heals) = (self.limit, self.heals);
+        let (limit, promotes) = (self.limit, self.promotes);
         Box::new(
             self.messages
                 .shrink()
@@ -313,7 +315,7 @@ impl Arbitrary for Script {
                 .map(move |messages| Self {
                     messages,
                     limit,
-                    heals,
+                    promotes,
                 }),
         )
     }

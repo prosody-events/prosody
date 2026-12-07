@@ -7,7 +7,6 @@
 
 use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
-use crate::error::RetryAlert;
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::CellKey;
 use crate::state::marker::RunList;
@@ -15,7 +14,7 @@ use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::CellStore;
 use crate::state::tests::cell_suite::{bytes, cell_in};
-use crate::state::tests::support::{admit_registered, listed, seed_commit_evidence};
+use crate::state::tests::support::{admit_registered, listed, promote_fully, seed_commit_evidence};
 use crate::state::{CollectionId, CollectionRef, StateAccessError, StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
@@ -231,14 +230,12 @@ async fn run(trace: LateTrace) -> Result<()> {
         .filter(|&collection| trace.second.keys().any(|cell| cell.0 == collection))
         .collect();
     match (seal(&next).await?, trace.cut) {
-        (StageResult::Clean, _) if staged.is_empty() => {}
+        (StageResult::Clean(_), _) if staged.is_empty() => {}
         (StageResult::Staged(_), Cut::StagedOnly) => {}
         (StageResult::Staged(_), Cut::Evidence(index)) => {
             seed_commit_evidence(&store, &refs[staged[index % staged.len()]]).await?;
         }
-        (StageResult::Staged(stage), Cut::Promoted) => {
-            ensure!(stage.promote(&RetryAlert::default(), || false).await);
-        }
+        (StageResult::Staged(stage), Cut::Promoted) => promote_fully(stage).await?,
         (_, cut) => bail!("attempt 2 staged {staged:?} with an unexpected result under {cut:?}"),
     }
 

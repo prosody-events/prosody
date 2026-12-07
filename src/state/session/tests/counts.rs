@@ -11,7 +11,6 @@ use super::{Fixture, message, promote_staged, seal};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::descriptor::value_state;
@@ -22,7 +21,7 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead};
 use crate::state::tests::cell_suite::{MemoryDeduplicationStore, cell_at};
-use crate::state::tests::support::CountingCellStore;
+use crate::state::tests::support::{CountingCellStore, promote_fully};
 use crate::state::{
     CollectionId, CommitMode, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
@@ -152,13 +151,9 @@ impl CountingFixture {
         match stage {
             StageResult::Staged(staged) => {
                 self.dedup.insert(self.dedup_id).await?;
-                ensure!(
-                    staged.promote(&RetryAlert::default(), || false).await,
-                    "promote incomplete on a healthy store"
-                );
-                Ok(())
+                promote_fully(staged).await
             }
-            StageResult::Clean => Ok(()),
+            StageResult::Clean(_) => Ok(()),
             StageResult::Rejected(_) | StageResult::Abandoned => {
                 bail!("the seal failed on a healthy store")
             }

@@ -210,10 +210,9 @@ impl Harness {
                 session.take_stage(&permit)
             };
             match stage {
-                Some(StageResult::Clean) => Ok(false),
+                Some(StageResult::Clean(_)) => Ok(false),
                 Some(StageResult::Staged(staged)) => {
-                    let promoted = staged.promote(&RetryAlert::default(), || false).await;
-                    ensure!(promoted, "the promote of write {n} did not complete");
+                    promote_fully(staged).await?;
                     Ok(true)
                 }
                 Some(StageResult::Abandoned) => Err(ErrorCategory::Terminal),

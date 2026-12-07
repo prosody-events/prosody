@@ -505,6 +505,7 @@ The disk-backed check set records complete admission. A failed stage, a restore,
 Permanent admission errors receive local repair and do not block dispatch.
 A permanent stage rejection restores the touched collections before the source commits.
 Promote repeats every failure until it succeeds or shutdown stops it.
+A promote that finishes returns a `Promoted` value, and a clean stage result carries one. Settle makes the required dedup record of a success only with that value.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 

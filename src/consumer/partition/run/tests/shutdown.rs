@@ -106,12 +106,19 @@ fn prop_drain_stops_a_run() {
 }
 
 /// A run whose promote shutdown stops commits no source and records no id.
-/// The next owner rolls the stage back, so every message runs again.
+/// The next owner rolls the stage back, so every message runs again. The
+/// store fails the promote with a transient error or a rejection, and both
+/// repeat until shutdown.
 #[test]
 fn prop_shutdown_in_promote_commits_nothing() {
-    fn property(length: u8) -> Result<()> {
+    fn property(length: u8, permanent: bool) -> Result<()> {
         let length = usize::from(length % 7 + 2);
-        let poison = Poison::Collection(StateName::try_new(COUNT)?, ErrorCategory::Transient);
+        let category = if permanent {
+            ErrorCategory::Permanent
+        } else {
+            ErrorCategory::Transient
+        };
+        let poison = Poison::Collection(StateName::try_new(COUNT)?, category);
         let steps = vec![Step::Count; length];
         let ran = paused(signaled_run(
             &steps,
@@ -129,7 +136,7 @@ fn prop_shutdown_in_promote_commits_nothing() {
         ensure!(ran.records == 0, "{} ids recorded", ran.records);
         Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(u8) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, bool) -> Result<()>);
 }
 
 /// A run that a terminal error abandons shares the partition's message abort

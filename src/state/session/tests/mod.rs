@@ -11,7 +11,6 @@
 use super::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::codec::JsonCodec;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::state::StateAccessError;
 use crate::state::StateBackend;
 use crate::state::cell::Values;
@@ -27,7 +26,9 @@ use crate::state::tests::cell_suite::{
     FailingCellStore, MemoryDeduplicationStore, Poison, PoisonHandle, value_cell,
 };
 pub(super) use crate::state::tests::support::seal_attempt as seal;
-use crate::state::tests::support::{admit_collection, assert_no_settlement_residue, probe};
+use crate::state::tests::support::{
+    admit_collection, assert_no_settlement_residue, probe, promote_fully,
+};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
     StoreOutcome,
@@ -384,10 +385,7 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
 /// Promotes a stage on a healthy store. No settlement residue may remain.
 async fn promote_staged(fx: &Fixture, staged: super::sealed::Staged<TestStore, ()>) -> Result<()> {
-    ensure!(
-        staged.promote(&RetryAlert::default(), || false).await,
-        "promote incomplete on a healthy store"
-    );
+    promote_fully(staged).await?;
     assert_no_settlement_residue(&fx.cells, &fx.value_id()).await
 }
 

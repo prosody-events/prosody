@@ -35,7 +35,6 @@ use super::support::assert_no_settlement_residue;
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
@@ -54,7 +53,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
 use crate::state::tests::support::seed_commit_evidence;
-use crate::state::tests::support::{admit_collection, seal_attempt};
+use crate::state::tests::support::{admit_collection, promote_fully, seal_attempt};
 use crate::state::{
     CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
     StateName, StateType,
@@ -209,12 +208,10 @@ where
         .map_err(|e| eyre!("marker: {e}"))?;
     match stage {
         StageResult::Staged(staged) => {
-            if !staged.promote(&RetryAlert::default(), || false).await {
-                bail!("promote incomplete on a healthy store");
-            }
+            promote_fully(staged).await?;
             assert_no_settlement_residue(cells, collection).await
         }
-        StageResult::Clean => Ok(()),
+        StageResult::Clean(_) => Ok(()),
         StageResult::Rejected(_) | StageResult::Abandoned => {
             bail!("the seal failed on a healthy store")
         }

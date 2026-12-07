@@ -2,7 +2,6 @@
 //! that runs through the real keyed-state lifecycle.
 
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::loader::MemoryLoader;
 use crate::segment::partition_segment_id;
 use crate::state::descriptor::StateDescriptor;
@@ -12,13 +11,13 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::support::{MemoryDeduplicationStore, probe, seal_attempt};
+use crate::state::tests::support::{MemoryDeduplicationStore, probe, promote_fully, seal_attempt};
 use crate::state::{EventRef, MemoryBackend};
 use crate::state_reader::PartitionCount;
 use crate::state_reader::partition_for_key;
 use crate::timers::duration::CompactDuration;
 use crate::{Key, Topic};
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, eyre};
 use serde_json::Value;
 use std::future::Future;
 use std::sync::Arc;
@@ -95,10 +94,8 @@ fn owner_session<C: CellStore>(
 /// Seals and promotes the event's staged cells.
 /// An incomplete promote fails the seed on both memory and Cassandra.
 async fn promote<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
-    if let StageResult::Staged(staged) = seal_attempt(&session).await?
-        && !staged.promote(&RetryAlert::default(), || false).await
-    {
-        bail!("promote incomplete on a healthy store");
+    if let StageResult::Staged(staged) = seal_attempt(&session).await? {
+        promote_fully(staged).await?;
     }
     Ok(())
 }

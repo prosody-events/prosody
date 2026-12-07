@@ -11,7 +11,7 @@ use crate::state::descriptor::StructuralIdentity;
 use crate::state::marker::RunList;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, Promoted, StateLifecycle};
 use crate::state::session::{
     AttemptEpoch, MessageMarker, OpPermit, SessionGate, StageResult, StageVote,
 };
@@ -316,7 +316,7 @@ where
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
         // Stateless: every attempt is clean, so settle records and commits.
-        Some(StageResult::Clean)
+        Some(StageResult::Clean(Promoted(())))
     }
 
     fn record_marker(
