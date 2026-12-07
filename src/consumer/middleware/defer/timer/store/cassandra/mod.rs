@@ -14,6 +14,7 @@
 
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::consumer::middleware::defer::cache::{AssignmentCache, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
 use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
@@ -28,7 +29,6 @@ use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use opentelemetry::Context;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use quick_cache::sync::Cache;
 use scylla::client::session::Session;
 use std::collections::HashMap;
 use std::fmt;
@@ -68,28 +68,28 @@ pub struct CassandraTimerDeferStore {
     timer_spans: SpanRelation,
     /// Write-through cache: `key → Option<CachedTimerEntry>`.
     /// `Some(None)` = known-empty; `Some(Some(_))` = live; `None` = unknown.
-    cache: Arc<Cache<Key, Option<CachedTimerEntry>>>,
+    cache: AssignmentCache<Option<CachedTimerEntry>>,
 }
 
 impl CassandraTimerDeferStore {
     /// Creates a store; segment persisted lazily on first access.
     ///
-    /// `cache_size` sizes the internal write-through
-    /// `quick_cache::sync::Cache`.
+    /// `cache` is the view of this partition assignment into the shared
+    /// write-through cache.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         store: CassandraStore,
         queries: Arc<Queries>,
         segment: LazySegment<CassandraSegmentStore>,
         timer_spans: SpanRelation,
-        cache_size: usize,
+        cache: AssignmentCache<Option<CachedTimerEntry>>,
     ) -> Self {
         Self {
             store,
             queries,
             segment,
             timer_spans,
-            cache: Arc::new(Cache::new(cache_size)),
+            cache,
         }
     }
 
@@ -280,7 +280,7 @@ impl CassandraTimerDeferStore {
         key: &Key,
     ) -> Result<(uuid::Uuid, Option<CachedTimerEntry>), CassandraDeferStoreError> {
         let segment_id = self.segment_id().await?;
-        if let Some(cached) = self.cache.get(key.as_ref()) {
+        if let Some(cached) = self.cache.get(key) {
             return Ok((segment_id, cached));
         }
         let db_val = self.read_next_static(&segment_id, key).await?;
@@ -347,10 +347,8 @@ impl CassandraTimerDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        self.cache.insert(
-            Arc::clone(&trigger.key),
-            Some(self.udt_to_cache_entry(&next_timer)),
-        );
+        self.cache
+            .insert(&trigger.key, Some(self.udt_to_cache_entry(&next_timer)));
 
         Ok(())
     }
@@ -366,34 +364,37 @@ impl fmt::Debug for CassandraTimerDeferStore {
 
 /// Factory for partition-scoped Cassandra timer defer stores.
 ///
-/// Each call to [`create_store`](TimerDeferStoreProvider::create_store)
-/// produces a [`CassandraTimerDeferStore`] with its **own independent cache**
-/// scoped to that partition's lifetime. The Cassandra session and prepared
-/// statements are shared across partitions (cheap, read-only), but the
-/// write-through cache is **never** shared across partitions — sharing would
-/// cause data corruption (stale timer entries for wrong partitions).
+/// Every store of one provider shares the Cassandra session, the prepared
+/// statements, and one write-through cache. Each call to
+/// [`create_store`](TimerDeferStoreProvider::create_store) gives the new store
+/// its own view of the cache, so no store reads the entries of another
+/// partition or of an earlier assignment.
 #[derive(Clone, Debug)]
 pub struct CassandraTimerDeferStoreProvider {
     store: CassandraStore,
     queries: Arc<Queries>,
     segment_store: CassandraSegmentStore,
     timer_spans: SpanRelation,
+    cache: SharedCache<Option<CachedTimerEntry>>,
 }
 
 impl CassandraTimerDeferStoreProvider {
-    /// Creates a provider with shared Cassandra resources.
+    /// Creates a provider with shared Cassandra resources and a shared cache
+    /// of at most `cache_size` entries.
     #[must_use]
     pub fn new(
         store: CassandraStore,
         queries: Arc<Queries>,
         segment_store: CassandraSegmentStore,
         timer_spans: SpanRelation,
+        cache_size: usize,
     ) -> Self {
         Self {
             store,
             queries,
             segment_store,
             timer_spans,
+            cache: SharedCache::new(cache_size),
         }
     }
 }
@@ -406,11 +407,7 @@ impl TimerDeferStoreProvider for CassandraTimerDeferStoreProvider {
         topic: Topic,
         partition: Partition,
         consumer_group: &str,
-        cache_size: usize,
     ) -> Self::Store {
-        // Each call creates a new store with its own fresh cache.
-        // The cache must never outlive or be shared across partition
-        // assignments.
         let segment = LazySegment::new(
             self.segment_store.clone(),
             topic,
@@ -422,7 +419,7 @@ impl TimerDeferStoreProvider for CassandraTimerDeferStoreProvider {
             self.queries.clone(),
             segment,
             self.timer_spans,
-            cache_size,
+            self.cache.assignment(),
         )
     }
 }

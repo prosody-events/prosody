@@ -263,7 +263,7 @@ where
             defer,
         } = pipeline_config;
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, defer.store_cache_size).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,

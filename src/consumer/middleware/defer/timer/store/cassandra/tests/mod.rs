@@ -107,7 +107,7 @@ impl CassandraTimerDeferStore {
                 .await?;
         }
 
-        let _ = self.cache.remove(key.as_ref());
+        self.cache.remove(key);
         Ok(())
     }
 }
@@ -145,7 +145,7 @@ pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDefer
         queries,
         segment,
         SpanRelation::default(),
-        1_024,
+        SharedCache::new(1_024).assignment(),
     ))
 }
 

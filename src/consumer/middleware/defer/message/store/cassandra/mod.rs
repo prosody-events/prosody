@@ -8,6 +8,7 @@
 
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::consumer::middleware::defer::cache::{AssignmentCache, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::message::store::cassandra::queries::Queries;
 use crate::consumer::middleware::defer::message::store::provider::MessageDeferStoreProvider;
@@ -16,7 +17,6 @@ use crate::consumer::middleware::defer::message::store::{
 };
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
 use crate::{Key, Offset, Partition, Topic};
-use quick_cache::sync::Cache;
 use scylla::client::session::Session;
 use std::fmt;
 use std::sync::Arc;
@@ -46,26 +46,26 @@ pub struct CassandraMessageDeferStore {
     segment: LazySegment<CassandraSegmentStore>,
     /// Write-through cache: `key → Option<(next_offset, retry_count)>`.
     /// `Some(None)` = known-empty; `Some(Some(_))` = live; `None` = unknown.
-    cache: Arc<Cache<Key, Option<(Offset, u32)>>>,
+    cache: AssignmentCache<Option<(Offset, u32)>>,
 }
 
 impl CassandraMessageDeferStore {
     /// Creates a store; segment persisted lazily on first access.
     ///
-    /// `cache_size` sizes the internal write-through
-    /// `quick_cache::sync::Cache`.
+    /// `cache` is the view of this partition assignment into the shared
+    /// write-through cache.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         store: CassandraStore,
         queries: Arc<Queries>,
         segment: LazySegment<CassandraSegmentStore>,
-        cache_size: usize,
+        cache: AssignmentCache<Option<(Offset, u32)>>,
     ) -> Self {
         Self {
             store,
             queries,
             segment,
-            cache: Arc::new(Cache::new(cache_size)),
+            cache,
         }
     }
 
@@ -191,7 +191,7 @@ impl CassandraMessageDeferStore {
         key: &Key,
     ) -> Result<(uuid::Uuid, Option<(Offset, u32)>), CassandraDeferStoreError> {
         let segment_id = self.segment_id().await?;
-        if let Some(cached) = self.cache.get(key.as_ref()) {
+        if let Some(cached) = self.cache.get(key) {
             return Ok((segment_id, cached));
         }
         let db_val = self.read_next_static(&segment_id, key).await?;
@@ -222,7 +222,7 @@ impl CassandraMessageDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        self.cache.insert(Arc::clone(key), Some((new_next, 0)));
+        self.cache.insert(key, Some((new_next, 0)));
 
         Ok(())
     }
@@ -255,7 +255,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         key: &Key,
     ) -> Result<Option<(Offset, u32)>, Self::Error> {
         // Cache hit
-        if let Some(cached) = self.cache.get(key.as_ref()) {
+        if let Some(cached) = self.cache.get(key) {
             return Ok(cached);
         }
 
@@ -263,7 +263,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         // FIFO tombstone graveyard at low `offset`.
         let segment_id = self.segment_id().await?;
         let result = self.read_next_static(&segment_id, key).await?;
-        self.cache.insert(Arc::clone(key), result);
+        self.cache.insert(key, result);
         Ok(result)
     }
 
@@ -305,7 +305,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
 
-                self.cache.insert(Arc::clone(key), Some((next_offset, 0)));
+                self.cache.insert(key, Some((next_offset, 0)));
                 Ok(MessageRetryCompletionResult::MoreMessages)
             } else {
                 self.delete_key(key).await?;
@@ -328,7 +328,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                 .await
                 .map_err(CassandraStoreError::from)?;
 
-            self.cache.insert(Arc::clone(key), Some((cur_next, 0)));
+            self.cache.insert(key, Some((cur_next, 0)));
             Ok(MessageRetryCompletionResult::MoreMessages)
         }
     }
@@ -367,7 +367,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
 
-                self.cache.insert(Arc::clone(key), Some((offset, cur_rc)));
+                self.cache.insert(key, Some((offset, cur_rc)));
             }
             Some(_) => {
                 // Monotonic append: cur_next remains the minimum, just INSERT
@@ -413,8 +413,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                         .map_err(CassandraStoreError::from)?;
 
                     let cur_rc = cached.map_or(0, |(_, rc)| rc);
-                    self.cache
-                        .insert(Arc::clone(key), Some((next_offset, cur_rc)));
+                    self.cache.insert(key, Some((next_offset, cur_rc)));
                 }
                 None => {
                     self.delete_key(key).await?;
@@ -457,8 +456,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        self.cache
-            .insert(Arc::clone(key), Some((cur_next, retry_count)));
+        self.cache.insert(key, Some((cur_next, retry_count)));
 
         Ok(())
     }
@@ -472,7 +470,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        self.cache.insert(Arc::clone(key), None);
+        self.cache.insert(key, None);
 
         Ok(())
     }
@@ -569,38 +567,41 @@ impl CassandraMessageDeferStore {
                 .await?;
         }
 
-        let _ = self.cache.remove(key.as_ref());
+        self.cache.remove(key);
         Ok(())
     }
 }
 
 /// Factory for partition-scoped Cassandra message defer stores.
 ///
-/// Each call to [`create_store`](MessageDeferStoreProvider::create_store)
-/// produces a [`CassandraMessageDeferStore`] with its **own independent cache**
-/// scoped to that partition's lifetime. The Cassandra session and prepared
-/// statements are shared across partitions (cheap, read-only), but the
-/// write-through cache is **never** shared across partitions — sharing would
-/// cause data corruption (stale offsets for wrong partitions).
+/// Every store of one provider shares the Cassandra session, the prepared
+/// statements, and one write-through cache. Each call to
+/// [`create_store`](MessageDeferStoreProvider::create_store) gives the new
+/// store its own view of the cache, so no store reads the entries of another
+/// partition or of an earlier assignment.
 #[derive(Clone, Debug)]
 pub struct CassandraMessageDeferStoreProvider {
     store: CassandraStore,
     queries: Arc<Queries>,
     segment_store: CassandraSegmentStore,
+    cache: SharedCache<Option<(Offset, u32)>>,
 }
 
 impl CassandraMessageDeferStoreProvider {
-    /// Creates a provider with shared Cassandra resources.
+    /// Creates a provider with shared Cassandra resources and a shared cache
+    /// of at most `cache_size` entries.
     #[must_use]
     pub fn new(
         store: CassandraStore,
         queries: Arc<Queries>,
         segment_store: CassandraSegmentStore,
+        cache_size: usize,
     ) -> Self {
         Self {
             store,
             queries,
             segment_store,
+            cache: SharedCache::new(cache_size),
         }
     }
 }
@@ -613,10 +614,7 @@ impl MessageDeferStoreProvider for CassandraMessageDeferStoreProvider {
         topic: Topic,
         partition: Partition,
         consumer_group: &str,
-        cache_size: usize,
     ) -> Self::Store {
-        // Each call creates a new store with its own fresh cache.
-        // The cache must never outlive or be shared across partition assignments.
         let segment = LazySegment::new(
             self.segment_store.clone(),
             topic,
@@ -627,7 +625,7 @@ impl MessageDeferStoreProvider for CassandraMessageDeferStoreProvider {
             self.store.clone(),
             self.queries.clone(),
             segment,
-            cache_size,
+            self.cache.assignment(),
         )
     }
 }

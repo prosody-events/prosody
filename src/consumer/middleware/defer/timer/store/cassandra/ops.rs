@@ -14,7 +14,6 @@ use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
 use futures::TryStreamExt;
 use std::future::Future;
-use std::sync::Arc;
 use tracing::{debug, instrument};
 
 impl TimerDeferStore for CassandraTimerDeferStore {
@@ -40,7 +39,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     ) -> Result<Option<(Trigger, u32)>, Self::Error> {
         // Cache hit — a fresh span is created from the cached Context and
         // attributed as cached
-        if let Some(cached) = self.cache.get(key.as_ref()) {
+        if let Some(cached) = self.cache.get(key) {
             return Ok(cached.map(|entry| {
                 let trigger = self.reconstruct_trigger(key, &entry, true);
                 (trigger, entry.retry_count)
@@ -51,7 +50,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         // the FIFO tombstone graveyard at low `original_time`.
         let segment_id = self.segment_id().await?;
         let entry_opt = self.read_next_static(&segment_id, key).await?;
-        self.cache.insert(Arc::clone(key), entry_opt.clone());
+        self.cache.insert(key, entry_opt.clone());
 
         Ok(entry_opt.map(|entry| {
             let trigger = self.reconstruct_trigger(key, &entry, false);
@@ -129,7 +128,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
 
                 let entry = self.udt_to_cache_entry(&next_udt);
                 let next_time = entry.time;
-                self.cache.insert(Arc::clone(key), Some(entry));
+                self.cache.insert(key, Some(entry));
 
                 debug!(key = %key, time = %time, next_time = %next_time, "A deferred timer finished, so Prosody moves to the next deferred timer of the key");
                 Ok(TimerRetryCompletionResult::MoreTimers)
@@ -164,7 +163,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 retry_count: 0,
                 ..entry
             };
-            self.cache.insert(Arc::clone(key), Some(entry));
+            self.cache.insert(key, Some(entry));
             Ok(TimerRetryCompletionResult::MoreTimers)
         }
     }
@@ -216,7 +215,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                     retry_count: entry.retry_count,
                     ..self.udt_to_cache_entry(&new_udt)
                 };
-                self.cache.insert(Arc::clone(&trigger.key), Some(entry));
+                self.cache.insert(&trigger.key, Some(entry));
             }
             Some(_) => {
                 // Monotonic append: current next_timer remains the minimum,
@@ -281,7 +280,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                         retry_count: cached.as_ref().map_or(0, |e| e.retry_count),
                         ..self.udt_to_cache_entry(&next_udt)
                     };
-                    self.cache.insert(Arc::clone(key), Some(entry));
+                    self.cache.insert(key, Some(entry));
                 }
                 None => {
                     self.delete_key(key).await?;
@@ -327,7 +326,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             .map_err(CassandraStoreError::from)?;
 
         self.cache.insert(
-            Arc::clone(key),
+            key,
             Some(CachedTimerEntry {
                 retry_count,
                 ..entry
@@ -347,7 +346,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        self.cache.insert(Arc::clone(key), None);
+        self.cache.insert(key, None);
 
         debug!(key = %key, "Prosody deleted the deferred timers of the key");
         Ok(())

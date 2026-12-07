@@ -20,6 +20,9 @@ use crate::otel::SpanRelation;
 pub(crate) struct ConsumerStorageInputs {
     pub(crate) dedup_ttl: Ttl,
     pub(crate) dedup_cache_capacity: NonZeroUsize,
+    /// Capacity of each shared defer store cache. Only pipeline mode creates
+    /// defer stores. The other modes pass zero, so their caches hold nothing.
+    pub(crate) defer_cache_size: usize,
     pub(crate) timer_spans: SpanRelation,
 }
 

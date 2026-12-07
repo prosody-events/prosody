@@ -166,7 +166,7 @@ where
         RP: ResponsePolicy<T>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, 0).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,

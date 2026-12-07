@@ -37,7 +37,7 @@ pub(super) async fn build_store() -> color_eyre::Result<CassandraMessageDeferSto
         cassandra_store,
         queries,
         segment,
-        1_024,
+        SharedCache::new(1_024).assignment(),
     ))
 }
 
