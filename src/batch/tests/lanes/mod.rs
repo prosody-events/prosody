@@ -137,7 +137,7 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
 async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     let layout = Layout {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
-        lane_limit: LaneLimit::new(TIMEOUT, STALL)?,
+        lane_limit: LaneLimit::of(TIMEOUT, STALL)?,
         places: case.places,
         mock: false,
     };

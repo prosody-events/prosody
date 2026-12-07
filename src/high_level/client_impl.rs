@@ -311,8 +311,8 @@ where
             }
         };
         let handler = make(registered);
-        let floor = layout.lane_limit.get();
-        let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), floor);
+        let limit = layout.lane_limit;
+        let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), limit);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             build_consumer::<T, B, _, _>(
                 config,

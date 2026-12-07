@@ -10,12 +10,13 @@ use thiserror::Error;
 /// values are the handler timeout, and the stall threshold less the timeout.
 /// A flight has this long beyond its linger. A lane close waits this long.
 /// The phases of an attempt of a high-level subscription get at least this
-/// long after the handler deadline.
+/// long after they start.
 ///
-/// The limit is never zero. Outside tests, only [`LaneLimit::new`] makes one,
-/// and it refuses a timeout and a stall threshold that give zero. So no later
-/// code tests the limit for zero. An attempt that uses lanes ends within the
-/// timeout plus three lane limits, which is below the stall threshold.
+/// The limit is never zero. Outside tests, only [`check`] makes one, and it
+/// refuses a timeout and a stall threshold that give zero. So no later code
+/// tests the limit for zero. When each batch step obeys its signal, an
+/// attempt that uses lanes ends within the timeout plus three lane limits.
+/// That bound is below the stall threshold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LaneLimit {
     timeout: Duration,
@@ -30,12 +31,16 @@ impl LaneLimit {
         stall: Duration::from_mins(5),
     };
 
-    /// The lane limit of `timeout` and `stall`.
-    ///
-    /// # Errors
-    ///
-    /// [`StartupRule::LaneLimit`] when the limit is zero.
-    pub(crate) fn new(timeout: Duration, stall: Duration) -> Result<Self, StartupRule> {
+    /// The lane limit of `timeout` and `stall`, for a test without a
+    /// configuration.
+    #[cfg(test)]
+    pub(crate) fn of(timeout: Duration, stall: Duration) -> Result<Self, StartupRule> {
+        Self::new(timeout, stall)
+    }
+
+    /// The lane limit of `timeout` and `stall`, or the rule that a zero limit
+    /// breaks.
+    fn new(timeout: Duration, stall: Duration) -> Result<Self, StartupRule> {
         let limit = Self { timeout, stall };
         if limit.get().is_zero() {
             return Err(StartupRule::LaneLimit { timeout, stall });
@@ -72,7 +77,7 @@ pub(crate) fn check(
     common: &CommonConfiguration,
 ) -> Result<LaneLimit, StartupError> {
     let stall = consumer.stall_threshold;
-    Ok(LaneLimit::new(common.timeout.effective(stall), stall)?)
+    LaneLimit::new(common.timeout.effective(stall), stall).map_err(StartupError)
 }
 
 /// A configuration that breaks a rule that the consumer checks before it
@@ -80,7 +85,7 @@ pub(crate) fn check(
 /// fix. Only the startup check makes one.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error(transparent)]
-pub struct StartupError(#[from] StartupRule);
+pub struct StartupError(StartupRule);
 
 /// A startup rule that a configuration breaks.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

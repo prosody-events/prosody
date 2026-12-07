@@ -63,7 +63,7 @@ async fn floor(case: Case) -> Result<()> {
     let log = Log::default();
     let layout = Layout {
         rows: 1,
-        lane_limit: LaneLimit::new(TIMEOUT, STALL)?,
+        lane_limit: LaneLimit::of(TIMEOUT, STALL)?,
         places: PLACES,
         mock: false,
     };

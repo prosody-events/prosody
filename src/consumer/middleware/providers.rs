@@ -37,6 +37,7 @@ use crate::batch::{
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::startup::LaneLimit;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
@@ -80,22 +81,28 @@ type Error<H, T> = AttemptError<
 impl<H> LeafHandler<H> {
     /// Wraps the user's leaf handler without batches or a producer. The only
     /// production caller is
-    /// [`into_provider`](super::HandlerMiddleware::into_provider).
+    /// [`into_provider`](super::HandlerMiddleware::into_provider). No phase
+    /// of this leaf takes the signal, so its floor is zero.
     pub(crate) fn new(handler: H) -> Self {
-        Self::with_tables(handler, (), (), Duration::ZERO)
+        Self {
+            handler,
+            tables: (),
+            outbox: (),
+            floor: Duration::ZERO,
+        }
     }
 }
 
 impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
-    /// subscription and the outbox of its sends. `floor` is the lane limit,
-    /// the phase floor of an attempt that joins no lane.
-    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, floor: Duration) -> Self {
+    /// subscription and the outbox of its sends. The lane limit is the phase
+    /// floor of an attempt that joins no lane.
+    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, limit: LaneLimit) -> Self {
         Self {
             handler,
             tables,
             outbox,
-            floor,
+            floor: limit.get(),
         }
     }
 }

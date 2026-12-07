@@ -290,7 +290,8 @@ fn stack(
     let calls = Arc::new(AtomicUsize::new(0));
     let make = |def, prepares| batch(Make::new(def, probe::Script { prepares, ..PLAIN }, log));
     let definitions = (make(0, false), make(1, true));
-    let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
+    let layout = Layout::alone(1);
+    let (handles, tables, _lanes) = register(definitions, layout)?;
     let leaf = Scripted {
         script: script.clone(),
         calls: calls.clone(),
@@ -300,7 +301,7 @@ fn stack(
         hooks: hooks.clone(),
     };
     retry(AfterLeaf {
-        inner: LeafHandler::with_tables(leaf, tables, (), Duration::ZERO),
+        inner: LeafHandler::with_tables(leaf, tables, (), layout.lane_limit),
         script: script.clone(),
         calls,
     })
