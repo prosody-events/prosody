@@ -194,7 +194,8 @@ where
     Ok(())
 }
 
-/// Checks that `dedup` holds exactly the ids of `ids` whose index is `kept`.
+/// Checks that `dedup` holds exactly the ids of `ids` whose index satisfies
+/// `kept`.
 async fn check_ids(
     dedup: &MemoryDeduplicationStore,
     ids: &[Uuid],

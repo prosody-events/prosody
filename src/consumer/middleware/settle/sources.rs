@@ -34,8 +34,7 @@ pub(crate) enum Order {
 ///
 /// [`One`] holds a single event, and [`Many`] holds a run that ended. Each
 /// dispatch strategy builds only the shapes that it dispatches, so settle
-/// holds no run code for the singles strategy. Only this module implements
-/// the trait.
+/// holds no run code for the singles strategy.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The offset guards, in offset order.
     type Guards: IntoIterator<Item: Uncommitted + Send, IntoIter: Send> + Send;
@@ -47,9 +46,8 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result that classifies the sources. `None` is a final success.
     fn result(&self) -> Option<Result<&O, &E>>;
 
-    /// Records the session's dedup id, and then the dedup id of each later
-    /// source, in `order`. Each record repeats every failure until it lands.
-    /// Returns `false` when shutdown stops a record.
+    /// Records the session's dedup id and the dedup id of each later source,
+    /// in `order`. Returns `false` when shutdown stops a record.
     fn record<L: StateLifecycle + MarkerIdentity>(
         &self,
         lifecycle: &L,
@@ -75,7 +73,9 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 ///
 /// A source commits only with the output of its own call. [`Many::pair`] is
 /// the only constructor, and it cuts the run after its calls, so the guards
-/// never outnumber the outputs.
+/// never outnumber the outputs. The stack holds only clones of the messages,
+/// so [`Ran`](crate::consumer::middleware::run::Ran) cannot hold the guards,
+/// and `pair` pairs them by count.
 pub(crate) struct Many<G, O> {
     guards: Vec<G>,
     first: O,

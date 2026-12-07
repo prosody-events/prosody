@@ -82,7 +82,8 @@ pub(super) struct Leaf {
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
     /// The count of calls before each abort hook of an `Ok` result, and the
-    /// result. The hooks of one discarded run share the count.
+    /// message index that the call returned. The hooks of one discarded run
+    /// share the count.
     pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
     /// The messages whose mid-handler commit returned `Ok`.
     pub(super) committed: Arc<Mutex<Vec<usize>>>,

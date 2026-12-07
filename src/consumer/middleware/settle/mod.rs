@@ -3,12 +3,13 @@
 //! The leaf stages keyed state at the end of each successful attempt, inside
 //! retry, concurrently with the first phase of the attempt's batch objects.
 //! The boundary closes the session gate after the middleware stack returns.
-//! Then it takes that stage result. A successful final result promotes the
-//! stage, records the dedup ids, and commits the sources. Every other
-//! non-terminal result restores the stage before the sources commit. A
-//! terminal result abandons the sources and leaves the stage to admission.
-//! The blanket `EventHandler` implementation, `RetryHandler`, and the
-//! dispatch of a run use this same boundary.
+//! Then it takes that stage result.
+//!
+//! A successful final result promotes the stage, records the dedup ids, and
+//! commits the sources. Every other non-terminal result restores the stage
+//! before the sources commit. A terminal result abandons the sources and
+//! leaves the stage to admission. The blanket `EventHandler` implementation,
+//! `RetryHandler`, and the dispatch of a run use this same boundary.
 //!
 //! One `settle` resolves a single event or a run that ended, through the
 //! shapes in [`sources`]. A rejected stage records no dedup id. The sources
@@ -172,13 +173,15 @@ enum Record {
 /// A final success promotes the attempt's stage, records the dedup ids, and
 /// commits the sources. A rejected stage restores, and the sources commit
 /// with no record. A run of two or more calls splits instead, so the
-/// rejection reaches only the message that causes it. Every other result
-/// restores the stage first. A permanent failure then records dedup
-/// best-effort. A bypassed or transient result commits the source without
-/// dedup. A terminal result abandons the sources before classification. A
-/// final success without a stage, or with an abandoned stage, breaks an
-/// invariant: the leaf stages every successful attempt and fails one whose
-/// stage shutdown stopped. Settle logs it and abandons the sources.
+/// rejection reaches only the message that causes it.
+///
+/// Every other result restores the stage first. A permanent failure then
+/// records dedup best-effort. A bypassed or transient result commits the
+/// source without dedup. A terminal result abandons the sources before
+/// classification. A final success without a stage, or with an abandoned
+/// stage, breaks an invariant: the leaf stages every successful attempt and
+/// fails one whose stage shutdown stopped. Settle logs it and abandons the
+/// sources.
 pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled<S::Split>
 where
     T: SettlementHandler,
@@ -200,7 +203,7 @@ where
     // abandons also when a wrapper classifies it `Bypassed`.
     if category == Some(ErrorCategory::Terminal) {
         let (guards, results) = sources.into_parts();
-        abandon(handler, context, guards, results.rev()).await;
+        abandon(handler, context, guards, results).await;
         return Settled::Abandoned;
     }
 
@@ -244,7 +247,7 @@ where
                     Ok((split, results)) => {
                         lifecycle.discard_dirty();
                         drop(permit);
-                        fire_apply_hooks(handler, &context, false, results.rev()).await;
+                        fire_apply_hooks(handler, &context, false, results).await;
                         return Settled::Split(split);
                     }
                     Err(whole) => {
@@ -283,7 +286,7 @@ where
     let (guards, results) = sources.into_parts();
     if !recorded {
         // Admission completes any residue after source redelivery.
-        abandon_closed(handler, context, guards, results.rev(), &lifecycle, permit).await;
+        abandon_closed(handler, context, guards, results, &lifecycle, permit).await;
         return Settled::Abandoned;
     }
 
@@ -318,17 +321,16 @@ where
             .await
             .is_none()
         {
-            let results = results.into_iter().rev();
             abandon_closed(handler, context, guards, results, &lifecycle, permit).await;
             return Settled::Abandoned;
         }
         lifecycle.discard_dirty();
     }
-    fire_apply_hooks(handler, &context, false, results.into_iter().rev()).await;
+    fire_apply_hooks(handler, &context, false, results).await;
     Settled::Split((cause, guards))
 }
 
-/// Abandons each source, and calls `after_abort` for each result in order.
+/// Abandons each source, and calls `after_abort` for each result.
 /// A run has a source for each message and a result for each call.
 ///
 /// The closed gate protects the dirty overlay discard. Admission resolves
@@ -338,7 +340,7 @@ pub(crate) async fn abandon<T, C, G>(
     handler: &T,
     context: C,
     guards: impl IntoIterator<Item = G>,
-    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
@@ -359,13 +361,13 @@ pub(crate) async fn abandon<T, C, G>(
 
 /// Abandons each source under the held closed gate. Leaves the attempt's
 /// stage result to admission, discards the dirty overlay, then releases the
-/// gate and calls `after_abort` for each result in order. The permit proves
-/// that the caller holds a session gate, which is not reentrant.
+/// gate and calls `after_abort` for each result. The permit proves that the
+/// caller holds a session gate, which is not reentrant.
 async fn abandon_closed<'a, T, C, G>(
     handler: &T,
     context: C,
     guards: impl IntoIterator<Item = G>,
-    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
     lifecycle: &'a C::State,
     permit: OpPermit<'a>,
 ) where
@@ -403,27 +405,32 @@ fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, StateAcces
     context.state(Registered::new(LifecycleAccess))
 }
 
-/// Calls the apply hook of each result in order. This is the only site that
-/// fires an apply hook. Each hook gets the context re-pinned to the current
-/// epoch, through a [`RepinProof`]. Inner retry resets advance the
-/// shared epoch, so the final context can hold an old pin, and each hook read
-/// would fail `Terminated`. The re-pin writes no epoch, because the closed
-/// gate lets no further attempt begin. A leaked clone keeps its old pin.
+/// Calls the apply hook of each result. `results` are in offset order.
+/// Commit hooks fire in offset order, and abort hooks fire newest first. This
+/// is the only site that fires an apply hook.
+///
+/// Each hook gets the context re-pinned to the current epoch, through a
+/// [`RepinProof`]. Inner retry resets advance the shared epoch, so the final
+/// context can hold an old pin, and each hook read would fail `Terminated`.
+/// The re-pin writes no epoch, because the closed gate lets no further
+/// attempt begin. A leaked clone keeps its old pin.
 async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,
     commit: bool,
-    results: impl IntoIterator<Item = Result<T::Output, T::Error>>,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
-    for result in results {
-        let stamped = context.redispatch(RepinProof(()));
-        if commit {
-            handler.after_commit(stamped, result).await;
-        } else {
-            handler.after_abort(stamped, result).await;
+    let stamped = || context.redispatch(RepinProof(()));
+    if commit {
+        for result in results {
+            handler.after_commit(stamped(), result).await;
+        }
+    } else {
+        for result in results.into_iter().rev() {
+            handler.after_abort(stamped(), result).await;
         }
     }
 }

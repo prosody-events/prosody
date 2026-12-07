@@ -186,7 +186,6 @@ where
                         (settled, 0, None)
                     }
                     Ran::Abandoned(results) => {
-                        let results = results.into_iter().rev();
                         abandon(handler, context, run.into_messages(), results).await;
                         (Settled::Abandoned, 0, None)
                     }
@@ -202,7 +201,7 @@ where
         (Settled::Split(..), _) => (0, "split"),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };
-    for message in &calls.messages()[..settled] {
+    for message in calls.messages().iter().take(settled) {
         message.release();
     }
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
