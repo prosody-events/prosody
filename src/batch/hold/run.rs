@@ -20,8 +20,9 @@ use std::time::Duration;
 /// budget: the time of the calls so far, and one more call as long as the
 /// longest.
 ///
-/// The run state lives on the hold gate, because every handle reaches that
-/// gate. A typed run session would add a second session type to every handle.
+/// The run state lives on the hold gate, because every handle and the timeout
+/// layer reach that gate. A typed run session would add a second session type
+/// to every handle, and a budget argument would pass through every run layer.
 #[derive(Default)]
 pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.

@@ -199,7 +199,8 @@ where
 }
 
 /// Each call of a run reports its handler events. The end reports its own
-/// handler events, and then the outcome of each message of the run.
+/// handler events, and then the outcome of each message of the run. A run
+/// never joins a lane, so it reports no lane time.
 impl<T> RunCall for TelemetryHandler<T>
 where
     T: RunCall,
@@ -213,7 +214,6 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = message.key().clone();
-        let lane = lane_time(&context);
         let demand_type = DemandType::Normal;
         self.sender.handler_invoked(key.clone(), demand_type);
         self.sender.message_dispatched(
@@ -223,7 +223,7 @@ where
             self.source.clone(),
         );
         let result = self.handler.call(context, message).await;
-        self.handler_ended(key, demand_type, lane(), &result);
+        self.handler_ended(key, demand_type, Duration::ZERO, &result);
         result
     }
 
@@ -239,7 +239,6 @@ where
     {
         let demand_type = DemandType::Normal;
         let key = run.key().clone();
-        let lane = lane_time(&context);
         self.sender.handler_invoked(key.clone(), demand_type);
         let result = self.handler.end(context, run, ran, first).await;
         for message in &run.messages()[..ran] {
@@ -250,7 +249,7 @@ where
                 &result,
             );
         }
-        self.handler_ended(key, demand_type, lane(), &result);
+        self.handler_ended(key, demand_type, Duration::ZERO, &result);
         result
     }
 

@@ -32,7 +32,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::{budget, lane_time, with_gate};
+use crate::batch::{budget, with_gate};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -264,6 +264,7 @@ where
 
 /// The handler timeout is the budget of a whole run. See
 /// [`RunGate::admits_call`](crate::batch::RunGate::admits_call) for the rule.
+/// A run never joins a lane, so all the time of a call counts.
 impl<T> RunCall for TimeoutHandler<T>
 where
     T: RunCall,
@@ -278,13 +279,10 @@ where
     {
         let allowance =
             with_gate(&context, |gate| gate.call_allowance(self.timeout)).unwrap_or(self.timeout);
-        let lane = lane_time(&context);
         let start = Instant::now();
         let call = self.handler.call(context.clone(), message);
         let result = run_with_timeout(allowance, context.clone(), call, "message").await;
-        with_gate(&context, |gate| {
-            gate.record_call(start.elapsed().saturating_sub(lane()));
-        });
+        with_gate(&context, |gate| gate.record_call(start.elapsed()));
         result
     }
 
