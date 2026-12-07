@@ -18,11 +18,11 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::SettlementHandler;
-use super::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use super::deduplication::{DedupIdentity, Outputs, dedup_uuid_for_message};
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
-use crate::consumer::partition::{Run, ShutdownPhase};
+use crate::consumer::partition::{Rest, Run, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::RunList;
 use crate::{EventIdentity, Key};
@@ -44,6 +44,14 @@ pub(crate) struct RunIds {
     list: RunList,
 }
 
+/// The offset guards of a run, with the dedup ids of their messages. Only
+/// [`RunMessages::new`] makes it, from the same run, so each guard keeps the
+/// id of its own message.
+pub(crate) struct RunSources<G> {
+    run: Run<G>,
+    ids: RunIds,
+}
+
 /// How the calls of one run ended in the stack.
 ///
 /// Each variant holds one result for each call that ran, in offset order.
@@ -52,13 +60,12 @@ pub(crate) enum Ran<O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. `first` is the output of the end, which
     /// carries the run's flushed objects. `rest` holds the outputs of calls 2
-    /// onward, at most one for each message after the head. A cut leaves the
-    /// messages after the calls for a new attempt.
+    /// onward. A cut leaves the messages after the calls for a new attempt.
     /// The dispatch pairs each output with its source through
     /// [`Many::pair`](super::Many::pair).
     Ended {
         first: O,
-        rest: Vec<O>,
+        rest: Outputs<O>,
         cut: Option<Cut>,
     },
     /// Every message of the run processes again, alone.
@@ -159,12 +166,13 @@ pub(crate) trait RunCall: SettlementHandler {
 }
 
 impl<P: EventIdentity> RunMessages<P> {
-    /// The messages of `run`, with the ids that `identity` derives.
+    /// The messages of `run`, with the ids that `identity` derives, and the
+    /// sources of `run` bound to the same ids.
     pub(crate) fn new(
-        run: &Run<UncommittedMessage<P>>,
+        run: Run<UncommittedMessage<P>>,
         identity: DedupIdentity<'_>,
         shutdown: watch::Receiver<ShutdownPhase>,
-    ) -> Self {
+    ) -> (Self, RunSources<UncommittedMessage<P>>) {
         let messages: Vec<_> = run
             .messages()
             .iter()
@@ -175,11 +183,16 @@ impl<P: EventIdentity> RunMessages<P> {
             head: id(&messages[0]),
             list: RunList::new(messages[1..].iter().map(id)),
         };
-        Self {
+        let sources = RunSources {
+            run,
+            ids: ids.clone(),
+        };
+        let messages = Self {
             messages,
             ids,
             shutdown,
-        }
+        };
+        (messages, sources)
     }
 }
 
@@ -227,6 +240,20 @@ impl RunIds {
     }
 }
 
+impl<G> RunSources<G> {
+    /// The guards, in offset order.
+    pub(crate) fn into_messages(self) -> Vec<G> {
+        self.run.into_messages()
+    }
+
+    /// Splits the sources after the first `calls`: their guards, the ids of
+    /// messages 2 to `calls`, and the rest of the run, if any.
+    pub(crate) fn cut(self, calls: usize) -> (Vec<G>, RunList, Option<Rest<G>>) {
+        let (guards, after) = self.run.cut(calls);
+        (guards, self.ids.list(calls), after)
+    }
+}
+
 impl<O, E> Ran<O, E> {
     /// A run that splits before any call ran.
     pub(crate) fn split(cause: SplitCause) -> Self {
@@ -244,7 +271,7 @@ impl<O, E> Ran<O, E> {
         match self {
             Self::Ended { first, rest, cut } => Ran::Ended {
                 first: ok(first),
-                rest: rest.into_iter().map(&ok).collect(),
+                rest: rest.map(&ok),
                 cut,
             },
             Self::Split(cause, results) => Ran::Split(cause, calls(results)),

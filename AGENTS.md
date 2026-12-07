@@ -507,6 +507,7 @@ A permanent stage rejection restores the touched collections before the source c
 Promote repeats every failure until it succeeds or shutdown stops it.
 A promote that finishes returns a `Promoted` value, and a clean stage result carries one. Settle makes the required dedup record of a success only with that value.
 A restore that finishes returns a `Restored` value. Settle makes each other record only with that value.
+The required records give a `Recorded` value, and so does a restore. The sources commit only through `Sources::commit`, which takes that value.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 
@@ -517,7 +518,8 @@ The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in
 A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
-`Many::pair` cuts the run after its calls, so each source commits only with the output of its own call.
+`RunMessages::new` gives the run's guards bound to their dedup ids, and only the fold makes the outputs of the calls.
+`Many::pair` takes both and cuts the run after its calls, so each source commits only with the output of its own call.
 A failed call, a permanent stage rejection in a run of two or more, and a refused mid-handler `commit()` split the run, and each message then processes again, alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.

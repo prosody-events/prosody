@@ -86,16 +86,19 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// Each key's count and timers, the dedup records, the committed offsets,
 /// and the apply hooks equal the model of messages processed alone. The
 /// commit hooks of each key fire in offset order, and the abort hooks of a
-/// discarded run fire newest first. Every call reads the count
-/// that the key's earlier messages settled, so each call of a run reads the
-/// writes of the calls before it. The first call of each message also reads
-/// the timers of the key's earlier messages. A later call can see the timers
-/// of a run that split, because the work of a failed attempt can land. Stage
-/// rejections inside runs, failed calls, and refused commits and rollbacks
-/// split a run, and the split loses no message's writes. A call ignores a
-/// refused commit, and its message still commits alone. The store can fail
-/// the first promotes of the count collection with any error category, and
-/// each promote repeats until it lands.
+/// discarded run fire newest first.
+///
+/// Every call reads the count that the key's earlier messages settled, so
+/// each call of a run reads the writes of the calls before it. The first call
+/// of each message also reads the timers of the key's earlier messages. A
+/// later call can see the timers of a run that split, because the work of a
+/// failed attempt can land.
+///
+/// Stage rejections inside runs, failed calls, and refused commits and
+/// rollbacks split a run, and the split loses no message's writes. A call
+/// ignores a refused commit, and its message still commits alone. The store
+/// can fail the first promotes of the count collection with any error
+/// category, and each promote repeats until it lands.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
@@ -371,7 +374,7 @@ pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
     let ([queue, ..], _ids) = events(&script, &tracker(count)).await?;
     let run = one_run(queue, count)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
-    Ok(RunMessages::new(&run, IDENTITY, shutdown))
+    Ok(RunMessages::new(run, IDENTITY, shutdown).0)
 }
 
 /// Processes one key's queue as a key manager does. The head arrives as

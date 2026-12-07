@@ -5,8 +5,8 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::One;
 use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
 
 async fn process_record<T, C, Q, F, Fut>(
@@ -57,7 +57,7 @@ async fn finish<T, C, G>(
         Resolution::Abort(error) => {
             // Abort, from a terminal error or shutdown: abandon leaves any
             // stage result to admission.
-            abandon(handler, final_ctx, [uncommitted], [Err(error)]).await;
+            abandon(handler, final_ctx, abort([uncommitted], [Err(error)])).await;
         }
     }
 }

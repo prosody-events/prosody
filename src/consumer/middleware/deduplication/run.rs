@@ -41,6 +41,11 @@ use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 
+/// The outputs of a run's calls after the first, in offset order. Only the
+/// fold makes it, with at most one output for each message after the head,
+/// so each output has its own source.
+pub(crate) struct Outputs<O>(Vec<O>);
+
 /// Empties the run's slots if the run's future drops before its end.
 struct Clear<'a, T: RunCall, C: EventContext> {
     handler: &'a T,
@@ -124,7 +129,12 @@ where
 
         let ran = rest.len() + 1;
         match self.inner.end(call_context.clone(), run, ran, first).await {
-            Ok(first) => Ran::Ended { first, rest, cut }.map(Some, DeduplicationError::Inner),
+            Ok(first) => Ran::Ended {
+                first,
+                rest: Outputs(rest),
+                cut,
+            }
+            .map(Some, DeduplicationError::Inner),
             ended @ Err(_) => {
                 let stop = if abandons(&ended) {
                     Stop::Abandon
@@ -140,6 +150,24 @@ where
     /// No retry layer sits below the filter on the run path.
     fn abort_alert(&self) -> Option<&RetryAlert> {
         None
+    }
+}
+
+impl<O> Outputs<O> {
+    /// The count of outputs.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Maps each output into an outer layer's shape. The count stays.
+    pub(crate) fn map<O2>(self, f: impl FnMut(O) -> O2) -> Outputs<O2> {
+        Outputs(self.0.into_iter().map(f).collect())
+    }
+}
+
+impl<O> From<Outputs<O>> for Vec<O> {
+    fn from(outputs: Outputs<O>) -> Self {
+        outputs.0
     }
 }
 

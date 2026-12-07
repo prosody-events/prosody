@@ -26,7 +26,7 @@ use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
     Ran, RunHandler, RunIds, RunMessages, SplitCause, abandons,
 };
-use crate::consumer::middleware::{Many, Settled, abandon, settle, split};
+use crate::consumer::middleware::{Many, Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
@@ -135,19 +135,19 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let calls = RunMessages::new(&run, identity, services.shutdown_rx.clone());
+    let (calls, sources) = RunMessages::new(run, identity, services.shutdown_rx.clone());
     let key = calls.key();
     if repeats(calls.ids()) {
         debug!(%key, "Prosody processes each message of a run alone, because two messages of \
                the run have the same ID");
-        return Some(Next::Replay(run.into_messages()));
+        return Some(Next::Replay(sources.into_messages()));
     }
     let admission = services
         .state_manager
         .admit(key.clone(), services.timer_manager, services.shutdown_rx)
         .await;
     if admission == Admission::Abandoned {
-        for message in run.into_messages() {
+        for message in sources.into_messages() {
             message.abort().await;
         }
         return None;
@@ -176,17 +176,18 @@ where
                     // messages after the calls start a new attempt.
                     Ran::Ended { first, rest, cut } => {
                         let ended = rest.len() + 1;
-                        let (sources, after) = Many::pair(run, calls.ids(), first, rest);
+                        let (sources, after) = Many::pair(sources, first, rest);
                         let settled = settle(handler, context, sources).await;
                         (settled, ended, after.map(|after| (cut, after)))
                     }
                     Ran::Split(cause, results) => {
-                        let messages = run.into_messages();
+                        let messages = sources.into_messages();
                         let settled = split(handler, context, cause, messages, results).await;
                         (settled, 0, None)
                     }
                     Ran::Abandoned(results) => {
-                        abandon(handler, context, run.into_messages(), results).await;
+                        let aborted = abort(sources.into_messages(), results);
+                        abandon(handler, context, aborted).await;
                         (Settled::Abandoned, 0, None)
                     }
                 }
