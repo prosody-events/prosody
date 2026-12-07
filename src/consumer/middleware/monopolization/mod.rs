@@ -30,7 +30,7 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 use crate::{Key, Partition, Topic, TopicPartitionKey};
 
 mod event_loop;
@@ -66,7 +66,8 @@ pub struct MonopolizationConfiguration {
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub monopolization_threshold: f64,
 
-    /// Rolling window duration for monopolization detection.
+    /// Rolling window duration for monopolization detection. The value must
+    /// be above zero.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_WINDOW`
     /// Default: 5 minutes
@@ -75,6 +76,10 @@ pub struct MonopolizationConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_MONOPOLIZATION_WINDOW above zero"
+    ))]
     pub window_duration: Duration,
 
     /// LRU cache size for tracking key execution intervals.

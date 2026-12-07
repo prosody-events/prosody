@@ -8,7 +8,7 @@ use super::loader_capacity;
 use crate::consumer::ConsumerConfiguration;
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 
 /// Internal Kafka loader settings derived from consumer configuration.
 #[derive(Clone, Debug)]
@@ -123,7 +123,7 @@ pub struct KafkaLoaderConfiguration {
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
 
-    /// Timeout for Kafka seek operations.
+    /// Timeout for Kafka seek operations. The value must be above zero.
     ///
     /// Environment variable: `PROSODY_LOADER_SEEK_TIMEOUT`
     /// Default: 30 seconds
@@ -132,6 +132,10 @@ pub struct KafkaLoaderConfiguration {
                    Duration::from_secs(30))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_LOADER_SEEK_TIMEOUT above zero"
+    ))]
     pub seek_timeout: Duration,
 
     /// Number of messages to read sequentially before seeking.

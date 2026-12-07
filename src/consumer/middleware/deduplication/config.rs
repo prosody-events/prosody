@@ -21,15 +21,6 @@ pub const IDEMPOTENCE_VERSION_ENV: &str = "PROSODY_IDEMPOTENCE_VERSION";
 /// unset.
 pub const DEFAULT_IDEMPOTENCE_VERSION: &str = "1";
 
-/// Default dedup cache capacity as a non-zero value, derived from the shared
-/// [`DEFAULT_IDEMPOTENCE_CACHE_SIZE`]. Deduplication is mandatory in every
-/// mode. The cache cannot be disabled by setting the capacity to zero.
-const DEFAULT_DEDUP_CACHE_CAPACITY: NonZeroUsize =
-    match NonZeroUsize::new(DEFAULT_IDEMPOTENCE_CACHE_SIZE) {
-        Some(capacity) => capacity,
-        None => NonZeroUsize::MIN,
-    };
-
 /// Configuration for the deduplication middleware.
 #[derive(Builder, Clone, Debug, Validate)]
 pub struct DeduplicationConfiguration {
@@ -44,17 +35,16 @@ pub struct DeduplicationConfiguration {
                          DEFAULT_IDEMPOTENCE_VERSION.to_owned())?")]
     pub version: String,
 
-    /// Global shared cache capacity across all partitions. Deduplication is
-    /// mandatory in every mode, so the capacity is
-    /// `NonZeroUsize`: a zero capacity is unrepresentable rather than
-    /// validated away. Setting `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` is rejected
-    /// when the configuration is built.
+    /// Capacity of the dedup cache, in entries. One cache serves every
+    /// partition of the process. The capacity cannot be zero, so
+    /// `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` fails when the configuration is
+    /// built. The producer reads the same variable.
     ///
     /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
     /// Default: 8192
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_IDEMPOTENCE_CACHE_SIZE\", \
-                   DEFAULT_DEDUP_CACHE_CAPACITY)?"
+                   DEFAULT_IDEMPOTENCE_CACHE_SIZE)?"
     )]
     pub cache_capacity: NonZeroUsize,
 

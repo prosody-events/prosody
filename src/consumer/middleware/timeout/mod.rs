@@ -42,7 +42,7 @@ use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
 use crate::timers::Trigger;
-use crate::util::from_option_duration_env;
+use crate::util::{from_option_duration_env, validate_non_zero};
 use crate::{Partition, Topic};
 
 /// Configuration for fixed timeout policy.
@@ -54,11 +54,16 @@ pub struct TimeoutConfiguration {
     /// Default: 80% of stall threshold (typically 4 minutes when stall
     /// threshold is 5 minutes)
     ///
-    /// Set to "none" to use the default (80% of stall threshold).
+    /// Set to "none" to use the default (80% of stall threshold). A set value
+    /// must be above zero.
     #[builder(
         default = "from_option_duration_env(\"PROSODY_TIMEOUT\")?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_TIMEOUT above zero"
+    ))]
     pub timeout: Option<Duration>,
 }
 

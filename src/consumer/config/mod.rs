@@ -8,6 +8,7 @@ use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env, from_vec_env,
+    validate_non_zero,
 };
 use derive_builder::Builder;
 use std::env::var;
@@ -67,6 +68,7 @@ const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
 /// Kafka consumer. It uses the Builder pattern for flexible initialization and
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
+#[validate(schema(function = "validate_prefetch"))]
 pub struct ConsumerConfiguration {
     /// List of Kafka bootstrap servers.
     ///
@@ -184,7 +186,8 @@ pub struct ConsumerConfiguration {
     /// again.
     ///
     /// Accepts a human-readable byte size such as `1 MiB`. A bare number is
-    /// interpreted as bytes. The accepted range is 1 KiB to 1 GB.
+    /// interpreted as bytes. The accepted range is 1 KiB to 1 GB. The value
+    /// must not be above [`fetch_max_bytes`](Self::fetch_max_bytes).
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_PARTITION_PREFETCH\", \
                    DEFAULT_PARTITION_PREFETCH)?",
@@ -203,7 +206,8 @@ pub struct ConsumerConfiguration {
     /// partitions read them, so this limit also bounds the memory of each
     /// response. A response still returns one record batch that is larger.
     /// Each partition gets at most
-    /// [`partition_prefetch`](Self::partition_prefetch) of a response.
+    /// [`partition_prefetch`](Self::partition_prefetch) of a response. So
+    /// the prefetch must not be above this limit.
     ///
     /// Accepts a human-readable byte size such as `16 MiB`. A bare number is
     /// interpreted as bytes. The accepted range is 1 MB to 2 GiB less 512
@@ -264,12 +268,17 @@ pub struct ConsumerConfiguration {
     ///
     /// Determines how long to wait for in-flight tasks to complete during
     /// partition shutdown. After this threshold is reached, any remaining
-    /// tasks will be aborted.
+    /// tasks will be aborted. Each partition has its own budget. The value
+    /// must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_SHUTDOWN_TIMEOUT\", \
                    Duration::from_secs(30))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_SHUTDOWN_TIMEOUT above zero"
+    ))]
     pub shutdown_timeout: Duration,
 
     /// Interval between poll operations.
@@ -279,12 +288,16 @@ pub struct ConsumerConfiguration {
     ///
     /// Controls how often the consumer serves Kafka events, such as
     /// rebalances, and stores the offsets of finished messages. Each partition
-    /// reads its records as soon as they arrive.
+    /// reads its records as soon as they arrive. The value must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_POLL_INTERVAL\", \
                    Duration::from_millis(100))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_POLL_INTERVAL above zero"
+    ))]
     pub poll_interval: Duration,
 
     /// Interval between commit operations.
@@ -449,6 +462,19 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// requests without a pause.
 fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
+}
+
+/// Rejects a partition prefetch above the fetch response limit. A response
+/// holds at most `fetch_max_bytes`, so a larger prefetch can never fill.
+fn validate_prefetch(config: &ConsumerConfiguration) -> Result<(), ValidationError> {
+    if config.partition_prefetch.get() > config.fetch_max_bytes.get() {
+        return Err(
+            ValidationError::new("prefetch_above_fetch_max_bytes").with_message(
+                "set PROSODY_PARTITION_PREFETCH at or below PROSODY_FETCH_MAX_BYTES".into(),
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.

@@ -63,7 +63,7 @@ use derive_builder::Builder;
 use tokio::select;
 use tokio::time::sleep;
 use tracing::debug;
-use validator::{Validate, ValidationErrors};
+use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
@@ -87,8 +87,10 @@ use engine::{Layer, Resolution};
 
 /// Configuration for retry middleware.
 #[derive(Builder, Clone, Debug, Validate)]
+#[validate(schema(function = "validate_max_delay"))]
 pub struct RetryConfiguration {
-    /// Base exponential backoff delay.
+    /// Base exponential backoff delay. The retry sleep counts whole
+    /// milliseconds, so the value must be at least 1 millisecond.
     ///
     /// Environment variable: `PROSODY_RETRY_BASE`
     /// Default: 20 ms
@@ -97,6 +99,10 @@ pub struct RetryConfiguration {
                    Duration::from_millis(20))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_base",
+        message = "set PROSODY_RETRY_BASE to 1ms or more"
+    ))]
     base: Duration,
 
     /// Maximum number of retries.
@@ -112,7 +118,8 @@ pub struct RetryConfiguration {
     )]
     max_retries: u32,
 
-    /// Maximum retry delay.
+    /// Maximum retry delay. The value must not be below
+    /// [`base`](Self::base).
     ///
     /// Environment variable: `PROSODY_RETRY_MAX_DELAY`
     /// Default: 5 minutes
@@ -443,6 +450,23 @@ where
 // split.
 
 mod event;
+
+/// Rejects a base delay that truncates to zero whole milliseconds.
+fn validate_base(base: &Duration) -> Result<(), ValidationError> {
+    if base.as_millis() == 0 {
+        return Err(ValidationError::new("below_a_millisecond"));
+    }
+    Ok(())
+}
+
+/// Rejects a maximum delay below the base delay.
+fn validate_max_delay(config: &RetryConfiguration) -> Result<(), ValidationError> {
+    if config.max_delay < config.base {
+        return Err(ValidationError::new("max_delay_below_base")
+            .with_message("set PROSODY_RETRY_MAX_DELAY at or above PROSODY_RETRY_BASE".into()));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;

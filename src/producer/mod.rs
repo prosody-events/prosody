@@ -15,7 +15,6 @@ use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use std::hash::Hasher;
-use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,7 +67,7 @@ pub struct ProsodyProducer<C: Codec = JsonCodec> {
     producer: FutureProducer<LogContext>,
 
     /// Idempotence cache for deduplicating messages.
-    idempotence_cache: Option<Arc<Cache<u128, ()>>>,
+    idempotence_cache: Arc<Cache<u128, ()>>,
 
     /// OpenTelemetry context propagator.
     #[educe(Debug(ignore))]
@@ -113,8 +112,7 @@ impl<C: Codec> ProsodyProducer<C> {
 
         let send_timeout = config.send_timeout.map_or(Timeout::Never, Timeout::After);
 
-        let idempotence_cache = NonZeroUsize::new(config.idempotence_cache_size)
-            .map(|size| Arc::new(Cache::new(size.into())));
+        let idempotence_cache = Arc::new(Cache::new(config.idempotence_cache_size.get()));
 
         Ok(Self {
             send_timeout,
@@ -240,8 +238,8 @@ impl<C: Codec> ProsodyProducer<C> {
             .await?;
 
         // Update the idempotence cache if needed
-        if let (Some(cache), Some(hash)) = (&self.idempotence_cache, dedup_hash) {
-            cache.insert(hash, ());
+        if let Some(hash) = dedup_hash {
+            self.idempotence_cache.insert(hash, ());
         }
         Ok(())
     }
@@ -305,7 +303,7 @@ impl<C: Codec> ProsodyProducer<C> {
     }
 
     /// The duplicate hash of a record with `event_id` for `topic` and `key`.
-    /// It is `None` without an event id or a duplicate cache. Breaks, and
+    /// It is `None` without an event id. Breaks, and
     /// logs the skip, when the cache knows the hash.
     fn dedup(
         &self,
@@ -313,11 +311,11 @@ impl<C: Codec> ProsodyProducer<C> {
         key: &str,
         event_id: Option<&str>,
     ) -> ControlFlow<(), Option<u128>> {
-        let (Some(cache), Some(event_id)) = (&self.idempotence_cache, event_id) else {
+        let Some(event_id) = event_id else {
             return ControlFlow::Continue(None);
         };
         let hash = compute_dedup_hash(topic, key, event_id);
-        if cache.get(&hash).is_none() {
+        if self.idempotence_cache.get(&hash).is_none() {
             return ControlFlow::Continue(Some(hash));
         }
         let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);

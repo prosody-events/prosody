@@ -37,34 +37,34 @@ fn required() -> ConsumerConfigurationBuilder {
     builder
 }
 
-/// A partition prefetch is accepted exactly when librdkafka can carry it as a
-/// queue limit in whole KiB and as a partition fetch size.
+/// The fetch sizes are accepted exactly when librdkafka can carry them and
+/// the partition prefetch is not above the fetch response limit. librdkafka
+/// carries a prefetch as a queue limit in whole KiB and as a partition fetch
+/// size. A response limit must hold its default record limit, and leave room
+/// for 512 bytes of framing in a 32-bit size.
 ///
-/// Falsify: widen the `partition_prefetch` range in [`ConsumerConfiguration`].
+/// Falsify: widen the `partition_prefetch` or the `fetch_max_bytes` range in
+/// [`ConsumerConfiguration`], or drop its `validate_prefetch` rule.
 #[quickcheck]
-fn prop_partition_prefetch_accepts_only_what_librdkafka_carries(
-    exponent: u8,
-    offset: u32,
+fn prop_fetch_sizes_accept_only_what_librdkafka_carries(
+    prefetch: (u8, u32),
+    limit: (u8, u32),
+    near: Option<bool>,
 ) -> Result<bool> {
-    let prefetch = byte_count(exponent, offset);
-    let config = required().partition_prefetch(prefetch).build()?;
-    let carried = (1 << 10_u32..=1_000_000_000).contains(&prefetch.get());
-    Ok(config.validate().is_ok() == carried)
-}
-
-/// A fetch response limit is accepted exactly when librdkafka can carry it:
-/// at least its default record limit, and room for 512 bytes of framing in a
-/// 32-bit size.
-///
-/// Falsify: widen the `fetch_max_bytes` range in [`ConsumerConfiguration`].
-#[quickcheck]
-fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
-    exponent: u8,
-    offset: u32,
-) -> Result<bool> {
-    let limit = byte_count(exponent, offset);
-    let config = required().fetch_max_bytes(limit).build()?;
-    let carried = (1_000_000..=u64::from(i32::MAX.unsigned_abs()) - 512).contains(&limit.get());
+    // An exponent below 31 keeps the prefetch near its own range. `near` puts
+    // the limit at the prefetch, or one byte below it.
+    let prefetch = byte_count(prefetch.0 % 31, prefetch.1);
+    let limit = match near {
+        None => byte_count(limit.0, limit.1),
+        Some(below) => ByteSize::bytes(prefetch.get() - u64::from(below)),
+    };
+    let config = required()
+        .partition_prefetch(prefetch)
+        .fetch_max_bytes(limit)
+        .build()?;
+    let carried = (1 << 10_u32..=1_000_000_000).contains(&prefetch.get())
+        && (1_000_000..=u64::from(i32::MAX.unsigned_abs()) - 512).contains(&limit.get())
+        && prefetch.get() <= limit.get();
     Ok(config.validate().is_ok() == carried)
 }
 

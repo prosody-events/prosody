@@ -1,6 +1,6 @@
 //! Configuration for defer middleware.
 
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 use derive_builder::Builder;
 use std::time::Duration;
 use thiserror::Error;
@@ -71,7 +71,7 @@ pub struct DeferConfiguration {
     /// Time window for failure rate tracking.
     ///
     /// Failures are counted within this sliding window to determine
-    /// whether deferral remains enabled.
+    /// whether deferral remains enabled. The value must be above zero.
     ///
     /// Environment variable: `PROSODY_DEFER_FAILURE_WINDOW`
     /// Default: 5 minutes
@@ -80,6 +80,10 @@ pub struct DeferConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "set PROSODY_DEFER_FAILURE_WINDOW above zero"
+    ))]
     pub failure_window: Duration,
 
     /// Cache size for the per-partition Cassandra defer store cache.
