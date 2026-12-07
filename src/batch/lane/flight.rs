@@ -27,9 +27,9 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// The lane's answer in one seat. Only a flight writes an answer other than
-/// [`Back`]. So no other writer can tell a member that its group prepared,
-/// commits, or flushed its work.
+/// The lane's answer in one seat. Outside a flight, a writer can only reset
+/// the answer to `Waiting` or give the object back. So no other writer can
+/// tell a member that its group prepared, commits, or flushed its work.
 pub(super) struct Reply(Answer);
 
 /// A flight whose group ran no step.
@@ -159,7 +159,8 @@ impl<B> Lane<B> {
             woken.as_mut().enable();
             let (ready, left) = {
                 let seating = self.seats.lock();
-                let mut reports = (seating.flight.iter()).map(|&index| seating.seats[index].report);
+                let mut reports =
+                    (seating.flight.iter()).map(|&index| &seating.seats[index].report);
                 let ready = reports.clone().all(Report::ready);
                 (
                     ready,

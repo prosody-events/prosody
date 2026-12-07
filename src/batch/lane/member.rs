@@ -49,8 +49,8 @@ pub(crate) enum Out {
 }
 
 /// What a member reported to its lane. Its fields are private to this
-/// module, so only the member writes a report.
-#[derive(Clone, Copy, Default)]
+/// module, and it is not `Copy`. So only the member writes a report.
+#[derive(Default)]
 pub(super) struct Report {
     /// The member reported `ready`. The vote stands after the member leaves.
     ready: bool,
@@ -69,11 +69,11 @@ struct Token<B: Batch> {
 }
 
 impl Report {
-    pub(super) fn ready(self) -> bool {
+    pub(super) fn ready(&self) -> bool {
         self.ready
     }
 
-    pub(super) fn left(self) -> bool {
+    pub(super) fn left(&self) -> bool {
         self.left
     }
 }
