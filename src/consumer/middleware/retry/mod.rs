@@ -111,8 +111,10 @@ pub struct RetryConfiguration {
     /// Environment variable: `PROSODY_MAX_RETRIES`
     /// Default: 3
     ///
-    /// When composed with other retry strategies, this represents the maximum
-    /// number of retries before falling back to the next middleware.
+    /// Only low-latency mode reads this limit: its inner retry layer gives up
+    /// after this many retries and sends the message to the failure topic.
+    /// Pipeline mode retries a transient error without a limit. A handler
+    /// gives up on a message when it returns a permanent error.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_RETRIES\", 3)?",
         setter(into)

@@ -85,8 +85,10 @@ pub struct SchedulerConfiguration {
     /// than Normal tasks, Failure will get ~10x fewer executions but still
     /// achieve 30% of total execution time.
     ///
+    /// The value is a fraction from 0 to 1.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_FAILURE_WEIGHT`
-    /// Default: 0.3 (30% of execution time for failures)
+    /// Default: 0.3
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_FAILURE_WEIGHT\", 0.3)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub failure_weight: f64,

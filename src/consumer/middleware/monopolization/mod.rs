@@ -59,10 +59,11 @@ pub struct MonopolizationConfiguration {
     /// Threshold for monopolization detection.
     ///
     /// If a key's execution time exceeds this fraction of the window duration,
-    /// it is considered to be monopolizing execution.
+    /// it is considered to be monopolizing execution. The value is a fraction
+    /// from 0 to 1.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_THRESHOLD`
-    /// Default: 0.9 (90%)
+    /// Default: 0.9
     #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_THRESHOLD\", 0.9)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub monopolization_threshold: f64,
