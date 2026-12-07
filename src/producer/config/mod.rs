@@ -27,6 +27,7 @@ const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
 /// Kafka producer. It uses the Builder pattern for flexible initialization and
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct ProducerConfiguration {
     /// List of Kafka bootstrap servers.
     ///

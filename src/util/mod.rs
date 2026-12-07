@@ -216,6 +216,11 @@ pub fn from_option_duration_env_with_fallback(
     parse_duration_with_error(env_var, &value_str).map(Some)
 }
 
+/// Whether `env_var` holds a value. A blank value counts as unset.
+pub(crate) fn is_set(env_var: &str) -> bool {
+    env_value(env_var).is_some()
+}
+
 /// Rejects a zero duration. Give each use a message that names the
 /// environment variable and the fix.
 pub(crate) fn validate_non_zero(duration: &Duration) -> Result<(), ValidationError> {

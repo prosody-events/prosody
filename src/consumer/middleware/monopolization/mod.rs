@@ -44,6 +44,7 @@ type KeyIntervals = Arc<Cache<TopicPartitionKey, IntervalSet<u64>>>;
 
 /// Configuration for monopolization detection.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct MonopolizationConfiguration {
     /// Whether monopolization detection is enabled.
     ///

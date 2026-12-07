@@ -87,6 +87,7 @@ use engine::{Layer, Resolution};
 
 /// Configuration for retry middleware.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 #[validate(schema(function = "validate_max_delay"))]
 pub struct RetryConfiguration {
     /// Base exponential backoff delay. The retry sleep counts whole
