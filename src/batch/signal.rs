@@ -1,13 +1,13 @@
 //! The cancel signal of a phase step, and the clock that fires it at the end
 //! of an attempt or of a lane flight.
 
-use super::hold::budget;
 use crate::consumer::event_context::EventContext;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::Notify;
+use tokio::time::sleep;
 
 /// The cancel signal of one step. A step that gets it should stop soon. An
 /// error that a step returns after the signal fired classifies `Transient`,
@@ -48,13 +48,11 @@ impl Clock {
     /// Runs `work` to its end and fires the signal at the phase floor, or at
     /// shutdown, whichever comes first.
     ///
-    /// The phase floor is the later of the attempt's cancel and `floor` after
-    /// the start of `work`. So a handler that used its whole budget still gets
-    /// `floor` for its phases. `floor` is a [`budget`], so lane time does not
-    /// count toward it. One clock covers the stage and both phases at the end
-    /// of an attempt, so an attempt takes at most its budget plus one floor
-    /// before that signal, plus its lane time. The caller pins `work`, so the
-    /// attempt's future holds it once.
+    /// The phase floor is the later of the attempt's cancel, which marks its
+    /// deadline, and `floor` after the start of `work`. So a handler that
+    /// used its whole budget still gets `floor` for its phases. One clock
+    /// covers the stage and both phases at the end of an attempt. The caller
+    /// pins `work`, so the attempt's future holds it once.
     pub(crate) async fn watch<C, F>(
         &self,
         context: &C,
@@ -65,7 +63,7 @@ impl Clock {
         C: EventContext,
         F: Future,
     {
-        let floor = budget(context, floor);
+        let floor = sleep(floor);
         let fire = async {
             select! {
                 () = context.on_shutdown() => {}

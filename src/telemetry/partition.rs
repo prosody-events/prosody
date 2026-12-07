@@ -75,16 +75,6 @@ impl TelemetryPartitionSender {
         });
     }
 
-    /// Emits a handler succeeded event for the given key.
-    pub fn handler_succeeded(&self, key: Key, demand_type: DemandType, lane: Duration) {
-        self.handler_ended(key, demand_type, lane, KeyState::HandlerSucceeded);
-    }
-
-    /// Emits a handler failed event for the given key.
-    pub fn handler_failed(&self, key: Key, demand_type: DemandType, lane: Duration) {
-        self.handler_ended(key, demand_type, lane, KeyState::HandlerFailed);
-    }
-
     /// Emits a message dispatched event.
     pub fn message_dispatched(
         &self,
@@ -271,13 +261,19 @@ impl TelemetryPartitionSender {
         );
     }
 
-    /// Emits the end of a handler call in `state`. The event's time excludes
-    /// `lane`, the time that the handler waited on batch lanes, so the
-    /// handler's interval never counts another key's shared flush.
-    fn handler_ended(&self, key: Key, demand_type: DemandType, lane: Duration, state: KeyState) {
+    /// Emits the end of a handler call in `state`. `phases` is the time since
+    /// the call returned. The event's time leaves it out, so handler time ends
+    /// when the call returned.
+    pub(crate) fn handler_ended(
+        &self,
+        key: Key,
+        demand_type: DemandType,
+        phases: Duration,
+        state: KeyState,
+    ) {
         let now = self.clock.now();
         let _ = self.tx.send(TelemetryEvent {
-            timestamp: now.checked_sub(lane).unwrap_or(now),
+            timestamp: now.checked_sub(phases).unwrap_or(now),
             topic: self.topic,
             partition: self.partition,
             data: Arc::new(Data::Key(KeyEvent {
@@ -286,38 +282,5 @@ impl TelemetryPartitionSender {
                 state,
             })),
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::propagator::new_propagator;
-    use color_eyre::eyre::{Result, ensure};
-
-    /// A handler's completion time excludes its lane time, so its interval
-    /// from the invocation is the handler time less the lane time.
-    #[test]
-    fn completion_excludes_lane_time() -> Result<()> {
-        let (clock, mock) = Clock::mock();
-        let (tx, mut rx) = broadcast::channel(4);
-        let propagator = Arc::new(new_propagator());
-        let sender = TelemetryPartitionSender::new("topic".into(), 0, tx, clock, propagator);
-        let lane = Duration::from_millis(40);
-
-        sender.handler_invoked(Arc::from("key"), DemandType::Normal);
-        mock.increment(Duration::from_millis(100));
-        sender.handler_succeeded(Arc::from("key"), DemandType::Normal, lane);
-        sender.handler_failed(Arc::from("key"), DemandType::Normal, lane);
-
-        let invoked = rx.try_recv()?.timestamp;
-        for _ in 0..2_u8 {
-            let interval = rx.try_recv()?.timestamp.duration_since(invoked);
-            ensure!(
-                interval == Duration::from_millis(60),
-                "interval {interval:?}"
-            );
-        }
-        Ok(())
     }
 }

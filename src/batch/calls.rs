@@ -88,9 +88,8 @@ pub(crate) async fn abort<T: Tables, C: EventContext>(tables: &T, context: &C) {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return;
     };
-    let gate = session.holds().gate();
-    let (held, _lent, _owed) = Lease::new(gate, tables).close();
-    T::abort(held, gate).await;
+    let (held, _lent, _owed) = Lease::new(session.holds().gate(), tables).close();
+    T::abort(held).await;
 }
 
 /// Closes the gate of a run whose future dropped, and empties its slots.

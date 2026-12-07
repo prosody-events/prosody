@@ -146,7 +146,7 @@ impl Attempt {
             work: if eligible {
                 Duration::ZERO
             } else {
-                millis(g, 650)
+                millis(g, 750)
             },
             stage: millis(g, 300),
             vote: if clean { StageVote::Ready } else { vote(g) },

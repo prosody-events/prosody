@@ -45,16 +45,11 @@ fn trace_based_decider_is_clone_safe() {
 // FailureTracker Tests
 // ========================================================================
 
-/// Helper to emit success telemetry events
-fn emit_success(telemetry: &Telemetry) {
+/// Emits the end of a handler call in `state`.
+fn emit(telemetry: &Telemetry, state: KeyState) {
     let sender = telemetry.partition_sender(Topic::from("test"), Partition::from(0_i32));
-    sender.handler_succeeded(Arc::from("test-key"), DemandType::Normal, Duration::ZERO);
-}
-
-/// Helper to emit failure telemetry events
-fn emit_failure(telemetry: &Telemetry) {
-    let sender = telemetry.partition_sender(Topic::from("test"), Partition::from(0_i32));
-    sender.handler_failed(Arc::from("test-key"), DemandType::Normal, Duration::ZERO);
+    let key = Arc::from("test-key");
+    sender.handler_ended(key, DemandType::Normal, Duration::ZERO, state);
 }
 
 #[tokio::test]
@@ -82,9 +77,9 @@ async fn test_only_successes() {
         &HeartbeatRegistry::test(),
     );
 
-    emit_success(&telemetry);
-    emit_success(&telemetry);
-    emit_success(&telemetry);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerSucceeded);
 
     // Give actor time to process
     yield_now().await;
@@ -103,9 +98,9 @@ async fn test_only_failures() {
         &HeartbeatRegistry::test(),
     );
 
-    emit_failure(&telemetry);
-    emit_failure(&telemetry);
-    emit_failure(&telemetry);
+    emit(&telemetry, KeyState::HandlerFailed);
+    emit(&telemetry, KeyState::HandlerFailed);
+    emit(&telemetry, KeyState::HandlerFailed);
 
     // Give actor time to process
     yield_now().await;
@@ -124,9 +119,9 @@ async fn test_below_threshold() {
         &HeartbeatRegistry::test(),
     );
 
-    emit_success(&telemetry);
-    emit_success(&telemetry);
-    emit_failure(&telemetry);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerFailed);
 
     // Give actor time to process
     yield_now().await;
@@ -146,9 +141,9 @@ async fn test_above_threshold() {
         &HeartbeatRegistry::test(),
     );
 
-    emit_success(&telemetry);
-    emit_failure(&telemetry);
-    emit_failure(&telemetry);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerFailed);
+    emit(&telemetry, KeyState::HandlerFailed);
 
     // Give actor time to process
     yield_now().await;
@@ -168,8 +163,8 @@ async fn test_at_threshold() {
         &HeartbeatRegistry::test(),
     );
 
-    emit_success(&telemetry);
-    emit_failure(&telemetry);
+    emit(&telemetry, KeyState::HandlerSucceeded);
+    emit(&telemetry, KeyState::HandlerFailed);
 
     // Give actor time to process
     yield_now().await;
@@ -190,8 +185,8 @@ async fn test_window_expiration() {
     );
 
     // Record failures that will expire
-    emit_failure(&telemetry);
-    emit_failure(&telemetry);
+    emit(&telemetry, KeyState::HandlerFailed);
+    emit(&telemetry, KeyState::HandlerFailed);
 
     // Give actor time to process
     yield_now().await;
@@ -200,7 +195,7 @@ async fn test_window_expiration() {
     sleep(Duration::from_millis(150)).await;
 
     // Record new success
-    emit_success(&telemetry);
+    emit(&telemetry, KeyState::HandlerSucceeded);
 
     // Give actor time to process
     yield_now().await;
@@ -223,14 +218,14 @@ async fn test_concurrent_access() {
     let telemetry_clone = telemetry.clone();
     let handle1 = spawn(async move {
         for _ in 0_i32..10_i32 {
-            emit_success(&telemetry_clone);
+            emit(&telemetry_clone, KeyState::HandlerSucceeded);
         }
     });
 
     let telemetry_clone = telemetry.clone();
     let handle2 = spawn(async move {
         for _ in 0_i32..5_i32 {
-            emit_failure(&telemetry_clone);
+            emit(&telemetry_clone, KeyState::HandlerFailed);
         }
     });
 

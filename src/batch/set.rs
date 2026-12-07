@@ -113,9 +113,9 @@ pub(crate) mod sealed {
 pub(crate) use sealed::{Kind, Register, Single};
 
 impl Layout {
-    /// The time that a flight has beyond its linger, and the phase floor:
-    /// a quarter of the smaller of the timeout and the rest of the stall
-    /// threshold. A linger is at most this long.
+    /// The time that a flight has beyond its linger, and the phase floor of
+    /// an attempt that joins no lane: a quarter of the smaller of the timeout
+    /// and the rest of the stall threshold. A linger is at most this long.
     pub(crate) fn lane_limit(&self) -> Duration {
         self.timeout.min(self.stall.saturating_sub(self.timeout)) / 4
     }

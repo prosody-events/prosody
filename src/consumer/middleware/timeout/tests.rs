@@ -1,5 +1,5 @@
 use super::*;
-use crate::batch::in_lane;
+use crate::batch::tests::in_phases;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger, paused,
@@ -9,15 +9,18 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use crate::state::tests::support::UnavailableState;
+use crate::test_util::capture_events;
 use color_eyre::eyre::ensure;
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::time::sleep;
+use tracing::Level;
 
 #[derive(Debug, Clone)]
 struct TestError(&'static str);
@@ -44,8 +47,9 @@ struct MockHandler {
     result: Result<(), TestError>,
     /// Records whether the handler observed cancellation during execution.
     observed_cancellation: Arc<AtomicBool>,
-    /// Whether the delay is a wait on a batch lane.
-    lane: bool,
+    /// Whether the delay comes after the handler call returned, in the
+    /// phases of the attempt.
+    phases: bool,
 }
 
 impl MockHandler {
@@ -55,7 +59,7 @@ impl MockHandler {
             delay: None,
             result: Ok(()),
             observed_cancellation: Arc::default(),
-            lane: false,
+            phases: false,
         }
     }
 
@@ -75,7 +79,7 @@ impl MockHandler {
     }
 
     /// Shared dispatch body: optional delay raced against cancellation, then
-    /// the scripted result. The delay is a lane wait when `lane` is set.
+    /// the scripted result. The delay is in the phases when `phases` is set.
     async fn run<C>(&self, context: C) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
@@ -94,8 +98,8 @@ impl MockHandler {
                 }
             }
         };
-        if self.lane {
-            in_lane(&context, wait).await
+        if self.phases {
+            in_phases(&context, wait).await
         } else {
             wait.await
         }
@@ -214,18 +218,23 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// The timeout cancels a handler only when it overruns the timeout outside a
-/// lane, and the handler still returns its own result. A lane wait and a
-/// timeout past the range of the clock never cancel. The handler runs once,
-/// the event ends when the handler or the cancel ends it, and the cancel flag
-/// is clear afterwards. A delay is even and a timeout is odd, so no case ties.
+/// The timeout cancels a handler only when it overruns the timeout, and the
+/// handler still returns its own result. The cancel is a handler timeout,
+/// with a warning, only while the handler call runs. When the phases of the
+/// attempt started, it only marks their deadline. A phase start of an
+/// earlier attempt never counts. A timeout past the range of the clock never
+/// cancels. The handler runs once, the event ends when the handler or the
+/// cancel ends it, and the cancel flag is clear afterwards. A delay is even
+/// and a timeout is odd, so no case ties.
 #[test]
 fn prop_timeout_cancels_only_an_overrun() {
     fn property(
         delay: Option<u8>,
         timeout: Option<u8>,
         failing: bool,
-        lane: bool,
+        // The hold gate: whether the delay runs in the phases, and whether
+        // an earlier attempt of the session closed the gate.
+        (phases, stale): (bool, bool),
         timer: bool,
     ) -> color_eyre::Result<()> {
         let delay = delay.map(|ms| Duration::from_millis(2 * u64::from(ms)));
@@ -234,7 +243,7 @@ fn prop_timeout_cancels_only_an_overrun() {
         });
         let handler = MockHandler {
             delay,
-            lane,
+            phases,
             result: if failing {
                 Err(TestError("handler failed"))
             } else {
@@ -246,8 +255,19 @@ fn prop_timeout_cancels_only_an_overrun() {
             handler: handler.clone(),
             timeout,
         };
-        let context = MockEventContext::new();
+        let (events, _captured) = capture_events(Level::WARN);
+        let session = UnavailableState::new();
+        let context = MockEventContext::new().with_session(if stale {
+            session.next_attempt()
+        } else {
+            session.clone()
+        });
         let (result, elapsed) = paused(async {
+            if stale {
+                // An earlier attempt on the same hold gate ran its phases.
+                let earlier = MockEventContext::new().with_session(session);
+                in_phases(&earlier, ready(())).await;
+            }
             let start = Instant::now();
             let result = if timer {
                 let trigger = create_test_trigger();
@@ -263,7 +283,7 @@ fn prop_timeout_cancels_only_an_overrun() {
             Ok((result.map_err(|error| error.0), start.elapsed()))
         })?;
 
-        let overrun = !lane && delay.is_some_and(|delay| delay > timeout);
+        let overrun = delay.is_some_and(|delay| delay > timeout);
         let expected = if overrun {
             (Err("cancelled"), timeout)
         } else {
@@ -277,9 +297,14 @@ fn prop_timeout_cancels_only_an_overrun() {
         ensure!(handler.observed_cancellation() == overrun);
         ensure!(handler.call_count() == 1);
         ensure!(!context.should_cancel(), "the cancel flag stayed set");
+        let warned = events.count("Handler exceeded timeout");
+        ensure!(
+            warned == usize::from(overrun && !phases),
+            "the timeout warned {warned} times"
+        );
         Ok(())
     }
     QuickCheck::new().quickcheck(
-        property as fn(Option<u8>, Option<u8>, bool, bool, bool) -> color_eyre::Result<()>,
+        property as fn(Option<u8>, Option<u8>, bool, (bool, bool), bool) -> color_eyre::Result<()>,
     );
 }

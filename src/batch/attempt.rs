@@ -7,17 +7,19 @@ use super::effects::{Outbox, Owed};
 use super::error::{AttemptError, PhaseFailure};
 use super::hold::{Armed, HoldGate, Share};
 use super::signal::Clock;
+use super::step::phases_ended;
 use super::tables::{Tables, phases};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
+use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
 use std::future::ready;
 use std::pin::{Pin, pin};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::select;
 
 /// The lease of one attempt on its hold gate and its row. On every exit of
@@ -80,8 +82,9 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
 /// handler's error. A failed phase, a failed mid-handler commit, or a live
 /// guard at one aborts each object whose flush did not return `Ok`, and
 /// returns the failure with the call's output. The phases get at least
-/// `floor` of time outside lane waits, and their signal never fires before
-/// the attempt's cancel. `join` is whether its objects may join lanes.
+/// `floor` after they start, and the longest lane wait when their objects
+/// join a lane. Their signal never fires before the attempt's cancel. `join`
+/// is whether its objects may join lanes.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -120,13 +123,14 @@ where
         (Err(error), _) => AttemptError::Handler(error),
     };
     let (held, _lent, _owed) = lease.close();
-    T::abort(held, lease.gate).await;
+    T::abort(held).await;
     Err(error)
 }
 
 /// Ends an attempt whose calls returned `output`: closes the gate, runs both
 /// phases, and stages keyed state with `list`. A guard that is still alive
-/// fails the attempt. A failed end aborts each object.
+/// fails the attempt. A failed end aborts each object. The phases metric
+/// records the time from the close to the end of phase 2.
 pub(super) async fn finish<T, O, C, Out, E>(
     mut lease: Lease<'_, T>,
     output: Out,
@@ -141,6 +145,7 @@ where
     O: Outbox<C::Payload>,
     C: EventContext,
 {
+    let started = Instant::now();
     let (mut held, lent, owed) = lease.close();
     let failure = if let Some(batch) = lent {
         Some(PhaseFailure::Lent { batch })
@@ -149,10 +154,11 @@ where
         let stage = || end_attempt(context, list);
         apply::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
     };
+    phases_ended(started, failure.as_ref().map(ClassifyError::classify_error));
     match failure {
         None => Ok(Flushed::new(output, T::objects(held))),
         Some(failure) => {
-            T::abort(held, lease.gate).await;
+            T::abort(held).await;
             Err(AttemptError::Phase { output, failure })
         }
     }
@@ -219,12 +225,14 @@ where
 
 /// Runs both phases on the objects of `held` and on the work of `owed`,
 /// beside the stage that `stage` starts. Their clock fires as
-/// [`Clock::watch`] describes. A serve passes a zero floor, so its phases run
-/// inside the handler's budget.
+/// [`Clock::watch`] describes, with a floor of `floor`, plus the longest lane
+/// wait of `held` when `share` lets its objects join a lane. So the flight of
+/// another key never fires the signal of a member. A serve passes a zero
+/// floor and never joins, so its phases run inside the handler's budget.
 async fn apply<T, C, O, S, F>(
     held: &mut T::Held,
     owed: Owed,
-    share: Share<'_>,
+    share: Share,
     context: &C,
     outbox: &O,
     floor: Duration,
@@ -237,6 +245,11 @@ where
     S: FnOnce() -> F,
     F: Future<Output = StageVote>,
 {
+    let floor = if share.join() {
+        floor + T::lane_wait(held)
+    } else {
+        floor
+    };
     let clock = Clock::default();
     let signal = clock.signal();
     let flush = pin!(owed.flush(context, outbox, signal));

@@ -103,6 +103,17 @@ where
     run(tables, &(), Duration::ZERO, false, context, call).await
 }
 
+/// Runs `work` as the phases of the attempt of `context` run: after its
+/// handler call returned.
+pub(crate) async fn in_phases<C: EventContext, F: Future>(context: &C, work: F) -> F::Output {
+    if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
+        let holds = session.holds();
+        holds.arm(&()).await;
+        drop(holds.gate().close());
+    }
+    work.await
+}
+
 /// The handler's output of an attempt that succeeded.
 fn output<O, P, E, F>(
     result: Result<Flushed<O, P>, AttemptError<E, O, F>>,

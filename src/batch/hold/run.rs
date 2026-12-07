@@ -64,7 +64,7 @@ impl RunGate<'_> {
     pub(in crate::batch) fn lock_used<T: Tables>(self, tables: &T) -> Locked<T> {
         match &self.0.state.lock().hold {
             Hold::Open(armed) => armed.lock(tables),
-            Hold::Unarmed | Hold::Closed => Default::default(),
+            Hold::Unarmed | Hold::Closed { .. } => Default::default(),
         }
     }
 

@@ -15,7 +15,7 @@ use crate::timers::datetime::CompactDateTime;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-mod lane;
+mod phases;
 mod timer;
 
 /// A [`TelemetryHandler`] over `handler`, wired to `telemetry`'s

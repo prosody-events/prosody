@@ -100,7 +100,7 @@ impl<B: Merge> Lane<B> {
             return Next::Wait(None);
         };
         let lingered = seats.seats[first].joined + self.linger;
-        let deadline = lingered + self.limit;
+        let deadline = seats.seats[first].joined + self.longest_wait();
         let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
         match (group.is_some(), seats.gathering.len()) {
             (true, _) if due => {
@@ -194,12 +194,11 @@ impl<B: Batch> Drop for Closing<'_, B> {
 /// makes the group objects.
 ///
 /// One clock covers each flight: the factory, the merges, every group phase,
-/// and `group.abort()`. It fires at the flight's first join plus the linger
-/// plus the lane limit, or when the lane closes. A member waits on the lane
-/// at most that long. The phase floor is one lane limit, and lane time does
-/// not count against the handler timeout. So no attempt passes the timeout
-/// plus three lane limits, plus the time that a flight takes to obey its
-/// clock.
+/// and `group.abort()`. It fires at the flight's first join plus
+/// [`Lane::longest_wait`], or when the lane closes. A member waits on the
+/// lane at most that long, and the phase floor of a member covers this wait. So
+/// no attempt passes the timeout plus three lane limits, plus the time that a
+/// flight takes to obey its clock.
 pub(crate) async fn serve<K>(lane: Arc<Lane<K::Batch>>, table: Arc<Table<K, K::Batch>>)
 where
     K: Kind<Batch: Merge>,

@@ -60,6 +60,9 @@ const PLACES: usize = 128;
 /// The failure of a lane test step.
 const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
 
+/// The warning of the handler timeout when it cuts a handler call.
+const TIMED_OUT: &str = "Handler exceeded timeout";
+
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
@@ -70,8 +73,6 @@ struct Ended {
     /// `None` when the attempt's future dropped.
     ok: Option<bool>,
     took: Duration,
-    /// Whether the handler timeout cancelled the attempt.
-    cancelled: bool,
 }
 
 /// The parts of one case that each attempt borrows.
@@ -84,8 +85,8 @@ struct Harness<'a, S: Subject> {
 
 /// The attempts of different keys share flushes, and no key sees another.
 ///
-/// Each attempt has the outcome of its key's run alone, and no handler
-/// timeout cancels it. Each record of a successful attempt lands in exactly
+/// Each attempt has the outcome of its key's run alone, and the handler
+/// timeout never cuts a handler call. Each record of a successful attempt lands in exactly
 /// one successful flush. A prepared object flushes only after the stage of
 /// each attempt whose work it holds voted `Ready`. Each object ends once,
 /// no `abort` or `post_flush` fails, and a group object gets no `post_flush`.
@@ -121,6 +122,11 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
         };
         checked
             .and_then(|()| no_failed_end(&events))
+            .and_then(|()| {
+                let count = events.count(TIMED_OUT);
+                ensure!(count == 0, "the handler timeout cut {count} handler calls");
+                Ok(())
+            })
             .wrap_err_with(|| format!("{:#?}", log.entries()))
     })
 }
@@ -205,27 +211,20 @@ impl<S: Subject> Harness<'_, S> {
                 session.holds().mark_queued();
             }
             let begun = Instant::now();
-            let (ok, cancelled) = self.run_attempt(id, attempt, &context).await;
+            let ok = self.run_attempt(id, attempt, &context).await;
             ended.push(Ended {
                 attempt: *attempt,
                 partition: key.partition,
                 ok,
                 took: begun.elapsed(),
-                cancelled,
             });
         }
         ended
     }
 
     /// Runs one attempt under the handler timeout of the timeout layer.
-    /// Returns whether it succeeded, `None` when its future dropped, and
-    /// whether the timeout cancelled it.
-    async fn run_attempt(
-        &self,
-        id: usize,
-        attempt: &Attempt,
-        context: &Context,
-    ) -> (Option<bool>, bool) {
+    /// Returns whether it succeeded, and `None` when its future dropped.
+    async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
         let join = shares(attempt.demand(), attempt.route == Route::Response);
         let handler = |holding: Holding<Context, ()>| {
@@ -237,15 +236,9 @@ impl<S: Subject> Harness<'_, S> {
                 if attempt.fails { Err(FAILED) } else { Ok(()) }
             })
         };
-        let mut cancelled = false;
         let timed = async {
             let floor = self.layout.lane_limit();
-            let work = async {
-                let result = run(self.tables, &(), floor, join, context.clone(), handler).await;
-                // Only the timeout or a revocation cancels the attempt.
-                cancelled = context.should_cancel();
-                result
-            };
+            let work = run(self.tables, &(), floor, join, context.clone(), handler);
             match run_with_timeout(TIMEOUT, context.clone(), work, "message").await {
                 Ok(flushed) => {
                     S::Tables::post_flush(flushed.into_parts().1).await;
@@ -254,18 +247,17 @@ impl<S: Subject> Harness<'_, S> {
                 Err(_) => false,
             }
         };
-        let ok = match attempt.drop {
+        match attempt.drop {
             Some(after) => select! {
                 ok = timed => Some(ok),
                 () = sleep(after) => None,
             },
             None => Some(timed.await),
-        };
-        (ok, cancelled)
+        }
     }
 }
 
-/// Checks the outcome, the timeout, and the bound of each attempt.
+/// Checks the outcome and the bound of each attempt.
 fn check_attempts(case: &Case, ended: &[Ended], layout: Layout) -> Result<()> {
     let bound = TIMEOUT + layout.lane_limit() * 3 + SLACK;
     for (id, end) in ended.iter().enumerate() {
@@ -276,7 +268,6 @@ fn check_attempts(case: &Case, ended: &[Ended], layout: Layout) -> Result<()> {
         if revoked {
             continue;
         }
-        ensure!(!end.cancelled, "the handler timeout cancelled attempt {id}");
         if let Some(ok) = end.ok {
             let model = end.attempt.model(&case.defs);
             ensure!(ok == model, "attempt {id}: ok {ok}, alone {model}");

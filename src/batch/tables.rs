@@ -3,7 +3,7 @@
 
 use super::entry::{Entry, Tally};
 use super::error::{BatchFailure, Cause, PhaseFailure};
-use super::hold::{HoldGate, Share};
+use super::hold::Share;
 use super::step::{Scope, release};
 use super::table::{Row, Subscription, Table};
 use super::{Batch, Signal};
@@ -15,6 +15,7 @@ use std::error::Error;
 use std::future::ready;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The tables of one subscription's definitions, as a list: `()`, or a
 /// [`Head`] and the rest of the list. Each step visits only the definitions
@@ -45,7 +46,7 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Returns the votes of phase 1.
     fn phase_one<'a>(
         held: &'a mut Self::Held,
-        share: Share<'a>,
+        share: Share,
         signal: Signal<'a>,
     ) -> impl Future<Output = Tally> + Send + 'a;
 
@@ -55,7 +56,6 @@ pub trait Tables: Clone + Send + Sync + 'static {
     fn decide<'a>(
         held: &'a mut Self::Held,
         joined: &'a Joined,
-        share: Share<'a>,
         signal: Signal<'a>,
     ) -> impl Future<Output = Tally> + Send + 'a;
 
@@ -63,7 +63,6 @@ pub trait Tables: Clone + Send + Sync + 'static {
     fn phase_two<'a>(
         held: &'a mut Self::Held,
         ready: &'a Ready,
-        share: Share<'a>,
         signal: Signal<'a>,
     ) -> impl Future<Output = ()> + Send + 'a;
 
@@ -73,13 +72,16 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Whether an object of `held` asks to flush now.
     fn should_flush(held: &Self::Held) -> bool;
 
+    /// The longest lane wait of the objects of `held`, or zero when none has
+    /// a lane.
+    fn lane_wait(held: &Self::Held) -> Duration;
+
     /// Takes the objects of an attempt whose phases all succeeded.
     fn objects(held: Self::Held) -> Self::Objects;
 
     /// Ends a failed attempt: aborts each object whose flush at the end of the
-    /// attempt did not return `Ok`, and drops each flushed object. `gate`
-    /// counts the wait for a group flush as lane time.
-    fn abort(held: Self::Held, gate: &HoldGate) -> impl Future<Output = ()> + Send;
+    /// attempt did not return `Ok`, and drops each flushed object.
+    fn abort(held: Self::Held) -> impl Future<Output = ()> + Send;
 
     /// Calls `post_flush` of each object, after the source committed.
     fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
@@ -152,15 +154,15 @@ impl Tables for () {
 
     fn clear(&self, _row: &Row, _used: u8) {}
 
-    fn phase_one((): &mut (), _: Share<'_>, _: Signal<'_>) -> impl Future<Output = Tally> {
+    fn phase_one((): &mut (), _: Share, _: Signal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    fn decide((): &mut (), _: &Joined, _: Share<'_>, _: Signal<'_>) -> impl Future<Output = Tally> {
+    fn decide((): &mut (), _: &Joined, _: Signal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    async fn phase_two((): &mut (), _: &Ready, _: Share<'_>, _: Signal<'_>) {}
+    async fn phase_two((): &mut (), _: &Ready, _: Signal<'_>) {}
 
     fn worst((): &mut ()) -> Option<BatchFailure<Infallible>> {
         None
@@ -170,9 +172,13 @@ impl Tables for () {
         false
     }
 
+    fn lane_wait((): &()) -> Duration {
+        Duration::ZERO
+    }
+
     fn objects((): ()) {}
 
-    async fn abort((): (), _gate: &HoldGate) {}
+    async fn abort((): ()) {}
 
     async fn post_flush((): ()) {}
 }
@@ -206,7 +212,7 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 
     async fn phase_one<'a>(
         (head, tail): &'a mut Self::Held,
-        share: Share<'a>,
+        share: Share,
         signal: Signal<'a>,
     ) -> Tally {
         let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_one(share, signal)));
@@ -217,31 +223,17 @@ impl<H: Head, T: Tables> Tables for (H, T) {
     async fn decide<'a>(
         (head, tail): &'a mut Self::Held,
         joined: &'a Joined,
-        share: Share<'a>,
         signal: Signal<'a>,
     ) -> Tally {
-        let head = head
-            .as_mut()
-            .map(|entry| entry.decide(joined, share, signal));
-        let tail = T::decide(tail, joined, share, signal);
+        let head = head.as_mut().map(|entry| entry.decide(joined, signal));
+        let tail = T::decide(tail, joined, signal);
         let (head, tail) = join(OptionFuture::from(head), tail).await;
         head.unwrap_or_default().with(tail)
     }
 
-    async fn phase_two<'a>(
-        (head, tail): &'a mut Self::Held,
-        ready: &'a Ready,
-        share: Share<'a>,
-        signal: Signal<'a>,
-    ) {
-        let head = head
-            .as_mut()
-            .map(|entry| entry.phase_two(ready, share, signal));
-        join(
-            OptionFuture::from(head),
-            T::phase_two(tail, ready, share, signal),
-        )
-        .await;
+    async fn phase_two<'a>((head, tail): &'a mut Self::Held, ready: &'a Ready, signal: Signal<'a>) {
+        let head = head.as_mut().map(|entry| entry.phase_two(ready, signal));
+        join(OptionFuture::from(head), T::phase_two(tail, ready, signal)).await;
     }
 
     fn worst((head, tail): &mut Self::Held) -> Option<BatchFailure<Self::Error>> {
@@ -258,13 +250,18 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         head.as_ref().is_some_and(Entry::should_flush) || T::should_flush(tail)
     }
 
+    fn lane_wait((head, tail): &Self::Held) -> Duration {
+        let head = head.as_ref().map_or(Duration::ZERO, Entry::lane_wait);
+        head.max(T::lane_wait(tail))
+    }
+
     fn objects((head, tail): Self::Held) -> Self::Objects {
         (head.and_then(Entry::object), T::objects(tail))
     }
 
-    async fn abort((head, tail): Self::Held, gate: &HoldGate) {
-        let head = OptionFuture::from(head.map(|entry| entry.abort(gate)));
-        join(head, T::abort(tail, gate)).await;
+    async fn abort((head, tail): Self::Held) {
+        let head = OptionFuture::from(head.map(Entry::abort));
+        join(head, T::abort(tail)).await;
     }
 
     async fn post_flush((head, tail): Self::Objects) {
@@ -284,7 +281,7 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 /// held work, so each future takes space in the attempt's future only once.
 pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Held,
-    share: Share<'_>,
+    share: Share,
     signal: Signal<'_>,
     stage: S,
     effects: Pin<&mut X>,
@@ -301,9 +298,9 @@ where
     if vote == StageVote::Ready
         && !tally.failed
         && effect.is_none()
-        && !T::decide(held, &Joined(()), share, signal).await.failed
+        && !T::decide(held, &Joined(()), signal).await.failed
     {
-        T::phase_two(held, &Ready(()), share, signal).await;
+        T::phase_two(held, &Ready(()), signal).await;
     }
     let stage = match vote {
         StageVote::Ready => None,

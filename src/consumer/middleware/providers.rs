@@ -88,8 +88,8 @@ impl<H> LeafHandler<H> {
 
 impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
-    /// subscription and the outbox of its sends. The phases of an attempt get
-    /// at least `floor` after the attempt's cancel before their signal fires.
+    /// subscription and the outbox of its sends. `floor` is the lane limit,
+    /// the phase floor of an attempt that joins no lane.
     pub(crate) fn with_tables(handler: H, tables: T, outbox: O, floor: Duration) -> Self {
         Self {
             handler,

@@ -17,9 +17,9 @@
 //! of one calls no factory, and its object flushes alone. When the group
 //! fails, each member runs its own object alone, so the failure of one key
 //! never fails another key. An attempt with failure demand, one that requests
-//! a response, and one that waited in its key's queue never join. The time
-//! that an attempt waits on a lane does not count against its handler
-//! timeout.
+//! a response, and one that waited in its key's queue never join. A lane
+//! wait is part of the phases at the end of an attempt, so it never counts
+//! as handler time.
 //!
 //! The leaf also holds the handler's sends and application timer calls in
 //! Prosody's own batches, and flushes them at each mid-handler commit and at
@@ -88,9 +88,7 @@ pub use foreign::{
     Foreign, ForeignDefinition, ForeignError, ForeignFactory, ForeignGuard, ForeignHandle, Methods,
 };
 pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
-#[cfg(test)]
-pub(crate) use hold::in_lane;
-pub(crate) use hold::{HoldGate, Holds, RunGate, budget, lane_time, with_gate};
+pub(crate) use hold::{HoldGate, Holds, RunGate, phase_start, with_gate};
 pub(crate) use lane::Lanes;
 pub use set::DefinitionSet;
 pub(crate) use set::{Layout, register};

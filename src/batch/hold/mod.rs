@@ -6,18 +6,19 @@ use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
 use super::tables::{Locked, Tables};
 use super::{ApplyError, HoldError};
+use crate::consumer::event_context::EventContext;
 use crate::state::access::StateAccessError;
-use crate::state::session::{AttemptEpoch, OpPermit};
-use budget::LaneTime;
+use crate::state::descriptor::Registered;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{AttemptEpoch, LifecycleAccess, OpPermit};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
-use std::mem::{replace, take};
+use std::mem::take;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
 /// The hold gate of one session.
 ///
@@ -41,7 +42,8 @@ use tokio::time::{Instant, sleep_until};
 /// commit that drops cancels only its wait. Its serve still runs, and a later
 /// commit waits for that serve.
 ///
-/// The gate also counts the session's [`LaneTime`].
+/// The gate also records when the phases of each attempt start, which is when
+/// its handler call returns.
 ///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
@@ -51,25 +53,18 @@ pub struct HoldGate {
     state: Mutex<State>,
     asked: Notify,
     served: Notify,
-    /// Wakes the budgets when the last live lane wait ends.
-    left: Notify,
 }
 
-/// The lane access of one run of the phases: the gate that counts its lane
-/// waits, and whether its objects may join a lane.
+/// Whether the objects of one run of the phases may join a lane.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand, one
 /// that requests a result, one that its key's queue held, and a mid-handler
 /// commit never join. So a failing key does not fail each group, an answer
 /// never waits for another key, and a key with a backlog never pays a linger.
 #[derive(Clone, Copy)]
-pub struct Share<'a> {
-    gate: &'a HoldGate,
+pub struct Share {
     join: bool,
 }
-
-/// One live lane wait. Its drop ends the wait.
-pub(crate) struct LaneWait<'a>(&'a HoldGate);
 
 /// The view of a session's hold gate from one context clone: the gate and the
 /// clone's attempt epoch.
@@ -101,7 +96,6 @@ struct State {
     hold: Hold,
     /// Whether the key's queue held the session's event.
     queued: bool,
-    lane: LaneTime,
     /// The run of the session, from its first call to its end.
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
@@ -118,16 +112,18 @@ enum Hold {
     Unarmed,
     /// The attempt's handler call runs.
     Open(Armed),
-    /// The attempt's handler call returned.
-    Closed,
+    /// The handler call of the attempt at `epoch` returned at `start`. The
+    /// attempt's phases started then.
+    Closed { epoch: AttemptEpoch, start: Instant },
 }
 
 impl HoldGate {
     /// The lane access of a run of the phases. `join` is whether the run may
     /// join a lane, per [`Share`].
-    pub(super) fn share(&self, join: bool) -> Share<'_> {
-        let join = join && !self.state.lock().queued;
-        Share { gate: self, join }
+    pub(super) fn share(&self, join: bool) -> Share {
+        Share {
+            join: join && !self.state.lock().queued,
+        }
     }
 
     /// The view from a context clone pinned at `pinned`.
@@ -140,62 +136,28 @@ impl HoldGate {
         RunGate(self)
     }
 
-    /// Starts a lane wait. It ends when the guard drops.
-    pub(in crate::batch) fn wait(&self) -> LaneWait<'_> {
-        let mut state = self.state.lock();
-        let lane = &mut state.lane;
-        if lane.waits == 0 {
-            lane.since = Some(Instant::now());
-        }
-        lane.waits += 1;
-        LaneWait(self)
-    }
-
-    /// The session's lane time so far.
-    fn lane_time(&self) -> Duration {
-        self.state.lock().lane.total(Instant::now())
-    }
-
-    /// Completes when `budget` of time outside lane waits passed since
-    /// `start`, where the lane time at `start` was `base`. A deadline past
-    /// the range of the clock never comes.
-    async fn budget(&self, start: Instant, base: Duration, budget: Duration) {
-        loop {
-            let mut left = pin!(self.left.notified());
-            left.as_mut().enable();
-            let now = Instant::now();
-            let (live, spent) = {
-                let state = self.state.lock();
-                (
-                    state.lane.waits > 0,
-                    state.lane.total(now).saturating_sub(base),
-                )
-            };
-            match start.checked_add(budget.saturating_add(spent)) {
-                Some(deadline) if now >= deadline => return,
-                Some(deadline) if !live => sleep_until(deadline).await,
-                // A live lane wait, or a deadline that never comes.
-                _ => left.await,
-            }
-        }
-    }
-
-    /// Closes the gate and returns the attempt's row and the work that no
-    /// serve moved out. Only the leaf calls it. A commit that still waits
-    /// gets `Terminated`.
+    /// Closes the gate of the open attempt, records the start of its phases,
+    /// and returns the attempt's row and the work that no serve moved out. A
+    /// gate without an open attempt stays as it is. Only the leaf calls it. A
+    /// commit that still waits gets `Terminated`.
     pub(super) fn close(&self) -> Option<(Armed, Owed)> {
-        let (hold, owed) = {
+        let closed = {
             let mut state = self.state.lock();
-            (
-                replace(&mut state.hold, Hold::Closed),
-                take(&mut state.effects).take_owed(),
-            )
+            let owed = take(&mut state.effects).take_owed();
+            match take(&mut state.hold) {
+                Hold::Open(armed) => {
+                    let (epoch, start) = (armed.epoch, Instant::now());
+                    state.hold = Hold::Closed { epoch, start };
+                    Some((armed, owed))
+                }
+                hold => {
+                    state.hold = hold;
+                    None
+                }
+            }
         };
         self.served.notify_waiters();
-        match hold {
-            Hold::Open(armed) => Some((armed, owed)),
-            Hold::Unarmed | Hold::Closed => None,
-        }
+        closed
     }
 
     /// Waits for a ticket that no serve answered. Then, under the gate
@@ -285,7 +247,7 @@ impl<'a> Holds<'a> {
         let mut state = self.gate.state.lock();
         let armed = match &mut state.hold {
             Hold::Unarmed => return Err(HoldError::Unregistered),
-            Hold::Closed => return Err(HoldError::Terminated),
+            Hold::Closed { .. } => return Err(HoldError::Terminated),
             Hold::Open(armed) => armed,
         };
         let Some(row) = armed.row.as_ref().filter(|row| row.is_of(subscription)) else {
@@ -314,7 +276,7 @@ impl<'a> Holds<'a> {
             Hold::Open(Armed { epoch, .. }) if epoch == self.pinned => {
                 Ok(change(&mut state.effects))
             }
-            Hold::Unarmed | Hold::Open(_) | Hold::Closed => Err(HoldError::Terminated),
+            Hold::Unarmed | Hold::Open(_) | Hold::Closed { .. } => Err(HoldError::Terminated),
         }
     }
 
@@ -345,7 +307,9 @@ impl<'a> Holds<'a> {
                 let armed = match &mut state.hold {
                     Hold::Unarmed => return Ok(()),
                     Hold::Open(armed) if armed.epoch == self.pinned => armed,
-                    Hold::Open(_) | Hold::Closed => return Err(StateAccessError::Terminated),
+                    Hold::Open(_) | Hold::Closed { .. } => {
+                        return Err(StateAccessError::Terminated);
+                    }
                 };
                 if let Some(run) = &mut state.run {
                     run.refused = true;
@@ -389,22 +353,33 @@ impl<'a> Holds<'a> {
     }
 }
 
-impl<'a> Share<'a> {
+impl Share {
     /// Whether the run may join a lane.
     pub(super) fn join(self) -> bool {
         self.join
     }
+}
 
-    /// Starts a lane wait. It ends when the guard drops.
-    pub(super) fn wait(self) -> LaneWait<'a> {
-        self.gate.wait()
+/// When the phases of the attempt of `context` started: when its handler
+/// call returned. `None` while the call runs, before the attempt, and for a
+/// context without a session.
+///
+/// Handler time ends when the handler call returns. The phases at the end of
+/// the attempt are phase time. The handler timeout never cuts them, and
+/// telemetry never counts them as handler time, because both read this
+/// start. The epoch check keeps the phase start of an earlier attempt of the
+/// session from counting for the next one.
+pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
+    let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
+        return None;
+    };
+    let holds = session.holds();
+    match holds.gate.state.lock().hold {
+        Hold::Closed { epoch, start } if epoch == holds.pinned => Some(start),
+        Hold::Unarmed | Hold::Open(_) | Hold::Closed { .. } => None,
     }
 }
 
-mod budget;
 mod run;
 
-#[cfg(test)]
-pub(crate) use budget::in_lane;
-pub(crate) use budget::{budget, lane_time};
 pub(crate) use run::{RunGate, with_gate};

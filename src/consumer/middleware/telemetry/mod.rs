@@ -15,8 +15,8 @@
 //!
 //! **Response Path:**
 //! 1. Receive result from inner layers
-//! 2. **Record handler completion** - Log success/failure and timing of the
-//!    handler invocation as observed at this layer
+//! 2. **Record handler completion** - Log success/failure at the time the
+//!    handler call returned
 //! 3. Pass original result through unchanged
 //!
 //! The `Succeeded` and `Failed` events show the result of the wrapped call as
@@ -31,7 +31,8 @@
 //!   layer (work-level outcome; not a commit/abort signal)
 //! - **Handler Failed**: When the handler invocation returns `Err` at this
 //!   layer, with error category (work-level outcome; not a commit/abort signal)
-//! - **Execution Time**: Duration of processing
+//! - **Execution Time**: Duration of the handler call. The batch phases at
+//!   the end of the attempt do not count.
 //! - **Partition Context**: Which topic-partition was processed
 //!
 //! # Usage
@@ -42,7 +43,7 @@
 
 use tracing::debug;
 
-use crate::batch::lane_time;
+use crate::batch::phase_start;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
@@ -53,7 +54,7 @@ use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
 use crate::error::ClassifyError;
-use crate::telemetry::event::TimerEventType;
+use crate::telemetry::event::{KeyState, TimerEventType};
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
 use crate::{Key, Offset, Partition, Topic};
@@ -148,29 +149,31 @@ where
     {
         let key = message.key().clone();
         let offset = message.offset();
-        let lane = lane_time(&context);
         self.sender.handler_invoked(key.clone(), demand_type);
         self.sender
             .message_dispatched(key.clone(), offset, demand_type, self.source.clone());
-        let result = H::call(&self.handler, context, message, demand_type).await;
-        self.handler_ended(key.clone(), demand_type, lane(), &result);
+        let result = H::call(&self.handler, context.clone(), message, demand_type).await;
+        self.handler_ended(key.clone(), demand_type, &context, &result);
         self.message_ended(key, offset, demand_type, &result);
         result
     }
 
-    /// Reports how a handler call ended. `lane` is its wait on batch lanes.
-    fn handler_ended(
+    /// Reports how a handler call ended. Handler time ends when the call
+    /// returned, so the event leaves out the phases at the end of its attempt.
+    fn handler_ended<C: EventContext>(
         &self,
         key: Key,
         demand_type: DemandType,
-        lane: Duration,
+        context: &C,
         result: &Result<T::Output, T::Error>,
     ) {
-        if result.is_ok() {
-            self.sender.handler_succeeded(key, demand_type, lane);
+        let phases = phase_start(context).map_or(Duration::ZERO, |start| start.elapsed());
+        let state = if result.is_ok() {
+            KeyState::HandlerSucceeded
         } else {
-            self.sender.handler_failed(key, demand_type, lane);
-        }
+            KeyState::HandlerFailed
+        };
+        self.sender.handler_ended(key, demand_type, phases, state);
     }
 
     /// Reports how the message at `offset` ended.
@@ -199,8 +202,8 @@ where
 }
 
 /// Each call of a run reports its handler events. The end reports its own
-/// handler events, and then the outcome of each message of the run. A run
-/// never joins a lane, so it reports no lane time.
+/// handler events, and then the outcome of each message of the run. The end
+/// runs only the phases, so its handler interval ends where it starts.
 impl<T> RunCall for TelemetryHandler<T>
 where
     T: RunCall,
@@ -222,8 +225,8 @@ where
             demand_type,
             self.source.clone(),
         );
-        let result = self.handler.call(context, message).await;
-        self.handler_ended(key, demand_type, Duration::ZERO, &result);
+        let result = self.handler.call(context.clone(), message).await;
+        self.handler_ended(key, demand_type, &context, &result);
         result
     }
 
@@ -240,7 +243,7 @@ where
         let demand_type = DemandType::Normal;
         let key = run.key().clone();
         self.sender.handler_invoked(key.clone(), demand_type);
-        let result = self.handler.end(context, run, ran, first).await;
+        let result = self.handler.end(context.clone(), run, ran, first).await;
         for message in &run.messages()[..ran] {
             self.message_ended(
                 message.key().clone(),
@@ -249,7 +252,7 @@ where
                 &result,
             );
         }
-        self.handler_ended(key, demand_type, Duration::ZERO, &result);
+        self.handler_ended(key, demand_type, &context, &result);
         result
     }
 
@@ -322,7 +325,6 @@ where
         let timer_type = trigger.timer_type;
 
         // Record handler invocation
-        let lane = lane_time(&context);
         self.sender.handler_invoked(key.clone(), demand_type);
 
         // Emit timer dispatched
@@ -335,10 +337,13 @@ where
         );
 
         // Process the timer with the wrapped handler
-        let result = self.handler.on_timer(context, trigger, demand_type).await;
+        let result = self
+            .handler
+            .on_timer(context.clone(), trigger, demand_type)
+            .await;
 
         // Record success or failure
-        self.handler_ended(key.clone(), demand_type, lane(), &result);
+        self.handler_ended(key.clone(), demand_type, &context, &result);
         match &result {
             Ok(_) => self.sender.timer_succeeded(
                 key,

@@ -24,6 +24,15 @@ static DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
+/// The duration of the phases at the end of each attempt, by outcome.
+static PHASES: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    meter("prosody")
+        .f64_histogram("prosody.batch.phases.duration")
+        .with_description("Duration of the phases at the end of an attempt")
+        .with_unit("s")
+        .build()
+});
+
 /// Whose object a call works on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
@@ -143,6 +152,18 @@ where
              change the outcome of the event. Find why the target of the batch failed."
         );
     }
+}
+
+/// Records the duration of the phases of an attempt that started at
+/// `started`. `category` is the category of the attempt's failure, if any.
+pub(super) fn phases_ended(started: Instant, category: Option<ErrorCategory>) {
+    PHASES.record(
+        started.elapsed().as_secs_f64(),
+        &[KeyValue::new(
+            "outcome",
+            category.map_or("ok", ErrorCategory::label),
+        )],
+    );
 }
 
 /// The span of one call of an attempt's object: a child of the current span.

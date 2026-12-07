@@ -2,12 +2,8 @@
 //! order of the protocol. A member waits for its vote, reports `ready` only with
 //! [`Joined`], and waits for the group flush only after a commit. The drop of
 //! a token at any point leaves the lane.
-//!
-//! Each wait borrows a [`LaneWait`] for its whole length. So the session
-//! counts the wait as lane time, and no budget of the member counts it.
 
 use super::{Answer, Failure, Gathered, Lane, Seat};
-use crate::batch::hold::LaneWait;
 use crate::batch::tables::Joined;
 use crate::batch::{Batch, Signal};
 use opentelemetry::global::meter;
@@ -15,6 +11,7 @@ use opentelemetry::metrics::Histogram;
 use opentelemetry::trace::TraceContextExt;
 use std::pin::pin;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tokio::select;
 use tokio::time::{Instant, sleep_until};
 use tracing::Span;
@@ -65,6 +62,13 @@ struct Token<B: Batch> {
 }
 
 impl<B: Batch> Lane<B> {
+    /// The longest wait of a member in this lane: its linger, then the time
+    /// that a flight has beyond it. Both are at most the lane limit, so the
+    /// sum cannot overflow.
+    pub(crate) fn longest_wait(&self) -> Duration {
+        self.linger + self.limit
+    }
+
     /// Seats `object` in the gathering. Gives the object back when the lane
     /// closed, or when the subscription has no free member place.
     pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
@@ -103,7 +107,7 @@ impl<B: Batch> Seated<B> {
     /// The member takes its object back from the gathering and runs alone
     /// when `signal` fires, or when its linger ends while a flight runs.
     /// Once a flight holds the object, the member waits for the flight.
-    pub(crate) async fn vote(self, signal: Signal<'_>, _wait: &LaneWait<'_>) -> (B, Vote<B>) {
+    pub(crate) async fn vote(self, signal: Signal<'_>) -> (B, Vote<B>) {
         let Token { lane, seat } = &self.0;
         let joined = lane.seats.lock().seats[*seat].joined;
         let deadline = joined + lane.linger;
@@ -162,7 +166,7 @@ impl<B: Batch> Seated<B> {
 impl<B: Batch> Voter<B> {
     /// Reports `ready` with the proof of [`Joined`], and waits for the
     /// decision.
-    pub(crate) async fn ready(self, _joined: &Joined, _wait: &LaneWait<'_>) -> Decision<B> {
+    pub(crate) async fn ready(self, _joined: &Joined) -> Decision<B> {
         self.0.lane.seats.lock().seats[self.0.seat].ready = true;
         self.0.lane.task.notify_one();
         match self
@@ -180,7 +184,7 @@ impl<B: Batch> Voter<B> {
 
 impl<B: Batch> Committer<B> {
     /// Waits for the group flush. Returns `true` when it returned `Ok`.
-    pub(crate) async fn landed(self, _wait: &LaneWait<'_>) -> bool {
+    pub(crate) async fn landed(self) -> bool {
         self.0
             .until(|answer| matches!(answer, Answer::Landed | Answer::Failed(Failure::Unlanded)))
             .await

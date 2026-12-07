@@ -1,19 +1,16 @@
-//! Lane time: the union of a session's lane waits, which no budget and no
-//! phase floor counts.
+//! The phase floor: when the signal of the phases at the end of an attempt
+//! fires.
 
-use crate::batch::signal::Clock;
+use super::{Context, FAILED, PLACES, STALL, TIMEOUT};
 use crate::batch::tests::paused;
-use crate::batch::{budget, lane_time};
+use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, ProbeError};
+use crate::batch::{Layout, batch, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
-use crate::state::descriptor::Registered;
-use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, ensure};
-use futures::future::{join, join_all, join4};
+use futures::future::join3;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-use serde_json::Value;
-use std::pin::pin;
+
 use std::time::Duration;
 use tokio::select;
 use tokio::time::{Instant, sleep};
@@ -22,73 +19,92 @@ use tokio::time::{Instant, sleep};
 /// never fires.
 const NEVER: Duration = Duration::from_secs(10);
 
-/// Lane waits as start and length in milliseconds, and the start `at` of a
-/// budget and a phase signal whose floor is `floor`. The attempt's cancel
-/// and the shutdown come at any millisecond. Each start is 5 ms off the
-/// 10 ms grid that each length and the floor keep. So some waits start
-/// before the budget, or contain its start.
+/// One attempt whose objects wait for the phase signal. Times are in
+/// milliseconds. The work and each linger keep a 10 ms grid. The cancel and
+/// the shutdown are 5 ms off it, so no two events tie.
 #[derive(Clone, Debug)]
 struct Case {
-    at: u64,
-    floor: u64,
+    /// The time of the handler call.
+    work: u64,
+    /// The linger of each of the two definitions.
+    lingers: [u64; 2],
+    /// The definitions that the attempt uses: at least one.
+    uses: [bool; 2],
+    /// Whether the subscription has member places, so each definition forms
+    /// a lane.
+    lane: bool,
+    /// Whether the attempt may join a lane.
+    join: bool,
     cancel: Option<u64>,
     shutdown: Option<u64>,
-    waits: Vec<(u64, u64)>,
 }
 
-/// The lane time of a session is the union of its waits, also when they
-/// overlap, and a lane time measure counts only the waits since its start.
-/// A budget completes when it passed outside every wait since its start. The
-/// phase signal fires at shutdown, or at the later of the attempt's cancel
-/// and the end of a budget of the floor, whichever comes first. Without
-/// either, it never fires.
-///
-/// This property stays apart from `prop_lane_isolation`. Its oracle needs the
-/// exact start and length of each wait, and in a lane the group decides when
-/// a wait ends.
+/// The signal of the phases at the end of an attempt fires at shutdown, or
+/// at the later of the attempt's cancel and the phase start plus the floor,
+/// whichever comes first. Without either, it never fires. The floor is the
+/// lane limit. When the attempt can join the lanes of its definitions, the
+/// floor adds the longest linger of the used definitions, plus the lane
+/// limit.
 #[test]
-fn prop_lane_time_excluded() {
-    QuickCheck::new().quickcheck((|case| paused(excluded(case))) as fn(Case) -> TestResult);
+fn prop_phase_floor() {
+    QuickCheck::new().quickcheck((|case| paused(floor(case))) as fn(Case) -> TestResult);
 }
 
-/// Checks [`prop_lane_time_excluded`] for one case.
-async fn excluded(case: Case) -> Result<()> {
+/// Checks [`prop_phase_floor`] for one case.
+async fn floor(case: Case) -> Result<()> {
     let Case {
-        at,
-        floor,
+        work,
+        lingers,
+        uses,
+        lane,
+        join,
         cancel,
         shutdown,
-        ref waits,
     } = case;
-    let context = MockEventContext::<Value>::new();
-    let session = context.state(Registered::new(LifecycleAccess))?;
-    let holds = session.holds();
-    let gate = holds.gate();
-    let clock = Clock::default();
-    let signal = clock.signal();
-    let start = Instant::now();
-    let measured = async {
-        sleep(ms(at)).await;
-        let lane = lane_time(&context);
-        let budgeted = async {
-            budget(&context, ms(floor)).await;
-            start.elapsed()
-        };
-        let fired = pin!(async {
-            select! {
-                () = signal.on_cancel() => Some(start.elapsed()),
-                () = sleep(NEVER) => None,
-            }
-        });
-        let (ended, fired) = join(budgeted, clock.watch(&context, ms(floor), fired)).await;
-        (ended, fired, lane)
+    let log = Log::default();
+    let layout = Layout {
+        rows: 1,
+        timeout: TIMEOUT,
+        stall: STALL,
+        places: if lane { PLACES } else { 0 },
+        mock: false,
     };
-    let waiting = join_all(waits.iter().map(|&(begin, length)| async move {
-        sleep(ms(begin)).await;
-        let _wait = gate.wait();
-        sleep(ms(length)).await;
-    }));
-    let at_time = |time: Option<u64>, act: fn(&MockEventContext<Value>)| {
+    let limit = layout.lane_limit();
+    let definition = |def| batch(Make::new(def, PLAIN, &log)).linger(ms(lingers[def]));
+    let ((first, second), tables, lanes) = register((definition(0), definition(1)), layout)?;
+
+    // Each used object waits for the phase signal in its step, so the
+    // attempt ends when the signal fires. The handler's sleep ignores the
+    // cancel, so the phases start at `work`.
+    let context = Context::new();
+    let start = Instant::now();
+    let attempt = run(
+        &tables,
+        &(),
+        limit,
+        join,
+        context.clone(),
+        |holding| async move {
+            let late = Fault {
+                late: true,
+                ..Fault::default()
+            };
+            for (handle, used) in [&first, &second].into_iter().zip(uses) {
+                if used {
+                    holding.batch(handle).map_err(|_| FAILED)?.hold(0, late);
+                }
+            }
+            sleep(ms(work)).await;
+            Ok::<_, ProbeError>(())
+        },
+    );
+    let measured = async {
+        select! {
+            result = attempt => Some((result.is_ok(), start.elapsed())),
+            () = sleep(NEVER) => None,
+        }
+    };
+    let at_time = |time: Option<u64>, act: fn(&Context)| {
         let context = &context;
         async move {
             if let Some(time) = time {
@@ -99,74 +115,74 @@ async fn excluded(case: Case) -> Result<()> {
     };
     let cancelled = at_time(cancel, MockEventContext::cancel);
     let stopped = at_time(shutdown, MockEventContext::request_shutdown);
-    let ((ended, fired, lane), ..) = join4(measured, waiting, cancelled, stopped).await;
-    let lane = lane();
+    let (measured, ..) = join3(measured, cancelled, stopped).await;
+    lanes.close().await;
 
-    let last = waits
-        .iter()
-        .map(|(begin, length)| begin + length)
-        .max()
-        .unwrap_or(0);
-    let covered = |time: u64| {
-        waits
-            .iter()
-            .any(|&(begin, length)| begin <= time && time < begin + length)
-    };
-    let union: u64 = (at..last).map(|time| u64::from(covered(time))).sum();
-    let outside = (at..).filter(|&time| !covered(time));
-    let end = outside
-        .take(usize::try_from(floor)?)
-        .last()
-        .map_or(at, |time| time + 1);
-    let expected = [
-        shutdown.map(|time| time.max(at)),
-        cancel.map(|time| time.max(end)),
+    let limit = u64::try_from(limit.as_millis())?;
+    let waits = (0..2)
+        .filter(|&def| uses[def])
+        .map(|def| lingers[def] + limit);
+    let floor = limit
+        + if join && lane {
+            waits.max().unwrap_or(0)
+        } else {
+            0
+        };
+    let fired = [
+        shutdown.map(|time| time.max(work)),
+        cancel.map(|time| time.max(work + floor)),
     ];
-    let expected = expected.into_iter().flatten().min().map(ms);
-    ensure!(lane == ms(union), "lane time {lane:?}, union {union} ms");
+    let expected = fired
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|time| (true, ms(time)));
     ensure!(
-        ended == ms(end),
-        "budget ended at {ended:?}, model {end} ms"
+        measured == expected,
+        "the attempt ended at {measured:?}, model {expected:?}"
     );
-    ensure!(fired == expected, "fired at {fired:?}, model {expected:?}");
     Ok(())
 }
 
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
-        let count = 1 + usize::from(u8::arbitrary(g) % 5);
-        let waits = (0..count)
-            .map(|_| {
-                let begin = u64::from(u8::arbitrary(g) % 60) * 10 + 5;
-                let length = u64::from(u8::arbitrary(g) % 40) * 10;
-                (begin, length)
-            })
-            .collect();
-        let time = |g: &mut Gen| bool::arbitrary(g).then(|| u64::from(u16::arbitrary(g) % 2000));
+        let grid = |g: &mut Gen, max: u64| u64::from(u8::arbitrary(g)) % (max / 10 + 1) * 10;
+        let time =
+            |g: &mut Gen| bool::arbitrary(g).then(|| u64::from(u16::arbitrary(g) % 200) * 10 + 5);
+        let first = bool::arbitrary(g);
         Self {
-            at: u64::from(u8::arbitrary(g) % 30) * 10 + 5,
-            floor: u64::from(u8::arbitrary(g) % 100) * 10,
+            work: grid(g, 600),
+            lingers: [grid(g, 250), grid(g, 250)],
+            uses: [first, !first || bool::arbitrary(g)],
+            lane: bool::arbitrary(g),
+            join: bool::arbitrary(g),
             cancel: time(g),
             shutdown: time(g),
-            waits,
         }
     }
 
+    /// Drops the cancel, then the shutdown, then the lanes.
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let case = self.clone();
-        let count = if case.waits.len() > 1 {
-            case.waits.len()
-        } else {
-            0
-        };
-        Box::new((0..count).map(move |index| {
-            let mut waits = case.waits.clone();
-            waits.remove(index);
-            Self {
-                waits,
+        let quieter = [
+            case.cancel.is_some().then(|| Self {
+                cancel: None,
                 ..case.clone()
-            }
-        }))
+            }),
+            case.shutdown.is_some().then(|| Self {
+                shutdown: None,
+                ..case.clone()
+            }),
+            case.join.then(|| Self {
+                join: false,
+                ..case.clone()
+            }),
+            case.lane.then(|| Self {
+                lane: false,
+                ..case.clone()
+            }),
+        ];
+        Box::new(quieter.into_iter().flatten())
     }
 }
 

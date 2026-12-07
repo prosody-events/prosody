@@ -13,6 +13,8 @@
 //!    and continue awaiting the inner future. The inner handler is always given
 //!    a chance to observe the signal and return `Ok` or `Err`, so the outcome
 //!    that flows into the apply hook always reflects the inner's actual return.
+//!    When the phases at the end of the attempt already started, the cancel is
+//!    their deadline, not a handler timeout.
 //! 3. Reset the cancellation flag on the way out so a retry of the same logical
 //!    event starts with a clean context.
 //!
@@ -28,11 +30,11 @@ use derive_builder::Builder;
 use humantime::format_duration;
 use thiserror::Error;
 use tokio::select;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::{budget, with_gate};
+use crate::batch::{phase_start, with_gate};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -264,7 +266,6 @@ where
 
 /// The handler timeout is the budget of a whole run. See
 /// [`RunGate::admits_call`](crate::batch::RunGate::admits_call) for the rule.
-/// A run never joins a lane, so all the time of a call counts.
 impl<T> RunCall for TimeoutHandler<T>
 where
     T: RunCall,
@@ -325,13 +326,14 @@ where
     }
 }
 
-/// Runs `operation` under the handler `timeout`. The time that the operation
-/// waits on a batch lane does not count, so another key's slow shared flush
-/// never cancels this event.
+/// Runs `operation` under the handler `timeout`.
 ///
 /// When the timeout fires first, this signals cancellation through
-/// `context.cancel()`. It then waits for the operation to end, so that the
-/// handler can clean up, and clears the cancel signal.
+/// `context.cancel()`. While the handler call runs, the cancel cuts it. When
+/// the phases at the end of the attempt already started, the cancel only
+/// marks their deadline, and their signal waits for the phase floor. It then
+/// waits for the operation to end, so that the handler can clean up, and
+/// clears the cancel signal.
 pub(crate) async fn run_with_timeout<C, F, R, E>(
     timeout: Duration,
     context: C,
@@ -345,9 +347,11 @@ where
     let start = Instant::now();
     // Pin the operation for the timeout race and cancellation cleanup.
     let mut operation = pin!(operation);
-    let budget = budget(&context, timeout);
 
+    // The operation comes first. So the end of a run with no time left closes
+    // its hold gate before the timeout reads the phase start.
     select! {
+        biased;
         result = &mut operation => {
             debug!(
                 event_type,
@@ -356,12 +360,21 @@ where
             );
             result
         }
-        () = budget => {
-            warn!(
-                event_type,
-                timeout = %format_duration(timeout),
-                "Handler exceeded timeout, signaling cancellation"
-            );
+        () = sleep(timeout) => {
+            if phase_start(&context).is_none() {
+                warn!(
+                    event_type,
+                    timeout = %format_duration(timeout),
+                    "Handler exceeded timeout, signaling cancellation"
+                );
+            } else {
+                debug!(
+                    event_type,
+                    timeout = %format_duration(timeout),
+                    "The handler timeout passed while the batch phases ran. Their signal waits \
+                     for the phase floor."
+                );
+            }
             context.cancel();
 
             // Wait for handler to finish cleanup after cancellation
