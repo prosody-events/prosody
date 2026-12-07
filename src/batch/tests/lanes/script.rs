@@ -161,22 +161,28 @@ impl Attempt {
 }
 
 impl Arbitrary for Case {
-    /// A quarter of the cases are clean. Another quarter are clean except
-    /// that the first attempt poisons one definition, and the other
-    /// definition prepares. That attempt fails phase 1 while its prepared
-    /// object waits in a lane with the work of other keys.
+    /// A quarter of the cases are clean. An eighth are clean except that the
+    /// first attempt poisons one definition, and the other definition
+    /// prepares. That attempt fails phase 1 while its prepared object waits
+    /// in a lane with the work of other keys. Another eighth are clean except
+    /// that the group of one definition prepares and then fails its flush. So
+    /// each member prepares and flushes alone in its phase 2.
     fn arbitrary(g: &mut Gen) -> Self {
-        let kind = u8::arbitrary(g) % 4;
-        let clean = kind < 2;
+        let kind = u8::arbitrary(g) % 8;
+        let clean = kind < 4;
         let mut keys: Vec<Key> = (0..2 + usize::from(u8::arbitrary(g) % 7))
             .map(|_| Key::arbitrary(g, clean))
             .collect();
         let mut defs = [script(g, clean), script(g, clean)];
         let lingers = [linger(g, clean), linger(g, clean)];
-        if kind == 1 {
-            let poisoned = usize::from(bool::arbitrary(g));
-            keys[0].attempts[0].poison[poisoned] = true;
-            defs[1 - poisoned].prepares = true;
+        let def = usize::from(bool::arbitrary(g));
+        if kind == 2 {
+            keys[0].attempts[0].poison[def] = true;
+            defs[1 - def].prepares = true;
+        }
+        if kind == 3 {
+            defs[def].prepares = true;
+            defs[def].fails = Some(Step::Flush);
         }
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {

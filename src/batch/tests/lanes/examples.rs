@@ -149,6 +149,46 @@ async fn a_group_needs_two_members() -> Result<()> {
     Ok(())
 }
 
+/// A member whose deadline passes behind a flight takes its object back from
+/// the gathering, and flushes it alone. It does not wait for the flight.
+#[tokio::test(start_paused = true)]
+async fn a_member_behind_a_flight_flushes_alone() -> Result<()> {
+    let log = Log::default();
+    let make = Make::new(
+        0,
+        Script {
+            late: true,
+            ..PLAIN
+        },
+        &log,
+    );
+    let layout = shared(3);
+    let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
+    let behind = async {
+        sleep(LINGER * 3 / 2).await;
+        let begun = Instant::now();
+        (hold_one(&tables, &handle, 2).await, begun.elapsed())
+    };
+    let flight = join(hold_one(&tables, &handle, 0), hold_one(&tables, &handle, 1));
+    let ended = timeout(GUARD, Box::pin(join(flight, behind))).await;
+    lanes.close().await;
+
+    let Ok((_, (ok, took))) = ended else {
+        bail!("the members did not end");
+    };
+    ensure!(
+        ok && took < layout.lane_limit.get(),
+        "the member behind the flight gave {ok} after {took:?}"
+    );
+    let entries = log.entries();
+    let flew = (entries.iter()).any(|entry| entry.call == Call::Flush && entry.members.len() == 2);
+    ensure!(flew, "the first two members did not fly");
+    let alone = (entries.iter())
+        .any(|entry| entry.landed() && entry.records == [2] && entry.members.is_empty());
+    ensure!(alone, "the member behind the flight did not flush alone");
+    Ok(())
+}
+
 /// The lane task merges outside the seat mutex. So a member can leave while
 /// a merge waits for it, and the merge then ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

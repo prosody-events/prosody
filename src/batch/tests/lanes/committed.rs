@@ -7,6 +7,7 @@ use crate::batch::{Batch, Factory, HoldError, Merge, Signal, batch, register, ru
 use crate::consumer::event_context::EventContext;
 use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
+use crate::test_util::{GlobalMetrics, labels};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::{join, join3, ready};
 use futures::poll;
@@ -16,24 +17,47 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, advance, sleep, timeout};
 
-/// A batch that prepares, and that counts the aborts of its member objects.
-/// A group flush waits until the test opens `gate`. A member object fails its
-/// own prepare when `refuses` is set.
+/// A batch that counts the aborts of its member objects. A group flush waits
+/// until the test opens `gate`.
 struct Gated {
     group: bool,
-    refuses: bool,
+    prepare: Prepare,
     gate: Arc<Notify>,
     aborts: Arc<AtomicUsize>,
 }
 
-/// The close stops a lane task whose group flush ignores its signal. At the
-/// exit of the task, the objects of the members that left the flight end
-/// with `abort`, and the member that stayed gets its object back and runs it
-/// alone.
+/// The prepare of a [`Gated`] object.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prepare {
+    /// The object has no prepare.
+    Without,
+    /// Each prepare passes.
+    Passes,
+    /// The prepare of a member object fails. A group prepare passes.
+    Fails,
+}
+
+/// The close stops a lane task whose group flush ignores its signal after
+/// the commit. At the exit of the task, the objects of the members that left
+/// the flight end with `abort`, and the member that stayed gets its object
+/// back and runs it alone.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_lane_answers_each_member() -> Result<()> {
+    stopped_lane(Prepare::Passes).await
+}
+
+/// [`a_stopped_lane_answers_each_member`] for a group without a prepare. Its
+/// flush is the phase-1 step, so the task stops before the members vote.
+#[tokio::test(start_paused = true)]
+async fn a_lane_stopped_before_its_vote_answers_each_member() -> Result<()> {
+    stopped_lane(Prepare::Without).await
+}
+
+/// Runs three members of one lane whose group flush ignores its signal. Two
+/// members leave the flight, and the close then stops the lane task.
+async fn stopped_lane(prepare: Prepare) -> Result<()> {
     let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
-    let definition = batch(gated(&gate, &aborts, false)).linger(LINGER);
+    let definition = batch(gated(&gate, &aborts, prepare)).linger(LINGER);
     let (handle, tables, lanes) = register(definition, shared(3))?;
     let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second, mut stayed) = (attempt(), attempt(), attempt());
@@ -61,8 +85,8 @@ async fn a_stopped_lane_answers_each_member() -> Result<()> {
 async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     let definitions = (
-        batch(gated(&gate, &aborts, false)).linger(LINGER),
-        batch(gated(&gate, &Arc::default(), true)).linger(LINGER),
+        batch(gated(&gate, &aborts, Prepare::Passes)).linger(LINGER),
+        batch(gated(&gate, &Arc::default(), Prepare::Fails)).linger(LINGER),
     );
     let ((a, b), tables, lanes) = register(definitions, shared(3))?;
     let (a, b) = (&a, &b);
@@ -118,13 +142,15 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
 
 /// A member that reported `ready` and did not see the commit before its lane
 /// task stopped runs its object alone in its phase 2. So the other object of
-/// its attempt flushes, and does not abort in the decide step.
+/// its attempt flushes, and does not abort in the decide step. The duration
+/// metric counts the member's own steps in the `alone` scope.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
+    let metrics = GlobalMetrics::install_global();
     let (gate, kept) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     let definitions = (
-        batch(gated(&gate, &Arc::default(), true)).linger(LINGER),
-        batch(gated(&gate, &kept, false)),
+        batch(gated(&gate, &Arc::default(), Prepare::Fails)).linger(LINGER),
+        batch(gated(&gate, &kept, Prepare::Passes)),
     );
     let layout = shared(3);
     let ((lane, own), tables, lanes) = register(definitions, layout)?;
@@ -178,6 +204,16 @@ async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
     );
     let kept = kept.load(Ordering::Relaxed);
     ensure!(kept == 0, "{kept} objects aborted before phase 2");
+    let alone = labels([
+        ("category", "transient"),
+        ("method", "pre_flush"),
+        ("scope", "alone"),
+    ]);
+    let points = metrics.points("prosody.batch.duration")?;
+    ensure!(
+        points.iter().any(|(labels, _)| *labels == alone),
+        "no refused prepare counted in the alone scope: {points:?}"
+    );
     Ok(())
 }
 
@@ -195,8 +231,9 @@ impl Batch for Gated {
         &mut self,
         _signal: Signal<'_>,
     ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
-        let refused = self.refuses && !self.group;
-        Some(ready(if refused { Err(FAILED) } else { Ok(()) }))
+        let refused = self.prepare == Prepare::Fails && !self.group;
+        (self.prepare != Prepare::Without)
+            .then(|| ready(if refused { Err(FAILED) } else { Ok(()) }))
     }
 
     fn abort(self) -> impl Future<Output = Result<(), ProbeError>> {
@@ -213,17 +250,17 @@ impl Merge for Gated {
     }
 }
 
-/// A factory of [`Gated`] objects that share `gate` and count their aborts
-/// in `aborts`.
+/// A factory of [`Gated`] objects with `prepare` that share `gate` and count
+/// their aborts in `aborts`.
 fn gated(
     gate: &Arc<Notify>,
     aborts: &Arc<AtomicUsize>,
-    refuses: bool,
+    prepare: Prepare,
 ) -> impl Factory<Batch = Gated> {
     let (gate, aborts) = (Arc::clone(gate), Arc::clone(aborts));
     move || Gated {
         group: false,
-        refuses,
+        prepare,
         gate: Arc::clone(&gate),
         aborts: Arc::clone(&aborts),
     }
