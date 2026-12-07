@@ -41,10 +41,6 @@ pub(crate) enum Order {
 /// [`Sources::commit`] is the only step in settle that commits a source.
 pub(crate) struct Recorded(());
 
-/// Shows that a context has no session, so it has no stage and no dedup
-/// record. Only [`settle_lifecycle`] makes this value.
-pub(super) struct NoSession(());
-
 /// The sources that one settle resolves, each with the result of its own
 /// call, in offset order.
 ///
@@ -104,12 +100,6 @@ type Ended<O, E> = Map<Chain<Once<O>, IntoIter<O>>, fn(O) -> Result<O, E>>;
 
 impl From<Restored> for Recorded {
     fn from(_: Restored) -> Self {
-        Self(())
-    }
-}
-
-impl From<NoSession> for Recorded {
-    fn from(_: NoSession) -> Self {
         Self(())
     }
 }
@@ -241,11 +231,12 @@ where
 
 /// Binds the sealed session lifecycle of `context` for the settlement
 /// boundary. Fails only when the context is terminated, because
-/// [`LifecycleAccess`] ignores registration.
-pub(super) fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, NoSession> {
+/// [`LifecycleAccess`] ignores registration. A context with no session has
+/// no stage and no dedup record, so the failure is a [`Recorded`].
+pub(super) fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, Recorded> {
     context
         .state(Registered::new(LifecycleAccess))
-        .map_err(|_| NoSession(()))
+        .map_err(|_| Recorded(()))
 }
 
 /// Closes [`Sources`] to this module.

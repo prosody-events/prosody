@@ -193,8 +193,8 @@ where
     // has none. It has no state to settle.
     let lifecycle = match settle_lifecycle(&context) {
         Ok(lifecycle) => lifecycle,
-        Err(no_session) => {
-            let results = sources.commit(no_session.into()).await;
+        Err(recorded) => {
+            let results = sources.commit(recorded).await;
             fire_apply_hooks(handler, &context, true, results).await;
             return Settled::Committed;
         }
