@@ -12,12 +12,14 @@ use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
 use crate::consumer::Uncommitted;
+use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::Outputs;
 use crate::consumer::middleware::run::{RunSources, SplitCause};
 use crate::consumer::partition::Rest;
 use crate::error::RetryAlert;
-use crate::state::access::StateAccessError;
+use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
+use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Promoted, Restored, StateLifecycle,
 };
@@ -36,8 +38,12 @@ pub(crate) enum Order {
 /// Shows that the sources can commit. Each dedup record that a success
 /// requires landed, or the result requires none, because the stage restored
 /// or the context has no session. Only this module makes this value, and
-/// [`Sources::commit`] is the only step that commits a source.
+/// [`Sources::commit`] is the only step in settle that commits a source.
 pub(crate) struct Recorded(());
+
+/// Shows that a context has no session, so it has no stage and no dedup
+/// record. Only [`settle_lifecycle`] makes this value.
+pub(super) struct NoSession(());
 
 /// The sources that one settle resolves, each with the result of its own
 /// call, in offset order.
@@ -102,9 +108,8 @@ impl From<Restored> for Recorded {
     }
 }
 
-/// A context with no session has no stage and no dedup record.
-impl From<StateAccessError> for Recorded {
-    fn from(_: StateAccessError) -> Self {
+impl From<NoSession> for Recorded {
+    fn from(_: NoSession) -> Self {
         Self(())
     }
 }
@@ -232,6 +237,15 @@ where
         let (guards, results) = self.into_parts();
         abort(guards, results)
     }
+}
+
+/// Binds the sealed session lifecycle of `context` for the settlement
+/// boundary. Fails only when the context is terminated, because
+/// [`LifecycleAccess`] ignores registration.
+pub(super) fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, NoSession> {
+    context
+        .state(Registered::new(LifecycleAccess))
+        .map_err(|_| NoSession(()))
 }
 
 /// Closes [`Sources`] to this module.

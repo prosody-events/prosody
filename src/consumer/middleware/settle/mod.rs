@@ -25,17 +25,15 @@ use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::SplitCause;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
-use crate::state::access::StateAccessError;
-use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{MarkerIdentity, MessageMarker, StateLifecycle, restore};
-use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
+use crate::state::session::{OpPermit, StageResult, StageVote};
 
 mod sources;
 
 pub(crate) use sources::{Many, One};
-use sources::{Order, Recorded, Sources};
+use sources::{Order, Recorded, Sources, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -195,8 +193,8 @@ where
     // has none. It has no state to settle.
     let lifecycle = match settle_lifecycle(&context) {
         Ok(lifecycle) => lifecycle,
-        Err(error) => {
-            let results = sources.commit(error.into()).await;
+        Err(no_session) => {
+            let results = sources.commit(no_session.into()).await;
             fire_apply_hooks(handler, &context, true, results).await;
             return Settled::Committed;
         }
@@ -376,13 +374,6 @@ fn record_required<L: StateLifecycle>(
 ) -> impl Future<Output = bool> {
     let write = move || lifecycle.record_marker(marker, MarkerWrite(()));
     retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
-}
-
-/// Binds the sealed session lifecycle of `context` for the settlement
-/// boundary. Fails only when the context is terminated, because
-/// [`LifecycleAccess`] ignores registration.
-fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State, StateAccessError> {
-    context.state(Registered::new(LifecycleAccess))
 }
 
 /// Calls the apply hook of each result. `results` are in offset order.
