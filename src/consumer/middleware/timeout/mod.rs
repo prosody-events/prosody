@@ -13,8 +13,6 @@
 //!    and continue awaiting the inner future. The inner handler is always given
 //!    a chance to observe the signal and return `Ok` or `Err`, so the outcome
 //!    that flows into the apply hook always reflects the inner's actual return.
-//!    When the phases at the end of the attempt already started, the cancel is
-//!    their deadline, not a handler timeout.
 //! 3. Reset the cancellation flag on the way out so a retry of the same logical
 //!    event starts with a clean context.
 //!

@@ -42,8 +42,7 @@ use tokio::time::Instant;
 /// commit that drops cancels only its wait. Its serve still runs, and a later
 /// commit waits for that serve.
 ///
-/// The gate also records when the phases of each attempt start, which is when
-/// its handler call returns.
+/// The gate records the phase start that [`phase_start`] reads.
 ///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
@@ -112,14 +111,13 @@ enum Hold {
     Unarmed,
     /// The attempt's handler call runs.
     Open(Armed),
-    /// The handler call of the attempt at `epoch` returned at `start`. The
-    /// attempt's phases started then.
+    /// The handler call of the attempt at `epoch` returned at `start`.
     Closed { epoch: AttemptEpoch, start: Instant },
 }
 
 impl HoldGate {
-    /// The lane access of a run of the phases. `join` is whether the run may
-    /// join a lane, per [`Share`].
+    /// Whether a run of the phases may join a lane, per [`Share`]. `join` is
+    /// whether its attempt may join.
     pub(super) fn share(&self, join: bool) -> Share {
         Share {
             join: join && !self.state.lock().queued,
@@ -364,11 +362,10 @@ impl Share {
 /// call returned. `None` while the call runs, before the attempt, and for a
 /// context without a session.
 ///
-/// Handler time ends when the handler call returns. The phases at the end of
-/// the attempt are phase time. The handler timeout never cuts them, and
-/// telemetry never counts them as handler time, because both read this
-/// start. The epoch check keeps the phase start of an earlier attempt of the
-/// session from counting for the next one.
+/// The phases at the end of the attempt are phase time. The handler timeout
+/// never cuts them, and telemetry never counts them as handler time, because
+/// both read this start. The epoch check keeps the phase start of an earlier
+/// attempt of the session from counting for the next one.
 pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return None;

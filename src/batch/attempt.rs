@@ -81,10 +81,9 @@ pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
 /// every object, discards the held work, stages nothing, and returns the
 /// handler's error. A failed phase, a failed mid-handler commit, or a live
 /// guard at one aborts each object whose flush did not return `Ok`, and
-/// returns the failure with the call's output. The phases get at least
-/// `floor` after they start, and the longest lane wait when their objects
-/// join a lane. Their signal never fires before the attempt's cancel. `join`
-/// is whether its objects may join lanes.
+/// returns the failure with the call's output. The phases get the floor that
+/// [`apply`] describes, and their signal never fires before the attempt's
+/// cancel. `join` is whether its objects may join lanes.
 pub(crate) async fn run<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,

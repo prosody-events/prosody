@@ -85,15 +85,15 @@ struct Harness<'a, S: Subject> {
 
 /// The attempts of different keys share flushes, and no key sees another.
 ///
-/// Each attempt has the outcome of its key's run alone, and the handler
-/// timeout never cuts a handler call. Each record of a successful attempt lands in exactly
-/// one successful flush. A prepared object flushes only after the stage of
-/// each attempt whose work it holds voted `Ready`. Each object ends once,
-/// no `abort` or `post_flush` fails, and a group object gets no `post_flush`.
-/// A gathering of one never makes a group object. No attempt passes the
-/// timeout plus three lane limits. After the lanes close, every member place
-/// is free. An attempt that may not join a lane never reaches a group. A
-/// clean run shares at least one flush.
+/// Each attempt has the outcome of its key's run alone, and the handler timeout
+/// never cuts a handler call. Each record of a successful attempt lands in
+/// exactly one successful flush. A prepared object flushes only after the stage
+/// of each attempt whose work it holds voted `Ready`. Each object ends once, no
+/// `abort` or `post_flush` fails, and a group object gets no `post_flush`. A
+/// gathering of one never makes a group object. No attempt passes the timeout
+/// plus three lane limits. After the lanes close, every member place is free.
+/// An attempt that may not join a lane never reaches a group. A clean run
+/// shares at least one flush.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);

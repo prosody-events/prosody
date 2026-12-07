@@ -99,7 +99,9 @@ impl MockHandler {
             }
         };
         if self.phases {
-            in_phases(&context, wait).await
+            in_phases(&context, wait)
+                .await
+                .unwrap_or(Err(TestError("no session")))
         } else {
             wait.await
         }
@@ -266,7 +268,7 @@ fn prop_timeout_cancels_only_an_overrun() {
             if stale {
                 // An earlier attempt on the same hold gate ran its phases.
                 let earlier = MockEventContext::new().with_session(session);
-                in_phases(&earlier, ready(())).await;
+                in_phases(&earlier, ready(())).await?;
             }
             let start = Instant::now();
             let result = if timer {

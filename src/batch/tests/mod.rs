@@ -105,13 +105,21 @@ where
 
 /// Runs `work` as the phases of the attempt of `context` run: after its
 /// handler call returned.
-pub(crate) async fn in_phases<C: EventContext, F: Future>(context: &C, work: F) -> F::Output {
-    if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
-        let holds = session.holds();
-        holds.arm(&()).await;
-        drop(holds.gate().close());
-    }
-    work.await
+///
+/// # Errors
+///
+/// When `context` has no session.
+pub(crate) async fn in_phases<C: EventContext, F: Future>(
+    context: &C,
+    work: F,
+) -> color_eyre::Result<F::Output> {
+    let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
+        bail!("the context has no session");
+    };
+    let holds = session.holds();
+    holds.arm(&()).await;
+    drop(holds.gate().close());
+    Ok(work.await)
 }
 
 /// The handler's output of an attempt that succeeded.

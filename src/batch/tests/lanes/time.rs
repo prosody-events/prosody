@@ -10,7 +10,6 @@ use crate::consumer::middleware::tests::test_support::MockEventContext;
 use color_eyre::eyre::{Result, ensure};
 use futures::future::join3;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-
 use std::time::Duration;
 use tokio::select;
 use tokio::time::{Instant, sleep};

@@ -54,7 +54,7 @@ use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
 use crate::error::ClassifyError;
-use crate::telemetry::event::{KeyState, TimerEventType};
+use crate::telemetry::event::TimerEventType;
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
 use crate::{Key, Offset, Partition, Topic};
@@ -158,8 +158,7 @@ where
         result
     }
 
-    /// Reports how a handler call ended. Handler time ends when the call
-    /// returned, so the event leaves out the phases at the end of its attempt.
+    /// Reports how a handler call ended, without the time of its phases.
     fn handler_ended<C: EventContext>(
         &self,
         key: Key,
@@ -168,12 +167,7 @@ where
         result: &Result<T::Output, T::Error>,
     ) {
         let phases = phase_start(context).map_or(Duration::ZERO, |start| start.elapsed());
-        let state = if result.is_ok() {
-            KeyState::HandlerSucceeded
-        } else {
-            KeyState::HandlerFailed
-        };
-        self.sender.handler_ended(key, demand_type, phases, state);
+        self.sender.handler_ended(key, demand_type, phases, result);
     }
 
     /// Reports how the message at `offset` ended.

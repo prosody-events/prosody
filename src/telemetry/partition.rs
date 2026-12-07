@@ -261,16 +261,20 @@ impl TelemetryPartitionSender {
         );
     }
 
-    /// Emits the end of a handler call in `state`. `phases` is the time since
-    /// the call returned. The event's time leaves it out, so handler time ends
-    /// when the call returned.
-    pub(crate) fn handler_ended(
+    /// Emits the end of a handler call that returned `result`. `phases` is
+    /// the time since the call returned, and the event's time leaves it out.
+    pub(crate) fn handler_ended<T, E>(
         &self,
         key: Key,
         demand_type: DemandType,
         phases: Duration,
-        state: KeyState,
+        result: &Result<T, E>,
     ) {
+        let state = if result.is_ok() {
+            KeyState::HandlerSucceeded
+        } else {
+            KeyState::HandlerFailed
+        };
         let now = self.clock.now();
         let _ = self.tx.send(TelemetryEvent {
             timestamp: now.checked_sub(phases).unwrap_or(now),

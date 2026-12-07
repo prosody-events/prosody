@@ -1,5 +1,6 @@
 //! One timed call of a batch method: its span, its duration metric, and the
-//! category of its failure.
+//! category of its failure. The module also records the duration of the
+//! phases of each attempt.
 
 use super::error::{BatchFailure, Method, PhaseFailure};
 use super::{Batch, Signal};
@@ -154,8 +155,8 @@ where
     }
 }
 
-/// Records the duration of the phases of an attempt that started at
-/// `started`. `category` is the category of the attempt's failure, if any.
+/// Records the duration of an attempt's phases, which started at `started`.
+/// `category` is the category of their failure, if any.
 pub(super) fn phases_ended(started: Instant, category: Option<ErrorCategory>) {
     PHASES.record(
         started.elapsed().as_secs_f64(),

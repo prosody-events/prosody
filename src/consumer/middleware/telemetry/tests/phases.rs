@@ -130,11 +130,7 @@ fn prop_handler_interval_ends_at_return() {
         })?;
 
         let failed = fails || abandoned;
-        ensure!(
-            result.is_ok() != failed,
-            "the attempt failed: {}",
-            result.is_err()
-        );
+        ensure!(result.is_ok() != failed, "attempt error {:?}", result.err());
         let events = collect_events(&mut rx);
         let keys: Vec<_> = events
             .iter()
