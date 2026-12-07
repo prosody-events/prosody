@@ -1,10 +1,10 @@
 //! A shutdown phase or a terminal error during a run.
 //!
 //! The leaf sends a phase at one call of a run of one key. A drain stops the
-//! run after that call. A cancel during the promote abandons the run, so no
-//! source commits. A terminal error abandons the run, and a run and a single
-//! message share one abort alert for each partition assignment. No case
-//! leaves a staged row.
+//! run after that call. A cancel during the promote or the dedup record
+//! abandons the run, so no source commits. A terminal error abandons the
+//! run, and a run and a single message share one abort alert for each
+//! partition assignment. No case leaves a staged row.
 
 use std::iter::repeat;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{COUNT, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
-use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::middleware::tests::test_support::{TestError, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::{Arrival, Runs};
@@ -47,6 +47,13 @@ pub(super) struct Signal {
     pub(super) shutdown: Arc<watch::Sender<ShutdownPhase>>,
 }
 
+/// A dedup store that refuses each record with `refusal`, if it has one.
+#[derive(Clone)]
+struct Refusing {
+    inner: MemoryDeduplicationStore,
+    refusal: Option<ErrorCategory>,
+}
+
 /// What a signaled run left: the leaf's calls, the committed offset, the
 /// recorded dedup ids, and whether a staged row remains.
 struct Signaled {
@@ -54,6 +61,23 @@ struct Signaled {
     watermark: Option<i64>,
     records: usize,
     residue: bool,
+}
+
+impl DeduplicationStore for Refusing {
+    type Error = TestError;
+
+    async fn exists(&self, id: Uuid) -> Result<bool, TestError> {
+        let Ok(found) = self.inner.exists(id).await;
+        Ok(found)
+    }
+
+    async fn insert(&self, id: Uuid) -> Result<(), TestError> {
+        if let Some(category) = self.refusal {
+            return Err(TestError(category));
+        }
+        let Ok(()) = self.inner.insert(id).await;
+        Ok(())
+    }
 }
 
 /// A drain at call `k` of a run stops the run after call `k`. The calls that
@@ -76,7 +100,14 @@ fn prop_drain_stops_a_run() {
         let poison =
             Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent);
         let signal = Some((at, ShutdownPhase::Draining));
-        let ran = paused(signaled_run(&steps, length, signal, Some(poison), None))?;
+        let ran = paused(signaled_run(
+            &steps,
+            length,
+            signal,
+            Some(poison),
+            None,
+            None,
+        ))?;
 
         let rejected = steps[..at].contains(&Step::Poison);
         let (watermark, records) = match (rejected, at) {
@@ -105,26 +136,32 @@ fn prop_drain_stops_a_run() {
     QuickCheck::new().quickcheck(property as fn(Vec<u8>, u8) -> Result<()>);
 }
 
-/// A run whose promote shutdown stops commits no source and records no id.
-/// The next owner rolls the stage back, so every message runs again. The
-/// store fails the promote with a transient error or a rejection, and both
-/// repeat until shutdown.
+/// A run whose promote or dedup record shutdown stops commits no source and
+/// records no id. The store fails the step with a transient error or a
+/// rejection, and both repeat until shutdown. The record comes after a
+/// promote that landed, and only the record lets the sources commit.
 #[test]
-fn prop_shutdown_in_promote_commits_nothing() {
-    fn property(length: u8, permanent: bool) -> Result<()> {
+fn prop_shutdown_in_settle_commits_nothing() {
+    fn property(length: u8, permanent: bool, record: bool) -> Result<()> {
         let length = usize::from(length % 7 + 2);
         let category = if permanent {
             ErrorCategory::Permanent
         } else {
             ErrorCategory::Transient
         };
-        let poison = Poison::Collection(StateName::try_new(COUNT)?, category);
+        let (poison, refusal) = if record {
+            (None, Some(category))
+        } else {
+            let count = StateName::try_new(COUNT)?;
+            (Some(Poison::Collection(count, category)), None)
+        };
         let steps = vec![Step::Count; length];
         let ran = paused(signaled_run(
             &steps,
             length,
             None,
-            Some(poison),
+            poison,
+            refusal,
             Some(OUTAGE),
         ))?;
         ensure!(ran.calls == length, "{} calls ran", ran.calls);
@@ -136,7 +173,7 @@ fn prop_shutdown_in_promote_commits_nothing() {
         ensure!(ran.records == 0, "{} ids recorded", ran.records);
         Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(u8, bool) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, bool, bool) -> Result<()>);
 }
 
 /// A run that a terminal error abandons shares the partition's message abort
@@ -154,7 +191,7 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
             ] {
                 let (events, _guard) = capture_events(level);
                 let steps = vec![Step::Terminal; length];
-                let ran = paused(signaled_run(&steps, 2, Some((1, phase)), None, None))?;
+                let ran = paused(signaled_run(&steps, 2, Some((1, phase)), None, None, None))?;
                 ensure!(
                     ran.watermark.is_none(),
                     "offset {:?} committed",
@@ -176,13 +213,15 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
 
 /// Processes one message of one key for each of `steps`, in the runs of up
 /// to `limit` that they form on one partition assignment. The leaf sends the
-/// phase of a `signal` at the call that it names, and the cell store applies
-/// `poison`. After an `outage`, the partition cancels.
+/// phase of a `signal` at the call that it names. The cell store applies
+/// `poison`, and the dedup store refuses each record with `refusal`. After an
+/// `outage`, the partition cancels.
 async fn signaled_run(
     steps: &[Step],
     limit: usize,
     signal: Option<(usize, ShutdownPhase)>,
     poison: Option<Poison>,
+    refusal: Option<ErrorCategory>,
     outage: Option<Duration>,
 ) -> Result<Signaled> {
     let raw = MemoryCellStore::new(MemoryCells::new());
@@ -190,9 +229,13 @@ async fn signaled_run(
     cell.set_poison(poison);
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
+    let refusing = Refusing {
+        inner: dedup.clone(),
+        refusal,
+    };
     let manager = test_manager(
         cell,
-        dedup.clone(),
+        refusing,
         registry()?,
         segment,
         (),

@@ -25,20 +25,25 @@ use std::time::Duration;
 
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use super::*;
 use crate::consumer::EventHandler;
 use crate::consumer::Uncommitted;
+use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_message_from,
 };
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::error::ErrorCategory;
 use crate::state::marker::RunList;
+use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::test_support::setup_timer_manager;
 
 /// Test error with a fixed classification and a tag naming the raising site,
 /// so expected hook logs stay distinguishable.
@@ -344,6 +349,34 @@ async fn after_commit_for_timer_path_with_ok_output() {
         vec![HookEvent::Handler, HookEvent::AfterCommit(Ok(99))],
         "timer Ok path: handler then after_commit with sentinel",
     );
+}
+
+/// A context that the partition invalidated has no session, so it has no
+/// state to settle. Settle commits its source and fires the commit hook.
+#[tokio::test]
+async fn invalidated_context_commits_its_source() -> color_eyre::Result<()> {
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
+    let context = PartitionEventContext::new(
+        "key".into(),
+        shutdown.subscribe(),
+        watch::channel(false),
+        timers,
+        UnavailableState::<serde_json::Value>::new(),
+    );
+    context.clone().invalidate();
+    let handler = ProbeHandler::ok(7);
+    let (guard, committed, aborted) = RecordingGuard::new();
+
+    settle(&handler, context, One(guard, Ok(7))).await;
+
+    let ends = (
+        committed.load(Ordering::SeqCst),
+        aborted.load(Ordering::SeqCst),
+    );
+    assert_eq!(ends, (1, 0), "the source commits once");
+    assert_eq!(*handler.log.lock(), vec![HookEvent::AfterCommit(Ok(7))]);
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
 }
 
 /// Minimal pass-through middleware to verify the composition contract.

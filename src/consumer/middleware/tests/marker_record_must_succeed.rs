@@ -1,15 +1,17 @@
 //! The success-path marker record is **must-succeed**: `settle` retries a
 //! failed record of ANY category — Transient, Terminal, and Permanent alike —
-//! until the marker lands. The marker is framework bookkeeping, never a data
-//! rejection. A skipped record can let a committed message run again after
-//! a later event replaces its collection evidence. The
-//! marker itself is the session's boundary-readable event identity
-//! (`message_marker()`), so these pins also prove the identity sources: a
-//! message session records its `EventRef` dedup id; a pure timer session
-//! records nothing.
+//! until the marker lands. Only shutdown stops it, and then the source
+//! aborts. The marker is framework bookkeeping, never a data rejection. A
+//! skipped record can let a committed message run again after a later event
+//! replaces its collection evidence. The marker itself is the session's
+//! boundary-readable event identity (`message_marker()`), so these pins also
+//! prove the identity sources: a message session records its `EventRef`
+//! dedup id; a pure timer session records nothing.
 use super::*;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::middleware::tests::test_support::{committed_value, is_provisional, paused};
+use crate::consumer::middleware::tests::test_support::{
+    TestError as StoreError, committed_value, is_provisional, paused,
+};
 use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::state::descriptor::{Registered, ValueDescriptor, value_state};
@@ -27,29 +29,19 @@ use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 use serde_json::json;
 use std::future::ready;
-use thiserror::Error;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-/// Marker-store failure with a configured classification.
-#[derive(Debug, Error)]
-#[error("mock marker store failed ({0:?})")]
-struct MockMarkerError(ErrorCategory);
-
-impl ClassifyError for MockMarkerError {
-    fn classify_error(&self) -> ErrorCategory {
-        self.0
-    }
-}
-
 /// Oracle whose `record_message` fails a configured number of times with a
 /// configured category before succeeding, logging every recorded id;
-/// `resolve` always answers Committed.
+/// `resolve` always answers Committed. With `stop`, each failure requests
+/// shutdown of that context.
 #[derive(Clone)]
 struct FlakyMarkerDedup {
     remaining: Arc<AtomicUsize>,
     category: ErrorCategory,
     recorded: Arc<Mutex<Vec<Uuid>>>,
+    stop: Option<MockEventContext>,
 }
 
 impl FlakyMarkerDedup {
@@ -58,6 +50,7 @@ impl FlakyMarkerDedup {
             remaining: Arc::new(AtomicUsize::new(fail_count)),
             category,
             recorded: Arc::default(),
+            stop: None,
         }
     }
 
@@ -67,7 +60,7 @@ impl FlakyMarkerDedup {
 }
 
 impl DeduplicationStore for FlakyMarkerDedup {
-    type Error = MockMarkerError;
+    type Error = StoreError;
 
     fn insert(&self, dedup_id: Uuid) -> impl Future<Output = Result<(), Self::Error>> {
         // While the countdown is positive, decrement it and inject one
@@ -77,7 +70,10 @@ impl DeduplicationStore for FlakyMarkerDedup {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return ready(Err(MockMarkerError(self.category)));
+            if let Some(context) = &self.stop {
+                context.request_shutdown();
+            }
+            return ready(Err(StoreError(self.category)));
         }
         self.recorded.lock().push(dedup_id);
         ready(Ok(()))
@@ -134,12 +130,13 @@ fn flaky_session(
     Ok((session, cell_store, cart_id))
 }
 
-/// The error-path marker gate. A final Permanent error of a message records
-/// its marker best-effort, so the failure deduplicates on redelivery. A final
-/// Transient error records no marker. A pure timer records no message marker
-/// on any path, because its session has no `message_marker()`. No final error
-/// stages the buffered write, and only a timer success promotes it. Every
-/// final commits its source.
+/// The marker gate of each final result. A success of a message records its
+/// marker. A final Permanent error of a message records its marker
+/// best-effort, so the failure deduplicates on redelivery. A final Transient
+/// error records no marker. A pure timer records no message marker on any
+/// path, because its session has no `message_marker()`. No final error
+/// stages the buffered write, and only a success promotes it. Every final
+/// commits its source.
 #[tokio::test]
 async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
     let message = EventRef::Message { dedup_id: DEDUP_ID };
@@ -150,6 +147,7 @@ async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
     ));
     let (permanent, transient) = (ErrorCategory::Permanent, ErrorCategory::Transient);
     let cases = [
+        (message, Ok(0), vec![DEDUP_ID]),
         (message, Err(permanent), vec![DEDUP_ID]),
         (message, Err(transient), vec![]),
         (timer, Ok(0), vec![]),
@@ -192,23 +190,29 @@ async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
     Ok(())
 }
 
-/// Store failures cannot skip the message dedup record or source commit.
-/// The source commits once, after the dedup record succeeds.
-/// Each iteration uses paused time for retry backoff.
+/// Store failures cannot skip the message dedup record. The source commits
+/// once, after the dedup record succeeds. With `stop`, each failure requests
+/// shutdown, so a record that fails stops, and the source aborts after the
+/// promote. Each iteration uses paused time for retry backoff.
 #[test]
-fn prop_marker_record_self_heals_to_certified_commit() {
-    fn property(fail_count: u8, category_sel: u8) -> Result<()> {
+fn prop_marker_record_gates_the_commit() {
+    fn property(fail_count: u8, category_sel: u8, stop: bool) -> Result<()> {
         let fail_count = usize::from(fail_count % 6);
         let category = match category_sel % 3 {
             0 => ErrorCategory::Transient,
             1 => ErrorCategory::Permanent,
             _ => ErrorCategory::Terminal,
         };
+        let lands = !stop || fail_count == 0;
         paused(async move {
-            let dedup = FlakyMarkerDedup::new(fail_count, category);
+            let partition = MockEventContext::new();
+            let dedup = FlakyMarkerDedup {
+                stop: stop.then(|| partition.sibling()),
+                ..FlakyMarkerDedup::new(fail_count, category)
+            };
             let event = EventRef::Message { dedup_id: DEDUP_ID };
             let (session, cell_store, cart_id) = flaky_session(dedup.clone(), event)?;
-            let context = MockEventContext::new().with_session(session);
+            let context = partition.with_session(session);
             let handle = context.state(Registered::new(cart()))?;
             handle.set(json!({ "x": 1_i32 })).await?;
 
@@ -223,18 +227,18 @@ fn prop_marker_record_self_heals_to_certified_commit() {
             let recorded = dedup.recorded();
             let provisional = is_provisional(&cell_store, &cart_id).await?;
             let promoted = committed_value(&cell_store, &cart_id).await?.is_some();
+            let expected: &[Uuid] = if lands { &[DEDUP_ID] } else { &[] };
             ensure!(
-                committed == 1
-                    && aborted == 0
-                    && recorded == vec![DEDUP_ID]
+                (committed, aborted) == (usize::from(lands), usize::from(!lands))
+                    && recorded == expected
                     && !provisional
                     && promoted,
-                "category={category:?} fail_count={fail_count}: committed={committed} \
+                "category={category:?} fail_count={fail_count} stop={stop}: committed={committed} \
                  aborted={aborted} recorded={recorded:?} provisional={provisional} \
                  promoted={promoted}"
             );
             Ok(())
         })
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, bool) -> Result<()>);
 }
