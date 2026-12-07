@@ -274,12 +274,14 @@ fn prop_foreign_batch_attempt_equivalence() {
 }
 
 /// Across attempts that end in any way, also by a dropped future, Prosody
-/// makes each object once per attempt and drops it once. No object both
-/// aborts and reaches `post_flush`, and an object reaches `post_flush` only
-/// after its flush. In an attempt that ends, an object whose flush returned
-/// `Ok` never aborts. No `abort` or `post_flush` fails. Each attempt returns
-/// its row and empties its slots, so the next attempt on the single row
-/// starts at once.
+/// makes each object once per attempt and drops it once. The first step of
+/// an object is its prepare exactly when its definition prepares. No object
+/// both aborts and reaches `post_flush`, and an object reaches `post_flush`
+/// only after its flush.
+///
+/// In an attempt that ends, an object whose flush returned `Ok` never aborts.
+/// No `abort` or `post_flush` fails. Each attempt returns its row and empties
+/// its slots, so the next attempt on the single row starts at once.
 #[test]
 fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Typed> as fn(Attempts) -> TestResult);
@@ -366,6 +368,13 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     || unflushed.any(|call| *call == Call::PostFlush)
                     || calls.last().is_some_and(|call| *call != Call::Dropped);
                 ensure!(!broken, "attempt {index}, object {id}: {calls:?}");
+                let step = calls
+                    .iter()
+                    .find(|call| matches!(call, Call::PreFlush | Call::Flush));
+                ensure!(
+                    step.is_none_or(|step| (*step == Call::PreFlush) == script.prepares[id]),
+                    "attempt {index}, object {id} broke the prepare of its definition: {calls:?}"
+                );
                 let landed = calls.contains(&Call::Flush) && fault.flush.is_none();
                 ensure!(
                     ended.is_none() || !landed || count(Call::Abort) == 0,
