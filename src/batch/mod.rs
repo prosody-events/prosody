@@ -91,7 +91,7 @@ pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
 pub(crate) use hold::{HoldGate, Holds, RunGate, phase_start, with_gate};
 pub(crate) use lane::Lanes;
 pub use set::DefinitionSet;
-pub(crate) use set::{Layout, register};
+pub(crate) use set::{Layout, MAX_PLACES, register};
 pub use signal::Signal;
 use table::Table;
 pub(crate) use tables::Tables;

@@ -7,7 +7,7 @@
 
 use crate::PeerConfiguration;
 use crate::Topic;
-use crate::batch::Layout;
+use crate::batch::{Layout, MAX_PLACES};
 use crate::cassandra::{CassandraConfiguration, config::CassandraConfigurationBuilderError};
 use crate::consumer::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
@@ -41,9 +41,6 @@ use crate::telemetry::emitter::TelemetryEmitterConfiguration;
 use crate::timers::TimerType;
 use strum::EnumCount;
 use thiserror::Error;
-
-/// The most member places of a subscription's lanes.
-const MAX_PLACES: usize = 128;
 
 /// Builder configuration for consumer and middleware components.
 ///
@@ -267,9 +264,8 @@ impl ModeConfiguration {
     /// Each in-flight event holds one row. The consumer holds at most
     /// `max_uncommitted` messages, and the same count of timers of each type.
     /// The lanes of the subscription have at most this many members: the
-    /// smallest of 128, half the concurrency, and half of `max_uncommitted`.
-    /// So half of each permit stays for other work. The bound of 128 keeps
-    /// the span links of a group in the default OpenTelemetry link limit.
+    /// smallest of [`MAX_PLACES`], half the concurrency, and half of
+    /// `max_uncommitted`. So half of each permit stays for other work.
     ///
     /// # Errors
     ///

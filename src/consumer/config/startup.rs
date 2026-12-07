@@ -6,11 +6,11 @@ use humantime::format_duration;
 use std::time::Duration;
 use thiserror::Error;
 
-/// The lane limit of a consumer: a quarter of the smaller of the handler
-/// timeout and the stall threshold less the timeout. A flight has this long
-/// beyond its linger, and a lane close waits this long. The phases of an
-/// attempt of a high-level subscription get at least this long after the
-/// handler deadline.
+/// The lane limit of a consumer: a quarter of the smaller of two values. The
+/// values are the handler timeout, and the stall threshold less the timeout.
+/// A flight has this long beyond its linger. A lane close waits this long.
+/// The phases of an attempt of a high-level subscription get at least this
+/// long after the handler deadline.
 ///
 /// The limit is never zero. Outside tests, only [`LaneLimit::new`] makes one,
 /// and it refuses a timeout and a stall threshold that give zero. So no later

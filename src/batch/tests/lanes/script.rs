@@ -185,7 +185,7 @@ impl Arbitrary for Case {
             places: if clean {
                 PLACES
             } else {
-                *g.choose(&[1, 2, 2, 3, 3, PLACES, PLACES, PLACES])
+                *g.choose(&[0, 1, 2, 3, 3, PLACES, PLACES, PLACES])
                     .unwrap_or(&2)
             },
             keys,

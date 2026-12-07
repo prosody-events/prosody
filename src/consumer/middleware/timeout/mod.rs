@@ -128,8 +128,7 @@ impl TimeoutConfiguration {
     /// The handler timeout: the configured value, or 80% of
     /// `stall_threshold`.
     pub(crate) fn effective(&self, stall_threshold: Duration) -> Duration {
-        self.timeout
-            .unwrap_or_else(|| stall_threshold.saturating_mul(4) / 5)
+        self.timeout.unwrap_or_else(|| stall_threshold / 5 * 4)
     }
 }
 

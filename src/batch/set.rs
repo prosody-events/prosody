@@ -18,6 +18,10 @@ use tracing::info;
 /// definitions that it used in eight bits.
 pub(super) const MAX_DEFINITIONS: usize = 8;
 
+/// The most member places of a subscription's lanes. The bound keeps the
+/// span links of a group in the default OpenTelemetry link limit.
+pub(crate) const MAX_PLACES: usize = 128;
+
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
 /// or a flat tuple of up to eight definitions. `subscribe_with` builds the
 /// handler from its handles, which come in the same order.
@@ -134,7 +138,7 @@ impl Setup {
     /// Checks that a definition with `linger` can form a lane: the linger is
     /// at most the lane limit, and the subscription has at least two member
     /// places.
-    fn lane<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
+    fn check_lane<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
         let limit = self.layout.lane_limit;
         if linger > limit.get() {
             return Err(BatchConfigurationError::Linger {
@@ -208,7 +212,7 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self(Lingers { kind, linger }) = self;
-        setup.lane::<K::Batch>(linger)?;
+        setup.check_lane::<K::Batch>(linger)?;
         let Setup {
             subscription,
             layout,

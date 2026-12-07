@@ -1,7 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
-use super::set::MAX_DEFINITIONS;
+use super::set::{MAX_DEFINITIONS, MAX_PLACES};
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
 use std::error::Error;
@@ -15,9 +15,9 @@ pub enum BatchConfigurationError {
     /// The linger is above the lane limit.
     #[error(
         "the linger {} of a batch is above its lane limit. The lane limit is a quarter of the \
-         smaller of the timeout {} and the stall threshold {} less the timeout. Use a shorter \
-         linger, or set PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD so that the timeout and the \
-         stall threshold less the timeout are each at least four times the linger.",
+         smaller of two values: the timeout {}, and the stall threshold {} less the timeout. Use \
+         a shorter linger. Or set PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD to give a lane \
+         limit of at least the linger.",
         format_duration(*linger),
         format_duration(*timeout),
         format_duration(*stall)
@@ -34,9 +34,10 @@ pub enum BatchConfigurationError {
     /// A definition has a linger, and its subscription has fewer than two
     /// member places.
     #[error(
-        "a batch has a linger, and its subscription has {places} member places. A lane needs at \
-         least 2. The member places are the smallest of 128, half of PROSODY_MAX_CONCURRENCY, and \
-         half of PROSODY_MAX_UNCOMMITTED. Set both to at least 4, or remove the linger."
+        "a batch has a linger, and the number of member places of its subscription is {places}. A \
+         lane needs at least 2. The member places are the smallest of {MAX_PLACES}, half of \
+         PROSODY_MAX_CONCURRENCY, and half of PROSODY_MAX_UNCOMMITTED. Set both to at least 4. Or \
+         remove the linger."
     )]
     Places {
         /// The member places of the subscription.

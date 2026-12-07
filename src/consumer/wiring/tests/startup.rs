@@ -79,12 +79,8 @@ fn prop_startup_check(input: Startup) -> Result<()> {
             ensure!(!holds, "the check refused {timeout:?} and {stall:?}");
             let text = error.to_string();
             let values = [timeout, stall].map(|value| format_duration(value).to_string());
-            let names = ["PROSODY_TIMEOUT", "PROSODY_STALL_THRESHOLD"];
-            for part in names
-                .iter()
-                .copied()
-                .chain(values.iter().map(String::as_str))
-            {
+            let [timeout, stall] = values.each_ref().map(String::as_str);
+            for part in ["PROSODY_TIMEOUT", "PROSODY_STALL_THRESHOLD", timeout, stall] {
                 ensure!(
                     text.contains(part),
                     "the error {text:?} does not name {part}"
