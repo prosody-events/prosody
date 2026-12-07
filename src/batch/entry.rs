@@ -17,8 +17,8 @@ use tokio::sync::OwnedMutexGuard;
 /// the current run of the phases.
 ///
 /// The slot is empty from the join of a lane until the lane gives the
-/// object back. Meanwhile the object waits in its seat, and the lane token
-/// in the step owns it.
+/// object back. Meanwhile the object waits in its seat, and the member's lane
+/// token owns it.
 pub struct Entry<B: Batch> {
     slot: OwnedMutexGuard<Option<B>>,
     step: Step<B>,
@@ -83,22 +83,23 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Phase 1. An object of a lane that `share` lets join waits for its
-    /// lane's vote, and runs its step alone when the lane returns it.
+    /// lane's vote. When the lane gives the object back, `exit` decides its
+    /// step.
     pub(super) async fn phase_one(&mut self, share: Share, signal: Signal<'_>) -> Tally {
         if let Some(lane) = self.lane.as_ref().filter(|_| share.join())
             && let Some(batch) = self.slot.take()
         {
-            let left = match lane.join(batch) {
-                Ok(seated) => match seated.vote(signal).await {
-                    Ok(voter) => {
-                        self.step = Step::Voted(voter);
-                        return self.tally();
-                    }
-                    Err(left) => left,
-                },
-                Err(batch) => (batch, Out::Returned),
+            let turn = match lane.join(batch) {
+                Ok(seated) => seated.vote(signal).await,
+                Err(batch) => Err((batch, Out::Returned)),
             };
-            return self.exit(left, signal).await;
+            return match turn {
+                Ok(voter) => {
+                    self.step = Step::Voted(voter);
+                    self.tally()
+                }
+                Err(left) => self.exit(left, signal).await,
+            };
         }
         self.step_one(signal).await
     }

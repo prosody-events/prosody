@@ -140,9 +140,10 @@ impl<B: Batch> Seated<B> {
                     .filter(|_| leave)?;
                 seats.gathering.remove(position);
                 seats.stale |= position < seats.merged;
-                seats.leave(*seat, Out::Returned).map(Err)
+                let object = seats.seats[*seat].object.take();
+                object.map(|object| Err((object, Out::Returned)))
             }
-            answer => seats.leave(*seat, answer.out()?).map(Err),
+            _ => seats.out(*seat).map(Err),
         }
     }
 }
@@ -156,7 +157,7 @@ impl<B: Batch> Voter<B> {
         self.0.lane.task.notify_one();
         let decided = self.0.until(|seats, seat| match seats.seats[seat].answer {
             Answer::Commit | Answer::Flushed | Answer::Back(Back::Unlanded) => Some(Ok(())),
-            answer => seats.leave(seat, answer.out()?).map(Err),
+            _ => seats.out(seat).map(Err),
         });
         decided.await.map(|()| Committer(self.0))
     }
@@ -165,11 +166,7 @@ impl<B: Batch> Voter<B> {
 impl<B: Batch> Committer<B> {
     /// Waits for the group flush, and takes the object back.
     pub(crate) async fn landed(self) -> (B, Out) {
-        let landed = self.0.until(|seats, seat| {
-            let out = seats.seats[seat].answer.out()?;
-            seats.leave(seat, out)
-        });
-        landed.await
+        self.0.until(Seating::out).await
     }
 }
 

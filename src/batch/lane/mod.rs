@@ -39,7 +39,7 @@ use tracing::error;
 ///
 /// Every member wait ends, because the lane answers it. On every exit, also
 /// a panic or an abort, the lane task answers each seat that it holds and
-/// wakes each member. A member of a closed lane runs its object on its own.
+/// wakes each member. A closed lane gives each object back to its member.
 pub(crate) struct Lane<B> {
     /// The longest wait of a member for other members.
     linger: Duration,
@@ -62,8 +62,7 @@ pub(crate) struct Lane<B> {
 
 /// The seats of a lane, and the members that gather for the next flight.
 ///
-/// Each seat has one member. Only the member writes a seat's `report`, and
-/// only the lane writes its `answer`. The mutex never crosses an await, and
+/// Each seat has one member. The mutex never crosses an await, and
 /// only Prosody's own tasks take it. No batch method except `should_flush`
 /// runs under it, because a method of a language client's object can wait
 /// for the client's runtime. The mutex never nests with the mutex of a hold
@@ -90,8 +89,7 @@ struct Seating<B> {
 /// One member's seat.
 ///
 /// The object stays in the seat from the join until an answer gives it
-/// back, or until the member takes it back. A prepared object stays while
-/// its member votes and waits for the group flush. The lane takes the object
+/// back, or until the member takes it back. The lane takes the object
 /// when its member left, and for the length of a merge, while the member
 /// waits. The lane holds a seat while the seat is in the gathering or the
 /// flight. A seat frees only through [`Seating::release`], which decides how
@@ -110,7 +108,8 @@ struct Seat<B> {
     answer: Answer,
 }
 
-/// What a member reported to its lane. Only the member writes it.
+/// What a member reported to its lane. While its token lives, only the member
+/// writes it.
 #[derive(Clone, Copy, Default)]
 struct Report {
     /// The member reported `ready`. The vote stands after the member leaves.
@@ -125,9 +124,8 @@ struct Report {
 /// `Prepared` moves to `Commit` or `Back`, and `Commit` moves to `Flushed`
 /// or `Back`. Each writer outside a flight takes a [`Back`]. So a gathering
 /// or a failed group cannot tell a member that a flush covered its work.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
-    #[default]
     Waiting,
     /// The group prepared, and the member votes.
     Prepared,
@@ -147,7 +145,7 @@ enum Back {
     Returned,
     /// The group failed before a commit. The member runs its object alone.
     Failed,
-    /// The group flush failed after the commit. The member prepares and
+    /// No group flush landed after the commit. The member prepares and
     /// flushes its object alone in its phase 2.
     Unlanded,
 }
@@ -162,24 +160,18 @@ pub struct Lanes {
     limit: LaneLimit,
 }
 
-impl Answer {
-    /// How the object leaves the lane after this answer. `None` while the
-    /// lane holds the object.
-    fn out(self) -> Option<Out> {
-        match self {
-            Self::Waiting | Self::Prepared | Self::Commit => None,
-            Self::Flushed => Some(Out::Flushed),
-            Self::Back(Back::Returned) => Some(Out::Returned),
-            Self::Back(Back::Failed | Back::Unlanded) => Some(Out::Alone),
-        }
-    }
-}
-
 impl<B> Seating<B> {
-    /// Takes the object of seat `index` out with `out`. `None` while a merge
-    /// holds the object.
-    fn leave(&mut self, index: usize, out: Out) -> Option<(B, Out)> {
-        self.seats[index].object.take().map(|object| (object, out))
+    /// Takes the object of seat `index` out with the way it leaves the lane.
+    /// `None` while the answer is not final.
+    fn out(&mut self, index: usize) -> Option<(B, Out)> {
+        let seat = &mut self.seats[index];
+        let out = match seat.answer {
+            Answer::Waiting | Answer::Prepared | Answer::Commit => return None,
+            Answer::Flushed => Out::Flushed,
+            Answer::Back(Back::Returned) => Out::Returned,
+            Answer::Back(Back::Failed | Back::Unlanded) => Out::Alone,
+        };
+        seat.object.take().map(|object| (object, out))
     }
 }
 

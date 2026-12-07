@@ -176,9 +176,11 @@ impl<B: Batch> Drop for Closing<'_, B> {
         // aborts.
         while let Some(index) = seats.flight.pop() {
             let answer = &mut seats.seats[index].answer;
-            if answer.out().is_none() {
-                *answer = Answer::Back(Back::Failed);
-            }
+            *answer = match *answer {
+                Answer::Waiting | Answer::Prepared => Answer::Back(Back::Failed),
+                Answer::Commit => Answer::Back(Back::Unlanded),
+                last @ (Answer::Flushed | Answer::Back(_)) => last,
+            };
             seats.release(index, &lane.subscription);
         }
         drop(seats);

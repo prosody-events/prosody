@@ -5,6 +5,7 @@
 //! the lanes of two `Merge` definitions. The oracles compare each attempt
 //! with a run of its key alone, and check the log of every object.
 
+mod committed;
 mod examples;
 mod foreign;
 mod mock;
@@ -315,14 +316,16 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
             !(covered && count(Call::Abort) > 0),
             "object {object} aborted after it landed"
         );
-        // The ended attempts keep the order of their ids.
+        // Each member object holds the records of one attempt, and the ended
+        // attempts keep the order of their ids.
         let grouped = calls(object).any(group);
         let finished = calls(object)
             .find_map(|entry| entry.records.first())
             .and_then(|&id| ended.get(id))
             .is_some_and(|end| end.ok.is_some());
+        let owes = S::DROP_ABORTS || (finished && !grouped);
         ensure!(
-            !(S::DROP_ABORTS || (finished && !grouped)) || covered || count(Call::Abort) == 1,
+            !owes || covered || count(Call::Abort) == 1,
             "object {object} did not land and did not abort"
         );
         if grouped {
