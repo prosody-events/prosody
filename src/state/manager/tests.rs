@@ -284,6 +284,7 @@ async fn legacy_deregistration(value: u8) -> Result<()> {
 async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::registry::CollectionDef;
     use crate::state::session::StageResult;
+    use crate::state::session::sealed::restore;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
     use crate::state::tests::support::seal_attempt;
     use crate::timers::test_support::setup_timer_manager;
@@ -345,7 +346,7 @@ async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
         let stage = seal_attempt(&session).await?;
         if rejected {
             ensure!(matches!(stage, StageResult::Rejected(_)));
-            ensure!(stage.restore(&alert, || false).await);
+            ensure!(restore(Some(stage), &alert, || false).await.is_some());
         } else {
             let StageResult::Staged(staged) = stage else {
                 return Ok(false);

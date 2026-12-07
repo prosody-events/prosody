@@ -26,7 +26,7 @@ use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
-use crate::state::session::sealed::{MarkerIdentity, Promoted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, Promoted, Restored, StateLifecycle, restore};
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote};
 
 mod run;
@@ -139,15 +139,15 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> S
     }
 }
 
-/// How settle records the message dedup id.
+/// How settle records the message dedup id. Each record holds the proof of
+/// how the attempt's stage ended.
 enum Record {
     /// Repeat every failure until the record lands or shutdown stops it.
-    /// Only a [`Promoted`] value makes this record.
     Required(Promoted),
     /// Repeat transient failures. A rejection skips the record.
-    BestEffort,
+    BestEffort(Restored),
     /// Record nothing.
-    Skip,
+    Skip(Restored),
 }
 
 /// Settles one final result and calls one apply hook.
@@ -197,11 +197,6 @@ pub(crate) async fn settle<T, C, G>(
     let permit = lifecycle.close_gate().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
-    // A path that never sealed has no stage result to restore.
-    let restore = async |stage: Option<StageResult<_, _>>| match stage {
-        Some(stage) => stage.restore(&alert, shutdown).await,
-        None => true,
-    };
     let record = match (
         T::settlement(result.as_ref()),
         category,
@@ -221,9 +216,11 @@ pub(crate) async fn settle<T, C, G>(
         }
         // A rejected stage, a failure, or a bypassed result: restore first.
         (Settlement::Final, Some(ErrorCategory::Permanent), stage) => {
-            restore(stage).await.then_some(Record::BestEffort)
+            restore(stage, &alert, shutdown)
+                .await
+                .map(Record::BestEffort)
         }
-        (_, _, stage) => restore(stage).await.then_some(Record::Skip),
+        (_, _, stage) => restore(stage, &alert, shutdown).await.map(Record::Skip),
     };
     let Some(record) = record else {
         abandon_closed(handler, context, [guard], [result], &lifecycle, permit).await;
@@ -242,10 +239,10 @@ pub(crate) async fn settle<T, C, G>(
             }
             // A rejection or shutdown is tolerated: the failed message is not
             // deduplicated and runs again.
-            Record::BestEffort => {
+            Record::BestEffort(_) => {
                 let _ = retry_step(&alert, shutdown, RECORD_BEST_EFFORT, write).await;
             }
-            Record::Skip => {}
+            Record::Skip(_) => {}
         }
     }
 

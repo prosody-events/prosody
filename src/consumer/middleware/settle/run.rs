@@ -34,7 +34,7 @@ use crate::consumer::middleware::run::{Ran, RunIds, SplitCause};
 use crate::error::RetryAlert;
 use crate::state::retry::retry_until_done;
 use crate::state::session::StageResult;
-use crate::state::session::sealed::{MessageMarker, Promoted, StateLifecycle};
+use crate::state::session::sealed::{MessageMarker, Promoted, Restored, StateLifecycle, restore};
 
 /// What the dispatch of a run does next with its sources.
 pub(crate) enum RunOutcome<G> {
@@ -54,7 +54,7 @@ enum Records {
     /// prefix.
     Ordered(Promoted),
     /// A rejected stage of a run of one: no record, as a single event.
-    Skip,
+    Skip(Restored),
 }
 
 /// Settles a run whose calls ended with `ran`. `guards` holds one source for
@@ -105,15 +105,15 @@ where
             .map(Records::Concurrent),
         Some(StageResult::Clean(clean)) => Some(Records::Ordered(clean)),
         // A restore that shutdown stopped abandons the run.
-        Some(stage @ StageResult::Rejected(_)) => {
-            let restored = stage.restore(&alert, shutdown).await;
-            if restored && count >= 2 {
+        stage @ Some(StageResult::Rejected(_)) => {
+            let restored = restore(stage, &alert, shutdown).await;
+            if restored.is_some() && count >= 2 {
                 lifecycle.discard_dirty();
                 drop(permit);
                 fire_apply_hooks(handler, &context, false, calls().rev()).await;
                 return RunOutcome::Split(SplitCause::Stage, guards);
             }
-            restored.then_some(Records::Skip)
+            restored.map(Records::Skip)
         }
         Some(StageResult::Abandoned) | None => {
             error!(
@@ -143,7 +143,7 @@ where
                 .await
         }
         Records::Ordered(_) => ids.then(|id| cooperative(write(id))).all(ready).await,
-        Records::Skip => true,
+        Records::Skip(_) => true,
     };
     if !recorded {
         abandon_closed(handler, context, guards, calls().rev(), &lifecycle, permit).await;
@@ -176,10 +176,10 @@ where
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_gate().await;
-        if let Some(stage) = lifecycle.take_stage(&permit)
-            && !stage
-                .restore(&RetryAlert::default(), || context.is_shutdown())
-                .await
+        let stage = lifecycle.take_stage(&permit);
+        if restore(stage, &RetryAlert::default(), || context.is_shutdown())
+            .await
+            .is_none()
         {
             let calls = calls.into_iter().rev();
             abandon_closed(handler, context, guards, calls, &lifecycle, permit).await;

@@ -56,6 +56,11 @@ pub struct StagedCollection {
 /// success only with it.
 pub struct Promoted(pub(in crate::state) ());
 
+/// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
+/// the attempt never sealed. Only this module makes this value. Settle makes
+/// each other record only with it.
+pub struct Restored(());
+
 /// The result of one attempt's stage.
 ///
 /// Every stage result is promoted or restored once, or left to admission.
@@ -125,40 +130,6 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
         }
     }
 
-    /// Restores the committed state of each collection that the stage
-    /// touched. Returns `false` when shutdown stopped the restore. Admission
-    /// then resolves the residue. A `true` result does not prove that no
-    /// residue exists: a failed stage write can land after the restore. Such
-    /// a write carries a stage id that no `Committed` row certifies.
-    #[must_use]
-    pub(crate) async fn restore(
-        self,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Sync,
-    ) -> bool {
-        match self {
-            Self::Clean(_) => true,
-            Self::Staged(staged) => {
-                let complete =
-                    abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
-                unmark(&staged.checks, &staged.key).await;
-                complete
-            }
-            Self::Rejected(rejection) => {
-                abort_stages(
-                    &rejection.store,
-                    &rejection.registry,
-                    &rejection.key,
-                    &rejection.touched,
-                    alert,
-                    &shutdown,
-                )
-                .await
-            }
-            Self::Abandoned => false,
-        }
-    }
-
     /// Leaves the stage to admission. A staged attempt removes its admission
     /// proof, so admission resolves the residue before the next event for the
     /// key. A failed stage removed the proof already.
@@ -186,6 +157,42 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
         unmark(&self.checks, &self.key).await;
         None
     }
+}
+
+/// Restores the committed state of each collection that an attempt's stage
+/// touched. An attempt that never sealed left no stage result, so it has
+/// nothing to restore. Returns `None` when shutdown stopped the restore or the
+/// stage. Admission then resolves the residue. A [`Restored`] value does not
+/// prove that no residue exists: a failed stage write can land after the
+/// restore. Such a write carries a stage id that no `Committed` row certifies.
+#[must_use]
+pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
+    stage: Option<StageResult<S, K>>,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Sync,
+) -> Option<Restored> {
+    let complete = match stage {
+        None | Some(StageResult::Clean(_)) => true,
+        Some(StageResult::Staged(staged)) => {
+            let complete =
+                abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
+            unmark(&staged.checks, &staged.key).await;
+            complete
+        }
+        Some(StageResult::Rejected(rejection)) => {
+            abort_stages(
+                &rejection.store,
+                &rejection.registry,
+                &rejection.key,
+                &rejection.touched,
+                alert,
+                &shutdown,
+            )
+            .await
+        }
+        Some(StageResult::Abandoned) => false,
+    };
+    complete.then_some(Restored(()))
 }
 
 /// Removes the admission proof of the key. A failed removal still disables

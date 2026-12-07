@@ -3,7 +3,7 @@
 use super::KeyedStateSession;
 use super::sealed::{
     MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection, StageResult, StageVote,
-    StateLifecycle,
+    StateLifecycle, restore,
 };
 use super::stage::{committed_touched, stage_event};
 use crate::batch::Holds;
@@ -142,15 +142,12 @@ where
         // here also waits out any in-flight session op (the no-un-polled-op
         // contract still applies), so the discard sees a quiescent dirty range.
         let permit = self.inner.gate.open(&proof).await;
-        if let Some(stage) = self.take_stage(&permit) {
-            // An incomplete restore needs no other action: the restore
-            // removed the admission proof, so admission resolves the residue.
-            let _ = stage
-                .restore(&RetryAlert::default(), || {
-                    self.inner.termination.is_shutdown()
-                })
-                .await;
-        }
+        // An incomplete restore needs no other action: the restore removed
+        // the admission proof, so admission resolves the residue.
+        let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
+            self.inner.termination.is_shutdown()
+        })
+        .await;
         self.discard_dirty();
         self.bump_epoch();
     }
