@@ -17,7 +17,7 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::otel::SpanRelation;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
-use crate::timers::change::tests::{Call, TIMES, hold, instants};
+use crate::timers::change::tests::{Call, hold, instants, issue};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
@@ -80,7 +80,7 @@ async fn held_apply_after_cancel(deferred: bool, calls: Vec<Call>) -> Result<()>
     let instants = instants()?;
     let mut change = TimerChange::default();
     for call in calls {
-        write(&immediate, &instants, call).await?;
+        issue(&immediate, &instants, call).await?;
         hold(&mut change, &instants, call);
     }
     held.cancel();
@@ -99,23 +99,4 @@ async fn held_apply_after_cancel(deferred: bool, calls: Vec<Call>) -> Result<()>
         ends[0]
     );
     Ok(())
-}
-
-/// Makes `call` at once through `context`.
-async fn write<C: EventContext>(
-    context: &C,
-    instants: &[CompactDateTime; TIMES],
-    call: Call,
-) -> Result<(), C::Error> {
-    let instant = |index: u8| instants[usize::from(index)];
-    match call {
-        Call::Schedule(index) => context.schedule(instant(index), APPLICATION).await,
-        Call::Unschedule(index) => context.unschedule(instant(index), APPLICATION).await,
-        Call::Clear => context.clear_scheduled(APPLICATION).await,
-        Call::Replace(index) => {
-            context
-                .clear_and_schedule(instant(index), APPLICATION)
-                .await
-        }
-    }
 }

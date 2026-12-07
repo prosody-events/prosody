@@ -14,7 +14,7 @@ use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
-use crate::timers::change::tests::{Call, TIMES, instants};
+use crate::timers::change::tests::{Call, TIMES, instants, issue};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::test_support::setup_timer_manager;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -232,27 +232,6 @@ async fn make<C: EventContext>(
         change(held, call);
     }
     Ok(())
-}
-
-/// Makes `call` through `context`.
-async fn issue<C: EventContext>(
-    context: &C,
-    instants: &[CompactDateTime; TIMES],
-    call: Call,
-) -> Result<()> {
-    let instant = |index: u8| instants[usize::from(index)];
-    let application = TimerType::Application;
-    let result = match call {
-        Call::Schedule(index) => context.schedule(instant(index), application).await,
-        Call::Unschedule(index) => context.unschedule(instant(index), application).await,
-        Call::Clear => context.clear_scheduled(application).await,
-        Call::Replace(index) => {
-            context
-                .clear_and_schedule(instant(index), application)
-                .await
-        }
-    };
-    result.map_err(|error| eyre!("{error}"))
 }
 
 /// Applies `call` to the model set of time indexes.

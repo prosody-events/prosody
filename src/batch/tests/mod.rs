@@ -8,10 +8,10 @@ mod foreign;
 mod hold;
 mod lanes;
 mod phases;
+mod pool;
 pub(crate) mod probe;
 mod producer;
 mod runs;
-mod signal;
 mod timers;
 
 use super::{

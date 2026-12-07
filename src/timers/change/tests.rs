@@ -21,7 +21,7 @@
 use super::{APPLICATION, Change, TimerChange, apply, replay, request};
 use crate::Key;
 use crate::consumer::Uncommitted;
-use crate::consumer::event_context::PartitionEventContext;
+use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
@@ -33,7 +33,7 @@ use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{FiringTimer, PendingTimer, TimerManager};
-use color_eyre::eyre::{OptionExt, Result, bail, ensure};
+use color_eyre::eyre::{OptionExt, Result, bail, ensure, eyre};
 use futures::{Stream, StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
@@ -327,6 +327,30 @@ async fn write<T: TriggerStore>(
         Call::Replace(index) => manager.clear_and_schedule(now(index)).await?,
     }
     Ok(())
+}
+
+/// Makes `call` at once through `context`.
+///
+/// # Errors
+///
+/// Returns an error when the call fails.
+pub(crate) async fn issue<C: EventContext>(
+    context: &C,
+    instants: &[CompactDateTime; TIMES],
+    call: Call,
+) -> Result<()> {
+    let instant = |index: u8| instants[usize::from(index)];
+    let result = match call {
+        Call::Schedule(index) => context.schedule(instant(index), APPLICATION).await,
+        Call::Unschedule(index) => context.unschedule(instant(index), APPLICATION).await,
+        Call::Clear => context.clear_scheduled(APPLICATION).await,
+        Call::Replace(index) => {
+            context
+                .clear_and_schedule(instant(index), APPLICATION)
+                .await
+        }
+    };
+    result.map_err(|error| eyre!("{error}"))
 }
 
 /// Holds `call` in `change`.
