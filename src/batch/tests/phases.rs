@@ -2,9 +2,10 @@
 //! of every object across attempts that end in any way.
 
 use super::foreign::Erased;
+use super::probe::outcome;
 use super::{
-    Call, Context, Handles, Log, OBJECTS, ProbeError, Steps, context, drain, no_failed_end,
-    outcome, paused, subscribe, vote, within,
+    Call, Context, Fault, Handles, Log, OBJECTS, PLAIN, ProbeError, Script, context, drain,
+    no_failed_end, paused, subscribe, vote, within,
 };
 use crate::batch::tables::Tables;
 use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding, PhaseFailure};
@@ -36,15 +37,17 @@ pub(super) trait Subject {
 
     /// Registers one probe subscription with one row.
     fn subscribe(
-        steps: [Steps; OBJECTS],
+        scripts: [Script; OBJECTS],
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError>;
 
-    /// Accesses the object of definition `id`, and drops the guard.
-    async fn access(
+    /// Adds record 0 with `fault` to the object of definition `id`, and drops
+    /// the guard.
+    async fn hold(
         context: &Holding<Context, ()>,
         handles: &Self::Handles,
         id: usize,
+        fault: Fault,
     ) -> Result<(), ProbeError>;
 
     /// Whether the objects of definition `id` have the method of `call`.
@@ -54,12 +57,14 @@ pub(super) trait Subject {
 /// The probe objects as Rust batches.
 struct Typed;
 
-/// One attempt: the steps of each object, the definitions that the handler
-/// uses, the handler's result, and the vote of keyed state. When the steps
-/// are late, the handler cancels the attempt before it returns.
+/// One attempt: whether each object prepares, the fault of each object, the
+/// definitions that the handler uses, the handler's result, and the vote of
+/// keyed state. When a used fault is late, the handler cancels the attempt
+/// before it returns.
 #[derive(Clone, Copy, Debug)]
-struct Script {
-    steps: [Steps; OBJECTS],
+struct Attempt {
+    prepares: [bool; OBJECTS],
+    faults: [Fault; OBJECTS],
     used: [bool; OBJECTS],
     handler: Option<ErrorCategory>,
     vote: StageVote,
@@ -79,7 +84,7 @@ enum Outcome {
 /// A sequence of attempts on one subscription with one row. Each attempt
 /// runs to its end, or its future drops after that many yields.
 #[derive(Clone, Debug)]
-struct Attempts(Vec<(Script, Option<u8>)>);
+struct Attempts(Vec<(Attempt, Option<u8>)>);
 
 impl Subject for Typed {
     type Handles = Handles;
@@ -89,23 +94,29 @@ impl Subject for Typed {
     const TERMINAL: ErrorCategory = ErrorCategory::Terminal;
 
     fn subscribe(
-        steps: [Steps; OBJECTS],
+        scripts: [Script; OBJECTS],
         log: &Log,
     ) -> Result<(Handles, super::Tables), BatchConfigurationError> {
-        subscribe(steps, log)
+        subscribe(scripts, log)
     }
 
-    async fn access(
+    async fn hold(
         context: &Holding<Context, ()>,
         (a, b, c): &Handles,
         id: usize,
+        fault: Fault,
     ) -> Result<(), ProbeError> {
-        let accessed = match id {
-            0 => context.batch(a).map(drop).map_err(drop),
-            1 => context.batch(b).map(drop).map_err(drop),
-            _ => context.batch_async(c).await.map(drop).map_err(drop),
-        };
-        accessed.map_err(|()| ProbeError(ErrorCategory::Terminal))
+        let terminal = ProbeError(ErrorCategory::Terminal);
+        match id {
+            0 => context.batch(a).map_err(|_| terminal)?.hold(0, fault),
+            1 => context.batch(b).map_err(|_| terminal)?.hold(0, fault),
+            _ => context
+                .batch_async(c)
+                .await
+                .map_err(|_| terminal)?
+                .hold(0, fault),
+        }
+        Ok(())
     }
 
     fn has(_id: usize, _call: Call) -> bool {
@@ -113,10 +124,16 @@ impl Subject for Typed {
     }
 }
 
-impl Script {
-    /// Whether the steps return only after the cancel signal fired.
+impl Attempt {
+    /// The scripts of the definitions.
+    fn scripts(&self) -> [Script; OBJECTS] {
+        self.prepares.map(|prepares| Script { prepares, ..PLAIN })
+    }
+
+    /// Whether the steps of a used object return only after the cancel
+    /// signal fired.
     fn late(&self) -> bool {
-        self.steps.iter().any(|steps| steps.late)
+        (0..OBJECTS).any(|id| self.used[id] && self.faults[id].late)
     }
 
     /// The category that subject `S` reports for a failed step. A late error
@@ -147,27 +164,27 @@ impl Script {
         let mut failures = Vec::new();
         let mut flushed = [false; OBJECTS];
         for id in used() {
-            let steps = self.steps[id];
-            let (call, result) = if steps.prepares {
-                (Call::PreFlush, steps.prepare)
+            let (prepares, fault) = (self.prepares[id], self.faults[id]);
+            let (call, result) = if prepares {
+                (Call::PreFlush, fault.prepare)
             } else {
-                (Call::Flush, steps.flush)
+                (Call::Flush, fault.flush)
             };
             calls[id].push(call);
             failures.extend(self.failure::<S>(result));
-            flushed[id] = !steps.prepares && result.is_none();
+            flushed[id] = !prepares && result.is_none();
         }
-        let prepared = used().any(|id| self.steps[id].prepares);
+        let prepared = used().any(|id| self.prepares[id]);
         let stage = match self.vote {
             StageVote::Ready => None,
             StageVote::Rejected => prepared.then_some(Outcome::StageRejected),
             StageVote::Abandoned => Some(Outcome::StageAbandoned),
         };
         if stage.is_none() && failures.is_empty() {
-            for id in used().filter(|&id| self.steps[id].prepares) {
+            for id in used().filter(|&id| self.prepares[id]) {
                 calls[id].push(Call::Flush);
-                failures.extend(self.failure::<S>(self.steps[id].flush));
-                flushed[id] = self.steps[id].flush.is_none();
+                failures.extend(self.failure::<S>(self.faults[id].flush));
+                flushed[id] = self.faults[id].flush.is_none();
             }
         }
 
@@ -196,14 +213,11 @@ impl Script {
     }
 }
 
-impl Arbitrary for Script {
+impl Arbitrary for Attempt {
     fn arbitrary(g: &mut Gen) -> Self {
-        let late = u8::arbitrary(g) % 4 == 0;
         Self {
-            steps: [(); OBJECTS].map(|()| Steps {
-                late,
-                ..Steps::arbitrary(g)
-            }),
+            prepares: [(); OBJECTS].map(|()| bool::arbitrary(g)),
+            faults: [(); OBJECTS].map(|()| Fault::arbitrary(g)),
             used: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             handler: outcome(g),
             vote: vote(g),
@@ -218,7 +232,7 @@ impl Arbitrary for Attempts {
             (0..len)
                 .map(|_| {
                     let polls = (u8::arbitrary(g) % 3 == 0).then(|| u8::arbitrary(g) % 8);
-                    (Script::arbitrary(g), polls)
+                    (Attempt::arbitrary(g), polls)
                 })
                 .collect(),
         )
@@ -242,7 +256,7 @@ impl Arbitrary for Attempts {
 /// fails.
 #[test]
 fn prop_batch_attempt_equivalence() {
-    QuickCheck::new().quickcheck(equivalence::<Typed> as fn(Script) -> TestResult);
+    QuickCheck::new().quickcheck(equivalence::<Typed> as fn(Attempt) -> TestResult);
 }
 
 /// [`prop_batch_attempt_equivalence`] through the batch of a language
@@ -250,7 +264,7 @@ fn prop_batch_attempt_equivalence() {
 /// call.
 #[test]
 fn prop_foreign_batch_attempt_equivalence() {
-    QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Script) -> TestResult);
+    QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Attempt) -> TestResult);
 }
 
 /// Across attempts that end in any way, also by a dropped future, Prosody
@@ -274,11 +288,11 @@ fn prop_foreign_batch_lifecycle() {
 }
 
 /// The equivalence of one scripted attempt with the model of subject `S`.
-fn equivalence<S: Subject>(script: Script) -> TestResult {
+fn equivalence<S: Subject>(script: Attempt) -> TestResult {
     let (events, _captured) = capture_events(Level::WARN);
     paused(async move {
         let log = Log::default();
-        let (handles, tables) = S::subscribe(script.steps, &log)?;
+        let (handles, tables) = S::subscribe(script.scripts(), &log)?;
         let (outcome, classified) =
             attempt::<S>(&tables, &handles, context(script.vote), &script).await;
         drain(&log).await;
@@ -303,10 +317,10 @@ fn equivalence<S: Subject>(script: Script) -> TestResult {
         let entries = log.entries();
         let last_prepare = entries
             .iter()
-            .rposition(|(_, call)| *call == Call::PreFlush);
+            .rposition(|entry| entry.call == Call::PreFlush);
         let first_second = entries
             .iter()
-            .position(|(id, call)| *call == Call::Flush && script.steps[*id].prepares);
+            .position(|entry| entry.call == Call::Flush && script.prepares[entry.def]);
         if let (Some(prepare), Some(flush)) = (last_prepare, first_second) {
             ensure!(
                 prepare < flush,
@@ -322,18 +336,20 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
     let (events, _captured) = capture_events(Level::WARN);
     paused(async move {
         let log = Log::default();
-        let steps = attempts.0.first().ok_or_eyre("no attempt")?.0.steps;
-        let (handles, tables) = S::subscribe(steps, &log)?;
+        let first = attempts.0.first().ok_or_eyre("no attempt")?.0;
+        let (handles, tables) = S::subscribe(first.scripts(), &log)?;
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
-            // The objects take their steps from the first script, so the
-            // handler cancels the attempt when those steps are late.
-            let script = Script { steps, ..script };
+            // The definitions prepare as the first attempt says.
+            let script = Attempt {
+                prepares: first.prepares,
+                ..script
+            };
             log.clear();
             let context = context(script.vote);
             let ended = within(attempt::<S>(&tables, &handles, context, &script), polls).await;
             drain(&log).await;
 
-            for (id, object) in steps.iter().enumerate() {
+            for (id, fault) in script.faults.iter().enumerate() {
                 let calls = log.calls(id);
                 let count = |call| calls.iter().filter(|made| **made == call).count();
                 let made = count(Call::Made);
@@ -344,7 +360,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     || unflushed.any(|call| *call == Call::PostFlush)
                     || calls.last().is_some_and(|call| *call != Call::Dropped);
                 ensure!(!broken, "attempt {index}, object {id}: {calls:?}");
-                let landed = calls.contains(&Call::Flush) && object.flush.is_none();
+                let landed = calls.contains(&Call::Flush) && fault.flush.is_none();
                 ensure!(
                     ended.is_none() || !landed || count(Call::Abort) == 0,
                     "attempt {index}, object {id} aborted after its flush landed: {calls:?}"
@@ -355,10 +371,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     "attempt {index}, object {id} did not land and did not abort: {calls:?}"
                 );
             }
-            let posted = log
-                .entries()
-                .iter()
-                .any(|(_, call)| *call == Call::PostFlush);
+            let posted = log.count(Call::PostFlush) > 0;
             ensure!(
                 ended.is_some() || !posted,
                 "attempt {index} dropped after post_flush"
@@ -379,11 +392,11 @@ async fn attempt<S: Subject>(
     tables: &S::Tables,
     handles: &S::Handles,
     context: Context,
-    script: &Script,
+    script: &Attempt,
 ) -> (Outcome, Option<ErrorCategory>) {
     let result = super::attempt(tables, context, |context| async move {
         for id in (0..OBJECTS).filter(|&id| script.used[id]) {
-            S::access(&context, handles, id).await?;
+            S::hold(&context, handles, id, script.faults[id]).await?;
         }
         if script.late() {
             context.cancel();

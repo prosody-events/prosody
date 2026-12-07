@@ -65,6 +65,8 @@ pub(super) type Times = Vec<CompactDateTime>;
 /// The leaf: runs each message's step, and records what each call read, how
 /// many calls and hooks ran, and the order of the commit hooks. Each call
 /// returns its message's offset. With a signal, call `at` sends its phase.
+/// It scripts a handler and holds no batch object, so the batch probe cannot
+/// replace it.
 #[derive(Clone)]
 pub(super) struct Leaf {
     script: Arc<Script>,

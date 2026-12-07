@@ -1,8 +1,10 @@
 //! Example tests of narrow lane rules that the lane property cannot reach.
 
-use super::probe::{Call, HANDLER, Make, Open, ProbeError, Script, Step, Trace, Work};
-use super::{Context, GUARD, LINGER, joined, plain, shared};
+use super::{Context, FAILED, GUARD, LINGER, joined, shared};
 use crate::batch::tests::commit;
+use crate::batch::tests::probe::{
+    Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
+};
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
     register, run,
@@ -63,12 +65,13 @@ async fn failed_flight_ends_a_left_member() -> Result<()> {
 /// Runs three attempts in one lane whose group fails at `fails`. The first
 /// attempt leaves while the factory or the flight runs.
 async fn left_member(fails: Step) -> Result<()> {
-    let trace = Trace::default();
+    let log = Log::default();
     let script = Script {
+        fails: Some(fails),
         late: true,
-        ..plain(Some(fails))
+        ..PLAIN
     };
-    let make = Make::new(1, script, &trace);
+    let make = Make::new(1, script, &log);
     let layout = shared(3);
     let (leave, guard) = match fails {
         // The factory fails one step after the join. The guard comes before
@@ -93,7 +96,7 @@ async fn left_member(fails: Step) -> Result<()> {
         subscription.is_some_and(|subscription| subscription.unplaced() == subscription.places()),
         "the place of the member that left stayed taken"
     );
-    let aborted = trace
+    let aborted = log
         .entries()
         .iter()
         .any(|entry| entry.call == Call::Abort && entry.records == [0] && entry.members.is_empty());
@@ -105,8 +108,8 @@ async fn left_member(fails: Step) -> Result<()> {
 /// `abort` at the drop.
 #[tokio::test(start_paused = true)]
 async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
-    let trace = Trace::default();
-    let make = Make::new(1, plain(None), &trace);
+    let log = Log::default();
+    let make = Make::new(1, PLAIN, &log);
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), shared(1))?;
     let mut member = Box::pin(hold_one(&tables, &handle, 0));
     let seated = timeout(LINGER / 4, &mut member).await.is_err();
@@ -116,7 +119,7 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     sleep(LINGER).await;
 
     let aborted =
-        (trace.entries().iter()).any(|entry| entry.call == Call::Abort && entry.records == [0]);
+        (log.entries().iter()).any(|entry| entry.call == Call::Abort && entry.records == [0]);
     ensure!(aborted, "the object of the dropped member got no abort");
     Ok(())
 }
@@ -151,8 +154,8 @@ async fn a_stopped_lane_aborts_its_left_members() -> Result<()> {
 /// stays flushes alone.
 #[tokio::test(start_paused = true)]
 async fn a_group_needs_two_members() -> Result<()> {
-    let trace = Trace::default();
-    let make = Make::new(0, plain(None), &trace);
+    let log = Log::default();
+    let make = Make::new(0, PLAIN, &log);
     let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), shared(2))?;
     let left = timeout(LINGER / 4, hold_one(&tables, &handle, 0));
     let stayed = timeout(GUARD, Box::pin(join(left, hold_one(&tables, &handle, 1)))).await;
@@ -162,14 +165,14 @@ async fn a_group_needs_two_members() -> Result<()> {
         bail!("the member that stayed did not end");
     };
     ensure!(stayed, "the member that stayed failed");
-    let entries = trace.entries();
+    let entries = log.entries();
     let lone = entries
         .iter()
-        .find(|entry| matches!(entry.call, Call::Flush(_)) && entry.members.len() == 1);
+        .find(|entry| entry.call == Call::Flush && entry.members.len() == 1);
     ensure!(lone.is_none(), "a group of one member ran: {lone:?}");
-    let alone = entries.iter().any(|entry| {
-        entry.call == Call::Flush(true) && entry.records == [1] && entry.members.is_empty()
-    });
+    let alone = entries
+        .iter()
+        .any(|entry| entry.landed() && entry.records == [1] && entry.members.is_empty());
     ensure!(alone, "the member that stayed did not flush alone");
     Ok(())
 }
@@ -236,7 +239,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
             context,
             move |holding| {
                 let object = holding.batch(handle).map(|mut object| object.waits = waits);
-                ready(object.map_err(|_| ProbeError))
+                ready(object.map_err(|_| FAILED))
             },
         )
     };
@@ -264,15 +267,15 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
 /// A mid-handler commit never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
-    let make = Make::new(0, plain(None), &Trace::default());
+    let make = Make::new(0, PLAIN, &Log::default());
     let (handle, tables, lanes) = register(batch(make).linger(LINGER), shared(1))?;
     let result = joined(&tables, |holding| async move {
         holding
             .batch(&handle)
-            .map_err(|_| ProbeError)?
-            .hold(0, false);
+            .map_err(|_| FAILED)?
+            .hold(0, Fault::default());
         let begun = Instant::now();
-        commit(&holding).await.map_err(|_| ProbeError)?;
+        commit(&holding).await.map_err(|_| FAILED)?;
         Ok::<_, ProbeError>(begun.elapsed())
     })
     .await;
@@ -349,9 +352,9 @@ impl Merge for Slow {
 }
 
 impl AsyncFactory for Delayed {
-    type Batch = Work;
+    type Batch = Probe;
 
-    async fn open(&self) -> Result<Work, ProbeError> {
+    async fn open(&self) -> Result<Probe, ProbeError> {
         if HANDLER.try_with(|()| ()).is_err() {
             sleep(LINGER / 2).await;
         }
@@ -363,13 +366,13 @@ impl AsyncFactory for Delayed {
 /// Returns whether the attempt succeeded.
 async fn hold_one<F, T>(tables: &T, handle: &AsyncHandle<F>, id: usize) -> bool
 where
-    F: AsyncFactory<Batch = Work>,
+    F: AsyncFactory<Batch = Probe>,
     T: Tables,
 {
     joined(tables, |holding| {
         HANDLER.scope((), async move {
-            let mut object = holding.batch_async(handle).await.map_err(|_| ProbeError)?;
-            object.hold(id, false);
+            let mut object = holding.batch_async(handle).await.map_err(|_| FAILED)?;
+            object.hold(id, Fault::default());
             Ok::<_, ProbeError>(())
         })
     })

@@ -1,10 +1,10 @@
 //! The paths from a handler to the lane probes: a Rust batch, or the batch
 //! of a language client.
 
-use super::Context;
-use super::probe::{Make, Open, ProbeError, Trace};
 use super::script::Case;
+use super::{Context, FAILED, fault};
 use crate::batch::set::Register;
+use crate::batch::tests::probe::{Log, Make, Open, ProbeError};
 use crate::batch::{
     BatchConfigurationError, Definition, Holding, Lanes, Layout, Lingers, Now, Opens, Tables,
     batch, batch_async, register,
@@ -33,7 +33,7 @@ pub(super) trait Subject {
     /// Registers the two definitions of `case`.
     fn register(
         case: &Case,
-        trace: &Trace,
+        log: &Log,
         layout: Layout,
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError>;
 
@@ -58,13 +58,13 @@ impl Subject for Typed {
 
     fn register(
         case: &Case,
-        trace: &Trace,
+        log: &Log,
         layout: Layout,
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError> {
-        let make = |def| Make::new(def, case.defs[def], trace);
+        let make = |def| Make::new(def, case.defs[def], log);
         let definitions = (
-            batch(make(0)).linger(case.defs[0].linger),
-            batch_async(Open(make(1))).linger(case.defs[1].linger),
+            batch(make(0)).linger(case.lingers[0]),
+            batch_async(Open(make(1))).linger(case.lingers[1]),
         );
         register(definitions, layout)
     }
@@ -77,10 +77,13 @@ impl Subject for Typed {
         poison: bool,
     ) -> Result<(), ProbeError> {
         if def == 0 {
-            holding.batch(a).map_err(|_| ProbeError)?.hold(id, poison);
+            holding
+                .batch(a)
+                .map_err(|_| FAILED)?
+                .hold(id, fault(poison));
         } else {
-            let mut object = holding.batch_async(b).await.map_err(|_| ProbeError)?;
-            object.hold(id, poison);
+            let mut object = holding.batch_async(b).await.map_err(|_| FAILED)?;
+            object.hold(id, fault(poison));
         }
         Ok(())
     }

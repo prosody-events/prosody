@@ -5,8 +5,10 @@
 mod definitions;
 
 use super::phases::Subject;
+use super::probe::Probe;
 use super::{
-    Call, Context, Log, Make, OBJECTS, PLAIN, ProbeError, Steps, attempt, commit, context, drain,
+    Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, Script, attempt, commit, context,
+    drain,
 };
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
@@ -157,10 +159,10 @@ impl Subject for Erased {
     const TERMINAL: ErrorCategory = ErrorCategory::Transient;
 
     fn subscribe(
-        steps: [Steps; OBJECTS],
+        scripts: [Script; OBJECTS],
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError> {
-        let makes: [Make; OBJECTS] = from_fn(|id| Make::new(id, steps[id], log));
+        let makes: [Make; OBJECTS] = from_fn(|id| Make::new(id, scripts[id], log));
         let definitions = makes
             .iter()
             .map(|make| {
@@ -173,18 +175,21 @@ impl Subject for Erased {
         Ok(((foreign_handles(handles), makes), tables))
     }
 
-    async fn access(
+    async fn hold(
         context: &Holding<Context, ()>,
         (handles, makes): &Self::Handles,
         id: usize,
+        fault: Fault,
     ) -> Result<(), ProbeError> {
-        let accessed = match id {
+        let guard = match id {
             2 => DynEventContext::batch_async(context, &handles[id]).await,
             _ => DynEventContext::batch(context, &handles[id], &mut || Ok(fake(&makes[id]))),
         };
-        accessed
-            .map(drop)
-            .map_err(|_| ProbeError(ErrorCategory::Terminal))
+        let held = guard.ok().and_then(|guard| {
+            let fake = (&*guard as &dyn Any).downcast_ref::<Fake<Probe>>()?;
+            fake.with(|probe| probe.hold(0, fault))
+        });
+        held.ok_or(ProbeError(ErrorCategory::Terminal))
     }
 
     fn has(id: usize, call: Call) -> bool {
@@ -330,12 +335,13 @@ async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
     let parked = Notify::new();
     let (handles, parked) = (&handles, &parked);
     let running = attempt(&tables, context(StageVote::Ready), |context| async move {
-        Erased::access(&context, handles, 0).await?;
-        Erased::access(&context, handles, 2).await?;
+        let fault = Fault::default();
+        Erased::hold(&context, handles, 0, fault).await?;
+        Erased::hold(&context, handles, 2, fault).await?;
         commit(&context)
             .await
             .map_err(|_| ProbeError(ErrorCategory::Terminal))?;
-        Erased::access(&context, handles, 0).await?;
+        Erased::hold(&context, handles, 0, fault).await?;
         parked.notify_one();
         pending::<Result<(), ProbeError>>().await
     });
@@ -368,12 +374,12 @@ fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn ForeignFacto
 fn fake(make: &Make) -> Box<dyn Foreign> {
     // Do not derive the methods from `Erased::has`. The model reads `has`,
     // so the fake must not share it.
-    let ends = match make.id {
+    let ends = match make.def {
         0 => Methods::ABORT | Methods::POST_FLUSH,
         1 => Methods::POST_FLUSH,
         _ => Methods::ABORT,
     };
-    let prepare = if make.steps.prepares {
+    let prepare = if make.script.prepares {
         Methods::PRE_FLUSH
     } else {
         Methods::default()

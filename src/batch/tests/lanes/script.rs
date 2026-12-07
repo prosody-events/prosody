@@ -2,7 +2,7 @@
 //! and the events that cut a run short.
 
 use super::PLACES;
-use super::probe::{Script, Step};
+use crate::batch::tests::probe::{Script, Step};
 use crate::batch::tests::vote;
 use crate::consumer::DemandType;
 use crate::state::session::StageVote;
@@ -16,6 +16,7 @@ pub(super) const PARTITIONS: usize = 3;
 #[derive(Clone, Debug)]
 pub(super) struct Case {
     pub(super) defs: [Script; 2],
+    pub(super) lingers: [Duration; 2],
     pub(super) places: usize,
     pub(super) keys: Vec<Key>,
     /// When the subscription closes its lanes. `None` closes them after the
@@ -171,6 +172,7 @@ impl Arbitrary for Case {
             .map(|_| Key::arbitrary(g, clean))
             .collect();
         let mut defs = [script(g, clean), script(g, clean)];
+        let lingers = [linger(g, clean), linger(g, clean)];
         if kind == 1 {
             let poisoned = usize::from(bool::arbitrary(g));
             keys[0].attempts[0].poison[poisoned] = true;
@@ -179,6 +181,7 @@ impl Arbitrary for Case {
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {
             defs,
+            lingers,
             places: if clean {
                 PLACES
             } else {
@@ -237,11 +240,15 @@ fn script(g: &mut Gen, clean: bool) -> Script {
                 .unwrap_or(&Step::Flush)
         }),
         late: rare(g),
-        linger: if clean {
-            Duration::from_millis(50) + millis(g, 200)
-        } else {
-            millis(g, 250)
-        },
+    }
+}
+
+/// The linger of one definition.
+fn linger(g: &mut Gen, clean: bool) -> Duration {
+    if clean {
+        Duration::from_millis(50) + millis(g, 200)
+    } else {
+        millis(g, 250)
     }
 }
 

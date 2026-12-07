@@ -1,18 +1,11 @@
 //! The scripted event and its one-attempt model.
 
 use super::*;
-use crate::batch::Signal;
+use crate::batch::tests::probe::{self, CATEGORIES};
 use quickcheck::{Arbitrary, Gen};
 
 /// The most scripted attempts. A later attempt succeeds.
 const MAX_STEPS: usize = 4;
-
-/// The error categories, in generator order.
-const CATEGORIES: [ErrorCategory; 3] = [
-    ErrorCategory::Transient,
-    ErrorCategory::Permanent,
-    ErrorCategory::Terminal,
-];
 
 /// The event kinds, in generator order.
 const KINDS: [Kind; 3] = [Kind::Message, Kind::Excise, Kind::Timer];
@@ -43,15 +36,12 @@ pub(super) struct Step {
     pub(super) after: After,
 }
 
-/// The batch work of one attempt: whether its object prepares, the scripted
-/// failures of its prepare and its flush, and whether each step returns only
-/// after the cancel signal fired. The handler of a late attempt cancels it.
-#[derive(Clone, Copy, Debug, Default)]
+/// The batch work of one attempt: whether its object prepares, and the
+/// fault of the attempt's record. The handler of a late attempt cancels it.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Work {
     pub(super) prepares: bool,
-    pub(super) prepare: Option<ErrorCategory>,
-    pub(super) flush: Option<ErrorCategory>,
-    pub(super) late: bool,
+    pub(super) fault: probe::Fault,
 }
 
 /// The step after the script ends.
@@ -108,15 +98,12 @@ pub(super) enum Expect {
 impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
         let category = |g: &mut Gen| CATEGORIES[usize::arbitrary(g) % CATEGORIES.len()];
-        let failure = |g: &mut Gen| (u8::arbitrary(g) % 3 == 0).then(|| category(g));
         let mut steps: Vec<_> = (0..=usize::arbitrary(g) % MAX_STEPS)
             .map(|_| Step {
                 writes: u8::arbitrary(g) % 4 != 0,
                 work: bool::arbitrary(g).then(|| Work {
                     prepares: bool::arbitrary(g),
-                    prepare: failure(g),
-                    flush: failure(g),
-                    late: u8::arbitrary(g) % 4 == 0,
+                    fault: probe::Fault::arbitrary(g),
                 }),
                 leaf: bool::arbitrary(g).then(|| category(g)),
                 after: match u8::arbitrary(g) % 4 {
@@ -256,46 +243,28 @@ impl Script {
 }
 
 impl Work {
-    /// A scripted step: waits for the cancel signal when the work is late,
-    /// then returns `failure`.
-    pub(super) async fn step(
-        self,
-        signal: Signal<'_>,
-        failure: Option<ErrorCategory>,
-        step: &'static str,
-    ) -> Result<(), TestError> {
-        if self.late {
-            signal.on_cancel().await;
-        }
-        failure.map_or(Ok(()), |category| Err(TestError(category, step)))
-    }
-
     /// The end of a successful handler call, after a stage that keyed state
     /// `rejected` or not: the result of the phases, and whether the flush
     /// returned `Ok`. A rejected stage fails the attempt `Permanent` only
     /// when the object prepares, and then no flush runs. A late step fails
     /// `Transient`.
     fn end(self, rejected: bool) -> (Result<(), ErrorCategory>, bool) {
+        let Self { prepares, fault } = self;
         let late = |failure: Option<ErrorCategory>| {
             failure.map(|category| {
-                if self.late {
+                if fault.late {
                     ErrorCategory::Transient
                 } else {
                     category
                 }
             })
         };
-        let first = late(if self.prepares {
-            self.prepare
-        } else {
-            self.flush
-        });
-        let stage = (rejected && self.prepares).then_some(ErrorCategory::Permanent);
-        let second =
-            (self.prepares && first.is_none() && stage.is_none()).then_some(late(self.flush));
+        let first = late(if prepares { fault.prepare } else { fault.flush });
+        let stage = (rejected && prepares).then_some(ErrorCategory::Permanent);
+        let second = (prepares && first.is_none() && stage.is_none()).then_some(late(fault.flush));
         let flushed = match second {
             Some(flush) => flush.is_none(),
-            None => !self.prepares && first.is_none(),
+            None => !prepares && first.is_none(),
         };
         let failure = [first, second.flatten(), stage]
             .into_iter()

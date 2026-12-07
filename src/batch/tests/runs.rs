@@ -6,7 +6,8 @@
 //! the run cut before its next call. A handle of one call fails `Terminated`
 //! in the next call.
 
-use super::{Call, Log, PLAIN, ProbeError, Steps, Tables, context, subscribe};
+use super::probe::Script as Def;
+use super::{Call, Log, PLAIN, ProbeError, Tables, context, subscribe};
 use crate::batch::{HoldError, Holding, Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
@@ -72,7 +73,10 @@ fn prop_run_ends_each_object_once() {
 async fn run(script: Script) -> Result<()> {
     let script = &script;
     let log = Log::default();
-    let [first, second] = script.full.map(|full| Steps { full, ..PLAIN });
+    let [first, second] = script.full.map(|full| Def {
+        threshold: if full { 0 } else { usize::MAX },
+        ..PLAIN
+    });
     let ((a, b, _), tables) = subscribe([first, second, PLAIN], &log)?;
     let mut context = context(StageVote::Ready);
     context

@@ -6,7 +6,7 @@ mod model;
 mod script;
 
 use super::{
-    Call, Context, Log, Make, ProbeError, STEPS, attempt, commit, context, output, paused,
+    Call, Context, Log, Make, ProbeError, SCRIPTS, attempt, commit, context, output, paused,
     subscribe, within,
 };
 use crate::batch::effects::Sends;
@@ -185,7 +185,7 @@ async fn run_script(script: Script) -> Result<()> {
     let outer: Context =
         MockEventContext::new().with_timer_failures(script.faults.into(), script.category);
     let log = Log::default();
-    let ((_, probe, _), tables) = subscribe(STEPS, &log)?;
+    let ((_, probe, _), tables) = subscribe(SCRIPTS, &log)?;
     let mut state = UnavailableState::new();
     let mut previous: Option<Held> = None;
 

@@ -2,9 +2,9 @@
 //! attempt: the records that the broker must confirm, the application timers
 //! that the store must hold, and the first failed commit.
 
-use super::super::CATEGORIES;
 use super::model::{Answer, Model};
 use super::{Held, TOPIC, send};
+use crate::batch::tests::probe::CATEGORIES;
 use crate::batch::{ApplyError, Outbox};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;

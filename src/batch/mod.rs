@@ -73,7 +73,7 @@ mod step;
 mod table;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use attempt::{run, shares};
 pub(crate) use calls::{abort, call, clear, end};

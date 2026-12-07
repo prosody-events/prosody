@@ -29,6 +29,7 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 | Crate-wide (`integration_test_count`, `test_cassandra_config`; span capture: `captured_spans{,_filtered}`, `GlobalSpans`, `assert_span_relation`, `named`, `sampled_remote_context`) | `src/tests/test_util/mod.rs` |
 | Metric capture (`GlobalMetrics`, `label`, `assert_distinct_labels`) | `src/tests/test_util/metrics.rs` |
 | Consumer middleware (mock contexts, handlers, fixtures) | `src/consumer/middleware/tests/test_support/mod.rs` |
+| Batch objects (the scripted `Probe`, its `Log`, `Script`, and `Fault`) | `src/batch/tests/probe.rs` |
 | Kafka statistics (report fixtures: `Report`, `Topology`, `statistics_with`) | `src/consumer/statistics/tests/support.rs` |
 | Keyed state (cells, collections, `UnavailableState`) | `src/state/tests/support/mod.rs` |
 | Timers (segment/trigger factories, in-memory `TimerManager` harness) | `src/timers/test_support.rs` |

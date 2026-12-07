@@ -2,7 +2,8 @@
 //! a handler makes in the middle of its call.
 
 use super::{
-    Call, Log, Make, PLAIN, ProbeError, STEPS, attempt, context, guarded, output, subscribe,
+    Call, Fault, Log, Make, PLAIN, ProbeError, SCRIPTS, attempt, context, guarded, output,
+    subscribe,
 };
 use crate::batch::{
     ApplyError, AttemptError, Factory, HoldError, HoldGate, Layout, OpenError, PhaseFailure,
@@ -34,7 +35,7 @@ use uuid::Uuid;
 #[tokio::test(start_paused = true)]
 async fn busy_commit_writes_nothing() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log)?;
+    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
     let (context, cells, key) = cart_context()?;
     let result = guarded(attempt(&tables, context, |context| async move {
         let guard = context.batch(&a)?;
@@ -71,7 +72,7 @@ async fn busy_commit_writes_nothing() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn commit_writes_no_change_after_its_flush() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log)?;
+    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
     let (context, cells, key) = cart_context()?;
     let (view, stored) = (&log, &cells);
     let result = guarded(attempt(&tables, context, |context| async move {
@@ -109,7 +110,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let log = Log::default();
-    let ((a, b, _), tables) = subscribe(STEPS, &log)?;
+    let ((a, b, _), tables) = subscribe(SCRIPTS, &log)?;
     let outer = context(StageVote::Ready);
     let mut kept = None;
     let (slot, view) = (&mut kept, &outer);
@@ -143,8 +144,8 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn accesses_outside_the_attempt_fail() -> Result<()> {
     let log = Log::default();
-    let ((a, ..), tables) = subscribe(STEPS, &log)?;
-    let ((foreign, ..), _) = subscribe(STEPS, &log)?;
+    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
+    let ((foreign, ..), _) = subscribe(SCRIPTS, &log)?;
     let outer = context(StageVote::Ready);
     let inside = guarded(attempt(&tables, outer.clone(), |context| async move {
         Ok::<_, ProbeError>(context.batch(&foreign).map(drop))
@@ -169,12 +170,14 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn failed_commit_keeps_the_category() -> Result<()> {
     let log = Log::default();
-    let mut steps = STEPS;
-    steps[0].flush = Some(ErrorCategory::Permanent);
-    let ((a, ..), tables) = subscribe(steps, &log)?;
+    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
     let (context, cells, key) = cart_context()?;
     let result = guarded(attempt(&tables, context, |context| async move {
-        drop(context.batch(&a)?);
+        let fault = Fault {
+            flush: Some(ErrorCategory::Permanent),
+            ..Fault::default()
+        };
+        context.batch(&a)?.hold(0, fault);
         let cart = context.state(Registered::new(cart()))?;
         cart.set(json!(1_u8)).await?;
         Ok::<_, color_eyre::Report>(cart.commit().await.map(drop))

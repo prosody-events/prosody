@@ -3,12 +3,11 @@
 //! The property runs keys over partitions on a paused clock. Each key runs
 //! its attempts one after another, and the attempts of different keys share
 //! the lanes of two `Merge` definitions. The oracles compare each attempt
-//! with a run of its key alone, and check the trace of every object.
+//! with a run of its key alone, and check the log of every object.
 
 mod examples;
 mod foreign;
 mod mock;
-mod probe;
 mod script;
 mod subject;
 mod time;
@@ -17,10 +16,12 @@ use super::super::{
     AttemptError, BatchConfigurationError, Flushed, Holding, Layout, Tables, batch, register, run,
     shares,
 };
+use super::probe::{Call, Entry, Fault, HANDLER, Log, Make, PLAIN, ProbeError};
 use super::{no_failed_end, paused};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
+use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageVote};
@@ -28,7 +29,6 @@ use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures::future::{join, join_all};
-use probe::{Call, Entry, HANDLER, Make, ProbeError, Script, Step, Trace};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
 use serde_json::Value;
@@ -57,6 +57,9 @@ const LINGER: Duration = Duration::from_millis(100);
 /// member.
 const PLACES: usize = 128;
 
+/// The failure of a lane test step.
+const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
+
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
@@ -76,7 +79,7 @@ struct Harness<'a, S: Subject> {
     tables: &'a S::Tables,
     handles: &'a S::Handles,
     layout: Layout,
-    trace: &'a Trace,
+    log: &'a Log,
 }
 
 /// The attempts of different keys share flushes, and no key sees another.
@@ -107,23 +110,23 @@ fn prop_foreign_lane_isolation() {
 fn isolation<S: Subject>(case: Case) -> TestResult {
     let (events, _captured) = capture_events(Level::WARN);
     paused(async move {
-        let trace = Trace::default();
+        let log = Log::default();
         // A broken rule can stop the lane task from ever ending a flight, so
         // a probe's report ends the case at once.
         let checked = select! {
-            checked = timeout(GUARD, run_case::<S>(&case, &trace)) => {
+            checked = timeout(GUARD, run_case::<S>(&case, &log)) => {
                 checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
             }
-            () = trace.violated() => Err(eyre!("{:?}", trace.violations())),
+            () = log.violated() => Err(eyre!("{:?}", log.violations())),
         };
         checked
             .and_then(|()| no_failed_end(&events))
-            .wrap_err_with(|| format!("{:#?}", trace.entries()))
+            .wrap_err_with(|| format!("{:#?}", log.entries()))
     })
 }
 
 /// Runs every key of `case`, closes the lanes, and checks every oracle.
-async fn run_case<S: Subject>(case: &Case, trace: &Trace) -> Result<()> {
+async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     let layout = Layout {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
         timeout: TIMEOUT,
@@ -131,12 +134,12 @@ async fn run_case<S: Subject>(case: &Case, trace: &Trace) -> Result<()> {
         places: case.places,
         mock: false,
     };
-    let (handles, tables, lanes) = S::register(case, trace, layout)?;
+    let (handles, tables, lanes) = S::register(case, log, layout)?;
     let harness = Harness::<S> {
         tables: &tables,
         handles: &handles,
         layout,
-        trace,
+        log,
     };
     let partitions: Vec<Context> = (0..PARTITIONS).map(|_| MockEventContext::new()).collect();
 
@@ -173,8 +176,8 @@ async fn run_case<S: Subject>(case: &Case, trace: &Trace) -> Result<()> {
     sleep(GUARD / 4).await;
 
     check_attempts(case, &ended, layout)?;
-    check_objects::<S>(case, &ended, trace)?;
-    let violations = trace.violations();
+    check_objects::<S>(case, &ended, log)?;
+    let violations = log.violations();
     ensure!(violations.is_empty(), "{violations:?}");
     let subscription = Tables::subscription(&tables);
     ensure!(
@@ -194,7 +197,7 @@ impl<S: Subject> Harness<'_, S> {
             let session = UnavailableState::new()
                 .with_vote(attempt.vote)
                 .with_stage(attempt.stage);
-            self.trace.stage(id, session.clone(), attempt.vote);
+            self.log.stage(id, session.clone(), attempt.vote);
             let context = partition.sibling().with_session(session);
             if attempt.route == Route::Queued
                 && let Ok(session) = context.state(Registered::new(LifecycleAccess))
@@ -231,11 +234,7 @@ impl<S: Subject> Harness<'_, S> {
                 for def in (0..2).filter(|&def| attempt.uses[def]) {
                     S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
                 }
-                if attempt.fails {
-                    Err(ProbeError)
-                } else {
-                    Ok(())
-                }
+                if attempt.fails { Err(FAILED) } else { Ok(()) }
             })
         };
         let mut cancelled = false;
@@ -286,12 +285,12 @@ fn check_attempts(case: &Case, ended: &[Ended], layout: Layout) -> Result<()> {
     Ok(())
 }
 
-/// Checks the trace of every object of subject `S`.
-fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Result<()> {
-    let entries = trace.entries();
+/// Checks the log of every object of subject `S`.
+fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<()> {
+    let entries = log.entries();
     let objects = entries.iter().map(|entry| entry.object).max().unwrap_or(0);
     let calls = |object: usize| entries.iter().filter(move |entry| entry.object == object);
-    let landed = |entry: &&Entry| entry.call == Call::Flush(true);
+    let landed = |entry: &&Entry| entry.landed();
     let group = |entry: &Entry| !entry.members.is_empty();
 
     for object in 1..=objects {
@@ -323,7 +322,7 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Res
                 "group object {object} got post_flush"
             );
             let stepped = calls(object).find(|entry| {
-                matches!(entry.call, Call::PreFlush(_) | Call::Flush(_)) && entry.members.len() < 2
+                matches!(entry.call, Call::PreFlush | Call::Flush) && entry.members.len() < 2
             });
             ensure!(
                 !case.settled() || stepped.is_none(),
@@ -389,13 +388,7 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], trace: &Trace) -> Res
 async fn linger_past_lane_limit_rejects() -> Result<()> {
     let layout = shared(1);
     let limit = layout.lane_limit();
-    let definition = |linger| {
-        let script = Script {
-            linger,
-            ..plain(None)
-        };
-        batch(Make::new(0, script, &Trace::default())).linger(linger)
-    };
+    let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
 
     let linger = limit + Duration::from_millis(1);
     let past = register(definition(linger), layout).map(drop);
@@ -434,14 +427,13 @@ fn shared(rows: usize) -> Layout {
     }
 }
 
-/// The script of an example definition without a prepare that fails at
-/// `fails`.
-fn plain(fails: Option<Step>) -> Script {
-    Script {
-        prepares: false,
-        threshold: 8,
-        fails,
+/// The fault of a record that is poisoned or not. A poisoned record fails
+/// each step of each object that holds it.
+fn fault(poison: bool) -> Fault {
+    let failure = poison.then_some(ErrorCategory::Transient);
+    Fault {
+        prepare: failure,
+        flush: failure,
         late: false,
-        linger: LINGER,
     }
 }

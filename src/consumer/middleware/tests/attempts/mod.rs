@@ -7,6 +7,7 @@
 //! the objects must equal a model with one attempt per event.
 
 use super::*;
+use crate::batch::tests::probe::{self, Call, Log, Make, PLAIN};
 use crate::batch::{AttemptError, Flushed, Handle, HoldError, Layout, Tables, batch, register};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
@@ -34,21 +35,20 @@ use after::AfterLeaf;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
-use rows::{Ends, Make};
 use script::{After, Expect, Fault, Kind, Model, Script};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 mod after;
-mod rows;
 mod script;
 
 /// The collections that each attempt writes.
 const NAMES: [&str; 2] = ["cart", "wishlist"];
 
-/// The leaf: uses its batch object when its step has work, writes the
-/// attempt number to each collection when its step writes, starts shutdown
+/// The leaf: holds its attempt in the object of the definition that its work
+/// names, writes the attempt number to each collection when its step writes,
+/// starts shutdown
 /// on its scripted attempt, and returns its scripted result. Late work
 /// cancels its attempt, and the next attempt clears the cancel as the
 /// timeout layer does. Each hook records its attempt, its kind, and a batch
@@ -59,7 +59,8 @@ struct Scripted {
     calls: Arc<AtomicUsize>,
     partition: MockEventContext,
     session: Arc<watch::Sender<ShutdownPhase>>,
-    handle: Handle<Make>,
+    /// The handles of a definition without a prepare, and of one with it.
+    handles: (Handle<Make>, Handle<Make>),
     hooks: Arc<Mutex<Vec<Hook>>>,
 }
 
@@ -73,12 +74,16 @@ impl Scripted {
         context.uncancel();
         let step = self.script.step(attempt);
         if let Some(work) = step.work {
-            drop(
-                context
-                    .batch(&self.handle)
-                    .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?,
-            );
-            if work.late {
+            let handle = if work.prepares {
+                &self.handles.1
+            } else {
+                &self.handles.0
+            };
+            context
+                .batch(handle)
+                .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?
+                .hold(attempt, work.fault);
+            if work.fault.late {
                 context.cancel();
             }
         }
@@ -102,7 +107,7 @@ impl Scripted {
     }
 
     fn hook<C: EventContext>(&self, context: &C, commit: bool, ok: bool) {
-        let access = context.batch(&self.handle).map(drop);
+        let access = context.batch(&self.handles.0).map(drop);
         let attempt = self.calls.load(Ordering::SeqCst);
         self.hooks.lock().push((attempt, commit, ok, access));
     }
@@ -228,8 +233,8 @@ async fn run(script: Script) -> Result<()> {
     let partition = MockEventContext::new();
     let context = partition.clone().with_session(scope.handle());
     let script = Arc::new(script);
-    let (ends, hooks) = (Arc::default(), Arc::default());
-    let handler = stack(&script, partition, stop, &ends, &hooks)?;
+    let (log, hooks) = (Log::default(), Arc::default());
+    let handler = stack(&script, partition, stop, &log, &hooks)?;
 
     let committed = Box::pin(dispatch(&handler, context, script.kind)).await?;
     let model = script.model();
@@ -262,7 +267,7 @@ async fn run(script: Script) -> Result<()> {
         dedup.exists(id).await? == recorded,
         "the dedup record differs from {expect:?}"
     );
-    check_objects(&model, &ends, &hooks.lock())?;
+    check_objects(&model, &log, &hooks.lock())?;
     for (name, id) in NAMES.iter().zip(&ids) {
         ensure!(
             committed_json_value(&raw, key.clone(), name).await? == Some(json!(value)),
@@ -273,28 +278,25 @@ async fn run(script: Script) -> Result<()> {
     Ok(())
 }
 
-/// Builds the stack around the scripted leaf. Its batch objects count their
-/// ends in `ends`, and its hooks log to `hooks`.
+/// Builds the stack around the scripted leaf. Its batch objects log to
+/// `log`, and its hooks log to `hooks`.
 fn stack(
     script: &Arc<Script>,
     partition: MockEventContext,
     stop: watch::Sender<ShutdownPhase>,
-    ends: &Arc<Ends>,
+    log: &Log,
     hooks: &Arc<Mutex<Vec<Hook>>>,
 ) -> Result<RetryHandler<AfterLeaf<impl Tables>>> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let make = Make {
-        script: script.clone(),
-        calls: calls.clone(),
-        ends: ends.clone(),
-    };
-    let (handle, tables, _lanes) = register(batch(make), Layout::alone(1))?;
+    let make = |def, prepares| batch(Make::new(def, probe::Script { prepares, ..PLAIN }, log));
+    let definitions = (make(0, false), make(1, true));
+    let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
     let leaf = Scripted {
         script: script.clone(),
         calls: calls.clone(),
         partition,
         session: Arc::new(stop),
-        handle,
+        handles,
         hooks: hooks.clone(),
     };
     retry(AfterLeaf {
@@ -307,11 +309,8 @@ fn stack(
 /// Compares the ends of the batch objects and the hooks with the model. A
 /// batch access from a hook fails `Terminated`. Each attempt whose phases
 /// failed gets one `after_abort` with the handler's success.
-fn check_objects(model: &Model, ends: &Ends, hooks: &[Hook]) -> Result<()> {
-    let ended = (
-        ends.aborts.load(Ordering::SeqCst),
-        ends.post_flushes.load(Ordering::SeqCst),
-    );
+fn check_objects(model: &Model, log: &Log, hooks: &[Hook]) -> Result<()> {
+    let ended = (log.count(Call::Abort), log.count(Call::PostFlush));
     let expected = (model.aborts, model.post_flushes);
     ensure!(
         ended == expected,

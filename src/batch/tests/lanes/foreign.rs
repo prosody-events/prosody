@@ -1,13 +1,13 @@
 //! The lane probes as the batch objects of a language client, over fake
 //! client objects with every method.
 
-use super::probe::{Call, HANDLER, Make, Open, ProbeError, Trace, Work};
 use super::script::Case;
 use super::subject::Subject;
-use super::{Context, LINGER, PLACES, joined, plain, shared};
+use super::{Context, FAILED, LINGER, PLACES, fault, joined, shared};
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
 use crate::batch::tests::foreign::{Fake, Maker, method};
+use crate::batch::tests::probe::{Call, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError};
 use crate::batch::{
     AsyncFactory, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignFactory,
     ForeignHandle, Holding, Lanes, Layout, Methods, foreign_handles, foreign_set, register,
@@ -34,10 +34,10 @@ impl Subject for Erased {
 
     fn register(
         case: &Case,
-        trace: &Trace,
+        log: &Log,
         layout: Layout,
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError> {
-        let make = |def| Make::new(def, case.defs[def], trace);
+        let make = |def| Make::new(def, case.defs[def], log);
         let first = make(0);
         let at_once = Maker(move || ready(Ok(fake(first.make(), &first))).boxed());
         let open = Arc::new(Open(make(1)));
@@ -50,10 +50,8 @@ impl Subject for Erased {
             Box::new(opens),
         ]
         .into_iter()
-        .zip(case.defs)
-        .map(|(factory, script)| {
-            ForeignDefinition::new(factory, None, ["linger"], Some(script.linger))
-        })
+        .zip(case.lingers)
+        .map(|(factory, linger)| ForeignDefinition::new(factory, None, ["linger"], Some(linger)))
         .collect::<Result<_, _>>()?;
         let (handles, tables, lanes) = register(foreign_set(definitions)?, layout)?;
         Ok(((foreign_handles(handles), make(0)), tables, lanes))
@@ -70,14 +68,15 @@ impl Subject for Erased {
             0 => DynEventContext::batch(holding, &handles[0], &mut || Ok(fake(make.make(), make))),
             _ => DynEventContext::batch_async(holding, &handles[1]).await,
         };
-        let guard = guard.map_err(|_| ProbeError)?;
+        let guard = guard.map_err(|_| FAILED)?;
         let fake = (&*guard as &dyn Any)
-            .downcast_ref::<Fake<Work>>()
-            .ok_or(ProbeError)?;
+            .downcast_ref::<Fake<Probe>>()
+            .ok_or(FAILED)?;
         if poison {
             fake.refuse();
         }
-        fake.with(|work| work.hold(id, poison)).ok_or(ProbeError)
+        fake.with(|probe| probe.hold(id, fault(poison)))
+            .ok_or(FAILED)
     }
 }
 
@@ -87,14 +86,15 @@ impl Subject for Erased {
 #[tokio::test(start_paused = true)]
 async fn a_failed_merge_closes_its_gathering() -> Result<()> {
     let case = Case {
-        defs: [plain(None); 2],
+        defs: [PLAIN; 2],
+        lingers: [LINGER; 2],
         places: PLACES,
         keys: Vec::new(),
         close: None,
         revoke: None,
     };
-    let trace = Trace::default();
-    let (handles, tables, lanes) = Erased::register(&case, &trace, shared(2))?;
+    let log = Log::default();
+    let (handles, tables, lanes) = Erased::register(&case, &log, shared(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
         joined(tables, move |holding| {
@@ -108,10 +108,7 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
     let took = begun.elapsed();
     lanes.close().await;
 
-    let merged = trace
-        .entries()
-        .iter()
-        .any(|entry| entry.call == Call::Merged);
+    let merged = log.entries().iter().any(|entry| entry.call == Call::Merged);
     ensure!(merged, "no group formed");
     ensure!(
         took < LINGER,
@@ -126,14 +123,14 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
     Ok(())
 }
 
-/// A fake client object over `work`, with every method that the script of
+/// A fake client object over `probe`, with every method that the script of
 /// `make` gives it.
-fn fake(work: Work, make: &Make) -> Box<dyn Foreign> {
+fn fake(probe: Probe, make: &Make) -> Box<dyn Foreign> {
     let prepares = if make.script.prepares {
         Methods::PRE_FLUSH
     } else {
         Methods::default()
     };
     let methods = Methods::FLUSH | Methods::MERGE | Methods::POST_FLUSH | Methods::ABORT;
-    Box::new(Fake::new(work, methods | prepares))
+    Box::new(Fake::new(probe, methods | prepares))
 }
