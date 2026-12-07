@@ -10,7 +10,6 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::ensure;
 use quickcheck::QuickCheck;
@@ -272,17 +271,22 @@ fn prop_timeout_cancels_only_an_overrun() {
             timeout,
         };
         let (events, _captured) = capture_events(Level::WARN);
-        let session = UnavailableState::new();
+        // The subject shares the hold gate of `earlier`, an earlier attempt
+        // of its session.
+        let earlier = MockEventContext::<Value>::new();
+        let session = earlier.state(Registered::new(LifecycleAccess))?;
         let context = MockEventContext::new().with_session(if stale {
             session.next_attempt()
         } else {
-            session.clone()
+            session
         });
         let (result, elapsed) = paused(async {
             if stale {
-                // An earlier attempt on the same hold gate ran its phases.
-                let earlier = MockEventContext::new().with_session(session);
                 in_phases(&earlier, ready(())).await?;
+                ensure!(
+                    phase_start(&earlier).is_some(),
+                    "the earlier attempt left no phase start on the gate"
+                );
             }
             let start = Instant::now();
             let result = if timer {

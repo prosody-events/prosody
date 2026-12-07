@@ -191,6 +191,10 @@ async fn test_window_expiration() {
     // Give actor time to process
     yield_now().await;
 
+    // The failures count while they are in the window.
+    assert!(!tracker.should_defer());
+    assert!((tracker.failure_rate() - 1.0_f64).abs() < f64::EPSILON);
+
     // Wait for events to expire
     sleep(Duration::from_millis(150)).await;
 
