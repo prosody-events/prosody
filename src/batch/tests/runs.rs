@@ -61,6 +61,10 @@ impl Arbitrary for Script {
 /// aborts nothing, a split aborts it once and flushes nothing, and a dropped
 /// run only drops it. The run asks to flush exactly when a used object asks.
 /// A handle that a call keeps fails `Terminated` in the next call.
+///
+/// This property stays apart from `prop_batch_lifecycle`. A run step in that
+/// generator needs its own oracle for the calls, the flush request, and the
+/// handles of earlier calls, so a fold removes only the test wrapper.
 #[test]
 fn prop_run_ends_each_object_once() {
     fn property(script: Script) -> Result<bool> {

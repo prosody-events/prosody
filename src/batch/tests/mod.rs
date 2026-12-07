@@ -1,7 +1,7 @@
 //! Tests of batch objects at one key and one attempt: the phases against a
-//! one-attempt model, the lifecycle of each object, the hold gate, the cancel
-//! signal of the phases, the row pool, the held sends and timer calls, the
-//! producer outbox, and the batch of a language client.
+//! one-attempt model, the lifecycle of each object, the hold gate, the row
+//! pool, the held sends and timer calls, the producer outbox, and the batch
+//! of a language client.
 
 mod effects;
 mod foreign;

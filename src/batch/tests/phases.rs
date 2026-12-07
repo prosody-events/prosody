@@ -20,7 +20,8 @@ use tracing::Level;
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
 /// of a language client over a fake client object. It stays apart from the
-/// lane `Subject`, because the two share no method.
+/// lane `Subject`. The two register different definitions and give different
+/// handles, so one trait would still keep both registrations in each impl.
 pub(super) trait Subject {
     /// The handles of a probe subscription.
     type Handles;
@@ -254,6 +255,11 @@ impl Arbitrary for Attempts {
 /// attempt's error classifies as the model's category. An error after the
 /// cancel signal fired classifies `Transient`. No `abort` or `post_flush`
 /// fails.
+///
+/// This property stays apart from `prop_attempt_stage_equivalence` and
+/// `prop_run_settles_as_singles`. Those check the settled keyed state, the
+/// dedup records, and the hooks of other layers, which this harness does not
+/// have.
 #[test]
 fn prop_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Typed> as fn(Attempt) -> TestResult);

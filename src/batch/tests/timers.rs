@@ -108,6 +108,9 @@ impl Arbitrary for Attempts {
 /// The leaf holds each application timer call until a commit or the end of
 /// a successful call, a read sees the held calls, and framework timers write
 /// at once.
+///
+/// This property stays apart from `prop_batch_lifecycle`. Its model is the
+/// timer set of the key, and the lifecycle property makes no timer call.
 #[test]
 fn prop_held_timer_calls_follow_the_model() {
     QuickCheck::new().quickcheck((|attempts| paused(run(attempts))) as fn(Attempts) -> TestResult);

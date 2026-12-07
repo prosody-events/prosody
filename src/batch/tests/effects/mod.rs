@@ -79,8 +79,8 @@ struct Harness<'a> {
 ///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
 ///   through the attempt's context fail `Terminated`.
-/// - Without a fault or a guard, each commit and the first attempt
-///   succeed, and the producer accepts exactly the expected records.
+/// - Without a fault or a guard, each commit and the first attempt succeed,
+///   and the producer accepts exactly the expected records.
 /// - No attempt hangs.
 #[test]
 fn prop_commits_follow_the_model() {
@@ -111,6 +111,28 @@ async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
     sends().flush(&model, Clock::default().signal()).await?;
     let flushes = model.flushes();
     ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
+    Ok(())
+}
+
+/// A delivery that is not ready when the signal fires has an unknown result,
+/// so the flush fails `Stopped`.
+#[tokio::test(start_paused = true)]
+async fn an_unready_delivery_fails_the_flush() -> Result<()> {
+    let context: Context = MockEventContext::new().with_shutdown();
+    let mut sends = Sends::default();
+    sends.push(record(TOPIC.into(), KEY, 0, Some(0)));
+    let model = Model::new(&[Answer::Delivers(1)], None);
+    let clock = Clock::default();
+    let flush = pin!(sends.flush(&model, clock.signal()));
+    let stopped = clock.watch(&context, Duration::ZERO, flush).await;
+    ensure!(
+        stopped == Err(ModelError::Stopped),
+        "the flush gave {stopped:?}"
+    );
+    ensure!(
+        model.confirmed().is_empty(),
+        "the broker confirmed the record"
+    );
     Ok(())
 }
 

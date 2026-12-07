@@ -72,9 +72,9 @@ pub(super) struct Commit {
 }
 
 /// The steps of each attempt, and the producer's answers and send timeout in
-/// milliseconds. `faults` timer writes fail with `category`. With a `tail`, a commit starts as the
-/// handler returns, and with `Some(true)` its flush starts before the call
-/// ends.
+/// milliseconds. `faults` timer writes fail with `category`. With a `tail`, a
+/// commit starts as the handler returns, and with `Some(true)` its flush
+/// starts before the call ends.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) steps: Vec<Step>,

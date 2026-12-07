@@ -319,8 +319,8 @@ impl Probe {
     }
 
     /// Checks that the stage of each attempt whose work a prepared object
-    /// holds, and whose stage the log knows, voted `Ready` before the object
-    /// flushes.
+    /// holds voted `Ready` before the object flushes. A stage that the log
+    /// does not know breaks the rule.
     fn check_order(&self) {
         let unsealed = {
             let state = self.log.state.lock();
@@ -329,7 +329,7 @@ impl Probe {
                     .stages
                     .get(attempt)
                     .and_then(Option::as_ref)
-                    .is_some_and(|(session, vote)| !session.sealed() || *vote != StageVote::Ready)
+                    .is_none_or(|(session, vote)| !session.sealed() || *vote != StageVote::Ready)
             })
         };
         if let Some(attempt) = unsealed {

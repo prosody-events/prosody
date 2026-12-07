@@ -42,6 +42,10 @@ struct Case {
 /// phase signal fires at shutdown, or at the later of the attempt's cancel
 /// and the end of a budget of the floor, whichever comes first. Without
 /// either, it never fires.
+///
+/// This property stays apart from `prop_lane_isolation`. Its oracle needs the
+/// exact start and length of each wait, and in a lane the group decides when
+/// a wait ends.
 #[test]
 fn prop_lane_time_excluded() {
     QuickCheck::new().quickcheck((|case| paused(excluded(case))) as fn(Case) -> TestResult);
