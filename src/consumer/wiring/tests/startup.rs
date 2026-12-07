@@ -47,7 +47,8 @@ impl Arbitrary for Startup {
 /// The startup check passes exactly when the timeout and the stall threshold
 /// give a lane limit above zero. A passed limit is the largest duration whose
 /// four times fits in the timeout and in the stall threshold less the
-/// timeout. A failed check names both variables and both values.
+/// timeout. A failed check names both variables, and each value after its
+/// name.
 #[quickcheck]
 fn prop_startup_check(input: Startup) -> Result<()> {
     let mut consumer = consumer_config("startup-check")?;
@@ -78,9 +79,9 @@ fn prop_startup_check(input: Startup) -> Result<()> {
         Err(error) => {
             ensure!(!holds, "the check refused {timeout:?} and {stall:?}");
             let text = error.to_string();
-            let values = [timeout, stall].map(|value| format_duration(value).to_string());
-            let [timeout, stall] = values.each_ref().map(String::as_str);
-            for part in ["PROSODY_TIMEOUT", "PROSODY_STALL_THRESHOLD", timeout, stall] {
+            let [timeout, stall] = [timeout, stall].map(format_duration);
+            let values = format!("timeout {timeout} and the stall threshold {stall} ");
+            for part in ["PROSODY_TIMEOUT", "PROSODY_STALL_THRESHOLD", &values] {
                 ensure!(
                     text.contains(part),
                     "the error {text:?} does not name {part}"
