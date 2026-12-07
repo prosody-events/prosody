@@ -8,9 +8,8 @@
 //! prove the identity sources: a message session records its `EventRef`
 //! dedup id; a pure timer session records nothing.
 use super::*;
-use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::tests::test_support::{
-    TestError as StoreError, committed_value, is_provisional, paused,
+    FlakyMarkerDedup, committed_value, is_provisional, paused,
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
@@ -28,61 +27,8 @@ use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 use serde_json::json;
-use std::future::ready;
 use tokio::sync::watch;
 use uuid::Uuid;
-
-/// Oracle whose `record_message` fails a configured number of times with a
-/// configured category before succeeding, logging every recorded id;
-/// `resolve` always answers Committed. With `stop`, each failure requests
-/// shutdown of that context.
-#[derive(Clone)]
-struct FlakyMarkerDedup {
-    remaining: Arc<AtomicUsize>,
-    category: ErrorCategory,
-    recorded: Arc<Mutex<Vec<Uuid>>>,
-    stop: Option<MockEventContext>,
-}
-
-impl FlakyMarkerDedup {
-    fn new(fail_count: usize, category: ErrorCategory) -> Self {
-        Self {
-            remaining: Arc::new(AtomicUsize::new(fail_count)),
-            category,
-            recorded: Arc::default(),
-            stop: None,
-        }
-    }
-
-    fn recorded(&self) -> Vec<Uuid> {
-        self.recorded.lock().clone()
-    }
-}
-
-impl DeduplicationStore for FlakyMarkerDedup {
-    type Error = StoreError;
-
-    fn insert(&self, dedup_id: Uuid) -> impl Future<Output = Result<(), Self::Error>> {
-        // While the countdown is positive, decrement it and inject one
-        // more failure; once exhausted, record the marker.
-        if self
-            .remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            if let Some(context) = &self.stop {
-                context.request_shutdown();
-            }
-            return ready(Err(StoreError(self.category)));
-        }
-        self.recorded.lock().push(dedup_id);
-        ready(Ok(()))
-    }
-
-    fn exists(&self, id: Uuid) -> impl Future<Output = Result<bool, Self::Error>> {
-        ready(Ok(self.recorded.lock().contains(&id)))
-    }
-}
 
 type FlakyBackend = MemoryBackend<FlakyMarkerDedup, MemoryCellStore>;
 type FlakySession = KeyedStateSession<FlakyBackend, MemoryLoader<serde_json::Value>>;
@@ -206,10 +152,8 @@ fn prop_marker_record_gates_the_commit() {
         let lands = !stop || fail_count == 0;
         paused(async move {
             let partition = MockEventContext::new();
-            let dedup = FlakyMarkerDedup {
-                stop: stop.then(|| partition.sibling()),
-                ..FlakyMarkerDedup::new(fail_count, category)
-            };
+            let stopper = stop.then(|| partition.sibling());
+            let dedup = FlakyMarkerDedup::new(fail_count, category).with_stop(stopper);
             let event = EventRef::Message { dedup_id: DEDUP_ID };
             let (session, cell_store, cart_id) = flaky_session(dedup.clone(), event)?;
             let context = partition.with_session(session);

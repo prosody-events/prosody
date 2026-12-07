@@ -21,8 +21,8 @@ use tracing::Level;
 use uuid::Uuid;
 
 use super::{COUNT, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
-use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
-use crate::consumer::middleware::tests::test_support::{TestError, paused};
+use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::middleware::tests::test_support::{FlakyMarkerDedup, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::{Arrival, Runs};
@@ -47,13 +47,6 @@ pub(super) struct Signal {
     pub(super) shutdown: Arc<watch::Sender<ShutdownPhase>>,
 }
 
-/// A dedup store that refuses each record with `refusal`, if it has one.
-#[derive(Clone)]
-struct Refusing {
-    inner: MemoryDeduplicationStore,
-    refusal: Option<ErrorCategory>,
-}
-
 /// What a signaled run left: the leaf's calls, the committed offset, the
 /// recorded dedup ids, and whether a staged row remains.
 struct Signaled {
@@ -61,23 +54,6 @@ struct Signaled {
     watermark: Option<i64>,
     records: usize,
     residue: bool,
-}
-
-impl DeduplicationStore for Refusing {
-    type Error = TestError;
-
-    async fn exists(&self, id: Uuid) -> Result<bool, TestError> {
-        let Ok(found) = self.inner.exists(id).await;
-        Ok(found)
-    }
-
-    async fn insert(&self, id: Uuid) -> Result<(), TestError> {
-        if let Some(category) = self.refusal {
-            return Err(TestError(category));
-        }
-        let Ok(()) = self.inner.insert(id).await;
-        Ok(())
-    }
 }
 
 /// A drain at call `k` of a run stops the run after call `k`. The calls that
@@ -100,14 +76,8 @@ fn prop_drain_stops_a_run() {
         let poison =
             Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent);
         let signal = Some((at, ShutdownPhase::Draining));
-        let ran = paused(signaled_run(
-            &steps,
-            length,
-            signal,
-            Some(poison),
-            None,
-            None,
-        ))?;
+        let run = signaled_run(&steps, length, signal, Some(poison), None, None);
+        let ran = paused(run)?;
 
         let rejected = steps[..at].contains(&Step::Poison);
         let (watermark, records) = match (rejected, at) {
@@ -156,14 +126,8 @@ fn prop_shutdown_in_settle_commits_nothing() {
             (Some(Poison::Collection(count, category)), None)
         };
         let steps = vec![Step::Count; length];
-        let ran = paused(signaled_run(
-            &steps,
-            length,
-            None,
-            poison,
-            refusal,
-            Some(OUTAGE),
-        ))?;
+        let run = signaled_run(&steps, length, None, poison, refusal, Some(OUTAGE));
+        let ran = paused(run)?;
         ensure!(ran.calls == length, "{} calls ran", ran.calls);
         ensure!(
             ran.watermark.is_none(),
@@ -227,15 +191,14 @@ async fn signaled_run(
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     cell.set_poison(poison);
-    let dedup = MemoryDeduplicationStore::new();
+    let dedup = refusal.map_or_else(
+        || FlakyMarkerDedup::new(0, ErrorCategory::Transient),
+        |category| FlakyMarkerDedup::new(usize::MAX, category),
+    );
     let segment = Uuid::new_v4();
-    let refusing = Refusing {
-        inner: dedup.clone(),
-        refusal,
-    };
     let manager = test_manager(
         cell,
-        refusing,
+        dedup.clone(),
         registry()?,
         segment,
         (),

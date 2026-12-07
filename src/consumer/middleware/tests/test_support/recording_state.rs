@@ -55,6 +55,67 @@ impl DeduplicationStore for RecordingDedup {
     }
 }
 
+/// A dedup store that fails its first inserts with one category, and then
+/// records each id. With `stop`, each failure requests shutdown of that
+/// context.
+#[derive(Clone)]
+pub struct FlakyMarkerDedup {
+    remaining: Arc<AtomicUsize>,
+    category: ErrorCategory,
+    recorded: Arc<Mutex<Vec<Uuid>>>,
+    stop: Option<MockEventContext>,
+}
+
+impl FlakyMarkerDedup {
+    /// A store that fails its first `fail_count` inserts with `category`.
+    #[must_use]
+    pub fn new(fail_count: usize, category: ErrorCategory) -> Self {
+        Self {
+            remaining: Arc::new(AtomicUsize::new(fail_count)),
+            category,
+            recorded: Arc::default(),
+            stop: None,
+        }
+    }
+
+    /// Request shutdown of `stop`, if any, at each failure.
+    #[must_use]
+    pub fn with_stop(self, stop: Option<MockEventContext>) -> Self {
+        Self { stop, ..self }
+    }
+
+    /// The ids that landed, in order.
+    #[must_use]
+    pub fn recorded(&self) -> Vec<Uuid> {
+        self.recorded.lock().clone()
+    }
+}
+
+impl DeduplicationStore for FlakyMarkerDedup {
+    type Error = TestError;
+
+    fn insert(&self, dedup_id: Uuid) -> impl Future<Output = Result<(), Self::Error>> {
+        // While the countdown is positive, decrement it and inject one
+        // more failure; once exhausted, record the marker.
+        if self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            if let Some(context) = &self.stop {
+                context.request_shutdown();
+            }
+            return ready(Err(TestError(self.category)));
+        }
+        self.recorded.lock().push(dedup_id);
+        ready(Ok(()))
+    }
+
+    fn exists(&self, id: Uuid) -> impl Future<Output = Result<bool, Self::Error>> {
+        ready(Ok(self.recorded.lock().contains(&id)))
+    }
+}
+
 /// Backend of a [`recording_session`].
 pub type RecordingBackend = MemoryBackend<RecordingDedup, MemoryCellStore>;
 
