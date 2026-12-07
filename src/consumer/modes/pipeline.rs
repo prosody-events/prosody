@@ -264,7 +264,8 @@ where
         if max_run_length > 1 && monopolization.enabled {
             return Err(RunConfigurationError::Monopolization(max_run_length).into());
         }
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, defer.store_cache_size).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,

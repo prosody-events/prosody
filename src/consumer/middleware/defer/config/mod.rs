@@ -86,12 +86,12 @@ pub struct DeferConfiguration {
     ))]
     pub failure_window: Duration,
 
-    /// Cache size for the per-partition Cassandra defer store cache.
+    /// Capacity, in entries, of each Cassandra defer store cache.
     ///
-    /// Controls the `(key → Option<(next_offset, retry_count)>)` cache inside
-    /// each `CassandraMessageDeferStore` / `CassandraTimerDeferStore`. Larger
-    /// values reduce `read_next_static` round-trips for wide-fan-out workloads
-    /// at the cost of memory (~128 B/entry × 2 stores/partition × partitions).
+    /// The process has two caches: one for deferred messages and one for
+    /// deferred timers. Every partition of the process shares them, so memory
+    /// does not grow with the assigned partitions. A larger value saves
+    /// Cassandra reads when many keys defer at once.
     ///
     /// Environment variable: `PROSODY_DEFER_STORE_CACHE_SIZE`
     /// Default: 8,192 entries

@@ -58,8 +58,12 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 >;
 
 /// Validates shared configuration and builds one already-selected backend.
+///
+/// `defer_cache_size` sizes each shared defer store cache. See
+/// [`ConsumerStorageInputs`].
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
+    defer_cache_size: usize,
 ) -> Result<(ComponentsOf<C, B>, KeyedStateInputs, HeartbeatRegistry), ConsumerError>
 where
     C: Codec,
@@ -83,6 +87,7 @@ where
             ConsumerStorageInputs {
                 dedup_ttl: dedup.ttl,
                 dedup_cache_capacity: dedup.cache_capacity,
+                defer_cache_size,
                 timer_spans: setup.consumer.timer_spans,
             },
             &keyed_state,

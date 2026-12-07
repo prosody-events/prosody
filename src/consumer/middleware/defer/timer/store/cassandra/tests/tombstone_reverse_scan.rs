@@ -61,7 +61,7 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
             ),
         )
         .await?;
-    let _ = store.cache.remove(k.as_ref());
+    store.cache.remove(&k);
 
     // Forward `LIMIT 1` walked the graveyard; reverse `LIMIT 1`
     // resolves on the live tail.
