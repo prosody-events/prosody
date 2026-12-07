@@ -1,6 +1,8 @@
 use super::*;
+use quanta::Mock;
 use std::future::ready;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 /// Test error carrying its classification. Display matches the per-file
 /// originals (`test error (Transient)`) so no assertion text changes.
@@ -72,8 +74,7 @@ pub enum ScriptedHook {
 
 /// Scripted `FallibleHandler` double: succeeds, fails a fixed sequence then
 /// succeeds, or fails every call; counts calls, records demand types and hook
-/// firings, and can request shutdown on invocation (simulating shutdown
-/// mid-handler).
+/// firings, and can request shutdown or advance a mock clock on invocation.
 #[derive(Clone)]
 pub struct ScriptedHandler {
     /// Remaining scripted failures, consumed front-first; empty ⇒ succeed.
@@ -87,6 +88,8 @@ pub struct ScriptedHandler {
     hooks: Arc<Mutex<Vec<ScriptedHook>>>,
     /// When set, `request_shutdown()` fires on every invocation.
     shutdown_on_call: Option<MockEventContext>,
+    /// When set, every invocation advances the mock clock by the duration.
+    advance: Option<(Arc<Mock>, Duration)>,
 }
 
 impl ScriptedHandler {
@@ -101,6 +104,7 @@ impl ScriptedHandler {
             demand_types: Arc::default(),
             hooks: Arc::default(),
             shutdown_on_call: None,
+            advance: None,
         }
     }
 
@@ -126,6 +130,13 @@ impl ScriptedHandler {
     #[must_use]
     pub fn with_shutdown_on_call(mut self, ctx: MockEventContext) -> Self {
         self.shutdown_on_call = Some(ctx);
+        self
+    }
+
+    /// Advance `mock` by `elapsed` at every invocation.
+    #[must_use]
+    pub fn with_clock_advance(mut self, mock: Arc<Mock>, elapsed: Duration) -> Self {
+        self.advance = Some((mock, elapsed));
         self
     }
 
@@ -161,6 +172,9 @@ impl ScriptedHandler {
         self.hooks.lock().push(ScriptedHook::Invoke(demand_type));
         if let Some(ctx) = &self.shutdown_on_call {
             ctx.request_shutdown();
+        }
+        if let Some((mock, elapsed)) = &self.advance {
+            mock.increment(*elapsed);
         }
         if let Some(category) = self.sticky {
             return Err(TestError(category));

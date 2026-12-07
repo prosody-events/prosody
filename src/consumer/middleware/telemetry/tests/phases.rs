@@ -2,81 +2,14 @@
 
 use super::*;
 use crate::consumer::middleware::LeafHandler;
-use crate::consumer::middleware::tests::test_support::{TestError, paused};
+use crate::consumer::middleware::tests::test_support::{ScriptedHandler, paused};
 use crate::propagator::new_propagator;
 use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{bail, ensure};
-use quanta::{Clock, Mock};
+use quanta::Clock;
 use quickcheck::QuickCheck;
-use serde_json::Value;
-use std::future::{Ready, ready};
 use std::time::Duration;
-
-/// A handler that advances the telemetry clock by `elapsed` and returns its
-/// scripted result. `elapsed` covers the handler call and the phases after
-/// it, so the telemetry clock is read only at the invocation and at the end.
-#[derive(Clone)]
-struct Timed {
-    mock: Arc<Mock>,
-    elapsed: Duration,
-    fails: bool,
-}
-
-impl Timed {
-    fn call(&self) -> Ready<Result<(), TestError>> {
-        self.mock.increment(self.elapsed);
-        ready(if self.fails {
-            Err(TestError(ErrorCategory::Transient))
-        } else {
-            Ok(())
-        })
-    }
-}
-
-impl FallibleHandler for Timed {
-    type Error = TestError;
-    type Output = ();
-    type Payload = Value;
-
-    fn on_message<C>(
-        &self,
-        _context: C,
-        _message: ConsumerMessage<Value>,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<(), TestError>>
-    where
-        C: EventContext<Payload = Value>,
-    {
-        self.call()
-    }
-
-    fn on_excise<C>(
-        &self,
-        _context: C,
-        _message: ConsumerMessage<()>,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<(), TestError>>
-    where
-        C: EventContext<Payload = Value>,
-    {
-        ready(Ok(()))
-    }
-
-    fn on_timer<C>(
-        &self,
-        _context: C,
-        _trigger: Trigger,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<(), TestError>>
-    where
-        C: EventContext<Payload = Value>,
-    {
-        self.call()
-    }
-
-    async fn shutdown(self) {}
-}
 
 /// The interval from a handler's invocation to its end is the time of its
 /// call, for a message and a timer, and for a success, a failed handler, and
@@ -103,14 +36,17 @@ fn prop_handler_interval_ends_at_return() {
             StageVote::Ready
         };
         let (clock, mock) = Clock::mock();
+        // The advance covers the call and the phases after it, so telemetry
+        // reads the clock only at the invocation and at the end.
+        let scripted = if fails {
+            ScriptedHandler::always_failing(ErrorCategory::Transient)
+        } else {
+            ScriptedHandler::success()
+        };
         let (tx, mut rx) = broadcast::channel(8);
         let propagator = Arc::new(new_propagator());
         let handler = TelemetryHandler {
-            handler: LeafHandler::new(Timed {
-                mock,
-                elapsed: work + phases,
-                fails,
-            }),
+            handler: LeafHandler::new(scripted.with_clock_advance(mock, work + phases)),
             sender: TelemetryPartitionSender::new("test-topic".into(), 0, tx, clock, propagator),
             source: Arc::from("test-group"),
         };
