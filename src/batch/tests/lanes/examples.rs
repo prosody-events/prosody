@@ -79,7 +79,7 @@ async fn left_member(fails: Step) -> Result<()> {
         // that stay fails the test.
         Step::Open => (LINGER / 4, LINGER * 2),
         // The late group flush fails at the clock of the flight.
-        Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + layout.lane_limit()),
+        Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + layout.lane_limit.get()),
     };
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
     let left = timeout(leave, hold_one(&tables, &handle, 0));
@@ -258,7 +258,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     };
     ensure!(ok, "the member whose stage voted Ready failed");
     ensure!(
-        took < LINGER + layout.lane_limit(),
+        took < LINGER + layout.lane_limit.get(),
         "the member waited {took:?} for the abort of the rejected member"
     );
     Ok(())

@@ -12,8 +12,8 @@ use super::{
     StateReaderClient, SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
 };
 use crate::batch::{DefinitionSet, register};
-use crate::consumer::NoResponses;
 use crate::consumer::middleware::LeafHandler;
+use crate::consumer::{ConsumerError, NoResponses};
 use crate::producer::ProducerConfiguration;
 use crate::state_reader::ConsumerReaderBackend;
 #[cfg(test)]
@@ -298,24 +298,20 @@ where
             }
         };
 
-        let shared = match self.reader().await {
-            Ok(reader) => reader.deps(),
+        let prepared = async {
+            let layout = config.batch_layout().map_err(ConsumerError::from)?;
+            let shared = self.reader().await?.deps();
+            Ok::<_, HighLevelClientError<_>>((shared, layout, register(definitions, layout)?))
+        };
+        let (shared, layout, (registered, tables, lanes)) = match prepared.await {
+            Ok(prepared) => prepared,
             Err(error) => {
                 *guard = ConsumerState::Configured { config };
                 return Err(error);
             }
         };
-
-        let layout = config.batch_layout();
-        let (registered, tables, lanes) = match register(definitions, layout) {
-            Ok(registered) => registered,
-            Err(error) => {
-                *guard = ConsumerState::Configured { config };
-                return Err(error.into());
-            }
-        };
         let handler = make(registered);
-        let floor = layout.lane_limit();
+        let floor = layout.lane_limit.get();
         let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), floor);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             build_consumer::<T, B, _, _>(

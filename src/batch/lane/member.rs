@@ -66,7 +66,7 @@ impl<B: Batch> Lane<B> {
     /// that a flight has beyond it. Both are at most the lane limit, so the
     /// sum cannot overflow.
     pub(crate) fn longest_wait(&self) -> Duration {
-        self.linger + self.limit
+        self.linger + self.limit.get()
     }
 
     /// Seats `object` in the gathering. Gives the object back when the lane

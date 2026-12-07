@@ -131,7 +131,11 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
         let log = Log::default();
         let make = Make::new(0, PLAIN, &log);
         let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger)?;
-        let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
+        let layout = Layout {
+            places: 2,
+            ..Layout::alone(1)
+        };
+        let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, layout)?;
         let (handles, make) = (&foreign_handles(handles), &make);
 
         for (level, logs) in [(Level::ERROR, 1), (Level::ERROR, 0), (Level::WARN, 1)] {

@@ -128,9 +128,9 @@
 pub use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, PipelineMiddlewareConfiguration,
+    MockConfigurationError, PipelineMiddlewareConfiguration, StartupError,
 };
-pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup};
+pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, RunConfigurationError,
     ShutdownError,

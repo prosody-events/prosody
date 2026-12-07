@@ -21,6 +21,7 @@ use super::set::Kind;
 use super::step::{Scope, release};
 use super::table::{Subscription, Table};
 use super::{Batch, Merge};
+use crate::consumer::startup::LaneLimit;
 use futures::future::join_all;
 use opentelemetry::trace::SpanContext;
 use parking_lot::Mutex;
@@ -43,7 +44,7 @@ pub(crate) struct Lane<B> {
     /// The longest wait of a member for other members.
     linger: Duration,
     /// The time that a flight has beyond the linger.
-    limit: Duration,
+    limit: LaneLimit,
     /// Whether the mock mode runs the group failure path on each flight.
     mock: bool,
     /// The subscription, which counts the free member places.
@@ -166,7 +167,7 @@ pub struct Lanes {
     tasks: Vec<JoinHandle<()>>,
     /// The lane limit: the time that a flight has beyond its linger, and the
     /// longest wait of a close for the lane tasks.
-    limit: Duration,
+    limit: LaneLimit,
 }
 
 impl<B: Batch> Seating<B> {
@@ -215,7 +216,7 @@ impl<B> Seat<B> {
 
 impl Lanes {
     /// The lanes of a subscription with the lane limit `limit`.
-    pub(super) fn new(limit: Duration) -> Self {
+    pub(super) fn new(limit: LaneLimit) -> Self {
         Self {
             close: CancellationToken::new(),
             tasks: Vec::new(),
@@ -231,7 +232,7 @@ impl Lanes {
         linger: Duration,
         mock: bool,
         subscription: &Arc<Subscription>,
-        table: impl FnOnce(Option<Arc<Lane<K::Batch>>>) -> Arc<Table<K, K::Batch>>,
+        table: impl FnOnce(Arc<Lane<K::Batch>>) -> Arc<Table<K, K::Batch>>,
     ) -> Arc<Table<K, K::Batch>> {
         let places = subscription.places();
         let now = Instant::now();
@@ -254,7 +255,7 @@ impl Lanes {
             wakes: (0..places).map(|_| Notify::new()).collect(),
             failed: AtomicBool::new(false),
         });
-        let table = table(Some(Arc::clone(&lane)));
+        let table = table(Arc::clone(&lane));
         self.tasks
             .push(tokio::spawn(task::serve(lane, Arc::clone(&table))));
         table
@@ -266,13 +267,13 @@ impl Lanes {
     pub(crate) async fn close(mut self) {
         self.close.cancel();
         let mut tasks = take(&mut self.tasks);
-        if timeout(self.limit, join_all(tasks.iter_mut()))
+        if timeout(self.limit.get(), join_all(tasks.iter_mut()))
             .await
             .is_err()
         {
             tasks.iter().for_each(JoinHandle::abort);
             error!(
-                limit = ?self.limit,
+                limit = ?self.limit.get(),
                 "A lane of a shared batch did not close within the lane limit, so Prosody stopped \
                  it. Its members flush alone. Find the batch method that ignores its cancel \
                  signal."

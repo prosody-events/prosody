@@ -55,7 +55,9 @@ pub struct TimeoutConfiguration {
     /// Default: 80% of stall threshold (typically 4 minutes when stall
     /// threshold is 5 minutes)
     ///
-    /// Set to "none" to use the default (80% of stall threshold).
+    /// Set to "none" to use the default (80% of stall threshold). It must be
+    /// above zero and below the stall threshold, or the consumer does not
+    /// start.
     #[builder(
         default = "from_option_duration_env(\"PROSODY_TIMEOUT\")?",
         setter(into)
@@ -126,7 +128,8 @@ impl TimeoutConfiguration {
     /// The handler timeout: the configured value, or 80% of
     /// `stall_threshold`.
     pub(crate) fn effective(&self, stall_threshold: Duration) -> Duration {
-        self.timeout.unwrap_or_else(|| stall_threshold * 4 / 5)
+        self.timeout
+            .unwrap_or_else(|| stall_threshold.saturating_mul(4) / 5)
     }
 }
 

@@ -7,6 +7,7 @@ use super::{
     AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Lingers, Merge, Now, Opens,
     Tables,
 };
+use crate::consumer::startup::LaneLimit;
 use std::any::type_name;
 use std::future::ready;
 use std::sync::Arc;
@@ -31,10 +32,8 @@ impl<S: Register> DefinitionSet for S {}
 pub(crate) struct Layout {
     /// The rows: one for each attempt that can hold a dispatch permit.
     pub(crate) rows: usize,
-    /// The handler timeout.
-    pub(crate) timeout: Duration,
-    /// The stall threshold.
-    pub(crate) stall: Duration,
+    /// The lane limit of the consumer.
+    pub(crate) lane_limit: LaneLimit,
     /// The member places of the subscription's lanes.
     pub(crate) places: usize,
     /// Whether each lane runs the group failure path on each flight.
@@ -112,23 +111,14 @@ pub(crate) mod sealed {
 
 pub(crate) use sealed::{Kind, Register, Single};
 
-impl Layout {
-    /// The time that a flight has beyond its linger, and the phase floor of
-    /// an attempt that joins no lane: a quarter of the smaller of the timeout
-    /// and the rest of the stall threshold. A linger is at most this long.
-    pub(crate) fn lane_limit(&self) -> Duration {
-        self.timeout.min(self.stall.saturating_sub(self.timeout)) / 4
-    }
-}
-
 #[cfg(test)]
 impl Layout {
-    /// A layout of `rows` rows whose subscription forms no lane.
+    /// A layout of `rows` rows with no member places. A definition with a
+    /// linger fails to register on it.
     pub(crate) const fn alone(rows: usize) -> Self {
         Self {
             rows,
-            timeout: Duration::from_secs(60),
-            stall: Duration::from_secs(300),
+            lane_limit: LaneLimit::DEFAULT,
             places: 0,
             mock: false,
         }
@@ -141,30 +131,30 @@ impl Setup {
         self.subscription.places()
     }
 
-    /// Whether a definition whose objects share flushes forms a lane. None
-    /// forms when the subscription has fewer than two member places, or when
-    /// the lane limit is zero, because no flight can then finish in time.
-    fn lane<B: Merge>(&self, linger: Duration) -> Result<bool, BatchConfigurationError> {
-        let Layout { timeout, stall, .. } = self.layout;
-        let limit = self.layout.lane_limit();
-        if linger > limit {
+    /// Checks that a definition with `linger` can form a lane: the linger is
+    /// at most the lane limit, and the subscription has at least two member
+    /// places.
+    fn lane<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
+        let limit = self.layout.lane_limit;
+        if linger > limit.get() {
             return Err(BatchConfigurationError::Linger {
                 linger,
-                timeout,
-                stall,
+                timeout: limit.timeout(),
+                stall: limit.stall(),
             });
         }
         let places = self.places();
-        let lane = places >= 2 && !limit.is_zero();
+        if places < 2 {
+            return Err(BatchConfigurationError::Places { places });
+        }
         info!(
             batch = type_name::<B>(),
             ?linger,
-            lane_limit = ?limit,
-            lane,
+            lane_limit = ?limit.get(),
             places = i64::try_from(places).unwrap_or(i64::MAX),
             "A batch whose objects can share flushes registered."
         );
-        Ok(lane)
+        Ok(())
     }
 }
 
@@ -218,18 +208,15 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self(Lingers { kind, linger }) = self;
-        let lane = setup.lane::<K::Batch>(linger)?;
+        setup.lane::<K::Batch>(linger)?;
         let Setup {
             subscription,
             layout,
             lanes,
         } = setup;
-        let table = |lane| Arc::new(Table::new(kind, subscription, bit, lane));
-        let table = if lane {
-            lanes.open(linger, layout.mock, subscription, table)
-        } else {
-            table(None)
-        };
+        let table = lanes.open(linger, layout.mock, subscription, |lane| {
+            Arc::new(Table::new(kind, subscription, bit, Some(lane)))
+        });
         Ok((K::handle(&table), table))
     }
 }
@@ -305,7 +292,9 @@ tuples! {
 ///
 /// # Errors
 ///
-/// [`BatchConfigurationError::Linger`] for a linger above the lane limit.
+/// [`BatchConfigurationError::Linger`] for a linger above the lane limit, and
+/// [`BatchConfigurationError::Places`] for a linger in a subscription with
+/// fewer than two member places.
 pub(crate) fn register<S: DefinitionSet>(
     definitions: S,
     layout: Layout,
@@ -313,7 +302,7 @@ pub(crate) fn register<S: DefinitionSet>(
     let mut setup = Setup {
         subscription: Subscription::new(layout.rows, layout.places),
         layout,
-        lanes: Lanes::new(layout.lane_limit()),
+        lanes: Lanes::new(layout.lane_limit),
     };
     let (handles, tables) = definitions.register(&mut setup)?;
     Ok((handles, tables, setup.lanes))

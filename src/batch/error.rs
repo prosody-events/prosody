@@ -16,7 +16,8 @@ pub enum BatchConfigurationError {
     #[error(
         "the linger {} of a batch is above its lane limit. The lane limit is a quarter of the \
          smaller of the timeout {} and the stall threshold {} less the timeout. Use a shorter \
-         linger, or a longer timeout and stall threshold.",
+         linger, or set PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD so that the timeout and the \
+         stall threshold less the timeout are each at least four times the linger.",
         format_duration(*linger),
         format_duration(*timeout),
         format_duration(*stall)
@@ -28,6 +29,18 @@ pub enum BatchConfigurationError {
         timeout: Duration,
         /// The stall threshold.
         stall: Duration,
+    },
+
+    /// A definition has a linger, and its subscription has fewer than two
+    /// member places.
+    #[error(
+        "a batch has a linger, and its subscription has {places} member places. A lane needs at \
+         least 2. The member places are the smallest of 128, half of PROSODY_MAX_CONCURRENCY, and \
+         half of PROSODY_MAX_UNCOMMITTED. Set both to at least 4, or remove the linger."
+    )]
+    Places {
+        /// The member places of the subscription.
+        places: usize,
     },
 
     /// A batch class or object of a language client lacks a method that its

@@ -118,9 +118,13 @@ macro_rules! impl_subscribe {
             /// # Errors
             ///
             /// Returns an error when the consumer is unconfigured, already
-            /// subscribed, or cannot be initialized, and
+            /// subscribed, or cannot be initialized. Returns
             /// [`HighLevelClientError::Batch`] for a linger above the lane
-            /// limit.
+            /// limit or a linger without two member places. Returns
+            /// [`HighLevelClientError::Consumer`] with
+            /// [`ConsumerError::Startup`](crate::consumer::ConsumerError::Startup)
+            /// when the timeout and the stall threshold give a lane limit of
+            /// zero.
             pub fn subscribe_with<S, F>(
                 &self,
                 definitions: S,

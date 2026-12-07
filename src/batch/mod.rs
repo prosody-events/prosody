@@ -250,7 +250,8 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// The longest wait of an attempt for other keys to join its flush. It
     /// exists only for a batch that implements [`Merge`], and it is at most
     /// the lane limit. With a linger of zero, an attempt shares only with
-    /// attempts that join before the lane task takes the gathering.
+    /// attempts that join before the lane task takes the gathering. A linger
+    /// needs `max_concurrency` and `max_uncommitted` of at least 4.
     ///
     /// A factory that takes from a pool must leave a free resource beyond what
     /// the members hold. Otherwise the group factory waits for the flight

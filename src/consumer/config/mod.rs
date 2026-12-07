@@ -16,12 +16,14 @@ use thiserror::Error;
 use validator::{Validate, ValidationError};
 
 mod modes;
+pub(crate) mod startup;
 
 pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     PipelineMiddlewareConfiguration,
 };
+pub use startup::StartupError;
 
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";

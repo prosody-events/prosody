@@ -2,19 +2,16 @@
 
 use super::{
     Event, EventLog, RecordingDirectory, common_config, consumer_config, peer_config,
-    recording_memory_deps,
+    pipeline_config, recording_memory_deps,
 };
 use crate::JsonCodec;
 use crate::codec::Codec;
 use crate::consumer::middleware::LeafHandler;
-use crate::consumer::middleware::defer::DeferConfiguration;
-use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
-use crate::consumer::middleware::retry::RetryConfiguration;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
 use crate::consumer::wiring::memory_deps;
 use crate::consumer::{
-    ConsumerError, ConsumerSetup, PipelineMiddlewareConfiguration, ProsodyConsumer, Responding,
-    RunConfigurationError, TypedConsumerSetup,
+    ConsumerError, ConsumerSetup, ProsodyConsumer, Responding, RunConfigurationError,
+    TypedConsumerSetup,
 };
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::peer::Router;
@@ -153,14 +150,6 @@ async fn pipeline_rejects_run_configurations() -> Result<()> {
         ensure!(rejected, "the pipeline gave the wrong result for {limit}");
     }
     Ok(())
-}
-
-fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
-    Ok(PipelineMiddlewareConfiguration {
-        retry: RetryConfiguration::builder().build()?,
-        monopolization: MonopolizationConfiguration::builder().build()?,
-        defer: DeferConfiguration::builder().build()?,
-    })
 }
 
 #[derive(Debug, Error)]

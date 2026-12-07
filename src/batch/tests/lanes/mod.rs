@@ -21,6 +21,7 @@ use super::{no_failed_end, paused};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
+use crate::consumer::startup::LaneLimit;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
@@ -93,7 +94,8 @@ struct Harness<'a, S: Subject> {
 /// gathering of one never makes a group object. No attempt passes the timeout
 /// plus three lane limits. After the lanes close, every member place is free.
 /// An attempt that may not join a lane never reaches a group. A clean run
-/// shares at least one flush.
+/// shares at least one flush. A subscription with fewer than two member
+/// places refuses each definition with a linger.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
@@ -135,12 +137,21 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
 async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     let layout = Layout {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
-        timeout: TIMEOUT,
-        stall: STALL,
+        lane_limit: LaneLimit::new(TIMEOUT, STALL)?,
         places: case.places,
         mock: false,
     };
-    let (handles, tables, lanes) = S::register(case, log, layout)?;
+    let registered = S::register(case, log, layout);
+    if case.places < 2 {
+        let places = case.places;
+        let refused = Err(BatchConfigurationError::Places { places });
+        ensure!(
+            registered.map(drop) == refused,
+            "a linger with {places} member places registered"
+        );
+        return Ok(());
+    }
+    let (handles, tables, lanes) = registered?;
     let harness = Harness::<S> {
         tables: &tables,
         handles: &handles,
@@ -237,7 +248,7 @@ impl<S: Subject> Harness<'_, S> {
             })
         };
         let timed = async {
-            let floor = self.layout.lane_limit();
+            let floor = self.layout.lane_limit.get();
             let work = run(self.tables, &(), floor, join, context.clone(), handler);
             match run_with_timeout(TIMEOUT, context.clone(), work, "message").await {
                 Ok(flushed) => {
@@ -259,7 +270,7 @@ impl<S: Subject> Harness<'_, S> {
 
 /// Checks the outcome and the bound of each attempt.
 fn check_attempts(case: &Case, ended: &[Ended], layout: Layout) -> Result<()> {
-    let bound = TIMEOUT + layout.lane_limit() * 3 + SLACK;
+    let bound = TIMEOUT + layout.lane_limit.get() * 3 + SLACK;
     for (id, end) in ended.iter().enumerate() {
         ensure!(end.took <= bound, "attempt {id} took {:?}", end.took);
         let revoked = case
@@ -378,21 +389,21 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
 #[tokio::test]
 async fn linger_past_lane_limit_rejects() -> Result<()> {
     let layout = shared(1);
-    let limit = layout.lane_limit();
+    let limit = layout.lane_limit;
     let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
 
-    let linger = limit + Duration::from_millis(1);
+    let linger = limit.get() + Duration::from_millis(1);
     let past = register(definition(linger), layout).map(drop);
     let expected = Err(BatchConfigurationError::Linger {
         linger,
-        timeout: layout.timeout,
-        stall: layout.stall,
+        timeout: limit.timeout(),
+        stall: limit.stall(),
     });
     ensure!(
         past == expected,
         "a linger past the lane limit gave {past:?}"
     );
-    let (_, _, lanes) = register(definition(limit), layout)?;
+    let (_, _, lanes) = register(definition(limit.get()), layout)?;
     lanes.close().await;
     Ok(())
 }

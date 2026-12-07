@@ -7,6 +7,7 @@ use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, ProbeError};
 use crate::batch::{Layout, batch, register, run};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::consumer::startup::LaneLimit;
 use color_eyre::eyre::{Result, ensure};
 use futures::future::join3;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
@@ -29,8 +30,7 @@ struct Case {
     lingers: [u64; 2],
     /// The definitions that the attempt uses: at least one.
     uses: [bool; 2],
-    /// Whether the subscription has member places, so each definition forms
-    /// a lane.
+    /// Whether each definition lingers, so it forms a lane.
     lane: bool,
     /// Whether the attempt may join a lane.
     join: bool,
@@ -63,14 +63,18 @@ async fn floor(case: Case) -> Result<()> {
     let log = Log::default();
     let layout = Layout {
         rows: 1,
-        timeout: TIMEOUT,
-        stall: STALL,
-        places: if lane { PLACES } else { 0 },
+        lane_limit: LaneLimit::new(TIMEOUT, STALL)?,
+        places: PLACES,
         mock: false,
     };
-    let limit = layout.lane_limit();
-    let definition = |def| batch(Make::new(def, PLAIN, &log)).linger(ms(lingers[def]));
-    let ((first, second), tables, lanes) = register((definition(0), definition(1)), layout)?;
+    let limit = layout.lane_limit.get();
+    let definition = |def| batch(Make::new(def, PLAIN, &log));
+    let ((first, second), tables, lanes) = if lane {
+        let linger = |def| definition(def).linger(ms(lingers[def]));
+        register((linger(0), linger(1)), layout)?
+    } else {
+        register((definition(0), definition(1)), layout)?
+    };
 
     // Each used object waits for the phase signal in its step, so the
     // attempt ends when the signal fires. The handler's sleep ignores the

@@ -1,5 +1,6 @@
 //! Errors raised while building and running a consumer.
 
+use crate::consumer::config::StartupError;
 use crate::consumer::middleware::defer::DeferInitError;
 use crate::consumer::middleware::monopolization::MonopolizationInitError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
@@ -29,6 +30,11 @@ pub enum ConsumerError {
     /// Indicates invalid consumer configuration.
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),
+
+    /// The configuration breaks a rule that the consumer checks before it
+    /// starts.
+    #[error("the consumer cannot start: {0}")]
+    Startup(#[from] StartupError),
 
     /// Indicates an invalid event type pattern.
     #[error("invalid allowed events pattern: {0:#}")]

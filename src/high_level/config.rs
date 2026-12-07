@@ -32,7 +32,7 @@ use crate::consumer::middleware::topic::{
 };
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
-    ConsumerConfigurationBuilderError, KeyedStateConfiguration,
+    ConsumerConfigurationBuilderError, KeyedStateConfiguration, StartupError, startup,
 };
 use crate::high_level::mode::Mode;
 use crate::state::descriptor::{Registered, StateDescriptor};
@@ -270,23 +270,25 @@ impl ModeConfiguration {
     /// smallest of 128, half the concurrency, and half of `max_uncommitted`.
     /// So half of each permit stays for other work. The bound of 128 keeps
     /// the span links of a group in the default OpenTelemetry link limit.
-    pub(crate) fn batch_layout(&self) -> Layout {
+    ///
+    /// # Errors
+    ///
+    /// [`StartupError`] when the configuration breaks a startup rule.
+    pub(crate) fn batch_layout(&self) -> Result<Layout, StartupError> {
         let consumer = self.consumer_config();
         let (Self::Pipeline { common, .. }
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
-        let stall = consumer.stall_threshold;
-        Layout {
+        Ok(Layout {
             rows: consumer
                 .max_uncommitted
                 .saturating_mul(1 + TimerType::COUNT),
-            timeout: common.timeout.effective(stall),
-            stall,
+            lane_limit: startup::check(consumer, common)?,
             places: (consumer.max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
                 .min(MAX_PLACES),
             mock: consumer.mock,
-        }
+        })
     }
 }
 
