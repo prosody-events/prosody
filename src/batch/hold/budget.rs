@@ -10,8 +10,12 @@ use crate::state::session::sealed::StateLifecycle;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-/// The lane time of a session. The count and the start stay two fields: a
-/// pair type grows the code and still needs a `None` arm in the drop.
+/// The lane time of a session: the time in which its attempts wait on a
+/// lane. It is the union of the waits, so two concurrent waits count once. It
+/// only grows, so each reader subtracts the lane time at its own start.
+///
+/// The count and the start stay two fields: a pair type grows the code and
+/// still needs a `None` arm in the drop.
 #[derive(Default)]
 pub(super) struct LaneTime {
     /// The count of live waits.

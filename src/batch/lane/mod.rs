@@ -3,21 +3,13 @@
 //! Each definition whose batch implements [`Merge`] and has a
 //! linger gets one lane and one lane task. At phase 1, an attempt's object
 //! joins the lane instead of its own steps. The lane gathers the objects of
-//! attempts on other keys, merges them into one group object at each join,
-//! and runs the group's phases in a flight. Each member then gets its object
-//! back with the group's result: the group flushed it, the group prepared it,
-//! or the member runs the object's steps alone.
+//! attempts on other keys, merges them into one group object, and runs the
+//! group's phases in a [`flight`]. Each member then gets its object back with
+//! the group's result, through the tokens of [`member`].
 //!
-//! A member's phase-1 step waits for its lane's vote, never for a decision. A
-//! member reports `ready` only with [`Joined`](super::tables::Joined). The
-//! group flushes only after every member reported `ready`. A member that
-//! leaves before it reports `ready` votes no, and after it reports `ready`
-//! its vote stands.
-//!
-//! A failed group never fails a member: the member runs its own object
-//! alone. The lane holds objects and returns only answers and objects, and
-//! it has no access to a handler. So the failure of one key never fails or
-//! reprocesses another key.
+//! The lane holds objects and returns only answers and objects. It has no
+//! access to a handler, so a failed group never fails or reprocesses another
+//! key.
 
 mod flight;
 mod member;
@@ -113,7 +105,8 @@ struct Seat<B> {
     link: SpanContext,
     /// Written by the member: a token of the seat is alive.
     held: bool,
-    /// Written by the member: it reported `ready`.
+    /// Written by the member: it reported `ready`. The vote stands after the
+    /// member leaves. A member that leaves before it reports votes no.
     ready: bool,
     /// Written by the lane: a gathering or a flight holds the seat.
     named: bool,

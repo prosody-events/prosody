@@ -45,27 +45,6 @@
 //! A prepared object flushes only after keyed state staged and every other
 //! prepare succeeded. This is not an atomic commit: a flush in phase 2 can
 //! fail after another one landed.
-//!
-//! # Rules for the user
-//!
-//! Prosody cannot check these rules:
-//!
-//! - `flush` and `pre_flush` are idempotent. A retry, a redelivery, or a
-//!   mid-handler `commit()` can call them again on the same work. A repeat
-//!   must change nothing and succeed.
-//! - A prepare is keyed by its work, so that a later prepare of the same work
-//!   replaces an earlier one that did not commit. A prepare must also expire
-//!   by itself, because a crash can leave it.
-//! - `abort` releases only work that no flush finished. A failed flush can
-//!   have landed, so `abort` must not undo committed work.
-//! - `merge` only reads `other`. A merged object flushes and prepares the
-//!   same work, under the same ids, as its members do alone.
-//! - A factory that takes from a pool must leave a free resource beyond what
-//!   the members hold. Otherwise the group factory waits for the flight
-//!   clock, and each member flushes alone.
-//! - Await all work that uses a batch before the handler returns. A guard that
-//!   is alive when the handler returns fails the attempt.
-//! - Do not use the event context inside a batch method.
 
 use std::any::type_name;
 use std::error::Error;
@@ -120,12 +99,14 @@ use table::Table;
 pub(crate) use tables::Tables;
 
 /// A user's batch object: the work of one key for one attempt. Prosody calls
-/// only these methods.
+/// only these methods. Do not use the event context inside a method.
 pub trait Batch: Send + 'static {
     /// A failure. Its category decides retry or the mode's failure path.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
-    /// Applies the work durably.
+    /// Applies the work durably. A retry, a redelivery, or a mid-handler
+    /// `commit()` can call it again on the same work, so a repeat must change
+    /// nothing and succeed.
     fn flush(&mut self, signal: Signal<'_>)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
 
@@ -140,6 +121,11 @@ pub trait Batch: Send + 'static {
 
     /// Prepares the work, or votes. An error votes no. `None` has nothing to
     /// prepare, so `flush` runs in phase 1. The default is `None`.
+    ///
+    /// A repeat must change nothing and succeed, as for `flush`. Key a prepare
+    /// by its work, so that it replaces an earlier prepare of the same work
+    /// that did not commit. A prepare must expire by itself, because a crash
+    /// can leave it.
     fn pre_flush(
         &mut self,
         _signal: Signal<'_>,
@@ -158,6 +144,9 @@ pub trait Batch: Send + 'static {
 
     /// Releases the work of a failed attempt. Prosody logs an error and
     /// changes nothing else. The default does nothing.
+    ///
+    /// Release only work that no flush finished. A failed flush can have
+    /// landed, so do not undo committed work.
     fn abort(self) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         Self: Sized,
@@ -171,7 +160,8 @@ pub trait Batch: Send + 'static {
 pub trait Merge: Batch {
     /// Adds the work of `other` to `self`, like `Vec::extend_from_slice`.
     /// Copy its work, and do not share it. A change to `other` through
-    /// interior mutability is a logic error.
+    /// interior mutability is a logic error. The merged object flushes and
+    /// prepares the same work, under the same ids, as its members do alone.
     fn merge(&mut self, other: &Self);
 }
 
@@ -229,7 +219,8 @@ pub struct Handle<F: Factory>(Arc<Table<Now<F>, F::Batch>>);
 pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<Opens<F>, F::Batch>>);
 
 /// Exclusive access to the object of one attempt. It dereferences to the
-/// object. Drop it before the handler returns and before a commit.
+/// object. Drop it before the handler returns and before a commit: a live
+/// guard fails the attempt.
 pub struct BatchGuard<'a, B> {
     object: Guard<B>,
     context: PhantomData<&'a ()>,
@@ -262,6 +253,10 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// exists only for a batch that implements [`Merge`], and it is at most
     /// the lane limit. With a linger of zero, an attempt shares only with
     /// attempts that join before the lane task takes the gathering.
+    ///
+    /// A factory that takes from a pool must leave a free resource beyond what
+    /// the members hold. Otherwise the group factory waits for the flight
+    /// clock, and each member flushes alone.
     #[must_use]
     pub fn linger(self, linger: Duration) -> Definition<Lingers<K>> {
         Definition(Lingers {

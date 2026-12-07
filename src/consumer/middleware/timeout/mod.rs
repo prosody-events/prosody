@@ -9,8 +9,6 @@
 //!
 //! **Work Path:**
 //! 1. Race the inner handler's per-event work against the configured timeout.
-//!    The time that the work waits on a batch lane does not count, so another
-//!    key's slow shared flush never cancels this event.
 //! 2. If the timeout fires first, signal cancellation via `context.cancel()`
 //!    and continue awaiting the inner future. The inner handler is always given
 //!    a chance to observe the signal and return `Ok` or `Err`, so the outcome
@@ -330,7 +328,8 @@ where
 }
 
 /// Runs `operation` under the handler `timeout`. The time that the operation
-/// waits on a batch lane does not count.
+/// waits on a batch lane does not count, so another key's slow shared flush
+/// never cancels this event.
 ///
 /// When the timeout fires first, this signals cancellation through
 /// `context.cancel()`. It then waits for the operation to end, so that the

@@ -41,11 +41,7 @@ use tokio::time::{Instant, sleep_until};
 /// commit that drops cancels only its wait. Its serve still runs, and a later
 /// commit waits for that serve.
 ///
-/// The gate also counts lane time: the time in which an attempt of the
-/// session waits on a lane. Lane time is the union of the waits, so two
-/// concurrent waits count once. It only grows, so each reader subtracts the
-/// lane time at its own start. Lane time never counts against a budget: see
-/// [`budget`](mod@budget).
+/// The gate also counts the session's [`LaneTime`].
 ///
 /// The gate mutex guards only plain data. It never awaits, logs, wakes a
 /// task, or runs a hook or foreign code, because clients call it on a foreign
