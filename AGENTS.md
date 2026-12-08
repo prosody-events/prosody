@@ -519,7 +519,8 @@ A partition that can run writes timer segment layout V5, and the segment bootstr
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
 Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
-A run also ends early at each cause of `Cut` in that file: a used batch object at its limit, a next call that could pass half the handler timeout, or a drain.
+A run also ends early at each cause of `Cut` in that file.
+The causes are a used batch object at its limit, a next call that could pass half the handler timeout, and a drain.
 The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
 Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
 A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records each dedup id that no earlier checkpoint of the run recorded. Only a run opens the call layer, because only a run makes its dedup ids. A split then filters them, and processes the rest again on the committed writes.

@@ -255,9 +255,9 @@ run again, one at a time.
 | `PROSODY_MAX_RUN_LENGTH` | Max messages in one run, from 1 to 128 | 1       |
 
 A run takes only the messages that already wait, up to `PROSODY_MAX_RUN_LENGTH`. For example, with a value of 16 and
-40 messages queued for one key, Prosody processes runs of 16, 16, and 8. A run ends before a timer of its key. A
-message that requests a response is the last message of its run. A run also ends after a call that fills a batch
-object to its limit. It also ends when the next call could take the run past half of `PROSODY_TIMEOUT`.
+40 messages queued for one key, Prosody processes runs of 16, 16, and 8. A run ends before a timer or an excise record
+of its key. A message that requests a response is the last message of its run. A run also ends after a call that fills
+a batch object to its limit. It also ends when the next call could take the run past half of `PROSODY_TIMEOUT`.
 
 The value 1 turns runs off, and it is the default. To turn runs on, use 16. A larger value lowers the fixed cost of
 each message for a key with a backlog, but a failure processes more messages again. When runs are on, a
