@@ -21,6 +21,9 @@
 //! wait is part of the phases at the end of an attempt, so it never counts
 //! as handler time.
 //!
+//! Give a definition a [`limit`](Definition::limit) to bound the work of one
+//! object, one run, and one group by [`Batch::size`].
+//!
 //! The leaf also holds the handler's sends and application timer calls in
 //! Prosody's own batches, and flushes them at each mid-handler commit and at
 //! the end of the attempt.
@@ -51,6 +54,7 @@ use std::error::Error;
 use std::fmt::{self, Debug, Formatter};
 use std::future::{Ready, ready};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +71,7 @@ mod error;
 mod foreign;
 mod hold;
 mod lane;
+mod limit;
 mod set;
 mod signal;
 mod step;
@@ -90,6 +95,7 @@ pub use foreign::{
 pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
 pub(crate) use hold::{HoldGate, Holds, RunGate, phase_start, with_gate};
 pub(crate) use lane::Lanes;
+use limit::{Limit, MemberSize};
 pub use set::DefinitionSet;
 pub(crate) use set::{Layout, MAX_PLACES, register};
 pub use signal::Signal;
@@ -108,13 +114,14 @@ pub trait Batch: Send + 'static {
     fn flush(&mut self, signal: Signal<'_>)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Returns `true` when the object holds enough work to flush now. In a
-    /// shared flush, the lane asks the group object after each merge from the
-    /// second member on, and `true` closes the gathering at once. The lane
-    /// calls it while it holds a lock, so it is fast, does no I/O, and changes
-    /// nothing. The default is `false`.
-    fn should_flush(&self) -> bool {
-        false
+    /// The size of the object's work, in the unit of its definition's
+    /// [`limit`](Definition::limit), such as rows or bytes. Prosody reads it
+    /// only for a definition with a limit: after each call of a run, and once
+    /// when the object joins a lane. Keep it fast, with no I/O. The default
+    /// is `None`, which counts messages: the calls of the run, or one for the
+    /// object of one event.
+    fn size(&self) -> Option<usize> {
+        None
     }
 
     /// Prepares the work, or votes. An error votes no. `None` has nothing to
@@ -189,7 +196,10 @@ pub trait AsyncFactory: Send + Sync + 'static {
 ///
 /// A definition is not `Clone`, and `subscribe_with` takes it by value. So no
 /// subscription can register one definition twice.
-pub struct Definition<K>(K);
+pub struct Definition<K> {
+    kind: K,
+    limit: Limit,
+}
 
 /// A factory that makes its object at once.
 pub struct Now<F>(F);
@@ -238,12 +248,34 @@ pub struct Flushed<O, P> {
 
 /// A definition whose factory makes the object at once.
 pub fn batch<F: Factory>(factory: F) -> Definition<Now<F>> {
-    Definition(Now(factory))
+    Definition::new(Now(factory))
 }
 
 /// A definition whose factory opens the object.
 pub fn batch_async<F: AsyncFactory>(factory: F) -> Definition<Opens<F>> {
-    Definition(Opens(factory))
+    Definition::new(Opens(factory))
+}
+
+impl<K> Definition<K> {
+    /// A definition of `kind` without a limit.
+    fn new(kind: K) -> Self {
+        Self {
+            kind,
+            limit: Limit::default(),
+        }
+    }
+
+    /// The most work that one object or one group holds, in the unit of
+    /// [`Batch::size`]. A run of a key ends after the first call that leaves
+    /// a used object at the limit or above. A lane never merges a group past
+    /// the limit, and an object at the limit flushes alone.
+    #[must_use]
+    pub fn limit(self, limit: NonZeroUsize) -> Self {
+        Self {
+            limit: Limit(Some(limit)),
+            ..self
+        }
+    }
 }
 
 impl<K: set::Kind<Batch: Merge>> Definition<K> {
@@ -258,10 +290,11 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// clock, and each member flushes alone.
     #[must_use]
     pub fn linger(self, linger: Duration) -> Definition<Lingers<K>> {
-        Definition(Lingers {
-            kind: self.0,
-            linger,
-        })
+        let Self { kind, limit } = self;
+        Definition {
+            kind: Lingers { kind, linger },
+            limit,
+        }
     }
 }
 

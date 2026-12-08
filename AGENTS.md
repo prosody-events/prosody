@@ -488,6 +488,7 @@ A rejected stage fails the attempt `Permanent` only when a batch object prepares
 A mid-handler `commit()` holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. Then the commit writes.
 A failed flush or a live guard fails the commit and the attempt. A commit moves the held work out, so no later flush sends or applies it again.
 A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
+A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A lane never merges a group past the limit, and an object at its limit flushes alone.
 One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
 A member starts phase 2 only after each of its prepared lanes decided. A queued event, failure demand, a response request, and a mid-handler commit never join a lane.
 Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.

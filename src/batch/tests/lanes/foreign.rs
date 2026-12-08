@@ -6,7 +6,7 @@ use super::subject::Subject;
 use super::{Context, FAILED, LINGER, PLACES, fault, joined, shared};
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
-use crate::batch::tests::foreign::{Fake, Maker, method};
+use crate::batch::tests::foreign::{Fake, Maker, method, scripted};
 use crate::batch::tests::probe::{Call, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError};
 use crate::batch::{
     AsyncFactory, BatchConfigurationError, Factory, Foreign, ForeignDefinition, ForeignFactory,
@@ -17,8 +17,8 @@ use color_eyre::eyre::{Result, ensure};
 use futures::FutureExt;
 use futures::future::{join, ready};
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tokio::time::Instant;
 
 /// The lane subject through the batch of a language client. Definition 0
 /// makes its objects at once, and definition 1 opens them. A poisoned object
@@ -50,8 +50,16 @@ impl Subject for Erased {
             Box::new(opens),
         ]
         .into_iter()
-        .zip(case.lingers)
-        .map(|(factory, linger)| ForeignDefinition::new(factory, None, ["linger"], Some(linger)))
+        .zip(case.defs.iter().zip(case.lingers))
+        .map(|(factory, (script, linger))| {
+            let limit = script.limit.map(NonZeroUsize::get);
+            let keys = if limit.is_some() {
+                &["linger", "limit"][..]
+            } else {
+                &["linger"]
+            };
+            ForeignDefinition::new(factory, None, keys, Some(linger), limit)
+        })
         .collect::<Result<_, _>>()?;
         let (handles, tables, lanes) = register(foreign_set(definitions)?, layout)?;
         Ok(((foreign_handles(handles), make(0)), tables, lanes))
@@ -80,11 +88,11 @@ impl Subject for Erased {
     }
 }
 
-/// A failed merge closes its gathering at once, so no member waits for the
-/// linger of a group that cannot land. The second member refuses its merge.
-/// Each member then runs alone, and only the refused one fails.
+/// A failed merge fails its group at the group's first step. Each member
+/// then runs alone, and only the refused one fails. The second member
+/// refuses its merge.
 #[tokio::test(start_paused = true)]
-async fn a_failed_merge_closes_its_gathering() -> Result<()> {
+async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let case = Case {
         defs: [PLAIN; 2],
         lingers: [LINGER; 2],
@@ -103,17 +111,11 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
             })
         })
     };
-    let begun = Instant::now();
     let (kept, refused) = Box::pin(join(attempt(0), attempt(1))).await;
-    let took = begun.elapsed();
     lanes.close().await;
 
     let merged = log.entries().iter().any(|entry| entry.call == Call::Merged);
     ensure!(merged, "no group formed");
-    ensure!(
-        took < LINGER,
-        "the members waited {took:?} for a failed group"
-    );
     ensure!(
         kept.is_ok() && refused.is_err(),
         "the kept member gave {}, and the refused one {}",
@@ -126,11 +128,6 @@ async fn a_failed_merge_closes_its_gathering() -> Result<()> {
 /// A fake client object over `probe`, with every method that the script of
 /// `make` gives it.
 fn fake(probe: Probe, make: &Make) -> Box<dyn Foreign> {
-    let prepares = if make.script.prepares {
-        Methods::PRE_FLUSH
-    } else {
-        Methods::default()
-    };
     let methods = Methods::FLUSH | Methods::MERGE | Methods::POST_FLUSH | Methods::ABORT;
-    Box::new(Fake::new(probe, methods | prepares))
+    Box::new(Fake::new(probe, methods | scripted(make.script)))
 }

@@ -69,8 +69,9 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Takes the most severe failure.
     fn worst(held: &mut Self::Held) -> Option<BatchFailure<Self::Error>>;
 
-    /// Whether an object of `held` asks to flush now.
-    fn should_flush(held: &Self::Held) -> bool;
+    /// Whether an object of `held` reached its limit after `calls` calls of
+    /// a run.
+    fn at_limit(held: &Self::Held, calls: usize) -> bool;
 
     /// The longest lane wait of the objects of `held`, or zero when none has
     /// a lane.
@@ -168,7 +169,7 @@ impl Tables for () {
         None
     }
 
-    fn should_flush((): &()) -> bool {
+    fn at_limit((): &(), _: usize) -> bool {
         false
     }
 
@@ -246,8 +247,8 @@ impl<H: Head, T: Tables> Tables for (H, T) {
             .max_by_key(|failure| failure.category.severity())
     }
 
-    fn should_flush((head, tail): &Self::Held) -> bool {
-        head.as_ref().is_some_and(Entry::should_flush) || T::should_flush(tail)
+    fn at_limit((head, tail): &Self::Held, calls: usize) -> bool {
+        head.as_ref().is_some_and(|entry| entry.at_limit(calls)) || T::at_limit(tail, calls)
     }
 
     fn lane_wait((head, tail): &Self::Held) -> Duration {

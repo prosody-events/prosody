@@ -4,7 +4,7 @@
 
 use super::{Answer, Back, Lane, Seat, Seating};
 use crate::batch::tables::Joined;
-use crate::batch::{Batch, Signal};
+use crate::batch::{Batch, MemberSize, Signal};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::trace::TraceContextExt;
@@ -86,9 +86,10 @@ impl<B: Batch> Lane<B> {
         self.linger + self.limit.get()
     }
 
-    /// Seats `object` in the gathering. Gives the object back when the lane
-    /// closed, or when the subscription has no free member place.
-    pub(crate) fn join(self: &Arc<Self>, object: B) -> Result<Seated<B>, B> {
+    /// Seats `object` with its `size` in the gathering. Gives the object back
+    /// when the lane closed, or when the subscription has no free member
+    /// place.
+    pub(crate) fn join(self: &Arc<Self>, object: B, size: MemberSize) -> Result<Seated<B>, B> {
         let link = Span::current().context().span().span_context().clone();
         let seat = {
             let mut seats = self.seats.lock();
@@ -103,6 +104,7 @@ impl<B: Batch> Lane<B> {
             seats.seats[index] = Seat {
                 object: Some(object),
                 link,
+                size,
                 ..Seat::new(Instant::now())
             };
             seats.gathering.push(index);
@@ -156,12 +158,17 @@ impl<B: Batch> Seated<B> {
                 // An object out of its seat is in a merge. The lane task
                 // wakes the member when the object is back.
                 seats.seats[*seat].object.as_ref()?;
-                let leave = cancelled || (!seats.flight.is_empty() && Instant::now() >= deadline);
-                let position = (seats.gathering.iter())
-                    .position(|index| index == seat)
-                    .filter(|_| leave)?;
-                seats.gathering.remove(position);
-                seats.stale |= position < seats.merged;
+                let flight = !seats.flight.is_empty();
+                let leave = cancelled || (flight && Instant::now() >= deadline);
+                if !leave || !seats.gathering.contains(seat) {
+                    return None;
+                }
+                // While a flight runs, the lane task holds no gathering, so
+                // the member takes its seat out. Otherwise the lane task takes
+                // it out, because a group of the gathering can hold its work.
+                if flight {
+                    seats.gathering.retain(|index| index != seat);
+                }
                 let object = seats.seats[*seat].object.take();
                 object.map(|object| Err((object, Out::Returned)))
             }

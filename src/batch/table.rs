@@ -2,7 +2,7 @@
 
 use super::hold::Holds;
 use super::lane::Lane;
-use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, Now, OpenError, Opens};
+use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, Limit, Now, OpenError, Opens};
 use crate::error::{RetryAlert, log_at};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex as SyncMutex;
@@ -56,6 +56,8 @@ pub struct Table<K, B> {
     subscription: Arc<Subscription>,
     bit: u8,
     slots: Box<[ArcSwap<Slot<B>>]>,
+    /// The size limit of the definition.
+    limit: Limit,
     /// The lane of a definition whose objects share flushes.
     lane: Option<Arc<Lane<B>>>,
 }
@@ -142,11 +144,12 @@ impl Drop for Row {
 
 impl<K, B: Batch> Table<K, B> {
     /// An empty table of `kind` at position `bit` of its subscription's
-    /// definitions, with its `lane` if it has one.
+    /// definitions, with its size `limit`, and its `lane` if it has one.
     pub(crate) fn new(
         kind: K,
         subscription: &Arc<Subscription>,
         bit: u8,
+        limit: Limit,
         lane: Option<Arc<Lane<B>>>,
     ) -> Self {
         Self {
@@ -154,6 +157,7 @@ impl<K, B: Batch> Table<K, B> {
             subscription: Arc::clone(subscription),
             bit,
             slots: (0..subscription.rows).map(|_| ArcSwap::default()).collect(),
+            limit,
             lane,
         }
     }
@@ -161,6 +165,11 @@ impl<K, B: Batch> Table<K, B> {
     /// The kind of the definition, which holds its factory.
     pub(crate) fn kind(&self) -> &K {
         &self.kind
+    }
+
+    /// The size limit of the definition.
+    pub(crate) fn limit(&self) -> Limit {
+        self.limit
     }
 
     /// The subscription of the table.
@@ -208,7 +217,7 @@ impl<K, B: Batch> Table<K, B> {
             .slot(row)
             .try_lock_owned()
             .map_err(|_| type_name::<B>())?;
-        Ok(slot.is_some().then(|| Entry::new(slot, self.lane.clone())))
+        Ok((slot.is_some()).then(|| Entry::new(slot, self.lane.clone(), self.limit)))
     }
 
     /// Empties the slot in `row`, and drops its object. A slot that a leaked

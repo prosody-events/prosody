@@ -193,7 +193,8 @@ impl<K: Kind> Single for Definition<K> {
         setup: &mut Setup,
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
-        let table = Arc::new(Table::new(self.0, &setup.subscription, bit, None));
+        let Self { kind, limit } = self;
+        let table = Arc::new(Table::new(kind, &setup.subscription, bit, limit, None));
         Ok((K::handle(&table), table))
     }
 }
@@ -207,7 +208,10 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
         setup: &mut Setup,
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
-        let Self(Lingers { kind, linger }) = self;
+        let Self {
+            kind: Lingers { kind, linger },
+            limit,
+        } = self;
         setup.check_lane::<K::Batch>(linger)?;
         let Setup {
             subscription,
@@ -215,7 +219,7 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
             lanes,
         } = setup;
         let table = lanes.open(linger, layout.mock, subscription, |lane| {
-            Arc::new(Table::new(kind, subscription, bit, Some(lane)))
+            Arc::new(Table::new(kind, subscription, bit, limit, Some(lane)))
         });
         Ok((K::handle(&table), table))
     }

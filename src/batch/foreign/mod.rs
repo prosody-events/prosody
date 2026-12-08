@@ -44,15 +44,15 @@ pub trait Foreign: Any + Send + Sync {
     /// Prepares the work, or votes. An error votes no.
     fn pre_flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ForeignError>>;
 
-    /// The last answer of the object's own `should_flush`, which the binding
-    /// keeps. Return `false` when the object has no such method. Run no
-    /// client code here, because a lane calls it while it holds a lock.
-    fn should_flush(&self) -> bool;
+    /// The last answer of the object's own `size`, which the binding keeps
+    /// and renews when each handler call returns. Prosody reads it only when
+    /// the object has `size`, and only for a definition with a limit. Run no
+    /// client code here.
+    fn size(&self) -> usize;
 
     /// Adds the work of `other`, an object of the same definition. Upcast
-    /// `other` to `&dyn Any` to downcast it. Renew the kept `should_flush`
-    /// answer before the merge returns, because the lane asks for it next.
-    /// The lane task waits for the merge on a Tokio worker, so keep it short.
+    /// `other` to `&dyn Any` to downcast it. The lane task waits for the
+    /// merge on a Tokio worker, so keep it short.
     ///
     /// # Errors
     ///
@@ -90,6 +90,7 @@ pub trait ForeignFactory: Send + Sync + 'static {
 /// An object serves a definition only when it has `flush`, and also `merge`
 /// when the definition has a linger. Without `pre_flush`, the object flushes
 /// in phase 1. Without `abort` or `post_flush`, that end does nothing.
+/// Without `size`, the object counts messages.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Methods(u8);
 
@@ -136,6 +137,8 @@ impl Methods {
     pub const POST_FLUSH: Self = Self(1 << 3);
     /// The object has `pre_flush`.
     pub const PRE_FLUSH: Self = Self(1 << 2);
+    /// The object has `size`.
+    pub const SIZE: Self = Self(1 << 5);
 
     /// Whether the set has every method of `methods`.
     #[must_use]
@@ -209,8 +212,8 @@ impl Batch for ForeignBatch {
         Ok(())
     }
 
-    fn should_flush(&self) -> bool {
-        self.broken.is_some() || self.held.object.should_flush()
+    fn size(&self) -> Option<usize> {
+        self.has(Methods::SIZE).then(|| self.held.object.size())
     }
 
     fn pre_flush(

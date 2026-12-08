@@ -2,6 +2,7 @@
 
 use std::future::{Future, ready};
 use std::iter::{empty, once};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,6 +13,8 @@ use strum::VariantArray;
 
 use super::shutdown::Signal;
 use super::{COUNT, KEYS, POISON};
+use crate::batch::Handle;
+use crate::batch::tests::probe::{self, Fault, Make, PLAIN};
 use crate::codec::JsonCodec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -51,11 +54,14 @@ pub(super) enum Step {
 }
 
 /// The messages of the partition in offset order, as (key, step), the run
-/// limit, and the store fault.
+/// limit, the batch definition, and the store fault.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) messages: Vec<(u8, Step)>,
     pub(super) limit: usize,
+    /// The script of a probe definition. Each call holds the index of its
+    /// message in the probe object, so a size limit cuts runs.
+    pub(super) batch: Option<probe::Script>,
     /// The number and the category of the failed first promotes of the count
     /// collection. No stage write then fails. Without it, the store rejects
     /// every stage write of the poison collection.
@@ -66,13 +72,12 @@ pub(super) struct Script {
 pub(super) type Times = Vec<CompactDateTime>;
 
 /// The leaf: runs each message's step, and records what each call read, how
-/// many calls and hooks ran, and the order of the commit and abort hooks. Each call
-/// returns its message's offset. With a signal, call `at` sends its phase.
-/// It scripts a handler and holds no batch object, so the batch probe cannot
-/// replace it.
+/// many calls and hooks ran, and the order of the commit and abort hooks. Each
+/// call returns its message's offset. With a signal, call `at` sends its phase.
+/// With a batch, each call first holds its message in the probe object.
 #[derive(Clone)]
 pub(super) struct Leaf {
-    script: Arc<Script>,
+    pub(super) script: Arc<Script>,
     attempts: Arc<[AtomicUsize]>,
     pub(super) reads: Arc<Mutex<Vec<(usize, i64)>>>,
     /// The application timers that the first call of each message read,
@@ -88,6 +93,8 @@ pub(super) struct Leaf {
     /// The messages whose mid-handler commit returned `Ok`.
     pub(super) committed: Arc<Mutex<Vec<usize>>>,
     signal: Option<Signal>,
+    /// The handle of the probe definition when the script has a batch.
+    handle: Option<Handle<Make>>,
 }
 
 impl Script {
@@ -96,6 +103,7 @@ impl Script {
         Self {
             messages: steps.iter().map(|&step| (0, step)).collect(),
             limit,
+            batch: None,
             promotes: None,
         }
     }
@@ -117,7 +125,15 @@ impl Leaf {
             aborts: Arc::default(),
             committed: Arc::default(),
             signal,
+            handle: None,
         }
+    }
+
+    /// The leaf with the `handle` of its probe definition, which it uses
+    /// when its script has a batch.
+    pub(super) fn holding(self, handle: Handle<Make>) -> Self {
+        let handle = self.script.batch.map(|_| handle);
+        Self { handle, ..self }
     }
 
     async fn run<C: EventContext<Payload = Value>>(
@@ -132,6 +148,11 @@ impl Leaf {
             signal.shutdown.send_replace(signal.phase);
         }
         let attempt = self.attempts[index].fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(handle) = &self.handle {
+            let mut object =
+                (context.batch(handle)).map_err(|_| TestError(ErrorCategory::Terminal))?;
+            object.hold(index, Fault::default());
+        }
         let step = self.script.messages[index].1;
         if step == Step::Pass {
             return Ok(());
@@ -313,6 +334,11 @@ impl Arbitrary for Script {
                 .map(|_| (u8::arbitrary(g) % KEYS, Step::arbitrary(g)))
                 .collect(),
             limit: usize::arbitrary(g) % 6 + 1,
+            batch: bool::arbitrary(g).then(|| probe::Script {
+                limit: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
+                sized: bool::arbitrary(g),
+                ..PLAIN
+            }),
             promotes: (u8::arbitrary(g) % 4 == 0).then(|| {
                 let category = usize::arbitrary(g) % ErrorCategory::VARIANTS.len();
                 (u8::arbitrary(g) % 3 + 1, ErrorCategory::VARIANTS[category])
@@ -321,7 +347,7 @@ impl Arbitrary for Script {
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let (limit, promotes) = (self.limit, self.promotes);
+        let (limit, batch, promotes) = (self.limit, self.batch, self.promotes);
         Box::new(
             self.messages
                 .shrink()
@@ -329,6 +355,7 @@ impl Arbitrary for Script {
                 .map(move |messages| Self {
                     messages,
                     limit,
+                    batch,
                     promotes,
                 }),
         )

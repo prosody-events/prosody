@@ -13,9 +13,9 @@
 //! - A refused mid-handler `commit()` or `rollback()` splits the run.
 //! - A failed call, or an output that does not settle the event, splits the
 //!   run.
-//! - Before the next call, a drain, a batch object that asked to flush, or a
-//!   call that could exceed half the handler timeout cuts the run. The calls
-//!   that ran settle, and the rest starts a new attempt.
+//! - Before the next call, a drain, a batch object at its limit, or a call that
+//!   could exceed half the handler timeout cuts the run. The calls that ran
+//!   settle, and the rest starts a new attempt.
 //!
 //! Then the fold ends the attempt of the calls that ran, once. A failed end
 //! splits the run, or abandons it on a terminal error. Each run that stops
@@ -173,8 +173,8 @@ where
 fn cut_before<P>(run: &RunMessages<P>, gate: RunGate<'_>) -> Option<Cut> {
     if run.draining() {
         Some(Cut::Draining)
-    } else if gate.flush_due() {
-        Some(Cut::Flush)
+    } else if gate.at_limit() {
+        Some(Cut::Limit)
     } else if !gate.admits_call() {
         Some(Cut::Budget)
     } else {

@@ -7,6 +7,7 @@ use crate::batch::tests::vote;
 use crate::consumer::DemandType;
 use crate::state::session::StageVote;
 use quickcheck::{Arbitrary, Gen};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// The partitions of a case.
@@ -82,16 +83,6 @@ impl Case {
                         && attempt.vote == StageVote::Ready
                 })
             })
-    }
-
-    /// Whether no member can leave a group object after its factory made it.
-    pub(super) fn settled(&self) -> bool {
-        self.close.is_none()
-            && self.revoke.is_none()
-            && self
-                .keys
-                .iter()
-                .all(|key| key.attempts.iter().all(|attempt| attempt.drop.is_none()))
     }
 }
 
@@ -236,12 +227,19 @@ impl Key {
     }
 }
 
-/// The script of one definition.
+/// The script of one definition. A clean script has no limit or a limit of
+/// 6, so any two members fit: a record weighs at most 3.
 fn script(g: &mut Gen, clean: bool) -> Script {
     let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 4 == 0;
+    let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 7));
     Script {
         prepares: bool::arbitrary(g),
-        threshold: 1 + usize::from(u8::arbitrary(g) % 6),
+        limit: if clean {
+            limit.and(NonZeroUsize::new(6))
+        } else {
+            limit
+        },
+        sized: bool::arbitrary(g),
         fails: rare(g).then(|| {
             *g.choose(&[Step::Open, Step::PreFlush, Step::Flush])
                 .unwrap_or(&Step::Flush)

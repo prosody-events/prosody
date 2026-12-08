@@ -201,7 +201,7 @@ where
 
     let (settled, end) = match (&outcome, &rest) {
         (Settled::Committed, None) => (ended, "settled"),
-        (Settled::Committed, Some(_)) => (ended, "cut"),
+        (Settled::Committed, Some((cut, _))) => (ended, cut.label()),
         (Settled::Split(..), _) => (0, "split"),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };

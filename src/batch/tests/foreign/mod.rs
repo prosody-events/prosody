@@ -105,8 +105,8 @@ impl<T: Merge> Foreign for Fake<T> {
         .boxed()
     }
 
-    fn should_flush(&self) -> bool {
-        self.with(|batch| batch.should_flush()).unwrap_or(false)
+    fn size(&self) -> usize {
+        self.with(|batch| batch.size()).flatten().unwrap_or(0)
     }
 
     fn merge(&self, other: &dyn Foreign) -> Result<(), ForeignError> {
@@ -168,7 +168,7 @@ impl Subject for Erased {
             .map(|make| {
                 let make = make.clone();
                 let factory = Maker(move || ready(Ok(fake(&make))).boxed());
-                ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None)
+                ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None, None)
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, _lanes) = register(foreign_set(definitions)?, Layout::alone(1))?;
@@ -224,7 +224,7 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
             .boxed()
         }
     });
-    let definition = ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None)?;
+    let definition = ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None, None)?;
     let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
     let (handles, released) = (&foreign_handles(handles), &released);
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {
@@ -379,12 +379,17 @@ fn fake(make: &Make) -> Box<dyn Foreign> {
         1 => Methods::POST_FLUSH,
         _ => Methods::ABORT,
     };
-    let prepare = if make.script.prepares {
-        Methods::PRE_FLUSH
-    } else {
-        Methods::default()
-    };
-    boxed(Fake::new(make.make(), Methods::FLUSH | ends | prepare))
+    boxed(Fake::new(
+        make.make(),
+        Methods::FLUSH | ends | scripted(make.script),
+    ))
+}
+
+/// The methods that `script` gives a fake object: `pre_flush` when its
+/// objects prepare, and `size` when they give their own size.
+pub(super) fn scripted(script: Script) -> Methods {
+    let method = |has: bool, method| if has { method } else { Methods::default() };
+    method(script.prepares, Methods::PRE_FLUSH) | method(script.sized, Methods::SIZE)
 }
 
 /// The fake as a client object.

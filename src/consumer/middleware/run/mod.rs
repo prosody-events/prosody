@@ -70,8 +70,8 @@ pub(crate) type Source<P> = UncommittedMessage<P>;
 pub(crate) enum Cut {
     /// The next call could exceed half of the handler timeout.
     Budget,
-    /// A batch object asked to flush.
-    Flush,
+    /// A used batch object reached its limit.
+    Limit,
     /// The partition drains, so the rest of the run waits for a new owner.
     Draining,
 }
@@ -259,6 +259,17 @@ impl<P, O, E> Ran<P, O, E> {
             }
             Self::Split(cause, sources, results) => Ran::Split(cause, sources, calls(results)),
             Self::Abandoned(sources, results) => Ran::Abandoned(sources, calls(results)),
+        }
+    }
+}
+
+impl Cut {
+    /// The name of the cut in the `end` attribute of the run length metric.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::Limit => "limit",
+            Self::Draining => "draining",
         }
     }
 }

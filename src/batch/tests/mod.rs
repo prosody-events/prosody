@@ -27,7 +27,7 @@ use crate::state::session::{LifecycleAccess, StageVote};
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::CapturedEvents;
 use color_eyre::eyre::{Report, bail, ensure};
-use probe::{Call, Fault, Log, Make, Open, PLAIN, ProbeError, Script};
+use probe::{Call, Fault, Log, Make, Open, PLAIN, ProbeError, Script, limited};
 use quickcheck::{Gen, TestResult};
 use serde_json::Value;
 use std::time::Duration;
@@ -74,16 +74,17 @@ type Tables = <Definitions as super::set::Register>::Tables;
 /// The handles of a probe subscription.
 type Handles = (Handle<Make>, Handle<Make>, AsyncHandle<Open>);
 
-/// Registers one probe subscription with one row.
+/// Registers one probe subscription with one row, with the limit of each
+/// script.
 fn subscribe(
     scripts: [Script; OBJECTS],
     log: &Log,
 ) -> Result<(Handles, Tables), BatchConfigurationError> {
     let [a, b, c] = scripts;
     let definitions = (
-        batch(Make::new(0, a, log)),
-        batch(Make::new(1, b, log)),
-        batch_async(Open(Make::new(2, c, log))),
+        limited(a, batch(Make::new(0, a, log))),
+        limited(b, batch(Make::new(1, b, log))),
+        limited(c, batch_async(Open(Make::new(2, c, log)))),
     );
     let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
     Ok((handles, tables))

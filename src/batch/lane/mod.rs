@@ -3,8 +3,9 @@
 //! Each definition whose batch implements [`Merge`] and has a
 //! linger gets one lane and one lane task. At phase 1, an attempt's object
 //! joins the lane instead of its own steps. The lane gathers the objects of
-//! attempts on other keys, merges them into one group object, and runs the
-//! group's phases in a [`flight`]. Each member follows the protocol of
+//! attempts on other keys, merges them into one group object while the sum of
+//! their sizes stays within the definition's limit, and runs the group's
+//! phases in a [`flight`]. Each member follows the protocol of
 //! [`member`], and gets its object back with the group's result.
 //!
 //! The lane holds objects and returns only answers and objects. It has no
@@ -23,7 +24,7 @@ use member::Report;
 use super::set::Kind;
 use super::step::{Scope, release};
 use super::table::{Subscription, Table};
-use super::{Batch, Merge};
+use super::{Batch, MemberSize, Merge};
 use crate::consumer::startup::LaneLimit;
 use futures::future::join_all;
 use opentelemetry::trace::SpanContext;
@@ -66,22 +67,16 @@ pub(crate) struct Lane<B> {
 /// The seats of a lane, and the members that gather for the next flight.
 ///
 /// Each seat has one member. The mutex never crosses an await, and
-/// only Prosody's own tasks take it. No batch method except `should_flush`
-/// runs under it, because a method of a language client's object can wait
-/// for the client's runtime. The mutex never nests with the mutex of a hold
-/// gate.
+/// only Prosody's own tasks take it. No batch method runs under it, because a
+/// method of a language client's object can wait for the client's runtime. The
+/// mutex never nests with the mutex of a hold gate.
 struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.
     free: Vec<usize>,
-    /// The seats of the next flight, in join order.
+    /// The seats of the members that wait for the next flight, in join
+    /// order. While no flight runs, only the lane task takes a seat out.
     gathering: Vec<usize>,
-    /// How many members at the front of the gathering the group object
-    /// holds. Zero when the lane task has no group object.
-    merged: usize,
-    /// Whether the group object must go: a member that it holds left, or
-    /// fewer than two members remain.
-    stale: bool,
     /// The seats of the flight that runs, in join order. Empty while no
     /// flight runs.
     flight: Vec<usize>,
@@ -107,6 +102,8 @@ struct Seat<B> {
     /// Only the join of a free seat writes it, so it stays fixed until the
     /// seat frees.
     link: SpanContext,
+    /// The member's size from its join.
+    size: MemberSize,
     report: Report,
     answer: Reply,
 }
@@ -188,12 +185,35 @@ impl<B: Batch> Seating<B> {
     /// Gives `back` to each member of the gathering, and ends the
     /// gathering. Aborts the object of each member that left.
     fn answer(&mut self, wakes: &[Notify], back: Back, subscription: &Subscription) {
-        self.merged = 0;
         while let Some(index) = self.gathering.pop() {
-            self.seats[index].answer.back(back);
-            wakes[index].notify_one();
-            self.release(index, subscription);
+            self.give_back(index, wakes, back, subscription);
         }
+    }
+
+    /// Gives `back` to the member of seat `index`, which no gathering and no
+    /// flight holds, and wakes it.
+    fn give_back(
+        &mut self,
+        index: usize,
+        wakes: &[Notify],
+        back: Back,
+        subscription: &Subscription,
+    ) {
+        self.seats[index].answer.back(back);
+        wakes[index].notify_one();
+        self.release(index, subscription);
+    }
+
+    /// Takes out the object of the member at `position` of the gathering for
+    /// a merge, with its seat and its size. `None` when the member left or
+    /// took its object back.
+    fn lend(&mut self, position: usize) -> Option<(usize, B, MemberSize)> {
+        let index = *self.gathering.get(position)?;
+        let seat = &mut self.seats[index];
+        if seat.report.left() {
+            return None;
+        }
+        Some((index, seat.object.take()?, seat.size))
     }
 }
 
@@ -203,6 +223,7 @@ impl<B> Seat<B> {
             object: None,
             joined,
             link: SpanContext::empty_context(),
+            size: MemberSize::default(),
             report: Report::default(),
             answer: Reply::WAITING,
         }
@@ -242,8 +263,6 @@ impl Lanes {
                 free: (0..places).collect(),
                 gathering: Vec::with_capacity(places),
                 flight: Vec::with_capacity(places),
-                merged: 0,
-                stale: false,
                 closed: false,
             }),
             task: Notify::new(),

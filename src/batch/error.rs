@@ -46,8 +46,12 @@ pub enum BatchConfigurationError {
     #[error(transparent)]
     Methods(#[from] MissingMethod),
 
+    /// A language client gave a batch limit of zero.
+    #[error("the limit of a batch is 0. Give a limit of at least 1, or remove the limit.")]
+    Limit,
+
     /// A language client gave an option that no batch has.
-    #[error("the batch option {key} is not known. The only batch option is linger.")]
+    #[error("the batch option {key} is not known. The batch options are linger and limit.")]
     UnknownOption {
         /// The option key.
         key: String,

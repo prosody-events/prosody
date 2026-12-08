@@ -5,7 +5,7 @@ use super::hold::Share;
 use super::lane::{Committer, Lane, Out, Voter};
 use super::step::{Scope, call, release};
 use super::tables::{Joined, Ready};
-use super::{Batch, Signal};
+use super::{Batch, Limit, Signal};
 use futures::future::Either;
 use std::any::type_name;
 use std::mem::replace;
@@ -24,6 +24,8 @@ pub struct Entry<B: Batch> {
     step: Step<B>,
     /// The lane of the definition, if it has one.
     lane: Option<Arc<Lane<B>>>,
+    /// The size limit of the definition.
+    limit: Limit,
     /// The scope of the object's own steps: `Alone` once a failed group
     /// returned the object.
     scope: Scope,
@@ -72,24 +74,31 @@ impl<B: Batch> Step<B> {
 }
 
 impl<B: Batch> Entry<B> {
-    /// A locked slot that holds an object of a definition with `lane`.
-    pub(crate) fn new(slot: OwnedMutexGuard<Option<B>>, lane: Option<Arc<Lane<B>>>) -> Self {
+    /// A locked slot that holds an object of a definition with `lane` and
+    /// `limit`.
+    pub(crate) fn new(
+        slot: OwnedMutexGuard<Option<B>>,
+        lane: Option<Arc<Lane<B>>>,
+        limit: Limit,
+    ) -> Self {
         Self {
             slot,
             step: Step::Fresh,
             lane,
+            limit,
             scope: Scope::Attempt,
         }
     }
 
     /// Phase 1. An object of a lane that `share` lets join waits for its
-    /// lane's vote. When the lane gives the object back, `exit` decides its
-    /// step.
+    /// lane's vote. An object at its limit does not join, and runs its own
+    /// step. When the lane gives the object back, `exit` decides its step.
     pub(super) async fn phase_one(&mut self, share: Share, signal: Signal<'_>) -> Tally {
         if let Some(lane) = self.lane.as_ref().filter(|_| share.join())
+            && let Some(size) = (self.slot.as_ref()).and_then(|batch| self.limit.member(batch, 1))
             && let Some(batch) = self.slot.take()
         {
-            let turn = match lane.join(batch) {
+            let turn = match lane.join(batch, size) {
                 Ok(seated) => seated.vote(signal).await,
                 Err(batch) => Err((batch, Out::Returned)),
             };
@@ -202,9 +211,10 @@ impl<B: Batch> Entry<B> {
             .map_or(Duration::ZERO, Lane::longest_wait)
     }
 
-    /// Whether the slot's object asks to flush now.
-    pub(super) fn should_flush(&self) -> bool {
-        self.slot.as_ref().is_some_and(B::should_flush)
+    /// Whether the slot's object reached its limit after `calls` calls of a
+    /// run. An object without its own size counts the calls.
+    pub(super) fn at_limit(&self, calls: usize) -> bool {
+        (self.slot.as_ref()).is_some_and(|batch| self.limit.reached(self.limit.size(batch, calls)))
     }
 
     pub(super) fn object(mut self) -> Option<B> {

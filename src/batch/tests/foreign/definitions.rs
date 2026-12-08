@@ -21,32 +21,36 @@ use std::time::Duration;
 use tracing::Level;
 
 /// The option keys that a generated definition draws from.
-const KEYS: [&str; 4] = ["linger", "lingerMs", "", "LINGER"];
+const KEYS: [&str; 6] = ["linger", "lingerMs", "", "LINGER", "limit", "Limit"];
 
 /// The methods, in the order of the bits of a generated class.
-const METHODS: [Methods; 5] = [
+const METHODS: [Methods; 6] = [
     Methods::FLUSH,
     Methods::MERGE,
     Methods::PRE_FLUSH,
     Methods::POST_FLUSH,
     Methods::ABORT,
+    Methods::SIZE,
 ];
 
-/// A definition passes exactly when each key is `linger` and its class, when
-/// it has one, has the methods that it needs. The first unknown key fails
-/// it. Then a class without `flush` fails it. Then a class of a definition
-/// with a linger fails it when the class has no `merge`. Each case checks
-/// every class, with and without a linger. When `unknown` is false, each key
-/// is `linger`, so the class checks decide half of the cases.
+/// A definition passes exactly when each key is `linger` or `limit`, its
+/// limit is not zero, and its class, when it has one, has the methods that
+/// it needs. The first unknown key fails it. Then a limit of zero fails it.
+/// Then a class without `flush` fails it. Then a class of a definition with a
+/// linger fails it when the class has no `merge`. Each case checks every
+/// class, with and without a linger. When `unknown` is false, each key is
+/// known, so the limit and the class checks decide the cases.
 #[test]
 fn prop_foreign_definitions() {
-    fn property(keys: Vec<u8>, unknown: bool) -> Result<bool> {
+    fn property(keys: Vec<u8>, unknown: bool, limit: Option<u8>) -> Result<bool> {
+        let known = |key: &&str| matches!(*key, "linger" | "limit");
         let keys: Vec<&str> = keys
             .into_iter()
             .map(|key| KEYS[usize::from(key) % KEYS.len()])
-            .filter(|key| unknown || *key == "linger")
+            .filter(|key| unknown || known(key))
             .collect();
-        let unknown = keys.iter().find(|key| **key != "linger");
+        let unknown = keys.iter().find(|key| !known(key));
+        let limit = limit.map(|limit| usize::from(limit % 4));
         let classes = (0..1 << METHODS.len()).map(Some).chain([None]);
         for (class, lingers) in classes.flat_map(|class| [(class, false), (class, true)]) {
             let methods = class.map(|bits: u8| {
@@ -58,6 +62,8 @@ fn prop_foreign_definitions() {
                 Err(BatchConfigurationError::UnknownOption {
                     key: (*key).to_owned(),
                 })
+            } else if limit == Some(0) {
+                Err(BatchConfigurationError::Limit)
             } else {
                 match class {
                     Some(bits) if bits & 1 == 0 => Err(MissingMethod::Flush),
@@ -67,16 +73,16 @@ fn prop_foreign_definitions() {
                 .map_err(BatchConfigurationError::Methods)
             };
             let linger = lingers.then_some(Duration::ZERO);
-            let made = ForeignDefinition::new(opener(&Arc::default(), 0), methods, &keys, linger);
-            let made = made.map(drop);
+            let opener = opener(&Arc::default(), 0);
+            let made = ForeignDefinition::new(opener, methods, &keys, linger, limit).map(drop);
             ensure!(
                 made == expected,
-                "class {class:?}, linger {lingers}: {made:?}, oracle {expected:?}"
+                "class {class:?}, linger {lingers}, limit {limit:?}: {made:?}, oracle {expected:?}"
             );
         }
         Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool, Option<u8>) -> Result<bool>);
 }
 
 /// A subscription takes at most [`MAX_DEFINITIONS`] definitions, and gives
@@ -87,7 +93,7 @@ async fn foreign_handles_keep_the_order_of_their_definitions() -> Result<()> {
     for count in 0..=MAX_DEFINITIONS + 1 {
         let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
         let definitions = (0..count)
-            .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None))
+            .map(|id| ForeignDefinition::new(opener(&order, id), None, NO_KEYS, None, None))
             .collect::<Result<_, _>>()?;
         let set = foreign_set(definitions);
         if count > MAX_DEFINITIONS {
@@ -130,7 +136,8 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
     for (linger, methods, missing) in shapes {
         let log = Log::default();
         let make = Make::new(0, PLAIN, &log);
-        let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger)?;
+        let definition =
+            ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, linger, None)?;
         let layout = Layout {
             places: 2,
             ..Layout::alone(1)
@@ -175,7 +182,7 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
 async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
-    let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None)?;
+    let definition = ForeignDefinition::new(opener(&Arc::default(), 0), None, NO_KEYS, None, None)?;
     let (handles, tables, _lanes) = register(foreign_set(vec![definition])?, Layout::alone(1))?;
     let (handles, make) = (&foreign_handles(handles), &make);
     let result = attempt(&tables, context(StageVote::Ready), |context| async move {

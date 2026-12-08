@@ -2,7 +2,8 @@
 //!
 //! The harness drives the dispatch of each key the way a key manager does:
 //! the first message alone, then each unit that `Runs` takes from the queue.
-//! The stack is retry, the dedup filter with its fold, and the leaf adapter.
+//! The stack is retry, the dedup filter with its fold, and the leaf adapter
+//! with one probe batch definition.
 //! The model processes each message alone, in offset order.
 
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +20,8 @@ use uuid::Uuid;
 
 use super::{Alerts, process_run};
 use crate::Key;
+use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
+use crate::batch::{Layout, batch, register};
 use crate::codec::JsonCodec;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, UncommittedMessage};
@@ -57,8 +60,11 @@ use leaf::{Leaf, Script, Step, Times, fire_time};
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
 
+/// The leaf adapter over the leaf, with its probe definition.
+type Adapted = LeafHandler<Leaf, ProbeTables>;
+
 /// The handler stack of the harness, over the dedup store `D`.
-type Stack<D = MemoryDeduplicationStore> = RetryHandler<DeduplicationHandler<LeafHandler<Leaf>, D>>;
+type Stack<D = MemoryDeduplicationStore> = RetryHandler<DeduplicationHandler<Adapted, D>>;
 
 /// A queue entry of the test partition.
 type Event = UncommittedEvent<Adapter, Value>;
@@ -98,7 +104,8 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// rollbacks split a run, and the split loses no message's writes. A call
 /// ignores a refused commit, and its message still commits alone. The store
 /// can fail the first promotes of the count collection with any error
-/// category, and each promote repeats until it lands.
+/// category, and each promote repeats until it lands. A batch object at its
+/// size limit cuts a run, and the rest of the run settles as a new attempt.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
@@ -308,9 +315,24 @@ fn registry() -> Result<Arc<CollectionDefRegistry>> {
 /// The handler stack over `leaf`, with the dedup `store`.
 fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
     retry(DeduplicationHandler {
-        inner: LeafHandler::new(leaf),
+        inner: adapt(leaf)?,
         store,
     })
+}
+
+/// The leaf adapter over `leaf`, with the probe definition of its script.
+fn adapt(leaf: Leaf) -> Result<Adapted> {
+    let script = leaf.script.batch.unwrap_or(PLAIN);
+    let definition = limited(script, batch(Make::new(0, script, &Log::default())));
+    let layout = Layout::alone(1);
+    let (handle, tables, _lanes) = register(definition, layout)?;
+    let leaf = leaf.holding(handle);
+    Ok(LeafHandler::with_tables(
+        leaf,
+        tables,
+        (),
+        layout.lane_limit,
+    ))
 }
 
 /// An offset tracker for `total` messages.

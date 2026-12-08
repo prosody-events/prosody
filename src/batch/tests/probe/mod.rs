@@ -4,27 +4,28 @@
 //! call with them. A step fails when a record that the object holds fails that
 //! step. A group object also fails or waits as its definition says.
 
-use crate::batch::{AsyncFactory, Batch, Factory, Merge, Signal};
+use crate::batch::set::Register;
+use crate::batch::{AsyncFactory, Batch, Definition, Factory, Merge, Now, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
-use crate::state::tests::support::UnavailableState;
-use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
-use serde_json::Value;
 use std::future::ready;
-use std::pin::pin;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::sleep;
 
-/// A definition whose objects never prepare, never ask for a flush, and
-/// never fail as a group.
+mod log;
+
+pub(crate) use log::{Call, Entry, Log};
+
+/// A definition whose objects never prepare, have no limit, and never fail
+/// as a group.
 pub(crate) const PLAIN: Script = Script {
     prepares: false,
-    threshold: usize::MAX,
+    limit: None,
+    sized: false,
     fails: None,
     late: false,
 };
@@ -45,13 +46,20 @@ tokio::task_local! {
     pub(crate) static HANDLER: ();
 }
 
+/// The tables of a subscription of one probe definition whose factory makes
+/// its objects at once.
+pub(crate) type ProbeTables = <Definition<Now<Make>> as Register>::Tables;
+
 /// The script of one definition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Script {
     /// Whether each object prepares.
     pub(crate) prepares: bool,
-    /// The record count at which an object asks for a flush.
-    pub(crate) threshold: usize,
+    /// The size limit of the definition.
+    pub(crate) limit: Option<NonZeroUsize>,
+    /// Whether each object gives its own size: the sum of [`weight`] over
+    /// its records. Otherwise Prosody counts messages.
+    pub(crate) sized: bool,
     /// The step at which each group object fails.
     pub(crate) fails: Option<Step>,
     /// Whether each group step returns only after its signal fired, and each
@@ -75,51 +83,6 @@ pub(crate) enum Step {
     Open,
     PreFlush,
     Flush,
-}
-
-/// One call on an object, or its end.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Call {
-    Made,
-    Merged,
-    PreFlush,
-    Flush,
-    Abort,
-    PostFlush,
-    Dropped,
-}
-
-/// One logged call, with the object as it was at the call. The log keeps the
-/// entries in the order in which the calls began.
-#[derive(Clone, Debug)]
-pub(crate) struct Entry {
-    pub(crate) object: usize,
-    pub(crate) def: usize,
-    pub(crate) call: Call,
-    /// Whether a step returned `Ok`. `None` for a step that has not
-    /// returned, and for each other call.
-    pub(crate) ok: Option<bool>,
-    /// The records of the object at the call.
-    pub(crate) records: Vec<usize>,
-    /// The objects that merged into the object before the call.
-    pub(crate) members: Vec<usize>,
-}
-
-/// The calls on every probe object, the stage of each attempt, and each
-/// broken rule that a probe saw.
-#[derive(Clone, Default)]
-pub(crate) struct Log {
-    state: Arc<Mutex<State>>,
-    /// Wakes each wait at each change of the state.
-    changed: Arc<Notify>,
-}
-
-#[derive(Default)]
-struct State {
-    objects: usize,
-    entries: Vec<Entry>,
-    stages: Vec<Option<(UnavailableState<Value>, StageVote)>>,
-    violations: Vec<String>,
 }
 
 /// A probe object: the records of the attempts whose work it holds.
@@ -174,96 +137,6 @@ impl Arbitrary for Fault {
     }
 }
 
-impl Entry {
-    /// Whether the entry is a flush that returned `Ok`.
-    pub(crate) fn landed(&self) -> bool {
-        self.call == Call::Flush && self.ok == Some(true)
-    }
-}
-
-impl Log {
-    /// Adds the stage of attempt `attempt`.
-    pub(crate) fn stage(&self, attempt: usize, session: UnavailableState<Value>, vote: StageVote) {
-        let stages = &mut self.state.lock().stages;
-        if stages.len() <= attempt {
-            stages.resize_with(attempt + 1, || None);
-        }
-        stages[attempt] = Some((session, vote));
-    }
-
-    /// Every logged call, in order.
-    pub(crate) fn entries(&self) -> Vec<Entry> {
-        self.state.lock().entries.clone()
-    }
-
-    /// The calls on the objects of definition `def`.
-    pub(crate) fn calls(&self, def: usize) -> Vec<Call> {
-        let state = self.state.lock();
-        let calls = state.entries.iter().filter(|entry| entry.def == def);
-        calls.map(|entry| entry.call).collect()
-    }
-
-    /// The number of logged calls of `call`.
-    pub(crate) fn count(&self, call: Call) -> usize {
-        let state = self.state.lock();
-        state
-            .entries
-            .iter()
-            .filter(|entry| entry.call == call)
-            .count()
-    }
-
-    /// Every broken rule that a probe saw.
-    pub(crate) fn violations(&self) -> Vec<String> {
-        self.state.lock().violations.clone()
-    }
-
-    pub(crate) fn clear(&self) {
-        self.state.lock().entries.clear();
-    }
-
-    /// Completes when an object of definition `def` got `call`.
-    pub(crate) async fn called(&self, def: usize, call: Call) {
-        let called = |entry: &Entry| entry.def == def && entry.call == call;
-        self.until(|state| state.entries.iter().any(called)).await;
-    }
-
-    /// Completes when a probe saw a broken rule.
-    pub(crate) async fn violated(&self) {
-        self.until(|state| !state.violations.is_empty()).await;
-    }
-
-    async fn until(&self, done: impl Fn(&State) -> bool) {
-        loop {
-            let mut changed = pin!(self.changed.notified());
-            changed.as_mut().enable();
-            if done(&self.state.lock()) {
-                return;
-            }
-            changed.await;
-        }
-    }
-
-    /// Runs `change` on the state, and wakes each wait.
-    fn change<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
-        let changed = change(&mut self.state.lock());
-        self.changed.notify_waiters();
-        changed
-    }
-
-    /// Adds `entry`, and returns its index.
-    fn push(&self, entry: Entry) -> usize {
-        self.change(|state| {
-            state.entries.push(entry);
-            state.entries.len() - 1
-        })
-    }
-
-    fn violate(&self, violation: String) {
-        self.change(|state| state.violations.push(violation));
-    }
-}
-
 impl Probe {
     /// Adds the record of attempt `record`, with its fault.
     pub(crate) fn hold(&mut self, record: usize, fault: Fault) {
@@ -289,6 +162,11 @@ impl Probe {
     /// Whether a lane's group holds this object.
     fn group(&self) -> bool {
         !self.members.is_empty()
+    }
+
+    /// The object's own size, when its script gives one.
+    fn own_size(&self) -> Option<usize> {
+        (self.script.sized).then(|| self.records.iter().copied().map(weight).sum())
     }
 
     /// Logs `step`, and gives its future: it yields once, waits for the
@@ -372,8 +250,13 @@ impl Batch for Probe {
         self.step(Step::Flush, signal)
     }
 
-    fn should_flush(&self) -> bool {
-        self.records.len() >= self.script.threshold
+    /// Checks that no lane asks a group object for its size.
+    fn size(&self) -> Option<usize> {
+        if self.group() {
+            self.log
+                .violate(format!("group object {} gave its size", self.id));
+        }
+        self.own_size()
     }
 
     fn pre_flush(
@@ -403,12 +286,21 @@ impl Batch for Probe {
 }
 
 impl Merge for Probe {
-    /// Checks that the lane merges no member into a group of two or more
-    /// members whose `should_flush` holds.
+    /// Checks that the lane merges no member at its limit, and no member
+    /// that takes the group past the limit. A member without its own size
+    /// counts one.
     fn merge(&mut self, other: &Self) {
-        if self.members.len() >= 2 && self.should_flush() {
-            self.log
-                .violate(format!("object {} merged after should_flush", self.id));
+        if let Some(limit) = self.script.limit.map(NonZeroUsize::get) {
+            let group = self.own_size().unwrap_or(self.members.len());
+            let member = other.own_size().unwrap_or(1);
+            if member >= limit {
+                let violation = format!("object {} merged {} at its limit", self.id, other.id);
+                self.log.violate(violation);
+            }
+            if group + member > limit {
+                let violation = format!("object {} merged past its limit", self.id);
+                self.log.violate(violation);
+            }
         }
         self.records.extend_from_slice(&other.records);
         self.fault = self.fault.with(other.fault);
@@ -458,6 +350,21 @@ impl AsyncFactory for Open {
         }
         yield_now().await;
         Ok(self.0.make())
+    }
+}
+
+/// The size of record `record` in an object that gives its own size. Every
+/// fourth record has size zero, so a group of such records can meet a
+/// member at its limit.
+pub(crate) fn weight(record: usize) -> usize {
+    record % 4
+}
+
+/// `definition` with the limit of `script`, when it has one.
+pub(crate) fn limited<K>(script: Script, definition: Definition<K>) -> Definition<K> {
+    match script.limit {
+        Some(limit) => definition.limit(limit),
+        None => definition,
     }
 }
 

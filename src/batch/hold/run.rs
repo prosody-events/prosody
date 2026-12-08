@@ -27,8 +27,10 @@ use std::time::Duration;
 pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
     pub(super) refused: bool,
-    /// Whether a batch object asked to flush.
-    flush: bool,
+    /// Whether a used batch object reached its limit.
+    full: bool,
+    /// The calls of the run that returned.
+    calls: usize,
     /// The handler timeout, which the first call sets.
     budget: Option<Duration>,
     /// The time of the calls so far.
@@ -60,22 +62,30 @@ impl RunGate<'_> {
         self.with_run(|run| run.refused).unwrap_or(false)
     }
 
-    /// Locks the used slots of the open attempt in `tables`.
-    pub(in crate::batch) fn lock_used<T: Tables>(self, tables: &T) -> Locked<T> {
-        match &self.0.state.lock().hold {
+    /// Counts one call of the run that returned, and locks the used slots of
+    /// the open attempt in `tables`. Gives the calls of the run so far, or
+    /// zero outside a run.
+    pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
+        let mut state = self.0.state.lock();
+        let calls = state.run.as_mut().map_or(0, |run| {
+            run.calls += 1;
+            run.calls
+        });
+        let locked = match &state.hold {
             Hold::Open(armed) => armed.lock(tables),
             Hold::Unarmed | Hold::Closed { .. } => Default::default(),
-        }
+        };
+        (locked, calls)
     }
 
-    /// Marks that a batch object of the run asked to flush.
-    pub(in crate::batch) fn ask_flush(self) {
-        self.with_run(|run| run.flush = true);
+    /// Marks that a used batch object of the run reached its limit.
+    pub(in crate::batch) fn reach_limit(self) {
+        self.with_run(|run| run.full = true);
     }
 
-    /// Whether a batch object of the run asked to flush.
-    pub(crate) fn flush_due(self) -> bool {
-        self.with_run(|run| run.flush).unwrap_or(false)
+    /// Whether a used batch object of the run reached its limit.
+    pub(crate) fn at_limit(self) -> bool {
+        self.with_run(|run| run.full).unwrap_or(false)
     }
 
     /// The time that the next call of the run may take. The first call sets

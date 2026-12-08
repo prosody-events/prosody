@@ -18,8 +18,11 @@ use std::time::Duration;
 /// One call of a run. The first call arms the hold gate, and every call
 /// leaves it open, so the call's batch work, sends, and timer changes wait
 /// for the end of the run. A failed call leaves its objects for the run's
-/// abort. After a call, an object that asks to flush cuts the run. A guard
-/// that is still alive when the call returns fails the call.
+/// abort. A guard that is still alive when the call returns fails the call.
+///
+/// After each call, a used object at its limit or above cuts the run. An
+/// object without its own size counts the calls of the run so far. So a run
+/// passes the limit by the work of one call at most.
 pub(crate) async fn call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -48,13 +51,13 @@ where
 
     // The slots lock under the gate mutex, and the objects answer outside it.
     let gate = holds.run_gate();
-    let (held, lent) = gate.lock_used(tables);
+    let ((held, lent), calls) = gate.end_call(tables);
     if let Some(batch) = lent {
         let failure = PhaseFailure::Lent { batch };
         return Err(AttemptError::Phase { output, failure });
     }
-    if T::should_flush(&held) {
-        gate.ask_flush();
+    if T::at_limit(&held, calls) {
+        gate.reach_limit();
     }
     Ok(Flushed::new(output, T::Objects::default()))
 }

@@ -4,7 +4,7 @@
 use super::script::Case;
 use super::{Context, FAILED, fault};
 use crate::batch::set::Register;
-use crate::batch::tests::probe::{Log, Make, Open, ProbeError};
+use crate::batch::tests::probe::{Log, Make, Open, ProbeError, limited};
 use crate::batch::{
     BatchConfigurationError, Definition, Holding, Lanes, Layout, Lingers, Now, Opens, Tables,
     batch, batch_async, register,
@@ -63,8 +63,8 @@ impl Subject for Typed {
     ) -> Result<(Self::Handles, Self::Tables, Lanes), BatchConfigurationError> {
         let make = |def| Make::new(def, case.defs[def], log);
         let definitions = (
-            batch(make(0)).linger(case.lingers[0]),
-            batch_async(Open(make(1))).linger(case.lingers[1]),
+            limited(case.defs[0], batch(make(0))).linger(case.lingers[0]),
+            limited(case.defs[1], batch_async(Open(make(1)))).linger(case.lingers[1]),
         );
         register(definitions, layout)
     }

@@ -2,12 +2,13 @@
 //!
 //! The calls of a run share one slot for each object. The end of the run
 //! flushes each used object once, a split aborts each one once, and a dropped
-//! run drops each one. A call that leaves a used object asking to flush makes
-//! the run cut before its next call. A handle of one call fails `Terminated`
-//! in the next call.
+//! run drops each one. A call that leaves a used object at its limit makes
+//! the run cut before its next call. An object without its own size counts
+//! the calls of the run. A handle of one call fails `Terminated` in the next
+//! call.
 
-use super::probe::Script as Def;
-use super::{Call, Log, PLAIN, ProbeError, Tables, context, subscribe};
+use super::probe::{Script as Def, weight};
+use super::{Call, Fault, Log, PLAIN, ProbeError, Tables, context, subscribe};
 use crate::batch::{HoldError, Holding, Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
@@ -20,6 +21,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::test_util::TEST_RUNTIME;
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// How a run of calls closes.
@@ -33,23 +35,27 @@ enum Close {
     Drop,
 }
 
-/// The objects that each call of a run uses, their answers to
-/// `should_flush`, and how the run closes.
+/// The objects that each call of a run uses, the limit of each definition
+/// and whether its objects give their own size, and how the run closes.
 #[derive(Clone, Debug)]
 struct Script {
     calls: Vec<[bool; 2]>,
-    full: [bool; 2],
+    limits: [(Option<NonZeroUsize>, bool); 2],
     close: Close,
 }
 
 impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
-        let len = usize::arbitrary(g) % 4 + 1;
+        let len = usize::arbitrary(g) % 6 + 1;
+        let mut limit = || {
+            let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
+            (limit, bool::arbitrary(g))
+        };
         Self {
+            limits: [limit(), limit()],
             calls: (0..len)
                 .map(|_| [bool::arbitrary(g), bool::arbitrary(g)])
                 .collect(),
-            full: [bool::arbitrary(g), bool::arbitrary(g)],
             close: *g
                 .choose(&[Close::End, Close::Abort, Close::Drop])
                 .unwrap_or(&Close::End),
@@ -59,12 +65,13 @@ impl Arbitrary for Script {
 
 /// Each object that a run used ends exactly once. The end flushes it once and
 /// aborts nothing, a split aborts it once and flushes nothing, and a dropped
-/// run only drops it. The run asks to flush exactly when a used object asks.
-/// A handle that a call keeps fails `Terminated` in the next call.
+/// run only drops it. After each call, the run is at its limit exactly when
+/// the model says so. A handle that a call keeps fails `Terminated` in the
+/// next call.
 ///
 /// This property stays apart from `prop_batch_lifecycle`. A run step in that
-/// generator needs its own oracle for the calls, the flush request, and the
-/// handles of earlier calls, so a fold removes only the test wrapper.
+/// generator needs its own oracle for the calls, the limit, and the handles
+/// of earlier calls, so a fold removes only the test wrapper.
 #[test]
 fn prop_run_ends_each_object_once() {
     fn property(script: Script) -> Result<bool> {
@@ -77,8 +84,9 @@ fn prop_run_ends_each_object_once() {
 async fn run(script: Script) -> Result<()> {
     let script = &script;
     let log = Log::default();
-    let [first, second] = script.full.map(|full| Def {
-        threshold: if full { 0 } else { usize::MAX },
+    let [first, second] = script.limits.map(|(limit, sized)| Def {
+        limit,
+        sized,
         ..PLAIN
     });
     let ((a, b, _), tables) = subscribe([first, second, PLAIN], &log)?;
@@ -108,27 +116,30 @@ async fn run(script: Script) -> Result<()> {
             *kept = Some(holding.clone());
             for (handle, used) in [a, b].into_iter().zip(used) {
                 if used {
-                    drop(
-                        holding
-                            .batch(handle)
-                            .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
-                    );
+                    let mut object = holding
+                        .batch(handle)
+                        .map_err(|_| ProbeError(ErrorCategory::Terminal))?;
+                    object.hold(index, Fault::default());
                 }
             }
             Ok::<_, ProbeError>(())
         })
         .await;
         ensure!(called.is_ok(), "call {index} failed");
+
+        let full = context
+            .state(Registered::new(LifecycleAccess))?
+            .holds()
+            .run_gate()
+            .at_limit();
+        let model = reached(script, index + 1);
+        ensure!(
+            full == model,
+            "call {index}: at limit {full}, model {model}"
+        );
     }
 
     let used = [0, 1].map(|id| script.calls.iter().any(|call| call[id]));
-    let asks = (0..2).any(|id| used[id] && script.full[id]);
-    let due = context
-        .state(Registered::new(LifecycleAccess))?
-        .holds()
-        .run_gate()
-        .flush_due();
-    ensure!(due == asks, "flush due {due}, model {asks}");
 
     match script.close {
         Close::End => {
@@ -164,4 +175,21 @@ async fn run(script: Script) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether an object that the first `ran` calls of `script` used is at its
+/// limit. An object with its own size adds the [`weight`] of each record,
+/// and each call holds the record of its index. An object without its own
+/// size counts the calls of the run.
+fn reached(script: &Script, ran: usize) -> bool {
+    (0..2).any(|id| {
+        let (limit, sized) = script.limits[id];
+        let mut used = (0..ran).filter(|&call| script.calls[call][id]).peekable();
+        let size = match (used.peek(), sized) {
+            (None, _) => return false,
+            (Some(_), true) => used.map(weight).sum(),
+            (Some(_), false) => ran,
+        };
+        limit.is_some_and(|limit| size >= limit.get())
+    })
 }

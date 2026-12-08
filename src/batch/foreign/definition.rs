@@ -7,9 +7,10 @@ use crate::batch::hold::Holds;
 use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single};
 use crate::batch::step::Scope;
 use crate::batch::table::Table;
-use crate::batch::{BatchGuard, Definition, Lingers, OpenError};
+use crate::batch::{BatchGuard, Definition, Limit, Lingers, OpenError};
 use crate::error::{RetryAlert, log_at};
 use std::array::from_fn;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -28,12 +29,14 @@ pub(crate) type ForeignSet = (
     Option<ForeignDefinition>,
 );
 
-/// A batch definition of a language client: its factory, and its linger.
+/// A batch definition of a language client: its factory, its linger, and its
+/// size limit.
 /// The erased client's `subscribe_with` takes it by value, so no
 /// subscription can register one definition twice.
 pub struct ForeignDefinition {
     factory: Box<dyn ForeignFactory>,
     linger: Option<Duration>,
+    limit: Limit,
 }
 
 /// How a client definition makes its objects, and checks each one. It stays
@@ -57,7 +60,7 @@ pub struct ForeignHandle(Arc<Table<ForeignKind, ForeignBatch>>);
 impl ForeignDefinition {
     /// A definition whose `factory` makes the group objects of its lane and
     /// the objects of its async accesses. `keys` are the option keys that
-    /// the user gave, and `linger` is the value of the `linger` key.
+    /// the user gave, and `linger` and `limit` are the values of those keys.
     ///
     /// `class` is the method set of a class factory, and Prosody checks it
     /// here. A function factory passes `None`, and Prosody checks each object
@@ -66,25 +69,35 @@ impl ForeignDefinition {
     /// # Errors
     ///
     /// [`BatchConfigurationError::UnknownOption`] for a key other than
-    /// `linger`, and [`BatchConfigurationError::Methods`] for a class that
-    /// lacks a method that the definition needs.
+    /// `linger` and `limit`, [`BatchConfigurationError::Limit`] for a limit of
+    /// zero, and [`BatchConfigurationError::Methods`] for a class that lacks a
+    /// method that the definition needs.
     pub fn new<I>(
         factory: Box<dyn ForeignFactory>,
         class: Option<Methods>,
         keys: I,
         linger: Option<Duration>,
+        limit: Option<usize>,
     ) -> Result<Self, BatchConfigurationError>
     where
         I: IntoIterator<Item: AsRef<str>>,
     {
-        if let Some(key) = keys.into_iter().find(|key| key.as_ref() != "linger") {
+        let known = |key: &I::Item| matches!(key.as_ref(), "linger" | "limit");
+        if let Some(key) = keys.into_iter().find(|key| !known(key)) {
             let key = key.as_ref().to_owned();
             return Err(BatchConfigurationError::UnknownOption { key });
         }
+        let limit = (limit.map(NonZeroUsize::new))
+            .map(|limit| limit.ok_or(BatchConfigurationError::Limit))
+            .transpose()?;
         if let Some(class) = class {
             class.check(linger.is_some())?;
         }
-        Ok(Self { factory, linger })
+        Ok(Self {
+            factory,
+            linger,
+            limit: Limit(limit),
+        })
     }
 }
 
@@ -178,7 +191,12 @@ impl Single for Option<ForeignDefinition> {
         setup: &mut Setup,
         bit: u8,
     ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError> {
-        let Some(ForeignDefinition { factory, linger }) = self else {
+        let Some(ForeignDefinition {
+            factory,
+            linger,
+            limit,
+        }) = self
+        else {
             return Ok((None, None));
         };
         let kind = ForeignKind {
@@ -189,8 +207,11 @@ impl Single for Option<ForeignDefinition> {
             runtime: Handle::current(),
         };
         let (handle, table) = match linger {
-            None => Single::register(Definition(kind), setup, bit)?,
-            Some(linger) => Single::register(Definition(Lingers { kind, linger }), setup, bit)?,
+            None => Single::register(Definition { kind, limit }, setup, bit)?,
+            Some(linger) => {
+                let kind = Lingers { kind, linger };
+                Single::register(Definition { kind, limit }, setup, bit)?
+            }
         };
         Ok((Some(handle), Some(table)))
     }
