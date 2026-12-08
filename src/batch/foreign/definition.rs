@@ -87,8 +87,8 @@ impl ForeignDefinition {
             let key = key.as_ref().to_owned();
             return Err(BatchConfigurationError::UnknownOption { key });
         }
-        let limit = (limit.map(NonZeroUsize::new))
-            .map(|limit| limit.ok_or(BatchConfigurationError::Limit))
+        let limit = limit
+            .map(|limit| NonZeroUsize::new(limit).ok_or(BatchConfigurationError::Limit))
             .transpose()?;
         if let Some(class) = class {
             class.check(linger.is_some())?;

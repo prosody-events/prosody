@@ -100,6 +100,7 @@ impl Log {
         self.state.lock().violations.clone()
     }
 
+    /// Drops the logged calls. The stages and the violations stay.
     pub(crate) fn clear(&self) {
         self.state.lock().entries.clear();
     }

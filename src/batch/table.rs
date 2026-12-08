@@ -56,7 +56,6 @@ pub struct Table<K, B> {
     subscription: Arc<Subscription>,
     bit: u8,
     slots: Box<[ArcSwap<Slot<B>>]>,
-    /// The size limit of the definition.
     limit: Limit,
     /// The lane of a definition whose objects share flushes.
     lane: Option<Arc<Lane<B>>>,

@@ -105,8 +105,8 @@ impl<T: Merge> Foreign for Fake<T> {
         .boxed()
     }
 
-    fn size(&self) -> usize {
-        self.with(|batch| batch.size()).flatten().unwrap_or(0)
+    fn size(&self) -> Option<usize> {
+        self.with(|batch| batch.size()).flatten()
     }
 
     fn merge(&self, other: &dyn Foreign) -> Result<(), ForeignError> {
@@ -386,10 +386,13 @@ fn fake(make: &Make) -> Box<dyn Foreign> {
 }
 
 /// The methods that `script` gives a fake object: `pre_flush` when its
-/// objects prepare, and `size` when they give their own size.
+/// objects prepare.
 pub(super) fn scripted(script: Script) -> Methods {
-    let method = |has: bool, method| if has { method } else { Methods::default() };
-    method(script.prepares, Methods::PRE_FLUSH) | method(script.sized, Methods::SIZE)
+    if script.prepares {
+        Methods::PRE_FLUSH
+    } else {
+        Methods::default()
+    }
 }
 
 /// The fake as a client object.

@@ -24,13 +24,12 @@ use tracing::Level;
 const KEYS: [&str; 6] = ["linger", "lingerMs", "", "LINGER", "limit", "Limit"];
 
 /// The methods, in the order of the bits of a generated class.
-const METHODS: [Methods; 6] = [
+const METHODS: [Methods; 5] = [
     Methods::FLUSH,
     Methods::MERGE,
     Methods::PRE_FLUSH,
     Methods::POST_FLUSH,
     Methods::ABORT,
-    Methods::SIZE,
 ];
 
 /// A definition passes exactly when each key is `linger` or `limit`, its

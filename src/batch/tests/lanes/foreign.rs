@@ -53,12 +53,7 @@ impl Subject for Erased {
         .zip(case.defs.iter().zip(case.lingers))
         .map(|(factory, (script, linger))| {
             let limit = script.limit.map(NonZeroUsize::get);
-            let keys = if limit.is_some() {
-                &["linger", "limit"][..]
-            } else {
-                &["linger"]
-            };
-            ForeignDefinition::new(factory, None, keys, Some(linger), limit)
+            ForeignDefinition::new(factory, None, ["linger", "limit"], Some(linger), limit)
         })
         .collect::<Result<_, _>>()?;
         let (handles, tables, lanes) = register(foreign_set(definitions)?, layout)?;
@@ -125,8 +120,8 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     Ok(())
 }
 
-/// A fake client object over `probe`, with every method that the script of
-/// `make` gives it.
+/// A fake client object over `probe`, with `flush`, `merge`, `post_flush`, and
+/// `abort`, and the methods that the script of `make` adds.
 fn fake(probe: Probe, make: &Make) -> Box<dyn Foreign> {
     let methods = Methods::FLUSH | Methods::MERGE | Methods::POST_FLUSH | Methods::ABORT;
     Box::new(Fake::new(probe, methods | scripted(make.script)))

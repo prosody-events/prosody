@@ -11,7 +11,7 @@ use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
 use crate::batch::step::Scope;
 use crate::batch::table::Table;
-use crate::batch::{Batch, Limit, MemberSize, Merge};
+use crate::batch::{Batch, Limit, Merge};
 use crate::error::log_at;
 use std::any::type_name;
 use std::mem::replace;
@@ -32,8 +32,8 @@ enum Next<'a, B: Batch> {
     /// gathering.
     Merge(Merging<'a, B>),
     /// Makes the group object for a `One` gathering and the member behind
-    /// it. The clock fires at the deadline.
-    Make(Instant),
+    /// it, whose sizes add to the sum. The clock fires at the deadline.
+    Make(usize, Instant),
     /// Flies the group. The clock fires at the deadline.
     Fly(B, Instant),
     /// The lane closed.
@@ -68,14 +68,12 @@ enum Gathering<B> {
 struct Closing<'a, B: Batch>(&'a Lane<B>);
 
 /// The object of the member at `index`, out of its seat while the lane task
-/// merges it outside the seat mutex, and the member's size. The member waits
-/// until the object is back. The drop puts the object back, also when the
-/// merge panics.
+/// merges it outside the seat mutex. The member waits until the object is
+/// back. The drop puts the object back, also when the merge panics.
 struct Merging<'a, B: Batch> {
     lane: &'a Lane<B>,
     index: usize,
     object: Option<B>,
-    size: MemberSize,
 }
 
 impl<B: Batch> Gathering<B> {
@@ -152,40 +150,36 @@ impl<B: Merge> Lane<B> {
                 }
                 match gathering {
                     Gathering::Empty => *gathering = Gathering::One { sum: size.get() },
-                    Gathering::One { .. } => return Next::Make(deadline),
-                    Gathering::Many { .. } => {
+                    Gathering::One { sum } => return Next::Make(*sum + size.get(), deadline),
+                    Gathering::Many { more, sum, .. } => {
+                        *more += 1;
+                        *sum += size.get();
                         // The cleanup above left only members with objects.
                         let object = seats.seats[index].object.take();
                         return Next::Merge(Merging {
                             lane: self,
                             index,
                             object,
-                            size,
                         });
                     }
                 }
             }
 
             let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
-            match replace(gathering, Gathering::Empty) {
-                Gathering::Many { group, more, .. } if due => {
-                    seats.flight.extend(seats.gathering.drain(..2 + more));
-                    for &index in &seats.gathering {
-                        self.wakes[index].notify_one();
-                    }
-                    return Next::Fly(group, deadline);
-                }
-                // The member flushes alone, and the next one starts a new
-                // gathering.
-                Gathering::One { .. } if due => {
-                    let index = seats.gathering.remove(0);
-                    seats.give_back(index, &self.wakes, Back::Returned, &self.subscription);
-                }
-                kept => {
-                    *gathering = kept;
-                    return Next::Wait(Some(lingered));
-                }
+            if !due {
+                return Next::Wait(Some(lingered));
             }
+            if let Gathering::Many { group, more, .. } = replace(gathering, Gathering::Empty) {
+                seats.flight.extend(seats.gathering.drain(..2 + more));
+                for &index in &seats.gathering {
+                    self.wakes[index].notify_one();
+                }
+                return Next::Fly(group, deadline);
+            }
+            // A due `One` flushes alone, and the next member starts a new
+            // gathering.
+            let index = seats.gathering.remove(0);
+            seats.give_back(index, &self.wakes, Back::Returned, &self.subscription);
         }
     }
 
@@ -224,13 +218,11 @@ impl<B: Merge> Lane<B> {
 }
 
 impl<B: Merge> Merging<'_, B> {
-    /// Merges the member's object into `group`, puts it back, and gives the
-    /// member's size.
-    fn merge_into(self, group: &mut B) -> usize {
+    /// Merges the member's object into `group`, and puts it back.
+    fn merge_into(self, group: &mut B) {
         if let Some(object) = &self.object {
             group.merge(object);
         }
-        self.size.get()
     }
 }
 
@@ -316,9 +308,8 @@ where
         woken.as_mut().enable();
         match lane.next(&mut gathering, table.limit()) {
             Next::Merge(merging) => {
-                if let Gathering::Many { group, more, sum } = &mut gathering {
-                    *sum += merging.merge_into(group);
-                    *more += 1;
+                if let Gathering::Many { group, .. } = &mut gathering {
+                    merging.merge_into(group);
                 }
                 // The merges of a large gathering yield to other tasks.
                 consume_budget().await;
@@ -330,14 +321,14 @@ where
                 () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
                 () = lane.close.cancelled() => {}
             },
-            Next::Make(deadline) => {
+            Next::Make(sum, deadline) => {
                 let made = select! {
                     made = table.kind().make() => made.map_err(Some),
                     () = sleep_until(deadline) => Err(None),
                     () = lane.close.cancelled() => continue,
                 };
                 gathering = match made {
-                    Ok(group) => form(lane, group).await,
+                    Ok(group) => form(lane, group, sum).await,
                     Err(error) => {
                         lane.alone(error.as_ref());
                         Gathering::Empty
@@ -348,24 +339,21 @@ where
     }
 }
 
-/// Merges the first two members of the gathering into `group`. Gives `Many`,
-/// or `Empty` after it aborts the group when either member left or took its
-/// object back. The lane task then admits the members again, and makes a
-/// new group object for them.
-async fn form<B: Merge>(lane: &Lane<B>, mut group: B) -> Gathering<B> {
-    let mut sum = 0;
+/// Merges the first two members of the gathering, whose sizes add to `sum`,
+/// into `group`. Gives `Many`, or `Empty` after it aborts the group when
+/// either member left or took its object back. The lane task then admits the
+/// members again, and makes a new group object for them.
+async fn form<B: Merge>(lane: &Lane<B>, mut group: B, sum: usize) -> Gathering<B> {
     for position in 0..2 {
         let lent = lane.seats.lock().lend(position);
-        let Some((index, object, size)) = lent else {
+        let Some((index, object)) = lent else {
             abort([group], Scope::Group);
             return Gathering::Empty;
         };
-        let object = Some(object);
-        sum += Merging {
+        Merging {
             lane,
             index,
-            object,
-            size,
+            object: Some(object),
         }
         .merge_into(&mut group);
         consume_budget().await;

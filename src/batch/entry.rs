@@ -212,7 +212,7 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Whether the slot's object reached its limit after `calls` calls of a
-    /// run. An object without its own size counts the calls.
+    /// run.
     pub(super) fn at_limit(&self, calls: usize) -> bool {
         (self.slot.as_ref()).is_some_and(|batch| self.limit.reached(self.limit.size(batch, calls)))
     }

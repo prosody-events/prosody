@@ -3,15 +3,16 @@
 use super::Batch;
 use std::num::NonZeroUsize;
 
-/// The size limit of a definition: the most work that one object or one
-/// group holds, in the unit of [`Batch::size`]. Without a limit, Prosody
-/// reads no size.
+/// The size limit of a definition, which
+/// [`Definition::limit`](super::Definition::limit) sets. Without a limit,
+/// Prosody reads no size.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Limit(pub(super) Option<NonZeroUsize>);
 
 /// The size of an object that joins a lane, which is below the limit of its
-/// definition. Only [`Limit::member`] makes it, so a member at its limit
-/// never joins a lane.
+/// definition. Only [`Limit::member`] makes it from an object, so a member at
+/// its limit never joins a lane. A free seat holds the default, zero, which is
+/// below every limit.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MemberSize(usize);
 

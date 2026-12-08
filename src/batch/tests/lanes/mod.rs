@@ -93,13 +93,12 @@ struct Harness<'a, S: Subject> {
 /// of each attempt whose work it holds voted `Ready`. Each object ends once,
 /// and each object of a finished attempt that no landed flush covered ends by
 /// `abort`. No `abort` or `post_flush` fails, and a group object gets no
-/// `post_flush`. A gathering of one never makes a group object, and a group
-/// of one member never runs. No group passes its limit, and no member at its
-/// limit joins one. No attempt
-/// passes the timeout plus three lane limits. After the lanes close, every
-/// member place is free. An attempt that may not join a lane never reaches a
-/// group. A clean run shares at least one flush. A subscription with fewer
-/// than two member places refuses each definition with a linger.
+/// `post_flush`. A gathering of one never makes a group object, and a group of
+/// one member never runs. No group passes its limit, and no member at its limit
+/// joins one. No attempt passes the timeout plus three lane limits. After the
+/// lanes close, every member place is free. An attempt that may not join a lane
+/// never reaches a group. A clean run shares at least one flush. A subscription
+/// with fewer than two member places refuses each definition with a linger.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);

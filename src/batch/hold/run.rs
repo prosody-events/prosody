@@ -28,7 +28,7 @@ pub(super) struct RunState {
     /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
     pub(super) refused: bool,
     /// Whether a used batch object reached its limit.
-    full: bool,
+    at_limit: bool,
     /// The calls of the run that returned.
     calls: usize,
     /// The handler timeout, which the first call sets.
@@ -80,12 +80,12 @@ impl RunGate<'_> {
 
     /// Marks that a used batch object of the run reached its limit.
     pub(in crate::batch) fn reach_limit(self) {
-        self.with_run(|run| run.full = true);
+        self.with_run(|run| run.at_limit = true);
     }
 
     /// Whether a used batch object of the run reached its limit.
     pub(crate) fn at_limit(self) -> bool {
-        self.with_run(|run| run.full).unwrap_or(false)
+        self.with_run(|run| run.at_limit).unwrap_or(false)
     }
 
     /// The time that the next call of the run may take. The first call sets

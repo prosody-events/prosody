@@ -110,7 +110,7 @@ fn prop_run_cuts_at_the_limit() {
     fn property(messages: u8, limit: u8, sized: bool) -> Result<bool> {
         let messages = usize::from(messages % 5) + 2;
         let limit = NonZeroUsize::MIN.saturating_add(usize::from(limit % 6));
-        TEST_RUNTIME.block_on(cut(messages, limit, sized))?;
+        TEST_RUNTIME.block_on(check_cut(messages, limit, sized))?;
         Ok(true)
     }
     QuickCheck::new().quickcheck(property as fn(u8, u8, bool) -> Result<bool>);
@@ -118,7 +118,7 @@ fn prop_run_cuts_at_the_limit() {
 
 /// Runs `messages` messages of one key that each hold their index in an
 /// object with `limit`, and checks where the fold cut the run.
-async fn cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<()> {
+async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<()> {
     let batch = probe::Script {
         limit: Some(limit),
         sized,
@@ -129,7 +129,7 @@ async fn cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<()> {
         ..Script::one_key(&vec![Step::Pass; messages], messages)
     };
     let context = MockEventContext::new().with_session(UnavailableState::new());
-    let ran = (fold(script)?)
+    let ran = fold(script)?
         .on_run(context, run_messages(messages).await?)
         .await;
     let Ran::Ended(many, cut) = ran else {

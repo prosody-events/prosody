@@ -215,7 +215,7 @@ where
         Settled::Committed => {
             let (cut, rest) = rest?;
             debug!(
-                ?cut,
+                cut = cut.label(),
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),

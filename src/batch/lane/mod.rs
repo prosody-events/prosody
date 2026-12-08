@@ -162,6 +162,18 @@ impl<B> Seating<B> {
         };
         seat.object.take().map(|object| (object, out))
     }
+
+    /// Takes out the object of the member at `position` of the gathering for
+    /// a merge, with its seat. `None` when the member left or took its object
+    /// back.
+    fn lend(&mut self, position: usize) -> Option<(usize, B)> {
+        let index = *self.gathering.get(position)?;
+        let seat = &mut self.seats[index];
+        if seat.report.left() {
+            return None;
+        }
+        Some((index, seat.object.take()?))
+    }
 }
 
 impl<B: Batch> Seating<B> {
@@ -202,18 +214,6 @@ impl<B: Batch> Seating<B> {
         self.seats[index].answer.back(back);
         wakes[index].notify_one();
         self.release(index, subscription);
-    }
-
-    /// Takes out the object of the member at `position` of the gathering for
-    /// a merge, with its seat and its size. `None` when the member left or
-    /// took its object back.
-    fn lend(&mut self, position: usize) -> Option<(usize, B, MemberSize)> {
-        let index = *self.gathering.get(position)?;
-        let seat = &mut self.seats[index];
-        if seat.report.left() {
-            return None;
-        }
-        Some((index, seat.object.take()?, seat.size))
     }
 }
 

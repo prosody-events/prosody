@@ -21,8 +21,8 @@
 //! wait is part of the phases at the end of an attempt, so it never counts
 //! as handler time.
 //!
-//! Give a definition a [`limit`](Definition::limit) to bound the work of one
-//! object, one run, and one group by [`Batch::size`].
+//! Give a definition a [`limit`](Definition::limit) to end runs and close
+//! shared flushes by [`Batch::size`].
 //!
 //! The leaf also holds the handler's sends and application timer calls in
 //! Prosody's own batches, and flushes them at each mid-handler commit and at
@@ -265,7 +265,7 @@ impl<K> Definition<K> {
         }
     }
 
-    /// The most work that one object or one group holds, in the unit of
+    /// A size that ends a run and closes a shared flush, in the unit of
     /// [`Batch::size`]. A run of a key ends after the first call that leaves
     /// a used object at the limit or above. A lane never merges a group past
     /// the limit, and an object at the limit flushes alone.
