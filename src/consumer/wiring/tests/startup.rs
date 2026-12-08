@@ -3,7 +3,7 @@
 use super::{common_config, consumer_config, pipeline_config};
 use crate::JsonCodec;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
-use crate::consumer::startup::StartupRule;
+use crate::consumer::startup::{MaxUncommitted, StartupRule};
 use crate::consumer::{
     ConsumerError, ConsumerSetup, MAX_UNCOMMITTED, ProsodyConsumer, StartupError, startup,
 };
@@ -89,12 +89,12 @@ impl Arbitrary for Startup {
 /// lists each rule that fails, one line each, in rule order. The lane limit
 /// must be above zero. A passed limit is the largest duration whose four
 /// times fits in the timeout and in the stall threshold less the timeout.
-/// When the run length is above 1, a set `max_uncommitted` must be at least
-/// twice the run length. Each line names its variables, and each value
+/// When the run length is above 1, the resolved `max_uncommitted` must be at
+/// least twice the run length. Each line names its variables, and each value
 /// follows its name. An unset `max_uncommitted` takes the largest of 64,
 /// twice the concurrency, and twice the run length, at most
-/// [`MAX_UNCOMMITTED`]. Without scheduler settings it takes 64. After a
-/// passed check, a valid run length leaves at least two runs of permits.
+/// [`MAX_UNCOMMITTED`]. A passed check returns that value. Without scheduler
+/// settings it takes 64.
 #[quickcheck]
 fn prop_startup_check(input: Startup) -> Result<()> {
     let mut consumer = consumer_config("startup-check")?;
@@ -109,22 +109,35 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     let timeout = common.timeout.effective(stall);
     let quantum = Duration::from_nanos(4);
     let lane = timeout >= quantum && timeout.checked_add(quantum).is_some_and(|end| end <= stall);
-    let runs = input
-        .max_uncommitted
-        .filter(|&set| run_length > 1 && run_length.checked_mul(2).is_none_or(|twice| set < twice));
+    let derived = 64_usize
+        .max(input.concurrency.saturating_mul(2))
+        .max(run_length.saturating_mul(2))
+        .min(MAX_UNCOMMITTED);
+    let resolved = input.max_uncommitted.unwrap_or(derived);
+    let runs = run_length > 1
+        && run_length
+            .checked_mul(2)
+            .is_none_or(|twice| resolved < twice);
     let expected: Vec<StartupRule> = [
         (!lane).then_some(StartupRule::LaneLimit { timeout, stall }),
-        runs.map(|set| StartupRule::MaxUncommitted { set, run_length }),
+        runs.then_some(StartupRule::MaxUncommitted {
+            value: resolved,
+            run_length,
+        }),
     ]
     .into_iter()
     .flatten()
     .collect();
 
     match startup::check(&consumer, &common) {
-        Ok(limit) => {
+        Ok((limit, max_uncommitted)) => {
             ensure!(
                 expected.is_empty(),
                 "the check passed, but {expected:?} fail"
+            );
+            ensure!(
+                max_uncommitted.get() == resolved,
+                "the check resolved {max_uncommitted:?}, not {resolved}"
             );
             let limit = limit.get();
             let fits = |limit: Duration| {
@@ -154,23 +167,15 @@ fn prop_startup_check(input: Startup) -> Result<()> {
         }
     }
 
-    let derived = 64_usize
-        .max(input.concurrency.saturating_mul(2))
-        .max(run_length.saturating_mul(2))
-        .min(MAX_UNCOMMITTED);
-    let resolved = startup::max_uncommitted(&consumer, Some(&common.scheduler));
+    let full = MaxUncommitted::new(&consumer, &common.scheduler).get();
     ensure!(
-        resolved == input.max_uncommitted.unwrap_or(derived),
-        "the consumer resolved {resolved}, not {derived} or the set value"
+        full == resolved,
+        "the consumer resolved {full}, not {resolved}"
     );
-    let alone = startup::max_uncommitted(&consumer, None);
+    let alone = MaxUncommitted::without_scheduler(&consumer).get();
     ensure!(
         alone == input.max_uncommitted.unwrap_or(64),
         "a consumer without scheduler settings resolved {alone}"
-    );
-    ensure!(
-        !expected.is_empty() || !(2..=128).contains(&run_length) || resolved >= 2 * run_length,
-        "a started consumer with run length {run_length} has only {resolved} permits"
     );
     Ok(())
 }
@@ -215,10 +220,10 @@ fn named(rule: &StartupRule) -> [String; 3] {
                 format!("timeout {timeout} and the stall threshold {stall} "),
             ]
         }
-        StartupRule::MaxUncommitted { set, run_length } => [
+        StartupRule::MaxUncommitted { value, run_length } => [
             "PROSODY_MAX_UNCOMMITTED".to_owned(),
             "PROSODY_MAX_RUN_LENGTH".to_owned(),
-            format!("max_uncommitted {set} is below twice the run length {run_length},"),
+            format!("max_uncommitted {value} is below twice the run length {run_length},"),
         ],
     }
 }

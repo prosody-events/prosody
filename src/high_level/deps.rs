@@ -2,6 +2,7 @@
 
 use crate::Codec;
 use crate::consumer::TypedConsumerSetup;
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::{CommonConfiguration, ConsumerConfiguration};
 use crate::high_level::ClientBackend;
 use crate::high_level::config::ModeConfiguration;
@@ -55,7 +56,7 @@ impl ReaderConfiguration {
         Self {
             loader: LoaderConfiguration::for_consumer(
                 consumer,
-                Some(&common.scheduler),
+                MaxUncommitted::new(consumer, &common.scheduler),
                 common.keyed_state.subsystem.as_ref(),
             ),
             group_id: consumer.group_id.clone(),

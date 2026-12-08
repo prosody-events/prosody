@@ -1,7 +1,8 @@
 //! Runtime startup and assembly: builds the Kafka client, subscribes, starts
 //! the poll loop, and hands back a running consumer.
 
-use crate::consumer::config::{ConsumerConfiguration, startup};
+use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::startup::{self, MaxUncommitted};
 use crate::consumer::decode::ResultRequestReader;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
@@ -53,9 +54,11 @@ pub(in crate::consumer) struct StartupServices<'a> {
     pub(in crate::consumer) managers: Arc<Managers>,
     /// The partition count that divides the local cache's memtable budget.
     pub(in crate::consumer) owned: OwnedPartitions,
-    /// The scheduler settings, or `None` in direct mode, which has none. They
-    /// derive an unset `max_uncommitted`.
+    /// The scheduler settings for the start log, or `None` in direct mode,
+    /// which has none.
     pub(in crate::consumer) scheduler: Option<&'a SchedulerConfiguration>,
+    /// The resolved `max_uncommitted`.
+    pub(in crate::consumer) max_uncommitted: MaxUncommitted,
 }
 
 /// Initializes a Prosody consumer with a trigger store provider, wiring the
@@ -95,8 +98,8 @@ where
         managers,
         owned,
         scheduler,
+        max_uncommitted,
     } = services;
-    let max_uncommitted = startup::max_uncommitted(consumer_config, scheduler);
     startup::log_start(
         consumer_config,
         scheduler,
@@ -119,6 +122,7 @@ where
         .map(|port| ProbeServer::new(port, managers.clone(), heartbeats.clone()))
         .transpose()?;
 
+    let max_uncommitted = max_uncommitted.get();
     let reader = Reader::<C, _>::new(max_uncommitted, requests, consumer_config.message_spans);
     let started = start_client(
         consumer_config,

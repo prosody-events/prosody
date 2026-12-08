@@ -32,7 +32,7 @@ use crate::consumer::middleware::topic::{
 };
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
-    ConsumerConfigurationBuilderError, KeyedStateConfiguration, StartupError, startup,
+    ConsumerConfigurationBuilderError, KeyedStateConfiguration, startup,
 };
 use crate::high_level::mode::Mode;
 use crate::state::descriptor::{Registered, StateDescriptor};
@@ -41,6 +41,7 @@ use crate::telemetry::emitter::TelemetryEmitterConfiguration;
 use crate::timers::TimerType;
 use strum::EnumCount;
 use thiserror::Error;
+use validator::Validate;
 
 /// Builder configuration for consumer and middleware components.
 ///
@@ -272,16 +273,20 @@ impl ModeConfiguration {
     ///
     /// # Errors
     ///
-    /// [`StartupError`] when the configuration breaks a startup rule.
-    pub(crate) fn batch_layout(&self) -> Result<Layout, StartupError> {
+    /// [`ConsumerError::Configuration`] when the scheduler settings are out of
+    /// range, or [`ConsumerError::Startup`] when the configuration breaks a
+    /// startup rule.
+    pub(crate) fn batch_layout(&self) -> Result<Layout, ConsumerError> {
         let consumer = self.consumer_config();
         let (Self::Pipeline { common, .. }
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
-        let max_uncommitted = startup::max_uncommitted(consumer, Some(&common.scheduler));
+        common.scheduler.validate()?;
+        let (lane_limit, max_uncommitted) = startup::check(consumer, common)?;
+        let max_uncommitted = max_uncommitted.get();
         Ok(Layout {
             rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
-            lane_limit: startup::check(consumer, common)?,
+            lane_limit,
             places: (max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
                 .min(MAX_PLACES),

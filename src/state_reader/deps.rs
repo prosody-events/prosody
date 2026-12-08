@@ -3,6 +3,7 @@
 use crate::cassandra::CassandraStore;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::codec::Codec;
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{ConsumerConfiguration, KeyedStateConfiguration};
 use crate::consumer::{ConsumerError, KeyedStateInputs};
@@ -143,7 +144,11 @@ where
     ) -> Result<Self, StateReaderError> {
         Ok(Self::cassandra_with_loader_config(
             cassandra,
-            LoaderConfiguration::for_consumer(consumer, None, keyed_state.subsystem.as_ref()),
+            LoaderConfiguration::for_consumer(
+                consumer,
+                MaxUncommitted::without_scheduler(consumer),
+                keyed_state.subsystem.as_ref(),
+            ),
             keyed_state.reader_cache_size(),
             consumer.stall_threshold,
         )

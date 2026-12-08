@@ -12,8 +12,8 @@ use super::{
     StateReaderClient, SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
 };
 use crate::batch::{DefinitionSet, register};
+use crate::consumer::NoResponses;
 use crate::consumer::middleware::LeafHandler;
-use crate::consumer::{ConsumerError, NoResponses};
 use crate::producer::ProducerConfiguration;
 use crate::state_reader::ConsumerReaderBackend;
 #[cfg(test)]
@@ -299,7 +299,7 @@ where
         };
 
         let prepared = async {
-            let layout = config.batch_layout().map_err(ConsumerError::from)?;
+            let layout = config.batch_layout()?;
             let shared = self.reader().await?.deps();
             Ok::<_, HighLevelClientError<_>>((shared, layout, register(definitions, layout)?))
         };

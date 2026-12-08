@@ -33,7 +33,8 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats, max_uncommitted) =
+            build_typed_state(&setup).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,
@@ -56,6 +57,7 @@ where
             managers: Arc::clone(&managers),
             owned: keyed_state.owned.clone(),
             scheduler: Some(&setup.common.scheduler),
+            max_uncommitted,
         };
         initialize_consumer::<_, _, _, C, _, _>(
             setup.consumer,

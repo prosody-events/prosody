@@ -5,6 +5,7 @@
 use crate::cassandra::CassandraStore;
 use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::decode::IgnoreRequests;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
@@ -101,6 +102,7 @@ where
             managers,
             owned: keyed_state.owned.clone(),
             scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(consumer_config),
         };
 
         match (consumer_config.mock, trigger_store_config) {

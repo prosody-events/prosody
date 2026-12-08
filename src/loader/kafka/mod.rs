@@ -46,6 +46,7 @@
 use super::{MessageLoader, PermitMode};
 use crate::consumer::decode::{DecodedRecord, RecordMeta, decode_record};
 use crate::consumer::message::ConsumerRecord;
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::{ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
 use crate::kafka::{LogContext, base_config};
@@ -273,7 +274,11 @@ where
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
         Self::new(
-            LoaderConfiguration::for_consumer(consumer_config, None, responder),
+            LoaderConfiguration::for_consumer(
+                consumer_config,
+                MaxUncommitted::without_scheduler(consumer_config),
+                responder,
+            ),
             heartbeats,
         )
     }

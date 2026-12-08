@@ -1,5 +1,6 @@
 use super::*;
 use crate::consumer::ConsumerError;
+use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
 
 #[test]
@@ -132,32 +133,53 @@ fn register_in_configured_state_binds() -> Result<()> {
     Ok(())
 }
 
-/// A configuration whose lane limit is zero fails `subscribe` with the
-/// startup error before it registers batches. The client stays configured.
+/// `subscribe` checks the range of the scheduler settings, then the startup
+/// rules, before it registers batches. A failed check keeps the client
+/// configured. A run length of 600 is out of range, and its derived
+/// `max_uncommitted` also breaks the startup rule, so the order decides the
+/// error.
 #[test]
-fn subscribe_refuses_a_zero_lane_limit_and_stays_configured() -> Result<()> {
+fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {
     let mut timeout = TimeoutConfiguration::builder();
     timeout.timeout(Some(Duration::ZERO));
-    let builders = ConsumerBuilders {
-        timeout,
-        ..ConsumerBuilders::new()?
-    };
-    let client = test_client_with::<NoOpHandler>("zero-lane-limit", None, builders)?;
-    TEST_RUNTIME.block_on(async {
-        let subscribed = client.subscribe(NoOpHandler).await;
-        if subscribed.is_ok() {
-            client.unsubscribe().await?;
-        }
-        ensure!(
-            matches!(
-                subscribed,
-                Err(HighLevelClientError::Consumer(ConsumerError::Startup(_)))
-            ),
-            "subscribe gave {subscribed:?}"
-        );
-        let _cart = client.register(value_state::<JsonCodec>("cart")).await?;
-        Ok(())
-    })
+    let mut scheduler = SchedulerConfiguration::builder();
+    scheduler.max_run_length(600_usize);
+    let cases = [
+        (
+            "zero-lane-limit",
+            ConsumerBuilders {
+                timeout,
+                ..ConsumerBuilders::new()?
+            },
+        ),
+        (
+            "run-length-range",
+            ConsumerBuilders {
+                scheduler,
+                ..ConsumerBuilders::new()?
+            },
+        ),
+    ];
+    for (group, builders) in cases {
+        let client = test_client_with::<NoOpHandler>(group, None, builders)?;
+        TEST_RUNTIME.block_on(async {
+            let subscribed = client.subscribe(NoOpHandler).await;
+            if subscribed.is_ok() {
+                client.unsubscribe().await?;
+            }
+            let matched = match &subscribed {
+                Err(HighLevelClientError::Consumer(ConsumerError::Startup(_))) => "zero-lane-limit",
+                Err(HighLevelClientError::Consumer(ConsumerError::Configuration(_))) => {
+                    "run-length-range"
+                }
+                _ => "",
+            };
+            ensure!(matched == group, "{group}: subscribe gave {subscribed:?}");
+            let _cart = client.register(value_state::<JsonCodec>("cart")).await?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// After `subscribe`, the registry is frozen: `register` returns

@@ -20,6 +20,7 @@ use crate::consumer::middleware::tests::test_support::SilentHandler;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
 use crate::consumer::partition::Singles;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerError, Managers, PeerInitError,
@@ -447,6 +448,7 @@ async fn start<R: ResultRequestReader + 'static>(
             managers,
             owned: keyed_state.owned.clone(),
             scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(config),
         },
         requests,
     ))
