@@ -59,8 +59,7 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 >;
 
 /// Validates the consumer and scheduler configurations, checks the startup
-/// rules, and builds one already-selected backend. Returns the resolved
-/// `max_uncommitted` of the check beside the state.
+/// rules, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
 ) -> Result<

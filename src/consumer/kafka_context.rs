@@ -66,8 +66,7 @@ pub(super) struct ContextHandles {
     pub(super) owned: OwnedPartitions,
     /// Telemetry the context and the partitions it creates publish through.
     pub(super) telemetry: TelemetrySender,
-    /// The resolved `max_uncommitted`. It sizes each timer semaphore and the
-    /// offset queue of each partition.
+    /// The resolved `max_uncommitted`.
     pub(super) max_uncommitted: usize,
 }
 

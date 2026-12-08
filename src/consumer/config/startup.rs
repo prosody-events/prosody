@@ -61,8 +61,7 @@ impl LaneLimit {
 /// `max_concurrency`, and twice `max_run_length`, at most
 /// [`MAX_UNCOMMITTED`]. A run and the backlog behind it share this limit,
 /// and each lane member keeps one permit. So twice the run length keeps half
-/// of the permits for other keys. A consumer without scheduler settings, as
-/// in direct mode, derives 64.
+/// of the permits for other keys.
 ///
 /// Every reader of the limit takes this value, never the configuration
 /// field. [`check`] returns it to the consumer that it starts.
@@ -103,9 +102,8 @@ impl MaxUncommitted {
 ///
 /// A consumer starts only with a lane limit above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
-/// Otherwise one run can hold every message permit. The check refuses a
-/// resolved value below that. Inside the range of the run length, only a
-/// set value can be below it.
+/// Otherwise one run can hold every message permit. Inside the range of the
+/// run length, only a set value can be below it.
 ///
 /// # Errors
 ///
@@ -133,10 +131,8 @@ pub(crate) fn check(
     }
 }
 
-/// Logs the start of a consumer: the release, the run length, the
-/// `max_uncommitted` and whether it is derived, and the timer segment layout.
-/// It also warns when the user set `max_uncommitted` below
-/// `max_concurrency`. The consumer start calls it once.
+/// Logs the start of a consumer, once. Warns when the user set
+/// `max_uncommitted` below `max_concurrency`.
 pub(crate) fn log_start(
     consumer: &ConsumerConfiguration,
     scheduler: Option<&SchedulerConfiguration>,

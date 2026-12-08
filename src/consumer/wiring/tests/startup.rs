@@ -91,10 +91,8 @@ impl Arbitrary for Startup {
 /// times fits in the timeout and in the stall threshold less the timeout.
 /// When the run length is above 1, the resolved `max_uncommitted` must be at
 /// least twice the run length. Each line names its variables, and each value
-/// follows its name. An unset `max_uncommitted` takes the largest of 64,
-/// twice the concurrency, and twice the run length, at most
-/// [`MAX_UNCOMMITTED`]. A passed check returns that value. Without scheduler
-/// settings it takes 64.
+/// follows its name. An unset `max_uncommitted` takes the derived value,
+/// which a passed check returns. Without scheduler settings it takes 64.
 #[quickcheck]
 fn prop_startup_check(input: Startup) -> Result<()> {
     let mut consumer = consumer_config("startup-check")?;
