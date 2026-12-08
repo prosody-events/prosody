@@ -11,9 +11,8 @@ pub(crate) struct Limit(pub(super) Option<NonZeroUsize>);
 
 /// The size of an object that joins a lane, which is below the limit of its
 /// definition. Only [`Limit::member`] makes it from an object, so a member at
-/// its limit never joins a lane. A free seat holds the default, zero, which is
-/// below every limit.
-#[derive(Clone, Copy, Debug, Default)]
+/// its limit never joins a lane.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct MemberSize(usize);
 
 impl Limit {

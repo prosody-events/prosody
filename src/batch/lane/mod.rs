@@ -74,9 +74,10 @@ struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.
     free: Vec<usize>,
-    /// The seats of the members that wait for the next flight, in join
-    /// order. While no flight runs, only the lane task takes a seat out.
-    gathering: Vec<usize>,
+    /// The seats of the members that wait for the next flight, with their
+    /// sizes, in join order. While no flight runs, only the lane task takes
+    /// a seat out.
+    gathering: Vec<(usize, MemberSize)>,
     /// The seats of the flight that runs, in join order. Empty while no
     /// flight runs.
     flight: Vec<usize>,
@@ -102,8 +103,6 @@ struct Seat<B> {
     /// Only the join of a free seat writes it, so it stays fixed until the
     /// seat frees.
     link: SpanContext,
-    /// The member's size from its join.
-    size: MemberSize,
     report: Report,
     answer: Reply,
 }
@@ -167,7 +166,7 @@ impl<B> Seating<B> {
     /// a merge, with its seat. `None` when the member left or took its object
     /// back.
     fn lend(&mut self, position: usize) -> Option<(usize, B)> {
-        let index = *self.gathering.get(position)?;
+        let &(index, _) = self.gathering.get(position)?;
         let seat = &mut self.seats[index];
         if seat.report.left() {
             return None;
@@ -182,7 +181,8 @@ impl<B: Batch> Seating<B> {
     /// object that the seat still held when no flush covered its work. A
     /// covered object drops.
     fn release(&mut self, index: usize, subscription: &Subscription) {
-        let held = self.gathering.contains(&index) || self.flight.contains(&index);
+        let gathered = self.gathering.iter().any(|&(seat, _)| seat == index);
+        let held = gathered || self.flight.contains(&index);
         let seat = &mut self.seats[index];
         if held || !seat.report.left() {
             return;
@@ -197,7 +197,7 @@ impl<B: Batch> Seating<B> {
     /// Gives `back` to each member of the gathering, and ends the
     /// gathering. Aborts the object of each member that left.
     fn answer(&mut self, wakes: &[Notify], back: Back, subscription: &Subscription) {
-        while let Some(index) = self.gathering.pop() {
+        while let Some((index, _)) = self.gathering.pop() {
             self.give_back(index, wakes, back, subscription);
         }
     }
@@ -223,7 +223,6 @@ impl<B> Seat<B> {
             object: None,
             joined,
             link: SpanContext::empty_context(),
-            size: MemberSize::default(),
             report: Report::default(),
             answer: Reply::WAITING,
         }

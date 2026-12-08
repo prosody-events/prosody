@@ -104,10 +104,9 @@ impl<B: Batch> Lane<B> {
             seats.seats[index] = Seat {
                 object: Some(object),
                 link,
-                size,
                 ..Seat::new(Instant::now())
             };
-            seats.gathering.push(index);
+            seats.gathering.push((index, size));
             index
         };
         self.task.notify_one();
@@ -160,7 +159,8 @@ impl<B: Batch> Seated<B> {
                 seats.seats[*seat].object.as_ref()?;
                 let flight = !seats.flight.is_empty();
                 let leave = cancelled || (flight && Instant::now() >= deadline);
-                let position = (seats.gathering.iter()).position(|index| leave && index == seat)?;
+                let position =
+                    (seats.gathering.iter()).position(|&(index, _)| leave && index == *seat)?;
                 // While a flight runs, the lane task holds no gathering, so
                 // the member takes its seat out. Otherwise the lane task takes
                 // it out, because a group of the gathering can hold its work.

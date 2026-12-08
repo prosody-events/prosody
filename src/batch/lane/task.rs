@@ -114,7 +114,7 @@ impl<B: Merge> Lane<B> {
         let seats = &mut *guard;
 
         let mut position = 0;
-        while let Some(&index) = seats.gathering.get(position) {
+        while let Some(&(index, _)) = seats.gathering.get(position) {
             let seat = &seats.seats[index];
             if seat.object.is_some() && !seat.report.left() {
                 position += 1;
@@ -134,15 +134,14 @@ impl<B: Merge> Lane<B> {
         loop {
             // Members join the gathering in time order, so the first one
             // joined earliest.
-            let Some(&first) = seats.gathering.first() else {
+            let Some(&(first, _)) = seats.gathering.first() else {
                 return Next::Wait(None);
             };
             let lingered = seats.seats[first].joined + self.linger;
             let deadline = seats.seats[first].joined + self.longest_wait();
 
             let mut full = limit.reached(gathering.sum());
-            while !full && let Some(&index) = seats.gathering.get(gathering.len()) {
-                let size = seats.seats[index].size;
+            while !full && let Some(&(index, size)) = seats.gathering.get(gathering.len()) {
                 if !limit.takes(gathering.sum(), size) {
                     // The member closes the gathering, and starts the next.
                     full = true;
@@ -170,15 +169,16 @@ impl<B: Merge> Lane<B> {
                 return Next::Wait(Some(lingered));
             }
             if let Gathering::Many { group, more, .. } = replace(gathering, Gathering::Empty) {
-                seats.flight.extend(seats.gathering.drain(..2 + more));
-                for &index in &seats.gathering {
+                let flight = seats.gathering.drain(..2 + more).map(|(index, _)| index);
+                seats.flight.extend(flight);
+                for &(index, _) in &seats.gathering {
                     self.wakes[index].notify_one();
                 }
                 return Next::Fly(group, deadline);
             }
             // A due `One` flushes alone, and the next member starts a new
             // gathering.
-            let index = seats.gathering.remove(0);
+            let (index, _) = seats.gathering.remove(0);
             seats.give_back(index, &self.wakes, Back::Returned, &self.subscription);
         }
     }
