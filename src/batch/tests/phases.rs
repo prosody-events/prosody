@@ -202,17 +202,18 @@ fn prop_foreign_batch_attempt_equivalence() {
 /// both aborts and reaches `post_flush`, and an object reaches `post_flush`
 /// only after its flush.
 ///
-/// In an attempt that ends, an object whose flush returned `Ok` never aborts.
-/// No `abort` or `post_flush` fails. Each attempt returns its row and empties
-/// its slots, so the next attempt on the single row starts at once.
+/// In an attempt that ends, an object whose flush returned `Ok` never aborts,
+/// and every other object that has `abort` aborts once. No `abort` or
+/// `post_flush` fails. Each attempt returns its row and empties its slots, so
+/// the next attempt on the single row starts at once.
 #[test]
 fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Typed> as fn(Attempts) -> TestResult);
 }
 
-/// [`prop_batch_lifecycle`] through the batch of a language client. Each
-/// object with `abort` whose flush did not land aborts once, also when the
-/// future of its attempt drops.
+/// [`prop_batch_lifecycle`] through the batch of a language client. An
+/// attempt whose future drops also aborts each object with `abort` whose
+/// flush did not land.
 #[test]
 fn prop_foreign_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Erased> as fn(Attempts) -> TestResult);
@@ -303,7 +304,10 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     ended.is_none() || !landed || count(Call::Abort) == 0,
                     "attempt {index}, object {id} aborted after its flush landed: {calls:?}"
                 );
-                let owes = S::DROP_ABORTS && S::has(id, Call::Abort) && made == 1 && !landed;
+                let owes = (ended.is_some() || S::DROP_ABORTS)
+                    && S::has(id, Call::Abort)
+                    && made == 1
+                    && !landed;
                 ensure!(
                     !owes || count(Call::Abort) == 1,
                     "attempt {index}, object {id} did not land and did not abort: {calls:?}"
