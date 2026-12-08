@@ -11,9 +11,7 @@ use crate::state::descriptor::StructuralIdentity;
 use crate::state::marker::RunList;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{
-    Checkpoint, Completed, MarkerIdentity, Promoted, StateLifecycle,
-};
+use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
 use crate::state::session::{
     AttemptEpoch, MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageVote,
 };
@@ -319,16 +317,16 @@ where
     /// Flushes the held work as a real session does, and stages nothing.
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = MutatePermit::witness(self.gate.read().await);
-        self.holds().flush(&permit).await?;
+        drop(self.holds().flush(&permit).await?);
         Ok(Checkpoint {
             _permit: permit,
-            completed: Completed::Nothing,
+            completed: None,
         })
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
         // Stateless: every attempt is clean, so settle records and commits.
-        Some(StageResult::Clean(Promoted(())))
+        Some(StageResult::Clean(Clean(())))
     }
 
     fn record_marker(
@@ -339,7 +337,11 @@ where
         ready(Ok(()))
     }
 
-    fn discard_dirty(&self) {}
+    fn discard_dirty(&self, _permit: &OpPermit<'_>) {}
+
+    fn try_gate(&self) -> Option<OpPermit<'_>> {
+        self.gate.try_read()
+    }
 
     fn terminate(&self) {}
 

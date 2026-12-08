@@ -29,6 +29,7 @@ use crate::consumer::startup::LaneLimit;
 use futures::future::join_all;
 use opentelemetry::trace::SpanContext;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -74,10 +75,16 @@ struct Seating<B> {
     seats: Box<[Seat<B>]>,
     /// The free seats.
     free: Vec<usize>,
-    /// The seats of the members that wait for the next flight, with their
-    /// sizes, in join order. While no flight runs, only the lane task takes
-    /// a seat out.
-    gathering: Vec<(usize, MemberSize)>,
+    /// The seats of the members that wait for the next flight and that no
+    /// group holds, with their sizes, in join order. While no flight runs,
+    /// only the lane task takes a seat out.
+    queue: VecDeque<(usize, MemberSize)>,
+    /// The seats of the members of the group that the lane task makes or
+    /// holds, with their sizes, in join order. Each joined before every
+    /// queued member. It is empty while the lane task neither makes nor
+    /// holds a group, except after a failed merge: the next step of the lane
+    /// task then ends the boarding.
+    boarded: Vec<(usize, MemberSize)>,
     /// The seats of the flight that runs, in join order. Empty while no
     /// flight runs.
     flight: Vec<usize>,
@@ -90,9 +97,9 @@ struct Seating<B> {
 /// The object stays in the seat from the join until an answer gives it
 /// back, or until the member takes it back. The lane takes the object
 /// when its member left, and for the length of a merge, while the member
-/// waits. The lane holds a seat while the seat is in the gathering or the
-/// flight. A seat frees only through [`Seating::release`], which decides how
-/// the object ends.
+/// waits. The lane holds a seat while the seat is in the queue, the boarded
+/// list, or the flight. A seat frees only through [`Seating::release`],
+/// which decides how the object ends.
 ///
 /// The `lane` module is the trust boundary of a seat: its child modules use
 /// the fields under the one mutex.
@@ -111,7 +118,7 @@ struct Seat<B> {
 ///
 /// An answer moves from `Waiting` to `Prepared`, `Flushed`, or `Back`.
 /// `Prepared` moves to `Commit` or `Back`, and `Commit` moves to `Flushed`
-/// or `Back`.
+/// or `Back`. Only [`Reply`] makes these moves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Waiting,
@@ -162,27 +169,34 @@ impl<B> Seating<B> {
         seat.object.take().map(|object| (object, out))
     }
 
-    /// Takes out the object of the member at `position` of the gathering for
-    /// a merge, with its seat. `None` when the member left or took its object
+    /// Takes out the object of the boarded member at `position` for a
+    /// merge, with its seat. `None` when the member left or took its object
     /// back.
     fn lend(&mut self, position: usize) -> Option<(usize, B)> {
-        let &(index, _) = self.gathering.get(position)?;
+        let &(index, _) = self.boarded.get(position)?;
         let seat = &mut self.seats[index];
         if seat.report.left() {
             return None;
         }
         Some((index, seat.object.take()?))
     }
+
+    /// Ends the boarding: puts the boarded members back at the front of the
+    /// queue, in join order.
+    fn unboard(&mut self) {
+        while let Some(entry) = self.boarded.pop() {
+            self.queue.push_front(entry);
+        }
+    }
 }
 
 impl<B: Batch> Seating<B> {
     /// Frees seat `index` once its member left and the lane holds the seat in
-    /// no gathering and no flight, and gives its place back. Aborts the
-    /// object that the seat still held when no flush covered its work. A
-    /// covered object drops.
+    /// no list, and gives its place back. Aborts the object that the seat
+    /// still held when no flush covered its work. A covered object drops.
     fn release(&mut self, index: usize, subscription: &Subscription) {
-        let gathered = self.gathering.iter().any(|&(seat, _)| seat == index);
-        let held = gathered || self.flight.contains(&index);
+        let mut waiting = self.queue.iter().chain(&self.boarded);
+        let held = waiting.any(|&(seat, _)| seat == index) || self.flight.contains(&index);
         let seat = &mut self.seats[index];
         if held || !seat.report.left() {
             return;
@@ -194,30 +208,41 @@ impl<B: Batch> Seating<B> {
         subscription.unplace();
     }
 
-    /// Gives `back` to each member of the gathering, and ends the
-    /// gathering. Aborts the object of each member that left.
-    fn answer(&mut self, wakes: &[Notify], back: Back, subscription: &Subscription) {
-        while let Some((index, _)) = self.gathering.pop() {
-            self.give_back(index, wakes, back, subscription);
+    /// Ends the queue with `end` on the answer of each member. Aborts the
+    /// object of each member that left.
+    fn answer(
+        &mut self,
+        wakes: &[Notify],
+        end: fn(&mut Reply) -> bool,
+        subscription: &Subscription,
+    ) {
+        while let Some((index, _)) = self.queue.pop_back() {
+            self.give_back(index, wakes, end, subscription);
         }
     }
 
-    /// Gives `back` to the member of seat `index`, which no gathering and no
-    /// flight holds, and wakes it.
+    /// Ends the answer of the member of seat `index`, which no list holds,
+    /// with `end`, and wakes the member when the answer changed.
     fn give_back(
         &mut self,
         index: usize,
         wakes: &[Notify],
-        back: Back,
+        end: fn(&mut Reply) -> bool,
         subscription: &Subscription,
     ) {
-        self.seats[index].answer.back(back);
-        wakes[index].notify_one();
+        if end(&mut self.seats[index].answer) {
+            wakes[index].notify_one();
+        }
         self.release(index, subscription);
     }
 }
 
 impl<B> Seat<B> {
+    /// Whether the member left or took its object back.
+    fn gone(&self) -> bool {
+        self.object.is_none() || self.report.left()
+    }
+
     fn new(joined: Instant) -> Self {
         Self {
             object: None,
@@ -260,7 +285,8 @@ impl Lanes {
             seats: Mutex::new(Seating {
                 seats: (0..places).map(|_| Seat::new(now)).collect(),
                 free: (0..places).collect(),
-                gathering: Vec::with_capacity(places),
+                queue: VecDeque::with_capacity(places),
+                boarded: Vec::with_capacity(places),
                 flight: Vec::with_capacity(places),
                 closed: false,
             }),

@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::iter::{Once, once};
+use std::num::NonZeroUsize;
 use std::vec::IntoIter;
 
 use futures::future::OptionFuture;
@@ -19,19 +20,12 @@ use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{
-    MarkerIdentity, MessageMarker, Promoted, Restored, StateLifecycle,
+    MarkerIdentity, MessageMarker, Persisted, Restored, StateLifecycle,
 };
 
-/// The order in which the dedup ids of completed messages are recorded.
-#[derive(Clone, Copy)]
-pub(crate) enum Order {
-    /// All at once. Admission completes an interrupted record from the
-    /// Committed row that the promote wrote.
-    Concurrent,
-    /// In offset order. An interrupted record then leaves a prefix, so an
-    /// older message never runs again after a newer one was filtered.
-    Offset,
-}
+/// Shows that every record of one call of [`record_all`] landed. Only
+/// `record_all` makes it.
+pub(crate) struct Landed(());
 
 /// Shows that the sources can commit. Each dedup record that a success
 /// requires landed, or the result requires none, because the stage restored
@@ -55,12 +49,12 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     fn result(&self) -> Result<&O, &E>;
 
     /// Records the session's dedup id and the dedup id of each later source,
-    /// in `order`. Returns `None` when shutdown stops a record.
+    /// in the order that `persisted` gives. Returns `None` when shutdown
+    /// stops a record.
     fn record<L: StateLifecycle + MarkerIdentity>(
         &self,
         lifecycle: &L,
-        promoted: Promoted,
-        order: Order,
+        persisted: Persisted,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send;
@@ -114,8 +108,7 @@ where
     fn record<L: StateLifecycle + MarkerIdentity>(
         &self,
         lifecycle: &L,
-        _: Promoted,
-        _: Order,
+        _: Persisted,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send {
@@ -169,16 +162,17 @@ where
     fn record<L: StateLifecycle + MarkerIdentity>(
         &self,
         lifecycle: &L,
-        _: Promoted,
-        order: Order,
+        persisted: Persisted,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send {
         let later = self.later.ids().map(MessageMarker::new);
         let markers = lifecycle.message_marker().into_iter().chain(later);
-        let count = self.later.len() + 1;
-        let recorded = record_all(lifecycle, markers, count, order, alert, shutdown);
-        async move { recorded.await.then_some(Recorded(())) }
+        let count = NonZeroUsize::MIN.saturating_add(self.later.len());
+        async move {
+            let landed = record_all(lifecycle, markers, count, &persisted, alert, shutdown);
+            landed.await.map(|_| Recorded(()))
+        }
     }
 
     /// A run of one call does not split. Its source commits with no record,
@@ -202,27 +196,30 @@ where
     }
 }
 
-/// Records the dedup ids `markers`, in `order`, each until it lands. `count`
-/// bounds the records that run at once. Returns `false` when shutdown stops a
-/// record.
+/// Records the dedup ids `markers`, each until it lands. After a promote,
+/// the records run at once, at most `count` together, and admission
+/// completes an interrupted record from the Committed row. After a clean
+/// stage, they run in offset order. An interrupted record then leaves a
+/// prefix, so an older message never runs again after a newer one was
+/// filtered. Returns `None` when shutdown stops a record.
 pub(super) async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
-    count: usize,
-    order: Order,
+    count: NonZeroUsize,
+    persisted: &Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
-) -> bool {
+) -> Option<Landed> {
     let markers = stream::iter(markers);
     let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
-    match order {
-        // `buffer_unordered(0)` never polls the stream, and never ends.
-        Order::Concurrent => {
-            let concurrent = markers.map(write).buffer_unordered(count.max(1));
+    let landed = match persisted {
+        Persisted::Promoted(_) => {
+            let concurrent = markers.map(write).buffer_unordered(count.get());
             concurrent.all(ready).await
         }
-        Order::Offset => markers.then(write).all(ready).await,
-    }
+        Persisted::Clean(_) => markers.then(write).all(ready).await,
+    };
+    landed.then_some(Landed(()))
 }
 
 /// Binds the sealed session lifecycle of `context` for the settlement

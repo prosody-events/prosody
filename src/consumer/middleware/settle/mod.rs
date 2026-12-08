@@ -33,14 +33,14 @@ use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{
-    Completed, MarkerIdentity, MessageMarker, StateLifecycle, restore,
+    MarkerIdentity, MessageMarker, Persisted, StateLifecycle, restore,
 };
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote, run_to_end};
 
 mod sources;
 
-pub(crate) use sources::{Many, One};
-use sources::{Order, Recorded, Sources, record_all, settle_lifecycle};
+pub(crate) use sources::{Landed, Many, One};
+use sources::{Recorded, Sources, record_all, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -148,9 +148,9 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 }
 
 /// Checkpoints the whole attempt of `context`, then records the dedup ids of
-/// the earlier messages of a run that it completed, in the order that
-/// [`Completed`] gives. It skips the ids that an earlier checkpoint of the
-/// run recorded.
+/// the earlier messages of a run that it completed, in the order that its
+/// [`Persisted`] proof gives. It skips the ids that an earlier checkpoint of
+/// the run recorded.
 ///
 /// # Errors
 ///
@@ -162,26 +162,18 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     let (steps, context) = (session.clone(), context.clone());
     run_to_end(&session, async move {
         let checkpoint = steps.checkpoint().await?;
-        let (returned, order) = match &checkpoint.completed {
-            Completed::Nothing => return Ok(()),
-            Completed::Clean(returned) => (returned, Order::Offset),
-            Completed::Promoted(_, returned) => (returned, Order::Concurrent),
+        let Some((persisted, returned)) = &checkpoint.completed else {
+            return Ok(());
         };
-        let (markers, count) = returned.unrecorded();
-        let shutdown = || context.is_shutdown();
-        if !record_all(
-            &steps,
-            markers,
-            count,
-            order,
-            &RetryAlert::default(),
-            shutdown,
-        )
-        .await
-        {
-            return Err(StateAccessError::Terminated);
-        }
-        steps.holds().run_gate().recorded(returned);
+        let Some((markers, count)) = returned.unrecorded() else {
+            return Ok(());
+        };
+        let alert = RetryAlert::default();
+        let landed = record_all(&steps, markers, count, persisted, &alert, || {
+            context.is_shutdown()
+        });
+        let landed = landed.await.ok_or(StateAccessError::Terminated)?;
+        steps.holds().run_gate().recorded(returned, landed);
         Ok(())
     })
     .await
@@ -258,7 +250,7 @@ where
             match staged.promote(&alert, shutdown).await {
                 Some(proof) => {
                     sources
-                        .record(&lifecycle, proof, Order::Concurrent, &alert, shutdown)
+                        .record(&lifecycle, Persisted::Promoted(proof), &alert, shutdown)
                         .await
                 }
                 None => None,
@@ -266,7 +258,7 @@ where
         }
         (Settlement::Final, None, Some(StageResult::Clean(proof))) => {
             sources
-                .record(&lifecycle, proof, Order::Offset, &alert, shutdown)
+                .record(&lifecycle, Persisted::Clean(proof), &alert, shutdown)
                 .await
         }
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
@@ -282,7 +274,7 @@ where
                 None => None,
                 Some(restored) => match sources.into_split() {
                     Ok((split, results)) => {
-                        lifecycle.discard_dirty();
+                        lifecycle.discard_dirty(&permit);
                         drop(permit);
                         fire_apply_hooks(handler, &context, false, results).await;
                         return Settled::Split(split);
@@ -317,7 +309,7 @@ where
         return Settled::Abandoned;
     };
     let results = sources.commit(recorded).await;
-    lifecycle.discard_dirty();
+    lifecycle.discard_dirty(&permit);
     drop(permit);
     fire_apply_hooks(handler, &context, true, results).await;
     Settled::Committed
@@ -349,7 +341,7 @@ where
             abandon_closed(handler, context, aborted, &lifecycle, permit).await;
             return Settled::Abandoned;
         }
-        lifecycle.discard_dirty();
+        lifecycle.discard_dirty(&permit);
     }
     fire_apply_hooks(handler, &context, false, results).await;
     Settled::Split((cause, guards))
@@ -398,7 +390,7 @@ async fn abandon_closed<'a, T, C, R>(
         stage.abandon().await;
     }
     let results = aborted.await;
-    lifecycle.discard_dirty();
+    lifecycle.discard_dirty(&permit);
     drop(permit);
     fire_apply_hooks(handler, &context, false, results).await;
 }

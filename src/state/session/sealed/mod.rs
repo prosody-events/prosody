@@ -1,15 +1,16 @@
+use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
 use crate::batch::{Holds, Returned};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
-use crate::state::StateKey;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, RunList};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
+use crate::state::{StateBackend, StateKey};
 use crate::state::{StateName, StateType};
 use std::future::Future;
 use std::sync::Arc;
@@ -50,11 +51,24 @@ pub struct StagedCollection {
     pub(super) stage: FrozenStage,
 }
 
-/// Shows that the keyed state of an attempt is durable. A promote that
-/// finishes returns one, and a clean stage result carries one. Only keyed
-/// state makes this value. Settle makes the required dedup record of a
-/// success only with it.
+/// Shows that a promote finished, so a Committed row names the messages of
+/// the attempt. Only keyed state makes this value.
 pub struct Promoted(pub(in crate::state) ());
+
+/// Shows that an attempt buffered no change that needs a promote, so no
+/// Committed row names its messages. Only keyed state makes this value.
+pub struct Clean(pub(in crate::state) ());
+
+/// Shows that the keyed state of an attempt is durable. Settle makes the
+/// required dedup record of a success only with it. The proof sets the
+/// order of the records: after a promote they run at once, and after a
+/// clean stage they run in offset order.
+pub enum Persisted {
+    /// A promote finished.
+    Promoted(Promoted),
+    /// No promote was necessary.
+    Clean(Clean),
+}
 
 /// A whole checkpoint that ended. It holds the session gate until it drops,
 /// so the records of the messages that it completed end before any later
@@ -63,22 +77,10 @@ pub struct Promoted(pub(in crate::state) ());
 pub struct Checkpoint<'a> {
     /// The session gate, which the checkpoint holds until it drops.
     pub(in crate::state) _permit: MutatePermit<'a>,
-    /// The earlier messages of a run that the checkpoint completed.
-    pub(crate) completed: Completed,
-}
-
-/// The earlier messages of a run that a whole checkpoint at message k
-/// completed: messages 1 to k − 1.
-pub enum Completed {
-    /// No message: the checkpoint ran outside a run, or in a run's first call.
-    Nothing,
-    /// No Committed row names the messages, so their records land in offset
-    /// order.
-    Clean(Returned),
-    /// The Committed row of the checkpoint's promote names the messages, so
-    /// their records land at once, and admission completes an interrupted
-    /// record.
-    Promoted(Promoted, Returned),
+    /// The earlier messages of a run that the checkpoint completed, messages
+    /// 1 to k − 1, with the proof that their state is durable. `None`
+    /// outside a run and in its first call.
+    pub(crate) completed: Option<(Persisted, Returned)>,
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
@@ -101,7 +103,7 @@ pub struct Restored(());
 pub enum StageResult<S: CellStore, K: AdmissionChecks> {
     /// The attempt buffered no `ReadCommitted` change, so its state is
     /// durable with no promote.
-    Clean(Promoted),
+    Clean(Clean),
     /// The stage wrote provisional cells and a Staged row for each collection.
     Staged(Staged<S, K>),
     /// The store rejected the stage. The touched collections need a restore
@@ -137,14 +139,16 @@ pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(super) key: Key,
 }
 
-/// The touched collections of a stage that the store rejected. Only the seal
-/// constructs this value.
+/// The touched collections of a stage that the store rejected, with the
+/// store's error. Its fields are private, so only [`Self::restore`] gives the
+/// error, and only after a restore that finished.
 #[must_use]
 pub struct Rejection<S: CellStore> {
-    pub(super) store: S,
-    pub(super) registry: Arc<CollectionDefRegistry>,
-    pub(super) key: StateKey,
-    pub(super) touched: Arc<[(StateType, StateName)]>,
+    store: S,
+    registry: Arc<CollectionDefRegistry>,
+    key: StateKey,
+    touched: Arc<[(StateType, StateName)]>,
+    error: StateAccessError,
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
@@ -164,6 +168,37 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
         if let Self::Staged(staged) = self {
             unmark(&staged.checks, &staged.key).await;
         }
+    }
+}
+
+impl<S: CellStore> Rejection<S> {
+    /// The store's rejection `error` of a stage of `session` that touched
+    /// the collections `touched`.
+    pub(super) fn new<B: StateBackend<Cell = S>, L>(
+        session: &SessionInner<B, L>,
+        touched: Arc<[(StateType, StateName)]>,
+        error: StateAccessError,
+    ) -> Self {
+        Self {
+            store: session.overlay.lower().clone(),
+            registry: Arc::clone(&session.registry),
+            key: session.state_key.clone(),
+            touched,
+            error,
+        }
+    }
+
+    /// Restores the touched collections. Returns the store's rejection when
+    /// the restore finished, and `None` when shutdown stopped it. Admission
+    /// then resolves the residue.
+    pub(crate) async fn restore(
+        self,
+        alert: &RetryAlert,
+        shutdown: &(impl Fn() -> bool + Sync),
+    ) -> Option<StateAccessError> {
+        let (store, registry, key) = (&self.store, &self.registry, &self.key);
+        let restored = abort_stages(store, registry, key, &self.touched, alert, shutdown).await;
+        restored.then_some(self.error)
     }
 }
 
@@ -207,15 +242,7 @@ pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
             complete
         }
         Some(StageResult::Rejected(rejection)) => {
-            abort_stages(
-                &rejection.store,
-                &rejection.registry,
-                &rejection.key,
-                &rejection.touched,
-                alert,
-                &shutdown,
-            )
-            .await
+            rejection.restore(alert, &shutdown).await.is_some()
         }
         Some(StageResult::Abandoned) => false,
     };
@@ -272,7 +299,8 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
     /// held work and the batch objects through both phases, then stages and
     /// promotes every collection that the attempt changed, under a new stage
-    /// id. It returns the messages that it completed, per [`Completed`].
+    /// id. It returns the messages that it completed, per
+    /// [`Checkpoint::completed`].
     ///
     /// # Errors
     ///
@@ -295,14 +323,20 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         proof: MarkerWrite,
     ) -> impl Future<Output = Result<(), StateAccessError>> + Send + use<'_, Self>;
 
-    /// Discards this event's dirty cells. The dirty store lives as long as
-    /// the partition, so each event must clear its own cells. [`Self::reset`]
-    /// calls it before the epoch bump, and the `Drop` of
-    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it on
-    /// every exit. A successful [`Self::seal`] drained the buffer already.
-    /// Promote and restore never read the dirty buffer. The reload marker
-    /// stays.
-    fn discard_dirty(&self);
+    /// Discards this event's dirty cells. The permit proves that the caller
+    /// holds the session gate, so no operation reads the buffer while it
+    /// changes. The dirty store lives as long as the partition, so each event
+    /// must clear its own cells. [`Self::reset`] calls it before the epoch
+    /// bump, and the `Drop` of
+    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it
+    /// when the gate is free. A successful [`Self::seal`] drained the buffer
+    /// already. Promote and restore never read the dirty buffer. The reload
+    /// marker stays.
+    fn discard_dirty(&self, permit: &OpPermit<'_>);
+
+    /// The session gate, when no operation holds it. A sync `Drop` uses it,
+    /// because it cannot wait.
+    fn try_gate(&self) -> Option<OpPermit<'_>>;
 
     /// Marks this session terminated. It is sync and idempotent. The `Drop`
     /// of [`EventStateScope`](crate::state::manager::EventStateScope) calls it

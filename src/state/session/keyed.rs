@@ -1,6 +1,6 @@
 //! The per-event keyed-state session and its operations.
 
-use super::checkpoint::{checkpoint, run_to_end};
+use super::checkpoint::{Extent, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{AttemptEpoch, SessionInner, SessionParts};
 use crate::batch::{HoldGate, Latch};
@@ -8,7 +8,7 @@ use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::dirty::{Layer, TouchedCollectionNames};
+use crate::state::dirty::Layer;
 use crate::state::identity::CollectionId;
 use crate::state::overlay::Overlay;
 use crate::state::registry::CollectionDef;
@@ -387,8 +387,7 @@ where
     /// The steps run on their own task, which takes the session gate. So the
     /// caller must not hold a permit. The attempt's batch work flushes first,
     /// so a commit never makes keyed state durable ahead of the work that the
-    /// handler batched. No type ties the flush to the stage, so keep both in
-    /// this one task.
+    /// handler batched. The flush gives the proof that the stage takes.
     ///
     /// # Errors
     ///
@@ -410,12 +409,11 @@ where
         run_to_end(self, async move {
             let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
-            inner.hold.holds(session.pinned).flush(&permit).await?;
+            let emptied = inner.hold.holds(session.pinned).flush(&permit).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }
-            let names = TouchedCollectionNames::from_iter([(id.state_type(), id.name().clone())]);
-            checkpoint(inner, &permit, names, None).await?;
+            checkpoint(inner, emptied, Extent::Collection(id)).await?;
             Ok(StoreOutcome::Applied)
         })
         .await

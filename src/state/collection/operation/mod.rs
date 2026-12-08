@@ -168,9 +168,8 @@ impl<'a, S: WritableStateSession, L> WriteOperation<'a, S, L> {
     /// The held write admission excludes the settle boundary's close and the
     /// attempt boundary's reset between the fence and the replay. No partially
     /// replayed invocation is observable. The fence samples termination once.
-    /// Teardown is not gated, and
-    /// [`EventStateScope`](crate::state::manager::EventStateScope) owns that
-    /// residual.
+    /// The scope of an ended event discards only when the gate is free, so no
+    /// discard comes between the fence and the replay.
     ///
     /// # Errors
     ///

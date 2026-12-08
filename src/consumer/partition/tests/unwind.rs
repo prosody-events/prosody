@@ -133,13 +133,14 @@ where
 /// termination check and errors `Terminated`, not `SessionClosed`. Closing
 /// the gate under the panic is the catch's uniquely-pinned contribution
 /// here. The read-`Terminated` and empty-overlay postconditions are *also*
-/// produced by [`EventStateScope`]'s `Drop` re-running `terminate` +
-/// `discard_dirty` (ungated) as the still-live scope unwinds, so deleting
-/// those from the catch alone is masked — Drop's `terminate` is pinned by
+/// produced by the `Drop` of [`EventStateScope`], which runs `terminate`
+/// and, when the gate is free, `discard_dirty` as the still-live scope
+/// unwinds. So deleting those from the catch alone is masked — Drop's
+/// `terminate` is pinned by
 /// [`dropped_dispatch_future_terminates_the_session`]. The catch's
 /// gate-held discard uniquely defeats residue from a mutator admitted
 /// *before* closure (the Arm D no-residue guarantee below), which the
-/// ungated Drop cannot.
+/// `Drop` cannot, because it never waits for the gate.
 #[tokio::test]
 #[expect(
     clippy::panic,
@@ -212,9 +213,9 @@ async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
 
 /// Arm E — the dispatch future is DROPPED mid-flight (task cancellation),
 /// which no catch ever sees. The scope's `Drop` flips termination
-/// synchronously, so a handle leaked past it errors `Terminated`. (No
-/// no-residue claim: the ungated drop cannot revoke an already-admitted
-/// parked mutator — the documented drop-path residual.) Falsify: remove
+/// synchronously, so a handle leaked past it errors `Terminated`. The drop
+/// makes no claim about residue: it skips the discard while a parked
+/// mutator holds the gate. Falsify: remove
 /// `terminate()` from `EventStateScope::Drop` → the leaked read returns
 /// `Ok`.
 #[tokio::test]
@@ -353,9 +354,10 @@ impl EventHandler for PanicLeakHandler {
 /// Falsify: in `process_event`'s message arm, replace
 /// `guarded_dispatch(&scope, …).await` with `….await` (keeping the trailing
 /// `cloned_context.invalidate();`). With no catch, only
-/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate +
-/// discard, gate left OPEN), so the leaked `commit()` falls through to the
-/// termination check and errors `Terminated`, not `SessionClosed`. This is
+/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate, and a
+/// discard when the gate is free; the gate stays open), so the leaked
+/// `commit()` falls through to the termination check and errors
+/// `Terminated`, not `SessionClosed`. This is
 /// the half of the abnormal-exit fencing the direct-`guarded_dispatch` unit
 /// arms above cannot reach; the stale-pin-through-`RetryHandler` half lives
 /// in `retry::tests`.

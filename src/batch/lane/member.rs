@@ -86,7 +86,7 @@ impl<B: Batch> Lane<B> {
         self.linger + self.limit.get()
     }
 
-    /// Seats `object` with its `size` in the gathering. Gives the object back
+    /// Seats `object` with its `size` in the queue. Gives the object back
     /// when the lane closed, or when the subscription has no free member
     /// place.
     pub(crate) fn join(self: &Arc<Self>, object: B, size: MemberSize) -> Result<Seated<B>, B> {
@@ -106,7 +106,7 @@ impl<B: Batch> Lane<B> {
                 link,
                 ..Seat::new(Instant::now())
             };
-            seats.gathering.push((index, size));
+            seats.queue.push_back((index, size));
             index
         };
         self.task.notify_one();
@@ -121,9 +121,9 @@ impl<B: Batch> Seated<B> {
     /// Waits for the lane's vote. Gives a [`Voter`] when the group prepared,
     /// and the object otherwise.
     ///
-    /// The member takes its object back from the gathering and runs alone
-    /// when `signal` fires, or when its linger ends while a flight runs.
-    /// Once a flight holds the object, the member waits for the flight.
+    /// The member takes its object back and runs alone when `signal` fires,
+    /// or when its linger ends while a flight runs. Once a flight holds the
+    /// object, the member waits for the flight.
     pub(crate) async fn vote(self, signal: Signal<'_>) -> Result<Voter<B>, (B, Out)> {
         let Token { lane, seat } = &self.0;
         let joined = lane.seats.lock().seats[*seat].joined;
@@ -145,8 +145,8 @@ impl<B: Batch> Seated<B> {
     }
 
     /// Gives `Ok` when the group prepared. Takes the object with the lane's
-    /// answer, or takes it back from the gathering. `None` while the member
-    /// must wait.
+    /// answer, or takes it back before a flight holds it. `None` while the
+    /// member must wait.
     fn take(&self, cancelled: bool, deadline: Instant) -> Option<Result<(), (B, Out)>> {
         let Token { lane, seat } = &self.0;
         let mut guard = lane.seats.lock();
@@ -159,13 +159,14 @@ impl<B: Batch> Seated<B> {
                 seats.seats[*seat].object.as_ref()?;
                 let flight = !seats.flight.is_empty();
                 let leave = cancelled || (flight && Instant::now() >= deadline);
-                let position =
-                    (seats.gathering.iter()).position(|&(index, _)| leave && index == *seat)?;
-                // While a flight runs, the lane task holds no gathering, so
-                // the member takes its seat out. Otherwise the lane task takes
-                // it out, because a group of the gathering can hold its work.
+                if !leave || seats.flight.contains(seat) {
+                    return None;
+                }
+                // While a flight runs, the lane task boards no member, so the
+                // member takes its seat out of the queue. Otherwise a group
+                // can hold its work, and only the lane task ends a boarding.
                 if flight {
-                    seats.gathering.remove(position);
+                    seats.queue.retain(|&(index, _)| index != *seat);
                 }
                 let object = seats.seats[*seat].object.take();
                 object.map(|object| Err((object, Out::Returned)))

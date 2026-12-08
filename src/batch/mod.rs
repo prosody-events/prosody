@@ -92,7 +92,7 @@ pub use foreign::{
     Foreign, ForeignDefinition, ForeignError, ForeignFactory, ForeignGuard, ForeignHandle, Methods,
 };
 pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
-pub(crate) use hold::{HoldGate, Holds, Returned, RunGate, phase_start, with_gate};
+pub(crate) use hold::{Emptied, HoldGate, Holds, Returned, RunGate, phase_start, with_gate};
 pub(crate) use lane::Lanes;
 use limit::{Limit, MemberSize};
 pub use set::DefinitionSet;

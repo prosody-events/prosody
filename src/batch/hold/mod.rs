@@ -14,6 +14,7 @@ use crate::state::session::{AttemptEpoch, LifecycleAccess, OpPermit};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
+use std::marker::PhantomData;
 use std::mem::take;
 use std::pin::pin;
 use std::sync::Arc;
@@ -80,25 +81,48 @@ pub struct Holds<'a> {
     pinned: AttemptEpoch,
 }
 
+/// Shows that the held work of the running call flushed under a session-gate
+/// hold. It borrows the permit, so the gate stays held until the checkpoint
+/// that takes it ends. Only [`Holds::flush`] makes it.
+#[must_use]
+pub(crate) struct Emptied<'p> {
+    /// The messages of the run whose calls returned, which the flush reads in
+    /// the lock section that ends it. So they never include the running
+    /// call. `None` outside a run, in its first call, and for a gate that no
+    /// attempt armed.
+    pub(crate) returned: Option<Returned>,
+    permit: PhantomData<&'p ()>,
+}
+
 /// The ticket of the latest checkpoint that asked for a serve. Only the gate
 /// mints one, from the count of asked tickets, and a serve answers it by value.
 /// So a serve answers only the ticket that it took, and only once.
 pub(super) struct Ticket(u32);
 
-/// The open attempt: its row, the definitions that it used, and its tickets.
-/// Only an attempt of a subscription with definitions has a row.
+/// The open attempt: its row, the definitions that it used, and the tickets
+/// of its running call. Only an attempt of a subscription with definitions
+/// has a row.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
+    /// The epoch of the run's latest call. `close` and `phase_start` read it
+    /// after the call returns.
     epoch: AttemptEpoch,
-    /// Whether the run's call at `epoch` returned. A use after it fails
-    /// `Terminated`, as after the next call starts.
-    returned: bool,
     pub(super) used: u8,
+    /// The error of the first serve that failed. It never changes.
+    failed: Option<ApplyError>,
+    /// The tickets of the call that runs. `None` from the return of a call to
+    /// the start of the next call of the run, so a use in that time fails
+    /// `Terminated`, and the end of a call drops its tickets.
+    tickets: Option<Tickets>,
+}
+
+/// The tickets of one call.
+#[derive(Default)]
+struct Tickets {
     /// The last ticket that a checkpoint took.
     asked: u32,
-    /// The last ticket that a serve answered, or the error of the first serve
-    /// that failed. It only grows, and an error never changes.
-    done: Result<u32, ApplyError>,
+    /// The last ticket that a serve answered. It only grows.
+    done: u32,
 }
 
 #[derive(Default)]
@@ -172,9 +196,11 @@ impl HoldGate {
                 let mut guard = self.state.lock();
                 let state = &mut *guard;
                 if let Hold::Open(armed) = &state.hold
-                    && armed.done.is_ok_and(|done| done < armed.asked)
+                    && armed.failed.is_none()
+                    && let Some(tickets) = &armed.tickets
+                    && tickets.done < tickets.asked
                 {
-                    let ticket = Ticket(armed.asked);
+                    let ticket = Ticket(tickets.asked);
                     return (armed.lock(tables), state.effects.take_owed(), ticket);
                 }
             }
@@ -187,9 +213,10 @@ impl HoldGate {
     /// before it closes the gate, so the attempt is still open.
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<ApplyError>) {
         if let Hold::Open(armed) = &mut self.state.lock().hold {
-            armed.done = armed
-                .done
-                .and_then(|done| failed.map_or(Ok(done.max(ticket)), Err));
+            armed.failed = armed.failed.or(failed);
+            if let Some(tickets) = &mut armed.tickets {
+                tickets.done = tickets.done.max(ticket);
+            }
         }
         self.served.notify_waiters();
     }
@@ -199,17 +226,7 @@ impl Armed {
     /// Whether a use from a context pinned at `pinned` is a use of this
     /// attempt's running call.
     fn runs(&self, pinned: AttemptEpoch) -> bool {
-        self.epoch == pinned && !self.returned
-    }
-
-    /// Ends the run's current call. No serve answers a ticket of the call
-    /// after it returns, so the attempt forgets the tickets that no serve
-    /// answered.
-    fn end_call(&mut self) {
-        self.returned = true;
-        if let Ok(done) = self.done {
-            self.asked = done;
-        }
+        self.epoch == pinned && self.tickets.is_some()
     }
 
     /// Locks the used slots of the attempt's row in `tables`. An attempt
@@ -241,7 +258,7 @@ impl<'a> Holds<'a> {
     pub(crate) fn next_call(&self, _permit: &OpPermit<'_>) {
         if let Hold::Open(armed) = &mut self.gate.state.lock().hold {
             armed.epoch = self.pinned;
-            armed.returned = false;
+            armed.tickets = Some(Tickets::default());
         }
     }
 
@@ -304,6 +321,7 @@ impl<'a> Holds<'a> {
     ///
     /// The permit proves that the flush runs under an exclusive session-gate
     /// hold. Any permit serves, because write admission belongs to the write.
+    /// The flush returns the [`Emptied`] proof that a checkpoint takes.
     ///
     /// # Errors
     ///
@@ -311,7 +329,10 @@ impl<'a> Holds<'a> {
     /// call returns before the checkpoint sees the serve of its ticket.
     /// [`StateAccessError::Apply`] when that serve or an earlier one failed
     /// or found a live guard.
-    pub(crate) async fn flush(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
+    pub(crate) async fn flush<'p>(
+        &self,
+        _permit: &'p OpPermit<'_>,
+    ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
         loop {
@@ -320,22 +341,30 @@ impl<'a> Holds<'a> {
             {
                 let mut guard = gate.state.lock();
                 let state = &mut *guard;
-                let armed = match &mut state.hold {
-                    Hold::Unarmed => return Ok(()),
-                    Hold::Open(armed) if armed.runs(self.pinned) => armed,
-                    Hold::Open(_) | Hold::Closed { .. } => {
-                        return Err(StateAccessError::Terminated);
-                    }
+                let emptied = || Emptied {
+                    returned: state.run.as_ref().and_then(RunState::returned),
+                    permit: PhantomData,
                 };
-                let done = armed.done?;
+                let armed = match &mut state.hold {
+                    Hold::Unarmed => return Ok(emptied()),
+                    Hold::Open(armed) => armed,
+                    Hold::Closed { .. } => return Err(StateAccessError::Terminated),
+                };
+                let (used, failed, pinned) = (armed.used, armed.failed, armed.epoch == self.pinned);
+                let Some(tickets) = armed.tickets.as_mut().filter(|_| pinned) else {
+                    return Err(StateAccessError::Terminated);
+                };
+                if let Some(error) = failed {
+                    return Err(error.into());
+                }
                 let ticket = *ticket.get_or_insert_with(|| {
-                    if armed.used != 0 || !state.effects.is_empty() {
-                        armed.asked += 1;
+                    if used != 0 || !state.effects.is_empty() {
+                        tickets.asked += 1;
                     }
-                    armed.asked
+                    tickets.asked
                 });
-                if done >= ticket {
-                    return Ok(());
+                if tickets.done >= ticket {
+                    return Ok(emptied());
                 }
             }
             gate.asked.notify_waiters();
@@ -353,10 +382,9 @@ impl<'a> Holds<'a> {
         state.hold = Hold::Open(Armed {
             row,
             epoch: self.pinned,
-            returned: false,
             used: 0,
-            asked: 0,
-            done: Ok(0),
+            failed: None,
+            tickets: Some(Tickets::default()),
         });
     }
 }

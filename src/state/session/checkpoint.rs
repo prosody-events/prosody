@@ -2,15 +2,15 @@
 //! call.
 
 use super::SessionInner;
-use super::sealed::{OpPermit, Promoted, StateLifecycle, unmark};
-use super::stage::{abort_stages, new_evidence, stage_event};
-use crate::batch::Returned;
+use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
+use super::stage::{new_evidence, stage};
+use crate::batch::{Emptied, Returned};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
-use crate::state::retry::{Step, StepOutcome, retry_step};
+use crate::state::retry::Step;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
 use tracing::Instrument;
@@ -24,17 +24,28 @@ const STAGE: Step<'static> = Step {
                    returns the error to the handler.",
 };
 
-/// Stages the collections `names` under a new stage id, promotes the stage
-/// at once, and then drains them from both layers of the buffer. Returns the
-/// promote, or `None` when no promote ran.
+/// The collections that a checkpoint commits.
+pub(super) enum Extent {
+    /// Every collection that the attempt changed. The checkpoint completes
+    /// the earlier messages of a run.
+    Whole,
+    /// One collection. The checkpoint completes no message, because the
+    /// other collections of the earlier messages can hold changes.
+    Collection(CollectionId),
+}
+
+/// Stages the collections of `extent` under a new stage id, promotes the
+/// stage at once, and then drains them from both layers of the buffer.
+/// Returns the messages that the checkpoint completed, with the proof that
+/// their state is durable.
 ///
 /// Each checkpoint owns its stage result: it never fills the session's stage
 /// slot, and it promotes its stage before it returns. The stage's event is
-/// [`StageId::event`], and its markers name the messages of `returned`.
-/// The permit witnesses the session gate, so no
-/// keyed-state change comes between the flush, the stage, and the promote.
-/// The drain runs only after the promote, so a failed checkpoint keeps the
-/// buffer, and the end of the attempt stages the same changes again.
+/// [`StageId::event`], and its markers name the messages that `emptied`
+/// holds. The proof borrows the permit of its flush, so no keyed-state
+/// change comes between the flush, the stage, and the promote. The drain
+/// runs only after the promote, so a failed checkpoint keeps the buffer, and
+/// the end of the attempt stages the same changes again.
 ///
 /// # Errors
 ///
@@ -45,64 +56,43 @@ const STAGE: Step<'static> = Step {
 /// [`StageId::event`]: crate::state::marker::StageId::event
 pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     inner: &SessionInner<B, L>,
-    _permit: &OpPermit<'_>,
-    names: TouchedCollectionNames,
-    returned: Option<&Returned>,
-) -> Result<Option<Promoted>, StateAccessError> {
-    // The scope of a dropped event discards the buffer without the gate. A
-    // read of `names` after the discard sees the flag, because the scope sets
-    // it first.
+    emptied: Emptied<'_>,
+    extent: Extent,
+) -> Result<Option<(Persisted, Returned)>, StateAccessError> {
+    let dirty = inner.overlay.dirty();
+    let (names, returned) = match extent {
+        Extent::Whole => (
+            dirty.touched_collections(&inner.state_key.key),
+            emptied.returned,
+        ),
+        Extent::Collection(id) => (
+            TouchedCollectionNames::from_iter([(id.state_type(), id.name().clone())]),
+            None,
+        ),
+    };
     if names.is_empty() {
-        return if inner.ended.is_set() {
-            Err(StateAccessError::Terminated)
-        } else {
-            Ok(None)
-        };
+        return Ok(returned.map(|returned| (Persisted::Clean(Clean(())), returned)));
     }
-    let (head, run) = returned.map(Returned::evidence).unzip();
+    let (head, run) = returned.as_ref().map(Returned::evidence).unzip();
     let evidence = new_evidence(inner, &names, head, run.unwrap_or_default());
+    let event = evidence.stage.event();
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
-    let outcome = retry_step(&alert, shutdown, STAGE, || {
-        stage_event(inner, evidence.stage.event(), &evidence, &names)
-    })
-    .await;
-    let promoted = match outcome {
-        // A stage after the discard can miss changes. Promote and record
-        // nothing, and leave the stage to admission.
-        StepOutcome::Done(staged) if inner.ended.is_set() => {
-            if let Some(staged) = staged {
-                unmark(&staged.checks, &staged.key).await;
-            }
-            return Err(StateAccessError::Terminated);
-        }
-        StepOutcome::Done(None) => None,
-        StepOutcome::Done(Some(staged)) => Some(
+    let persisted = match stage(inner, event, &names, evidence, STAGE, &alert).await {
+        StageResult::Clean(clean) => Persisted::Clean(clean),
+        StageResult::Staged(staged) => Persisted::Promoted(
             staged
                 .promote(&alert, shutdown)
                 .await
                 .ok_or(StateAccessError::Terminated)?,
         ),
-        StepOutcome::Skip(error) => {
-            let restored = abort_stages(
-                inner.overlay.lower(),
-                &inner.registry,
-                &inner.state_key,
-                &evidence.touched,
-                &alert,
-                &shutdown,
-            )
-            .await;
-            return Err(if restored {
-                error
-            } else {
-                StateAccessError::Terminated
-            });
+        StageResult::Rejected(rejection) => {
+            let error = rejection.restore(&alert, &shutdown).await;
+            return Err(error.unwrap_or(StateAccessError::Terminated));
         }
-        StepOutcome::Abandon => return Err(StateAccessError::Terminated),
+        StageResult::Abandoned => return Err(StateAccessError::Terminated),
     };
 
-    let dirty = inner.overlay.dirty();
     for (state_type, name) in names {
         dirty.remove_collection(&CollectionId::new(
             inner.state_key.clone(),
@@ -110,7 +100,7 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             name,
         ));
     }
-    Ok(promoted)
+    Ok(returned.map(|returned| (persisted, returned)))
 }
 
 /// Runs the steps of a checkpoint of `session` on their own task, and waits

@@ -41,8 +41,9 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// context.
     ///
     /// The session's scope drops last, while per-key serialization still
-    /// holds the key. Its `Drop` clears the dirty buffer, so the next event
-    /// for this key cannot observe stale dirty state.
+    /// holds the key. Settle discards the dirty buffer under the gate, and the
+    /// `Drop` of the scope discards it again when the gate is free. So the
+    /// next event for this key reads no dirty state of this one.
     pub(super) async fn dispatch<F, Fut>(
         self,
         key: Key,
@@ -213,7 +214,7 @@ where
         Err(panic) => {
             let session = scope.handle();
             let permit = session.close_gate().await;
-            session.discard_dirty();
+            session.discard_dirty(&permit);
             session.terminate();
             drop(permit);
             resume_unwind(panic)

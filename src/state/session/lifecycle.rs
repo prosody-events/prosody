@@ -1,12 +1,12 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::checkpoint;
+use super::checkpoint::{Extent, checkpoint};
 use super::sealed::{
-    Checkpoint, Completed, MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection,
-    StageResult, StageVote, StateLifecycle, restore,
+    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, StageResult, StageVote,
+    StateLifecycle, restore,
 };
-use super::stage::{new_evidence, stage_event};
+use super::stage::{new_evidence, stage};
 use crate::batch::Holds;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
@@ -14,10 +14,18 @@ use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
 use crate::state::marker::RunList;
-use crate::state::retry::{Step, StepOutcome, retry_step};
+use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend};
-use std::sync::Arc;
 use tracing::{error, warn};
+
+/// The stage step of the seal.
+const SEAL: Step<'static> = Step {
+    action: "stage the changes of the event",
+    key: None,
+    collection: None,
+    on_rejection: "The store rejected the changes. Prosody restores the touched collections and \
+                   commits the event without its changes.",
+};
 
 impl<B, L> StateLifecycle for KeyedStateSession<B, L>
 where
@@ -64,40 +72,15 @@ where
             .dirty()
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
-            return store(self, StageResult::Clean(Promoted(())));
+            return store(self, StageResult::Clean(Clean(())));
         }
         let evidence = new_evidence(inner, &names, self.message_marker(), run);
-        let step = Step {
-            action: "stage the changes of the event",
-            key: None,
-            collection: None,
-            on_rejection: "The store rejected the changes. Prosody restores the touched \
-                           collections and commits the event without its changes.",
-        };
-        let outcome = retry_step(
-            &RetryAlert::default(),
-            || inner.termination.is_shutdown(),
-            step,
-            || stage_event(inner, inner.event, &evidence, &names),
-        )
-        .await;
-        if let StepOutcome::Done(_) = outcome {
+        let alert = RetryAlert::default();
+        let result = stage(inner, inner.event, &names, evidence, SEAL, &alert).await;
+        if let StageResult::Clean(_) | StageResult::Staged(_) = result {
             inner.overlay.dirty().clear_event(&inner.state_key.key);
         }
-        store(
-            self,
-            match outcome {
-                StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
-                StepOutcome::Done(None) => StageResult::Clean(Promoted(())),
-                StepOutcome::Skip(_) => StageResult::Rejected(Rejection {
-                    store: inner.overlay.lower().clone(),
-                    registry: Arc::clone(&inner.registry),
-                    key: inner.state_key.clone(),
-                    touched: evidence.touched,
-                }),
-                StepOutcome::Abandon => StageResult::Abandoned,
-            },
-        )
+        store(self, result)
     }
 
     fn holds(&self) -> Holds<'_> {
@@ -106,23 +89,8 @@ where
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = self.mutate_permit().await?;
-        // The flush below fails `Terminated` once the call returned, so these
-        // are the messages before the running call.
-        let returned = self.inner.hold.run().returned();
-        self.holds().flush(&permit).await?;
-        let inner = &*self.inner;
-        let names = inner
-            .overlay
-            .dirty()
-            .touched_collections(&inner.state_key.key);
-        let completed = match (
-            checkpoint(inner, &permit, names, returned.as_ref()).await?,
-            returned,
-        ) {
-            (_, None) => Completed::Nothing,
-            (Some(promoted), Some(returned)) => Completed::Promoted(promoted, returned),
-            (None, Some(returned)) => Completed::Clean(returned),
-        };
+        let emptied = self.holds().flush(&permit).await?;
+        let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
         Ok(Checkpoint {
             _permit: permit,
             completed,
@@ -145,13 +113,16 @@ where
             .map_err(|e| StateAccessError::store(&e))
     }
 
-    fn discard_dirty(&self) {
-        // Sync, because `Drop` paths cannot await. Only the `Drop` of
-        // `EventStateScope` calls it without a gate permit.
+    fn discard_dirty(&self, _permit: &OpPermit<'_>) {
+        // Sync, because the `Drop` of `EventStateScope` calls it.
         self.inner
             .overlay
             .dirty()
             .clear_event(&self.inner.state_key.key);
+    }
+
+    fn try_gate(&self) -> Option<OpPermit<'_>> {
+        self.inner.gate.try_read()
     }
 
     fn terminate(&self) {
@@ -175,7 +146,7 @@ where
             self.inner.termination.is_shutdown()
         })
         .await;
-        self.discard_dirty();
+        self.discard_dirty(&permit);
         self.bump_epoch();
     }
 

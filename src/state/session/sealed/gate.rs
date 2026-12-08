@@ -142,6 +142,14 @@ impl SessionGate {
         OpPermit(self.inner.lock().await)
     }
 
+    /// The gate for a read, when no operation holds it.
+    pub(crate) fn try_read(&self) -> Option<OpPermit<'_>> {
+        let Ok(guard) = self.inner.try_lock() else {
+            return None;
+        };
+        Some(OpPermit(guard))
+    }
+
     /// Closes the session: acquires the gate once, marks the phase `Closed`,
     /// and returns the held permit. The seal holds it across the stage. The
     /// settle boundary holds it until just before the apply hooks fire.

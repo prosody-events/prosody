@@ -8,11 +8,13 @@
 use super::{Hold, HoldGate};
 use crate::batch::tables::{Locked, Tables};
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::Landed;
 use crate::consumer::middleware::run::RunIds;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// The state of the session's run.
@@ -49,6 +51,20 @@ pub(super) struct RunState {
 #[derive(Clone, Copy)]
 pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
+impl RunState {
+    /// The messages whose calls returned, while a later call of the run
+    /// runs. `None` in the first call. A call counts only when it returns, so
+    /// the messages never include the current one, and a checkpoint never
+    /// completes it.
+    pub(super) fn returned(&self) -> Option<Returned> {
+        (self.calls > 0).then(|| Returned {
+            ids: self.ids.clone(),
+            calls: self.calls,
+            recorded: self.recorded,
+        })
+    }
+}
+
 impl RunGate<'_> {
     /// Puts the session in the run whose messages have the dedup ids `ids`.
     /// The fold of a run calls it once, before the run's first call.
@@ -70,25 +86,10 @@ impl RunGate<'_> {
         self.with_run(|run| run.calls > 0).unwrap_or(false)
     }
 
-    /// The messages whose calls returned, while a later call of the run
-    /// runs. `None` outside a run and in its first call. A call counts only
-    /// when it returns, so the messages never include the current one, and a
-    /// checkpoint never completes it.
-    pub(crate) fn returned(self) -> Option<Returned> {
-        self.with_run(|run| {
-            (run.calls > 0).then(|| Returned {
-                ids: run.ids.clone(),
-                calls: run.calls,
-                recorded: run.recorded,
-            })
-        })
-        .flatten()
-    }
-
     /// Notes that the dedup ids of `returned` landed, so a later checkpoint
-    /// of the run records only the ids after them. Call it only after every
-    /// record of `returned` landed.
-    pub(crate) fn recorded(self, returned: &Returned) {
+    /// of the run records only the ids after them. The [`Landed`] proof
+    /// shows that a record call landed.
+    pub(crate) fn recorded(self, returned: &Returned, _: Landed) {
         self.with_run(|run| run.recorded = returned.calls);
     }
 
@@ -96,8 +97,9 @@ impl RunGate<'_> {
     /// the open attempt in `tables`. Gives the calls of the run so far, or
     /// zero outside a run.
     ///
-    /// A checkpoint that still waits wakes and gets `Terminated`, per
-    /// [`Armed::end_call`](super::Armed::end_call).
+    /// The end of the call drops its tickets, so a checkpoint that still
+    /// waits wakes and gets `Terminated`. No serve answers a ticket of the
+    /// call after it returns.
     pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
         let mut state = self.0.state.lock();
         let calls = state.run.as_mut().map_or(0, |run| {
@@ -106,7 +108,7 @@ impl RunGate<'_> {
         });
         let locked = match &mut state.hold {
             Hold::Open(armed) => {
-                armed.end_call();
+                armed.tickets = None;
                 armed.lock(tables)
             }
             Hold::Unarmed | Hold::Closed { .. } => Default::default(),
@@ -169,8 +171,9 @@ impl RunGate<'_> {
 }
 
 /// The messages of a run whose calls returned, while a later call of the
-/// run runs: messages 1 to `calls`. Only [`RunGate::returned`] makes it, so
-/// the head and the list always come from one run.
+/// run runs: messages 1 to `calls`. Only the flush of a checkpoint makes it,
+/// in its [`Emptied`](super::Emptied) proof, so the head and the list always
+/// come from one run.
 pub struct Returned {
     ids: RunIds,
     calls: usize,
@@ -189,10 +192,16 @@ impl Returned {
     }
 
     /// The dedup ids that no earlier checkpoint recorded, in offset order,
-    /// and their count.
-    pub(crate) fn unrecorded(&self) -> (impl Iterator<Item = MessageMarker> + Send + '_, usize) {
+    /// and their count. `None` when every id has a record.
+    pub(crate) fn unrecorded(
+        &self,
+    ) -> Option<(
+        impl Iterator<Item = MessageMarker> + Send + '_,
+        NonZeroUsize,
+    )> {
+        let count = NonZeroUsize::new(self.calls - self.recorded)?;
         let ids = self.ids.iter().take(self.calls).skip(self.recorded);
-        (ids.map(MessageMarker::new), self.calls - self.recorded)
+        Some((ids.map(MessageMarker::new), count))
     }
 }
 

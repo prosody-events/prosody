@@ -1,7 +1,9 @@
 //! Staging, abort, and resolution of a session's collections.
 
 use super::SessionInner;
-use super::sealed::{MessageMarker, Staged, StagedCollection, unmark};
+use super::sealed::{
+    Clean, MessageMarker, Rejection, StageResult, Staged, StagedCollection, unmark,
+};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::cell::{ProvisionalWrite, Values};
@@ -239,7 +241,7 @@ pub(super) fn new_evidence<B: StateBackend, L>(
 /// id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
 /// It never drains the buffer; the caller drains it after a successful stage.
-pub(super) async fn stage_event<B: StateBackend, L>(
+async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     event: EventRef,
     evidence: &EventEvidence,
@@ -289,6 +291,33 @@ pub(super) async fn stage_event<B: StateBackend, L>(
         checks: checks.clone(),
         key: state_key.key.clone(),
     }))
+}
+
+/// Stages the collections `names` as `event`, under `evidence`, and repeats
+/// each failure per `step` until the store rejects the stage or shutdown
+/// stops it. A rejection holds the store's error and the touched
+/// collections, for a restore.
+pub(super) async fn stage<B: StateBackend, L>(
+    session: &SessionInner<B, L>,
+    event: EventRef,
+    names: &TouchedCollectionNames,
+    evidence: EventEvidence,
+    step: Step<'_>,
+    alert: &RetryAlert,
+) -> StageResult<B::Cell, B::Checks> {
+    let shutdown = || session.termination.is_shutdown();
+    let outcome = retry_step(alert, shutdown, step, || {
+        stage_event(session, event, &evidence, names)
+    })
+    .await;
+    match outcome {
+        StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
+        StepOutcome::Done(None) => StageResult::Clean(Clean(())),
+        StepOutcome::Skip(error) => {
+            StageResult::Rejected(Rejection::new(session, evidence.touched, error))
+        }
+        StepOutcome::Abandon => StageResult::Abandoned,
+    }
 }
 
 /// Restores stage residue after every concurrent stage call has returned.

@@ -27,9 +27,11 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// The lane's answer in one seat. Outside a flight, a writer can only reset
-/// the answer to `Waiting` or give the object back. So no other writer can
-/// tell a member that its group prepared, commits, or flushed its work.
+/// The lane's answer in one seat. Only a flight moves an answer forward.
+/// Other writers can only give the object back, through [`Self::returned`]
+/// or [`Self::stop`]. So no other writer can tell a member that its group
+/// prepared, commits, or flushed, and no writer gives a committed object
+/// back as a failure.
 pub(super) struct Reply(Answer);
 
 /// A flight whose group ran no step.
@@ -52,9 +54,28 @@ impl Reply {
         self.0
     }
 
-    /// Gives the object back with no flush, for `back`.
-    pub(super) fn back(&mut self, back: Back) {
+    /// Gives back the object of a member that no group holds. Returns
+    /// whether the answer changed.
+    pub(super) fn returned(&mut self) -> bool {
+        let waiting = self.0 == Answer::Waiting;
+        if waiting {
+            self.0 = Answer::Back(Back::Returned);
+        }
+        waiting
+    }
+
+    /// Stops the answer of a member whose group did not flush. Before the
+    /// commit, the member runs its object alone. After the commit, it
+    /// prepares and flushes alone in its phase 2. A final answer stays.
+    /// Returns whether the answer changed.
+    pub(super) fn stop(&mut self) -> bool {
+        let back = match self.0 {
+            Answer::Waiting | Answer::Prepared => Back::Failed,
+            Answer::Commit => Back::Unlanded,
+            Answer::Flushed | Answer::Back(_) => return false,
+        };
         self.0 = Answer::Back(back);
+        true
     }
 }
 
@@ -64,7 +85,7 @@ impl<'a, B: Merge> Flight<'a, B> {
     async fn start(mut self) -> Option<Prepared<'a, B>> {
         let Self { lane, signal, .. } = self;
         if lane.mock {
-            self.end(Back::Failed).await;
+            self.end().await;
             return None;
         }
 
@@ -76,8 +97,8 @@ impl<'a, B: Merge> Flight<'a, B> {
             None if step(Method::Flush, lane, signal, self.group.flush(signal)).await => {
                 lane.give(Answer::Flushed);
             }
-            None => self.fail("flush", Back::Failed).await,
-            Some(false) => self.fail("pre_flush", Back::Failed).await,
+            None => self.fail("flush").await,
+            Some(false) => self.fail("pre_flush").await,
             Some(true) => {
                 lane.give(Answer::Prepared);
                 return Some(Prepared(self));
@@ -86,28 +107,23 @@ impl<'a, B: Merge> Flight<'a, B> {
         None
     }
 
-    /// Logs the failed `step` of the group, and ends the flight with `back`.
-    async fn fail(self, step: &'static str, back: Back) {
+    /// Logs the failed `step` of the group, and ends the flight.
+    async fn fail(self, step: &'static str) {
         let keys = self.lane.seats.lock().flight.len();
         self.lane.failed(step, keys, None);
-        self.end(back).await;
+        self.end().await;
     }
 
     /// Aborts the group, which did not flush, on a detached task, and waits
-    /// for the abort until the clock fires. Then gives each member `back`.
-    async fn end(self, back: Back) {
-        let Self {
-            lane,
-            signal,
-            group,
-            ..
-        } = self;
+    /// for the abort until the clock fires. The manifest of the flight then
+    /// stops each answer.
+    async fn end(self) {
+        let Self { signal, group, .. } = self;
         let abort = tokio::spawn(release::<B, _>("abort", Scope::Group, group.abort()));
         select! {
             _ = abort => {}
             () = signal.on_cancel() => {}
         }
-        lane.give(Answer::Back(back));
     }
 }
 
@@ -121,7 +137,7 @@ impl<'a, B: Merge> Prepared<'a, B> {
             lane.give(Answer::Commit);
             return Some(Committed(self.0));
         }
-        self.0.fail("vote", Back::Failed).await;
+        self.0.fail("vote").await;
         None
     }
 }
@@ -134,13 +150,16 @@ impl<B: Merge> Committed<'_, B> {
         if step(Method::Flush, lane, signal, flush).await {
             lane.give(Answer::Flushed);
         } else {
-            self.0.fail("flush", Back::Unlanded).await;
+            self.0.fail("flush").await;
         }
     }
 }
 
 impl<B> Lane<B> {
-    /// Gives `answer` to each member of the flight.
+    /// Gives `answer` to each member of the flight. A flight gives only
+    /// `Prepared`, `Commit`, and `Flushed`, and the manifest of the flight
+    /// gives the object back. An enum of these three answers adds no
+    /// guarantee, because this module owns the [`Reply`] constructor.
     fn give(&self, answer: Answer) {
         let mut guard = self.seats.lock();
         let Seating { seats, flight, .. } = &mut *guard;

@@ -164,7 +164,7 @@ where
 {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let permit = session.gate().read().await;
-    session.holds().flush(&permit).await
+    session.holds().flush(&permit).await.map(drop)
 }
 
 /// A context whose seals vote `vote`.

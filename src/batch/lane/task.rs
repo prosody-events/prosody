@@ -4,8 +4,8 @@
 //! The task merges the members that join behind a flight when the flight
 //! ends, in join order.
 
-use super::flight::fly;
-use super::{Answer, Back, Lane, abort};
+use super::flight::{Reply, fly};
+use super::{Lane, abort};
 use crate::batch::set::Kind;
 use crate::batch::signal::Clock;
 use crate::batch::step::Scope;
@@ -27,43 +27,42 @@ use tracing::{Level, error};
 enum Next<'a, B: Batch> {
     /// Waits for a join, a leave, or the deadline.
     Wait(Option<Instant>),
-    /// Merges the object of the next member into the group of a `Many`
-    /// gathering.
+    /// Merges the object of the member that boarded last into the group of a
+    /// `Many` gathering.
     Merge(Merging<'a, B>),
-    /// Makes the group object for a `One` gathering and the member behind
-    /// it, whose sizes add to the sum. The clock fires at the deadline.
-    Make(usize, Instant),
-    /// Flies the group. The clock fires at the deadline.
-    Fly(B, Instant),
+    /// Makes the group object for the two boarded members. The clock fires
+    /// at the deadline.
+    Make(Instant),
+    /// Flies the group. The manifest ends the flight. The clock fires at the
+    /// deadline.
+    Fly(Manifest<'a, B>, B, Instant),
     /// The lane closed.
     Exit,
 }
 
-/// The gathering of the next flight, as the lane task sees it. Its members
-/// are the first seats of the lane's gathering, in join order, and `sum`
-/// adds their sizes from their joins.
+/// The group object of the next flight, as the lane task sees it. Its
+/// members are the boarded seats of the lane.
 ///
 /// Only `Many` holds a group object, so only a gathering of two or more
-/// members flies. [`form`] makes `Many` with two members, and each later merge
-/// adds one. No merge takes a group past the limit: a member that does not
-/// fit closes the gathering, and starts the next one.
+/// members flies. The lane boards two members for the factory, and [`form`]
+/// merges them. Each later merge boards one. No merge takes a group past the
+/// limit: a member that does not fit closes the gathering, and starts the
+/// next one. `Option<B>` is shorter, but these names carry that rule.
 enum Gathering<B> {
     Empty,
-    /// One member, and no group object.
-    One {
-        sum: usize,
-    },
-    /// The group object, which holds the first `2 + more` members.
-    Many {
-        group: B,
-        more: usize,
-        sum: usize,
-    },
+    Many { group: B },
 }
 
-/// Marks its lane closed on every exit of the lane task. Answers each seat
-/// that the lane holds, and wakes each member.
+/// Marks its lane closed on every exit of the lane task. Gives back the
+/// object of each member that waits for a flight, and wakes each member. The
+/// manifest of a flight that runs drops first, and ends that flight.
 struct Closing<'a, B: Batch>(&'a Lane<B>);
+
+/// The members of the flight that runs. Its drop ends the flight on every
+/// exit of the lane task, also a panic or an abort. It stops each answer
+/// that is not final, wakes that member, and frees the seats of members that
+/// left. Only the step that fills the flight list makes it.
+struct Manifest<'a, B: Batch>(&'a Lane<B>);
 
 /// The object of the member at `index`, out of its seat while the lane task
 /// merges it outside the seat mutex. The member waits until the object is
@@ -75,26 +74,9 @@ struct Merging<'a, B: Batch> {
 }
 
 impl<B: Batch> Gathering<B> {
-    /// The number of members.
-    fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One { .. } => 1,
-            Self::Many { more, .. } => 2 + more,
-        }
-    }
-
-    /// The sum of the members' sizes.
-    fn sum(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One { sum } | Self::Many { sum, .. } => *sum,
-        }
-    }
-
     /// Ends the gathering. Aborts its group object on a detached task.
     fn discard(&mut self) {
-        if let Self::Many { group, .. } = replace(self, Self::Empty) {
+        if let Self::Many { group } = replace(self, Self::Empty) {
             abort([group], Scope::Group);
         }
     }
@@ -103,26 +85,30 @@ impl<B: Batch> Gathering<B> {
 impl<B: Merge> Lane<B> {
     /// Decides the next step of `gathering` by the size `limit`, under the
     /// seat mutex. Takes out the members that left or took their object
-    /// back, and ends a gathering that held one of them. Admits the next
+    /// back, and ends a boarding that held one of them. Boards the next
     /// members by the size rule, and moves a due `Many` into the flight. A
-    /// due `One` gets its object back.
+    /// due member that no group holds gets its object back.
     fn next(&self, gathering: &mut Gathering<B>, limit: Limit) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
         let mut guard = self.seats.lock();
         let seats = &mut *guard;
 
+        let left = seats
+            .boarded
+            .iter()
+            .any(|&(index, _)| seats.seats[index].gone());
+        if left {
+            gathering.discard();
+            seats.unboard();
+        }
         let mut position = 0;
-        while let Some(&(index, _)) = seats.gathering.get(position) {
-            let seat = &seats.seats[index];
-            if seat.object.is_some() && !seat.report.left() {
+        while let Some(&(index, _)) = seats.queue.get(position) {
+            if seats.seats[index].gone() {
+                seats.queue.remove(position);
+                seats.release(index, &self.subscription);
+            } else {
                 position += 1;
-                continue;
             }
-            seats.gathering.remove(position);
-            if position < gathering.len() {
-                gathering.discard();
-            }
-            seats.release(index, &self.subscription);
         }
         if closing {
             gathering.discard();
@@ -130,64 +116,65 @@ impl<B: Merge> Lane<B> {
         }
 
         loop {
-            // Members join the gathering in time order, so the first one
-            // joined earliest.
-            let Some(&(first, _)) = seats.gathering.first() else {
+            // Members board in join order, so the first one joined earliest.
+            let Some(&(first, _)) = seats.boarded.first().or(seats.queue.front()) else {
                 return Next::Wait(None);
             };
             let lingered = seats.seats[first].joined + self.linger;
             let deadline = seats.seats[first].joined + self.longest_wait();
 
-            let mut full = limit.reached(gathering.sum());
-            while !full && let Some(&(index, size)) = seats.gathering.get(gathering.len()) {
-                if !limit.takes(gathering.sum(), size) {
-                    // The member closes the gathering, and starts the next.
-                    full = true;
-                    break;
+            let sum = seats.boarded.iter().map(|(_, size)| size.get()).sum();
+            let mut full = limit.reached(sum);
+            let next = (seats.queue.front().copied(), seats.queue.get(1).copied());
+            match (&*gathering, next) {
+                (Gathering::Many { .. }, (Some((index, size)), _)) if limit.takes(sum, size) => {
+                    seats.queue.pop_front();
+                    seats.boarded.push((index, size));
+                    let object = seats.seats[index].object.take();
+                    return Next::Merge(Merging {
+                        lane: self,
+                        index,
+                        object,
+                    });
                 }
-                match gathering {
-                    Gathering::Empty => *gathering = Gathering::One { sum: size.get() },
-                    Gathering::One { sum } => return Next::Make(*sum + size.get(), deadline),
-                    Gathering::Many { more, sum, .. } => {
-                        *more += 1;
-                        *sum += size.get();
-                        // The cleanup above left only members with objects.
-                        let object = seats.seats[index].object.take();
-                        return Next::Merge(Merging {
-                            lane: self,
-                            index,
-                            object,
-                        });
-                    }
+                (Gathering::Empty, (Some((_, a)), Some((_, b)))) if limit.takes(a.get(), b) => {
+                    seats.boarded.extend(seats.queue.drain(..2));
+                    return Next::Make(deadline);
                 }
+                (Gathering::Empty, (Some(_), None)) | (_, (None, _)) => {}
+                // The next member does not fit. It closes the gathering, and
+                // starts the next one.
+                _ => full = true,
             }
 
             let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
             if !due {
                 return Next::Wait(Some(lingered));
             }
-            if let Gathering::Many { group, more, .. } = replace(gathering, Gathering::Empty) {
-                let flight = seats.gathering.drain(..2 + more).map(|(index, _)| index);
-                seats.flight.extend(flight);
-                for &(index, _) in &seats.gathering {
+            if let Gathering::Many { group } = replace(gathering, Gathering::Empty) {
+                let boarded = seats.boarded.drain(..).map(|(index, _)| index);
+                seats.flight.extend(boarded);
+                for &(index, _) in &seats.queue {
                     self.wakes[index].notify_one();
                 }
-                return Next::Fly(group, deadline);
+                return Next::Fly(Manifest(self), group, deadline);
             }
-            // A due `One` flushes alone, and the next member starts a new
-            // gathering.
-            let (index, _) = seats.gathering.remove(0);
-            seats.give_back(index, &self.wakes, Back::Returned, &self.subscription);
+            // A due member that no group holds flushes alone, and the next
+            // member starts a new gathering.
+            if let Some((index, _)) = seats.queue.pop_front() {
+                seats.give_back(index, &self.wakes, Reply::returned, &self.subscription);
+            }
         }
     }
 
-    /// Returns the object of each member of the gathering, which then runs
-    /// alone. A factory that failed with `error` or met the clock ends the
-    /// gathering so.
+    /// Returns the object of each member that waits for a flight, which then
+    /// runs alone. A factory that failed with `error` or met the clock ends
+    /// the gathering so.
     fn alone(&self, error: Option<&B::Error>) {
         let mut seats = self.seats.lock();
-        let keys = seats.gathering.len();
-        seats.answer(&self.wakes, Back::Failed, &self.subscription);
+        seats.unboard();
+        let keys = seats.queue.len();
+        seats.answer(&self.wakes, Reply::stop, &self.subscription);
         drop(seats);
         self.failed("open", keys, error);
     }
@@ -234,23 +221,26 @@ impl<B: Batch> Drop for Merging<'_, B> {
     }
 }
 
+impl<B: Batch> Drop for Manifest<'_, B> {
+    fn drop(&mut self) {
+        let lane = self.0;
+        let mut seats = lane.seats.lock();
+        while let Some(index) = seats.flight.pop() {
+            if seats.seats[index].answer.stop() {
+                lane.wakes[index].notify_one();
+            }
+            seats.release(index, &lane.subscription);
+        }
+    }
+}
+
 impl<B: Batch> Drop for Closing<'_, B> {
     fn drop(&mut self) {
         let lane = self.0;
         let mut seats = lane.seats.lock();
         seats.closed = true;
-        seats.answer(&lane.wakes, Back::Returned, &lane.subscription);
-        // A final answer of the flight stays, so a covered object never
-        // aborts.
-        while let Some(index) = seats.flight.pop() {
-            let answer = &mut seats.seats[index].answer;
-            match answer.get() {
-                Answer::Waiting | Answer::Prepared => answer.back(Back::Failed),
-                Answer::Commit => answer.back(Back::Unlanded),
-                Answer::Flushed | Answer::Back(_) => {}
-            }
-            seats.release(index, &lane.subscription);
-        }
+        seats.unboard();
+        seats.answer(&lane.wakes, Reply::returned, &lane.subscription);
         drop(seats);
         lane.wakes.iter().for_each(Notify::notify_one);
         if !lane.close.is_cancelled() {
@@ -278,7 +268,7 @@ where
 {
     let lane = &*lane;
     let _closing = Closing(lane);
-    while let Some((group, deadline)) = gather(lane, &table).await {
+    while let Some((_manifest, group, deadline)) = gather(lane, &table).await {
         let clock = Clock::default();
         let fire = async {
             select! {
@@ -289,14 +279,16 @@ where
         clock
             .race(fire, pin!(fly(lane, clock.signal(), group)))
             .await;
-        land(lane);
     }
 }
 
 /// Gathers the next flight and builds its group object with the factory of
-/// `table`. Returns the group and the deadline of the flight's clock, or
-/// `None` when the lane closes.
-async fn gather<K>(lane: &Lane<K::Batch>, table: &Table<K, K::Batch>) -> Option<(K::Batch, Instant)>
+/// `table`. Returns the manifest of the flight, the group, and the deadline
+/// of the flight's clock, or `None` when the lane closes.
+async fn gather<'a, K>(
+    lane: &'a Lane<K::Batch>,
+    table: &Table<K, K::Batch>,
+) -> Option<(Manifest<'a, K::Batch>, K::Batch, Instant)>
 where
     K: Kind<Batch: Merge>,
 {
@@ -306,27 +298,27 @@ where
         woken.as_mut().enable();
         match lane.next(&mut gathering, table.limit()) {
             Next::Merge(merging) => {
-                if let Gathering::Many { group, .. } = &mut gathering {
+                if let Gathering::Many { group } = &mut gathering {
                     merging.merge_into(group);
                 }
                 // The merges of a large gathering yield to other tasks.
                 consume_budget().await;
             }
             Next::Exit => return None,
-            Next::Fly(group, deadline) => return Some((group, deadline)),
+            Next::Fly(manifest, group, deadline) => return Some((manifest, group, deadline)),
             Next::Wait(until) => select! {
                 () = woken => {}
                 () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
                 () = lane.close.cancelled() => {}
             },
-            Next::Make(sum, deadline) => {
+            Next::Make(deadline) => {
                 let made = select! {
                     made = table.kind().make() => made.map_err(Some),
                     () = sleep_until(deadline) => Err(None),
                     () = lane.close.cancelled() => continue,
                 };
                 gathering = match made {
-                    Ok(group) => form(lane, group, sum).await,
+                    Ok(group) => form(lane, group).await,
                     Err(error) => {
                         lane.alone(error.as_ref());
                         Gathering::Empty
@@ -337,11 +329,11 @@ where
     }
 }
 
-/// Merges the first two members of the gathering, whose sizes add to `sum`,
-/// into `group`. Gives `Many`, or `Empty` after it aborts the group when
-/// either member left or took its object back. The lane task then admits the
-/// members again, and makes a new group object for them.
-async fn form<B: Merge>(lane: &Lane<B>, mut group: B, sum: usize) -> Gathering<B> {
+/// Merges the two boarded members into `group`. Gives `Many`, or `Empty`
+/// after it aborts the group when either member left or took its object
+/// back. The next step of the lane task then ends the boarding, and boards
+/// the members that stay again.
+async fn form<B: Merge>(lane: &Lane<B>, mut group: B) -> Gathering<B> {
     for position in 0..2 {
         let lent = lane.seats.lock().lend(position);
         let Some((index, object)) = lent else {
@@ -356,18 +348,5 @@ async fn form<B: Merge>(lane: &Lane<B>, mut group: B, sum: usize) -> Gathering<B
         .merge_into(&mut group);
         consume_budget().await;
     }
-    Gathering::Many {
-        group,
-        more: 0,
-        sum,
-    }
-}
-
-/// Ends a flight: frees the seats of members that left, and aborts the
-/// objects that no group flush covered.
-fn land<B: Batch>(lane: &Lane<B>) {
-    let mut seats = lane.seats.lock();
-    while let Some(index) = seats.flight.pop() {
-        seats.release(index, &lane.subscription);
-    }
+    Gathering::Many { group }
 }

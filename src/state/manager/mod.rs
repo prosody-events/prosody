@@ -51,18 +51,13 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 ///
 /// `PartitionStateManager::session` mints exactly one of these per event. It
 /// is the single owner of the event's state lifetime: non-`Clone` and
-/// `#[must_use]`, so a mint site cannot drop it on the floor, and its `Drop`
-/// runs on **every** exit path — success, error, abandon, task cancellation,
-/// or panic unwind — where it both flips the session terminated (the sealed
-/// lifecycle's `terminate`) and clears the event's buffered dirty cells (its
-/// `discard_dirty`). That makes "the session
-/// outlives its event" unrepresentable: a handle leaked into a task that
-/// outlives this scope finds `is_terminated() == true` and its ops error, and
-/// "clear the buffer when the event ends" is structural rather than a
-/// scattered manual call a new code path could forget. On the success path
-/// the seal has already drained the buffer (the sealed lifecycle's
-/// `discard_dirty` doc owns that invariant), so the Drop clear is a no-op
-/// there: the scope is the failure-path backstop.
+/// `#[must_use]`, so a mint site cannot drop it on the floor. Its `Drop` runs
+/// on every exit path: success, error, abandon, task cancellation, or panic
+/// unwind. The drop always marks the session terminated (the sealed
+/// lifecycle's `terminate`). So a handle leaked into a task that outlives
+/// this scope finds `is_terminated() == true`, and its ops error. When the
+/// session gate is free, the drop also clears the event's buffered dirty
+/// cells (its `discard_dirty`).
 ///
 /// The session itself stays a freely-cloned `Arc`-backed handle
 /// ([`EventSession`]): the
@@ -75,22 +70,18 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 /// full borrowed-handle refactor would give — they are load-bearing for the
 /// `Clone + 'static` surface and stay.
 ///
-/// # Residual (honest boundary)
+/// # Residual
 ///
-/// Because `Drop` is sync it is **ungated**, so on the dropped-future path
-/// (task cancellation, where no panic-unwind catch runs) it cannot revoke an
-/// *already-admitted but parked* mutator: a detached `set` that acquired the
-/// gate and parked before writing, when the dispatch future is dropped, lands
-/// its write after this ungated `discard_dirty` — a one-event forward-leak of
-/// buffered cells (not corruption). It is benign because future-drop is
-/// partition teardown/rebalance: the shared dirty workspace dies with the
-/// partition and no next same-key event reads it. The panic path takes the
-/// gate-held catch in `partition::process_event`, which serializes after any
-/// admitted permit and so *does* give the admitted-mutator no-residue
-/// guarantee. The `terminate` flip still fences the detached task's
-/// *subsequent* ops on both paths. A detached checkpoint stops at its next
-/// await when the flag flips. It also checks the flag after it reads the
-/// buffer, so it promotes and records nothing that the discard could tear.
+/// `Drop` is sync, so it takes the gate only when the gate is free. A busy
+/// gate means that a detached operation runs. On a dispatch that returned,
+/// settle discarded the buffer under its permit, and the closed gate admits
+/// no later change. On a dropped dispatch, the partition ends, and the
+/// buffer ends with it. So the scope skips the discard in both cases. A
+/// settle exit that skips its own discard is not covered while the gate is
+/// busy. The panic path discards under the closed gate in
+/// `partition::process_event`. The `terminate` flip fences the later
+/// operations of a detached task on both paths. A detached checkpoint
+/// stops at its next await when the flag flips.
 #[must_use]
 pub struct EventStateScope<S>(S)
 where
@@ -117,14 +108,15 @@ where
     S: EventSession,
 {
     fn drop(&mut self) {
-        // Flip termination first, then discard: a dispatch future dropped
-        // mid-flight (task cancellation) runs no other teardown, so this sync
-        // Drop is the sole fence for a handle the dropped future leaked into a
-        // detached task — its subsequent ops then error `Terminated`. The
-        // ungated-vs-panic-path residue boundary is documented once on the
-        // type (`# Residual`).
+        // Terminate first: an operation that takes the gate after this point
+        // fails `Terminated`. A dispatch future dropped mid-flight runs no
+        // other teardown, so this sync drop is the only fence for a handle
+        // that leaked into a detached task. The type doc names the case of a
+        // busy gate.
         self.0.terminate();
-        self.0.discard_dirty();
+        if let Some(permit) = self.0.try_gate() {
+            self.0.discard_dirty(&permit);
+        }
     }
 }
 
@@ -146,8 +138,8 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// Returns an [`EventStateScope`]: the single owned, non-`Clone` value
     /// whose lifetime models the event's. Build the context from its
     /// [`handle`](EventStateScope::handle) and keep the scope on the stack
-    /// through dispatch; its `Drop` clears the event's dirty buffer on every
-    /// exit path.
+    /// through dispatch; its `Drop` terminates the session on every exit
+    /// path.
     fn session(
         &self,
         key: Key,

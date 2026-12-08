@@ -1,6 +1,7 @@
 //! Session gates serialize writes and commits.
 
 use super::*;
+use crate::state::manager::EventStateScope;
 use color_eyre::eyre::ensure;
 use std::pin::pin;
 use tokio::select;
@@ -165,13 +166,13 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
     })
 }
 
-/// The scope of a dropped event terminates the session and discards its
-/// buffer without the gate, while a detached checkpoint stages. The
-/// checkpoint then stops at its next await: it fails `Terminated` and writes
-/// nothing more to the store, so it cannot write over the next owner of the
-/// key.
+/// The scope of a dropped event terminates the session while a detached
+/// checkpoint stages. The checkpoint holds the gate, so the scope does not
+/// discard the buffer. The checkpoint stops at its next await: it fails
+/// `Terminated` and writes nothing more to the store, so it cannot write over
+/// the next owner of the key.
 #[test]
-pub(super) fn checkpoint_after_scope_discard_writes_nothing() -> Result<()> {
+pub(super) fn checkpoint_after_scope_drop_writes_nothing() -> Result<()> {
     runtime()?.block_on(async {
         let fx = GateFixture::new("gate_checkpoint_discard")?;
         seed_committed_v(&fx, &Value::from("A")).await?;
@@ -195,16 +196,14 @@ pub(super) fn checkpoint_after_scope_discard_writes_nothing() -> Result<()> {
             .await
             .map_err(|_| eyre!("the stage never reached its hold"))?;
 
-        // The `Drop` of the event's scope.
-        session.terminate();
-        session.discard_dirty();
+        drop(EventStateScope::new(session.clone()));
         fx.holds.read().release();
         let committed = timeout(HANG_GUARD, commit_task)
             .await
             .map_err(|_| eyre!("commit hung"))??;
         ensure!(
             committed.as_ref().is_err_and(is_terminated),
-            "the checkpoint gave {committed:?} after the discard"
+            "the checkpoint gave {committed:?} after the scope drop"
         );
         let after = fx.counting.durable_writes();
         ensure!(
