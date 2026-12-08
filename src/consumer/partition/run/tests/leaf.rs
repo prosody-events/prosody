@@ -20,7 +20,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
-use crate::consumer::middleware::tests::test_support::TestError;
+use crate::consumer::middleware::tests::test_support::{RecordingDedup, TestError};
 use crate::error::ErrorCategory;
 use crate::state::descriptor::{Registered, value_state};
 use crate::timers::datetime::CompactDateTime;
@@ -92,7 +92,8 @@ pub(super) type Read = Vec<usize>;
 pub(super) struct Leaf {
     pub(super) script: Arc<Script>,
     attempts: Arc<[AtomicUsize]>,
-    /// The message index, the attempt, and the read of each counting call.
+    /// The message index, the attempt, and the read of each counting call
+    /// after its write.
     pub(super) reads: Arc<Mutex<Vec<(usize, usize, Read)>>>,
     /// The application timers that the first call of each message read,
     /// sorted.
@@ -104,8 +105,11 @@ pub(super) struct Leaf {
     /// message index that the call returned. The hooks of one discarded run
     /// share the count.
     pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
-    /// The messages whose checkpoint returned `Ok`.
-    pub(super) committed: Arc<Mutex<Vec<usize>>>,
+    /// The messages whose checkpoint returned `Ok`, each with the count of
+    /// dedup records then.
+    pub(super) committed: Arc<Mutex<Vec<(usize, usize)>>>,
+    /// The dedup store of the harness that checks the leaf.
+    pub(super) dedup: RecordingDedup,
     signal: Option<Signal>,
     /// The handle of the probe definition when the script has a batch.
     handle: Option<Handle<Make>>,
@@ -138,6 +142,7 @@ impl Leaf {
             commits: Arc::default(),
             aborts: Arc::default(),
             committed: Arc::default(),
+            dedup: RecordingDedup::new(),
             signal,
             handle: None,
         }
@@ -203,21 +208,21 @@ impl Leaf {
         let count = context
             .state(Registered::new(value_state::<JsonCodec>(COUNT)))
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
-        let stored = count
-            .get()
-            .await
-            .map_err(|_| TestError(ErrorCategory::Terminal))?;
-        let mut read: Read = stored
-            .map(from_value)
-            .transpose()
-            .map_err(|_| TestError(ErrorCategory::Terminal))?
-            .unwrap_or_default();
-        self.reads.lock().push((index, attempt, read.clone()));
+        let listed = async || -> Result<Read, TestError> {
+            let stored = count.get().await;
+            let stored = stored.map_err(|_| TestError(ErrorCategory::Terminal))?;
+            let read = stored.map(from_value).transpose();
+            read.map(Option::unwrap_or_default)
+                .map_err(|_| TestError(ErrorCategory::Terminal))
+        };
+        let mut read = listed().await?;
         read.push(index);
         count
             .set(json!(read))
             .await
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
+        let own = listed().await?;
+        self.reads.lock().push((index, attempt, own));
         let checkpoint = async {
             match step {
                 Step::Commit | Step::Crash { whole: false } => {
@@ -240,7 +245,8 @@ impl Leaf {
             Step::Terminal => Err(TestError(ErrorCategory::Terminal)),
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
             Step::Commit | Step::Checkpoint => {
-                self.committed.lock().push(index);
+                let records = self.dedup.recorded().lock().len();
+                self.committed.lock().push((index, records));
                 Ok(())
             }
             Step::Crash { .. } => pending().await,

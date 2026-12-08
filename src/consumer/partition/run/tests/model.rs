@@ -1,10 +1,10 @@
 //! The model of messages processed alone, and the checks of the leaf against
 //! it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, bail, ensure};
 use serde_json::{Value, from_value};
 use uuid::Uuid;
 
@@ -22,8 +22,9 @@ pub(super) struct Model {
     pub(super) settled: Vec<BTreeSet<usize>>,
     /// The timers that each message reads.
     pub(super) visible: Vec<Times>,
-    /// The dedup ids with a record.
-    pub(super) recorded: HashSet<Uuid>,
+    /// The dedup ids with a record, each with the index of the message that
+    /// records it.
+    pub(super) recorded: HashMap<Uuid, usize>,
     /// The indices that a split can process again on their committed
     /// writes, so they can count twice. A commit of the count commits the
     /// writes of its message and of the earlier calls of its run. A whole
@@ -42,7 +43,7 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
         scheduled: [const { Vec::new() }; KEYS as usize],
         settled: Vec::with_capacity(total),
         visible: Vec::with_capacity(total),
-        recorded: HashSet::with_capacity(total),
+        recorded: HashMap::with_capacity(total),
         replayable: BTreeSet::new(),
     };
     for (index, &(key, step)) in script.messages.iter().enumerate() {
@@ -58,11 +59,11 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
             }
             _ => {}
         }
-        if model.recorded.contains(&ids[index]) {
+        if model.recorded.contains_key(&ids[index]) {
             continue;
         }
         if step != Step::Poison || !poisoned {
-            model.recorded.insert(ids[index]);
+            model.recorded.insert(ids[index], index);
         }
         match step {
             Step::Count | Step::Heals(_) | Step::Commit | Step::Checkpoint | Step::Repeat => {
@@ -105,11 +106,16 @@ pub(super) fn check_count(
 /// Checks what each call of `leaf` read against the model, and what each
 /// first call read against the `visible` timers. Also checks that each call
 /// got one apply hook, that each commit and checkpoint step committed, that
-/// the commit hooks of each key fire in offset order, and that the abort
+/// each whole checkpoint followed the records of the key's earlier messages,
+/// that the commit hooks of each key fire in offset order, and that the abort
 /// hooks of a discarded run fire newest first.
 pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<()> {
     for (index, attempt, read) in leaf.reads.lock().iter() {
-        let read: BTreeSet<usize> = read.iter().copied().collect();
+        // The call appended its own index last.
+        let Some((_, before)) = read.split_last().filter(|&(own, _)| own == index) else {
+            bail!("message {index} attempt {attempt} read {read:?} after its write");
+        };
+        let read: BTreeSet<usize> = before.iter().copied().collect();
         let settled = &model.settled[*index];
         // A checkpoint at message k commits the writes of calls 1 to k, so a
         // replay of an earlier message can read the writes of later ones.
@@ -138,9 +144,25 @@ pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<
         .filter(|(_, (_, step))| matches!(step, Step::Commit | Step::Checkpoint));
     for (index, _) in checkpoints {
         ensure!(
-            committed.contains(&index),
+            committed.iter().any(|&(done, _)| done == index),
             "message {index}: no mid-handler checkpoint returned Ok"
         );
+    }
+    let log = leaf.dedup.recorded();
+    let log = log.lock();
+    let whole = committed
+        .iter()
+        .filter(|&&(index, _)| script.messages[index].1 == Step::Checkpoint);
+    for &(index, records) in whole {
+        let key = script.messages[index].0;
+        let earlier =
+            (model.recorded.iter()).filter(|&(_, &by)| by < index && script.messages[by].0 == key);
+        for (id, by) in earlier {
+            ensure!(
+                log.iter().take(records).any(|logged| logged == id),
+                "message {index}: its checkpoint returned before the record of message {by}"
+            );
+        }
     }
     let commits = leaf.commits.lock();
     for key in 0..KEYS {

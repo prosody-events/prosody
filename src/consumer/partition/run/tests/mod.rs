@@ -34,7 +34,7 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    RecordingDedup, committed_json_value, create_test_message_from, paused,
+    committed_json_value, create_test_message_from, paused,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
@@ -99,10 +99,12 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// discarded run fire newest first.
 ///
 /// Every call reads the indices that the key's earlier messages settled, so
-/// each call of a run reads the writes of the calls before it. The first call
-/// of each message also reads the timers of the key's earlier messages. A
-/// later call can see the timers of a run that split, because the work of a
-/// failed attempt can land.
+/// each call of a run reads the writes of the calls before it. Every call
+/// reads its own write. A whole checkpoint returns only after the dedup
+/// records of the key's earlier messages. The first call of each message
+/// also reads the timers of the key's earlier messages. A later call can see
+/// the timers of a run that split, because the work of a failed attempt can
+/// land.
 ///
 /// Stage rejections inside runs and failed calls split a run, and the split
 /// loses no message's writes. Checkpoints of both forms and rollbacks run
@@ -152,7 +154,9 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
             count.into(),
         ),
     }));
-    let dedup = RecordingDedup::new();
+    let script = Arc::new(script);
+    let leaf = Leaf::new(script.clone(), None);
+    let dedup = leaf.dedup.clone();
     let segment = Uuid::new_v4();
     let manager = test_manager(
         cell,
@@ -170,9 +174,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
         state_manager: &manager,
     };
 
-    let script = Arc::new(script);
     let total = script.messages.len();
-    let leaf = Leaf::new(script.clone(), None);
     let handler = stack(leaf.clone(), dedup.clone())?;
 
     let tracker = tracker(total);
@@ -193,7 +195,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
     let model = model(&script, &ids, poisoned);
     for (index, id) in ids.iter().enumerate() {
         ensure!(
-            dedup.exists(*id).await? == model.recorded.contains(id),
+            dedup.exists(*id).await? == model.recorded.contains_key(id),
             "message {index}: the dedup record differs"
         );
     }
