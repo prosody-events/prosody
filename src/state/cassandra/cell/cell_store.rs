@@ -118,8 +118,7 @@ impl CellStore for CassandraStore {
         cells: &'a [CellKey],
     ) -> Result<(), Self::Error> {
         let pk = Pk::of(collection.id());
-        // Each unit marks one cell row resolved and writes no marker. A
-        // promote carries only key columns, so each unit weighs the fixed
+        // A promote carries only key columns, so each unit weighs the fixed
         // overhead, and the count budget alone splits a large promote set.
         // `units` stays a `Vec`, per the `run_batches` ruling.
         let units: Vec<BatchUnit<CellBatchRow>> = cells

@@ -259,10 +259,9 @@ A run takes only the messages that already wait, up to `PROSODY_MAX_RUN_LENGTH`.
 of its key. A message that requests a response is the last message of its run. A run also ends after a call that fills
 a batch object to its limit. It also ends when the next call could take the run past half of `PROSODY_TIMEOUT`.
 
-The value 1 turns runs off, and it is the default. To turn runs on, use 16. A larger value lowers the fixed cost of
-each message for a key with a backlog, but a failure processes more messages again. When runs are on, a
-`PROSODY_MAX_UNCOMMITTED` that you set must be at least twice this value, or the consumer does not start. An unset
-value meets this rule.
+The value 1 turns runs off. To turn runs on, use 16. A larger value lowers the fixed cost of each message for a key with
+a backlog, but a failure processes more messages again. When runs are on, a `PROSODY_MAX_UNCOMMITTED` that you set must
+be at least twice this value, or the consumer does not start. An unset value meets this rule.
 
 Turn runs on in a deploy that changes only this setting. Do it after every consumer of the group runs a release that
 supports runs. Each consumer logs its release when it starts. A consumer with runs on marks the timer storage of each
