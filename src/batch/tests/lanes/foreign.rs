@@ -83,9 +83,9 @@ impl Subject for Erased {
     }
 }
 
-/// A failed merge fails its group at the group's first step. Each member
-/// then runs alone, and only the refused one fails. The second member
-/// refuses its merge.
+/// A failed merge fails its group at the group's first step, so no group
+/// step reaches the client object. Each member then runs alone, and only the
+/// refused one fails. The second member refuses its merge.
 #[tokio::test(start_paused = true)]
 async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let case = Case {
@@ -109,8 +109,12 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let (kept, refused) = Box::pin(join(attempt(0), attempt(1))).await;
     lanes.close().await;
 
-    let merged = log.entries().iter().any(|entry| entry.call == Call::Merged);
+    let entries = log.entries();
+    let merged = entries.iter().any(|entry| entry.call == Call::Merged);
     ensure!(merged, "no group formed");
+    let stepped =
+        (entries.iter()).find(|entry| entry.call == Call::Flush && !entry.members.is_empty());
+    ensure!(stepped.is_none(), "the failed group flushed: {stepped:?}");
     ensure!(
         kept.is_ok() && refused.is_err(),
         "the kept member gave {}, and the refused one {}",

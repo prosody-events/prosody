@@ -65,6 +65,10 @@ const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
 /// The warning of the handler timeout when it cuts a handler call.
 const TIMED_OUT: &str = "Handler exceeded timeout";
 
+/// The error of a lane task that stopped before its subscription closed it.
+/// Its members then flush alone, so no other oracle sees the stop.
+const STOPPED: &str = "stopped before its subscription closed it";
+
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
@@ -99,6 +103,7 @@ struct Harness<'a, S: Subject> {
 /// lanes close, every member place is free. An attempt that may not join a lane
 /// never reaches a group. A clean run shares at least one flush. A subscription
 /// with fewer than two member places refuses each definition with a linger.
+/// No lane task stops before its close.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
@@ -130,6 +135,11 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
             .and_then(|()| {
                 let count = events.count(TIMED_OUT);
                 ensure!(count == 0, "the handler timeout cut {count} handler calls");
+                let stopped = events.count(STOPPED);
+                ensure!(
+                    stopped == 0,
+                    "{stopped} lane tasks stopped before their close"
+                );
                 Ok(())
             })
             .wrap_err_with(|| format!("{:#?}", log.entries()))

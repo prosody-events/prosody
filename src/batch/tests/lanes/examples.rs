@@ -3,7 +3,7 @@
 use super::{Context, FAILED, GUARD, LINGER, joined, shared};
 use crate::batch::tests::commit;
 use crate::batch::tests::probe::{
-    Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
+    Call, Entry, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
@@ -12,6 +12,7 @@ use crate::batch::{
 use crate::consumer::event_context::EventContext;
 use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
+use crate::test_util::{GlobalMetrics, labels};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::{join, join3, ready};
 use parking_lot::Mutex;
@@ -36,13 +37,15 @@ struct Aborting {
     freed: Arc<Notify>,
 }
 
-/// The merges of [`Slow`] objects, and whether the second one waited in
-/// vain.
+/// The merges of [`Slow`] objects, whether the second one waited in vain,
+/// and the aborts of the objects.
 struct Merges {
     count: AtomicUsize,
     second: Notify,
     left: Mutex<Receiver<()>>,
     blocked: AtomicBool,
+    aborts: AtomicUsize,
+    aborted: Notify,
 }
 
 /// A member that leaves a gathering whose factory fails ends its object with
@@ -122,10 +125,12 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
 }
 
 /// A member that leaves while the factory makes the group object leaves a
-/// gathering of one. The group object then ends unused, and the member that
-/// stays flushes alone.
+/// gathering of one. The group object then ends with no merge, and the
+/// member that stays flushes its object as its own. So the duration metric
+/// counts that flush in the `attempt` scope.
 #[tokio::test(start_paused = true)]
 async fn a_group_needs_two_members() -> Result<()> {
+    let metrics = GlobalMetrics::install_global();
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
     let (handle, tables, lanes) = register(batch_async(Delayed(make)).linger(LINGER), shared(2))?;
@@ -138,19 +143,57 @@ async fn a_group_needs_two_members() -> Result<()> {
     };
     ensure!(stayed, "the member that stayed failed");
     let entries = log.entries();
-    let lone = entries
-        .iter()
-        .find(|entry| entry.call == Call::Flush && entry.members.len() == 1);
-    ensure!(lone.is_none(), "a group of one member ran: {lone:?}");
+    let merged = entries.iter().find(|entry| entry.call == Call::Merged);
+    ensure!(merged.is_none(), "the group object merged: {merged:?}");
     let alone = entries
         .iter()
         .any(|entry| entry.landed() && entry.records == [1] && entry.members.is_empty());
     ensure!(alone, "the member that stayed did not flush alone");
+    let own = labels([
+        ("category", "ok"),
+        ("method", "flush"),
+        ("scope", "attempt"),
+    ]);
+    let points = metrics.points("prosody.batch.duration")?;
+    ensure!(
+        points.iter().any(|(labels, _)| *labels == own),
+        "no flush counted in the attempt scope: {points:?}"
+    );
+    Ok(())
+}
+
+/// A member that leaves a group before the group flies ends the group. The
+/// members that stay then share a new group without its work.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_leaves_a_group_ends_it() -> Result<()> {
+    let log = Log::default();
+    let make = Make::new(0, PLAIN, &log);
+    let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), shared(3))?;
+    let left = timeout(LINGER / 2, hold_one(&tables, &handle, 1));
+    let members = join3(
+        hold_one(&tables, &handle, 0),
+        left,
+        hold_one(&tables, &handle, 2),
+    );
+    let ended = timeout(GUARD, Box::pin(members)).await;
+    lanes.close().await;
+
+    let Ok((first, _, last)) = ended else {
+        bail!("the members that stayed did not end");
+    };
+    ensure!(first && last, "a member that stayed failed");
+    let landed: Vec<_> = (log.entries().into_iter())
+        .filter(Entry::landed)
+        .map(|entry| entry.records)
+        .collect();
+    ensure!(landed == [[0, 2]], "the landed flushes held {landed:?}");
     Ok(())
 }
 
 /// A member whose deadline passes behind a flight takes its object back from
-/// the gathering, and flushes it alone. It does not wait for the flight.
+/// the gathering, and flushes it alone. It does not wait for the flight. A
+/// later member behind it whose shutdown comes first takes out only its own
+/// seat.
 #[tokio::test(start_paused = true)]
 async fn a_member_behind_a_flight_flushes_alone() -> Result<()> {
     let log = Log::default();
@@ -162,18 +205,25 @@ async fn a_member_behind_a_flight_flushes_alone() -> Result<()> {
         },
         &log,
     );
-    let layout = shared(3);
+    let layout = shared(4);
     let (handle, tables, lanes) = register(batch_async(Open(make)).linger(LINGER), layout)?;
+    let shutdown = Context::new();
     let behind = async {
         sleep(LINGER * 3 / 2).await;
         let begun = Instant::now();
-        (hold_one(&tables, &handle, 2).await, begun.elapsed())
+        let later = hold_in(&tables, &handle, 3, shutdown.clone());
+        let (ok, _) = join(hold_one(&tables, &handle, 2), later).await;
+        (ok, begun.elapsed())
+    };
+    let leaves = async {
+        sleep(LINGER * 7 / 4).await;
+        shutdown.request_shutdown();
     };
     let flight = join(hold_one(&tables, &handle, 0), hold_one(&tables, &handle, 1));
-    let ended = timeout(GUARD, Box::pin(join(flight, behind))).await;
+    let ended = timeout(GUARD, Box::pin(join3(flight, behind, leaves))).await;
     lanes.close().await;
 
-    let Ok((_, (ok, took))) = ended else {
+    let Ok((_, (ok, took), ())) = ended else {
         bail!("the members did not end");
     };
     ensure!(
@@ -199,6 +249,8 @@ async fn a_merge_blocks_no_member() -> Result<()> {
         second: Notify::new(),
         left: Mutex::new(left),
         blocked: AtomicBool::new(false),
+        aborts: AtomicUsize::new(0),
+        aborted: Notify::new(),
     });
     let made = Arc::clone(&merges);
     let definition = batch(move || Slow(Arc::clone(&made))).linger(LINGER);
@@ -223,6 +275,19 @@ async fn a_merge_blocks_no_member() -> Result<()> {
     ensure!(
         !merges.blocked.load(Ordering::Relaxed),
         "a member waited for the seat mutex while a merge held it"
+    );
+    // The object out for the merge goes back to its seat. Then both member
+    // objects and the unused group object end by abort.
+    let aborted = timeout(GUARD, async {
+        while merges.aborts.load(Ordering::Relaxed) < 3 {
+            merges.aborted.notified().await;
+        }
+    })
+    .await;
+    let aborts = merges.aborts.load(Ordering::Relaxed);
+    ensure!(
+        aborted.is_ok() && aborts == 3,
+        "{aborts} of 3 objects aborted"
     );
     Ok(())
 }
@@ -307,6 +372,12 @@ impl Batch for Slow {
     fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
         ready(Ok(()))
     }
+
+    fn abort(self) -> impl Future<Output = Result<(), ProbeError>> {
+        self.0.aborts.fetch_add(1, Ordering::Relaxed);
+        self.0.aborted.notify_one();
+        ready(Ok(()))
+    }
 }
 
 impl Batch for Aborting {
@@ -357,22 +428,30 @@ impl AsyncFactory for Delayed {
     }
 }
 
-/// Runs attempt `id`, which holds one record in the object of `handle`.
-/// Returns whether the attempt succeeded.
+/// Runs attempt `id`, which holds one record in the object of `handle`, on a
+/// fresh context. Returns whether the attempt succeeded.
 async fn hold_one<F, T>(tables: &T, handle: &AsyncHandle<F>, id: usize) -> bool
 where
     F: AsyncFactory<Batch = Probe>,
     T: Tables,
 {
-    joined(tables, |holding| {
+    hold_in(tables, handle, id, Context::new()).await
+}
+
+/// [`hold_one`] on `context`.
+async fn hold_in<F, T>(tables: &T, handle: &AsyncHandle<F>, id: usize, context: Context) -> bool
+where
+    F: AsyncFactory<Batch = Probe>,
+    T: Tables,
+{
+    let attempt = run(tables, &(), Duration::ZERO, true, context, |holding| {
         HANDLER.scope((), async move {
             let mut object = holding.batch_async(handle).await.map_err(|_| FAILED)?;
             object.hold(id, Fault::default());
             Ok::<_, ProbeError>(())
         })
-    })
-    .await
-    .is_ok()
+    });
+    attempt.await.is_ok()
 }
 
 /// Runs one attempt that accesses the object of `handle`. Returns whether
