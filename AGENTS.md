@@ -520,7 +520,8 @@ One `settle` resolves a single event and a run that ended, through the source sh
 A failed call, a permanent stage rejection in a run of two or more, and a refused mid-handler `commit()` split the run, and each message then processes again, alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
-`max_run_length` 1 dispatches every message alone. In pipeline mode, runs need monopolization detection off.
+`max_run_length` 1 dispatches every message alone.
+Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and each message then takes the check alone.
 
 **No WAL.** Durable state consists of provisional cells and collection commit evidence.
 The shared in-memory `DirtyStore` is never a recovery source. Fjall holds the committed-value cache and admission checks.

@@ -132,8 +132,7 @@ pub use crate::consumer::config::{
 };
 pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{
-    ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, RunConfigurationError,
-    ShutdownError,
+    ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
 };
 pub use crate::consumer::event_context::{EventContext, TerminationSignals};
 pub use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Keyed, Uncommitted};

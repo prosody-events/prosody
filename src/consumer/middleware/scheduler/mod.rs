@@ -186,8 +186,7 @@ pub struct SchedulerConfiguration {
     /// objects, and one settle. A failed run processes each of its messages
     /// again, alone. The value 1 turns runs off. A run and the backlog behind
     /// it share `max_uncommitted`. So set `max_uncommitted` to at least twice
-    /// this value. In pipeline mode, a value above 1 needs monopolization
-    /// detection off.
+    /// this value.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
     /// Default: 1

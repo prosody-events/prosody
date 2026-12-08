@@ -241,8 +241,8 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 
 A key with a backlog processes up to `PROSODY_MAX_RUN_LENGTH` queued messages as one run: one handler call for each
 message, on one keyed-state transaction, with one settle. The value 1 turns runs off. Set `PROSODY_MAX_UNCOMMITTED` to
-at least twice this value. In pipeline mode, a value above 1 needs `PROSODY_MONOPOLIZATION_ENABLED=false`, or the
-consumer fails to start. Direct mode always processes each message alone.
+at least twice this value. In pipeline mode, monopolization detection checks each run once, at its start. Direct mode
+always processes each message alone.
 
 ## Topic Creation
 

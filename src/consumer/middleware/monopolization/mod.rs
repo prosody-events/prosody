@@ -39,8 +39,9 @@ mod run;
 use event_loop::run_event_loop;
 
 /// Rolling per-key execution intervals, shared by the middleware, its
-/// provider, and every handler it wraps.
-type KeyIntervals = Arc<Cache<TopicPartitionKey, IntervalSet<u64>>>;
+/// provider, and every handler it wraps. A read clones the `Arc`, not the
+/// intervals, so a check costs no copy of the window.
+type KeyIntervals = Arc<Cache<TopicPartitionKey, Arc<IntervalSet<u64>>>>;
 
 /// Configuration for monopolization detection.
 #[derive(Builder, Clone, Debug, Validate)]
@@ -337,6 +338,41 @@ where
     }
 }
 
+impl<T> MonopolizationHandler<T> {
+    /// The share of the window that `tp_key` spent in its handler up to
+    /// `now`, when the share is above the threshold. The check of a single
+    /// event and the run gate both use it.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "nanosecond values for practical windows (< 104 days) stay below 2^53"
+    )]
+    fn usage(&self, tp_key: &TopicPartitionKey, now: Instant) -> Option<f64> {
+        // No intervals tracked for this key yet - fast path
+        let intervals = self.key_intervals.as_ref()?.get(tp_key)?;
+
+        let now_nanos = now
+            .saturating_duration_since(self.reference_instant)
+            .as_nanos() as u64;
+        let window_nanos = self.window_duration.as_nanos() as u64;
+        let window_start = now_nanos.saturating_sub(window_nanos);
+
+        // Clamp each interval to the window and sum directly — equivalent to
+        // intersecting with a single-interval set, without allocating one per
+        // event (intervals outside the window saturate to zero length).
+        let key_time_nanos: u64 = intervals
+            .iter()
+            .map(|iv| {
+                iv.upper()
+                    .min(now_nanos)
+                    .saturating_sub(iv.lower().max(window_start))
+            })
+            .sum();
+
+        let ratio = key_time_nanos as f64 / window_nanos as f64;
+        (ratio > self.monopolization_threshold).then_some(ratio)
+    }
+}
+
 impl<T> MonopolizationHandler<T>
 where
     T: FallibleHandler,
@@ -361,65 +397,33 @@ where
             .map_err(MonopolizationError::Handler)
     }
 
-    /// Checks if a key is monopolizing execution time.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "nanosecond values for practical windows (< 104 days) stay below 2^53"
-    )]
+    /// The error for a key over the threshold. It logs the rejection at warn.
     fn check_monopolization(
         &self,
         tp_key: &TopicPartitionKey,
         now: Instant,
     ) -> Option<MonopolizationError<T::Error>> {
-        // No intervals tracked for this key yet - fast path
-        let intervals = self.key_intervals.as_ref()?.get(tp_key)?;
+        let ratio = self.usage(tp_key, now)?;
+        let percentage = ratio * 100.0_f64;
+        let threshold_pct = self.monopolization_threshold * 100.0_f64;
+        warn!(
+            topic = %tp_key.topic,
+            partition = tp_key.partition,
+            key = %tp_key.key,
+            usage = %format_args!("{percentage:.1}%"),
+            limit = %format_args!("{threshold_pct:.1}%"),
+            window = %format_duration(self.window_duration),
+            "Key exceeded monopolization threshold"
+        );
 
-        let now_nanos = now
-            .saturating_duration_since(self.reference_instant)
-            .as_nanos() as u64;
-        let window_nanos = self.window_duration.as_nanos() as u64;
-        let window_start = now_nanos.saturating_sub(window_nanos);
-
-        // Clamp each interval to the window and sum directly — equivalent to
-        // intersecting with a single-interval set, without allocating one per
-        // event (intervals outside the window saturate to zero length).
-        let key_time_nanos: u64 = intervals
-            .iter()
-            .map(|iv| {
-                iv.upper()
-                    .min(now_nanos)
-                    .saturating_sub(iv.lower().max(window_start))
-            })
-            .sum();
-
-        let monopolization_ratio = key_time_nanos as f64 / window_nanos as f64;
-
-        if monopolization_ratio > self.monopolization_threshold {
-            let percentage = monopolization_ratio * 100.0_f64;
-            let threshold_pct = self.monopolization_threshold * 100.0_f64;
-
-            // Only log when we're actually rejecting - this is the important event
-            warn!(
-                topic = %tp_key.topic,
-                partition = tp_key.partition,
-                key = %tp_key.key,
-                usage = %format_args!("{percentage:.1}%"),
-                limit = %format_args!("{threshold_pct:.1}%"),
-                window = %format_duration(self.window_duration),
-                "Key exceeded monopolization threshold"
-            );
-
-            return Some(MonopolizationError::Monopolization {
-                topic: tp_key.topic,
-                partition: tp_key.partition,
-                key: tp_key.key.clone(),
-                percentage,
-                threshold: threshold_pct,
-                window: self.window_duration,
-            });
-        }
-
-        None
+        Some(MonopolizationError::Monopolization {
+            topic: tp_key.topic,
+            partition: tp_key.partition,
+            key: tp_key.key.clone(),
+            percentage,
+            threshold: threshold_pct,
+            window: self.window_duration,
+        })
     }
 }
 
@@ -474,4 +478,4 @@ pub enum MonopolizationInitError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

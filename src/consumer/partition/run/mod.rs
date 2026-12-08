@@ -36,7 +36,8 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
 
-/// The length of each run, by how the run ended.
+/// The length of each run, by how the run ended. The `end` attribute names
+/// the cut or the split cause.
 static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_histogram("prosody.run.length")
@@ -139,6 +140,10 @@ where
     if repeats(calls.ids()) {
         debug!(%key, "Prosody processes each message of a run alone, because two messages of \
                the run have the same ID");
+        LENGTH.record(
+            calls.messages().len() as u64,
+            &[KeyValue::new("end", "repeated")],
+        );
         return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services
@@ -200,8 +205,8 @@ where
 
     let (settled, end) = match (&outcome, &rest) {
         (Settled::Committed, None) => (ended, "settled"),
-        (Settled::Committed, Some((cut, _))) => (ended, cut.label()),
-        (Settled::Split(..), _) => (0, "split"),
+        (Settled::Committed, Some((cut, _))) => (ended, cut.into()),
+        (Settled::Split((cause, _)), _) => (0, cause.into()),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };
     for message in messages.iter().take(settled) {
@@ -214,7 +219,7 @@ where
         Settled::Committed => {
             let (cut, rest) = rest?;
             debug!(
-                cut = cut.label(),
+                cut = <&str>::from(cut),
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),

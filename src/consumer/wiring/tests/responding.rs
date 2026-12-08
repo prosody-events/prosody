@@ -10,8 +10,7 @@ use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
 use crate::consumer::wiring::memory_deps;
 use crate::consumer::{
-    ConsumerError, ConsumerSetup, ProsodyConsumer, Responding, RunConfigurationError,
-    TypedConsumerSetup,
+    ConsumerError, ConsumerSetup, ProsodyConsumer, Responding, TypedConsumerSetup,
 };
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::peer::Router;
@@ -112,16 +111,16 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
 }
 
 /// A pipeline consumer rejects a run limit outside 1 to 128 as a
-/// configuration error. With monopolization detection on, it rejects every
-/// limit above 1. Both checks fail before any I/O. A consumer that builds
-/// shuts down before the test fails, so its drop does not hang the test.
+/// configuration error, before any I/O. With monopolization detection on, it
+/// starts at the limits 1, 2, and 128. A consumer that builds shuts down
+/// before the test fails, so its drop does not hang the test.
 #[tokio::test]
 async fn pipeline_rejects_run_configurations() -> Result<()> {
     let consumer_config = consumer_config("responding-wiring-runs")?;
     let trigger_store = TriggerStoreConfiguration::InMemory;
     let mut pipeline = pipeline_config()?;
     pipeline.monopolization.enabled = true;
-    for limit in (0..=256).filter(|limit| *limit != 1) {
+    for limit in (0..=256).filter(|limit| !(3..=127).contains(limit)) {
         let mut common = common_config(None)?;
         common.scheduler.max_run_length = limit;
         let setup = ConsumerSetup {
@@ -136,18 +135,15 @@ async fn pipeline_rejects_run_configurations() -> Result<()> {
             ScriptedHandler::success(),
         )
         .await;
-        let rejected = match built {
+        let expected = match built {
             Err(ConsumerError::Configuration(_)) => !(1..=128).contains(&limit),
-            Err(ConsumerError::Runs(RunConfigurationError::Monopolization(at))) => {
-                at == limit && (2..=128).contains(&limit)
-            }
             Ok(consumer) => {
                 consumer.shutdown().await;
-                false
+                (1..=128).contains(&limit)
             }
             Err(_) => false,
         };
-        ensure!(rejected, "the pipeline gave the wrong result for {limit}");
+        ensure!(expected, "the pipeline gave the wrong result for {limit}");
     }
     Ok(())
 }

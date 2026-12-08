@@ -1,24 +1,31 @@
-//! The timer defer layer splits a run of a key with deferred timers. The
-//! dedup fold stops a run whose end failed, and cuts a run at a size limit.
-//! The end of a run joins a lane unless the run requests a result.
+//! The timer defer layer splits a run of a key with deferred timers, and the
+//! monopolization layer splits a run of a key over its threshold. The dedup
+//! fold stops a run whose end failed, and cuts a run at a size limit. The end
+//! of a run joins a lane unless the run requests a result.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use quanta::{Clock, with_clock};
 use quickcheck::QuickCheck;
+use tokio::runtime::Builder;
 use tokio::time::Instant;
 
 use super::{Adapted, Leaf, Script, Step, adapt, run_messages, script_run};
 use crate::Partition;
 use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
 use crate::batch::{Layout, batch, register};
+use crate::consumer::DemandType;
+use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::timer::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, TimerDeferStore};
+use crate::consumer::middleware::monopolization::MonopolizationError;
+use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::run::{Cut, Ran, RunHandler, SplitCause};
 use crate::consumer::middleware::tests::test_support::{
@@ -72,6 +79,59 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             "a run of a key with a deferred timer did not split before its calls"
         );
         Ok(())
+    })
+}
+
+/// The monopolization gate splits a run before any call exactly when the
+/// run's key is over the threshold at the run's start. After the split, the
+/// check refuses each message of the run alone.
+#[test]
+fn prop_monopolized_run_splits_at_its_start() {
+    let property = |case: WindowedCase| monopolized_split(&case);
+    QuickCheck::new().quickcheck(property as fn(WindowedCase) -> Result<()>);
+}
+
+/// Checks the gate over `case`. A mock clock stands at the case's check
+/// instant, so the gate and the check of each message read the model's time.
+fn monopolized_split(case: &WindowedCase) -> Result<()> {
+    let (clock, mock) = Clock::mock();
+    let reference = clock.now();
+    mock.increment(case.elapsed());
+    let monopolized = case.monopolized(0);
+    with_clock(&clock, || {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let inner = fold(Script::one_key(&[Step::Count; 2], 2))?;
+                let handler = case.handler(inner, reference);
+                let ran = handler
+                    .on_run(MockEventContext::new(), run_messages(2).await?)
+                    .await;
+                match ran {
+                    Ran::Split(SplitCause::Monopolized, sources, calls) => {
+                        ensure!(
+                            monopolized && calls.is_empty(),
+                            "the gate split a run of a key under the threshold, or after a call"
+                        );
+                        for source in sources {
+                            let message = source.message().clone();
+                            let single = handler
+                                .on_message(MockEventContext::new(), message, DemandType::Normal)
+                                .await;
+                            ensure!(
+                                matches!(single, Err(MonopolizationError::Monopolization { .. })),
+                                "the check let a message of a split run pass"
+                            );
+                        }
+                    }
+                    _ => ensure!(
+                        !monopolized,
+                        "the gate let a run of a key over the threshold pass"
+                    ),
+                }
+                Ok(())
+            })
     })
 }
 

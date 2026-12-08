@@ -6,7 +6,7 @@ use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerSetup, PipelineMiddlewareConfiguration,
     TypedConsumerSetup,
 };
-use crate::consumer::error::{ConsumerError, RunConfigurationError};
+use crate::consumer::error::ConsumerError;
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::consumer::middleware::defer::message::store::MessageDeferStoreProvider;
@@ -259,11 +259,8 @@ where
             monopolization,
             defer,
         } = pipeline_config;
+        // Runs::new below reads the run length, so check its range first.
         setup.common.scheduler.validate()?;
-        let max_run_length = setup.common.scheduler.max_run_length;
-        if max_run_length > 1 && monopolization.enabled {
-            return Err(RunConfigurationError::Monopolization(max_run_length).into());
-        }
         let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
@@ -299,7 +296,7 @@ where
                 PartitionProviders {
                     triggers: components.trigger,
                     state: components.state,
-                    strategy: Runs::new(max_run_length),
+                    strategy: Runs::new(setup.common.scheduler.max_run_length),
                 },
                 handler,
                 response,

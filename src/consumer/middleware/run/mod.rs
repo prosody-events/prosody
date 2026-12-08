@@ -14,6 +14,7 @@
 use std::future::Future;
 use std::iter::once;
 
+use strum::IntoStaticStr;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -66,7 +67,10 @@ pub(crate) enum Ran<P, O, E> {
 pub(crate) type Source<P> = UncommittedMessage<P>;
 
 /// Why a run stopped before its last message. The calls that ran settle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The variant name in snake case is the `end` attribute of the run length
+/// metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum Cut {
     /// The next call could exceed half of the handler timeout.
     Budget,
@@ -76,8 +80,10 @@ pub(crate) enum Cut {
     Draining,
 }
 
-/// Why a run processes each of its messages again, alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a run processes each of its messages again, alone. The variant name
+/// in snake case is the `end` attribute of the run length metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
     /// The key has deferred messages or deferred timers.
     Deferred,
@@ -95,6 +101,8 @@ pub(crate) enum SplitCause {
     Phase,
     /// The store rejected the run's stage.
     Stage,
+    /// The key was over the monopolization threshold when the run started.
+    Monopolized,
 }
 
 /// A layer at or above the dedup filter on the run path.
@@ -259,17 +267,6 @@ impl<P, O, E> Ran<P, O, E> {
             }
             Self::Split(cause, sources, results) => Ran::Split(cause, sources, calls(results)),
             Self::Abandoned(sources, results) => Ran::Abandoned(sources, calls(results)),
-        }
-    }
-}
-
-impl Cut {
-    /// The name of the cut in the `end` attribute of the run length metric.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Budget => "budget",
-            Self::Limit => "limit",
-            Self::Draining => "draining",
         }
     }
 }
