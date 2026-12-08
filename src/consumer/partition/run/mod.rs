@@ -202,8 +202,8 @@ where
 
     let (settled, end) = match (&outcome, &rest) {
         (Settled::Committed, None) => (ended, "settled"),
-        (Settled::Committed, Some((cut, _))) => (ended, cut.into()),
-        (Settled::Split((cause, _)), _) => (0, cause.into()),
+        (Settled::Committed, Some((cut, _))) => (ended, <&str>::from(cut)),
+        (Settled::Split((cause, _)), _) => (0, <&str>::from(cause)),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };
     for message in messages.iter().take(settled) {

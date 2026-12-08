@@ -85,8 +85,9 @@ pub(crate) enum Cut {
 ///
 /// A cause only labels the split: every split settles its sources and the
 /// results of its calls the same way. So the causes before a call and the
-/// causes after a call share one enum. A cause before a call splits through
-/// [`Ran::split`], which holds no call.
+/// causes after a call share one enum. A cause before a call holds no call.
+/// The stack splits through [`Ran::split`], and the partition splits a
+/// repeated run before the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
