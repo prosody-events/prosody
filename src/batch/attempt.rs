@@ -243,7 +243,7 @@ where
     S: FnOnce() -> F,
     F: Future<Output = StageVote>,
 {
-    let floor = if share.join() {
+    let floor = if share.messages().is_some() {
         floor + T::lane_wait(held)
     } else {
         floor

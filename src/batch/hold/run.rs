@@ -30,7 +30,7 @@ pub(super) struct RunState {
     /// Whether a used batch object reached its limit.
     at_limit: bool,
     /// The calls of the run that returned.
-    calls: usize,
+    pub(super) calls: usize,
     /// The handler timeout, which the first call sets.
     budget: Option<Duration>,
     /// The time of the calls so far.

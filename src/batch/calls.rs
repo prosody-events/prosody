@@ -63,11 +63,12 @@ where
 
 /// Ends a run whose first call returned `output`: applies the held work of
 /// every call once, and stages keyed state with `list`. The end never arms
-/// the gate.
+/// the gate. `join` is whether its objects may join lanes.
 pub(crate) async fn end<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
     floor: Duration,
+    join: bool,
     context: C,
     list: RunList,
     output: Out,
@@ -81,7 +82,7 @@ where
         return Ok(Flushed::new(output, T::Objects::default()));
     };
     let lease = Lease::new(session.holds().gate(), tables);
-    finish(lease, output, false, &context, outbox, floor, list).await
+    finish(lease, output, join, &context, outbox, floor, list).await
 }
 
 /// Aborts each object of a run that splits before its end, and empties its

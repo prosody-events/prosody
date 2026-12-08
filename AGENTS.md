@@ -490,7 +490,7 @@ A failed flush or a live guard fails the commit and the attempt. A commit moves 
 A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
 A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A lane never merges a group past the limit, and an object at its limit flushes alone.
 One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared lanes decided. A queued event, failure demand, a response request, and a mid-handler commit never join a lane.
+A member starts phase 2 only after each of its prepared lanes decided. Failure demand, a response request, and a mid-handler commit never join a lane.
 Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.
 The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the lane limit, plus the longest lane wait when the objects can join a lane. A leaf without batches has a floor of zero. Lanes close after the consumer stops.
 Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. A binding reaches only the client object, through `ForeignGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.

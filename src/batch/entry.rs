@@ -91,11 +91,14 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Phase 1. An object of a lane that `share` lets join waits for its
-    /// lane's vote. An object at its limit does not join, and runs its own
-    /// step. When the lane gives the object back, `exit` decides its step.
+    /// lane's vote. Without its own size, it counts the messages of `share`.
+    /// An object at its limit does not join, and runs its own step. When the
+    /// lane gives the object back, `exit` decides its step.
     pub(super) async fn phase_one(&mut self, share: Share, signal: Signal<'_>) -> Tally {
-        if let Some(lane) = self.lane.as_ref().filter(|_| share.join())
-            && let Some(size) = (self.slot.as_ref()).and_then(|batch| self.limit.member(batch, 1))
+        if let Some(messages) = share.messages()
+            && let Some(lane) = self.lane.as_ref()
+            && let Some(size) =
+                (self.slot.as_ref()).and_then(|batch| self.limit.member(batch, messages))
             && let Some(batch) = self.slot.take()
         {
             let turn = match lane.join(batch, size) {

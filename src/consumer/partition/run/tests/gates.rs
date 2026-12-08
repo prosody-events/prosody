@@ -1,5 +1,6 @@
 //! The timer defer layer splits a run of a key with deferred timers. The
 //! dedup fold stops a run whose end failed, and cuts a run at a size limit.
+//! The end of a run joins a lane unless the run requests a result.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -7,18 +8,21 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use quickcheck::QuickCheck;
+use tokio::time::Instant;
 
-use super::{Adapted, Leaf, Script, Step, adapt, run_messages};
+use super::{Adapted, Leaf, Script, Step, adapt, run_messages, script_run};
 use crate::Partition;
-use crate::batch::tests::probe::{self, PLAIN, weight};
+use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
+use crate::batch::{Layout, batch, register};
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::timer::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, TimerDeferStore};
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::run::{Cut, Ran, RunHandler, SplitCause};
 use crate::consumer::middleware::tests::test_support::{
-    MockEventContext, create_test_trigger_with,
+    MockEventContext, create_test_trigger_with, paused,
 };
 use crate::error::ErrorCategory;
 use crate::otel::SpanRelation;
@@ -150,6 +154,48 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
     let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);
     ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
     Ok(())
+}
+
+/// The end of a run joins the lane of its object, so a run with no other key
+/// waits the linger. A run whose last message requests a result never joins,
+/// so it waits for no other key.
+#[test]
+fn run_end_joins_unless_it_requests() -> Result<()> {
+    const LINGER: Duration = Duration::from_millis(100);
+    paused(async {
+        for last in [Step::Pass, Step::Request] {
+            let script = Script {
+                batch: Some(PLAIN),
+                ..Script::one_key(&[Step::Pass, last], 2)
+            };
+            let definition = batch(Make::new(0, PLAIN, &Log::default())).linger(LINGER);
+            let layout = Layout {
+                places: 2,
+                ..Layout::alone(1)
+            };
+            let (handle, tables, lanes) = register(definition, layout)?;
+            let leaf = Leaf::new(Arc::new(script.clone()), None).holding(handle);
+            let handler = DeduplicationHandler {
+                inner: LeafHandler::with_tables(leaf, tables, (), layout.lane_limit),
+                store: MemoryDeduplicationStore::new(),
+            };
+            let context = MockEventContext::new().with_session(UnavailableState::new());
+            let begun = Instant::now();
+            let ran = handler.on_run(context, script_run(&script).await?).await;
+            let took = begun.elapsed();
+            lanes.close().await;
+            ensure!(
+                matches!(ran, Ran::Ended(_, None)),
+                "the run of {last:?} did not end"
+            );
+            let joined = last == Step::Pass;
+            ensure!(
+                (took >= LINGER) == joined,
+                "the run of {last:?} took {took:?}, and joins a lane: {joined}"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// The dedup fold over a leaf of `script`.

@@ -147,6 +147,7 @@ async fn run(script: Script) -> Result<()> {
                 &tables,
                 &(),
                 Duration::ZERO,
+                false,
                 context,
                 RunList::default(),
                 (),

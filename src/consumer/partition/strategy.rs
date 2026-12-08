@@ -75,9 +75,7 @@ impl<T: EventHandler + Sync> Strategy<T> for Singles {
         Q: Stream<Item = UncommittedEvent<S, T::Payload>> + Send,
         T::Payload: Send + Sync + 'static + EventType + EventIdentity,
     {
-        let process = |event, arrival| {
-            process_event(event, arrival, handler, services, identity, timer_spans)
-        };
+        let process = |event| process_event(event, handler, services, identity, timer_spans);
         KeyManager::new(self, process)
             .process_messages(events, heartbeat, services.shutdown_rx.clone())
             .await;
@@ -115,10 +113,10 @@ where
         };
         let alerts = Alerts::default();
         let alerts = &alerts;
-        let process = |unit, arrival| async move {
+        let process = |unit| async move {
             match unit {
                 Unit::One(event) => {
-                    process_event(event, arrival, handler, services, identity, timer_spans).await;
+                    process_event(event, handler, services, identity, timer_spans).await;
                 }
                 Unit::Run(run) => process_run(run, handler, services, identity, alerts).await,
             }

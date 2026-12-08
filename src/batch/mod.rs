@@ -16,10 +16,9 @@
 //! each member's object into it, and runs the same phases on it. A gathering
 //! of one calls no factory, and its object flushes alone. When the group
 //! fails, each member runs its own object alone, so the failure of one key
-//! never fails another key. An attempt with failure demand, one that requests
-//! a response, and one that waited in its key's queue never join. A lane
-//! wait is part of the phases at the end of an attempt, so it never counts
-//! as handler time.
+//! never fails another key. An attempt with failure demand and one that
+//! requests a response never join. A lane wait is part of the phases at the
+//! end of an attempt, so it never counts as handler time.
 //!
 //! Give a definition a [`limit`](Definition::limit) to end runs and close
 //! shared flushes by [`Batch::size`].

@@ -14,13 +14,11 @@ use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
-pub(crate) use crate::consumer::partition::keyed::Arrival;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{Admission, EventStateScope, PartitionStateManager};
-use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
@@ -40,9 +38,7 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context under [`guarded_dispatch`], and then invalidates the
-    /// context. The session of an event that waited in its key's queue gets
-    /// a mark. The mark is not an argument of the session constructor,
-    /// because that constructor has over a hundred callers.
+    /// context.
     ///
     /// The session's scope drops last, while per-key serialization still
     /// holds the key. Its `Drop` clears the dirty buffer, so the next event
@@ -51,7 +47,6 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
         self,
         key: Key,
         event: EventRef,
-        arrival: Arrival,
         dispatch: F,
     ) -> Fut::Output
     where
@@ -62,9 +57,6 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
         let scope = self.state_manager.session(key.clone(), event, watch);
-        if arrival == Arrival::Queued {
-            scope.handle().holds().mark_queued();
-        }
         let context = PartitionEventContext::new(
             key,
             self.shutdown_rx.clone(),
@@ -81,7 +73,6 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
 /// Processes one event in a fresh keyed-state session.
 pub(crate) async fn process_event<T, S, M, P>(
     event: UncommittedEvent<S, P>,
-    arrival: Arrival,
     handler: &T,
     services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
@@ -105,7 +96,6 @@ pub(crate) async fn process_event<T, S, M, P>(
                 services,
                 dedup_identity,
                 admission,
-                arrival,
             )
             .await;
         }
@@ -116,12 +106,11 @@ pub(crate) async fn process_event<T, S, M, P>(
                 services,
                 dedup_identity,
                 admission,
-                arrival,
             )
             .await;
         }
         UncommittedEvent::Timer(timer) => {
-            process_timer(timer, handler, services, timer_spans, admission, arrival).await;
+            process_timer(timer, handler, services, timer_spans, admission).await;
         }
     }
 }
@@ -132,7 +121,6 @@ async fn process_record<S, M, Q, F, Fut>(
     services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     admission: Admission,
-    arrival: Arrival,
 ) where
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader>>,
@@ -155,7 +143,7 @@ async fn process_record<S, M, Q, F, Fut>(
     // below it.
     let receive_span = message.span();
     services
-        .dispatch(message.key().clone(), event, arrival, |context| {
+        .dispatch(message.key().clone(), event, |context| {
             dispatch(context, message).instrument(receive_span)
         })
         .await;
@@ -167,7 +155,6 @@ async fn process_timer<T, S, M, P>(
     services: Services<'_, S, M>,
     timer_spans: SpanRelation,
     admission: Admission,
-    arrival: Arrival,
 ) where
     T: EventHandler<Payload = P>,
     S: TriggerStore,
@@ -197,7 +184,7 @@ async fn process_timer<T, S, M, P>(
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
     services
-        .dispatch(firing.key().clone(), event, arrival, |context| {
+        .dispatch(firing.key().clone(), event, |context| {
             handler
                 .on_timer(context, firing, DemandType::Normal)
                 .instrument(dispatch_span)

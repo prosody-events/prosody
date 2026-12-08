@@ -29,7 +29,7 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::keyed::{Arrival, Runs};
+use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::run::{Alerts, process_run};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
@@ -190,7 +190,7 @@ where
     let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let tracker = tracker(script.messages.len());
     let ([queue, ..], _ids) = events(script, &tracker).await?;
-    drain(queue, runs, Arrival::Queued, &handler, services).await;
+    drain(queue, runs, false, &handler, services).await;
     Ok(())
 }
 

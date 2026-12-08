@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use super::{Gather, Member, Rest, Runs, Singles, Unit};
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::keyed::{Arrival, KeyManager};
+use crate::consumer::partition::keyed::KeyManager;
 use crate::heartbeat::Heartbeat;
 use crate::test_util::TEST_RUNTIME;
 
@@ -236,7 +236,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
     })
     .filter_map(|_| ready(None::<Entry>));
 
-    let manager = KeyManager::new(Runs { limit }, |unit: Unit<Entry>, arrival| {
+    let manager = KeyManager::new(Runs { limit }, |unit: Unit<Entry>| {
         let units = units.clone();
         let (mut open, done) = (open_rx.clone(), done_tx.clone());
         async move {
@@ -245,7 +245,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
                 Unit::Run(run) => run.into_messages().into_iter().map(Entry::from).collect(),
             };
             let count = members.len();
-            units.lock().push((members, arrival));
+            units.lock().push(members);
             open.wait_for(|open| *open).await?;
             done.send_modify(|done| *done += count);
             Ok::<_, watch::error::RecvError>(())
@@ -265,16 +265,16 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
             .copied()
             .filter(|e| *e.key() == key)
             .collect();
-        let actual: Vec<&(Vec<Entry>, Arrival)> = units
+        let actual: Vec<&Vec<Entry>> = units
             .iter()
-            .filter(|(members, _)| *members[0].key() == key)
+            .filter(|members| *members[0].key() == key)
             .collect();
         let mut expected = Vec::with_capacity(mine.len());
         if let Some((&first, rest)) = mine.split_first() {
-            expected.push((vec![first], Arrival::Free));
+            expected.push(vec![first]);
             let mut queue: VecDeque<Entry> = rest.iter().copied().collect();
             while let Some(head) = queue.pop_front() {
-                expected.push((model(head, &mut queue, limit), Arrival::Queued));
+                expected.push(model(head, &mut queue, limit));
             }
         }
         ensure!(

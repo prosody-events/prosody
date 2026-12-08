@@ -54,19 +54,23 @@ pub struct HoldGate {
     served: Notify,
 }
 
-/// Whether the objects of one run of the phases may join a lane.
+/// Whether the objects of one run of the phases may join a lane, and the
+/// count of messages that gave them work.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand, one
-/// that requests a result, one that its key's queue held, and a mid-handler
-/// commit never join. So a failing key does not fail each group, an answer
-/// never waits for another key, and a key with a backlog never pays a linger.
+/// that requests a result, and a mid-handler commit never join. So a failing
+/// key does not fail each group, and an answer never waits for another key.
+/// Do not exclude a key with a backlog. Under load most keys have one, and
+/// their attempts gain most from a shared flush.
 ///
 /// The default never joins. Only [`HoldGate::close`] makes a `Share` that may
 /// join, so a lane wait occurs only in the phases at the end of an attempt,
 /// and never counts as handler time.
 #[derive(Clone, Copy, Default)]
 pub struct Share {
-    join: bool,
+    /// The messages of the attempt: one for a single event, and the calls of
+    /// a run. `None` never joins.
+    messages: Option<usize>,
 }
 
 /// The view of a session's hold gate from one context clone: the gate and the
@@ -97,8 +101,6 @@ pub(super) struct Armed {
 #[derive(Default)]
 struct State {
     hold: Hold,
-    /// Whether the key's queue held the session's event.
-    queued: bool,
     /// The run of the session, from its first call to its end.
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
@@ -132,9 +134,9 @@ impl HoldGate {
 
     /// Closes the gate of the open attempt, records the start of its phases,
     /// and returns the attempt's row, the work that no serve moved out, and
-    /// the [`Share`] of its phases. That share joins unless the key's queue
-    /// held the event. A gate without an open attempt stays as it is. Only
-    /// the leaf calls it. A commit that still waits gets `Terminated`.
+    /// the [`Share`] of its phases. That share counts the calls of the
+    /// session's run, or one. A gate without an open attempt stays as it is.
+    /// Only the leaf calls it. A commit that still waits gets `Terminated`.
     pub(super) fn close(&self) -> Option<(Armed, Owed, Share)> {
         let closed = {
             let mut state = self.state.lock();
@@ -143,8 +145,9 @@ impl HoldGate {
                 Hold::Open(armed) => {
                     let (epoch, start) = (armed.epoch, Instant::now());
                     state.hold = Hold::Closed { epoch, start };
+                    let messages = state.run.as_ref().map_or(1, |run| run.calls);
                     let share = Share {
-                        join: !state.queued,
+                        messages: Some(messages),
                     };
                     Some((armed, owed, share))
                 }
@@ -344,24 +347,19 @@ impl<'a> Holds<'a> {
             done: Ok(0),
         });
     }
-
-    /// Marks the session's event as one that the key's queue held.
-    pub(crate) fn mark_queued(&self) {
-        self.gate.state.lock().queued = true;
-    }
 }
 
 impl Share {
     /// This share, which joins only when `join` also lets it.
     pub(super) fn only_if(self, join: bool) -> Self {
         Self {
-            join: self.join && join,
+            messages: self.messages.filter(|_| join),
         }
     }
 
-    /// Whether the run may join a lane.
-    pub(super) fn join(self) -> bool {
-        self.join
+    /// The count of messages of a share that may join a lane, or `None`.
+    pub(super) fn messages(self) -> Option<usize> {
+        self.messages
     }
 }
 

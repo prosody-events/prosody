@@ -287,12 +287,12 @@ impl Batch for Probe {
 
 impl Merge for Probe {
     /// Checks that the lane merges no member at its limit, and no member
-    /// that takes the group past the limit. A member without its own size
-    /// counts one.
+    /// that takes the group past the limit. An object without its own size
+    /// counts one message for each record, because each call holds one.
     fn merge(&mut self, other: &Self) {
         if let Some(limit) = self.script.limit.map(NonZeroUsize::get) {
-            let group = self.own_size().unwrap_or(self.members.len());
-            let member = other.own_size().unwrap_or(1);
+            let group = self.own_size().unwrap_or(self.records.len());
+            let member = other.own_size().unwrap_or(other.records.len());
             if member >= limit {
                 let violation = format!("object {} merged {} at its limit", self.id, other.id);
                 self.log.violate(violation);

@@ -65,7 +65,7 @@ async fn prevents_concurrent_key_execution_impl(
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
 
     // Define the message processing function
-    let process_fn = |key: u8, _| {
+    let process_fn = |key: u8| {
         let failed = failed.clone();
         let active_keys = active_keys.clone();
 
@@ -106,7 +106,7 @@ async fn processes_messages_in_order_impl(Messages(messages): Messages) -> TestR
     let processed: Arc<HashMap<u8, Vec<u16>>> = Arc::new(HashMap::new());
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
 
-    KeyManager::new(Singles, |(key, value), _| {
+    KeyManager::new(Singles, |(key, value)| {
         let processed = processed.clone();
         async move {
             processed.entry_async(key).await.or_default().push(value);
@@ -153,7 +153,7 @@ async fn grace_period_allows_inflight_to_complete() {
     let started_clone = started.clone();
     let completed_clone = completed.clone();
 
-    let manager = KeyManager::new(Singles, move |_key: u8, _| {
+    let manager = KeyManager::new(Singles, move |_key: u8| {
         let started = started_clone.clone();
         let completed = completed_clone.clone();
         async move {
@@ -199,7 +199,7 @@ async fn drain_prevents_queued_work_from_starting() {
     let started_clone = started.clone();
     let count_clone = count.clone();
 
-    let manager = KeyManager::new(Singles, move |_key: u8, _| {
+    let manager = KeyManager::new(Singles, move |_key: u8| {
         let started = started_clone.clone();
         let count = count_clone.clone();
         async move {
@@ -264,7 +264,7 @@ async fn drain_releases_unstarted_permits() {
     };
 
     let finish = Arc::clone(&release);
-    let manager = KeyManager::new(Singles, move |held: Held, _| {
+    let manager = KeyManager::new(Singles, move |held: Held| {
         let release = Arc::clone(&finish);
         async move {
             release.notified().await;

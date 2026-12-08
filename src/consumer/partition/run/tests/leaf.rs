@@ -34,6 +34,8 @@ pub(super) enum Step {
     Count,
     /// Uses no keyed state.
     Pass,
+    /// Uses no keyed state, and requests a result.
+    Request,
     /// Increments the count, then fails `Permanent`.
     Permanent,
     /// Increments the count, and fails `Transient` until this attempt.
@@ -154,7 +156,7 @@ impl Leaf {
             object.hold(index, Fault::default());
         }
         let step = self.script.messages[index].1;
-        if step == Step::Pass {
+        if matches!(step, Step::Pass | Step::Request) {
             return Ok(());
         }
         if step == Step::Poison {

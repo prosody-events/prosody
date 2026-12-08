@@ -6,8 +6,8 @@ use crate::batch::tests::probe::{
     Call, Entry, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, Factory, Handle, Merge, Signal, Tables, batch, batch_async,
-    register, run,
+    AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, Factory, Handle, Merge, Signal,
+    Tables, batch, batch_async, register, run,
 };
 use crate::consumer::event_context::EventContext;
 use crate::state::session::StageVote;
@@ -363,6 +363,26 @@ async fn commit_never_joins_a_lane() -> Result<()> {
     };
     let waited = *flushed.output();
     ensure!(waited.is_zero(), "the commit waited {waited:?}");
+    Ok(())
+}
+
+/// A linger above the lane limit fails the registration, and one at the
+/// limit passes.
+#[tokio::test]
+async fn linger_past_lane_limit_rejects() -> Result<()> {
+    let layout = shared(1);
+    let limit = layout.lane_limit.get();
+    let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
+
+    let linger = limit + Duration::from_millis(1);
+    let past = register(definition(linger), layout).map(drop);
+    let expected = Err(BatchConfigurationError::Linger { linger, limit });
+    ensure!(
+        past == expected,
+        "a linger past the lane limit gave {past:?}"
+    );
+    let (_, _, lanes) = register(definition(limit), layout)?;
+    lanes.close().await;
     Ok(())
 }
 

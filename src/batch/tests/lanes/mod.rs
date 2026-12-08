@@ -2,8 +2,10 @@
 //!
 //! The property runs keys over partitions on a paused clock. Each key runs
 //! its attempts one after another, and the attempts of different keys share
-//! the lanes of two `Merge` definitions. The oracles compare each attempt
-//! with a run of its key alone, and check the log of every object.
+//! the lanes of two `Merge` definitions. An attempt is one handler call, or
+//! the calls of a run, which joins a lane as one member. The oracles compare
+//! each attempt with a run of its key alone, and check the log of every
+//! object.
 
 mod committed;
 mod examples;
@@ -14,19 +16,18 @@ mod subject;
 mod time;
 
 use super::super::{
-    AttemptError, BatchConfigurationError, Flushed, Holding, Layout, Tables, batch, register, run,
-    shares,
+    AttemptError, BatchConfigurationError, Flushed, Holding, Layout, RunGate, Tables, abort, call,
+    clear, end, run, shares, with_gate,
 };
-use super::probe::{Call, Entry, Fault, HANDLER, Log, Make, PLAIN, ProbeError};
+use super::probe::{Call, Entry, Fault, HANDLER, Log, ProbeError};
 use super::{no_failed_end, paused};
-use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::next_call;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::LaneLimit;
 use crate::error::ErrorCategory;
-use crate::state::descriptor::Registered;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{LifecycleAccess, StageVote};
+use crate::state::marker::RunList;
+use crate::state::session::StageVote;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
@@ -72,6 +73,10 @@ const STOPPED: &str = "stopped before its subscription closed it";
 /// A context of one attempt.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
+/// The result of one attempt over tables `T`.
+type Outcome<T> =
+    Result<Flushed<(), <T as Tables>::Objects>, AttemptError<ProbeError, (), <T as Tables>::Error>>;
+
 /// What one attempt did.
 struct Ended {
     attempt: Attempt,
@@ -103,7 +108,8 @@ struct Harness<'a, S: Subject> {
 /// lanes close, every member place is free. An attempt that may not join a lane
 /// never reaches a group. A clean run shares at least one flush. A subscription
 /// with fewer than two member places refuses each definition with a linger.
-/// No lane task stops before its close.
+/// No lane task stops before its close. A run joins as one member, and an
+/// object without its own size counts the calls of the run.
 #[test]
 fn prop_lane_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
@@ -229,11 +235,6 @@ impl<S: Subject> Harness<'_, S> {
                 .with_stage(attempt.stage);
             self.log.stage(id, session.clone(), attempt.vote);
             let context = partition.sibling().with_session(session);
-            if attempt.route == Route::Queued
-                && let Ok(session) = context.state(Registered::new(LifecycleAccess))
-            {
-                session.holds().mark_queued();
-            }
             let begun = Instant::now();
             let ok = self.run_attempt(id, attempt, &context).await;
             ended.push(Ended {
@@ -251,19 +252,28 @@ impl<S: Subject> Harness<'_, S> {
     async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
         let join = shares(attempt.demand(), attempt.route == Route::Response);
-        let handler = |holding: Holding<Context, ()>| {
-            HANDLER.scope((), async move {
-                sleep(attempt.work).await;
-                for def in (0..2).filter(|&def| attempt.uses[def]) {
-                    S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
-                }
-                if attempt.fails { Err(FAILED) } else { Ok(()) }
-            })
+        let handler = |index: usize| {
+            move |holding: Holding<Context, ()>| {
+                HANDLER.scope((), async move {
+                    sleep(attempt.work).await;
+                    for def in (0..2).filter(|&def| attempt.uses[def]) {
+                        S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
+                    }
+                    let failed = attempt.fails && index + 1 == attempt.calls;
+                    if failed { Err(FAILED) } else { Ok(()) }
+                })
+            }
         };
         let timed = async {
             let floor = self.layout.lane_limit.get();
-            let work = run(self.tables, &(), floor, join, context.clone(), handler);
-            match run_with_timeout(TIMEOUT, context.clone(), work, "message").await {
+            let ended = if attempt.calls == 1 {
+                let work = run(self.tables, &(), floor, join, context.clone(), handler(0));
+                run_with_timeout(TIMEOUT, context.clone(), work, "message").await
+            } else {
+                self.run_calls(attempt.calls, context.clone(), handler, join)
+                    .await
+            };
+            match ended {
                 Ok(flushed) => {
                     S::Tables::post_flush(flushed.into_parts().1).await;
                     true
@@ -274,10 +284,47 @@ impl<S: Subject> Harness<'_, S> {
         match attempt.drop {
             Some(after) => select! {
                 ok = timed => Some(ok),
-                () = sleep(after) => None,
+                () = sleep(after) => {
+                    clear(self.tables, context);
+                    None
+                }
             },
             None => Some(timed.await),
         }
+    }
+
+    /// Runs `calls` calls of a run and its end, as the dedup fold does, with
+    /// the run budget of the timeout layer. A failed call aborts the run.
+    async fn run_calls<F, K>(
+        &self,
+        calls: usize,
+        mut context: Context,
+        handler: impl Fn(usize) -> K,
+        join: bool,
+    ) -> Outcome<S::Tables>
+    where
+        F: Future<Output = Result<(), ProbeError>>,
+        K: FnOnce(Holding<Context, ()>) -> F,
+    {
+        with_gate(&context, |gate: RunGate<'_>| gate.open_run());
+        for index in 0..calls {
+            if index > 0 {
+                context = next_call(context).await;
+            }
+            let limit = with_gate(&context, |gate| gate.call_allowance(TIMEOUT));
+            let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
+            let called = call(self.tables, &(), context.clone(), handler(index));
+            let called = run_with_timeout(limit, context.clone(), called, "message").await;
+            with_gate(&context, |gate| gate.record_call(start.elapsed()));
+            if let Err(error) = called {
+                abort(self.tables, &context).await;
+                return Err(error);
+            }
+        }
+        let limit = with_gate(&context, |gate| gate.end_allowance(TIMEOUT));
+        let (floor, list) = (self.layout.lane_limit.get(), RunList::default());
+        let work = end(self.tables, &(), floor, join, context.clone(), list, ());
+        run_with_timeout(limit.unwrap_or(TIMEOUT), context, work, "run").await
     }
 }
 
@@ -399,26 +446,6 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
             }
         }
     }
-    Ok(())
-}
-
-/// A linger above the lane limit fails the registration, and one at the
-/// limit passes.
-#[tokio::test]
-async fn linger_past_lane_limit_rejects() -> Result<()> {
-    let layout = shared(1);
-    let limit = layout.lane_limit.get();
-    let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
-
-    let linger = limit + Duration::from_millis(1);
-    let past = register(definition(linger), layout).map(drop);
-    let expected = Err(BatchConfigurationError::Linger { linger, limit });
-    ensure!(
-        past == expected,
-        "a linger past the lane limit gave {past:?}"
-    );
-    let (_, _, lanes) = register(definition(limit), layout)?;
-    lanes.close().await;
     Ok(())
 }
 

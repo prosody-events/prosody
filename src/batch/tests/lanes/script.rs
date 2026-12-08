@@ -13,6 +13,9 @@ use std::time::Duration;
 /// The partitions of a case.
 pub(super) const PARTITIONS: usize = 3;
 
+/// The most handler calls of a run.
+const CALLS: usize = 3;
+
 /// One run of the lane property.
 #[derive(Clone, Debug)]
 pub(super) struct Case {
@@ -44,7 +47,11 @@ pub(super) struct Attempt {
     pub(super) poison: [bool; 2],
     /// Whether the handler fails.
     pub(super) fails: bool,
-    /// The time of the handler call.
+    /// The handler calls: one for a single event, and two or more for a run.
+    /// A run never has failure demand.
+    pub(super) calls: usize,
+    /// The time of each handler call. The calls of a run stay within the run
+    /// budget, so a fold admits each call.
     pub(super) work: Duration,
     /// The time of the keyed-state stage.
     pub(super) stage: Duration,
@@ -57,14 +64,14 @@ pub(super) struct Attempt {
 /// How an attempt reached its handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
-    /// A first attempt that the key's queue did not hold.
+    /// A first attempt, of a message that found its key free or one that
+    /// waited in its key's queue.
     Normal,
     /// An attempt after a failure.
     Failure,
-    /// An attempt whose caller waits for a response.
+    /// An attempt whose caller waits for a response. In a run, the last
+    /// message requests it.
     Response,
-    /// An attempt that waited in its key's queue.
-    Queued,
 }
 
 impl Case {
@@ -123,9 +130,17 @@ impl Attempt {
             Route::Normal,
             Route::Failure,
             Route::Response,
-            Route::Queued,
         ];
         let eligible = clean && first;
+        let route = if eligible {
+            Route::Normal
+        } else {
+            *g.choose(&routes).unwrap_or(&Route::Normal)
+        };
+        let calls = match route {
+            Route::Failure => 1,
+            Route::Normal | Route::Response => 1 + usize::from(u8::arbitrary(g)) % CALLS,
+        };
         Self {
             uses: if eligible {
                 [true, true]
@@ -134,18 +149,15 @@ impl Attempt {
             },
             poison: [rare(g), rare(g)],
             fails: rare(g),
-            work: if eligible {
-                Duration::ZERO
-            } else {
-                millis(g, 750)
+            calls,
+            work: match (eligible, calls) {
+                (true, _) => Duration::ZERO,
+                (false, 1) => millis(g, 750),
+                (false, _) => millis(g, 150),
             },
             stage: millis(g, 300),
             vote: if clean { StageVote::Ready } else { vote(g) },
-            route: if eligible {
-                Route::Normal
-            } else {
-                *g.choose(&routes).unwrap_or(&Route::Normal)
-            },
+            route,
             drop: rare(g).then(|| millis(g, 1_200)),
         }
     }
@@ -211,7 +223,17 @@ impl Arbitrary for Case {
             ..self.clone()
         };
         let quiet = (self.close.is_some() || self.revoke.is_some()).then_some(events);
-        Box::new(smaller.into_iter().chain(quiet))
+        let (mut singles, mut runs) = (self.clone(), false);
+        for attempt in singles.keys.iter_mut().flat_map(|key| &mut key.attempts) {
+            runs |= attempt.calls > 1;
+            attempt.calls = 1;
+        }
+        Box::new(
+            smaller
+                .into_iter()
+                .chain(quiet)
+                .chain(runs.then_some(singles)),
+        )
     }
 }
 
@@ -227,19 +249,22 @@ impl Key {
     }
 }
 
-/// The script of one definition. A clean script has no limit or a limit of
-/// 6, so any two members fit: a record weighs at most 3.
+/// The script of one definition. A clean script has no limit, or a limit
+/// that any two members fit: a member holds at most [`CALLS`] records, and a
+/// record weighs at most 3.
 fn script(g: &mut Gen, clean: bool) -> Script {
     let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 4 == 0;
     let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 7));
+    let sized = bool::arbitrary(g);
+    let fits = 2 * CALLS * if sized { 3 } else { 1 };
     Script {
         prepares: bool::arbitrary(g),
         limit: if clean {
-            limit.and(NonZeroUsize::new(6))
+            limit.and(NonZeroUsize::new(fits))
         } else {
             limit
         },
-        sized: bool::arbitrary(g),
+        sized,
         fails: rare(g).then(|| {
             *g.choose(&[Step::Open, Step::PreFlush, Step::Flush])
                 .unwrap_or(&Step::Flush)

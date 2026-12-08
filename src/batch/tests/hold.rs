@@ -247,8 +247,8 @@ async fn async_factory_opens_once() -> Result<()> {
 /// far and one more as long as the longest stay under half, and it gets what
 /// is left of the half.
 ///
-/// This property stays apart from `prop_lane_isolation`. A run never joins a
-/// lane, so the run budget and the lanes share no state.
+/// This property stays apart from `prop_lane_isolation`. The run budget reads
+/// only the call times of the run, so no lane changes it.
 #[test]
 fn prop_run_budget_keeps_half_for_the_end() {
     fn property(timeout: u16, calls: Vec<u16>) -> Result<bool> {

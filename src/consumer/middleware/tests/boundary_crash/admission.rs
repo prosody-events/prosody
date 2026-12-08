@@ -1,7 +1,7 @@
 //! Admission repairs residue before a dispatch.
 
 use super::*;
-use crate::consumer::partition::dispatch::{Arrival, Services};
+use crate::consumer::partition::dispatch::Services;
 
 /// Admission repairs corrupt markers and dispatches the next event.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
@@ -45,7 +45,6 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     let handler = LeafHandler::new(probe);
     Box::pin(process_event(
         UncommittedEvent::Message(message),
-        Arrival::Free,
         &handler,
         Services {
             shutdown_rx: &shutdown.subscribe(),

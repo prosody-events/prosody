@@ -37,12 +37,15 @@ use crate::consumer::middleware::tests::test_support::{
     committed_json_value, create_test_message_from, paused,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Arrival, Gather, Run, Runs, Singles, Unit};
+use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::partition::{ShutdownPhase, Strategy};
 use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
+use crate::peer::response::RequestId;
+use crate::peer::response::headers::{RequestDeadline, ResultRequest};
+use crate::peer::router::PeerId;
 use crate::state::descriptor::value_state;
 use crate::state::manager::{PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -158,7 +161,7 @@ async fn run(script: Script) -> Result<()> {
     let (queues, ids) = events(&script, &tracker).await?;
     let runs = Runs::new(script.limit);
     for queue in queues {
-        drain(queue, runs, Arrival::Free, &handler, services).await;
+        drain(queue, runs, true, &handler, services).await;
     }
 
     let last = i64::try_from(total)? - 1;
@@ -366,6 +369,7 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
             key: Arc::from(format!("k{key}")),
             offset,
             payload: json!({ "id": format!("e{id}") }),
+            request: (step == Step::Request).then(request),
             ..Default::default()
         })?;
         ids.push(dedup_uuid_for_message(IDENTITY, &message));
@@ -373,6 +377,12 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
         queues[usize::from(key)].push_back(UncommittedEvent::Message(message));
     }
     Ok((queues, ids))
+}
+
+/// The result request of a [`Step::Request`] message.
+fn request() -> ResultRequest {
+    let (id, peer) = (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
+    ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0))
 }
 
 /// The run that a limit of `limit` gathers from the head of `queue`.
@@ -392,20 +402,25 @@ fn one_run(mut queue: VecDeque<Event>, limit: usize) -> Result<Run<UncommittedMe
 ///
 /// Returns an error when the messages form no run.
 pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
-    let script = Script::one_key(&vec![Step::Count; count], count);
-    let ([queue, ..], _ids) = events(&script, &tracker(count)).await?;
-    let run = one_run(queue, count)?;
+    script_run(&Script::one_key(&vec![Step::Count; count], count)).await
+}
+
+/// The messages of the run that the messages of `script` form.
+async fn script_run(script: &Script) -> Result<RunMessages<Value>> {
+    let count = script.messages.len();
+    let ([queue, ..], _ids) = events(script, &tracker(count)).await?;
+    let run = one_run(queue, script.limit)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
     Ok(RunMessages::new(run, IDENTITY, shutdown))
 }
 
-/// Processes one key's queue as a key manager does. The head arrives as
-/// `arrival`, and each later message waits in the queue. A queued head
-/// starts the unit that `runs` takes from the queue.
+/// Processes one key's queue as a key manager does. When `free`, the head
+/// finds its key free and runs alone. Each later unit is the unit that
+/// `runs` takes from the queue.
 async fn drain<T, M>(
     mut queue: VecDeque<Event>,
     runs: Option<Runs>,
-    mut arrival: Arrival,
+    mut free: bool,
     handler: &T,
     services: Services<'_, Adapter, M>,
 ) where
@@ -415,14 +430,13 @@ async fn drain<T, M>(
     let alerts = Alerts::default();
     while let Some(head) = queue.pop_front() {
         let unit = match runs {
-            Some(runs) if arrival == Arrival::Queued => runs.gather(head, &mut queue),
+            Some(runs) if !free => runs.gather(head, &mut queue),
             _ => Unit::One(head),
         };
         match unit {
             Unit::One(event) => {
                 Box::pin(process_event(
                     event,
-                    arrival,
                     handler,
                     services,
                     IDENTITY,
@@ -434,7 +448,7 @@ async fn drain<T, M>(
                 Box::pin(process_run(run, handler, services, IDENTITY, &alerts)).await;
             }
         }
-        arrival = Arrival::Queued;
+        free = false;
     }
 }
 

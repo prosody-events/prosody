@@ -25,7 +25,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::tests::test_support::{FlakyMarkerDedup, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::keyed::{Arrival, Runs};
+use crate::consumer::partition::keyed::Runs;
 use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
 use crate::state::manager::test_manager;
@@ -224,7 +224,7 @@ async fn signaled_run(
         timer_manager: &timers,
         state_manager: &manager,
     };
-    let process = drain(queue, Runs::new(limit), Arrival::Queued, &handler, services);
+    let process = drain(queue, Runs::new(limit), false, &handler, services);
     let cancel = async {
         if let Some(outage) = outage {
             sleep(outage).await;

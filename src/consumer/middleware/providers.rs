@@ -224,7 +224,8 @@ where
 }
 
 /// The end returns the run's objects, so `post_flush` runs before the first
-/// `after_commit` of the run.
+/// `after_commit` of the run. The end joins lanes unless a message that ran
+/// requests a result.
 impl<H, T, O> RunCall for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
@@ -258,10 +259,14 @@ where
     {
         let (output, _objects) = first.into_parts();
         let list = run.ids().list(ran);
+        let requested =
+            (run.messages().iter().take(ran)).any(|message| message.message().response_requested());
+        let join = shares(DemandType::Normal, requested);
         end(
             &self.tables,
             &self.outbox,
             self.floor,
+            join,
             context,
             list,
             output,

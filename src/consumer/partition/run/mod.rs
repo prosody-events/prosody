@@ -18,7 +18,7 @@ use tracing::{Instrument, debug, debug_span, warn};
 
 use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
-use super::keyed::{Arrival, Rest, Run};
+use super::keyed::{Rest, Run};
 use crate::EventIdentity;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
@@ -112,7 +112,6 @@ async fn replay<T, S, M, P>(
 {
     process_event(
         UncommittedEvent::Message(message),
-        Arrival::Queued,
         handler,
         services,
         identity,
@@ -168,7 +167,7 @@ where
         dedup_id: calls.ids().head(),
     };
     let (outcome, ended, rest) = services
-        .dispatch(key.clone(), event, Arrival::Queued, |context| {
+        .dispatch(key.clone(), event, |context| {
             async {
                 let ran = RunHandler::on_run(handler, context.clone(), calls).await;
                 if !context.is_shutdown() {
