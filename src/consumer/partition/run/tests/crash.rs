@@ -190,7 +190,7 @@ where
     let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let tracker = tracker(script.messages.len());
     let ([queue, ..], _ids) = events(script, &tracker).await?;
-    drain(queue, runs, false, &handler, services).await;
+    drain(queue, runs, &handler, services).await;
     Ok(())
 }
 

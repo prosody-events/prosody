@@ -17,7 +17,7 @@
 //! of one calls no factory, and its object flushes alone. When the group
 //! fails, each member runs its own object alone, so the failure of one key
 //! never fails another key. An attempt with failure demand and one that
-//! requests a response never join. A lane wait is part of the phases at the
+//! requests a result never join. A lane wait is part of the phases at the
 //! end of an attempt, so it never counts as handler time.
 //!
 //! Give a definition a [`limit`](Definition::limit) to end runs and close

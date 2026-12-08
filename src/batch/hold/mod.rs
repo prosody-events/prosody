@@ -54,7 +54,7 @@ pub struct HoldGate {
     served: Notify,
 }
 
-/// Whether the objects of one run of the phases may join a lane, and the
+/// Whether the objects of one pass of the phases may join a lane, and the
 /// count of messages that gave them work.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand, one
@@ -69,7 +69,7 @@ pub struct HoldGate {
 #[derive(Clone, Copy, Default)]
 pub struct Share {
     /// The messages of the attempt: one for a single event, and the calls of
-    /// a run. `None` never joins.
+    /// a run.
     messages: Option<usize>,
 }
 

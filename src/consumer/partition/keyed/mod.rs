@@ -129,7 +129,6 @@ where
         M::Key: Hash,
         G::Unit: Debug,
         F: FnMut(G::Unit) -> Fut,
-        Fut: Future,
     {
         let shutdown_rx = &mut shutdown_rx;
 
@@ -202,7 +201,6 @@ where
         M::Key: Hash,
         G::Unit: Debug,
         F: FnMut(G::Unit) -> Fut,
-        Fut: Future,
     {
         let key = message.key();
         let hash_value = self.hash_state.hash_one(key);

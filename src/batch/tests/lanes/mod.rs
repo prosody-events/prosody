@@ -248,7 +248,8 @@ impl<S: Subject> Harness<'_, S> {
     }
 
     /// Runs one attempt under the handler timeout of the timeout layer.
-    /// Returns whether it succeeded, and `None` when its future dropped.
+    /// Returns whether it succeeded, and `None` when its future dropped. A
+    /// dropped run is cleared, as the guard of the dedup fold does.
     async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
         let join = shares(attempt.demand(), attempt.route == Route::Response);
@@ -285,7 +286,9 @@ impl<S: Subject> Harness<'_, S> {
             Some(after) => select! {
                 ok = timed => Some(ok),
                 () = sleep(after) => {
-                    clear(self.tables, context);
+                    if attempt.calls > 1 {
+                        clear(self.tables, context);
+                    }
                     None
                 }
             },

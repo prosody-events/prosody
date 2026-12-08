@@ -224,7 +224,7 @@ async fn signaled_run(
         timer_manager: &timers,
         state_manager: &manager,
     };
-    let process = drain(queue, Runs::new(limit), false, &handler, services);
+    let process = drain(queue, Runs::new(limit), &handler, services);
     let cancel = async {
         if let Some(outage) = outage {
             sleep(outage).await;

@@ -266,7 +266,8 @@ impl ModeConfiguration {
     /// The lanes of the subscription have at most this many members: the
     /// smallest of [`MAX_PLACES`], half the concurrency, and half of
     /// `max_uncommitted`. So half of the concurrency stays for other work. A
-    /// run member keeps one `max_uncommitted` permit for each of its messages.
+    /// run member keeps one `max_uncommitted` permit for each of its messages,
+    /// so half of `max_uncommitted` stays free only when no member is a run.
     ///
     /// # Errors
     ///

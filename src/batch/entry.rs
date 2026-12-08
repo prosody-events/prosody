@@ -1,4 +1,4 @@
-//! The state of one object in one run of the phases.
+//! The state of one object in one pass of the phases.
 
 use super::error::{BatchFailure, Method};
 use super::hold::Share;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::OwnedMutexGuard;
 
 /// The locked slot of one used definition, and the state of its object in
-/// the current run of the phases.
+/// the current pass of the phases.
 ///
 /// The slot is empty from the join of a lane until the lane gives the
 /// object back. Meanwhile the object waits in its seat, and the member's lane
@@ -31,7 +31,7 @@ pub struct Entry<B: Batch> {
     scope: Scope,
 }
 
-/// The state of one object in one run of the phases.
+/// The state of one object in one pass of the phases.
 enum Step<B: Batch> {
     Fresh,
     Prepared,
@@ -91,9 +91,8 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Phase 1. An object of a lane that `share` lets join waits for its
-    /// lane's vote. Without its own size, it counts the messages of `share`.
-    /// An object at its limit does not join, and runs its own step. When the
-    /// lane gives the object back, `exit` decides its step.
+    /// lane's vote. An object at its limit does not join, and runs its own
+    /// step. When the lane gives the object back, `exit` decides its step.
     pub(super) async fn phase_one(&mut self, share: Share, signal: Signal<'_>) -> Tally {
         if let Some(messages) = share.messages()
             && let Some(lane) = self.lane.as_ref()

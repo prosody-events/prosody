@@ -16,7 +16,7 @@ use tokio::time::sleep;
 #[derive(Clone, Copy)]
 pub struct Signal<'a>(&'a Clock);
 
-/// The clock of one run of the phases, or of one flight of a lane. It lives
+/// The clock of one pass of the phases, or of one flight of a lane. It lives
 /// on the future that it watches, so it allocates nothing.
 #[derive(Default)]
 pub(crate) struct Clock {

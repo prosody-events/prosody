@@ -160,8 +160,11 @@ async fn run(script: Script) -> Result<()> {
     let tracker = tracker(total);
     let (queues, ids) = events(&script, &tracker).await?;
     let runs = Runs::new(script.limit);
-    for queue in queues {
-        drain(queue, runs, true, &handler, services).await;
+    for mut queue in queues {
+        // The head finds its key free, so it runs alone.
+        let rest = queue.split_off(queue.len().min(1));
+        drain(queue, None, &handler, services).await;
+        drain(rest, runs, &handler, services).await;
     }
 
     let last = i64::try_from(total)? - 1;
@@ -414,13 +417,11 @@ async fn script_run(script: &Script) -> Result<RunMessages<Value>> {
     Ok(RunMessages::new(run, IDENTITY, shutdown))
 }
 
-/// Processes one key's queue as a key manager does. When `free`, the head
-/// finds its key free and runs alone. Each later unit is the unit that
-/// `runs` takes from the queue.
+/// Processes one key's queue: each unit that `runs` takes from the queue, or
+/// each event alone without `runs`.
 async fn drain<T, M>(
     mut queue: VecDeque<Event>,
     runs: Option<Runs>,
-    mut free: bool,
     handler: &T,
     services: Services<'_, Adapter, M>,
 ) where
@@ -430,8 +431,8 @@ async fn drain<T, M>(
     let alerts = Alerts::default();
     while let Some(head) = queue.pop_front() {
         let unit = match runs {
-            Some(runs) if !free => runs.gather(head, &mut queue),
-            _ => Unit::One(head),
+            Some(runs) => runs.gather(head, &mut queue),
+            None => Unit::One(head),
         };
         match unit {
             Unit::One(event) => {
@@ -448,7 +449,6 @@ async fn drain<T, M>(
                 Box::pin(process_run(run, handler, services, IDENTITY, &alerts)).await;
             }
         }
-        free = false;
     }
 }
 
