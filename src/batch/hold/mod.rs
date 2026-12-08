@@ -134,9 +134,9 @@ impl HoldGate {
 
     /// Closes the gate of the open attempt, records the start of its phases,
     /// and returns the attempt's row, the work that no serve moved out, and
-    /// the [`Share`] of its phases. That share counts the calls of the
-    /// session's run, or one. A gate without an open attempt stays as it is.
-    /// Only the leaf calls it. A commit that still waits gets `Terminated`.
+    /// the [`Share`] of its phases. A gate without an open attempt stays as
+    /// it is. Only the leaf calls it. A commit that still waits gets
+    /// `Terminated`.
     pub(super) fn close(&self) -> Option<(Armed, Owed, Share)> {
         let closed = {
             let mut state = self.state.lock();
@@ -145,11 +145,8 @@ impl HoldGate {
                 Hold::Open(armed) => {
                     let (epoch, start) = (armed.epoch, Instant::now());
                     state.hold = Hold::Closed { epoch, start };
-                    let messages = state.run.as_ref().map_or(1, |run| run.calls);
-                    let share = Share {
-                        messages: Some(messages),
-                    };
-                    Some((armed, owed, share))
+                    let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
+                    Some((armed, owed, Share { messages }))
                 }
                 hold => {
                     state.hold = hold;

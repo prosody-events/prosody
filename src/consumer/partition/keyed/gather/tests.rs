@@ -5,13 +5,12 @@
 //! `limit` messages. Every entry that does not join a run keeps its place.
 
 use std::collections::VecDeque;
-use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
 use futures::StreamExt;
-use futures::stream::{iter, once};
+use futures::stream::iter;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use tokio::sync::watch;
@@ -21,6 +20,7 @@ use super::{Gather, Member, Rest, Runs, Singles, Unit};
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::KeyManager;
+use crate::consumer::partition::keyed::test::held;
 use crate::heartbeat::Heartbeat;
 use crate::test_util::TEST_RUNTIME;
 
@@ -222,19 +222,9 @@ fn prop_key_manager_forms_runs() {
 
 async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
     let total = entries.len();
-    let (open_tx, open_rx) = watch::channel(false);
-    let (done_tx, done_rx) = watch::channel(0_usize);
+    let (open_rx, done_tx, end) = held(total);
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let units = Arc::new(Mutex::new(Vec::with_capacity(total)));
-    // The manager stops when its stream ends, so the stream ends only after
-    // every entry ran. A failed wait ends the stream early, or leaves the
-    // count short until the hang guard fails the test.
-    let end = once(async move {
-        open_tx.send_replace(true);
-        let mut done_rx = done_rx;
-        done_rx.wait_for(|done| *done == total).await.map(drop)
-    })
-    .filter_map(|_| ready(None::<Entry>));
 
     let manager = KeyManager::new(Runs { limit }, |unit: Unit<Entry>| {
         let units = units.clone();

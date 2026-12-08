@@ -372,7 +372,10 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
             key: Arc::from(format!("k{key}")),
             offset,
             payload: json!({ "id": format!("e{id}") }),
-            request: (step == Step::Request).then(request),
+            request: (step == Step::Request).then(|| {
+                let (id, peer) = (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
+                ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0))
+            }),
             ..Default::default()
         })?;
         ids.push(dedup_uuid_for_message(IDENTITY, &message));
@@ -380,12 +383,6 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
         queues[usize::from(key)].push_back(UncommittedEvent::Message(message));
     }
     Ok((queues, ids))
-}
-
-/// The result request of a [`Step::Request`] message.
-fn request() -> ResultRequest {
-    let (id, peer) = (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
-    ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0))
 }
 
 /// The run that a limit of `limit` gathers from the head of `queue`.

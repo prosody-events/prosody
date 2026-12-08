@@ -3,9 +3,8 @@
 //! The property runs keys over partitions on a paused clock. Each key runs
 //! its attempts one after another, and the attempts of different keys share
 //! the lanes of two `Merge` definitions. An attempt is one handler call, or
-//! the calls of a run, which joins a lane as one member. The oracles compare
-//! each attempt with a run of its key alone, and check the log of every
-//! object.
+//! the calls of a run. The oracles compare each attempt with a run of its key
+//! alone, and check the log of every object.
 
 mod committed;
 mod examples;

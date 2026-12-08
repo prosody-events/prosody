@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_stream::stream;
 use color_eyre::eyre::{Result, WrapErr, ensure};
-use futures::StreamExt;
 use futures::stream::{iter, once, pending};
+use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 use quickcheck_macros::quickcheck;
 use tokio::runtime::Builder;
@@ -58,20 +58,9 @@ fn runs_each_key_in_order(keys: Vec<u8>) -> Result<()> {
 
 async fn run_each_key_in_order(keys: Vec<u8>) -> Result<()> {
     let total = keys.len();
-    let (open_tx, open_rx) = watch::channel(false);
-    let (done_tx, done_rx) = watch::channel(0_usize);
+    let (open_rx, done_tx, end) = held(total);
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let trace = Arc::new(Mutex::new(Vec::with_capacity(2 * total)));
-
-    // The manager stops when its stream ends, so the stream ends only after
-    // every message ended. A message that never runs leaves the count short
-    // until the hang guard ends the run.
-    let end = once(async move {
-        open_tx.send_replace(true);
-        let mut done_rx = done_rx;
-        done_rx.wait_for(|done| *done == total).await.map(drop)
-    })
-    .filter_map(|_| ready(None));
 
     let manager = KeyManager::new(Singles, |(_, index): (u8, usize)| {
         let (trace, mut open, done) = (trace.clone(), open_rx.clone(), done_tx.clone());
@@ -109,6 +98,28 @@ async fn run_each_key_in_order(keys: Vec<u8>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Holds each handler until the stream gave all its messages, so each later
+/// message of a key waits in its queue. Returns the open signal, the count of
+/// ended messages, and the stream end, which waits until `total` ended. The
+/// manager stops at the end of its stream, so a message that never ends
+/// leaves the count short until the hang guard fails the test.
+pub(super) fn held<T>(
+    total: usize,
+) -> (
+    watch::Receiver<bool>,
+    watch::Sender<usize>,
+    impl Stream<Item = T>,
+) {
+    let (open_tx, open_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = watch::channel(0_usize);
+    let end = once(async move {
+        open_tx.send_replace(true);
+        done_rx.wait_for(|done| *done == total).await.map(drop)
+    })
+    .filter_map(|_| ready(None));
+    (open_rx, done_tx, end)
 }
 
 /// Verifies that in-flight handlers are allowed to complete during the grace

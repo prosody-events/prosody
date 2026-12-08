@@ -261,12 +261,11 @@ where
         let list = run.ids().list(ran);
         let requested =
             (run.messages().iter().take(ran)).any(|message| message.message().response_requested());
-        let join = shares(DemandType::Normal, requested);
         end(
             &self.tables,
             &self.outbox,
             self.floor,
-            join,
+            shares(DemandType::Normal, requested),
             context,
             list,
             output,
