@@ -11,7 +11,7 @@ use quanta::Instant;
 use quick_cache::sync::Cache;
 use quickcheck::{Arbitrary, Gen};
 
-use super::super::MonopolizationHandler;
+use super::super::{KeyIntervals, MonopolizationHandler};
 use crate::{Partition, TopicPartitionKey};
 
 pub(super) const TEST_TOPIC: &str = "test-topic";
@@ -31,7 +31,7 @@ pub(crate) struct WindowedCase {
     /// intervals is never inserted, exercising the untracked-key fast path.
     /// Start+length (not start/end) keeps every shrunk pair a valid,
     /// non-inverted interval.
-    keys: Vec<Vec<(u64, u64)>>,
+    pub(super) keys: Vec<Vec<(u64, u64)>>,
 }
 
 impl Arbitrary for WindowedCase {
@@ -85,15 +85,7 @@ impl WindowedCase {
                 intervals.insert(key(index), Arc::new(set));
             }
         }
-        MonopolizationHandler {
-            key_intervals: Some(intervals),
-            ..seeded(inner, threshold, window, reference)
-        }
-    }
-
-    /// The count of keys.
-    pub(crate) fn keys(&self) -> usize {
-        self.keys.len()
+        seeded(inner, threshold, window, reference, intervals)
     }
 
     /// The time from the handler's reference instant to the check instant.
@@ -131,7 +123,7 @@ impl WindowedCase {
 
 /// The key of index `index`. The run tests name the key of a run `k0`, so
 /// key 0 of a case is the run's key.
-pub(crate) fn key(index: usize) -> TopicPartitionKey {
+pub(super) fn key(index: usize) -> TopicPartitionKey {
     TopicPartitionKey::new(
         TEST_TOPIC.into(),
         TEST_PARTITION,
@@ -139,20 +131,21 @@ pub(crate) fn key(index: usize) -> TopicPartitionKey {
     )
 }
 
-/// A handler over `inner` with an empty interval cache, which a test seeds
-/// directly. No telemetry event loop runs.
+/// A handler over `inner` that reads the intervals of `key_intervals`, which
+/// a test seeds directly. No telemetry event loop runs.
 pub(super) fn seeded<T>(
     inner: T,
     threshold: f64,
     window: Duration,
     reference: Instant,
+    key_intervals: KeyIntervals,
 ) -> MonopolizationHandler<T> {
     MonopolizationHandler {
         handler: inner,
         topic: TEST_TOPIC.into(),
         partition: TEST_PARTITION,
         reference_instant: reference,
-        key_intervals: Some(Arc::new(Cache::new(16_usize))),
+        key_intervals: Some(key_intervals),
         monopolization_threshold: threshold,
         window_duration: window,
     }

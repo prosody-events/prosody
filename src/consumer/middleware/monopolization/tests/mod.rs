@@ -15,8 +15,9 @@ use tokio::time::sleep;
 
 mod case;
 
+pub(crate) use case::WindowedCase;
+use case::key;
 use case::{NANOS_PER_MS, TEST_PARTITION, TEST_TOPIC, interval_set, seeded};
-pub(crate) use case::{WindowedCase, key};
 
 #[derive(Clone)]
 struct MockProvider {
@@ -29,10 +30,6 @@ impl FallibleHandlerProvider for MockProvider {
     fn handler_for_partition(&self, _topic: Topic, _partition: Partition) -> Self::Handler {
         self.handler.clone()
     }
-}
-
-fn test_tp_key(key: &str) -> TopicPartitionKey {
-    TopicPartitionKey::new(TEST_TOPIC.into(), TEST_PARTITION, key.into())
 }
 
 fn create_key_event(
@@ -60,7 +57,7 @@ fn matches_model(case: &WindowedCase) -> bool {
     let reference = Instant::now();
     let handler = case.handler(ScriptedHandler::success(), reference);
     let now = reference + case.elapsed();
-    (0..case.keys()).all(|index| {
+    (0..case.keys.len()).all(|index| {
         handler.check_monopolization(&key(index), now).is_some() == case.monopolized(index)
     })
 }
@@ -77,19 +74,17 @@ fn check_monopolization_matches_windowed_overlap_model() {
 /// `threshold * window` is not monopolizing; one more nanosecond is.
 #[test]
 fn exact_threshold_occupancy_is_not_monopolizing() -> Result<()> {
+    let key_intervals = Arc::new(Cache::new(16_usize));
     let handler = seeded(
         ScriptedHandler::success(),
         0.9_f64,
         Duration::from_secs(100),
         Instant::now(),
+        Arc::clone(&key_intervals),
     );
-    let tp_key = test_tp_key("exact-threshold");
+    let tp_key = key(0);
     let now = handler.reference_instant + Duration::from_secs(100);
     let ninety_secs = Duration::from_secs(90).as_nanos() as u64;
-    let key_intervals = handler
-        .key_intervals
-        .as_ref()
-        .ok_or_else(|| eyre!("seeded handler must have a key cache"))?;
 
     let exact = interval_set(&[(0_u64, ninety_secs)]).ok_or_else(|| eyre!("non-empty pairs"))?;
     key_intervals.insert(tp_key.clone(), Arc::new(exact));
@@ -206,7 +201,7 @@ async fn window_sliding_removes_old_intervals() -> Result<()> {
     let reference = Instant::now();
     let key_intervals = Arc::new(Cache::new(16_usize));
     let window = Duration::from_secs(10);
-    let tp_key = test_tp_key("test-key");
+    let tp_key = key(0);
     let (tx, rx) = broadcast::channel(8_usize);
 
     // First execution occupies [0s, 9.1s]; the second runs [20.1s, 20.2s].
@@ -264,7 +259,7 @@ async fn open_interval_closed_on_completion() -> Result<()> {
     });
     let handler = provider.handler_for_partition(TEST_TOPIC.into(), TEST_PARTITION);
 
-    let tp_key = test_tp_key("test-key");
+    let tp_key = key(0);
     let start = handler.reference_instant;
     let end = start + Duration::from_secs(50);
     let far_future = end + Duration::from_secs(1_000);

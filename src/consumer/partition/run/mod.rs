@@ -138,12 +138,9 @@ where
     let calls = RunMessages::new(run, identity, services.shutdown_rx.clone());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
-        debug!(%key, "Prosody processes each message of a run alone, because two messages of \
-               the run have the same ID");
-        LENGTH.record(
-            calls.messages().len() as u64,
-            &[KeyValue::new("end", "repeated")],
-        );
+        let end = <&str>::from(SplitCause::Repeated);
+        LENGTH.record(calls.messages().len() as u64, &[KeyValue::new("end", end)]);
+        alerts.split(SplitCause::Repeated, calls.head().message());
         return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services

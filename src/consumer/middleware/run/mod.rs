@@ -82,6 +82,11 @@ pub(crate) enum Cut {
 
 /// Why a run processes each of its messages again, alone. The variant name
 /// in snake case is the `end` attribute of the run length metric.
+///
+/// A cause only labels the split: every split settles its sources and the
+/// results of its calls the same way. So the causes before a call and the
+/// causes after a call share one enum. A cause before a call splits through
+/// [`Ran::split`], which holds no call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
@@ -103,6 +108,8 @@ pub(crate) enum SplitCause {
     Stage,
     /// The key was over the monopolization threshold when the run started.
     Monopolized,
+    /// Two messages of the run have the same dedup id.
+    Repeated,
 }
 
 /// A layer at or above the dedup filter on the run path.
