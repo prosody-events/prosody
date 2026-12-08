@@ -52,10 +52,7 @@ pub(super) struct RunState {
 pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
 impl RunState {
-    /// The messages whose calls returned, while a later call of the run
-    /// runs. `None` in the first call. A call counts only when it returns, so
-    /// the messages never include the current one, and a checkpoint never
-    /// completes it.
+    /// The [`Returned`] messages of this run. `None` in the first call.
     pub(super) fn returned(&self) -> Option<Returned> {
         (self.calls > 0).then(|| Returned {
             ids: self.ids.clone(),
@@ -89,8 +86,8 @@ impl RunGate<'_> {
     /// Notes that the dedup ids of `returned` landed, so a later checkpoint
     /// of the run records only the ids after them. The [`Landed`] proof
     /// shows that a record call landed.
-    pub(crate) fn recorded(self, returned: &Returned, _: Landed) {
-        self.with_run(|run| run.recorded = returned.calls);
+    pub(crate) fn recorded(self, Returned { calls, .. }: Returned, _: Landed) {
+        self.with_run(|run| run.recorded = calls);
     }
 
     /// Counts one call of the run that returned, and locks the used slots of

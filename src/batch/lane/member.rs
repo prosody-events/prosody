@@ -121,9 +121,9 @@ impl<B: Batch> Seated<B> {
     /// Waits for the lane's vote. Gives a [`Voter`] when the group prepared,
     /// and the object otherwise.
     ///
-    /// The member takes its object back and runs alone when `signal` fires,
-    /// or when its linger ends while a flight runs. Once a flight holds the
-    /// object, the member waits for the flight.
+    /// The member takes its object back and runs it as its own when `signal`
+    /// fires, or when its linger ends while a flight runs. Once a flight
+    /// holds the object, the member waits for the flight.
     pub(crate) async fn vote(self, signal: Signal<'_>) -> Result<Voter<B>, (B, Out)> {
         let Token { lane, seat } = &self.0;
         let joined = lane.seats.lock().seats[*seat].joined;

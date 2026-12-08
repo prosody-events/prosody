@@ -81,7 +81,8 @@ impl Reply {
 
 impl<'a, B: Merge> Flight<'a, B> {
     /// Runs the group's first step. A group without a prepare flushes, and
-    /// each member gets the result. A group that prepared goes to the vote.
+    /// each member gets `Flushed` when the flush returns `Ok`. A group that
+    /// prepared goes to the vote.
     async fn start(mut self) -> Option<Prepared<'a, B>> {
         let Self { lane, signal, .. } = self;
         if lane.mock {
@@ -143,7 +144,8 @@ impl<'a, B: Merge> Prepared<'a, B> {
 }
 
 impl<B: Merge> Committed<'_, B> {
-    /// Flushes the group, and gives each member the result.
+    /// Flushes the group, and gives each member `Flushed` when the flush
+    /// returns `Ok`.
     async fn land(mut self) {
         let Flight { lane, signal, .. } = self.0;
         let flush = self.0.group.flush(signal);
@@ -195,8 +197,9 @@ impl<B> Lane<B> {
     }
 }
 
-/// Runs the phases of `group` for the members of the flight, and answers
-/// each member.
+/// Runs the phases of `group` for the members of the flight. The flight
+/// gives each answer that moves forward, and the manifest of the flight stops
+/// each other answer.
 pub(super) async fn fly<B: Merge>(lane: &Lane<B>, signal: Signal<'_>, group: B) {
     let keys = lane.seats.lock().flight.len();
     KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);

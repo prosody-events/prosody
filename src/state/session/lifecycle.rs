@@ -75,10 +75,17 @@ where
             return store(self, StageResult::Clean(Clean(())));
         }
         let evidence = new_evidence(inner, &names, self.message_marker(), run);
-        let alert = RetryAlert::default();
-        let result = stage(inner, inner.event, &names, evidence, SEAL, &alert).await;
-        if let StageResult::Clean(_) | StageResult::Staged(_) = result {
-            inner.overlay.dirty().clear_event(&inner.state_key.key);
+        let result = stage(
+            inner,
+            inner.event,
+            &names,
+            evidence,
+            SEAL,
+            &RetryAlert::default(),
+        )
+        .await;
+        if result.vote() == StageVote::Ready {
+            self.discard_dirty(&permit);
         }
         store(self, result)
     }
@@ -114,15 +121,10 @@ where
     }
 
     fn discard_dirty(&self, _permit: &OpPermit<'_>) {
-        // Sync, because the `Drop` of `EventStateScope` calls it.
         self.inner
             .overlay
             .dirty()
             .clear_event(&self.inner.state_key.key);
-    }
-
-    fn try_gate(&self) -> Option<OpPermit<'_>> {
-        self.inner.gate.try_read()
     }
 
     fn terminate(&self) {

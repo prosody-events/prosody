@@ -104,15 +104,14 @@ pub(super) struct Ticket(u32);
 /// has a row.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
-    /// The epoch of the run's latest call. `close` and `phase_start` read it
-    /// after the call returns.
+    /// The epoch of the run's latest call. `close` copies it into
+    /// `Hold::Closed`, which `phase_start` reads.
     epoch: AttemptEpoch,
     pub(super) used: u8,
     /// The error of the first serve that failed. It never changes.
     failed: Option<ApplyError>,
     /// The tickets of the call that runs. `None` from the return of a call to
-    /// the start of the next call of the run, so a use in that time fails
-    /// `Terminated`, and the end of a call drops its tickets.
+    /// the start of the next call, so a use in that time fails `Terminated`.
     tickets: Option<Tickets>,
 }
 
@@ -350,15 +349,18 @@ impl<'a> Holds<'a> {
                     Hold::Open(armed) => armed,
                     Hold::Closed { .. } => return Err(StateAccessError::Terminated),
                 };
-                let (used, failed, pinned) = (armed.used, armed.failed, armed.epoch == self.pinned);
-                let Some(tickets) = armed.tickets.as_mut().filter(|_| pinned) else {
+                let Some(tickets) = armed
+                    .tickets
+                    .as_mut()
+                    .filter(|_| armed.epoch == self.pinned)
+                else {
                     return Err(StateAccessError::Terminated);
                 };
-                if let Some(error) = failed {
+                if let Some(error) = armed.failed {
                     return Err(error.into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
-                    if used != 0 || !state.effects.is_empty() {
+                    if armed.used != 0 || !state.effects.is_empty() {
                         tickets.asked += 1;
                     }
                     tickets.asked

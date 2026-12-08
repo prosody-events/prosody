@@ -293,9 +293,10 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
     // Event 1 completes: its context is invalidated (cancel latched, exactly
     // what `PartitionEventContext::invalidate` does after every dispatch) and its
-    // scope drops, clearing event 1's dirty range.
+    // scope ends, clearing event 1's dirty range.
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
+    scope1.end().await;
     drop(scope1);
 
     // Event 2 for the same key on a fresh, live cancel watch buffers W.

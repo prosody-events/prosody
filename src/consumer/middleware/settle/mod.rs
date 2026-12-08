@@ -154,22 +154,22 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 ///
 /// # Errors
 ///
-/// The error of the checkpoint, or `Terminated` when shutdown stops a
-/// record.
+/// The error of the checkpoint, or `Terminated` when the event ends or
+/// shutdown stops a record.
 #[instrument(name = "context.commit", skip_all, err(level = "warn"))]
 pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let (steps, context) = (session.clone(), context.clone());
     run_to_end(&session, async move {
         let checkpoint = steps.checkpoint().await?;
-        let Some((persisted, returned)) = &checkpoint.completed else {
+        let Some((persisted, returned)) = checkpoint.completed else {
             return Ok(());
         };
         let Some((markers, count)) = returned.unrecorded() else {
             return Ok(());
         };
         let alert = RetryAlert::default();
-        let landed = record_all(&steps, markers, count, persisted, &alert, || {
+        let landed = record_all(&steps, markers, count, &persisted, &alert, || {
             context.is_shutdown()
         });
         let landed = landed.await.ok_or(StateAccessError::Terminated)?;
@@ -248,11 +248,7 @@ where
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
             match staged.promote(&alert, shutdown).await {
-                Some(proof) => {
-                    sources
-                        .record(&lifecycle, Persisted::Promoted(proof), &alert, shutdown)
-                        .await
-                }
+                Some(proof) => sources.record(&lifecycle, proof, &alert, shutdown).await,
                 None => None,
             }
         }

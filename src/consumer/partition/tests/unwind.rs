@@ -1,10 +1,9 @@
-//! Abnormal-exit fencing through [`guarded_dispatch`] — the single
-//! panic-unwind catch site, which `process_event` wraps every dispatch in
-//! (above `RetryHandler`'s own `EventHandler` impl). On an unwind the catch
-//! runs the gate-held terminal transition (close, discard, terminate — no epoch
-//! write) then resumes; on a dropped dispatch future the scope's `Drop` flips
-//! termination. Either way a handle the dispatch leaked past its attempt is
-//! fenced on the op's next effect, with zero orchestration by any caller.
+//! Exit fencing through [`guarded_dispatch`], the single panic-unwind catch
+//! site that `process_event` wraps every dispatch in. On a return or an
+//! unwind, `EventStateScope::end` closes the gate, discards the dirty cells,
+//! and terminates the session. An unwind then resumes. On a dropped dispatch
+//! future, the `Drop` of the scope only terminates. In each case, a handle
+//! that the dispatch leaked past its attempt fails at its next operation.
 
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
@@ -17,14 +16,17 @@ use crate::state::dirty::DirtyStore;
 use crate::state::manager::EventStateScope;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{EventRef, StateKey, StateName, StateType};
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use futures::poll;
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{Value, json};
+use std::future::ready;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -132,15 +134,13 @@ where
 /// stays Open, so the current-pin `commit()` falls through to the
 /// termination check and errors `Terminated`, not `SessionClosed`. Closing
 /// the gate under the panic is the catch's uniquely-pinned contribution
-/// here. The read-`Terminated` and empty-overlay postconditions are *also*
-/// produced by the `Drop` of [`EventStateScope`], which runs `terminate`
-/// and, when the gate is free, `discard_dirty` as the still-live scope
-/// unwinds. So deleting those from the catch alone is masked — Drop's
-/// `terminate` is pinned by
-/// [`dropped_dispatch_future_terminates_the_session`]. The catch's
-/// gate-held discard uniquely defeats residue from a mutator admitted
-/// *before* closure (the Arm D no-residue guarantee below), which the
-/// `Drop` cannot, because it never waits for the gate.
+/// here. The read-`Terminated` postcondition is also produced by the `Drop`
+/// of [`EventStateScope`], which runs `terminate` as the still-live scope
+/// unwinds. So a delete of `terminate` from `end` alone is masked. The
+/// `Drop` only terminates, and
+/// [`dropped_dispatch_future_terminates_the_session`] covers it. The discard
+/// in `end` waits for the gate, so it also removes the residue of a mutator
+/// admitted before the close.
 #[tokio::test]
 #[expect(
     clippy::panic,
@@ -214,8 +214,7 @@ async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
 /// Arm E — the dispatch future is DROPPED mid-flight (task cancellation),
 /// which no catch ever sees. The scope's `Drop` flips termination
 /// synchronously, so a handle leaked past it errors `Terminated`. The drop
-/// makes no claim about residue: it skips the discard while a parked
-/// mutator holds the gate. Falsify: remove
+/// makes no claim about residue: it only terminates. Falsify: remove
 /// `terminate()` from `EventStateScope::Drop` → the leaked read returns
 /// `Ok`.
 #[tokio::test]
@@ -246,6 +245,57 @@ async fn dropped_dispatch_future_terminates_the_session() -> Result<()> {
     match leaked.get().await {
         Err(CellStateError::Access(StateAccessError::Terminated)) => Ok(()),
         other => bail!("a dropped-future leak must error Terminated, got {other:?}"),
+    }
+}
+
+/// A dispatch that returns while a detached task holds the session gate.
+/// The end of the scope waits for the gate, and then discards the write of
+/// the event and terminates the session.
+///
+/// Falsify: remove `scope.end().await` from `guarded_dispatch`. The dispatch
+/// then completes while the gate is held, and the write stays in the buffer.
+#[tokio::test]
+async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
+    let fx = Fixture::new()?;
+    let session = fx.session();
+    let scope = EventStateScope::new(session.clone());
+    let context = MockEventContext::new().with_session(session.clone());
+    let leaked = handle(&context)?;
+    leaked.set(json!("written")).await?;
+
+    let (held_tx, held_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let holder = spawn(async move {
+        let _permit = session.close_gate().await;
+        held_tx.send(()).ok();
+        release_rx.await.ok();
+    });
+    held_rx
+        .await
+        .map_err(|_| eyre!("holder never took the gate"))?;
+
+    let dispatch = guarded_dispatch(&scope, ready(()));
+    tokio::pin!(dispatch);
+    ensure!(
+        poll!(&mut dispatch).is_pending(),
+        "the dispatch ended while a detached task held the gate"
+    );
+
+    release_tx
+        .send(())
+        .map_err(|()| eyre!("holder dropped its release channel"))?;
+    timeout(Duration::from_secs(5), dispatch)
+        .await
+        .map_err(|_| eyre!("the dispatch never ended"))?;
+    holder.await?;
+
+    ensure!(
+        fx.residue().await?.is_none(),
+        "the event's write stayed buffered"
+    );
+    match leaked.get().await {
+        Err(CellStateError::Access(StateAccessError::Terminated)) => Ok(()),
+        other => bail!("the ended session must be terminated, got {other:?}"),
     }
 }
 
@@ -354,8 +404,8 @@ impl EventHandler for PanicLeakHandler {
 /// Falsify: in `process_event`'s message arm, replace
 /// `guarded_dispatch(&scope, …).await` with `….await` (keeping the trailing
 /// `cloned_context.invalidate();`). With no catch, only
-/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate, and a
-/// discard when the gate is free; the gate stays open), so the leaked
+/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate only; the
+/// gate stays open), so the leaked
 /// `commit()` falls through to the termination check and errors
 /// `Terminated`, not `SessionClosed`. This is
 /// the half of the abnormal-exit fencing the direct-`guarded_dispatch` unit

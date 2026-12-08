@@ -339,10 +339,6 @@ where
 
     fn discard_dirty(&self, _permit: &OpPermit<'_>) {}
 
-    fn try_gate(&self) -> Option<OpPermit<'_>> {
-        self.gate.try_read()
-    }
-
     fn terminate(&self) {}
 
     fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, P> {

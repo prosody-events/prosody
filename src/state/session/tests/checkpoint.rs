@@ -1,7 +1,7 @@
 //! A checkpoint's Committed row never names a source.
 
 use super::{Fixture, message};
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::cell_suite::{Poison, value_cell};
 use crate::state::{EventRef, StateName, StateType, StoreOutcome, TimerEventRef};
@@ -93,8 +93,9 @@ async fn checkpoint(
         outcome.map(drop)
     };
     let rejected = poisoned.is_some_and(|index| in_scope[index] && written[index].is_some());
+    let category = result.as_ref().err().map(ClassifyError::classify_error);
     ensure!(
-        result.is_err() == rejected,
+        category == rejected.then_some(ErrorCategory::Permanent),
         "the checkpoint gave {result:?}, rejected {rejected}"
     );
     let lands = |index: usize| in_scope[index] && !rejected && written[index].is_some();

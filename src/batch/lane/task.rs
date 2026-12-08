@@ -28,7 +28,9 @@ enum Next<'a, B: Batch> {
     /// Waits for a join, a leave, or the deadline.
     Wait(Option<Instant>),
     /// Merges the object of the member that boarded last into the group of a
-    /// `Many` gathering.
+    /// `Many` gathering. The group stays in the gathering, because a move out
+    /// needs an else branch that cannot run, and a borrow of the group in the
+    /// variant fails the borrow checker.
     Merge(Merging<'a, B>),
     /// Makes the group object for the two boarded members. The clock fires
     /// at the deadline.
@@ -171,11 +173,10 @@ impl<B: Merge> Lane<B> {
     /// runs alone. A factory that failed with `error` or met the clock ends
     /// the gathering so.
     fn alone(&self, error: Option<&B::Error>) {
-        let mut seats = self.seats.lock();
-        seats.unboard();
-        let keys = seats.queue.len();
-        seats.answer(&self.wakes, Reply::stop, &self.subscription);
-        drop(seats);
+        let keys = self
+            .seats
+            .lock()
+            .answer(&self.wakes, Reply::stop, &self.subscription);
         self.failed("open", keys, error);
     }
 
@@ -239,7 +240,6 @@ impl<B: Batch> Drop for Closing<'_, B> {
         let lane = self.0;
         let mut seats = lane.seats.lock();
         seats.closed = true;
-        seats.unboard();
         seats.answer(&lane.wakes, Reply::returned, &lane.subscription);
         drop(seats);
         lane.wakes.iter().for_each(Notify::notify_one);

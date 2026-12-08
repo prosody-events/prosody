@@ -60,9 +60,8 @@ pub struct Promoted(pub(in crate::state) ());
 pub struct Clean(pub(in crate::state) ());
 
 /// Shows that the keyed state of an attempt is durable. Settle makes the
-/// required dedup record of a success only with it. The proof sets the
-/// order of the records: after a promote they run at once, and after a
-/// clean stage they run in offset order.
+/// required dedup record of a success only with it. It also selects the
+/// order of the records.
 pub enum Persisted {
     /// A promote finished.
     Promoted(Promoted),
@@ -126,7 +125,7 @@ pub enum StageVote {
     Abandoned,
 }
 
-/// One attempt's staged collections. Only the seal constructs this value.
+/// One attempt's staged collections. Only a stage constructs this value.
 #[must_use]
 pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(super) store: S,
@@ -194,27 +193,34 @@ impl<S: CellStore> Rejection<S> {
     pub(crate) async fn restore(
         self,
         alert: &RetryAlert,
-        shutdown: &(impl Fn() -> bool + Sync),
+        shutdown: impl Fn() -> bool + Sync,
     ) -> Option<StateAccessError> {
-        let (store, registry, key) = (&self.store, &self.registry, &self.key);
-        let restored = abort_stages(store, registry, key, &self.touched, alert, shutdown).await;
-        restored.then_some(self.error)
+        let Self {
+            store,
+            registry,
+            key,
+            touched,
+            error,
+        } = self;
+        abort_stages(&store, &registry, &key, &touched, alert, &shutdown)
+            .await
+            .then_some(error)
     }
 }
 
 impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
     /// Commits every staged collection. Promote writes only framework evidence
     /// and the cells that the stage wrote, so it repeats each failure until
-    /// the store accepts it. Returns `None` when shutdown stopped it, after
-    /// it removes the admission proof.
+    /// the store accepts it. Returns the proof that the state is durable, or
+    /// `None` when shutdown stopped it, after it removes the admission proof.
     #[must_use]
     pub(crate) async fn promote(
         self,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Sync,
-    ) -> Option<Promoted> {
+    ) -> Option<Persisted> {
         if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
-            return Some(Promoted(()));
+            return Some(Persisted::Promoted(Promoted(())));
         }
         unmark(&self.checks, &self.key).await;
         None
@@ -327,21 +333,18 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// holds the session gate, so no operation reads the buffer while it
     /// changes. The dirty store lives as long as the partition, so each event
     /// must clear its own cells. [`Self::reset`] calls it before the epoch
-    /// bump, and the `Drop` of
-    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it
-    /// when the gate is free. A successful [`Self::seal`] drained the buffer
-    /// already. Promote and restore never read the dirty buffer. The reload
+    /// bump, and
+    /// [`EventStateScope::end`](crate::state::manager::EventStateScope::end)
+    /// calls it under the closed gate. A successful [`Self::seal`] drained
+    /// the buffer already. Promote and restore never read the dirty buffer. The reload
     /// marker stays.
     fn discard_dirty(&self, permit: &OpPermit<'_>);
 
-    /// The session gate, when no operation holds it. A sync `Drop` uses it,
-    /// because it cannot wait.
-    fn try_gate(&self) -> Option<OpPermit<'_>>;
-
-    /// Marks this session terminated. It is sync and idempotent. The `Drop`
-    /// of [`EventStateScope`](crate::state::manager::EventStateScope) calls it
-    /// on every dispatch exit, also when a future drops mid-flight. The panic
-    /// unwind calls it under the held closed gate. After it, every op on any
+    /// Marks this session terminated. It is sync and idempotent.
+    /// [`EventStateScope::end`](crate::state::manager::EventStateScope::end)
+    /// calls it under the closed gate for a returned or a panicked dispatch.
+    /// The `Drop` of the scope calls it on every exit, also when a future
+    /// drops mid-flight. After it, every op on any
     /// clone fails: a read fails `Terminated`, and a mutation past the closed
     /// gate fails `SessionClosed`. It writes no epoch, so a leaked stale clone
     /// stays fenced by its old pin.

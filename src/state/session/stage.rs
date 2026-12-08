@@ -240,7 +240,6 @@ pub(super) fn new_evidence<B: StateBackend, L>(
 /// land after a restore reads the markers. Such a write carries this stage
 /// id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
-/// It never drains the buffer; the caller drains it after a successful stage.
 async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     event: EventRef,
@@ -293,10 +292,11 @@ async fn stage_event<B: StateBackend, L>(
     }))
 }
 
-/// Stages the collections `names` as `event`, under `evidence`, and repeats
-/// each failure per `step` until the store rejects the stage or shutdown
-/// stops it. A rejection holds the store's error and the touched
-/// collections, for a restore.
+/// Stages the collections `names` as `event`, under `evidence`. Repeats each
+/// failure until the store rejects the stage or shutdown stops it. `step`
+/// names the step in the log events. A rejection holds the store's error and
+/// the touched collections, for a restore. It never drains the buffer: the
+/// caller drains it after a successful stage.
 pub(super) async fn stage<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     event: EventRef,
@@ -305,10 +305,12 @@ pub(super) async fn stage<B: StateBackend, L>(
     step: Step<'_>,
     alert: &RetryAlert,
 ) -> StageResult<B::Cell, B::Checks> {
-    let shutdown = || session.termination.is_shutdown();
-    let outcome = retry_step(alert, shutdown, step, || {
-        stage_event(session, event, &evidence, names)
-    })
+    let outcome = retry_step(
+        alert,
+        || session.termination.is_shutdown(),
+        step,
+        || stage_event(session, event, &evidence, names),
+    )
     .await;
     match outcome {
         StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),

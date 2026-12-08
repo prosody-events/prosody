@@ -208,17 +208,21 @@ impl<B: Batch> Seating<B> {
         subscription.unplace();
     }
 
-    /// Ends the queue with `end` on the answer of each member. Aborts the
-    /// object of each member that left.
+    /// Ends the boarding and the queue with `end` on the answer of each
+    /// member, and returns the count of members. Aborts the object of each
+    /// member that left.
     fn answer(
         &mut self,
         wakes: &[Notify],
         end: fn(&mut Reply) -> bool,
         subscription: &Subscription,
-    ) {
+    ) -> usize {
+        self.unboard();
+        let members = self.queue.len();
         while let Some((index, _)) = self.queue.pop_back() {
             self.give_back(index, wakes, end, subscription);
         }
+        members
     }
 
     /// Ends the answer of the member of seat `index`, which no list holds,

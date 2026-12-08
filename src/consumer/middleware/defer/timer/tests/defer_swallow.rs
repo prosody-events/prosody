@@ -62,7 +62,7 @@ fn defer_handler<T>(
 
 /// Part A — the swallow: a staged-then-transient inner attempt swallowed
 /// into `Ok(Deferred)` stages nothing, records nothing, and commits the
-/// trigger; the dirty residue dies with the scope drop.
+/// trigger; the dirty residue dies at the end of the scope.
 /// Part B: a clean leaf success under the defer layer commits the trigger.
 #[tokio::test]
 async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
@@ -121,10 +121,10 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
         0,
         "the trigger never aborts"
     );
-    drop(scope);
+    scope.end().await;
     assert!(
         dirty.touched_collections(&key).is_empty(),
-        "the scope drop sweeps the swallowed attempt's dirty residue",
+        "the end of the scope sweeps the swallowed attempt's dirty residue",
     );
 
     // Part B: a clean leaf success commits the trigger.

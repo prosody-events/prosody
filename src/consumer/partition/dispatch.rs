@@ -40,10 +40,9 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// on its context under [`guarded_dispatch`], and then invalidates the
     /// context.
     ///
-    /// The session's scope drops last, while per-key serialization still
-    /// holds the key. Settle discards the dirty buffer under the gate, and the
-    /// `Drop` of the scope discards it again when the gate is free. So the
-    /// next event for this key reads no dirty state of this one.
+    /// [`guarded_dispatch`] ends the scope under the gate, while per-key
+    /// serialization still holds the key. So the next event for this key
+    /// reads no dirty state of this one.
     pub(super) async fn dispatch<F, Fut>(
         self,
         key: Key,
@@ -196,11 +195,9 @@ async fn process_timer<T, S, M, P>(
 /// Runs the dispatch of one unit under a panic-unwind guard. It is the one
 /// catch site above every [`EventHandler`] impl, retry included.
 ///
-/// On the normal path it returns the dispatch's output, and the caller then
-/// invalidates the context. On an unwind it closes the gate, discards the
-/// dirty overlay, and terminates the session. The gate permit waits for each
-/// admitted mutation, so a detached operation lands before the discard. Then
-/// it resumes the unwind, so a panic still stops the partition task.
+/// On every exit, normal or unwind, it ends the scope: it closes the gate,
+/// discards the dirty overlay, and terminates the session. On an unwind it
+/// then resumes, so a panic still stops the partition task.
 ///
 /// It writes no epoch. Termination fences the reads of a leaked handle, and
 /// the closed gate fences its mutations, `commit()` included.
@@ -209,17 +206,9 @@ where
     S: EventSession,
     F: Future,
 {
-    match AssertUnwindSafe(dispatch).catch_unwind().await {
-        Ok(output) => output,
-        Err(panic) => {
-            let session = scope.handle();
-            let permit = session.close_gate().await;
-            session.discard_dirty(&permit);
-            session.terminate();
-            drop(permit);
-            resume_unwind(panic)
-        }
-    }
+    let output = AssertUnwindSafe(dispatch).catch_unwind().await;
+    scope.end().await;
+    output.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// Builds a message processing stream with filtering over `records`, which

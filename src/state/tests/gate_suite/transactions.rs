@@ -167,14 +167,14 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
 }
 
 /// The scope of a dropped event terminates the session while a detached
-/// checkpoint stages. The checkpoint holds the gate, so the scope does not
-/// discard the buffer. The checkpoint stops at its next await: it fails
+/// checkpoint stages. The scope drop only terminates. The checkpoint stops
+/// at its next await: it fails
 /// `Terminated` and writes nothing more to the store, so it cannot write over
 /// the next owner of the key.
 #[test]
 pub(super) fn checkpoint_after_scope_drop_writes_nothing() -> Result<()> {
     runtime()?.block_on(async {
-        let fx = GateFixture::new("gate_checkpoint_discard")?;
+        let fx = GateFixture::new("gate_checkpoint_scope_drop")?;
         seed_committed_v(&fx, &Value::from("A")).await?;
         let session = fx.session(1);
         let handle = value_state::<JsonCodec>("v")

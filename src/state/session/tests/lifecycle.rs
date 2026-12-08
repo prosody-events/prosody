@@ -327,64 +327,61 @@ async fn run(trace: Trace) -> Result<()> {
             floor: Floor::Unset,
             buffered: false,
         };
-        // The scope drops at the end of this block — the production per-event
-        // lifetime that clears the shared dirty buffer.
-        {
-            let scope = fx.session(event);
-            let session = scope.handle();
+        let scope = fx.session(event);
+        let session = scope.handle();
 
-            for op in &ev.ops {
-                if !apply_value_op(&session, &fx.value_name, *op, model.clone(), &mut ev_model)
-                    .await?
-                {
-                    bail!("an op outcome or read diverged from the model");
-                }
-            }
-
-            match ev.outcome {
-                Outcome::Commit => {
-                    let stage = checked_seal(&fx, &session, event, ev_model.buffered).await?;
-                    // The driver simulates the settle boundary's marker
-                    // record — a direct dedup write, strictly after the
-                    // stage (the session exposes no marker write; the real
-                    // one is settlement-module-private).
-                    fx.dedup.insert(dedup_id).await?;
-                    if let StageResult::Staged(staged) = stage {
-                        promote_staged(&fx, staged).await?;
-                    }
-                    // Commit advances the model (last-writer-wins).
-                    model = ev_model.scratch;
-                }
-                Outcome::Abort => {
-                    if let StageResult::Staged(staged) =
-                        checked_seal(&fx, &session, event, ev_model.buffered).await?
-                    {
-                        drop(staged);
-                        // Admission probes the raw cells. The loop-tail reads
-                        // would heal a rollback that skipped its store call.
-                        fx.admit_value().await?;
-                    }
-                    // Post-commit ops roll back to their `prev`, which the
-                    // stage captured *after* the `commit()` landed — the
-                    // `commit()`-landed snapshot.
-                    model = ev_model.floor.resolve(model);
-                }
-                Outcome::Reset => {
-                    let _ = session.seal(RunList::default()).await;
-                    // Reset restores the stage: a raw probe before the
-                    // loop-tail admission, which would heal a skipped restore.
-                    session.reset(RepinProof::for_test()).await;
-                    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
-                    model = ev_model.floor.resolve(model);
-                }
-                // Handler-error path: no seal, no `reset`. Only the scope's
-                // `Drop` clears the buffered write — but a `commit()` already
-                // wrote its snapshot through, and it must survive.
-                Outcome::Failed => {
-                    model = ev_model.floor.resolve(model);
-                }
+        for op in &ev.ops {
+            if !apply_value_op(&session, &fx.value_name, *op, model.clone(), &mut ev_model).await? {
+                bail!("an op outcome or read diverged from the model");
             }
         }
+
+        match ev.outcome {
+            Outcome::Commit => {
+                let stage = checked_seal(&fx, &session, event, ev_model.buffered).await?;
+                // The driver simulates the settle boundary's marker
+                // record — a direct dedup write, strictly after the
+                // stage (the session exposes no marker write; the real
+                // one is settlement-module-private).
+                fx.dedup.insert(dedup_id).await?;
+                if let StageResult::Staged(staged) = stage {
+                    promote_staged(&fx, staged).await?;
+                }
+                // Commit advances the model (last-writer-wins).
+                model = ev_model.scratch;
+            }
+            Outcome::Abort => {
+                if let StageResult::Staged(staged) =
+                    checked_seal(&fx, &session, event, ev_model.buffered).await?
+                {
+                    drop(staged);
+                    // Admission probes the raw cells. The loop-tail reads
+                    // would heal a rollback that skipped its store call.
+                    fx.admit_value().await?;
+                }
+                // Post-commit ops roll back to their `prev`, which the
+                // stage captured *after* the `commit()` landed — the
+                // `commit()`-landed snapshot.
+                model = ev_model.floor.resolve(model);
+            }
+            Outcome::Reset => {
+                let _ = session.seal(RunList::default()).await;
+                // Reset restores the stage: a raw probe before the
+                // loop-tail admission, which would heal a skipped restore.
+                session.reset(RepinProof::for_test()).await;
+                assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
+                model = ev_model.floor.resolve(model);
+            }
+            // Handler-error path: no seal, no `reset`. Only the end of
+            // the scope clears the buffered write. A `commit()` already
+            // wrote its snapshot through, and it must survive.
+            Outcome::Failed => {
+                model = ev_model.floor.resolve(model);
+            }
+        }
+        // The scope ends after the outcome, as in production. Its end clears
+        // the shared dirty buffer.
+        scope.end().await;
 
         fx.admit_value().await?;
 

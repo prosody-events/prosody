@@ -41,8 +41,8 @@ pub(super) enum Extent {
 ///
 /// Each checkpoint owns its stage result: it never fills the session's stage
 /// slot, and it promotes its stage before it returns. The stage's event is
-/// [`StageId::event`], and its markers name the messages that `emptied`
-/// holds. The proof borrows the permit of its flush, so no keyed-state
+/// [`StageId::event`], and its markers name the messages that the
+/// checkpoint completes. The proof borrows the permit of its flush, so no keyed-state
 /// change comes between the flush, the stage, and the promote. The drain
 /// runs only after the promote, so a failed checkpoint keeps the buffer, and
 /// the end of the attempt stages the same changes again.
@@ -50,8 +50,7 @@ pub(super) enum Extent {
 /// # Errors
 ///
 /// The store's rejection of the stage, after a restore of the touched
-/// collections. `Terminated` when shutdown or the end of the event stops a
-/// step.
+/// collections. `Terminated` when shutdown stops a step.
 ///
 /// [`StageId::event`]: crate::state::marker::StageId::event
 pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
@@ -80,14 +79,12 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     let shutdown = || inner.termination.is_shutdown();
     let persisted = match stage(inner, event, &names, evidence, STAGE, &alert).await {
         StageResult::Clean(clean) => Persisted::Clean(clean),
-        StageResult::Staged(staged) => Persisted::Promoted(
-            staged
-                .promote(&alert, shutdown)
-                .await
-                .ok_or(StateAccessError::Terminated)?,
-        ),
+        StageResult::Staged(staged) => staged
+            .promote(&alert, shutdown)
+            .await
+            .ok_or(StateAccessError::Terminated)?,
         StageResult::Rejected(rejection) => {
-            let error = rejection.restore(&alert, &shutdown).await;
+            let error = rejection.restore(&alert, shutdown).await;
             return Err(error.unwrap_or(StateAccessError::Terminated));
         }
         StageResult::Abandoned => return Err(StateAccessError::Terminated),
