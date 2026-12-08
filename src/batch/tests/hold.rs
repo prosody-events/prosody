@@ -1,13 +1,15 @@
 //! The hold gate: which accesses it allows, and the keyed-state commit that
 //! a handler makes in the middle of its call.
 
+use super::foreign::Erased;
+use super::phases::{Subject, Typed};
 use super::{
-    Call, Fault, Log, Make, PLAIN, ProbeError, SCRIPTS, attempt, context, guarded, output,
-    subscribe,
+    Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, SCRIPTS, attempt, context,
+    guarded, output, subscribe,
 };
 use crate::batch::{
-    ApplyError, AttemptError, Factory, HoldError, HoldGate, Layout, OpenError, PhaseFailure,
-    batch_async, register,
+    ApplyError, AttemptError, Factory, HoldError, HoldGate, Holding, Layout, OpenError,
+    PhaseFailure, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::RunIds;
@@ -141,28 +143,17 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
 
 /// An access after the handler call returned fails `Terminated`. An access
 /// with the handle of another subscription, or on a context whose leaf has
-/// no batch tables, fails `Unregistered`.
+/// no batch tables, fails `Unregistered`. No refused access makes an object.
 #[tokio::test(start_paused = true)]
 async fn accesses_outside_the_attempt_fail() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
-    let ((foreign, ..), _) = subscribe(SCRIPTS, &log)?;
-    let outer = context(StageVote::Ready);
-    let inside = guarded(attempt(&tables, outer.clone(), |context| async move {
-        Ok::<_, ProbeError>(context.batch(&foreign).map(drop))
-    }))
-    .await?;
-    ensure!(output(inside)? == Err(HoldError::Unregistered));
-    ensure!(outer.batch(&a).map(drop) == Err(HoldError::Terminated));
+    guarded(outside::<Typed>()).await?
+}
 
-    let bare = context(StageVote::Ready);
-    let unarmed = guarded(attempt(&(), bare, |context| async move {
-        Ok::<_, ProbeError>(context.batch(&a).map(drop))
-    }))
-    .await?;
-    ensure!(output(unarmed)? == Err(HoldError::Unregistered));
-    ensure!(log.entries().is_empty());
-    Ok(())
+/// [`accesses_outside_the_attempt_fail`] through the batch of a language
+/// client.
+#[tokio::test(start_paused = true)]
+async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
+    guarded(outside::<Erased>()).await?
 }
 
 /// A failed flush during a commit fails the commit with the flush's
@@ -285,6 +276,37 @@ fn prop_run_budget_keeps_half_for_the_end() {
         Ok(true)
     }
     QuickCheck::new().quickcheck(property as fn(u16, Vec<u16>) -> Result<bool>);
+}
+
+/// Checks [`accesses_outside_the_attempt_fail`] for subject `S`, through the
+/// sync definition 0 and the async definition 2.
+async fn outside<S: Subject>() -> Result<()> {
+    let log = Log::default();
+    let (handles, tables) = S::subscribe([PLAIN; OBJECTS], &log)?;
+    let (other, _) = S::subscribe([PLAIN; OBJECTS], &log)?;
+    let refused = |context: &Holding<Context, ()>, handles: &S::Handles| {
+        [0, 2].map(|id| S::refusal(context, handles, id))
+    };
+    let (handles, other) = (&handles, &other);
+    let unregistered = [Some(HoldError::Unregistered); 2];
+
+    let bare = attempt(&(), context(StageVote::Ready), |holding| async move {
+        Ok::<_, ProbeError>(refused(&holding, handles))
+    });
+    let bare = output(bare.await)?;
+    ensure!(bare == unregistered, "the bare accesses gave {bare:?}");
+
+    let inside = attempt(&tables, context(StageVote::Ready), |holding| async move {
+        let inside = refused(&holding, other);
+        Ok::<_, ProbeError>((holding, inside))
+    });
+    let (kept, inside) = output(inside.await)?;
+    ensure!(inside == unregistered, "the accesses gave {inside:?}");
+    let late = refused(&kept, handles);
+    let terminated = [Some(HoldError::Terminated); 2];
+    ensure!(late == terminated, "the late accesses gave {late:?}");
+    ensure!(log.entries().is_empty(), "an access made an object");
+    Ok(())
 }
 
 /// A context over a real session that registers the `cart` collection, the

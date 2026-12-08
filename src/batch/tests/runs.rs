@@ -7,10 +7,17 @@
 //! the calls of the run. A checkpoint in a call flushes each object that the
 //! run used so far. A handle of one call fails `Terminated` once the call
 //! returns.
+//!
+//! Each check runs for a Rust batch and for the batch of a language client.
+//! A dropped run aborts a client object only when an access came after the
+//! last checkpoint that flushed it.
 
+use super::foreign::Erased;
+use super::phases::{Subject, Typed};
 use super::probe::{Script as Def, weight};
-use super::{Call, Fault, Log, PLAIN, ProbeError, Tables, commit, context, paused, subscribe};
-use crate::batch::{HoldError, Holding, Tables as _, abort, call, clear, end};
+use super::{Call, Fault, Log, OBJECTS, PLAIN, ProbeError, commit, context, drain, paused};
+use crate::batch::tables::Tables;
+use crate::batch::{HoldError, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
 use crate::consumer::middleware::run::RunIds;
@@ -42,22 +49,26 @@ enum Close {
 /// and how the run closes.
 #[derive(Clone, Debug)]
 struct Script {
-    calls: Vec<([bool; 2], bool)>,
-    limits: [(Option<NonZeroUsize>, bool); 2],
+    calls: Vec<([bool; OBJECTS], bool)>,
+    limits: [(Option<NonZeroUsize>, bool); OBJECTS],
     close: Close,
 }
 
 impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
         let len = usize::arbitrary(g) % 6 + 1;
-        let mut limit = || {
-            let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
-            (limit, bool::arbitrary(g))
-        };
         Self {
-            limits: [limit(), limit()],
+            limits: [(); OBJECTS].map(|()| {
+                let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
+                (limit, bool::arbitrary(g))
+            }),
             calls: (0..len)
-                .map(|_| ([bool::arbitrary(g), bool::arbitrary(g)], bool::arbitrary(g)))
+                .map(|_| {
+                    (
+                        [(); OBJECTS].map(|()| bool::arbitrary(g)),
+                        bool::arbitrary(g),
+                    )
+                })
                 .collect(),
             close: *g
                 .choose(&[Close::End, Close::Abort, Close::Drop])
@@ -77,21 +88,30 @@ impl Arbitrary for Script {
 /// of earlier calls, so a fold removes only the test wrapper.
 #[test]
 fn prop_run_ends_each_object_once() {
-    fn property(script: Script) -> TestResult {
-        paused(run(script))
-    }
-    QuickCheck::new().quickcheck(property as fn(Script) -> TestResult);
+    QuickCheck::new()
+        .quickcheck((|script| paused(run::<Typed>(script))) as fn(Script) -> TestResult);
 }
 
-async fn run(script: Script) -> Result<()> {
+/// [`prop_run_ends_each_object_once`] through the batch of a language
+/// client. An absent method gets no call. A dropped run aborts each object
+/// with `abort` that an access touched after its last checkpoint, and no
+/// other object.
+#[test]
+fn prop_foreign_run_ends_each_object_once() {
+    QuickCheck::new()
+        .quickcheck((|script| paused(run::<Erased>(script))) as fn(Script) -> TestResult);
+}
+
+/// The run of `script` through subject `S`, against its model.
+async fn run<S: Subject>(script: Script) -> Result<()> {
     let script = &script;
     let log = Log::default();
-    let [first, second] = script.limits.map(|(limit, sized)| Def {
+    let defs = script.limits.map(|(limit, sized)| Def {
         limit,
         sized,
         ..PLAIN
     });
-    let ((a, b, _), tables) = subscribe([first, second, PLAIN], &log)?;
+    let (handles, tables) = S::subscribe(defs, &log)?;
     let mut context = context(StageVote::Ready);
     context
         .state(Registered::new(LifecycleAccess))?
@@ -105,23 +125,18 @@ async fn run(script: Script) -> Result<()> {
             context = next_call(context).await;
         }
         if let Some(earlier) = leaked.take() {
-            let access = Holding::batch(&earlier, &a).map(drop);
+            let access = S::refusal(&earlier, &handles, 0);
             ensure!(
-                access == Err(HoldError::Terminated),
+                access == Some(HoldError::Terminated),
                 "a handle of call {} gave {access:?} in call {index}",
                 index - 1
             );
         }
-        let (a, b, kept) = (&a, &b, &mut leaked);
+        let (handles, kept) = (&handles, &mut leaked);
         let called = call(&tables, &(), context.clone(), |holding| async move {
             *kept = Some(holding.clone());
-            for (handle, used) in [a, b].into_iter().zip(used) {
-                if used {
-                    let mut object = holding
-                        .batch(handle)
-                        .map_err(|_| ProbeError(ErrorCategory::Terminal))?;
-                    object.hold(index, Fault::default());
-                }
+            for id in (0..OBJECTS).filter(|&id| used[id]) {
+                S::hold(&holding, handles, id, index, Fault::default()).await?;
             }
             if checkpoint {
                 commit(&holding)
@@ -133,9 +148,9 @@ async fn run(script: Script) -> Result<()> {
         .await;
         ensure!(called.is_ok(), "call {index} failed");
         if let Some(kept) = &leaked {
-            let access = Holding::batch(kept, a).map(drop);
+            let access = S::refusal(kept, handles, 0);
             ensure!(
-                access == Err(HoldError::Terminated),
+                access == Some(HoldError::Terminated),
                 "a handle of call {index} gave {access:?} after it returned"
             );
         }
@@ -167,14 +182,15 @@ async fn run(script: Script) -> Result<()> {
             let Ok(flushed) = flushed else {
                 bail!("the end failed");
             };
-            Tables::post_flush(flushed.into_parts().1).await;
+            S::Tables::post_flush(flushed.into_parts().1).await;
         }
         Close::Abort => abort(&tables, &context).await,
         Close::Drop => clear(&tables, &context),
     }
+    drain(&log).await;
 
-    for id in 0..2 {
-        let (calls, expected) = (log.calls(id), expected(script, id));
+    for id in 0..OBJECTS {
+        let (calls, expected) = (log.calls(id), expected::<S>(script, id));
         ensure!(
             calls == expected,
             "object {id}: {calls:?}, model {expected:?}"
@@ -183,13 +199,22 @@ async fn run(script: Script) -> Result<()> {
     Ok(())
 }
 
-/// The calls that the log of object `id` holds after `script`: none for an
-/// unused object. A used object is made, flushes once for each checkpoint
-/// from its first use on, and then closes.
-fn expected(script: &Script, id: usize) -> Vec<Call> {
+/// The calls that the log of object `id` of subject `S` holds after
+/// `script`: none for an unused object. A used object is made, flushes once
+/// for each checkpoint from its first use on, and then closes. A dropped run
+/// of a subject whose drop aborts also aborts an object that an access
+/// touched after its last checkpoint. The calls that subject `S` lacks are
+/// left out.
+fn expected<S: Subject>(script: &Script, id: usize) -> Vec<Call> {
+    // An access marks a client object as owing its abort, and a checkpoint
+    // flush clears the mark. A call's accesses come before its checkpoint.
+    let owes = (script.calls.iter().rev())
+        .take_while(|(_, checkpoint)| !checkpoint)
+        .any(|(uses, _)| uses[id]);
     let close: &[Call] = match script.close {
         Close::End => &[Call::Flush, Call::PostFlush, Call::Dropped],
         Close::Abort => &[Call::Abort, Call::Dropped],
+        Close::Drop if S::DROP_ABORTS && owes => &[Call::Abort, Call::Dropped],
         Close::Drop => &[Call::Dropped],
     };
     let Some(first) = script.calls.iter().position(|(uses, _)| uses[id]) else {
@@ -200,7 +225,8 @@ fn expected(script: &Script, id: usize) -> Vec<Call> {
         .filter(|(_, checkpoint)| *checkpoint);
     let made = [Call::Made].into_iter();
     let flushes = repeat_n(Call::Flush, checkpoints.count());
-    made.chain(flushes).chain(close.iter().copied()).collect()
+    let calls = made.chain(flushes).chain(close.iter().copied());
+    calls.filter(|&call| S::has(id, call)).collect()
 }
 
 /// Whether an object that the first `ran` calls of `script` used is at its
@@ -208,7 +234,7 @@ fn expected(script: &Script, id: usize) -> Vec<Call> {
 /// and each call holds the record of its index. An object without its own
 /// size counts the calls of the run.
 fn reached(script: &Script, ran: usize) -> bool {
-    (0..2).any(|id| {
+    (0..OBJECTS).any(|id| {
         let (limit, sized) = script.limits[id];
         let mut used = (0..ran).filter(|&call| script.calls[call].0[id]).peekable();
         let size = match (used.peek(), sized) {

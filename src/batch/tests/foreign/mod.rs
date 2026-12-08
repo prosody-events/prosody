@@ -4,11 +4,10 @@
 
 mod definitions;
 
-use super::phases::Subject;
+use super::phases::{Subject, refused};
 use super::probe::Probe;
 use super::{
-    Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, Script, attempt, commit, context,
-    drain,
+    Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, Script, attempt, context, drain,
 };
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
@@ -22,15 +21,15 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
-use futures::future::{BoxFuture, join, pending, ready};
+use futures::future::{BoxFuture, join, ready};
 use parking_lot::Mutex as SyncMutex;
 use std::any::Any;
 use std::array::from_fn;
 use std::error::Error;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
-use tokio::select;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::yield_now;
 
@@ -166,9 +165,10 @@ impl Subject for Erased {
         let definitions = makes
             .iter()
             .map(|make| {
+                let limit = make.script.limit.map(NonZeroUsize::get);
                 let make = make.clone();
                 let factory = Maker(move || ready(Ok(fake(&make))).boxed());
-                ForeignDefinition::new(Box::new(factory), None, NO_KEYS, None, None)
+                ForeignDefinition::new(Box::new(factory), None, ["limit"], None, limit)
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, _lanes) = register(foreign_set(definitions)?, Layout::alone(1))?;
@@ -179,17 +179,32 @@ impl Subject for Erased {
         context: &Holding<Context, ()>,
         (handles, makes): &Self::Handles,
         id: usize,
+        record: usize,
         fault: Fault,
     ) -> Result<(), ProbeError> {
+        let failed = ProbeError(ErrorCategory::Terminal);
         let guard = match id {
             2 => DynEventContext::batch_async(context, &handles[id]).await,
             _ => DynEventContext::batch(context, &handles[id], &mut || Ok(fake(&makes[id]))),
         };
-        let held = guard.ok().and_then(|guard| {
-            let fake = (&*guard as &dyn Any).downcast_ref::<Fake<Probe>>()?;
-            fake.with(|probe| probe.hold(0, fault))
-        });
-        held.ok_or(ProbeError(ErrorCategory::Terminal))
+        let guard = guard.map_err(|_| failed)?;
+        let fake = (&*guard as &dyn Any)
+            .downcast_ref::<Fake<Probe>>()
+            .ok_or(failed)?;
+        fake.with(|probe| probe.hold(record, fault)).ok_or(failed)
+    }
+
+    fn refusal(
+        context: &Holding<Context, ()>,
+        (handles, makes): &Self::Handles,
+        id: usize,
+    ) -> Option<HoldError> {
+        refused(match id {
+            2 => DynEventContext::batch_async(context, &handles[id]).now_or_never(),
+            _ => Some(DynEventContext::batch(context, &handles[id], &mut || {
+                Ok(fake(&makes[id]))
+            })),
+        })
     }
 
     fn has(id: usize, call: Call) -> bool {
@@ -288,73 +303,6 @@ async fn a_wait_past_the_attempt_fails() -> Result<()> {
     drain(&log).await;
     let lost = [Call::Made, Call::Abort, Call::Dropped];
     ensure!(log.calls(2) == lost, "the object: {:?}", log.calls(2));
-    Ok(())
-}
-
-/// The erased accessors refuse a handle of another subscription, and a use
-/// after the handler returned. Neither makes an object.
-#[tokio::test]
-async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
-    let log = Log::default();
-    let ((handles, makes), tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
-    let ((other, _), _) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
-    // The refusal of the sync and of the async access. An access that waits
-    // or does not fail with a hold error gives `None`.
-    let refused = |context: &Holding<Context, ()>, handles: &[ForeignHandle]| {
-        let mut make = || Ok(fake(&makes[0]));
-        let held = DynEventContext::batch(context, &handles[0], &mut make).map(drop);
-        let opened = DynEventContext::batch_async(context, &handles[2]).now_or_never();
-        [Some(held), opened.map(|opened| opened.map(drop))].map(|access| match access {
-            Some(Err(OpenError::Hold(error))) => Some(error),
-            _ => None,
-        })
-    };
-    let kept = attempt(&tables, context(StageVote::Ready), |context| async move {
-        let refused = refused(&context, &other);
-        Ok::<_, ProbeError>((context, refused))
-    })
-    .await;
-    let (context, inside) = kept?.into_parts().0;
-
-    let unregistered = [Some(HoldError::Unregistered); 2];
-    ensure!(inside == unregistered, "the accesses gave {inside:?}");
-    let late = refused(&context, &handles);
-    let terminated = [Some(HoldError::Terminated); 2];
-    ensure!(late == terminated, "the late accesses gave {late:?}");
-    ensure!(log.entries().is_empty(), "an access made an object");
-    Ok(())
-}
-
-/// A checkpoint flushes each object. When the attempt's future then drops,
-/// an object that the handler accessed again after the checkpoint aborts.
-/// An object that the handler did not access again does not abort.
-#[tokio::test]
-async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {
-    let log = Log::default();
-    let (handles, tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
-    let parked = Notify::new();
-    let (handles, parked) = (&handles, &parked);
-    let running = attempt(&tables, context(StageVote::Ready), |context| async move {
-        let fault = Fault::default();
-        Erased::hold(&context, handles, 0, fault).await?;
-        Erased::hold(&context, handles, 2, fault).await?;
-        commit(&context)
-            .await
-            .map_err(|_| ProbeError(ErrorCategory::Terminal))?;
-        Erased::hold(&context, handles, 0, fault).await?;
-        parked.notify_one();
-        pending::<Result<(), ProbeError>>().await
-    });
-    select! {
-        _ = running => bail!("the attempt ended"),
-        () = parked.notified() => {}
-    }
-
-    drain(&log).await;
-    let again = [Call::Made, Call::Flush, Call::Abort, Call::Dropped];
-    let once = [Call::Made, Call::Flush, Call::Dropped];
-    ensure!(log.calls(0) == again, "object 0: {:?}", log.calls(0));
-    ensure!(log.calls(2) == once, "object 2: {:?}", log.calls(2));
     Ok(())
 }
 

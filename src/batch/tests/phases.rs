@@ -8,7 +8,10 @@ use super::{
     no_failed_end, paused, subscribe, vote, within,
 };
 use crate::batch::tables::Tables;
-use crate::batch::{AttemptError, BatchConfigurationError, BatchFailure, Holding, PhaseFailure};
+use crate::batch::{
+    AttemptError, BatchConfigurationError, BatchFailure, HoldError, Holding, OpenError,
+    PhaseFailure,
+};
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
@@ -42,21 +45,31 @@ pub(super) trait Subject {
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError>;
 
-    /// Adds record 0 with `fault` to the object of definition `id`, and drops
-    /// the guard.
+    /// Adds record `record` with `fault` to the object of definition `id`,
+    /// and drops the guard.
     async fn hold(
         context: &Holding<Context, ()>,
         handles: &Self::Handles,
         id: usize,
+        record: usize,
         fault: Fault,
     ) -> Result<(), ProbeError>;
+
+    /// Accesses the object of definition `id`, and drops the guard. Gives the
+    /// hold error of a refused access, and `None` for an access that returned
+    /// an object, failed to open, or waits.
+    fn refusal(
+        context: &Holding<Context, ()>,
+        handles: &Self::Handles,
+        id: usize,
+    ) -> Option<HoldError>;
 
     /// Whether the objects of definition `id` have the method of `call`.
     fn has(id: usize, call: Call) -> bool;
 }
 
 /// The probe objects as Rust batches.
-struct Typed;
+pub(super) struct Typed;
 
 /// One attempt: whether each object prepares, the fault of each object, the
 /// definitions that the handler uses, the handler's result, and the vote of
@@ -105,19 +118,32 @@ impl Subject for Typed {
         context: &Holding<Context, ()>,
         (a, b, c): &Handles,
         id: usize,
+        record: usize,
         fault: Fault,
     ) -> Result<(), ProbeError> {
         let terminal = ProbeError(ErrorCategory::Terminal);
         match id {
-            0 => context.batch(a).map_err(|_| terminal)?.hold(0, fault),
-            1 => context.batch(b).map_err(|_| terminal)?.hold(0, fault),
+            0 => context.batch(a).map_err(|_| terminal)?.hold(record, fault),
+            1 => context.batch(b).map_err(|_| terminal)?.hold(record, fault),
             _ => context
                 .batch_async(c)
                 .await
                 .map_err(|_| terminal)?
-                .hold(0, fault),
+                .hold(record, fault),
         }
         Ok(())
+    }
+
+    fn refusal(
+        context: &Holding<Context, ()>,
+        (a, b, c): &Handles,
+        id: usize,
+    ) -> Option<HoldError> {
+        match id {
+            0 => context.batch(a).err(),
+            1 => context.batch(b).err(),
+            _ => refused(context.batch_async(c).now_or_never()),
+        }
     }
 
     fn has(_id: usize, _call: Call) -> bool {
@@ -411,7 +437,7 @@ async fn attempt<S: Subject>(
 ) -> (Outcome, Option<ErrorCategory>) {
     let result = super::attempt(tables, context, |context| async move {
         for id in (0..OBJECTS).filter(|&id| script.used[id]) {
-            S::hold(&context, handles, id, script.faults[id]).await?;
+            S::hold(&context, handles, id, 0, script.faults[id]).await?;
         }
         if script.late() {
             context.cancel();
@@ -437,6 +463,15 @@ async fn attempt<S: Subject>(
         },
     };
     (outcome, classified)
+}
+
+/// The hold error of an access that `opened` gives, and `None` for an access
+/// that returned an object, failed to open, or waits.
+pub(super) fn refused<G, E>(opened: Option<Result<G, OpenError<E>>>) -> Option<HoldError> {
+    match opened?.err()? {
+        OpenError::Hold(error) => Some(error),
+        OpenError::Open(_) => None,
+    }
 }
 
 /// The calls of the model that subject `S` makes: none of an absent method.
