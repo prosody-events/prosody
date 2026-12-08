@@ -16,8 +16,9 @@ use quickcheck::QuickCheck;
 /// scope is collection `a`, or with `whole`, every collection that the event
 /// wrote. Each `(to_b, byte)` write sets `a` or `b` to `byte`.
 ///
-/// After the checkpoint, the session drops without a seal, as at a crash.
-/// Each written collection in the scope then holds its last write, and its
+/// After the checkpoint, the buffer holds each written collection that did
+/// not commit, and only those. Then the session drops without a seal, as at
+/// a crash. Each written collection in the scope holds its last write, and its
 /// Committed row names no dedup id, no run, and not the session's event. The
 /// event is a timer with `timer`. With `reject`, the store rejects the stage
 /// of `a`, or of `b` when `reject` holds `true`. A checkpoint that writes the
@@ -96,13 +97,15 @@ async fn checkpoint(
         result.is_err() == rejected,
         "the checkpoint gave {result:?}, rejected {rejected}"
     );
-    if rejected {
-        for (name, kept) in names.iter().zip(&written) {
-            let peeked = session
-                .peek(StateType::Application, name, &value_cell())
-                .await?;
-            ensure!(peeked == *kept, "a rejected checkpoint lost the buffer");
-        }
+    let lands = |index: usize| in_scope[index] && !rejected && written[index].is_some();
+    let buffered = fx.dirty.touched_collections(&fx.state_key.key);
+    for (index, name) in names.iter().enumerate() {
+        let kept = written[index].is_some() && !lands(index);
+        ensure!(
+            buffered.iter().any(|(_, touched)| touched == name) == kept,
+            "{}: the buffer holds {buffered:?}",
+            name.as_str()
+        );
     }
     drop(scope);
 
@@ -110,7 +113,7 @@ async fn checkpoint(
         let id = fx.id(name);
         let name = name.as_str();
         let committed = fx.committed(&id, &value_cell()).await?;
-        let lands = in_scope[index] && !rejected && written[index].is_some();
+        let lands = lands(index);
         let expected = written[index].clone().filter(|_| lands);
         ensure!(
             committed == expected,

@@ -97,6 +97,7 @@ pub(crate) use lane::Lanes;
 use limit::{Limit, MemberSize};
 pub use set::DefinitionSet;
 pub(crate) use set::{Layout, MAX_PLACES, register};
+pub(crate) use signal::Latch;
 pub use signal::Signal;
 use table::Table;
 pub(crate) use tables::Tables;

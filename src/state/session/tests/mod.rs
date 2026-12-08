@@ -210,47 +210,6 @@ fn message(n: u128) -> (EventRef, Uuid) {
     (probe(n), Uuid::from_u128(n))
 }
 
-/// A checkpoint (`commit()`) drains only its own collection: the
-/// `commit()`-landed write is durable while the sibling's stays buffered
-/// and unwritten — the drain is collection-scoped, never key-scoped. An example
-/// because the lifecycle property drives a single collection, so it cannot
-/// observe sibling-collection isolation on a `commit()`.
-#[tokio::test]
-async fn commit_drains_only_its_collection() -> Result<()> {
-    let fx = Fixture::with_collections(&["cart", "wishlist"])?;
-    let (event, _dedup) = message(1);
-    // The scope stays alive so its `Drop` clear does not race the dirty probe.
-    let scope = fx.session(event);
-    let session = scope.handle();
-
-    let cart = StateName::try_new("cart")?;
-    let wishlist = StateName::try_new("wishlist")?;
-    session
-        .seed(StateType::Application, &cart, &value_cell(), Some(b"a"))
-        .await;
-    session
-        .seed(StateType::Application, &wishlist, &value_cell(), Some(b"b"))
-        .await;
-
-    let outcome = session.commit(StateType::Application, &cart).await?;
-    assert_eq!(outcome, StoreOutcome::Applied);
-
-    // Cart's write is committed durably; wishlist's is still only buffered.
-    assert_eq!(
-        fx.committed(&fx.id(&cart), &value_cell()).await?,
-        Some(Bytes::from_static(b"a")),
-    );
-    assert_eq!(
-        fx.committed(&fx.id(&wishlist), &value_cell()).await?,
-        None,
-        "the sibling collection's buffered op must not be written through",
-    );
-    let touched = fx.dirty.touched_collections(&fx.state_key.key);
-    assert_eq!(touched.len(), 1, "only the un-drained sibling stays dirty");
-    assert_eq!(touched[0].1, wishlist);
-    Ok(())
-}
-
 /// A mid-handler `rollback()` reverts reads to the `commit()` floor and issues
 /// **zero durable writes** — it is `commit()` minus the write. `commit(V)`
 /// lands `V`; a later `set(W)` then `rollback()` discards `W`, so the read is

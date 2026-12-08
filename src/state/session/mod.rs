@@ -18,7 +18,7 @@
 //! attempt epoch. A deferred reload retains its last message identity across
 //! that reset.
 
-use crate::batch::HoldGate;
+use crate::batch::{HoldGate, Latch};
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
@@ -32,8 +32,7 @@ pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
 pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageVote};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 mod access;
 mod checkpoint;
@@ -167,42 +166,6 @@ impl AttemptEpoch {
     }
 }
 
-/// Whether the event of a session ended: a flag that a task can also await.
-///
-/// [`StateLifecycle::terminate`] sets it. The `Drop` of
-/// [`EventStateScope`](crate::state::manager::EventStateScope) calls that on
-/// every exit of the dispatch, also when a future drops mid-flight. A handle
-/// that outlives its event then finds `is_terminated() == true`, and a
-/// detached checkpoint stops at its next await. The flag only goes from
-/// `false` to `true`.
-#[derive(Default)]
-struct Ended {
-    flag: AtomicBool,
-    notify: Notify,
-}
-
-impl Ended {
-    /// Sets the flag, and wakes each task that waits for it.
-    fn set(&self) {
-        self.flag.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    /// Whether the flag is set.
-    fn is_set(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
-    }
-
-    /// Completes once the flag is set. The wait registers before it reads the
-    /// flag, so it cannot miss a [`Self::set`].
-    async fn wait(&self) {
-        let notified = self.notify.notified();
-        if !self.is_set() {
-            notified.await;
-        }
-    }
-}
-
 struct SessionInner<B, L>
 where
     B: StateBackend,
@@ -225,8 +188,13 @@ where
     /// identity only; the commit decision lives in the settle boundary's
     /// typed classification, never in this cell's occupancy.
     reload_marker: SyncMutex<Option<MessageMarker>>,
-    /// Whether the event ended. See [`Ended`].
-    ended: Ended,
+    /// Whether the event ended. [`StateLifecycle::terminate`] sets it. The
+    /// `Drop` of [`EventStateScope`](crate::state::manager::EventStateScope)
+    /// calls that on every exit of the dispatch, also when a future drops
+    /// mid-flight. A handle that outlives its event then finds
+    /// `is_terminated() == true`, and a detached checkpoint stops at its next
+    /// await.
+    ended: Latch,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
     /// The hold gate of the attempts' batch objects — see [`HoldGate`].

@@ -59,11 +59,8 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             Ok(None)
         };
     }
-    let (head, run) = (
-        returned.map(Returned::head),
-        returned.map_or_default(Returned::list),
-    );
-    let evidence = new_evidence(inner, &names, head, run);
+    let (head, run) = returned.map(Returned::evidence).unzip();
+    let evidence = new_evidence(inner, &names, head, run.unwrap_or_default());
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
     let outcome = retry_step(&alert, shutdown, STAGE, || {

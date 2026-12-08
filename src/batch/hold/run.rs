@@ -180,14 +180,12 @@ pub struct Returned {
 }
 
 impl Returned {
-    /// The head's dedup id.
-    pub(crate) fn head(&self) -> MessageMarker {
-        MessageMarker::new(self.ids.head())
-    }
-
-    /// The dedup ids of messages 2 to `calls`.
-    pub(crate) fn list(&self) -> RunList {
-        self.ids.list(self.calls)
+    /// The head's dedup id, and the dedup ids of messages 2 to `calls`.
+    pub(crate) fn evidence(&self) -> (MessageMarker, RunList) {
+        (
+            MessageMarker::new(self.ids.head()),
+            self.ids.list(self.calls),
+        )
     }
 
     /// The dedup ids that no earlier checkpoint recorded, in offset order,

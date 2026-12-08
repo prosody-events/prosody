@@ -2,8 +2,8 @@
 
 use super::checkpoint::{checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
-use super::{AttemptEpoch, Ended, SessionInner, SessionParts};
-use crate::batch::HoldGate;
+use super::{AttemptEpoch, SessionInner, SessionParts};
+use crate::batch::{HoldGate, Latch};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -99,7 +99,7 @@ where
                 routes,
                 termination,
                 reload_marker: SyncMutex::new(None),
-                ended: Ended::default(),
+                ended: Latch::default(),
                 gate: SessionGate::new(),
                 hold: HoldGate::default(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),

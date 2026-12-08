@@ -19,8 +19,12 @@ pub struct Signal<'a>(&'a Clock);
 /// The clock of one pass of the phases, or of one flight of a lane. It lives
 /// on the future that it watches, so it allocates nothing.
 #[derive(Default)]
-pub(crate) struct Clock {
-    fired: AtomicBool,
+pub(crate) struct Clock(Latch);
+
+/// A flag that a task can await. It only goes from unset to set.
+#[derive(Default)]
+pub(crate) struct Latch {
+    flag: AtomicBool,
     notify: Notify,
 }
 
@@ -28,15 +32,12 @@ impl Signal<'_> {
     /// Returns `true` once the signal fired.
     #[must_use]
     pub fn should_cancel(&self) -> bool {
-        self.0.fired.load(Ordering::Acquire)
+        self.0.0.is_set()
     }
 
     /// Completes when the signal fires.
     pub async fn on_cancel(&self) {
-        let notified = self.0.notify.notified();
-        if !self.should_cancel() {
-            notified.await;
-        }
+        self.0.0.wait().await;
     }
 }
 
@@ -90,8 +91,29 @@ impl Clock {
             output = &mut work => return output,
             _ = unconstrained(fire) => {}
         }
-        self.fired.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.0.set();
         work.await
+    }
+}
+
+impl Latch {
+    /// Sets the flag, and wakes each task that waits for it.
+    pub(crate) fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether the flag is set.
+    pub(crate) fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Completes once the flag is set. The wait registers before it reads the
+    /// flag, so it cannot miss a [`Self::set`].
+    pub(crate) async fn wait(&self) {
+        let notified = self.notify.notified();
+        if !self.is_set() {
+            notified.await;
+        }
     }
 }
