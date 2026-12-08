@@ -29,6 +29,7 @@ use crate::state::session::StageVote;
 use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use std::array::from_fn;
 use std::iter::repeat_n;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -58,17 +59,12 @@ impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
         let len = usize::arbitrary(g) % 6 + 1;
         Self {
-            limits: [(); OBJECTS].map(|()| {
+            limits: from_fn(|_| {
                 let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
                 (limit, bool::arbitrary(g))
             }),
             calls: (0..len)
-                .map(|_| {
-                    (
-                        [(); OBJECTS].map(|()| bool::arbitrary(g)),
-                        bool::arbitrary(g),
-                    )
-                })
+                .map(|_| (from_fn(|_| bool::arbitrary(g)), bool::arbitrary(g)))
                 .collect(),
             close: *g
                 .choose(&[Close::End, Close::Abort, Close::Drop])

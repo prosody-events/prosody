@@ -34,23 +34,27 @@ pub(super) trait Subject {
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError>;
 
     /// Adds record `record` with `fault` to the object of definition `id`,
-    /// and drops the guard.
+    /// and drops the guard. Fails with the hold error of a refused access,
+    /// and with `None` for any other failure.
     async fn hold(
         context: &Holding<Context, ()>,
         handles: &Self::Handles,
         id: usize,
         record: usize,
         fault: Fault,
-    ) -> Result<(), ProbeError>;
+    ) -> Result<(), Option<HoldError>>;
 
-    /// Accesses the object of definition `id`, and drops the guard. Gives the
-    /// hold error of a refused access, and `None` for an access that returned
-    /// an object, failed to open, or waits.
+    /// The hold error of an access to the object of definition `id`, and
+    /// `None` for an access that held a record, failed otherwise, or waits.
     fn refusal(
         context: &Holding<Context, ()>,
         handles: &Self::Handles,
         id: usize,
-    ) -> Option<HoldError>;
+    ) -> Option<HoldError> {
+        Self::hold(context, handles, id, 0, Fault::default())
+            .now_or_never()?
+            .err()?
+    }
 
     /// Whether the objects of definition `id` have the method of `call`.
     fn has(id: usize, call: Call) -> bool;
@@ -79,30 +83,13 @@ impl Subject for Typed {
         id: usize,
         record: usize,
         fault: Fault,
-    ) -> Result<(), ProbeError> {
-        let terminal = ProbeError(ErrorCategory::Terminal);
+    ) -> Result<(), Option<HoldError>> {
         match id {
-            0 => context.batch(a).map_err(|_| terminal)?.hold(record, fault),
-            1 => context.batch(b).map_err(|_| terminal)?.hold(record, fault),
-            _ => context
-                .batch_async(c)
-                .await
-                .map_err(|_| terminal)?
-                .hold(record, fault),
+            0 => context.batch(a)?.hold(record, fault),
+            1 => context.batch(b)?.hold(record, fault),
+            _ => opened(context.batch_async(c).await)?.hold(record, fault),
         }
         Ok(())
-    }
-
-    fn refusal(
-        context: &Holding<Context, ()>,
-        (a, b, c): &Handles,
-        id: usize,
-    ) -> Option<HoldError> {
-        match id {
-            0 => context.batch(a).err(),
-            1 => context.batch(b).err(),
-            _ => refused(context.batch_async(c).now_or_never()),
-        }
     }
 
     fn has(_id: usize, _call: Call) -> bool {
@@ -110,11 +97,18 @@ impl Subject for Typed {
     }
 }
 
-/// The hold error of an access that `opened` gives, and `None` for an access
-/// that returned an object, failed to open, or waits.
-pub(super) fn refused<G, E>(opened: Option<Result<G, OpenError<E>>>) -> Option<HoldError> {
-    match opened?.err()? {
+/// A failed access fails the handler `Terminal`.
+impl From<Option<HoldError>> for ProbeError {
+    fn from(_: Option<HoldError>) -> Self {
+        Self(ErrorCategory::Terminal)
+    }
+}
+
+/// The guard of an access that can fail to open its object. Fails with the
+/// hold error of a refused access, and with `None` for a failed open.
+pub(super) fn opened<G, E>(opened: Result<G, OpenError<E>>) -> Result<G, Option<HoldError>> {
+    opened.map_err(|error| match error {
         OpenError::Hold(error) => Some(error),
         OpenError::Open(_) => None,
-    }
+    })
 }

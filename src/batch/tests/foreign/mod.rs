@@ -5,10 +5,8 @@
 mod definitions;
 
 use super::probe::Probe;
-use super::subject::{Subject, refused};
-use super::{
-    Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, Script, attempt, context, drain,
-};
+use super::subject::{Subject, opened};
+use super::{Call, Context, Fault, Log, Make, OBJECTS, PLAIN, Script, attempt, context, drain};
 use crate::batch::foreign::ForeignSet;
 use crate::batch::set::Register;
 use crate::batch::{
@@ -181,30 +179,16 @@ impl Subject for Erased {
         id: usize,
         record: usize,
         fault: Fault,
-    ) -> Result<(), ProbeError> {
-        let failed = ProbeError(ErrorCategory::Terminal);
+    ) -> Result<(), Option<HoldError>> {
         let guard = match id {
             2 => DynEventContext::batch_async(context, &handles[id]).await,
             _ => DynEventContext::batch(context, &handles[id], &mut || Ok(fake(&makes[id]))),
         };
-        let guard = guard.map_err(|_| failed)?;
-        let fake = (&*guard as &dyn Any)
-            .downcast_ref::<Fake<Probe>>()
-            .ok_or(failed)?;
-        fake.with(|probe| probe.hold(record, fault)).ok_or(failed)
-    }
-
-    fn refusal(
-        context: &Holding<Context, ()>,
-        (handles, makes): &Self::Handles,
-        id: usize,
-    ) -> Option<HoldError> {
-        refused(match id {
-            2 => DynEventContext::batch_async(context, &handles[id]).now_or_never(),
-            _ => Some(DynEventContext::batch(context, &handles[id], &mut || {
-                Ok(fake(&makes[id]))
-            })),
-        })
+        let guard = opened(guard)?;
+        let fake = (&*guard as &dyn Any).downcast_ref::<Fake<Probe>>();
+        fake.ok_or(None)?
+            .with(|probe| probe.hold(record, fault))
+            .ok_or(None)
     }
 
     fn has(id: usize, call: Call) -> bool {
