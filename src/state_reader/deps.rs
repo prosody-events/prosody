@@ -130,7 +130,7 @@ where
     C::Payload: Clone,
 {
     /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
-    /// with a [`KafkaLoader`].
+    /// with a [`KafkaLoader`]. An unset `max_uncommitted` takes 64.
     ///
     /// # Errors
     ///
@@ -143,7 +143,7 @@ where
     ) -> Result<Self, StateReaderError> {
         Ok(Self::cassandra_with_loader_config(
             cassandra,
-            LoaderConfiguration::for_consumer(consumer, keyed_state.subsystem.as_ref()),
+            LoaderConfiguration::for_consumer(consumer, None, keyed_state.subsystem.as_ref()),
             keyed_state.reader_cache_size(),
             consumer.stall_threshold,
         )

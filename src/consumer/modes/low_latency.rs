@@ -194,6 +194,7 @@ where
             heartbeats,
             managers: Arc::clone(&managers),
             owned: keyed_state.owned.clone(),
+            scheduler: Some(&setup.common.scheduler),
         };
         initialize_consumer::<_, _, _, C, _, _>(
             setup.consumer,

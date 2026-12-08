@@ -27,7 +27,7 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 | Environment Variable             | Description                                          | Default                |
 |----------------------------------|------------------------------------------------------|------------------------|
 | `PROSODY_MAX_CONCURRENCY`        | Max messages being processed simultaneously          | 32                     |
-| `PROSODY_MAX_UNCOMMITTED`        | Max decoded messages in flight across all partitions (1 to 1,024) | 64        |
+| `PROSODY_MAX_UNCOMMITTED`        | Max decoded messages in flight across all partitions (1 to 1,024) | derived   |
 | `PROSODY_PARTITION_PREFETCH`     | Bytes each partition fetches ahead of its handlers; also the fetch size of one partition (1 KiB to 1 GB) | 128 KiB |
 | `PROSODY_FETCH_MAX_BYTES`        | Size limit of one fetch response from one broker (1 MB to 2 GiB less 512 bytes) | 50 MiB |
 | `PROSODY_FETCH_WAIT`             | Longest time a broker holds a fetch request that finds no new records (1ms to 59s) | 500ms |
@@ -50,6 +50,10 @@ Three settings bound the memory of records that wait for handlers:
 - One fetch response takes at most `PROSODY_FETCH_MAX_BYTES`. It stays in memory until its partitions read their
   records.
 - Decoded messages number at most `PROSODY_MAX_UNCOMMITTED`.
+
+When `PROSODY_MAX_UNCOMMITTED` is unset, the consumer takes the largest of 64, twice `PROSODY_MAX_CONCURRENCY`, and
+twice `PROSODY_MAX_RUN_LENGTH`, at most 1,024. At the defaults this is 64. A value below `PROSODY_MAX_CONCURRENCY` logs
+a warning at start.
 
 A partition that is behind can wait up to `PROSODY_FETCH_WAIT` for its next fetch. So it fetches
 `PROSODY_PARTITION_PREFETCH` at least once per wait. A shorter wait shortens this delay, but an idle consumer sends
@@ -240,8 +244,9 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 | `PROSODY_MAX_RUN_LENGTH`           | Max queued messages of one key in one attempt, from 1 to 128     | 1       |
 
 A key with a backlog processes up to `PROSODY_MAX_RUN_LENGTH` queued messages as one run: one handler call for each
-message, on one keyed-state transaction, with one settle. The value 1 turns runs off. Set `PROSODY_MAX_UNCOMMITTED` to
-at least twice this value. In pipeline mode, monopolization detection checks each run once, at its start. Direct mode
+message, on one keyed-state transaction, with one settle. The value 1 turns runs off. When runs are on, a
+`PROSODY_MAX_UNCOMMITTED` that you set must be at least twice this value, or the consumer does not start. An unset value
+meets this rule. In pipeline mode, monopolization detection checks each run once, at its start. Direct mode
 always processes each message alone.
 
 ## Topic Creation

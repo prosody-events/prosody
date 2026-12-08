@@ -124,7 +124,8 @@ macro_rules! impl_subscribe {
             /// [`HighLevelClientError::Consumer`] with
             /// [`ConsumerError::Startup`](crate::consumer::ConsumerError::Startup)
             /// when the timeout and the stall threshold give a lane limit of
-            /// zero.
+            /// zero, or when runs are on and a set `max_uncommitted` is below
+            /// twice the run length.
             pub fn subscribe_with<S, F>(
                 &self,
                 definitions: S,

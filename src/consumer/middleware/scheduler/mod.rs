@@ -185,8 +185,9 @@ pub struct SchedulerConfiguration {
     /// All calls share one keyed-state transaction, one flush of the batch
     /// objects, and one settle. A failed run processes each of its messages
     /// again, alone. The value 1 turns runs off. A run and the backlog behind
-    /// it share `max_uncommitted`. So set `max_uncommitted` to at least twice
-    /// this value.
+    /// it share `max_uncommitted`. So when runs are on, a `max_uncommitted`
+    /// that the user sets must be at least twice this value, or the consumer
+    /// does not start. An unset `max_uncommitted` meets this rule.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
     /// Default: 1

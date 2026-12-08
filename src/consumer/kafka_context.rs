@@ -54,7 +54,8 @@ use crate::timers::duration::{CompactDuration, CompactDurationError};
 use crate::timers::store::TriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType, Partition, Topic};
 
-/// The shared handles a [`Context`] keeps beside its partition-manager factory.
+/// The shared handles and the limit that a [`Context`] takes beside its
+/// partition-manager factory.
 pub(super) struct ContextHandles {
     /// Thread-safe storage for partition managers.
     pub(super) managers: Arc<Managers>,
@@ -65,6 +66,9 @@ pub(super) struct ContextHandles {
     pub(super) owned: OwnedPartitions,
     /// Telemetry the context and the partitions it creates publish through.
     pub(super) telemetry: TelemetrySender,
+    /// The resolved `max_uncommitted`. It sizes each timer semaphore and the
+    /// offset queue of each partition.
+    pub(super) max_uncommitted: usize,
 }
 
 /// The per-partition factories the context threads into each
@@ -237,12 +241,12 @@ where
     let timer_slab_size = CompactDuration::try_from(config.slab_size)?;
 
     let timer_semaphores: Arc<TimerSemaphores> = Arc::new(from_fn(|_| {
-        Arc::new(Semaphore::new(config.max_uncommitted))
+        Arc::new(Semaphore::new(shared.max_uncommitted))
     }));
 
     let partition_config = PartitionConfiguration {
         group_id: Arc::from(config.group_id.as_str()),
-        max_uncommitted: config.max_uncommitted,
+        max_uncommitted: shared.max_uncommitted,
         allowed_events,
         shutdown_timeout: config.shutdown_timeout,
         stall_threshold: config.stall_threshold,

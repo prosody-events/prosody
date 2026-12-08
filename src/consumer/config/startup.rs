@@ -1,10 +1,19 @@
-//! The rules that a consumer checks before it starts, and the lane limit that
-//! the check gives.
+//! The rules that a consumer checks before it starts, the lane limit that the
+//! check gives, the resolved `max_uncommitted`, and the start log.
 
-use super::{CommonConfiguration, ConsumerConfiguration};
+use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
+use crate::consumer::middleware::scheduler::SchedulerConfiguration;
+use crate::timers::store::SegmentVersion;
 use humantime::format_duration;
+use smallvec::SmallVec;
+use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 use thiserror::Error;
+use tracing::{info, warn};
+
+/// The smallest derived `max_uncommitted`. A consumer without scheduler
+/// settings takes it.
+const DERIVED_FLOOR: usize = 64;
 
 /// The lane limit of a consumer: a quarter of the smaller of two values. The
 /// values are the handler timeout, and the stall threshold less the timeout.
@@ -53,23 +62,106 @@ impl LaneLimit {
 /// it. A high-level `subscribe` calls it before it reads storage or registers
 /// batches.
 ///
+/// A consumer starts only with a lane limit above zero. When runs are on, it
+/// also needs a `max_uncommitted` of at least twice the run length.
+/// Otherwise one run can hold every message permit. The check refuses a set
+/// value below that. A derived value is never below it, because the range
+/// rule keeps the run length at most 128.
+///
 /// # Errors
 ///
-/// [`StartupError`] for a configuration that breaks a rule.
+/// [`StartupError`] for a configuration that breaks one or more rules.
 pub(crate) fn check(
     consumer: &ConsumerConfiguration,
     common: &CommonConfiguration,
 ) -> Result<LaneLimit, StartupError> {
     let stall = consumer.stall_threshold;
-    LaneLimit::new(common.timeout.effective(stall), stall).map_err(StartupError)
+    let limit = LaneLimit::new(common.timeout.effective(stall), stall);
+
+    let run_length = common.scheduler.max_run_length;
+    let runs = consumer
+        .max_uncommitted
+        .filter(|&set| run_length > 1 && set < run_length.saturating_mul(2))
+        .map(|set| StartupRule::MaxUncommitted { set, run_length });
+
+    match (limit, runs) {
+        (Ok(limit), None) => Ok(limit),
+        (limit, runs) => Err(StartupError(limit.err().into_iter().chain(runs).collect())),
+    }
 }
 
-/// A configuration that breaks a rule that the consumer checks before it
-/// starts. The message names the rule, its environment variables, and the
-/// fix. Only the startup check makes one.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error(transparent)]
-pub struct StartupError(StartupRule);
+/// The `max_uncommitted` of a consumer: the value that the user set, or else
+/// a derived value. The derived value is the largest of 64, twice
+/// `max_concurrency`, and twice `max_run_length`, at most
+/// [`MAX_UNCOMMITTED`]. A run and the backlog behind it share this limit,
+/// and each lane member keeps one permit. So twice the run length keeps half
+/// of the permits for other keys. A consumer without scheduler settings, as
+/// in direct mode, derives 64.
+///
+/// Every reader of the limit takes this value, never the configuration
+/// field.
+pub(crate) fn max_uncommitted(
+    consumer: &ConsumerConfiguration,
+    scheduler: Option<&SchedulerConfiguration>,
+) -> usize {
+    consumer.max_uncommitted.unwrap_or_else(|| {
+        scheduler.map_or(DERIVED_FLOOR, |scheduler| {
+            scheduler
+                .max_concurrency
+                .max(scheduler.max_run_length)
+                .saturating_mul(2)
+                .clamp(DERIVED_FLOOR, MAX_UNCOMMITTED)
+        })
+    })
+}
+
+/// Logs the start of a consumer: the release, the run length, the
+/// `max_uncommitted` and whether it is derived, and the timer segment layout.
+/// It also warns when the user set `max_uncommitted` below
+/// `max_concurrency`. The consumer start calls it once.
+pub(crate) fn log_start(
+    consumer: &ConsumerConfiguration,
+    scheduler: Option<&SchedulerConfiguration>,
+    max_uncommitted: usize,
+    layout: SegmentVersion,
+) {
+    info!(
+        release = env!("CARGO_PKG_VERSION"),
+        max_run_length = scheduler.map_or(1, |scheduler| scheduler.max_run_length) as i64,
+        max_uncommitted = max_uncommitted as i64,
+        derived = consumer.max_uncommitted.is_none(),
+        ?layout,
+        "Prosody starts a consumer"
+    );
+
+    if let (Some(set), Some(scheduler)) = (consumer.max_uncommitted, scheduler)
+        && set < scheduler.max_concurrency
+    {
+        warn!(
+            max_uncommitted = set as i64,
+            max_concurrency = scheduler.max_concurrency as i64,
+            "PROSODY_MAX_UNCOMMITTED is below PROSODY_MAX_CONCURRENCY, so some handler places \
+             stay empty. Raise PROSODY_MAX_UNCOMMITTED, or unset it."
+        );
+    }
+}
+
+/// A configuration that breaks one or more rules that the consumer checks
+/// before it starts. Each broken rule gives one line, which names the
+/// environment variables and the fix. Only the startup check makes one, and
+/// it holds at least one rule.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub struct StartupError(SmallVec<[StartupRule; 2]>);
+
+impl Display for StartupError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut rules = self.0.iter();
+        if let Some(first) = rules.next() {
+            write!(f, "{first}")?;
+        }
+        rules.try_for_each(|rule| write!(f, "\n{rule}"))
+    }
+}
 
 /// A startup rule that a configuration breaks.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -86,5 +178,20 @@ pub(crate) enum StartupRule {
         timeout: Duration,
         /// The stall threshold.
         stall: Duration,
+    },
+
+    /// Runs are on, and the user set `max_uncommitted` below twice the run
+    /// length.
+    #[error(
+        "the max_uncommitted {set} is below twice the run length {run_length}, so one run can \
+         hold every message permit. Set PROSODY_MAX_UNCOMMITTED to at least {}, unset it, or \
+         lower PROSODY_MAX_RUN_LENGTH.",
+        run_length.saturating_mul(2)
+    )]
+    MaxUncommitted {
+        /// The `max_uncommitted` that the user set.
+        set: usize,
+        /// The run length.
+        run_length: usize,
     },
 }

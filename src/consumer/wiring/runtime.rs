@@ -1,11 +1,12 @@
 //! Runtime startup and assembly: builds the Kafka client, subscribes, starts
 //! the poll loop, and hands back a running consumer.
 
-use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::{ConsumerConfiguration, startup};
 use crate::consumer::decode::ResultRequestReader;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
+use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::partition::Strategy;
 use crate::consumer::poll::poll;
 use crate::consumer::probes::ProbeServer;
@@ -52,6 +53,9 @@ pub(in crate::consumer) struct StartupServices<'a> {
     pub(in crate::consumer) managers: Arc<Managers>,
     /// The partition count that divides the local cache's memtable budget.
     pub(in crate::consumer) owned: OwnedPartitions,
+    /// The scheduler settings, or `None` in direct mode, which has none. They
+    /// derive an unset `max_uncommitted`.
+    pub(in crate::consumer) scheduler: Option<&'a SchedulerConfiguration>,
 }
 
 /// Initializes a Prosody consumer with a trigger store provider, wiring the
@@ -90,7 +94,15 @@ where
         heartbeats,
         managers,
         owned,
+        scheduler,
     } = services;
+    let max_uncommitted = startup::max_uncommitted(consumer_config, scheduler);
+    startup::log_start(
+        consumer_config,
+        scheduler,
+        max_uncommitted,
+        providers.strategy.layout(),
+    );
 
     let watermark_version: Arc<WatermarkVersion> = Arc::default();
     let shutdown: Arc<AtomicBool> = Arc::default();
@@ -107,11 +119,7 @@ where
         .map(|port| ProbeServer::new(port, managers.clone(), heartbeats.clone()))
         .transpose()?;
 
-    let reader = Reader::<C, _>::new(
-        consumer_config.max_uncommitted,
-        requests,
-        consumer_config.message_spans,
-    );
+    let reader = Reader::<C, _>::new(max_uncommitted, requests, consumer_config.message_spans);
     let started = start_client(
         consumer_config,
         handler_provider,
@@ -123,6 +131,7 @@ where
             assignment_tx,
             owned,
             telemetry: telemetry.sender(),
+            max_uncommitted,
         },
         version,
     )

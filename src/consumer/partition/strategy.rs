@@ -56,7 +56,7 @@ pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static 
 
 impl<T: EventHandler + Sync> Strategy<T> for Singles {
     fn layout(self) -> SegmentVersion {
-        layout(None)
+        SegmentVersion::V4
     }
 
     async fn process<S, M, Q>(
@@ -87,7 +87,7 @@ where
     T: RunHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
 {
     fn layout(self) -> SegmentVersion {
-        layout(self)
+        self.map_or(SegmentVersion::V4, |_| SegmentVersion::V5)
     }
 
     async fn process<S, M, Q>(
@@ -124,14 +124,5 @@ where
         KeyManager::new(runs, process)
             .process_messages(events, heartbeat, services.shutdown_rx.clone())
             .await;
-    }
-}
-
-/// The timer segment layout of a partition with `runs`, as
-/// [`Strategy::layout`] states it.
-pub(crate) fn layout(runs: Option<Runs>) -> SegmentVersion {
-    match runs {
-        Some(_) => SegmentVersion::V5,
-        None => SegmentVersion::V4,
     }
 }

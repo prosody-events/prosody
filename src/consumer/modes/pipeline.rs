@@ -36,7 +36,6 @@ use crate::telemetry::Telemetry;
 use crate::timers::store::TriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
 use std::sync::Arc;
-use validator::Validate;
 
 /// Everything any concrete backend needs to finish a pipeline consumer.
 struct PipelineMiddlewareStack {
@@ -116,6 +115,7 @@ impl PipelineMiddlewareStack {
             heartbeats: self.heartbeats,
             managers: Arc::clone(&managers),
             owned: self.owned,
+            scheduler: Some(&self.common_config.scheduler),
         };
         // Preparation is the last fallible step of this mode: no `?` after it
         // could drop a served listener.
@@ -259,8 +259,6 @@ where
             monopolization,
             defer,
         } = pipeline_config;
-        // Runs::new below reads the run length, so check its range first.
-        setup.common.scheduler.validate()?;
         let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,

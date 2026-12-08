@@ -31,8 +31,8 @@ pub enum ConsumerError {
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),
 
-    /// The configuration breaks a rule that the consumer checks before it
-    /// starts.
+    /// The configuration breaks one or more rules that the consumer checks
+    /// before it starts.
     #[error("the consumer cannot start: {0}")]
     Startup(#[from] StartupError),
 

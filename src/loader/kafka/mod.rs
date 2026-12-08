@@ -261,7 +261,8 @@ where
         })
     }
 
-    /// Builds a [`KafkaLoader`] configured from the surrounding consumer.
+    /// Builds a [`KafkaLoader`] configured from the surrounding consumer. An
+    /// unset `max_uncommitted` takes 64.
     ///
     /// # Errors
     ///
@@ -272,7 +273,7 @@ where
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
         Self::new(
-            LoaderConfiguration::for_consumer(consumer_config, responder),
+            LoaderConfiguration::for_consumer(consumer_config, None, responder),
             heartbeats,
         )
     }

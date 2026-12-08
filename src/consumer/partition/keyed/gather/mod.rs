@@ -5,10 +5,8 @@ use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 
 use educe::Educe;
-use tracing::info;
 
 use crate::consumer::Keyed;
-use crate::consumer::partition::strategy::layout;
 
 /// How a free key takes its next unit of work.
 pub(crate) trait Gather<M>: Copy {
@@ -85,16 +83,9 @@ impl Runs {
     /// partition dispatches singles. The configuration's range rule admits 1
     /// to 128, and it runs before this constructor.
     pub(crate) fn new(max_run_length: usize) -> Option<Self> {
-        let runs = (max_run_length > 1).then_some(Self {
+        (max_run_length > 1).then_some(Self {
             limit: max_run_length,
-        });
-        info!(
-            release = env!("CARGO_PKG_VERSION"),
-            max_run_length,
-            layout = ?layout(runs),
-            "Prosody processes up to max_run_length queued messages of one key in one attempt"
-        );
-        runs
+        })
     }
 }
 

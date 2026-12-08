@@ -261,8 +261,9 @@ impl ModeConfiguration {
 
     /// The layout of a batch subscription.
     ///
-    /// Each in-flight event holds one row. The consumer holds at most
-    /// `max_uncommitted` messages, and the same count of timers of each type.
+    /// Each in-flight event holds one row. The consumer holds at most its
+    /// resolved `max_uncommitted` messages, and the same count of timers of
+    /// each type.
     /// The lanes of the subscription have at most this many members: the
     /// smallest of [`MAX_PLACES`], half the concurrency, and half of
     /// `max_uncommitted`. So half of the concurrency stays for other work. A
@@ -277,12 +278,11 @@ impl ModeConfiguration {
         let (Self::Pipeline { common, .. }
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
+        let max_uncommitted = startup::max_uncommitted(consumer, Some(&common.scheduler));
         Ok(Layout {
-            rows: consumer
-                .max_uncommitted
-                .saturating_mul(1 + TimerType::COUNT),
+            rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
             lane_limit: startup::check(consumer, common)?,
-            places: (consumer.max_uncommitted / 2)
+            places: (max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
                 .min(MAX_PLACES),
             mock: consumer.mock,

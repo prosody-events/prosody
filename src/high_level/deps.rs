@@ -41,7 +41,7 @@ where
 
 impl ReaderConfiguration {
     pub(super) fn from_mode(mode: &ModeConfiguration) -> Self {
-        let (consumer, keyed_state) = match mode {
+        let (consumer, common) = match mode {
             ModeConfiguration::Pipeline {
                 consumer, common, ..
             }
@@ -50,14 +50,18 @@ impl ReaderConfiguration {
             }
             | ModeConfiguration::BestEffort {
                 consumer, common, ..
-            } => (consumer, &common.keyed_state),
+            } => (consumer, common),
         };
         Self {
-            loader: LoaderConfiguration::for_consumer(consumer, keyed_state.subsystem.as_ref()),
+            loader: LoaderConfiguration::for_consumer(
+                consumer,
+                Some(&common.scheduler),
+                common.keyed_state.subsystem.as_ref(),
+            ),
             group_id: consumer.group_id.clone(),
             stall_threshold: consumer.stall_threshold,
-            cache_size: keyed_state.reader_cache_size(),
-            cache_ttl: keyed_state.read_cache_ttl,
+            cache_size: common.keyed_state.reader_cache_size(),
+            cache_ttl: common.keyed_state.read_cache_ttl,
         }
     }
 }

@@ -446,6 +446,7 @@ async fn start<R: ResultRequestReader + 'static>(
             heartbeats,
             managers,
             owned: keyed_state.owned.clone(),
+            scheduler: None,
         },
         requests,
     ))

@@ -57,8 +57,8 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
     P,
 >;
 
-/// Validates shared configuration, checks the startup rules, and builds one
-/// already-selected backend.
+/// Validates the consumer and scheduler configurations, checks the startup
+/// rules, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
 ) -> Result<(ComponentsOf<C, B>, KeyedStateInputs, HeartbeatRegistry), ConsumerError>
@@ -68,6 +68,7 @@ where
     B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
 {
     setup.consumer.validate()?;
+    setup.common.scheduler.validate()?;
     startup::check(setup.consumer, setup.common)?;
     let keyed_state_config = setup.common.keyed_state.clone();
     keyed_state_config.validate()?;
@@ -124,7 +125,7 @@ where
 {
     Ok(StateReaderDependencies::cassandra_with_loader_config(
         config,
-        LoaderConfiguration::for_consumer(setup.consumer, responder),
+        LoaderConfiguration::for_consumer(setup.consumer, Some(&setup.common.scheduler), responder),
         setup.common.keyed_state.reader_cache_size(),
         setup.consumer.stall_threshold,
     )
