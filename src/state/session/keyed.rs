@@ -2,7 +2,7 @@
 
 use super::checkpoint::{checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
-use super::{AttemptEpoch, SessionInner, SessionParts};
+use super::{AttemptEpoch, Ended, SessionInner, SessionParts};
 use crate::batch::HoldGate;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
@@ -10,7 +10,6 @@ use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
 use crate::state::dirty::{Layer, TouchedCollectionNames};
 use crate::state::identity::CollectionId;
-use crate::state::marker::RunList;
 use crate::state::overlay::Overlay;
 use crate::state::registry::CollectionDef;
 use crate::state::store::{Answers, CellRead, ReadBatch};
@@ -21,7 +20,6 @@ use futures::stream::{Stream, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The real per-event session over a partition's cell store.
 ///
@@ -101,7 +99,7 @@ where
                 routes,
                 termination,
                 reload_marker: SyncMutex::new(None),
-                terminated: AtomicBool::new(false),
+                ended: Ended::default(),
                 gate: SessionGate::new(),
                 hold: HoldGate::default(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),
@@ -169,7 +167,7 @@ where
     /// Returns `true` once the partition is shutting down or the event has been
     /// cancelled. The owner engine guards every command on this.
     pub(in crate::state) fn is_terminated(&self) -> bool {
-        self.inner.termination.is_terminated() || self.inner.terminated.load(Ordering::Relaxed)
+        self.inner.termination.is_terminated() || self.inner.ended.is_set()
     }
 
     /// Validates that the keyed-state collection named `(state_type, name)` is
@@ -405,11 +403,11 @@ where
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError>
     where
-        L: Send + Sync + 'static,
+        L: Clone + Send + Sync + 'static,
     {
         let session = self.clone();
         let id = self.id_for(state_type, name);
-        run_to_end(async move {
+        run_to_end(self, async move {
             let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
             inner.hold.holds(session.pinned).flush(&permit).await?;
@@ -417,7 +415,7 @@ where
                 return Ok(StoreOutcome::NoOp);
             }
             let names = TouchedCollectionNames::from_iter([(id.state_type(), id.name().clone())]);
-            checkpoint(inner, &permit, names, None, RunList::default()).await?;
+            checkpoint(inner, &permit, names, None).await?;
             Ok(StoreOutcome::Applied)
         })
         .await

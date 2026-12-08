@@ -1,6 +1,6 @@
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::Holds;
+use crate::batch::{Holds, Returned};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::StateKey;
@@ -68,18 +68,17 @@ pub struct Checkpoint<'a> {
 }
 
 /// The earlier messages of a run that a whole checkpoint at message k
-/// completed: the head, and the later messages before message k. Each
-/// variant with messages holds the dedup ids of messages 2 to k − 1.
+/// completed: messages 1 to k − 1.
 pub enum Completed {
     /// No message: the checkpoint ran outside a run, or in a run's first call.
     Nothing,
     /// No Committed row names the messages, so their records land in offset
     /// order.
-    Clean(RunList),
+    Clean(Returned),
     /// The Committed row of the checkpoint's promote names the messages, so
     /// their records land at once, and admission completes an interrupted
     /// record.
-    Promoted(Promoted, RunList),
+    Promoted(Promoted, Returned),
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
@@ -92,8 +91,9 @@ pub struct Restored(());
 ///
 /// Every stage result is promoted or restored once, or left to admission.
 /// A result that a panic or a dropped dispatch discards keeps the admission
-/// proof. That is safe only because both exits end the partition task, and
-/// the next owner starts with an empty check set.
+/// proof. So does a checkpoint stage that stops when its event ends. That is
+/// safe only because both exits end the partition task, and the next owner
+/// starts with an empty check set.
 /// The session holds at most one result at a time. Only the seal at the end
 /// of an attempt fills the slot, and it checks first that the slot is empty.
 /// Settle, the attempt reset, and an abandon each take the result out.
@@ -312,6 +312,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// gate fails `SessionClosed`. It writes no epoch, so a leaked stale clone
     /// stays fenced by its old pin.
     fn terminate(&self);
+
+    /// Completes once [`Self::terminate`] ran. A detached checkpoint stops
+    /// when it completes, so no step of the checkpoint outlives its event.
+    fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// The attempt-boundary transition. Under **one** gate hold it reopens
     /// the gate, restores this attempt's stage result, discards the dirty

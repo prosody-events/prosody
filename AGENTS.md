@@ -486,7 +486,7 @@ The leaf stages cells at the end of each successful attempt. The boundary promot
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
 A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt. It holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far.
-Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event. Its steps run on their own task, so a dropped checkpoint cancels only its wait.
+Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event. Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush or a live guard fails the checkpoint and the attempt. A checkpoint moves the held work out, so no later flush sends or applies it again.
 A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
 A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A lane never merges a group past the limit, and an object at its limit flushes alone.
@@ -520,7 +520,7 @@ The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
 A failed call and a permanent stage rejection in a run of two or more split the run, and each message then processes again, alone.
 Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
-A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records their dedup ids. A split then filters them, and processes the rest again on the committed writes.
+A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records each dedup id that no earlier checkpoint of the run recorded. Only a run opens the call layer, because only a run makes its dedup ids. A split then filters them, and processes the rest again on the committed writes.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
 `max_run_length` 1 dispatches every message alone.

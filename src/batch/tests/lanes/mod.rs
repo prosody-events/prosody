@@ -21,6 +21,7 @@ use super::super::{
 use super::probe::{Call, Entry, Fault, HANDLER, Log, ProbeError};
 use super::{no_failed_end, paused};
 use crate::consumer::middleware::next_call;
+use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::LaneLimit;
@@ -309,7 +310,7 @@ impl<S: Subject> Harness<'_, S> {
         K: FnOnce(Holding<Context, ()>) -> F,
     {
         with_gate(&context, |gate: RunGate<'_>| {
-            gate.open_run(RunList::default());
+            gate.open_run(&RunIds::for_test());
         });
         for index in 0..calls {
             if index > 0 {

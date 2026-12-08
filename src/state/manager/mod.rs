@@ -88,8 +88,9 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 /// gate-held catch in `partition::process_event`, which serializes after any
 /// admitted permit and so *does* give the admitted-mutator no-residue
 /// guarantee. The `terminate` flip still fences the detached task's
-/// *subsequent* ops on both paths. A detached checkpoint checks the flag after
-/// its stage, so it promotes and records nothing that the discard could tear.
+/// *subsequent* ops on both paths. A detached checkpoint stops at its next
+/// await when the flag flips. It also checks the flag after it reads the
+/// buffer, so it promotes and records nothing that the discard could tear.
 #[must_use]
 pub struct EventStateScope<S>(S)
 where

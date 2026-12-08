@@ -149,7 +149,8 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 
 /// Checkpoints the whole attempt of `context`, then records the dedup ids of
 /// the earlier messages of a run that it completed, in the order that
-/// [`Completed`] gives.
+/// [`Completed`] gives. It skips the ids that an earlier checkpoint of the
+/// run recorded.
 ///
 /// # Errors
 ///
@@ -158,19 +159,30 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 #[instrument(name = "context.commit", skip_all, err(level = "warn"))]
 pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
     let session = context.state(Registered::new(LifecycleAccess))?;
-    let context = context.clone();
-    run_to_end(async move {
-        let checkpoint = session.checkpoint().await?;
-        let (later, order) = match &checkpoint.completed {
+    let (steps, context) = (session.clone(), context.clone());
+    run_to_end(&session, async move {
+        let checkpoint = steps.checkpoint().await?;
+        let (returned, order) = match &checkpoint.completed {
             Completed::Nothing => return Ok(()),
-            Completed::Clean(later) => (later, Order::Offset),
-            Completed::Promoted(_, later) => (later, Order::Concurrent),
+            Completed::Clean(returned) => (returned, Order::Offset),
+            Completed::Promoted(_, returned) => (returned, Order::Concurrent),
         };
+        let (markers, count) = returned.unrecorded();
         let shutdown = || context.is_shutdown();
-        record_all(&session, later, order, &RetryAlert::default(), shutdown)
-            .await
-            .then_some(())
-            .ok_or(StateAccessError::Terminated)
+        if !record_all(
+            &steps,
+            markers,
+            count,
+            order,
+            &RetryAlert::default(),
+            shutdown,
+        )
+        .await
+        {
+            return Err(StateAccessError::Terminated);
+        }
+        steps.holds().run_gate().recorded(returned);
+        Ok(())
     })
     .await
 }

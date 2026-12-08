@@ -34,7 +34,7 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    committed_json_value, create_test_message_from, paused,
+    RecordingDedup, committed_json_value, create_test_message_from, paused,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
@@ -114,7 +114,20 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// new attempt.
 #[test]
 fn prop_run_settles_as_singles() {
-    QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
+    QuickCheck::new()
+        .quickcheck((|script| paused(run(script)).map(drop)) as fn(Script) -> Result<()>);
+}
+
+/// A whole checkpoint in each call of a run records only the dedup ids that
+/// no earlier checkpoint of the run recorded. The head of the key settles
+/// alone, and the other four messages run as one. The first checkpoint of
+/// calls 2 to 4 records one id, the second checkpoint of each call records
+/// none, and the run's settle records four. So eight records land.
+#[test]
+fn run_checkpoints_record_each_id_once() -> Result<()> {
+    let recorded = paused(run(Script::one_key(&[Step::Checkpoint; 5], 5)))?;
+    ensure!(recorded.len() == 8, "the records were {recorded:?}");
+    Ok(())
 }
 
 /// A stage rejection splits the run of the timer and the poison after the
@@ -123,10 +136,12 @@ fn prop_run_settles_as_singles() {
 #[test]
 fn split_run_lands_its_timer() -> Result<()> {
     let steps = [Step::Count, Step::Timer, Step::Poison];
-    paused(run(Script::one_key(&steps, 2)))
+    paused(run(Script::one_key(&steps, 2))).map(drop)
 }
 
-async fn run(script: Script) -> Result<()> {
+/// Runs `script` through the harness, checks it against the model, and gives
+/// each dedup id that landed, in the order of its record.
+async fn run(script: Script) -> Result<Vec<Uuid>> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     let poisoned = script.promotes.is_none();
@@ -137,7 +152,7 @@ async fn run(script: Script) -> Result<()> {
             count.into(),
         ),
     }));
-    let dedup = MemoryDeduplicationStore::new();
+    let dedup = RecordingDedup::new();
     let segment = Uuid::new_v4();
     let manager = test_manager(
         cell,
@@ -199,7 +214,7 @@ async fn run(script: Script) -> Result<()> {
     }
     check_leaf(&leaf, &script, &model)?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
-    Ok(())
+    Ok(dedup.recorded().lock().clone())
 }
 
 /// The registry of the count and the poison collections.

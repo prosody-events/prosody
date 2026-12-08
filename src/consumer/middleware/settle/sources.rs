@@ -174,7 +174,10 @@ where
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send {
-        let recorded = record_all(lifecycle, &self.later, order, alert, shutdown);
+        let later = self.later.ids().map(MessageMarker::new);
+        let markers = lifecycle.message_marker().into_iter().chain(later);
+        let count = self.later.len() + 1;
+        let recorded = record_all(lifecycle, markers, count, order, alert, shutdown);
         async move { recorded.await.then_some(Recorded(())) }
     }
 
@@ -199,21 +202,25 @@ where
     }
 }
 
-/// Records the session's dedup id and the ids of `later`, in `order`, each
-/// until it lands. Returns `false` when shutdown stops a record.
-pub(super) async fn record_all<L: StateLifecycle + MarkerIdentity>(
+/// Records the dedup ids `markers`, in `order`, each until it lands. `count`
+/// bounds the records that run at once. Returns `false` when shutdown stops a
+/// record.
+pub(super) async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
-    later: &RunList,
+    markers: impl Iterator<Item = MessageMarker> + Send,
+    count: usize,
     order: Order,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> bool {
-    let count = later.len() + 1;
-    let later = later.ids().map(MessageMarker::new);
-    let markers = stream::iter(lifecycle.message_marker().into_iter().chain(later));
+    let markers = stream::iter(markers);
     let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
     match order {
-        Order::Concurrent => markers.map(write).buffer_unordered(count).all(ready).await,
+        // `buffer_unordered(0)` never polls the stream, and never ends.
+        Order::Concurrent => {
+            let concurrent = markers.map(write).buffer_unordered(count.max(1));
+            concurrent.all(ready).await
+        }
         Order::Offset => markers.then(write).all(ready).await,
     }
 }

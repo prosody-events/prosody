@@ -45,7 +45,8 @@ pub(super) enum Step {
     /// Increments the count, then commits it mid-handler.
     Commit,
     /// Increments the count, then checkpoints the attempt with
-    /// `context.commit()`.
+    /// `context.commit()` two times. It sets the count again between them,
+    /// so the second checkpoint promotes, and it completes no new message.
     Checkpoint,
     /// Schedules the timer of its index, increments the count, checkpoints
     /// the count or, with `whole`, the attempt, and then never returns, as
@@ -222,7 +223,12 @@ impl Leaf {
                 Step::Commit | Step::Crash { whole: false } => {
                     count.commit().await.map(drop).is_ok()
                 }
-                Step::Checkpoint | Step::Crash { whole: true } => context.commit().await.is_ok(),
+                Step::Checkpoint => {
+                    context.commit().await.is_ok()
+                        && count.set(json!(read)).await.is_ok()
+                        && context.commit().await.is_ok()
+                }
+                Step::Crash { whole: true } => context.commit().await.is_ok(),
                 _ => true,
             }
         };

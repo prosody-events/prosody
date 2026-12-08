@@ -234,6 +234,16 @@ impl<P> RunMessages<P> {
 }
 
 impl RunIds {
+    /// The ids of a run of one message, for tests that open a run without
+    /// its messages.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            head: Uuid::nil(),
+            list: RunList::EMPTY,
+        }
+    }
+
     /// The head's id.
     pub(crate) fn head(&self) -> Uuid {
         self.head

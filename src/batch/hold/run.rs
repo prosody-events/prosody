@@ -8,10 +8,11 @@
 use super::{Hold, HoldGate};
 use crate::batch::tables::{Locked, Tables};
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::run::RunIds;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::sealed::{MessageMarker, StateLifecycle};
 use std::time::Duration;
 
 /// The state of the session's run.
@@ -25,11 +26,13 @@ use std::time::Duration;
 /// layer reach that gate. A typed run session would add a second session type
 /// to every handle, and a budget argument would pass through every run layer.
 /// So a session's writes go to the call layer of the buffer by the value of
-/// [`RunGate::layered`], not by type.
-#[derive(Default)]
+/// [`RunGate::layered`], not by type. Only a run makes its [`RunIds`], so
+/// only a session that a run opened writes the call layer.
 pub(super) struct RunState {
-    /// The dedup ids of messages 2 to N, for [`RunGate::completed`].
-    later: RunList,
+    /// The dedup ids of the run's messages.
+    ids: RunIds,
+    /// The messages, from the head, whose dedup ids a checkpoint recorded.
+    recorded: usize,
     /// Whether a used batch object reached its limit.
     at_limit: bool,
     /// The calls of the run that returned.
@@ -47,12 +50,17 @@ pub(super) struct RunState {
 pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
 impl RunGate<'_> {
-    /// Puts the session in a run whose later messages have the dedup ids
-    /// `later`. The fold of a run calls it once, before the run's first call.
-    pub(crate) fn open_run(self, later: RunList) {
+    /// Puts the session in the run whose messages have the dedup ids `ids`.
+    /// The fold of a run calls it once, before the run's first call.
+    pub(crate) fn open_run(self, ids: &RunIds) {
         self.0.state.lock().run = Some(RunState {
-            later,
-            ..RunState::default()
+            ids: ids.clone(),
+            recorded: 0,
+            at_limit: false,
+            calls: 0,
+            budget: None,
+            spent: Duration::ZERO,
+            longest: Duration::ZERO,
         });
     }
 
@@ -62,17 +70,26 @@ impl RunGate<'_> {
         self.with_run(|run| run.calls > 0).unwrap_or(false)
     }
 
-    /// The dedup ids of messages 2 to k − 1 while call k of a run runs: the
-    /// later messages whose calls returned. `None` outside a run and in its
-    /// first call. A call counts only when it returns, so the list never
-    /// names the current message, and a checkpoint never completes it.
-    pub(crate) fn completed(self) -> Option<RunList> {
+    /// The messages whose calls returned, while a later call of the run
+    /// runs. `None` outside a run and in its first call. A call counts only
+    /// when it returns, so the messages never include the current one, and a
+    /// checkpoint never completes it.
+    pub(crate) fn returned(self) -> Option<Returned> {
         self.with_run(|run| {
-            run.calls
-                .checked_sub(1)
-                .map(|ended| run.later.prefix(ended))
+            (run.calls > 0).then(|| Returned {
+                ids: run.ids.clone(),
+                calls: run.calls,
+                recorded: run.recorded,
+            })
         })
         .flatten()
+    }
+
+    /// Notes that the dedup ids of `returned` landed, so a later checkpoint
+    /// of the run records only the ids after them. Call it only after every
+    /// record of `returned` landed.
+    pub(crate) fn recorded(self, returned: &Returned) {
+        self.with_run(|run| run.recorded = returned.calls);
     }
 
     /// Counts one call of the run that returned, and locks the used slots of
@@ -148,6 +165,36 @@ impl RunGate<'_> {
     /// a run gets `None`.
     fn with_run<R>(self, f: impl FnOnce(&mut RunState) -> R) -> Option<R> {
         self.0.state.lock().run.as_mut().map(f)
+    }
+}
+
+/// The messages of a run whose calls returned, while a later call of the
+/// run runs: messages 1 to `calls`. Only [`RunGate::returned`] makes it, so
+/// the head and the list always come from one run.
+pub struct Returned {
+    ids: RunIds,
+    calls: usize,
+    /// The messages, from the head, whose dedup ids an earlier checkpoint
+    /// recorded. It is at most `calls`.
+    recorded: usize,
+}
+
+impl Returned {
+    /// The head's dedup id.
+    pub(crate) fn head(&self) -> MessageMarker {
+        MessageMarker::new(self.ids.head())
+    }
+
+    /// The dedup ids of messages 2 to `calls`.
+    pub(crate) fn list(&self) -> RunList {
+        self.ids.list(self.calls)
+    }
+
+    /// The dedup ids that no earlier checkpoint recorded, in offset order,
+    /// and their count.
+    pub(crate) fn unrecorded(&self) -> (impl Iterator<Item = MessageMarker> + Send + '_, usize) {
+        let ids = self.ids.iter().take(self.calls).skip(self.recorded);
+        (ids.map(MessageMarker::new), self.calls - self.recorded)
     }
 }
 

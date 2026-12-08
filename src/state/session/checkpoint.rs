@@ -2,18 +2,17 @@
 //! call.
 
 use super::SessionInner;
-use super::sealed::{MessageMarker, OpPermit, Promoted, unmark};
+use super::sealed::{OpPermit, Promoted, StateLifecycle, unmark};
 use super::stage::{abort_stages, new_evidence, stage_event};
+use crate::batch::Returned;
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
-use crate::state::marker::RunList;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use std::panic::resume_unwind;
-use std::sync::atomic::Ordering;
-use tokio::spawn;
+use tokio::{select, spawn};
 use tracing::Instrument;
 
 /// The stage step of a checkpoint.
@@ -31,8 +30,8 @@ const STAGE: Step<'static> = Step {
 ///
 /// Each checkpoint owns its stage result: it never fills the session's stage
 /// slot, and it promotes its stage before it returns. The stage's event is
-/// [`StageId::event`], and `head` and `run` come from
-/// [`RunGate::completed`]. The permit witnesses the session gate, so no
+/// [`StageId::event`], and its markers name the messages of `returned`.
+/// The permit witnesses the session gate, so no
 /// keyed-state change comes between the flush, the stage, and the promote.
 /// The drain runs only after the promote, so a failed checkpoint keeps the
 /// buffer, and the end of the attempt stages the same changes again.
@@ -44,17 +43,26 @@ const STAGE: Step<'static> = Step {
 /// step.
 ///
 /// [`StageId::event`]: crate::state::marker::StageId::event
-/// [`RunGate::completed`]: crate::batch::RunGate::completed
 pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     inner: &SessionInner<B, L>,
     _permit: &OpPermit<'_>,
     names: TouchedCollectionNames,
-    head: Option<MessageMarker>,
-    run: RunList,
+    returned: Option<&Returned>,
 ) -> Result<Option<Promoted>, StateAccessError> {
+    // The scope of a dropped event discards the buffer without the gate. A
+    // read of `names` after the discard sees the flag, because the scope sets
+    // it first.
     if names.is_empty() {
-        return Ok(None);
+        return if inner.ended.is_set() {
+            Err(StateAccessError::Terminated)
+        } else {
+            Ok(None)
+        };
     }
+    let (head, run) = (
+        returned.map(Returned::head),
+        returned.map_or_default(Returned::list),
+    );
     let evidence = new_evidence(inner, &names, head, run);
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
@@ -63,10 +71,9 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     })
     .await;
     let promoted = match outcome {
-        // The scope of a dropped event discards the buffer without the gate,
-        // so a stage after its terminate can miss changes. Promote and record
+        // A stage after the discard can miss changes. Promote and record
         // nothing, and leave the stage to admission.
-        StepOutcome::Done(staged) if inner.terminated.load(Ordering::Acquire) => {
+        StepOutcome::Done(staged) if inner.ended.is_set() => {
             if let Some(staged) = staged {
                 unmark(&staged.checks, &staged.key).await;
             }
@@ -109,21 +116,34 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     Ok(promoted)
 }
 
-/// Runs the steps of a checkpoint on their own task, and waits for them.
+/// Runs the steps of a checkpoint of `session` on their own task, and waits
+/// for them.
 ///
-/// A dropped checkpoint cancels only this wait: its steps run to their end.
-/// The steps hold the session gate, so every later operation of the session,
-/// and the end of the attempt, waits for them. A panic of the steps resumes
-/// here.
+/// A dropped checkpoint cancels only this wait: its steps run to their end,
+/// or until the event of `session` ends. The steps hold the session gate, so
+/// every later operation of the session, and the end of the attempt, waits
+/// for them. An ended event drops the steps at their next await, so only a
+/// statement that was in flight can land after the event. A panic of the
+/// steps resumes here.
 ///
 /// # Errors
 ///
-/// The error of the steps, or `Terminated` when the runtime shuts down first.
-pub(crate) async fn run_to_end<T, F>(steps: F) -> Result<T, StateAccessError>
+/// The error of the steps, or `Terminated` when the event or the runtime
+/// ends first.
+pub(crate) async fn run_to_end<S, T, F>(session: &S, steps: F) -> Result<T, StateAccessError>
 where
+    S: StateLifecycle,
     T: Send + 'static,
     F: Future<Output = Result<T, StateAccessError>> + Send + 'static,
 {
+    let session = session.clone();
+    let steps = async move {
+        select! {
+            biased;
+            () = session.ended() => Err(StateAccessError::Terminated),
+            result = steps => result,
+        }
+    };
     match spawn(steps.in_current_span()).await {
         Ok(result) => result,
         Err(error) => match error.try_into_panic() {

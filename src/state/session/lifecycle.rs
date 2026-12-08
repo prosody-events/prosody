@@ -17,7 +17,6 @@ use crate::state::marker::RunList;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 
 impl<B, L> StateLifecycle for KeyedStateSession<B, L>
@@ -107,24 +106,22 @@ where
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = self.mutate_permit().await?;
-        // The flush below fails `Terminated` once the call returned, so this
-        // list is the list of the running call.
-        let completed = self.inner.hold.run().completed();
+        // The flush below fails `Terminated` once the call returned, so these
+        // are the messages before the running call.
+        let returned = self.inner.hold.run().returned();
         self.holds().flush(&permit).await?;
         let inner = &*self.inner;
-        let head = completed.as_ref().and(self.message_marker());
         let names = inner
             .overlay
             .dirty()
             .touched_collections(&inner.state_key.key);
-        let run = completed.clone().unwrap_or_default();
         let completed = match (
-            completed,
-            checkpoint(inner, &permit, names, head, run).await?,
+            checkpoint(inner, &permit, names, returned.as_ref()).await?,
+            returned,
         ) {
-            (None, _) => Completed::Nothing,
-            (Some(later), Some(promoted)) => Completed::Promoted(promoted, later),
-            (Some(later), None) => Completed::Clean(later),
+            (_, None) => Completed::Nothing,
+            (Some(promoted), Some(returned)) => Completed::Promoted(promoted, returned),
+            (None, Some(returned)) => Completed::Clean(returned),
         };
         Ok(Checkpoint {
             _permit: permit,
@@ -158,7 +155,11 @@ where
     }
 
     fn terminate(&self) {
-        self.inner.terminated.store(true, Ordering::Release);
+        self.inner.ended.set();
+    }
+
+    async fn ended(&self) {
+        self.inner.ended.wait().await;
     }
 
     async fn reset(&self, proof: RepinProof) {

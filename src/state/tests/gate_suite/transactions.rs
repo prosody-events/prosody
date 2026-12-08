@@ -167,12 +167,11 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
 
 /// The scope of a dropped event terminates the session and discards its
 /// buffer without the gate, while a detached checkpoint stages. The
-/// checkpoint then fails `Terminated` and promotes nothing, so no stage that
-/// the discard tore is committed. Red-proven by deleting the termination
-/// check after the stage in `checkpoint`: the commit returns `Ok` and commits
-/// `B`.
+/// checkpoint then stops at its next await: it fails `Terminated` and writes
+/// nothing more to the store, so it cannot write over the next owner of the
+/// key.
 #[test]
-pub(super) fn checkpoint_after_scope_discard_promotes_nothing() -> Result<()> {
+pub(super) fn checkpoint_after_scope_discard_writes_nothing() -> Result<()> {
     runtime()?.block_on(async {
         let fx = GateFixture::new("gate_checkpoint_discard")?;
         seed_committed_v(&fx, &Value::from("A")).await?;
@@ -186,6 +185,7 @@ pub(super) fn checkpoint_after_scope_discard_promotes_nothing() -> Result<()> {
             .map_err(|e| eyre!("set: {e}"))?;
 
         // Park the stage at its read of the committed base.
+        let writes = fx.counting.durable_writes();
         fx.holds.read().arm(1);
         let commit_task = tokio::spawn({
             let handle = handle.clone();
@@ -205,6 +205,12 @@ pub(super) fn checkpoint_after_scope_discard_promotes_nothing() -> Result<()> {
         ensure!(
             committed.as_ref().is_err_and(is_terminated),
             "the checkpoint gave {committed:?} after the discard"
+        );
+        let after = fx.counting.durable_writes();
+        ensure!(
+            after == writes,
+            "the checkpoint wrote {} times",
+            after - writes
         );
 
         let marker = fx.cells.marker_state(&fx.id("v")?).await;

@@ -13,6 +13,7 @@ use super::{Call, Fault, Log, PLAIN, ProbeError, Tables, commit, context, paused
 use crate::batch::{HoldError, Holding, Tables as _, abort, call, clear, end};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
+use crate::consumer::middleware::run::RunIds;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
@@ -96,7 +97,7 @@ async fn run(script: Script) -> Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .holds()
         .run_gate()
-        .open_run(RunList::default());
+        .open_run(&RunIds::for_test());
 
     let mut leaked = None;
     for (index, &(used, checkpoint)) in script.calls.iter().enumerate() {

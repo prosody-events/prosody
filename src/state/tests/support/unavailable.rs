@@ -23,7 +23,7 @@ use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
 use parking_lot::Mutex;
 use std::fmt;
-use std::future::{Future, ready};
+use std::future::{Future, pending, ready};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,6 +342,10 @@ where
     fn discard_dirty(&self) {}
 
     fn terminate(&self) {}
+
+    fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, P> {
+        pending()
+    }
 
     async fn reset(&self, _proof: RepinProof) {}
 

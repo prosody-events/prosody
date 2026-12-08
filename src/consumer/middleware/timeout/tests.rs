@@ -2,13 +2,13 @@ use super::*;
 use crate::batch::tests::in_phases;
 use crate::batch::tests::signal::spin;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger, paused,
 };
 use crate::consumer::partition::run_messages;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use crate::test_util::capture_events;
@@ -200,7 +200,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .holds()
         .run_gate()
-        .open_run(RunList::default());
+        .open_run(&RunIds::for_test());
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
         timeout,

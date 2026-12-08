@@ -85,7 +85,7 @@ where
             return Ran::split(SplitCause::Session, run);
         };
         let gate = session.holds().run_gate();
-        gate.open_run(run.ids().list(len));
+        gate.open_run(run.ids());
         let _clear = Clear {
             handler: &self.inner,
             context: &context,

@@ -396,4 +396,4 @@ pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
 
 mod run;
 
-pub(crate) use run::{RunGate, with_gate};
+pub(crate) use run::{Returned, RunGate, with_gate};
