@@ -68,9 +68,10 @@ impl<T: Tables> Drop for Lease<'_, T> {
     }
 }
 
-/// Whether an attempt of `demand` may join lanes, per [`Share`].
-pub(crate) fn shares(demand: DemandType, response: bool) -> bool {
-    demand == DemandType::Normal && !response
+/// Whether an attempt of `demand` may join lanes, per [`Share`]. `requested`
+/// is whether its message requests a result.
+pub(crate) fn shares(demand: DemandType, requested: bool) -> bool {
+    demand == DemandType::Normal && !requested
 }
 
 /// Runs one handler call, then ends its attempt with the two phases of
