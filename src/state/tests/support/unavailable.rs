@@ -11,9 +11,11 @@ use crate::state::descriptor::StructuralIdentity;
 use crate::state::marker::RunList;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{MarkerIdentity, Promoted, StateLifecycle};
+use crate::state::session::sealed::{
+    Checkpoint, Completed, MarkerIdentity, Promoted, StateLifecycle,
+};
 use crate::state::session::{
-    AttemptEpoch, MessageMarker, OpPermit, SessionGate, StageResult, StageVote,
+    AttemptEpoch, MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageVote,
 };
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
@@ -312,6 +314,16 @@ where
 
     fn holds(&self) -> batch::Holds<'_> {
         self.hold.holds(self.pinned)
+    }
+
+    /// Flushes the held work as a real session does, and stages nothing.
+    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+        let permit = MutatePermit::witness(self.gate.read().await);
+        self.holds().commit(&permit).await?;
+        Ok(Checkpoint {
+            _permit: permit,
+            completed: Completed::Nothing,
+        })
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {

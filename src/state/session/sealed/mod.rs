@@ -56,6 +56,32 @@ pub struct StagedCollection {
 /// success only with it.
 pub struct Promoted(pub(in crate::state) ());
 
+/// A whole checkpoint that ended. It holds the session gate until it drops,
+/// so the records of the messages that it completed end before any later
+/// keyed-state change. Only keyed state makes this value.
+#[must_use]
+pub struct Checkpoint<'a> {
+    /// The session gate, which the checkpoint holds until it drops.
+    pub(in crate::state) _permit: MutatePermit<'a>,
+    /// The earlier messages of a run that the checkpoint completed.
+    pub(crate) completed: Completed,
+}
+
+/// The earlier messages of a run that a whole checkpoint at message k
+/// completed: the head, and the later messages before message k. Each
+/// variant with messages holds the dedup ids of messages 2 to k − 1.
+pub enum Completed {
+    /// None: the checkpoint ran outside a run, or in a run's first call.
+    Nothing,
+    /// No Committed row names the messages, so their records land in offset
+    /// order.
+    Clean(RunList),
+    /// The Committed row of the checkpoint's promote names the messages, so
+    /// their records land at once, and admission completes an interrupted
+    /// record.
+    Promoted(Promoted, RunList),
+}
+
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
 /// the attempt never sealed. Only this module makes this value. Settle makes
 /// each other record only with it.
@@ -231,15 +257,30 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// `ReadCommitted` collections stage provisional cells. `ReadUncommitted`
     /// collections write resolved values. An attempt that buffered nothing
     /// stores `Clean` with no store call, also during shutdown. Transient and
-    /// terminal failures repeat until shutdown. A successful stage drains the
-    /// dirty buffer. A failed stage leaves the buffer whole, so a repeat stages
-    /// the same changes. The markers of the stage carry `run`, the dedup ids of
-    /// the later messages of a run. A single event passes an empty list.
+    /// terminal failures repeat until shutdown. The stage reads both layers
+    /// of the dirty buffer, and a successful stage drains them. A failed stage
+    /// leaves the buffer whole, so a repeat stages the same changes. The
+    /// markers of the stage carry `run`, the dedup ids of the later messages of
+    /// a run. A single event passes an empty list.
     fn seal(&self, run: RunList) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
 
     /// The hold gate of the attempts' batch objects, seen from this clone's
     /// attempt epoch.
     fn holds(&self) -> Holds<'_>;
+
+    /// Checkpoints the whole attempt under one mutate permit. It flushes the
+    /// held work and the batch objects through both phases, then stages and
+    /// promotes every collection that the attempt changed, under a new stage
+    /// id. In a run at message k, the Committed row names messages 1 to
+    /// k − 1, which the checkpoint completes.
+    ///
+    /// # Errors
+    ///
+    /// An admission refusal, a batch flush failure, the store's rejection of
+    /// the stage after a restore, or `Terminated` at shutdown.
+    fn checkpoint(
+        &self,
+    ) -> impl Future<Output = Result<Checkpoint<'_>, StateAccessError>> + Send + use<'_, Self>;
 
     /// Takes the stage result of the current attempt and leaves the slot
     /// empty. The permit proves that the caller holds a session gate.
@@ -283,11 +324,13 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// re-pin) is unwritable outside the mint sites.
     fn reset(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// Advances a run to its next call. Under one gate hold, it bumps the
-    /// epoch and moves the open hold gate to the new epoch. Unlike
+    /// Advances a run to its next call. Under one gate hold, it folds the
+    /// call layer of the dirty buffer into the base, bumps the epoch, and
+    /// moves the open hold gate to the new epoch. Unlike
     /// [`reset`](Self::reset), it keeps the dirty overlay and the held work,
-    /// so call k reads what calls 1 to k - 1 wrote. A handle of an earlier
-    /// call fails `Terminated`.
+    /// so call k reads what calls 1 to k - 1 wrote, and a rollback in call k
+    /// discards only the writes of call k. A handle of an earlier call fails
+    /// `Terminated`.
     fn next_call(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// A session clone re-pinned to the current epoch. Gated by

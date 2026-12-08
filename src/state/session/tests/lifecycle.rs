@@ -208,12 +208,7 @@ async fn apply_value_op(
             model.buffered = true;
         }
         ValueOp::Commit => {
-            let outcome = {
-                let permit = session.permit().await;
-                session
-                    .commit(&permit, StateType::Application, name)
-                    .await?
-            };
+            let outcome = session.commit(StateType::Application, name).await?;
             if outcome != expected_outcome(model.buffered) {
                 return Ok(false);
             }
@@ -395,7 +390,7 @@ async fn run(trace: Trace) -> Result<()> {
 
         // The shared dirty buffer is empty for the key — no per-event leak.
         ensure!(
-            fx.dirty.touched(&key).is_empty(),
+            fx.dirty.touched_collections(&key).is_empty(),
             "the shared dirty buffer leaked past the event"
         );
         // A fresh overlay read (the dirty short-circuit path) tracks the model:

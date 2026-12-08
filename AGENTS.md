@@ -485,12 +485,13 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
-A mid-handler `commit()` holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. Then the commit writes.
-A failed flush or a live guard fails the commit and the attempt. A commit moves the held work out, so no later flush sends or applies it again.
+A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt. It holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far.
+Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event. Its steps run on their own task, so a dropped checkpoint cancels only its wait.
+A failed flush or a live guard fails the checkpoint and the attempt. A checkpoint moves the held work out, so no later flush sends or applies it again.
 A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
 A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A lane never merges a group past the limit, and an object at its limit flushes alone.
 One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared lanes decided. Failure demand, a result request, and a mid-handler commit never join a lane.
+A member starts phase 2 only after each of its prepared lanes decided. Failure demand, a result request, and a checkpoint never join a lane.
 Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.
 The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the lane limit, plus the longest lane wait when the objects can join a lane. A leaf without batches has a floor of zero. Lanes close after the consumer stops.
 Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. A binding reaches only the client object, through `ForeignGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
@@ -517,7 +518,9 @@ The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in
 A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
-A failed call, a permanent stage rejection in a run of two or more, and a refused mid-handler `commit()` split the run, and each message then processes again, alone.
+A failed call and a permanent stage rejection in a run of two or more split the run, and each message then processes again, alone.
+Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base when the call returns. A rollback discards only the call layer.
+A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records their dedup ids. A split then filters them, and processes the rest again on the committed writes.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
 `max_run_length` 1 dispatches every message alone.

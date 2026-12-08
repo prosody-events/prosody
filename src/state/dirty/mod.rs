@@ -7,27 +7,35 @@
 //! single-writer-per-key makes every cell last-writer-wins, so there is no op
 //! algebra and no compaction fold.
 //!
+//! # Two layers
+//!
+//! [`DirtyStore`] has a base [`Layer`] and a call layer over it. A single
+//! event writes only the base. In a run, the first call writes the base, and
+//! each later call writes the call layer, which the end of the call folds into
+//! the base. So a `rollback()` in a run discards only the current call's
+//! changes. Reads, stages, and checkpoints read the call layer over the base.
+//!
 //! # One shared structure, per-key sub-ranges
 //!
-//! The store is **one per-partition shared** [`scc::TreeIndex`] keyed by
+//! Each layer is **one per-partition shared** [`scc::TreeIndex`] keyed by
 //! `DirtyKey` = `(key, state_type, name, cell)`, ordered so a single event's
 //! cells (one Kafka `key`) form a contiguous sub-range. Single-writer-per-key
 //! makes one key's sub-range exclusively owned during its event, so
-//! [`DirtyStore::clear_event`] (a point-removal sweep over that key's
+//! [`Layer::clear_event`] (a point-removal sweep over that key's
 //! sub-range — see [`remove_span`] for why not `remove_range_sync`) is
 //! race-free, with no `Mutex` and no per-event map; its only allocation is
 //! the doomed-key snapshot, bounded by what the event buffered. The full
 //! `(state_type, name)` in the key prevents same-key / different-collection
 //! collisions in the shared tree.
 //!
-//! Section clears ride a **sibling marker tree**: [`DirtyStore::clear_section`]
+//! Section clears ride a **sibling marker tree**: [`Layer::clear_section`]
 //! upserts a *dirty clear marker* keyed `(key, state_type, name, section)` and
 //! discards the section's already-buffered cells, so from that program point
 //! the section reads as deleted and later `set`s repopulate it. The overlay
-//! consults the marker on reads ([`DirtyStore::section_cleared`]);
-//! [`DirtyStore::touched`] reports each collection's cleared sections beside
-//! its cells; [`DirtyStore::clear_event`] / [`DirtyStore::remove_collection`]
-//! sweep both trees.
+//! consults the marker on reads ([`Layer::section_cleared`]);
+//! [`Layer::cleared_sections`] reports a collection's cleared sections beside
+//! its cells; [`Layer::clear_event`] / [`Layer::remove_collection`] sweep both
+//! trees.
 //!
 //! The dirty store is volatile and discarded at each settle/attempt boundary —
 //! it is **never** a durability or recovery source. Crash recovery runs off the
@@ -45,8 +53,11 @@ use scc::Guard;
 use smallvec::SmallVec;
 
 mod keys;
+mod layers;
 #[cfg(test)]
 mod tests;
+
+pub use layers::DirtyStore;
 
 pub(crate) use keys::Edge;
 pub(in crate::state) use keys::remove_span;
@@ -55,8 +66,8 @@ use keys::{
     MarkerKeyScope, SectionScope, dirty_key, marker_key,
 };
 
-/// Inline capacity of one event's touched-collection work-list; an event
-/// touches a handful of collections.
+/// Inline capacity of one event's touched-collection names; an event touches
+/// a handful of collections.
 const COLLECTIONS_INLINE: usize = 4;
 
 /// One collection-section's snapshotted cells (`(cell, outcome)`), owned and
@@ -65,7 +76,7 @@ pub type CellSnapshot = SmallVec<[(CellKey, DirtyVal); CELLS_INLINE]>;
 
 /// One collection's dirty cells in committed-write form (`(cell, data)`),
 /// owned and coordinate-ordered — the [`CellStore::write_resolved`] input
-/// shape, inline like [`CellSnapshot`] so a `commit()` of a Value or a small
+/// shape, inline like [`CellSnapshot`] so the stage of a Value or a small
 /// Map/Deque allocates nothing.
 ///
 /// [`CellStore::write_resolved`]: crate::state::store::CellStore::write_resolved
@@ -79,18 +90,10 @@ const SECTIONS_INLINE: usize = 2;
 /// the handful of sections a collection has.
 pub type ClearedSections = SmallVec<[Section; SECTIONS_INLINE]>;
 
-/// One event's touched cells grouped by collection: `(state_type, name)`, the
-/// sections it cleared (dirty clear markers), and its [`CellSnapshot`].
-pub type TouchedCollection = ((StateType, StateName), ClearedSections, CellSnapshot);
-
 /// One event's distinct touched `(state_type, name)` collections, inline for
-/// the common handful. This is the collection identity alone, without cell
-/// payloads; [`DirtyStore::touched_collections`] returns it.
+/// the common handful: the work-list of a stage.
+/// [`Layer::touched_collections`] returns it.
 pub type TouchedCollectionNames = SmallVec<[(StateType, StateName); COLLECTIONS_INLINE]>;
-
-/// One event's touched collections — the seal work-list, inline for the
-/// common handful.
-pub type TouchedCollections = SmallVec<[TouchedCollection; COLLECTIONS_INLINE]>;
 
 /// The latest staged outcome for a dirty cell (last-writer-wins).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,22 +117,16 @@ impl DirtyVal {
     }
 }
 
-/// In-memory dirty cell store: the latest [`DirtyVal`] per touched cell plus
+/// One layer of the buffer: the latest [`DirtyVal`] per touched cell plus
 /// the standing dirty clear markers, keyed by `DirtyKey`/`MarkerKey`, shared
 /// per partition.
 #[derive(Debug, Default)]
-pub struct DirtyStore {
+pub struct Layer {
     entries: scc::TreeIndex<DirtyKey, DirtyVal>,
     markers: scc::TreeIndex<MarkerKey, ()>,
 }
 
-impl DirtyStore {
-    /// Creates an empty dirty store.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl Layer {
     /// Buffers a set of one cell's bytes (last-writer-wins), taking the one
     /// owned copy a staged cell requires.
     pub fn set(&self, collection: &CollectionId, cell: &CellKey, bytes: &[u8]) {
@@ -205,23 +202,21 @@ impl DirtyStore {
             .collect()
     }
 
-    /// An owned, coordinate-ordered snapshot of one collection's dirty cells
-    /// across every section, already in committed-write form — the mid-handler
-    /// `commit()`'s drain read (cells only; [`Self::cleared_sections`] is its
-    /// clear half). Same owned-snapshot rationale as
-    /// [`Self::section_snapshot`].
+    /// An owned, coordinate-ordered snapshot of one collection's dirty
+    /// outcomes across every section: the cells of a stage.
+    /// [`Self::cleared_sections`] is its clear half. Same owned-snapshot
+    /// rationale as [`Self::section_snapshot`].
     #[must_use]
-    pub fn collection_snapshot(&self, collection: &CollectionId) -> ResolvedCells {
+    pub fn collection_snapshot(&self, collection: &CollectionId) -> CellSnapshot {
         let guard = Guard::new();
         self.entries
             .range(CollectionScope::range(collection), &guard)
-            .map(|(k, v)| (k.cell.clone(), v.clone().into_data()))
+            .map(|(k, v)| (k.cell.clone(), v.clone()))
             .collect()
     }
 
-    /// One collection's sections under a standing dirty clear marker — the
-    /// mid-handler `commit()`'s clear half, beside
-    /// [`Self::collection_snapshot`].
+    /// One collection's sections under a standing dirty clear marker: the
+    /// clear half of a stage, beside [`Self::collection_snapshot`].
     #[must_use]
     pub fn cleared_sections(&self, collection: &CollectionId) -> ClearedSections {
         let guard = Guard::new();
@@ -231,12 +226,11 @@ impl DirtyStore {
             .collect()
     }
 
-    /// Discards one collection's buffered outcomes and dirty clear markers —
-    /// the drain shared by the mid-handler `commit()` (which first wrote them
-    /// through) and `rollback()` (which discards them outright). Race-free
-    /// because both callers hold the session operation gate
-    /// (`SessionGate` in [`crate::state::session`]) for their whole body, so
-    /// no other session op can interleave with the drain.
+    /// Discards one collection's buffered outcomes and dirty clear markers:
+    /// the drain after a checkpoint promotes, and the discard of
+    /// `rollback()`. Race-free because both callers hold the session
+    /// operation gate (`SessionGate` in [`crate::state::session`]) for their
+    /// whole body, so no other session op can interleave with the drain.
     pub fn remove_collection(&self, collection: &CollectionId) {
         remove_span(&self.entries, CollectionScope::range(collection));
         remove_span(&self.markers, MarkerCollectionScope::range(collection));
@@ -259,50 +253,9 @@ impl DirtyStore {
                 .is_some()
     }
 
-    /// Groups this event's (one `key`) dirty state by collection — the
-    /// seal work-list. Each entry pairs a `(state_type, name)` with its
-    /// cleared sections (dirty clear markers) and its touched
-    /// `(cell, outcome)` set; a marker-only collection appears with an empty
-    /// cell set. The caller rebuilds the [`CollectionId`] from its own state
-    /// key.
-    #[must_use]
-    pub fn touched(&self, key: &Key) -> TouchedCollections {
-        let guard = Guard::new();
-        let mut grouped = TouchedCollections::new();
-        for (marker_key, ()) in self
-            .markers
-            .range(MarkerKeyScope::range(key.clone()), &guard)
-        {
-            let collection = (marker_key.state_type, marker_key.name.clone());
-            match grouped.iter_mut().find(|(c, ..)| *c == collection) {
-                Some((_, cleared, _)) => cleared.push(marker_key.section),
-                None => grouped.push((
-                    collection,
-                    ClearedSections::from_iter([marker_key.section]),
-                    CellSnapshot::new(),
-                )),
-            }
-        }
-        for (dirty_key, value) in self.entries.range(KeyScope::range(key.clone()), &guard) {
-            let collection = (dirty_key.state_type, dirty_key.name.clone());
-            let entry = (dirty_key.cell.clone(), value.clone());
-            match grouped.iter_mut().find(|(c, ..)| *c == collection) {
-                Some((_, _, cells)) => cells.push(entry),
-                None => grouped.push((
-                    collection,
-                    ClearedSections::new(),
-                    SmallVec::from_iter([entry]),
-                )),
-            }
-        }
-        grouped
-    }
-
     /// The distinct `(state_type, name)` collections this event's dirty overlay
     /// touched, for the single `key`. Projects the marker and entry ranges to
-    /// their collection identity. Clones no cell values or snapshots. This is
-    /// [`Self::touched`] without the per-cell payload, for callers that need
-    /// only the collection names.
+    /// their collection identity. Clones no cell values or snapshots.
     #[must_use]
     pub fn touched_collections(&self, key: &Key) -> TouchedCollectionNames {
         let guard = Guard::new();

@@ -305,7 +305,7 @@ pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
         .find(|(c, _)| *c == keyset_cell())
         .ok_or_else(|| eyre!("remove must rewrite the keyset cell (subtracting the key)"))?;
     assert_eq!(
-        keyset_write.1.as_deref(),
+        keyset_write.1.clone().into_data().as_deref(),
         Some(&tracked_frame(&[])[..]),
         "remove subtracts the last key, leaving an empty Tracked frame"
     );

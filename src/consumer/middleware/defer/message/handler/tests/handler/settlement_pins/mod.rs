@@ -337,7 +337,7 @@ async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     );
     drop(scope);
     assert!(
-        dirty.touched(&Key::from(KEY)).is_empty(),
+        dirty.touched_collections(&Key::from(KEY)).is_empty(),
         "the scope drop sweeps the swallowed attempt's dirty residue",
     );
 

@@ -308,7 +308,9 @@ impl<S: Subject> Harness<'_, S> {
         F: Future<Output = Result<(), ProbeError>>,
         K: FnOnce(Holding<Context, ()>) -> F,
     {
-        with_gate(&context, |gate: RunGate<'_>| gate.open_run());
+        with_gate(&context, |gate: RunGate<'_>| {
+            gate.open_run(RunList::default());
+        });
         for index in 0..calls {
             if index > 0 {
                 context = next_call(context).await;

@@ -53,7 +53,7 @@ async fn check(
     // The model applies the section clear first. Later dirty writes repopulate
     // the section, and the last write to a coordinate wins.
     if cleared {
-        overlay.dirty().clear_section(&id, SECTION);
+        overlay.dirty().base().clear_section(&id, SECTION);
     }
     let mut model = HashMap::new();
     for (coordinate, value) in dirty {
@@ -62,8 +62,8 @@ async fn check(
             coordinate: Coordinate::from_bytes(vec![coordinate]),
         };
         match value {
-            Some(byte) => overlay.dirty().set(&id, &cell, &[byte]),
-            None => overlay.dirty().clear(&id, &cell),
+            Some(byte) => overlay.dirty().base().set(&id, &cell, &[byte]),
+            None => overlay.dirty().base().clear(&id, &cell),
         }
         model.insert(coordinate, value);
     }

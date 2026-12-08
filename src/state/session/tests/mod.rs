@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod attempts;
+mod checkpoint;
 mod counts;
 mod lifecycle;
 mod multi;
@@ -231,12 +232,7 @@ async fn commit_drains_only_its_collection() -> Result<()> {
         .seed(StateType::Application, &wishlist, &value_cell(), Some(b"b"))
         .await;
 
-    let outcome = {
-        let permit = session.permit().await;
-        session
-            .commit(&permit, StateType::Application, &cart)
-            .await?
-    };
+    let outcome = session.commit(StateType::Application, &cart).await?;
     assert_eq!(outcome, StoreOutcome::Applied);
 
     // Cart's write is committed durably; wishlist's is still only buffered.
@@ -249,9 +245,9 @@ async fn commit_drains_only_its_collection() -> Result<()> {
         None,
         "the sibling collection's buffered op must not be written through",
     );
-    let touched = fx.dirty.touched(&fx.state_key.key);
+    let touched = fx.dirty.touched_collections(&fx.state_key.key);
     assert_eq!(touched.len(), 1, "only the un-drained sibling stays dirty");
-    assert_eq!(touched[0].0.1, wishlist);
+    assert_eq!(touched[0].1, wishlist);
     Ok(())
 }
 
@@ -275,12 +271,7 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
     session
         .seed(StateType::Application, &cart, &value_cell(), Some(b"V"))
         .await;
-    let outcome = {
-        let permit = session.permit().await;
-        session
-            .commit(&permit, StateType::Application, &cart)
-            .await?
-    };
+    let outcome = session.commit(StateType::Application, &cart).await?;
     assert_eq!(outcome, StoreOutcome::Applied);
 
     // Buffer W over cart, and X over the sibling.
@@ -316,9 +307,9 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
     assert!(fx.cells.unsettled_marker_of(&cart_id).await.is_none());
 
     // Sibling isolation: the rollback drained only cart; wishlist stands.
-    let touched = fx.dirty.touched(&fx.state_key.key);
+    let touched = fx.dirty.touched_collections(&fx.state_key.key);
     assert_eq!(touched.len(), 1, "the rollback drained only its collection");
-    assert_eq!(touched[0].0.1, wishlist);
+    assert_eq!(touched[0].1, wishlist);
     Ok(())
 }
 
@@ -369,7 +360,7 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
     // Event 2's buffer is intact: the key is still dirty and event 2 reads its
     // own W.
-    assert!(!fx.dirty.touched(&fx.state_key.key).is_empty());
+    assert!(!fx.dirty.touched_collections(&fx.state_key.key).is_empty());
     assert_eq!(
         session
             .get::<Values>(

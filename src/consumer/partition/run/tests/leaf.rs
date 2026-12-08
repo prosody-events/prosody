@@ -1,6 +1,6 @@
 //! The scripted leaf of the run harness, and the script that drives it.
 
-use std::future::{Future, ready};
+use std::future::{Future, pending, ready};
 use std::iter::{empty, once};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use strum::VariantArray;
 
 use super::shutdown::Signal;
@@ -22,12 +22,12 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::error::ErrorCategory;
-use crate::state::access::StateAccessError;
-use crate::state::descriptor::{CellStateError, Registered, value_state};
+use crate::state::descriptor::{Registered, value_state};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 
-/// What a message does in each of its attempts.
+/// What a message does in each of its attempts. A step that counts adds
+/// the message's index to the key's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     /// Increments the key's count.
@@ -44,6 +44,13 @@ pub(super) enum Step {
     Poison,
     /// Increments the count, then commits it mid-handler.
     Commit,
+    /// Increments the count, then checkpoints the attempt with
+    /// `context.commit()`.
+    Checkpoint,
+    /// Schedules the timer of its index, increments the count, checkpoints
+    /// the count or, with `whole`, the attempt, and then never returns, as
+    /// at a crash. Only the crash property builds it.
+    Crash { whole: bool },
     /// Increments the count, then rolls it back mid-handler.
     Rollback,
     /// Increments the count, then fails `Terminal`.
@@ -73,6 +80,9 @@ pub(super) struct Script {
 /// Sorted application timer times.
 pub(super) type Times = Vec<CompactDateTime>;
 
+/// The indices that a key's count lists, as one call read them.
+pub(super) type Read = Vec<usize>;
+
 /// The leaf: runs each message's step, and records what each call read, how
 /// many calls and hooks ran, and the order of the commit and abort hooks. Each
 /// call returns its message's offset. With a signal, call `at` sends its phase.
@@ -81,7 +91,8 @@ pub(super) type Times = Vec<CompactDateTime>;
 pub(super) struct Leaf {
     pub(super) script: Arc<Script>,
     attempts: Arc<[AtomicUsize]>,
-    pub(super) reads: Arc<Mutex<Vec<(usize, i64)>>>,
+    /// The message index, the attempt, and the read of each counting call.
+    pub(super) reads: Arc<Mutex<Vec<(usize, usize, Read)>>>,
     /// The application timers that the first call of each message read,
     /// sorted.
     pub(super) timers: Arc<Mutex<Vec<(usize, Times)>>>,
@@ -92,7 +103,7 @@ pub(super) struct Leaf {
     /// message index that the call returned. The hooks of one discarded run
     /// share the count.
     pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
-    /// The messages whose mid-handler commit returned `Ok`.
+    /// The messages whose mid-handler commit or checkpoint returned `Ok`.
     pub(super) committed: Arc<Mutex<Vec<usize>>>,
     signal: Option<Signal>,
     /// The handle of the probe definition when the script has a batch.
@@ -178,43 +189,56 @@ impl Leaf {
         if attempt == 1 {
             self.timers.lock().push((index, timers));
         }
-        if step == Step::Timer {
-            return context
+        if matches!(step, Step::Timer | Step::Crash { .. }) {
+            context
                 .schedule(fire_time(index), TimerType::Application)
                 .await
-                .map_err(|_| TestError(ErrorCategory::Terminal));
+                .map_err(|_| TestError(ErrorCategory::Terminal))?;
+        }
+        if step == Step::Timer {
+            return Ok(());
         }
 
         let count = context
             .state(Registered::new(value_state::<JsonCodec>(COUNT)))
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
-        let read = count
+        let stored = count
             .get()
             .await
+            .map_err(|_| TestError(ErrorCategory::Terminal))?;
+        let mut read: Read = stored
+            .map(from_value)
+            .transpose()
             .map_err(|_| TestError(ErrorCategory::Terminal))?
-            .and_then(|value| value.as_i64())
             .unwrap_or_default();
-        self.reads.lock().push((index, read));
+        self.reads.lock().push((index, attempt, read.clone()));
+        read.push(index);
         count
-            .set(json!(read + 1))
+            .set(json!(read))
             .await
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
+        let checkpoint = async {
+            match step {
+                Step::Commit | Step::Crash { whole: false } => {
+                    count.commit().await.map(drop).is_ok()
+                }
+                Step::Checkpoint | Step::Crash { whole: true } => context.commit().await.is_ok(),
+                _ => true,
+            }
+        };
+        if !checkpoint.await {
+            return Err(TestError(ErrorCategory::Transient));
+        }
         match step {
             Step::Permanent => Err(TestError(ErrorCategory::Permanent)),
             Step::Terminal => Err(TestError(ErrorCategory::Terminal)),
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
-            // The call ignores a refused commit in a run. The refusal still
-            // splits the run, and the message commits alone.
-            Step::Commit => match count.commit().await {
-                Ok(_) => {
-                    self.committed.lock().push(index);
-                    Ok(())
-                }
-                Err(CellStateError::Access(StateAccessError::CommitInRun)) => Ok(()),
-                Err(_) => Err(TestError(ErrorCategory::Transient)),
-            },
-            // A refused rollback in a run splits it. Alone, the rollback
-            // discards the increment.
+            Step::Commit | Step::Checkpoint => {
+                self.committed.lock().push(index);
+                Ok(())
+            }
+            Step::Crash { .. } => pending().await,
+            // In a run, the rollback discards only this call's increment.
             Step::Rollback => {
                 count.rollback().await;
                 Ok(())
@@ -316,6 +340,7 @@ impl Arbitrary for Step {
             5 => Self::Pass,
             6 => Self::Timer,
             7 => Self::Repeat,
+            8 => Self::Checkpoint,
             _ => Self::Count,
         }
     }

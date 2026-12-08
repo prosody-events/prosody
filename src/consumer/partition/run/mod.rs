@@ -9,12 +9,11 @@
 
 use std::error::Error;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
-use tracing::{Instrument, debug, debug_span, warn};
+use tracing::{Instrument, debug, debug_span};
 
 use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
@@ -49,8 +48,6 @@ static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 /// level once, and a repeat logs lower.
 #[derive(Debug, Default)]
 pub(crate) struct Alerts {
-    /// Whether a refused mid-handler commit logged.
-    refused: AtomicBool,
     /// The alert of a run that a terminal error abandons, in a stack with no
     /// retry layer. A retry layer owns the alert of the partition's message
     /// aborts, per [`RunHandler::abort_alert`].
@@ -140,7 +137,7 @@ where
     if repeats(calls.ids()) {
         let end = <&str>::from(SplitCause::Repeated);
         LENGTH.record(calls.messages().len() as u64, &[KeyValue::new("end", end)]);
-        alerts.split(SplitCause::Repeated, calls.head().message());
+        log_split(SplitCause::Repeated, calls.head().message());
         return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services
@@ -225,7 +222,7 @@ where
             Some(Next::Rest(rest))
         }
         Settled::Split((cause, mut messages)) => {
-            alerts.split(cause, head);
+            log_split(cause, head);
             let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_messages());
             messages.extend(rest);
             Some(Next::Replay(messages))
@@ -248,30 +245,6 @@ fn repeats(ids: &RunIds) -> bool {
 }
 
 impl Alerts {
-    /// Logs why the run of `head` split. The first refused commit of the
-    /// partition assignment logs at warn.
-    fn split<P>(&self, cause: SplitCause, head: &ConsumerMessage<P>) {
-        let (key, topic, partition) = (head.key(), head.topic(), head.partition());
-        if cause == SplitCause::Commit && !self.refused.swap(true, Ordering::Relaxed) {
-            warn!(
-                %key,
-                %topic,
-                partition,
-                "A handler called commit() or rollback() while its key processed a run of \
-                 messages. Prosody processes each message of the run again, alone, where these \
-                 calls work. To avoid the extra work, set max_run_length to 1 for this consumer."
-            );
-            return;
-        }
-        debug!(
-            ?cause,
-            %key,
-            %topic,
-            partition,
-            "Prosody processes each message of a run again, alone"
-        );
-    }
-
     /// Logs the terminal error that abandoned a run. The first message abort
     /// of the partition assignment logs at error, and a later one at warn. A
     /// retry layer's `aborts` alert, if any, counts the aborts.
@@ -301,6 +274,18 @@ impl Alerts {
              restart the consumer."
         );
     }
+}
+
+/// Logs why the run of `head` split, at debug.
+fn log_split<P>(cause: SplitCause, head: &ConsumerMessage<P>) {
+    let (key, topic, partition) = (head.key(), head.topic(), head.partition());
+    debug!(
+        ?cause,
+        %key,
+        %topic,
+        partition,
+        "Prosody processes each message of a run again, alone"
+    );
 }
 
 #[cfg(test)]

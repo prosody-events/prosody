@@ -236,14 +236,15 @@ async fn run_writes(
         let route = (write.slot, write.collection);
         let needs_upsert =
             write.seeded && published(write.collection) && !model.latched.contains(&route);
-        if let (true, Some(category)) = (needs_upsert, failure) {
+        if let (true, Some(_)) = (needs_upsert, failure) {
             // The route is not durable, so no cell can be durable. A routing
-            // failure is never Permanent. The seal repeats the failure until
-            // the harness stops it.
-            let expected = match category {
-                _ if !write.commit => ErrorCategory::Terminal,
-                ErrorCategory::Terminal => ErrorCategory::Terminal,
-                ErrorCategory::Transient | ErrorCategory::Permanent => ErrorCategory::Transient,
+            // failure is never Permanent. The seal and the commit repeat the
+            // failure until the harness stops them. A stopped seal fails
+            // Terminal, and a stopped commit fails Transient.
+            let expected = if write.commit {
+                ErrorCategory::Transient
+            } else {
+                ErrorCategory::Terminal
             };
             if result != Err(expected) || durable {
                 return Ok(false);

@@ -1,14 +1,16 @@
 //! The per-event keyed-state session and its operations.
 
+use super::checkpoint::{Checkpointed, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
-use super::stage::write_direct;
 use super::{AttemptEpoch, SessionInner, SessionParts};
 use crate::batch::HoldGate;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::identity::{CollectionId, CollectionRef};
+use crate::state::dirty::{Layer, TouchedCollectionNames};
+use crate::state::identity::CollectionId;
+use crate::state::marker::RunList;
 use crate::state::overlay::Overlay;
 use crate::state::registry::CollectionDef;
 use crate::state::store::{Answers, CellRead, ReadBatch};
@@ -341,10 +343,10 @@ where
         value: Option<Bytes>,
     ) {
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
+        let layer = self.writes();
         match value {
-            Some(bytes) => dirty.set_owned(&id, cell, bytes),
-            None => dirty.clear(&id, cell),
+            Some(bytes) => layer.set_owned(&id, cell, bytes),
+            None => layer.clear(&id, cell),
         }
     }
 
@@ -361,62 +363,67 @@ where
         section: Section,
     ) {
         let id = self.id_for(state_type, name);
-        self.inner.overlay.dirty().clear_section(&id, section);
+        self.writes().clear_section(&id, section);
     }
 
-    /// Durably commits the collection's buffered changes mid-handler — the
-    /// engine command behind every handle's `commit()`. The contract lives on
-    /// the [`collection`](crate::state::collection) module's mid-handler
+    /// The layer that takes this session's writes and rollbacks: the call
+    /// layer after a run's first call, else the base layer. A single event
+    /// never opens a run, so it writes only the base.
+    fn writes(&self) -> &Layer {
+        let dirty = self.inner.overlay.dirty();
+        if self.inner.hold.run().layered() {
+            dirty.call()
+        } else {
+            dirty.base()
+        }
+    }
+
+    /// Checkpoints one collection: the engine command behind every handle's
+    /// `commit()`. The contract lives on the
+    /// [`collection`](crate::state::collection) module's mid-handler
     /// durability section.
     ///
-    /// Returns [`StoreOutcome::Applied`] when buffered ops were written, or
-    /// [`StoreOutcome::NoOp`] when nothing was buffered.
+    /// Returns [`StoreOutcome::Applied`] when the collection had buffered
+    /// changes, or [`StoreOutcome::NoOp`].
     ///
-    /// The attempt's batch work flushes first. So a commit never makes keyed
-    /// state durable ahead of the work that the handler batched.
-    ///
-    /// `permit` is the admission witness: the whole sequence runs under the
-    /// caller's hold. So it never re-enters the non-reentrant gate, and no
-    /// keyed-state change comes between the flush and the write. No type ties
-    /// the flush to the write, so keep both here under this one permit.
-    /// [`Self::rollback`] takes no witness, because it acquires the gate
-    /// itself.
+    /// The steps run on their own task under one mutate permit, so the
+    /// caller holds no permit. The attempt's batch work flushes first, so a
+    /// commit never makes keyed state durable ahead of the work that the
+    /// handler batched. No type ties the flush to the stage, so keep both in
+    /// this one task.
     ///
     /// # Errors
     ///
-    /// Returns [`StateAccessError::Store`] when the underlying store fails (the
-    /// buffer is left intact, so the ops still ride the normal commit path).
-    /// Returns `Terminated` or [`StateAccessError::Apply`] when the batch work
-    /// did not flush, and then writes nothing. Returns
-    /// [`StateAccessError::CommitInRun`] in a run.
+    /// An admission refusal. `Terminated` or [`StateAccessError::Apply`] when
+    /// the batch work did not flush, and then it writes nothing. The store's
+    /// rejection of the stage, after a restore; the buffer stays whole.
+    /// `Terminated` when shutdown stops the stage or the promote.
     pub(in crate::state) async fn commit(
         &self,
-        permit: &OpPermit<'_>,
         state_type: StateType,
         name: &StateName,
-    ) -> Result<StoreOutcome, StateAccessError> {
-        self.inner.hold.holds(self.pinned).commit(permit).await?;
+    ) -> Result<StoreOutcome, StateAccessError>
+    where
+        L: Send + Sync + 'static,
+    {
+        let session = self.clone();
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
-        let ttl = self.inner.registry.ttl_for(state_type, name);
-        let collection_ref = CollectionRef::new(id.clone(), ttl);
-        let written = write_direct(
-            self.inner.overlay.lower(),
-            &self.inner.routes,
-            &collection_ref,
-            &dirty.cleared_sections(&id),
-            dirty.collection_snapshot(&id),
-        )
-        .await?;
-        if !written {
-            return Ok(StoreOutcome::NoOp);
-        }
-        // Drain only after the write landed: a store failure leaves the
-        // buffer intact, so the ops still ride the normal commit path. The
-        // drain also drops the collection's dirty clear markers — sound
-        // because the clears were applied durably in the same write.
-        dirty.remove_collection(&id);
-        Ok(StoreOutcome::Applied)
+        run_to_end(async move {
+            let permit = session.mutate_permit().await?;
+            let inner = &*session.inner;
+            inner.hold.holds(session.pinned).commit(&permit).await?;
+            let dirty = inner.overlay.dirty().collection_dirty(&id);
+            let names = TouchedCollectionNames::from_iter(
+                dirty.then(|| (id.state_type(), id.name().clone())),
+            );
+            Ok(
+                match checkpoint(inner, names, None, RunList::default()).await? {
+                    Checkpointed::Empty => StoreOutcome::NoOp,
+                    Checkpointed::Direct | Checkpointed::Promoted(_) => StoreOutcome::Applied,
+                },
+            )
+        })
+        .await
     }
 
     /// Discards the collection's buffered uncommitted ops mid-handler — the
@@ -427,7 +434,8 @@ where
     ///
     /// Returns [`StoreOutcome::Applied`] when buffered ops were discarded, or
     /// [`StoreOutcome::NoOp`] on an empty, closed, stale-pinned, or terminated
-    /// session, or in a run.
+    /// session. In a run, it discards only the current call's changes, and
+    /// the base keeps the changes of the earlier calls.
     pub(in crate::state) async fn rollback(
         &self,
         state_type: StateType,
@@ -435,7 +443,7 @@ where
     ) -> StoreOutcome {
         // Rollback takes the session gate here, not in the engine. Each handle
         // path is one delegating call. The gate serializes the drain with the
-        // snapshot, write, and drain of commit(). The gate's phase also keeps
+        // stage, promote, and drain of commit(). The gate's phase also keeps
         // the infallible contract. A closed session discards nothing. The seal
         // or the settle boundary closes it. The signature cannot return
         // `SessionClosed`, so a closed session gives `NoOp`.
@@ -444,19 +452,14 @@ where
         if self.check_write_admission(&permit).is_err() {
             return StoreOutcome::NoOp;
         }
-        // The run's buffer holds the writes of earlier messages, so the run
-        // refuses the rollback and splits.
-        if self.inner.hold.run().refuse_in_run() {
-            return StoreOutcome::NoOp;
-        }
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
+        let layer = self.writes();
         // Peek-then-drain is race-free under the held gate permit: no other
         // session op can interleave between the probe and the drain.
-        if !dirty.collection_dirty(&id) {
+        if !layer.collection_dirty(&id) {
             return StoreOutcome::NoOp;
         }
-        dirty.remove_collection(&id);
+        layer.remove_collection(&id);
         StoreOutcome::Applied
     }
 }

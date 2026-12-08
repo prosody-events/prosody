@@ -1,9 +1,10 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
+use super::checkpoint::{Checkpointed, checkpoint};
 use super::sealed::{
-    MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection, StageResult, StageVote,
-    StateLifecycle, restore,
+    Checkpoint, Completed, MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection,
+    StageResult, StageVote, StateLifecycle, restore,
 };
 use super::stage::{committed_touched, stage_event};
 use crate::batch::Holds;
@@ -11,6 +12,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
+use crate::state::identity::CollectionId;
 use crate::state::marker::{EventEvidence, RunList, StageId};
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
@@ -67,7 +69,7 @@ where
         }
         let evidence = EventEvidence {
             stage: StageId::new(),
-            touched: committed_touched(&inner.registry, names),
+            touched: committed_touched(&inner.registry, names.clone()),
             evidence_ttl: inner.dedup_ttl,
             dedup: self.message_marker().map(MessageMarker::into_uuid),
             run,
@@ -83,15 +85,18 @@ where
             &RetryAlert::default(),
             || inner.termination.is_shutdown(),
             step,
-            || stage_event(inner, &evidence),
+            || stage_event(inner, inner.event, &evidence, &names),
         )
         .await;
+        if let StepOutcome::Done(_) = outcome {
+            inner.overlay.dirty().clear_event(&inner.state_key.key);
+        }
         store(
             self,
             match outcome {
                 StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
                 StepOutcome::Done(None) => StageResult::Clean(Promoted(())),
-                StepOutcome::Skip => StageResult::Rejected(Rejection {
+                StepOutcome::Skip(_) => StageResult::Rejected(Rejection {
                     store: inner.overlay.lower().clone(),
                     registry: Arc::clone(&inner.registry),
                     key: inner.state_key.clone(),
@@ -104,6 +109,28 @@ where
 
     fn holds(&self) -> Holds<'_> {
         self.inner.hold.holds(self.pinned)
+    }
+
+    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+        let permit = self.mutate_permit().await?;
+        self.holds().commit(&permit).await?;
+        let inner = &*self.inner;
+        let completed = inner.hold.run().completed();
+        let head = completed.as_ref().and(self.message_marker());
+        let names = inner
+            .overlay
+            .dirty()
+            .touched_collections(&inner.state_key.key);
+        let run = completed.clone().unwrap_or_default();
+        let completed = match (completed, checkpoint(inner, names, head, run).await?) {
+            (None, _) => Completed::Nothing,
+            (Some(later), Checkpointed::Promoted(promoted)) => Completed::Promoted(promoted, later),
+            (Some(later), Checkpointed::Empty | Checkpointed::Direct) => Completed::Clean(later),
+        };
+        Ok(Checkpoint {
+            _permit: permit,
+            completed,
+        })
     }
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<B::Cell, B::Checks>> {
@@ -154,6 +181,10 @@ where
 
     async fn next_call(&self, _proof: RepinProof) {
         let permit = self.permit().await;
+        let (dirty, state_key) = (self.inner.overlay.dirty(), &self.inner.state_key);
+        for (state_type, name) in dirty.call().touched_collections(&state_key.key) {
+            dirty.fold(&CollectionId::new(state_key.clone(), state_type, name));
+        }
         self.bump_epoch();
         self.inner
             .hold

@@ -10,7 +10,6 @@
 //! rules, in this order:
 //!
 //! - A terminal error abandons the run.
-//! - A refused mid-handler `commit()` or `rollback()` splits the run.
 //! - A failed call, or an output that does not settle the event, splits the
 //!   run.
 //! - Before the next call, a drain, a batch object at its limit, or a call that
@@ -20,6 +19,9 @@
 //! Then the fold ends the attempt of the calls that ran, once. A failed end
 //! splits the run, or abandons it on a terminal error. Each run that stops
 //! without an end aborts its batch objects.
+//!
+//! A call can checkpoint. A whole checkpoint records the ids of the earlier
+//! calls, so a later split filters those messages at their replay.
 
 use std::future::ready;
 use std::iter::once;
@@ -83,7 +85,7 @@ where
             return Ran::split(SplitCause::Session, run);
         };
         let gate = session.holds().run_gate();
-        gate.open_run();
+        gate.open_run(run.ids().list(len));
         let _clear = Clear {
             handler: &self.inner,
             context: &context,
@@ -94,7 +96,7 @@ where
             let call = self.inner.call(context.clone(), message.message().clone());
             call.instrument(message.span())
         };
-        let first = match step::<T>(call(&call_context, run.head()).await, gate) {
+        let first = match step::<T>(call(&call_context, run.head()).await) {
             Step::Next(output) => output,
             Step::Stop(stop, result) => {
                 return stopped(&self.inner, call_context, stop, run, vec![result]).await;
@@ -108,7 +110,7 @@ where
                 break;
             }
             call_context = next_call(call_context).await;
-            match step::<T>(call(&call_context, &run.messages()[index]).await, gate) {
+            match step::<T>(call(&call_context, &run.messages()[index]).await) {
                 Step::Next(output) => rest.push(output),
                 Step::Stop(stop, result) => {
                     let calls = once(Ok(first))
@@ -191,13 +193,9 @@ enum Step<O, E> {
 }
 
 /// The step of the fold after a call returned `result`.
-fn step<T: RunCall>(
-    result: Result<T::Output, T::Error>,
-    gate: RunGate<'_>,
-) -> Step<T::Output, T::Error> {
+fn step<T: RunCall>(result: Result<T::Output, T::Error>) -> Step<T::Output, T::Error> {
     match result {
         result if abandons(&result) => Step::Stop(Stop::Abandon, result),
-        result if gate.run_refused() => Step::Stop(Stop::Split(SplitCause::Commit), result),
         Ok(output) if T::settlement(Ok(&output)) == Settlement::Final => Step::Next(output),
         Ok(output) => Step::Stop(Stop::Split(SplitCause::Output), Ok(output)),
         Err(error) => Step::Stop(Stop::Split(SplitCause::Call), Err(error)),

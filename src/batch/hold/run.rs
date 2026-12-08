@@ -9,6 +9,7 @@ use super::{Hold, HoldGate};
 use crate::batch::tables::{Locked, Tables};
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
+use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use std::time::Duration;
@@ -23,10 +24,12 @@ use std::time::Duration;
 /// The run state lives on the hold gate, because every handle and the timeout
 /// layer reach that gate. A typed run session would add a second session type
 /// to every handle, and a budget argument would pass through every run layer.
+/// So a session's writes go to the call layer of the buffer by the value of
+/// [`RunGate::layered`], not by type.
 #[derive(Default)]
 pub(super) struct RunState {
-    /// Whether a call asked for a mid-handler `commit()` or `rollback()`.
-    pub(super) refused: bool,
+    /// The dedup ids of messages 2 to N, for [`RunGate::completed`].
+    later: RunList,
     /// Whether a used batch object reached its limit.
     at_limit: bool,
     /// The calls of the run that returned.
@@ -44,37 +47,52 @@ pub(super) struct RunState {
 pub(crate) struct RunGate<'a>(pub(super) &'a HoldGate);
 
 impl RunGate<'_> {
-    /// Puts the session in a run. The fold of a run calls it once, before
-    /// the run's first call.
-    pub(crate) fn open_run(self) {
-        self.0.state.lock().run = Some(RunState::default());
+    /// Puts the session in a run whose later messages have the dedup ids
+    /// `later`. The fold of a run calls it once, before the run's first call.
+    pub(crate) fn open_run(self, later: RunList) {
+        self.0.state.lock().run = Some(RunState {
+            later,
+            ..RunState::default()
+        });
     }
 
-    /// Marks a refused `commit()` or `rollback()`. Returns whether the
-    /// session is in a run.
-    pub(crate) fn refuse_in_run(self) -> bool {
-        self.with_run(|run| run.refused = true).is_some()
+    /// Whether the session writes the call layer of the buffer: in a run,
+    /// after its first call.
+    pub(crate) fn layered(self) -> bool {
+        self.with_run(|run| run.calls > 0).unwrap_or(false)
     }
 
-    /// Whether a call of the run asked for a mid-handler `commit()` or
-    /// `rollback()`.
-    pub(crate) fn run_refused(self) -> bool {
-        self.with_run(|run| run.refused).unwrap_or(false)
+    /// The dedup ids of messages 2 to k − 1 while call k of a run runs: the
+    /// later messages whose calls returned. `None` outside a run and in its
+    /// first call. A call counts only when it returns, so the list never
+    /// names the current message, and a checkpoint never completes it.
+    pub(crate) fn completed(self) -> Option<RunList> {
+        self.with_run(|run| (run.calls.checked_sub(1)).map(|ended| run.later.prefix(ended)))
+            .flatten()
     }
 
     /// Counts one call of the run that returned, and locks the used slots of
     /// the open attempt in `tables`. Gives the calls of the run so far, or
     /// zero outside a run.
+    ///
+    /// No serve answers a ticket that the call left, so a checkpoint that
+    /// still waits gets `Terminated`, and the next call's serve never sees
+    /// the ticket.
     pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
         let mut state = self.0.state.lock();
         let calls = state.run.as_mut().map_or(0, |run| {
             run.calls += 1;
             run.calls
         });
-        let locked = match &state.hold {
-            Hold::Open(armed) => armed.lock(tables),
+        let locked = match &mut state.hold {
+            Hold::Open(armed) => {
+                armed.end_call();
+                armed.lock(tables)
+            }
             Hold::Unarmed | Hold::Closed { .. } => Default::default(),
         };
+        drop(state);
+        self.0.served.notify_waiters();
         (locked, calls)
     }
 

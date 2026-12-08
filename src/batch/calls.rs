@@ -3,7 +3,7 @@
 //! applies their work once.
 
 use super::Flushed;
-use super::attempt::{Lease, finish};
+use super::attempt::{Lease, finish, serve};
 use super::context::Holding;
 use super::effects::Outbox;
 use super::error::{AttemptError, PhaseFailure};
@@ -13,12 +13,15 @@ use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use std::pin::pin;
 use std::time::Duration;
 
 /// One call of a run. The first call arms the hold gate, and every call
 /// leaves it open, so the call's batch work, sends, and timer changes wait
 /// for the end of the run. A failed call leaves its objects for the run's
 /// abort. A guard that is still alive when the call returns fails the call.
+/// A checkpoint in the call runs its flush on the serve beside the call, as
+/// in a single attempt, and a failed serve fails the call.
 ///
 /// After each call, a used object at its limit or above cuts the run. So a
 /// run passes the limit by the work of one call at most.
@@ -46,7 +49,12 @@ where
     if !holds.is_open() {
         holds.arm(tables).await;
     }
-    let output = call(holding).await.map_err(AttemptError::Handler)?;
+    let call = pin!(call(holding));
+    let (result, failed) = serve(holds.gate(), tables, &context, outbox, call).await;
+    let output = result.map_err(AttemptError::Handler)?;
+    if let Some(failure) = failed {
+        return Err(AttemptError::Phase { output, failure });
+    }
 
     // The slots lock under the gate mutex, and the objects answer outside it.
     let gate = holds.run_gate();

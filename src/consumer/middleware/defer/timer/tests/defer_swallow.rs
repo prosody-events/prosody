@@ -123,7 +123,7 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     );
     drop(scope);
     assert!(
-        dirty.touched(&key).is_empty(),
+        dirty.touched_collections(&key).is_empty(),
         "the scope drop sweeps the swallowed attempt's dirty residue",
     );
 

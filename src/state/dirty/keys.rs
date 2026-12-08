@@ -134,8 +134,8 @@ impl Edge {
 }
 
 /// Bounding query for every [`DirtyKey`] sharing one Kafka `key` — the
-/// whole-event sub-range, for [`DirtyStore::touched`] and
-/// [`DirtyStore::clear_event`]. Compares on the Kafka `key` alone; see [`Edge`]
+/// whole-event sub-range, for [`Layer::touched_collections`] and
+/// [`Layer::clear_event`]. Compares on the Kafka `key` alone; see [`Edge`]
 /// for why each bound is a strict separator.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct KeyScope {
@@ -168,9 +168,9 @@ impl scc::Comparable<DirtyKey> for KeyScope {
     }
 }
 
-/// Bounding query for every [`DirtyKey`] in one collection — the mid-handler
-/// `commit()`/`rollback()` sub-range, for [`DirtyStore::collection_snapshot`]
-/// and [`DirtyStore::remove_collection`]. Compares on
+/// Bounding query for every [`DirtyKey`] in one collection — the stage and
+/// `rollback()` sub-range, for [`Layer::collection_snapshot`] and
+/// [`Layer::remove_collection`]. Compares on
 /// `(key, state_type, name)`, ignoring the cell, so the range spans the
 /// collection's cells across every section in coordinate order; see [`Edge`]
 /// for the strict-separator bounds.
@@ -215,7 +215,7 @@ impl scc::Comparable<DirtyKey> for CollectionScope {
 }
 
 /// Bounding query for every [`DirtyKey`] in one collection-section — the scan
-/// leg sub-range, for [`DirtyStore::section_snapshot`]. Compares on
+/// leg sub-range, for [`Layer::section_snapshot`]. Compares on
 /// `(key, state_type, name, section)`, ignoring the coordinate, so the range
 /// spans exactly that section's cells in coordinate order; see [`Edge`] for the
 /// strict-separator bounds.
@@ -263,7 +263,7 @@ impl scc::Comparable<DirtyKey> for SectionScope {
 }
 
 /// [`KeyScope`]'s marker-tree twin: bounds every [`MarkerKey`] sharing one
-/// Kafka `key`, for [`DirtyStore::touched`] and [`DirtyStore::clear_event`].
+/// Kafka `key`, for [`Layer::touched_collections`] and [`Layer::clear_event`].
 /// Deliberately a plain duplicate of the cell-tree scope, not generic scope
 /// machinery — two flat structs read better than a scope abstraction. See
 /// [`Edge`] for the strict-separator bounds.
@@ -299,7 +299,7 @@ impl scc::Comparable<MarkerKey> for MarkerKeyScope {
 }
 
 /// [`CollectionScope`]'s marker-tree twin: bounds every [`MarkerKey`] in one
-/// collection, for [`DirtyStore::remove_collection`]. See [`Edge`] for the
+/// collection, for [`Layer::remove_collection`]. See [`Edge`] for the
 /// strict-separator bounds.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MarkerCollectionScope {

@@ -1,5 +1,5 @@
-//! The leaf's run of one attempt: the handler call, the mid-handler commits
-//! that it asks for, and the two phases at its end.
+//! The leaf's run of one attempt: the handler call, the checkpoints that it
+//! asks for, and the two phases at its end.
 
 use super::Flushed;
 use super::context::Holding;
@@ -112,7 +112,7 @@ where
     let holds = session.holds();
     holds.arm(tables).await;
     let mut lease = Lease::new(holds.gate(), tables);
-    let (result, failed) = serve(&lease, &context, outbox, pin!(call(holding))).await;
+    let (result, failed) = serve(holds.gate(), tables, &context, outbox, pin!(call(holding))).await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
@@ -164,16 +164,17 @@ where
     }
 }
 
-/// Polls the handler call. Beside it, serves the tickets of mid-handler
-/// commits in order: moves the held work out, runs both phases on it and on
-/// the objects used so far, and answers. A serve never holds the call
-/// without a poll. When the call returns during a serve, the serve ends
-/// first. The first failed serve ends the serves, and returns with the
-/// call's output. The leaf serves the commits, because only the leaf knows
-/// the batch types. The caller pins the call, so the attempt's future holds
-/// it once.
-async fn serve<T, C, O, F>(
-    lease: &Lease<'_, T>,
+/// Polls the handler call. Beside it, serves the tickets of checkpoints in
+/// order: moves the held work out, runs both phases on it and on the objects
+/// used so far, and answers. A serve never holds the call without a poll.
+/// When the call returns during a serve, the serve ends first. The first
+/// failed serve ends the serves, and returns with the call's output. The
+/// leaf serves the checkpoints, because only the leaf knows the batch types.
+/// A run serves each of its calls in the same way. The caller pins the call,
+/// so the attempt's future holds it once.
+pub(super) async fn serve<T, C, O, F>(
+    gate: &HoldGate,
+    tables: &T,
     context: &C,
     outbox: &O,
     mut call: Pin<&mut F>,
@@ -184,15 +185,14 @@ where
     O: Outbox<C::Payload>,
     F: Future,
 {
-    let Lease { gate, tables, .. } = *lease;
     loop {
         let ((mut held, lent), owed, ticket) = select! {
             biased;
             output = &mut call => return (output, None),
             asked = gate.asked(tables) => asked,
         };
-        // The serve releases the slot locks before it answers, so a commit
-        // that returns finds its objects free.
+        // The serve releases the slot locks before it answers, so a
+        // checkpoint that returns finds its objects free.
         let mut flush = pin!(async move {
             let failure = if let Some(batch) = lent {
                 if let Some(subscription) = tables.subscription() {
@@ -200,7 +200,8 @@ where
                 }
                 Some(PhaseFailure::Lent { batch })
             } else {
-                // Keyed state has no stage at a commit, so it votes `Ready`.
+                // The checkpoint stages keyed state after the serve, so it
+                // votes `Ready`.
                 // The objects stay in their slots, so the end of the attempt
                 // flushes them again.
                 let stage = || ready(StageVote::Ready);

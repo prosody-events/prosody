@@ -4,12 +4,11 @@ use super::SessionInner;
 use super::sealed::{Staged, StagedCollection, unmark};
 use crate::error::RetryAlert;
 use crate::state::CommitDecision;
+use crate::state::EventRef;
 use crate::state::access::StateAccessError;
 use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
-use crate::state::dirty::{
-    CellSnapshot, ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames,
-};
+use crate::state::dirty::{ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames};
 use crate::state::identity::{CollectionId, CollectionRef};
 use crate::state::marker::{EventEvidence, FrozenStage, SectionClear};
 use crate::state::publication::PublicationStore;
@@ -81,19 +80,19 @@ fn stage_chunks<I: Iterator<Item = (CellKey, Option<Bytes>)>>(
 /// gap erase covers it, so the write stays row-disjoint.
 async fn stage_collection<B: StateBackend, L>(
     session: &SessionInner<B, L>,
+    event: EventRef,
     id: CollectionId,
-    cleared: ClearedSections,
-    cells: CellSnapshot,
     evidence: &EventEvidence,
 ) -> Result<Option<StagedCollection>, StateAccessError> {
     let SessionInner {
         overlay,
         registry,
-        event,
         routes,
         ..
     } = session;
-    let (lower, event) = (overlay.lower(), *event);
+    let lower = overlay.lower();
+    let cleared = overlay.dirty().cleared_sections(&id);
+    let cells = overlay.dirty().collection_snapshot(&id);
     let collection_ref =
         CollectionRef::new(id.clone(), registry.ttl_for(id.state_type(), id.name()));
     let cleared = &cleared;
@@ -187,7 +186,7 @@ async fn stage_collection<B: StateBackend, L>(
 /// erase covers it and the write must stay row-disjoint. Returns `false` when
 /// there is nothing to write. The routing row becomes durable before the
 /// cells.
-pub(super) async fn write_direct<S: CellStore, P: PublicationStore>(
+async fn write_direct<S: CellStore, P: PublicationStore>(
     lower: &S,
     routes: &TopicRoutes<P>,
     collection: &CollectionRef,
@@ -223,18 +222,21 @@ pub(super) fn committed_touched(
     Arc::from(&names[..])
 }
 
-/// Stages one attempt's buffered changes under the stage id of `evidence`.
+/// Stages the buffered changes of the collections `names` as `event`, under
+/// the stage id of `evidence`.
 ///
 /// Every collection stages concurrently, and each stage call returns before
 /// this function returns. A chunk write that failed or timed out can still
-/// land after a restore reads the markers. Such a write carries this
-/// attempt's stage id, which no `Committed` row certifies. Success drains
-/// the dirty buffer and returns `None` when no `ReadCommitted` collection
-/// staged. Failure removes the admission proof and leaves the dirty buffer
-/// whole for a repeat.
+/// land after a restore reads the markers. Such a write carries this stage
+/// id, which no `Committed` row certifies. It returns `None` when no
+/// `ReadCommitted` collection staged. Failure removes the admission proof.
+/// It never drains the buffer: the seal drains after the stage, and a
+/// checkpoint drains after its promote.
 pub(super) async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
+    event: EventRef,
     evidence: &EventEvidence,
+    names: &TouchedCollectionNames,
 ) -> Result<Option<Staged<B::Cell, B::Checks>>, StateAccessError> {
     let SessionInner {
         overlay,
@@ -242,27 +244,30 @@ pub(super) async fn stage_event<B: StateBackend, L>(
         checks,
         ..
     } = session;
-    let collections = overlay.dirty().touched(&state_key.key);
-    let capacity = collections.len();
-    let collections = stream::iter(collections)
-        .map(|((state_type, name), cleared, cells)| {
-            let id = CollectionId::new(state_key.clone(), state_type, name);
-            cooperative(stage_collection(session, id, cleared, cells, evidence))
+    // Indices keep the closure free of a higher-ranked borrow.
+    let collections = stream::iter(0..names.len())
+        .map(|index| {
+            let (state_type, name) = &names[index];
+            let id = CollectionId::new(state_key.clone(), *state_type, name.clone());
+            cooperative(stage_collection(session, event, id, evidence))
         })
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)
         // Fold without a short circuit, so every stage call returns before a
         // restore reads the markers. A `try_fold` would drop the stage calls
         // of other collections, and more late writes would land after the
         // restore.
-        .fold(Ok(Vec::with_capacity(capacity)), |acc, staged| async move {
-            match (acc, staged) {
-                (Ok(mut acc), Ok(staged)) => {
-                    acc.extend(staged);
-                    Ok(acc)
+        .fold(
+            Ok(Vec::with_capacity(names.len())),
+            |acc, staged| async move {
+                match (acc, staged) {
+                    (Ok(mut acc), Ok(staged)) => {
+                        acc.extend(staged);
+                        Ok(acc)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
                 }
-                (Err(error), _) | (_, Err(error)) => Err(error),
-            }
-        })
+            },
+        )
         .await;
     let collections = match collections {
         Ok(collections) => collections,
@@ -271,7 +276,6 @@ pub(super) async fn stage_event<B: StateBackend, L>(
             return Err(error);
         }
     };
-    overlay.dirty().clear_event(&state_key.key);
     Ok((!collections.is_empty()).then(|| Staged {
         store: overlay.lower().clone(),
         collections,

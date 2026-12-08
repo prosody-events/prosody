@@ -96,7 +96,7 @@ async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Resu
     drop(scope);
     let key: Key = Arc::from("user-1");
     assert!(
-        dirty.touched(&key).is_empty(),
+        dirty.touched_collections(&key).is_empty(),
         "the scope drop sweeps the routed attempt's dirty residue",
     );
     Ok(())

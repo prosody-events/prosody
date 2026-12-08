@@ -1,0 +1,120 @@
+//! A checkpoint's Committed row never names a source.
+
+use super::{Fixture, message};
+use crate::error::ErrorCategory;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::tests::cell_suite::{Poison, value_cell};
+use crate::state::{EventRef, StateName, StateType, StoreOutcome, TimerEventRef};
+use crate::test_util::TEST_RUNTIME;
+use crate::timers::TimerType;
+use crate::timers::datetime::CompactDateTime;
+use bytes::Bytes;
+use color_eyre::eyre::{Result, ensure};
+use quickcheck::QuickCheck;
+
+/// A checkpoint commits the collections in its scope, and nothing else. The
+/// scope is collection `a`, or with `whole`, every collection that the event
+/// wrote. Each `(to_b, byte)` write sets `a` or `b` to `byte`.
+///
+/// After the checkpoint, the session drops without a seal, as at a crash.
+/// Each written collection in the scope then holds its last write, and its
+/// Committed row names no dedup id, no run, and not the session's event. The
+/// event is a timer with `timer`. With `reject`, the store rejects the stage
+/// of `a`. A checkpoint that writes `a` then fails, commits nothing, and keeps
+/// the buffer.
+#[test]
+fn prop_checkpoint_marker_names_no_source() {
+    fn property(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u8)>) -> Result<()> {
+        let writes = writes.into_iter().take(8).collect();
+        TEST_RUNTIME.block_on(checkpoint(timer, whole, reject, writes))
+    }
+    QuickCheck::new().quickcheck(property as fn(bool, bool, bool, Vec<(bool, u8)>) -> Result<()>);
+}
+
+async fn checkpoint(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u8)>) -> Result<()> {
+    let fx = Fixture::with_collections(&["a", "b"])?;
+    let names = [StateName::try_new("a")?, StateName::try_new("b")?];
+    let event = if timer {
+        EventRef::Timer(TimerEventRef {
+            timer_type: TimerType::Application,
+            time: CompactDateTime::from(1_000_u32),
+            tag: 0,
+        })
+    } else {
+        message(1).0
+    };
+    let last = |to_b: bool| {
+        let bytes = writes.iter().rev().find(|(b, _)| *b == to_b);
+        bytes.map(|&(_, byte)| Bytes::copy_from_slice(&[byte]))
+    };
+    let written = [last(false), last(true)];
+    let in_scope = [true, whole];
+    if reject {
+        fx.set_poison(Some(Poison::WriteProvisional(
+            names[0].clone(),
+            ErrorCategory::Permanent,
+        )));
+    }
+
+    let scope = fx.session(event);
+    let session = scope.handle();
+    for &(to_b, byte) in &writes {
+        let name = &names[usize::from(to_b)];
+        session
+            .seed(StateType::Application, name, &value_cell(), Some(&[byte]))
+            .await;
+    }
+    let result = if whole {
+        session.checkpoint().await.map(drop)
+    } else {
+        let outcome = session.commit(StateType::Application, &names[0]).await;
+        let expected = if written[0].is_some() {
+            StoreOutcome::Applied
+        } else {
+            StoreOutcome::NoOp
+        };
+        if let Ok(outcome) = &outcome {
+            ensure!(*outcome == expected, "commit gave {outcome:?}");
+        }
+        outcome.map(drop)
+    };
+    let rejected = reject && written[0].is_some();
+    ensure!(
+        result.is_err() == rejected,
+        "the checkpoint gave {result:?}, rejected {rejected}"
+    );
+    if rejected {
+        let kept = session
+            .peek(StateType::Application, &names[0], &value_cell())
+            .await?;
+        ensure!(kept == written[0], "a rejected checkpoint lost the buffer");
+    }
+    drop(scope);
+
+    for (index, name) in names.iter().enumerate() {
+        let id = fx.id(name);
+        let name = name.as_str();
+        let committed = fx.committed(&id, &value_cell()).await?;
+        let lands = in_scope[index] && !rejected && written[index].is_some();
+        let expected = written[index].clone().filter(|_| lands);
+        ensure!(
+            committed == expected,
+            "{name}: committed {committed:?}, expected {expected:?}"
+        );
+        let marker = fx.cells.marker_state(&id).await;
+        ensure!(marker.staged.is_none(), "{name}: a Staged row remains");
+        let Some(row) = marker.committed else {
+            ensure!(!lands, "{name}: no Committed row");
+            continue;
+        };
+        ensure!(lands, "{name}: a Committed row without a checkpoint");
+        ensure!(row.dedup.is_none(), "{name}: the row names a dedup id");
+        ensure!(row.run.len() == 0, "{name}: the row names a run");
+        ensure!(
+            matches!(row.event, EventRef::Message { .. }) && row.event != event,
+            "{name}: the row names the event {:?}",
+            row.event
+        );
+    }
+    Ok(())
+}

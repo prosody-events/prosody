@@ -417,7 +417,7 @@ where
     /// Durably commits this deque's buffered ops mid-handler — entries and
     /// the window bounds together. At-least-once; the mid-handler durability
     /// section of the [`collection`](crate::state::collection) module states
-    /// the contract, including the over-budget batch split.
+    /// the contract.
     ///
     /// # Errors
     ///

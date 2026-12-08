@@ -101,8 +101,6 @@ pub(crate) enum SplitCause {
     Call,
     /// A call returned an output that does not settle the event.
     Output,
-    /// A call asked for a mid-handler `commit()` or `rollback()`.
-    Commit,
     /// The end of the attempt failed.
     Phase,
     /// The store rejected the run's stage.

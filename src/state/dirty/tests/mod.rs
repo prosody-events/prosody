@@ -13,6 +13,23 @@ use uuid::Uuid;
 
 mod model;
 
+/// Each collection that `layer` touched for `key`, with its cleared sections
+/// and its cells, as a stage reads them.
+fn touched(
+    layer: &Layer,
+    key: &StateKey,
+) -> Vec<((StateType, StateName), ClearedSections, CellSnapshot)> {
+    layer
+        .touched_collections(&key.key)
+        .into_iter()
+        .map(|(state_type, name)| {
+            let id = CollectionId::new(key.clone(), state_type, name.clone());
+            let (cleared, cells) = (layer.cleared_sections(&id), layer.collection_snapshot(&id));
+            ((state_type, name), cleared, cells)
+        })
+        .collect()
+}
+
 /// Regression: a `lookup` after a same-collection drain must return `None`
 /// promptly, never hang. `remove_collection` is the mid-handler `commit()`
 /// path (the session drains the collection's buffered cells after writing
@@ -22,7 +39,7 @@ mod model;
 /// (scc 3.7.0).
 #[test]
 fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
-    let store = DirtyStore::new();
+    let store = Layer::default();
     let c = fresh_collection("c")?;
     let cell = CellKey {
         section: Section::new(0),
@@ -55,7 +72,7 @@ fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
 /// bounds (see [`Edge`]) keep the seek at the span's true edge.
 #[test]
 fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()> {
-    let store = DirtyStore::new();
+    let store = Layer::default();
     let c = fresh_collection("c")?;
 
     // A single meta cell in the lower section, like a deque's head/tail bounds.
@@ -111,13 +128,13 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
 /// 3.8.4), this exact insert order left the tree in a shape where a later
 /// `range` seek through the strict-separator bounds ([`Edge`]) answered
 /// **empty** for the surviving sibling section — `section_snapshot` and
-/// `touched` both missed all seven cells while point `lookup`s still found
-/// them, so the seal would silently stage nothing: a lost write. The fix is
-/// [`remove_span`]'s snapshot-then-point-remove; this pin replays the shrunk
+/// the stage reads both missed all seven cells while point `lookup`s still
+/// found them, so the seal would silently stage nothing: a lost write. The fix
+/// is [`remove_span`]'s snapshot-then-point-remove; this pin replays the shrunk
 /// trace that exposed it (from `prop_memory_cached_overlay_view`).
 #[test]
 fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
-    let store = DirtyStore::new();
+    let store = Layer::default();
     let c = fresh_collection("entries")?;
     let cell = |section: i8, coord: u8| CellKey {
         section: Section::new(section),
@@ -153,7 +170,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     store.clear_section(&c, Section::new(0));
 
     // Section 1's seven buffered cells survive the sibling sweep — for the
-    // scan leg (section_snapshot) and the seal work-list (touched) alike.
+    // scan leg (section_snapshot) and the stage reads alike.
     let survivors: Vec<u8> = store
         .section_snapshot(&c, Section::new(1))
         .iter()
@@ -164,9 +181,9 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
         [0, 1, 2, 4, 5, 7, 9],
         "the sibling section's snapshot lost cells after clear_section"
     );
-    let touched = store.touched(&c.state_key().key);
-    let [((state_type, name), cleared, cells)] = touched.as_slice() else {
-        color_eyre::eyre::bail!("expected exactly one touched collection: {touched:?}");
+    let collections = touched(&store, c.state_key());
+    let [((state_type, name), cleared, cells)] = collections.as_slice() else {
+        color_eyre::eyre::bail!("expected exactly one touched collection: {collections:?}");
     };
     assert_eq!((*state_type, name), (StateType::Application, c.name()));
     assert_eq!(cleared.as_slice(), [Section::new(0)]);
@@ -185,8 +202,8 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
 /// Regression, the marker tree's [`Edge`] fat-bound seek hazard (the analogue
 /// of [`section_snapshot_returns_whole_section_beside_a_lower_section`] for
 /// the cell tree): with the marker tree spanning multiple scc leaf nodes and a
-/// neighbouring key populated below, `touched` must report every marker in the
-/// key's sub-range, `remove_collection` (the mid-handler `commit()` drain)
+/// neighbouring key populated below, the key scope must report every marker in
+/// the key's sub-range, `remove_collection` (the mid-handler `commit()` drain)
 /// must remove exactly its collection's markers, and `clear_event` must remove
 /// exactly the key's. A fat collection bound seeks mid-span and leaves a
 /// leading dirty clear marker standing after the `commit()` wrote the erasure
@@ -194,7 +211,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
 /// state.
 #[test]
 fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
-    let store = DirtyStore::new();
+    let store = Layer::default();
     let segment = Uuid::new_v4();
     let coll = |key: &str, name: &str| -> Result<CollectionId> {
         Ok(CollectionId::new(
@@ -214,11 +231,11 @@ fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
         store.clear_section(&coll("kb", &name)?, Section::new(1));
     }
 
-    let kb: Key = Arc::from("kb");
-    let touched = store.touched(&kb);
-    assert_eq!(touched.len(), 40, "every kb collection is reported");
+    let kb = StateKey::new(segment, Arc::from("kb"));
+    let kb_touched = touched(&store, &kb);
+    assert_eq!(kb_touched.len(), 40, "every kb collection is reported");
     assert!(
-        touched
+        kb_touched
             .iter()
             .all(|(_, cleared, cells)| cleared.len() == 2 && cells.is_empty()),
         "each kb collection reports both cleared sections and no cells"
@@ -253,19 +270,19 @@ fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
     // The key scope walks the same straddling span, so a fat key bound also
     // lands mid-span here — deterministically, unlike the narrow kb spans.
     let kc: Key = Arc::from("kc");
-    let kc_touched = store.touched(&kc);
-    assert!(
-        kc_touched.len() == 1 && kc_touched[0].1.len() == 120,
-        "the key scope must span every kc marker"
-    );
+    let kc_markers = store
+        .markers
+        .range(MarkerKeyScope::range(kc), &Guard::new())
+        .count();
+    assert_eq!(kc_markers, 120, "the key scope must span every kc marker");
 
     // Drain every even-numbered kb collection so the drains land throughout
-    // the multi-leaf layout, and `touched` proves each drain removed exactly
-    // its collection's markers.
+    // the multi-leaf layout, and the stage reads prove each drain removed
+    // exactly its collection's markers.
     for i in (0..40_u8).step_by(2) {
         store.remove_collection(&coll("kb", &format!("c{i:02}"))?);
     }
-    let survivors = store.touched(&kb);
+    let survivors = touched(&store, &kb);
     let names: Vec<&str> = survivors
         .iter()
         .map(|((_, name), ..)| name.as_str())
@@ -282,11 +299,11 @@ fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
         "each surviving kb collection keeps both cleared sections"
     );
 
-    store.clear_event(&kb);
-    assert!(store.touched(&kb).is_empty(), "kb's markers are swept");
-    let ka: Key = Arc::from("ka");
+    store.clear_event(&kb.key);
+    assert!(touched(&store, &kb).is_empty(), "kb's markers are swept");
+    let ka = StateKey::new(segment, Arc::from("ka"));
     assert_eq!(
-        store.touched(&ka).len(),
+        touched(&store, &ka).len(),
         40,
         "the neighbouring key's markers are untouched"
     );

@@ -167,9 +167,9 @@ impl Harness {
     /// Runs write number `n` through a new session of its assignment. Returns
     /// whether the commit applied or the seal staged, and whether a cell is
     /// durable afterwards. A failure returns its error category. The seal
-    /// repeats a failure until shutdown, so the harness shuts its session
-    /// down after [`STOP_AFTER`] of paused time. A stopped seal fails
-    /// `Terminal`.
+    /// and the commit repeat a failure until shutdown, so the harness shuts
+    /// its session down after [`STOP_AFTER`] of paused time. A stopped seal
+    /// fails `Terminal`, and a stopped commit fails `Transient`.
     pub(super) async fn write(
         &self,
         write: Write,
@@ -193,18 +193,17 @@ impl Harness {
                 .await;
         }
 
+        let stop_later = async {
+            sleep(STOP_AFTER).await;
+            stop.send_replace(ShutdownPhase::Cancelling);
+        };
         let result = if write.commit {
-            let permit = session.permit().await;
-            session
-                .commit(&permit, StateType::Application, &name)
-                .await
+            let (committed, ()) = join!(session.commit(StateType::Application, &name), stop_later);
+            committed
                 .map(|outcome| matches!(outcome, StoreOutcome::Applied))
                 .map_err(|error| error.classify_error())
         } else {
-            let _ = join!(session.seal(RunList::default()), async {
-                sleep(STOP_AFTER).await;
-                stop.send_replace(ShutdownPhase::Cancelling);
-            });
+            let _ = join!(session.seal(RunList::default()), stop_later);
             let stage = {
                 let permit = session.close_gate().await;
                 session.take_stage(&permit)

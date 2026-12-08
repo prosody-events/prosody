@@ -8,6 +8,7 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::consumer::partition::run_messages;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
+use crate::state::marker::RunList;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use crate::test_util::capture_events;
@@ -199,7 +200,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .holds()
         .run_gate()
-        .open_run();
+        .open_run(RunList::default());
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
         timeout,

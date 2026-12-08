@@ -52,6 +52,14 @@ impl StageId {
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4())
     }
+
+    /// The event of a checkpoint's stage: a message event under this stage id.
+    /// It names no source, because admission retires only a dedup id, a run
+    /// list, and a timer event. So a crash after a checkpoint never retires
+    /// the current event.
+    pub(crate) fn event(self) -> EventRef {
+        EventRef::Message { dedup_id: self.0 }
+    }
 }
 
 /// The two addresses in a collection's marker slice.
@@ -227,7 +235,7 @@ impl SectionClear {
     }
 
     /// [`Self::frozen`]'s resolved-shape twin for the direct-apply paths
-    /// (the `ReadUncommitted` stage, the mid-handler `commit()`): survivors are
+    /// (the `ReadUncommitted` stage of a seal or a checkpoint): survivors are
     /// the section's present-data resolved cells. Shares the survivor
     /// definition with `frozen` — only the input shape differs.
     #[must_use]

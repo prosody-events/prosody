@@ -174,17 +174,8 @@ where
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send {
-        let count = self.later.len() + 1;
-        let later = self.later.ids().map(MessageMarker::new);
-        let markers = stream::iter(lifecycle.message_marker().into_iter().chain(later));
-        let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
-        async move {
-            let recorded = match order {
-                Order::Concurrent => markers.map(write).buffer_unordered(count).all(ready).await,
-                Order::Offset => markers.then(write).all(ready).await,
-            };
-            recorded.then_some(Recorded(()))
-        }
+        let recorded = record_all(lifecycle, &self.later, order, alert, shutdown);
+        async move { recorded.await.then_some(Recorded(())) }
     }
 
     /// A run of one call does not split. Its source commits with no record,
@@ -205,6 +196,25 @@ where
 
     fn abort(self) -> impl Future<Output = Self::Results> + Send {
         self.end(G::abort)
+    }
+}
+
+/// Records the session's dedup id and the ids of `later`, in `order`, each
+/// until it lands. Returns `false` when shutdown stops a record.
+pub(super) async fn record_all<L: StateLifecycle + MarkerIdentity>(
+    lifecycle: &L,
+    later: &RunList,
+    order: Order,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Copy + Send + Sync,
+) -> bool {
+    let count = later.len() + 1;
+    let later = later.ids().map(MessageMarker::new);
+    let markers = stream::iter(lifecycle.message_marker().into_iter().chain(later));
+    let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
+    match order {
+        Order::Concurrent => markers.map(write).buffer_unordered(count).all(ready).await,
+        Order::Offset => markers.then(write).all(ready).await,
     }
 }
 

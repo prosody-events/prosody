@@ -17,6 +17,9 @@
 //!
 //! Apply hooks run after the permit drops. The boundary re-pins their context
 //! so reads observe the settled state.
+//!
+//! A whole checkpoint in a run also records the dedup ids of the messages
+//! that it completed, through [`checkpoint`].
 
 use tracing::error;
 
@@ -25,15 +28,19 @@ use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::SplitCause;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::state::access::StateAccessError;
+use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
-use crate::state::session::sealed::{MarkerIdentity, MessageMarker, StateLifecycle, restore};
-use crate::state::session::{OpPermit, StageResult, StageVote};
+use crate::state::session::sealed::{
+    Checkpoint, Completed, MarkerIdentity, MessageMarker, StateLifecycle, restore,
+};
+use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote, run_to_end};
 
 mod sources;
 
 pub(crate) use sources::{Many, One};
-use sources::{Order, Recorded, Sources, settle_lifecycle};
+use sources::{Order, Recorded, Sources, record_all, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -96,9 +103,9 @@ pub(crate) trait SettlementHandler: FallibleHandler {
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement;
 }
 
-/// Restricts message dedup writes to the settlement boundary.
-/// Only this module can construct the capability. The sealed lifecycle carries
-/// it in its write signature.
+/// Restricts message dedup writes to the settlement boundary and to the
+/// record after a run checkpoint. Only this module can construct the
+/// capability. The sealed lifecycle carries it in its write signature.
 pub struct MarkerWrite(());
 
 /// The privilege to move a session epoch and to re-pin a context to it.
@@ -138,6 +145,39 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
         session.next_call(RepinProof(())).await;
     }
     context.redispatch(RepinProof(()))
+}
+
+/// Checkpoints the whole attempt of `context`, then records the dedup ids of
+/// the earlier messages of a run that it completed. The records land at once
+/// after a promote, because its Committed row names them, and in offset
+/// order otherwise. Their offsets and hooks wait for the end of the run. The
+/// steps run to their end even when the caller drops the wait, and they hold
+/// the session gate until the last record lands.
+///
+/// # Errors
+///
+/// The error of the checkpoint, or `Terminated` when shutdown stops a
+/// record.
+pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let context = context.clone();
+    run_to_end(async move {
+        // The checkpoint holds the session gate until the records end.
+        let checkpoint: Checkpoint<'_> = session.checkpoint().await?;
+        let (later, order) = match &checkpoint.completed {
+            Completed::Nothing => return Ok(()),
+            Completed::Clean(later) => (later, Order::Offset),
+            Completed::Promoted(_, later) => (later, Order::Concurrent),
+        };
+        let shutdown = || context.is_shutdown();
+        let alert = RetryAlert::default();
+        if record_all(&session, later, order, &alert, shutdown).await {
+            Ok(())
+        } else {
+            Err(StateAccessError::Terminated)
+        }
+    })
+    .await
 }
 
 /// Ends one successful attempt: stages its keyed state for the settle

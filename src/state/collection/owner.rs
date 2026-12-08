@@ -185,8 +185,9 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
-        let permit = session.mutate_permit().await?;
-        session.commit(&permit, state_type, name).await
+        // Unwitnessed by design: the commit's steps run on their own task,
+        // which takes the gate, so a dropped commit still runs to its end.
+        session.commit(state_type, name).await
     }
 
     async fn rollback(

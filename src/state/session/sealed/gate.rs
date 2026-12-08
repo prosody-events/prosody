@@ -30,7 +30,7 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// One gate per event session, acquired by every collection-handle
 /// operation for its **whole body**: a `get` holds it from the overlay
 /// check through the fill's publish; `commit()` across batch flush →
-/// snapshot → durable write → drain; `set`/`remove`/`clear` across their
+/// stage → promote → drain; `set`/`remove`/`clear` across their
 /// entry-and-meta updates. `join!`-ed ops therefore execute in *some*
 /// serial order. That order prevents two lost updates: a concurrent `set`
 /// inside `commit()`'s snapshot-to-drain window, and concurrent member

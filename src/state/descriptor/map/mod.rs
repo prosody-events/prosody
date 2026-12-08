@@ -353,8 +353,7 @@ where
 
     /// Durably commits this map's buffered ops mid-handler — entries and keyset
     /// together. At-least-once; the mid-handler durability section of the
-    /// [`collection`](crate::state::collection) module states the contract,
-    /// including the over-budget batch split.
+    /// [`collection`](crate::state::collection) module states the contract.
     ///
     /// # Errors
     ///

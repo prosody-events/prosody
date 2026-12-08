@@ -36,6 +36,7 @@ use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
 
 mod access;
+mod checkpoint;
 mod keyed;
 mod lifecycle;
 mod stage;
@@ -43,6 +44,7 @@ mod stage;
 mod tests;
 
 pub(crate) use access::{LifecycleAccess, MarkerAccessExt};
+pub(crate) use checkpoint::run_to_end;
 pub use keyed::KeyedStateSession;
 
 /// The per-event session bound: a writable collection session that also

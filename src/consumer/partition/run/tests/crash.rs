@@ -9,6 +9,11 @@
 //! the calls, so admission records each of them, and the run's writes stay
 //! committed. A clean run has no Committed row, so its prefix stays. The next
 //! owner then gets every message again, and processes them alone or in runs.
+//!
+//! A crash after a checkpoint's promote keeps its writes. In a run, a whole
+//! checkpoint at message k completes messages 1 to k − 1 and never the
+//! current message. The record of one completed id can stall. Admission then
+//! records it from the Committed row.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -16,15 +21,17 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use super::leaf::fire_time;
 use super::shutdown::Signal;
 use super::{
     Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
 };
+use crate::Key;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
@@ -36,6 +43,7 @@ use crate::state::StateKey;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
+use crate::timers::TimerType;
 use crate::timers::test_support::setup_timer_manager;
 
 /// A dedup store whose insert of the `blocked` id never finishes.
@@ -137,7 +145,7 @@ async fn crash(
     // A clean run promoted nothing, so admission keeps the recorded prefix.
     let (kept, expected) = (
         if clean { recorded } else { ran },
-        (!clean).then(|| json!(ran)),
+        (!clean).then(|| json!((0..ran).collect::<Vec<_>>())),
     );
     let before = |index| index < kept && index != recorded;
     check_ids(&dedup, &ids, before, "before admission").await?;
@@ -168,11 +176,158 @@ async fn crash(
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     let count = committed_json_value(&raw, state, COUNT).await?;
     ensure!(
-        count == (!clean).then(|| json!(length)),
+        count == (!clean).then(|| json!((0..length).collect::<Vec<_>>())),
         "the next owner: count {count:?}"
     );
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
+}
+
+/// Message `crash` of one key checkpoints its count, or with `whole` its
+/// attempt, and then never returns. With `runs`, all messages form one run,
+/// and the record of the id of message `stalled` never finishes. Without
+/// `runs`, each message processes alone.
+///
+/// Before admission, the count lists the messages up to the crash, and the
+/// key holds the timer that the crashed message scheduled. Alone, the
+/// earlier messages settled. In a run, a whole checkpoint recorded the ids
+/// of the earlier calls except the stalled one, and a collection
+/// checkpoint recorded none. Admission records the stalled id, and never the
+/// id of the crashed message or a later one. A second admission changes
+/// nothing. After the next owner processes the messages again, every id has
+/// a record. Only a message whose committed write it processes again counts
+/// twice.
+#[test]
+fn prop_crashed_checkpoint_keeps_its_writes() {
+    fn property(length: u8, crash: u8, stalled: u8, flags: [bool; 3]) -> Result<()> {
+        let [_, runs, _] = flags;
+        let length = usize::from(length % 7 + if runs { 2 } else { 1 });
+        let crash = usize::from(crash) % length;
+        let stalled = usize::from(stalled) % (crash + 1);
+        paused(crash_checkpoint(length, crash, stalled, flags))
+    }
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, [bool; 3]) -> Result<()>);
+}
+
+async fn crash_checkpoint(
+    length: usize,
+    crash: usize,
+    stalled: usize,
+    [whole, runs, admits]: [bool; 3],
+) -> Result<()> {
+    let raw = MemoryCellStore::new(MemoryCells::new());
+    let dedup = MemoryDeduplicationStore::new();
+    let registry = registry()?;
+    let segment = Uuid::new_v4();
+    let mut steps = vec![Step::Count; length];
+    steps[crash] = Step::Crash { whole };
+    let script = Arc::new(Script::one_key(&steps, length));
+    let tracker = tracker(length);
+    let ([queue, ..], ids) = events(&script, &tracker).await?;
+    let blocking = Stalled {
+        inner: dedup.clone(),
+        blocked: if runs { ids[stalled] } else { Uuid::nil() },
+    };
+    let first = test_manager(
+        raw.clone(),
+        blocking.clone(),
+        registry.clone(),
+        segment,
+        (),
+        MemoryLoader::<Value>::new(),
+    );
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
+    let shutdown_rx = shutdown.subscribe();
+    let handler = stack(Leaf::new(script.clone(), None), blocking)?;
+    let services = Services {
+        shutdown_rx: &shutdown_rx,
+        timer_manager: &timers,
+        state_manager: &first,
+    };
+    let alerts = Alerts::default();
+    let process = async {
+        if runs {
+            let run = one_run(queue, length)?;
+            Box::pin(process_run(run, &handler, services, IDENTITY, &alerts)).await;
+        } else {
+            drain(queue, None, &handler, services).await;
+        }
+        Ok::<_, color_eyre::Report>(())
+    };
+    let crashed = timeout(Duration::from_secs(600), process).await.is_err();
+    ensure!(crashed, "the crashed message returned");
+
+    let name: Key = Arc::from("k0");
+    let state = StateKey::new(segment, name.clone());
+    let checkpointed: Vec<usize> = (0..=crash).collect();
+    let count = listed(&raw, &state).await?;
+    ensure!(count == checkpointed, "after the crash: count {count:?}");
+    let scheduled = timers
+        .scheduled_times(&name, TimerType::Application)
+        .await?;
+    ensure!(
+        scheduled.contains(&fire_time(crash)),
+        "the timers after the crash lack the checkpoint's timer: {scheduled:?}"
+    );
+    // Alone, the earlier messages settled. In a run, only a whole checkpoint
+    // records ids.
+    let recorded = !runs || whole;
+    let before = |index| recorded && index < crash && (!runs || index != stalled);
+    check_ids(&dedup, &ids, before, "before admission").await?;
+
+    let next = test_manager(
+        raw.clone(),
+        dedup.clone(),
+        registry,
+        segment,
+        (),
+        MemoryLoader::<Value>::new(),
+    );
+    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
+    for admission in (0..2_u8).filter(|_| admits) {
+        let admitted = next.admit(name.clone(), &timers, &next_rx).await;
+        ensure!(
+            admitted == Admission::Fresh,
+            "admission {admission}: {admitted:?}"
+        );
+        let after = |index| recorded && index < crash;
+        check_ids(&dedup, &ids, after, &format!("admission {admission}")).await?;
+        let count = listed(&raw, &state).await?;
+        ensure!(
+            count == checkpointed,
+            "admission {admission}: count {count:?}"
+        );
+    }
+
+    let services = Services {
+        shutdown_rx: &next_rx,
+        timer_manager: &timers,
+        state_manager: &next,
+    };
+    let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
+    let limit = Runs::new(length).filter(|_| runs);
+    redeliver(&counting, limit, &dedup, services).await?;
+    check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
+    // The next owner processes again each message without a record, on the
+    // checkpointed writes, so those up to the crash count twice.
+    let again = if recorded { crash } else { 0 };
+    let mut expected: Vec<usize> = (0..=crash).chain(again..length).collect();
+    expected.sort_unstable();
+    let count = listed(&raw, &state).await?;
+    ensure!(
+        count == expected,
+        "the next owner: count {count:?}, expected {expected:?}"
+    );
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
+}
+
+/// The sorted indices that the count of `state` lists.
+async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
+    let count = committed_json_value(raw, state.clone(), COUNT).await?;
+    let mut listed: Vec<usize> = count.map(from_value).transpose()?.unwrap_or_default();
+    listed.sort_unstable();
+    Ok(listed)
 }
 
 /// Delivers every message of `script` again to the owner of `services`, as

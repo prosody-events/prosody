@@ -10,10 +10,11 @@ use tokio::time::sleep;
 /// Delay between failed durability steps.
 pub(crate) const DURABILITY_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// A store step succeeds, rejects its input, or stops at shutdown.
-pub(crate) enum StepOutcome<R> {
+/// A store step succeeds, rejects its input with the store's error, or stops
+/// at shutdown.
+pub(crate) enum StepOutcome<R, E> {
     Done(R),
-    Skip,
+    Skip(E),
     Abandon,
 }
 
@@ -40,7 +41,7 @@ pub(crate) async fn retry_step<R, E, Fut>(
     shutdown: impl Fn() -> bool,
     step: Step<'_>,
     mut operation: impl FnMut() -> Fut,
-) -> StepOutcome<R>
+) -> StepOutcome<R, E>
 where
     Fut: Future<Output = Result<R, E>>,
     E: ClassifyError + Error,
@@ -72,7 +73,7 @@ where
             step.action,
         );
         if category == ErrorCategory::Permanent {
-            return StepOutcome::Skip;
+            return StepOutcome::Skip(error);
         }
         sleep(DURABILITY_RETRY_DELAY).await;
     }
@@ -93,7 +94,7 @@ where
     loop {
         match retry_step(alert, &shutdown, step, &mut operation).await {
             StepOutcome::Done(_) => return true,
-            StepOutcome::Skip => sleep(DURABILITY_RETRY_DELAY).await,
+            StepOutcome::Skip(_) => sleep(DURABILITY_RETRY_DELAY).await,
             StepOutcome::Abandon => return false,
         }
     }

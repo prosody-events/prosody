@@ -1,0 +1,163 @@
+//! The model of messages processed alone, and the checks of the leaf against
+//! it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::Ordering;
+
+use color_eyre::eyre::{Result, ensure};
+use serde_json::{Value, from_value};
+use uuid::Uuid;
+
+use super::KEYS;
+use super::leaf::{Leaf, Read, Script, Step, Times, fire_time};
+
+/// What the messages of a script leave when each processes alone, in
+/// offset order.
+pub(super) struct Model {
+    /// The indices of each key's counting messages.
+    pub(super) lists: [BTreeSet<usize>; KEYS as usize],
+    /// The application timers of each key.
+    pub(super) scheduled: [Times; KEYS as usize],
+    /// The indices that each message reads.
+    pub(super) settled: Vec<BTreeSet<usize>>,
+    /// The timers that each message reads.
+    pub(super) visible: Vec<Times>,
+    /// The dedup ids with a record.
+    pub(super) recorded: HashSet<Uuid>,
+    /// The indices that a split can process again on their committed
+    /// writes, so they can count twice. A commit of the count commits the
+    /// writes of its message and of the earlier calls of its run. A whole
+    /// checkpoint completes the earlier calls, so only its own message can
+    /// count again.
+    pub(super) replayable: BTreeSet<usize>,
+}
+
+/// The model of `script`, whose messages have the dedup `ids`. A message
+/// whose id has a record is a duplicate and does nothing. With `poisoned`,
+/// the stage of a poison step fails, so it records nothing.
+pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
+    let total = script.messages.len();
+    let mut model = Model {
+        lists: [const { BTreeSet::new() }; KEYS as usize],
+        scheduled: [const { Vec::new() }; KEYS as usize],
+        settled: Vec::with_capacity(total),
+        visible: Vec::with_capacity(total),
+        recorded: HashSet::with_capacity(total),
+        replayable: BTreeSet::new(),
+    };
+    for (index, &(key, step)) in script.messages.iter().enumerate() {
+        let key = usize::from(key);
+        model.settled.push(model.lists[key].clone());
+        model.visible.push(model.scheduled[key].clone());
+        match step {
+            Step::Commit => model.replayable.extend(
+                (0..=index).filter(|&earlier| usize::from(script.messages[earlier].0) == key),
+            ),
+            Step::Checkpoint => {
+                model.replayable.insert(index);
+            }
+            _ => {}
+        }
+        if model.recorded.contains(&ids[index]) {
+            continue;
+        }
+        if step != Step::Poison || !poisoned {
+            model.recorded.insert(ids[index]);
+        }
+        match step {
+            Step::Count | Step::Heals(_) | Step::Commit | Step::Checkpoint | Step::Repeat => {
+                model.lists[key].insert(index);
+            }
+            Step::Timer => model.scheduled[key].push(fire_time(index)),
+            _ => {}
+        }
+    }
+    model
+}
+
+/// Checks the stored count of `key` against the model: each index of the
+/// model once, a `replayable` index at most twice, and no other index.
+pub(super) fn check_count(
+    key: usize,
+    stored: Option<Value>,
+    list: &BTreeSet<usize>,
+    replayable: &BTreeSet<usize>,
+) -> Result<()> {
+    let stored: Read = stored.map(from_value).transpose()?.unwrap_or_default();
+    let mut counts = BTreeMap::<usize, usize>::new();
+    for &index in &stored {
+        *counts.entry(index).or_default() += 1;
+    }
+    ensure!(
+        counts.keys().eq(list),
+        "key {key}: count {stored:?}, model {list:?}"
+    );
+    for (index, count) in counts {
+        let allowed = if replayable.contains(&index) { 2 } else { 1 };
+        ensure!(
+            count <= allowed,
+            "key {key}: message {index} counted {count} times in {stored:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Checks what each call of `leaf` read against the model, and what each
+/// first call read against the `visible` timers. Also checks that each call
+/// got one apply hook, that each commit and checkpoint step committed, that
+/// the commit hooks of each key fire in offset order, and that the abort
+/// hooks of a discarded run fire newest first.
+pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<()> {
+    for (index, attempt, read) in leaf.reads.lock().iter() {
+        let read: BTreeSet<usize> = read.iter().copied().collect();
+        let settled = &model.settled[*index];
+        // A checkpoint in a run commits the writes of earlier and later
+        // calls of that run, so a replay can read them.
+        let first = *attempt == 1 && read == *settled;
+        let key = usize::from(script.messages[*index].0);
+        let later = *attempt > 1 && read.is_superset(settled) && read.is_subset(&model.lists[key]);
+        ensure!(
+            first || later,
+            "message {index} attempt {attempt} read {read:?}, model {settled:?}"
+        );
+    }
+    for (index, read) in leaf.timers.lock().iter() {
+        ensure!(
+            *read == model.visible[*index],
+            "message {index} read the timers {read:?}, model {:?}",
+            model.visible[*index]
+        );
+    }
+    let (calls, hooks) = (
+        leaf.calls.load(Ordering::SeqCst),
+        leaf.hooks.load(Ordering::SeqCst),
+    );
+    ensure!(calls == hooks, "{calls} calls got {hooks} apply hooks");
+    let committed = leaf.committed.lock();
+    let checkpoints = (script.messages.iter().enumerate())
+        .filter(|(_, (_, step))| matches!(step, Step::Commit | Step::Checkpoint));
+    for (index, _) in checkpoints {
+        ensure!(
+            committed.contains(&index),
+            "message {index}: no mid-handler checkpoint returned Ok"
+        );
+    }
+    let commits = leaf.commits.lock();
+    for key in 0..KEYS {
+        let order = commits
+            .iter()
+            .filter(|&&index| script.messages[index].0 == key);
+        ensure!(
+            order.is_sorted_by(|earlier, later| earlier < later),
+            "key {key}: the commit hooks {commits:?} are not in offset order"
+        );
+    }
+    let aborts = leaf.aborts.lock();
+    ensure!(
+        aborts
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || pair[0].1 > pair[1].1),
+        "the abort hooks {aborts:?} of a run are not newest first"
+    );
+    Ok(())
+}

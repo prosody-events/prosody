@@ -111,6 +111,9 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
         handle: &ForeignHandle,
     ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>>;
 
+    /// See [`EventContext::commit`].
+    async fn commit(&self) -> Result<(), ErasedStateError>;
+
     // Keyed-state vend methods — the FFI seam the bindings wrap. Each mints a
     // boxed erased handle
     // ([`DynValueState`]/[`DynMapState`]/[`DynSetState`]/[`DynDequeState`])
@@ -276,6 +279,12 @@ where
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| HoldError::Terminated)?;
         handle.open(&session.holds()).await
+    }
+
+    async fn commit(&self) -> Result<(), ErasedStateError> {
+        EventContext::commit(self)
+            .await
+            .map_err(|error| ErasedStateError::from_classified(&error))
     }
 
     fn value_state(&self, name: &str) -> Result<BoxValueState<Self::Payload>, ErasedStateError> {

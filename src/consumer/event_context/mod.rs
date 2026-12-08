@@ -17,7 +17,7 @@ use crate::batch::{
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::{RepinProof, checkpoint};
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::ClassifyError;
 use crate::loader::MessageLoader;
@@ -321,6 +321,27 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
                 .map_err(|_| HoldError::Terminated)?;
             handle.open(&session.holds()).await
         }
+    }
+
+    /// Makes the work of the attempt durable inside the handler call. It
+    /// flushes the held sends, timer calls, and batch objects through both
+    /// phases. Then it stages and promotes every keyed-state collection that
+    /// the attempt changed. A later failure of the attempt does not undo it,
+    /// so the handler must give the same result when it runs again.
+    ///
+    /// In a run, at message k, it also completes messages 1 to k − 1, so a
+    /// later failure of the run never processes them again. Their offsets
+    /// and hooks still wait for the end of the run. A dropped commit cancels
+    /// only its wait: its steps run to their end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`state`](Self::state) when the context has no
+    /// keyed-state session, `Terminated` after the handler call returned,
+    /// [`StateAccessError::Apply`] when a flush failed, and the store's error
+    /// when it rejected the stage.
+    fn commit(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send {
+        checkpoint(self)
     }
 
     /// Rebuilds this context re-pinned to the session's current attempt

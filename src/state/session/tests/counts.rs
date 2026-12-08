@@ -126,12 +126,14 @@ impl CountingFixture {
     /// nothing survives. Read from the live dirty store before the seal
     /// drains it, so it is the stage's input, never its output.
     fn expected_batches(&self) -> usize {
-        let touched = self.dirty.touched(&self.state_key.key);
-        let Some((_, cleared, cells)) = touched.iter().find(|((_, n), ..)| *n == self.name) else {
-            return 0;
-        };
+        let id = CollectionId::new(
+            self.state_key.clone(),
+            StateType::Application,
+            self.name.clone(),
+        );
+        let cleared = self.dirty.cleared_sections(&id);
         let mut per_section: HashMap<Section, usize> = HashMap::new();
-        for (cell, value) in cells {
+        for (cell, value) in &self.dirty.collection_snapshot(&id) {
             let subsumed = *value == DirtyVal::Cleared && cleared.contains(&cell.section);
             if !subsumed {
                 *per_section.entry(cell.section).or_default() += 1;

@@ -119,7 +119,7 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
         let physical_evictions = dirty
             .collection_snapshot(id)
             .iter()
-            .filter(|(_, val)| val.is_none())
+            .filter(|(_, val)| *val == DirtyVal::Cleared)
             .count();
         // G: at most `TRIM_MAX` clears per push, and the physical clears track
         // the model's net convergence exactly.

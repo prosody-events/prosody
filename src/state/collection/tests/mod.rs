@@ -181,7 +181,7 @@ fn staged_state(dirty: &DirtyStore, id: &CollectionId) -> Result<BTreeMap<(i8, i
     for (cell, data) in dirty.collection_snapshot(id) {
         let key = I64KeyCodec::decode(cell.coordinate.as_bytes())
             .map_err(|e| eyre!("staged coordinate did not decode: {e}"))?;
-        let value = match data {
+        let value = match data.into_data() {
             Some(bytes) => Some(
                 decode_cell::<I64Codec>(bytes)
                     .map_err(|e| eyre!("staged cell did not decode: {e}"))?,
@@ -283,8 +283,11 @@ fn take_error_does_not_clear() -> Result<()> {
             "the seeded bytes must not decode, so the take must have failed"
         );
 
-        let staged: BTreeMap<CellKey, Option<Bytes>> =
-            dirty.collection_snapshot(&id).into_iter().collect();
+        let staged: BTreeMap<CellKey, Option<Bytes>> = dirty
+            .collection_snapshot(&id)
+            .into_iter()
+            .map(|(cell, value)| (cell, value.into_data()))
+            .collect();
         assert_eq!(
             staged
                 .get(&left)

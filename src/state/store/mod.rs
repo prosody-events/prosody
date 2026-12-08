@@ -205,8 +205,8 @@ pub trait CellStore: CellRead<Values> + CellRead<Presence> {
     /// Writes resolved cells in a same-partition batch with the collection TTL.
     /// `Some(data)` writes a committed value with null `event` and `prev`.
     /// `None` deletes the row.
-    /// This operation supports `ReadUncommitted` clears, mid-handler `commit()`
-    /// clears, and rollback to absence. It never changes Staged.
+    /// This operation supports `ReadUncommitted` clears and rollback to
+    /// absence. It never changes Staged.
     ///
     /// `clears` removes each section's non-survivor rows before cell writes.
     /// Cassandra deletes gaps between sorted survivors. The caller freezes

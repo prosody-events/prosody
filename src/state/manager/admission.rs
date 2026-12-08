@@ -461,7 +461,7 @@ where
     let outcome = retry_step(&scope.alert, || scope.cancelled(), step, operation).await;
     match outcome {
         StepOutcome::Done(value) => Ok(Some(value)),
-        StepOutcome::Skip => Ok(None),
+        StepOutcome::Skip(_) => Ok(None),
         StepOutcome::Abandon => Err(Admission::Abandoned),
     }
 }

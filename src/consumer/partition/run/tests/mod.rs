@@ -6,9 +6,9 @@
 //! with one probe batch definition.
 //! The model processes each message alone, in offset order.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
@@ -58,7 +58,8 @@ use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
-use leaf::{Leaf, Script, Step, Times, fire_time};
+use leaf::{Leaf, Script, Step};
+use model::{check_count, check_leaf, model};
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
@@ -78,7 +79,7 @@ type Queues = [VecDeque<Event>; KEYS as usize];
 /// The count of keys in a script.
 const KEYS: u8 = 3;
 
-/// The collection that counts the settled messages of a key.
+/// The collection that lists the indices of a key's settled messages.
 const COUNT: &str = "count";
 
 /// The collection whose stage writes the store rejects.
@@ -103,12 +104,14 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// later call can see the timers of a run that split, because the work of a
 /// failed attempt can land.
 ///
-/// Stage rejections inside runs, failed calls, and refused commits and
-/// rollbacks split a run, and the split loses no message's writes. A call
-/// ignores a refused commit, and its message still commits alone. The store
-/// can fail the first promotes of the count collection with any error
-/// category, and each promote repeats until it lands. A batch object at its
-/// size limit cuts a run, and the rest of the run settles as a new attempt.
+/// Stage rejections inside runs and failed calls split a run, and the split
+/// loses no message's writes. Checkpoints of both forms and rollbacks run
+/// inside runs. A split after a checkpoint processes the messages that it
+/// did not complete again, on the committed writes, so those can count
+/// twice. The store can fail the first promotes of the count collection with
+/// any error category, and each promote repeats until it lands. A batch
+/// object at its size limit cuts a run, and the rest of the run settles as a
+/// new attempt.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
@@ -172,141 +175,31 @@ async fn run(script: Script) -> Result<()> {
         tracker.shutdown().await == Some(last),
         "an offset never committed"
     );
-    let Model {
-        counts,
-        scheduled,
-        settled,
-        visible,
-        recorded,
-    } = model(&script, &ids, poisoned);
+    let model = model(&script, &ids, poisoned);
     for (index, id) in ids.iter().enumerate() {
         ensure!(
-            dedup.exists(*id).await? == recorded.contains(id),
+            dedup.exists(*id).await? == model.recorded.contains(id),
             "message {index}: the dedup record differs"
         );
     }
-    for (key, count) in counts.iter().enumerate() {
+    for (key, list) in model.lists.iter().enumerate() {
         let name: Key = Arc::from(format!("k{key}"));
         let state = StateKey::new(segment, name.clone());
         let stored = committed_json_value(&raw, state, COUNT).await?;
-        let expected = (*count > 0).then(|| json!(count));
-        ensure!(
-            stored == expected,
-            "key {key}: count {stored:?}, model {expected:?}"
-        );
+        check_count(key, stored, list, &model.replayable)?;
         let mut stored = timers
             .scheduled_times(&name, TimerType::Application)
             .await?;
         stored.sort_unstable();
         ensure!(
-            stored == scheduled[key],
+            stored == model.scheduled[key],
             "key {key}: timers {stored:?}, model {:?}",
-            scheduled[key]
+            model.scheduled[key]
         );
     }
-    check_leaf(&leaf, &script, &settled, &visible)?;
+    check_leaf(&leaf, &script, &model)?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
-}
-
-/// Checks what each call of `leaf` read against the model's `settled`
-/// counts, and what each first call read against the `visible` timers. Also
-/// checks that each call got one apply hook, that each commit step committed,
-/// that the commit hooks of each key fire in offset order, and that the abort
-/// hooks of a discarded run fire newest first.
-fn check_leaf(leaf: &Leaf, script: &Script, settled: &[i64], visible: &[Times]) -> Result<()> {
-    for &(index, read) in leaf.reads.lock().iter() {
-        ensure!(
-            read == settled[index],
-            "message {index} read {read}, model {}",
-            settled[index]
-        );
-    }
-    for (index, read) in leaf.timers.lock().iter() {
-        ensure!(
-            *read == visible[*index],
-            "message {index} read the timers {read:?}, model {:?}",
-            visible[*index]
-        );
-    }
-    let (calls, hooks) = (
-        leaf.calls.load(Ordering::SeqCst),
-        leaf.hooks.load(Ordering::SeqCst),
-    );
-    ensure!(calls == hooks, "{calls} calls got {hooks} apply hooks");
-    let committed = leaf.committed.lock();
-    for (index, _) in
-        (script.messages.iter().enumerate()).filter(|(_, (_, step))| *step == Step::Commit)
-    {
-        ensure!(
-            committed.contains(&index),
-            "message {index}: no mid-handler commit returned Ok"
-        );
-    }
-    let commits = leaf.commits.lock();
-    for key in 0..KEYS {
-        let order = commits
-            .iter()
-            .filter(|&&index| script.messages[index].0 == key);
-        ensure!(
-            order.is_sorted_by(|earlier, later| earlier < later),
-            "key {key}: the commit hooks {commits:?} are not in offset order"
-        );
-    }
-    let aborts = leaf.aborts.lock();
-    ensure!(
-        aborts
-            .windows(2)
-            .all(|pair| pair[0].0 != pair[1].0 || pair[0].1 > pair[1].1),
-        "the abort hooks {aborts:?} of a run are not newest first"
-    );
-    Ok(())
-}
-
-/// What the messages of a script leave when each processes alone, in
-/// offset order.
-struct Model {
-    /// The count of each key.
-    counts: [i64; KEYS as usize],
-    /// The application timers of each key.
-    scheduled: [Times; KEYS as usize],
-    /// The count that each message reads.
-    settled: Vec<i64>,
-    /// The timers that each message reads.
-    visible: Vec<Times>,
-    /// The dedup ids with a record.
-    recorded: HashSet<Uuid>,
-}
-
-/// The model of `script`, whose messages have the dedup `ids`. A message
-/// whose id has a record is a duplicate and does nothing. With `poisoned`,
-/// the stage of a poison step fails, so it records nothing.
-fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
-    let total = script.messages.len();
-    let mut model = Model {
-        counts: [0; KEYS as usize],
-        scheduled: [const { Vec::new() }; KEYS as usize],
-        settled: Vec::with_capacity(total),
-        visible: Vec::with_capacity(total),
-        recorded: HashSet::with_capacity(total),
-    };
-    for (index, &(key, step)) in script.messages.iter().enumerate() {
-        let key = usize::from(key);
-        model.settled.push(model.counts[key]);
-        model.visible.push(model.scheduled[key].clone());
-        if model.recorded.contains(&ids[index]) {
-            continue;
-        }
-        if step != Step::Poison || !poisoned {
-            model.recorded.insert(ids[index]);
-        }
-        match step {
-            Step::Count | Step::Heals(_) | Step::Commit | Step::Repeat => model.counts[key] += 1,
-            Step::Timer => model.scheduled[key].push(fire_time(index)),
-            _ => {}
-        }
-    }
-    model
 }
 
 /// The registry of the count and the poison collections.
@@ -466,4 +359,5 @@ fn layout_follows_the_run_limit() {
 mod crash;
 mod gates;
 mod leaf;
+mod model;
 mod shutdown;

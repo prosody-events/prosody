@@ -40,10 +40,8 @@
 //! session's seal at the end of the attempt. Recovery therefore
 //! restores both together, whatever the batching does.
 //!
-//! A mid-handler [`DequeHandle::commit`] drains them resolved and marker-free,
-//! as one atomic batch within the batch budget. An over-budget commit can crash
-//! mid-split. That is the collection-grain over-budget residual on `CellStore`,
-//! which the Map keyset shares.
+//! A mid-handler [`DequeHandle::commit`] stages and promotes them together, so
+//! a crash keeps both or neither.
 //!
 //! **Without a TTL the window is also dense**: every index in `[head, tail)`
 //! maps to a present entry cell, so `len` is exact and iteration yields exactly

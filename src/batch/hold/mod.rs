@@ -1,6 +1,6 @@
 //! The hold gate: the session's record of the attempt that can use batch
-//! objects and hold work, and the tickets through which a mid-handler commit
-//! asks that attempt to flush them.
+//! objects and hold work, and the tickets through which a checkpoint asks
+//! that attempt to flush them.
 
 use super::effects::{Effects, Owed};
 use super::table::{Row, Subscription};
@@ -33,14 +33,14 @@ use tokio::time::Instant;
 /// So after the close, no new guard can appear, and the leaf sees each live
 /// guard.
 ///
-/// A mid-handler commit takes a ticket, and the leaf serves the tickets in
-/// order. Each serve moves the held work out and flushes it with the used
-/// objects. A commit returns `Ok` only after the serves up to its ticket
-/// succeeded. The first failed serve fails the attempt, and each later commit
-/// of the attempt fails with the same error. Two commits of one session never
-/// run together, because each holds an exclusive session-gate permit. A
-/// commit that drops cancels only its wait. Its serve still runs, and a later
-/// commit waits for that serve.
+/// A checkpoint takes a ticket, and the leaf serves the tickets in order,
+/// beside each call of a single attempt or a run. Each serve moves the held
+/// work out and flushes it with the used objects. A checkpoint returns `Ok`
+/// only after the serves up to its ticket succeeded. The first failed serve
+/// fails the attempt, and each later checkpoint of the attempt fails with the
+/// same error. Two checkpoints of one session never run together, because
+/// each holds an exclusive session-gate permit. A checkpoint's steps run on
+/// their own task, so its serve still runs when its caller drops it.
 ///
 /// The gate records the phase start that [`phase_start`] reads.
 ///
@@ -58,7 +58,7 @@ pub struct HoldGate {
 /// count of messages that gave them work.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand, one
-/// that requests a result, and a mid-handler commit never join. So a failing
+/// that requests a result, and a checkpoint never join. So a failing
 /// key does not fail each group, and an answer never waits for another key.
 /// Do not exclude a key with a backlog. Under load most keys have one, and
 /// their attempts gain most from a shared flush.
@@ -80,9 +80,9 @@ pub struct Holds<'a> {
     pinned: AttemptEpoch,
 }
 
-/// The ticket of the latest commit that asked for a serve. Only the gate mints
-/// one, from the count of asked tickets, and a serve answers it by value. So a
-/// serve answers only the ticket that it took, and only once.
+/// The ticket of the latest checkpoint that asked for a serve. Only the gate
+/// mints one, from the count of asked tickets, and a serve answers it by value.
+/// So a serve answers only the ticket that it took, and only once.
 pub(super) struct Ticket(u32);
 
 /// The open attempt: its row, the definitions that it used, and its tickets.
@@ -90,8 +90,11 @@ pub(super) struct Ticket(u32);
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
     epoch: AttemptEpoch,
+    /// Whether the run's call at `epoch` returned. A use after it fails
+    /// `Terminated`, as after the next call starts.
+    returned: bool,
     pub(super) used: u8,
-    /// The last ticket that a commit took.
+    /// The last ticket that a checkpoint took.
     asked: u32,
     /// The last ticket that a serve answered, or the error of the first serve
     /// that failed. It only grows, and an error never changes.
@@ -135,7 +138,7 @@ impl HoldGate {
     /// Closes the gate of the open attempt, records the start of its phases,
     /// and returns the attempt's row, the work that no serve moved out, and
     /// the [`Share`] of its phases. A gate without an open attempt stays as
-    /// it is. Only the leaf calls it. A commit that still waits gets
+    /// it is. Only the leaf calls it. A checkpoint that still waits gets
     /// `Terminated`.
     pub(super) fn close(&self) -> Option<(Armed, Owed, Share)> {
         let closed = {
@@ -180,7 +183,7 @@ impl HoldGate {
     }
 
     /// Records the end of the serve of `ticket`, and its error if it
-    /// `failed`, and wakes the commits that wait. The leaf ends each serve
+    /// `failed`, and wakes the checkpoints that wait. The leaf ends each serve
     /// before it closes the gate, so the attempt is still open.
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<ApplyError>) {
         if let Hold::Open(armed) = &mut self.state.lock().hold {
@@ -193,6 +196,22 @@ impl HoldGate {
 }
 
 impl Armed {
+    /// Whether a use from a context pinned at `pinned` is a use of this
+    /// attempt's running call.
+    fn runs(&self, pinned: AttemptEpoch) -> bool {
+        self.epoch == pinned && !self.returned
+    }
+
+    /// Ends the run's current call. No serve answers a ticket of the call
+    /// after it returns, so the attempt forgets the tickets that no serve
+    /// answered.
+    fn end_call(&mut self) {
+        self.returned = true;
+        if let Ok(done) = self.done {
+            self.asked = done;
+        }
+    }
+
     /// Locks the used slots of the attempt's row in `tables`. An attempt
     /// without a row locks nothing.
     pub(super) fn lock<T: Tables>(&self, tables: &T) -> Locked<T> {
@@ -222,6 +241,7 @@ impl<'a> Holds<'a> {
     pub(crate) fn next_call(&self, _permit: &OpPermit<'_>) {
         if let Hold::Open(armed) = &mut self.gate.state.lock().hold {
             armed.epoch = self.pinned;
+            armed.returned = false;
         }
     }
 
@@ -251,7 +271,7 @@ impl<'a> Holds<'a> {
         let Some(row) = armed.row.as_ref().filter(|row| row.is_of(subscription)) else {
             return Err(HoldError::Unregistered);
         };
-        if armed.epoch != self.pinned {
+        if !armed.runs(self.pinned) {
             return Err(HoldError::Terminated);
         }
         let held = lock(row).map_err(|_| HoldError::Busy)?;
@@ -269,11 +289,10 @@ impl<'a> Holds<'a> {
     where
         F: FnOnce(&mut Effects) -> R,
     {
-        let mut state = self.gate.state.lock();
-        match state.hold {
-            Hold::Open(Armed { epoch, .. }) if epoch == self.pinned => {
-                Ok(change(&mut state.effects))
-            }
+        let mut guard = self.gate.state.lock();
+        let state = &mut *guard;
+        match &state.hold {
+            Hold::Open(armed) if armed.runs(self.pinned) => Ok(change(&mut state.effects)),
             Hold::Unarmed | Hold::Open(_) | Hold::Closed { .. } => Err(HoldError::Terminated),
         }
     }
@@ -288,9 +307,8 @@ impl<'a> Holds<'a> {
     ///
     /// # Errors
     ///
-    /// [`StateAccessError::CommitInRun`] in a run, which then splits.
-    /// `Terminated` for a commit outside the open attempt, or when the
-    /// handler call returns before the commit sees the serve of its ticket.
+    /// `Terminated` for a checkpoint outside the running call, or when the
+    /// call returns before the checkpoint sees the serve of its ticket.
     /// [`StateAccessError::Apply`] when that serve or an earlier one failed
     /// or found a live guard.
     pub(crate) async fn commit(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
@@ -304,15 +322,11 @@ impl<'a> Holds<'a> {
                 let state = &mut *guard;
                 let armed = match &mut state.hold {
                     Hold::Unarmed => return Ok(()),
-                    Hold::Open(armed) if armed.epoch == self.pinned => armed,
+                    Hold::Open(armed) if armed.runs(self.pinned) => armed,
                     Hold::Open(_) | Hold::Closed { .. } => {
                         return Err(StateAccessError::Terminated);
                     }
                 };
-                if let Some(run) = &mut state.run {
-                    run.refused = true;
-                    return Err(StateAccessError::CommitInRun);
-                }
                 let done = armed.done?;
                 let ticket = *ticket.get_or_insert_with(|| {
                     if armed.used != 0 || !state.effects.is_empty() {
@@ -339,6 +353,7 @@ impl<'a> Holds<'a> {
         state.hold = Hold::Open(Armed {
             row,
             epoch: self.pinned,
+            returned: false,
             used: 0,
             asked: 0,
             done: Ok(0),

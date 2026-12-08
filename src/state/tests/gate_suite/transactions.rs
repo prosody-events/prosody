@@ -88,7 +88,7 @@ pub(super) fn gate_serializes_fill_against_commit() -> Result<()> {
 }
 
 /// KV4 — a `set` racing `commit()`'s snapshot→drain window. The
-/// commit's lower write is withheld after it lands; the racing set parks on
+/// commit's promote is withheld after it lands; the racing set parks on
 /// the gate, so its cell is buffered strictly after the drain and survives to
 /// the settle — nothing is lost. Red-proven by making
 /// `OwnerEngine::begin_write` hand back a witness over an already-released
@@ -108,13 +108,13 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             .await
             .map_err(|e| eyre!("{e}"))?;
 
-        // Withhold the commit's durable write (it lands; the response parks).
-        fx.holds.write_resolved().arm(1);
+        // Withhold the commit's promote (it lands; the response parks).
+        fx.holds.commit_provisional().arm(1);
         let commit_task = tokio::spawn({
             let handle = handle.clone();
             async move { handle.commit().await }
         });
-        timeout(HANG_GUARD, fx.holds.write_resolved().entered())
+        timeout(HANG_GUARD, fx.holds.commit_provisional().entered())
             .await
             .map_err(|_| eyre!("the commit never reached its hold"))?;
 
@@ -124,7 +124,7 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             async move { handle.set(&2, Value::from(20_i64)).await }
         });
         let_task_park().await;
-        fx.holds.write_resolved().release();
+        fx.holds.commit_provisional().release();
         timeout(HANG_GUARD, commit_task)
             .await
             .map_err(|_| eyre!("commit hung"))??

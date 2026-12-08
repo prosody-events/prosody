@@ -44,7 +44,7 @@ use crate::state::descriptor::map::{entry_cell_for, keyset_cell};
 use crate::state::descriptor::{
     DequeHandle, MapHandle, StateDescriptor, deque, deque_state, map_state,
 };
-use crate::state::dirty::DirtyStore;
+use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use crate::state::publisher::TopicRoutes;

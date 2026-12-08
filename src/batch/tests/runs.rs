@@ -95,7 +95,7 @@ async fn run(script: Script) -> Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .holds()
         .run_gate()
-        .open_run();
+        .open_run(RunList::default());
 
     let mut leaked = None;
     for (index, used) in script.calls.iter().enumerate() {

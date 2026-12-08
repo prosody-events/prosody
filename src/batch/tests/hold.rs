@@ -16,6 +16,7 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::{CellStateError, Registered};
+use crate::state::marker::RunList;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::StageVote;
@@ -256,7 +257,7 @@ fn prop_run_budget_keeps_half_for_the_end() {
         let half = timeout / 2;
         let gate = HoldGate::default();
         let run = gate.run();
-        run.open_run();
+        run.open_run(RunList::default());
 
         let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
         for (index, call) in calls.into_iter().enumerate() {

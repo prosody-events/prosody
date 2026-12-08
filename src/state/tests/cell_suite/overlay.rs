@@ -134,11 +134,11 @@ where
     for op in trace.ops {
         match op {
             OverlayOp::BufferSet(s, c, b) => {
-                overlay.dirty().set(&id, &cell_in(s, c), &bytes(b));
+                overlay.dirty().base().set(&id, &cell_in(s, c), &bytes(b));
                 model.dirty.insert((s, c), Some(bytes(b)));
             }
             OverlayOp::BufferClear(s, c) => {
-                overlay.dirty().clear(&id, &cell_in(s, c));
+                overlay.dirty().base().clear(&id, &cell_in(s, c));
                 model.dirty.insert((s, c), None);
             }
             OverlayOp::CommitSet(s, c, b) => {
@@ -160,6 +160,7 @@ where
             OverlayOp::ClearSection(s) => {
                 overlay
                     .dirty()
+                    .base()
                     .clear_section(&id, SECTIONS[s as usize % SECTIONS.len()]);
                 // The marker wipes ITS section's buffered cells and hides
                 // that section's committed leg; siblings stay untouched;
@@ -270,8 +271,8 @@ pub(crate) async fn run_overlay_precedence_pin<S: CellStore>(
         .await?;
     counting.reset();
     // An unsettled dirty section-clear, then a dirty `Set` repopulating coord 5.
-    overlay.dirty().clear_section(&id, SECTIONS[0]);
-    overlay.dirty().set(&id, &cell_in(0, 5), &bytes(7));
+    overlay.dirty().base().clear_section(&id, SECTIONS[0]);
+    overlay.dirty().base().set(&id, &cell_in(0, 5), &bytes(7));
     let batch = batch_of([5, 5])?;
     let got = overlay
         .get_many::<Values>(&id, SECTIONS[0], &batch.as_ref())
