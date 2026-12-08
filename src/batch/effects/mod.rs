@@ -19,7 +19,7 @@ use std::mem::take;
 
 /// The held work of one attempt.
 ///
-/// A mid-handler commit moves the work since the last commit out as one
+/// A checkpoint moves the work since the last checkpoint out as one
 /// [`Owed`] value, which one flush takes by value. So no held call or record
 /// can flush twice, and a call during that flush joins the next value. The
 /// timer calls of the whole attempt also stay, because `scheduled()` reads

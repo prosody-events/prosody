@@ -67,17 +67,20 @@ impl RunGate<'_> {
     /// first call. A call counts only when it returns, so the list never
     /// names the current message, and a checkpoint never completes it.
     pub(crate) fn completed(self) -> Option<RunList> {
-        self.with_run(|run| (run.calls.checked_sub(1)).map(|ended| run.later.prefix(ended)))
-            .flatten()
+        self.with_run(|run| {
+            run.calls
+                .checked_sub(1)
+                .map(|ended| run.later.prefix(ended))
+        })
+        .flatten()
     }
 
     /// Counts one call of the run that returned, and locks the used slots of
     /// the open attempt in `tables`. Gives the calls of the run so far, or
     /// zero outside a run.
     ///
-    /// No serve answers a ticket that the call left, so a checkpoint that
-    /// still waits gets `Terminated`, and the next call's serve never sees
-    /// the ticket.
+    /// A checkpoint that still waits wakes and gets `Terminated`, per
+    /// [`Armed::end_call`](super::Armed::end_call).
     pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
         let mut state = self.0.state.lock();
         let calls = state.run.as_mut().map_or(0, |run| {

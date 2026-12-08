@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{Alerts, process_run};
+use super::process_run;
 use crate::Key;
 use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
 use crate::batch::{Layout, batch, register};
@@ -40,7 +40,7 @@ use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::partition::{ShutdownPhase, Strategy};
-use crate::error::ErrorCategory;
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::peer::response::RequestId;
@@ -98,7 +98,7 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// commit hooks of each key fire in offset order, and the abort hooks of a
 /// discarded run fire newest first.
 ///
-/// Every call reads the count that the key's earlier messages settled, so
+/// Every call reads the indices that the key's earlier messages settled, so
 /// each call of a run reads the writes of the calls before it. The first call
 /// of each message also reads the timers of the key's earlier messages. A
 /// later call can see the timers of a run that split, because the work of a
@@ -318,7 +318,7 @@ async fn drain<T, M>(
     T: RunHandler<Payload = Value> + EventHandler<Payload = Value>,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
-    let alerts = Alerts::default();
+    let alert = RetryAlert::default();
     while let Some(head) = queue.pop_front() {
         let unit = match runs {
             Some(runs) => runs.gather(head, &mut queue),
@@ -336,7 +336,7 @@ async fn drain<T, M>(
                 .await;
             }
             Unit::Run(run) => {
-                Box::pin(process_run(run, handler, services, IDENTITY, &alerts)).await;
+                Box::pin(process_run(run, handler, services, IDENTITY, &alert)).await;
             }
         }
     }

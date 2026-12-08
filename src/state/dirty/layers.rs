@@ -9,8 +9,9 @@ use crate::state::identity::CollectionId;
 ///
 /// A read takes the call layer's outcome of a cell, then the base outcome of a
 /// cell whose section the call layer did not clear. A clear marker of either
-/// layer clears the section. [`Self::fold`] keeps every merged read
-/// unchanged, so the merged reads are the reads of the base after a fold.
+/// layer clears the section. Every call-layer write is later than every base
+/// write, so the merged reads equal the reads of one layer that took each
+/// write in order.
 #[derive(Debug, Default)]
 pub struct DirtyStore {
     base: Layer,

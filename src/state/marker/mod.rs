@@ -53,10 +53,9 @@ impl StageId {
         Self(Uuid::new_v4())
     }
 
-    /// The event of a checkpoint's stage: a message event under this stage id.
-    /// It names no source, because admission retires only a dedup id, a run
-    /// list, and a timer event. So a crash after a checkpoint never retires
-    /// the current event.
+    /// The event of a checkpoint's stage. Its id is this fresh stage id, so it
+    /// names no message, and admission never retires the current event for
+    /// it.
     pub(crate) fn event(self) -> EventRef {
         EventRef::Message { dedup_id: self.0 }
     }

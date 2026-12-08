@@ -319,7 +319,7 @@ where
     /// Flushes the held work as a real session does, and stages nothing.
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = MutatePermit::witness(self.gate.read().await);
-        self.holds().commit(&permit).await?;
+        self.holds().flush(&permit).await?;
         Ok(Checkpoint {
             _permit: permit,
             completed: Completed::Nothing,

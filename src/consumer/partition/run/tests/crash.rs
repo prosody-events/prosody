@@ -37,7 +37,8 @@ use crate::consumer::middleware::tests::test_support::{committed_json_value, pau
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
-use crate::consumer::partition::run::{Alerts, process_run};
+use crate::consumer::partition::run::process_run;
+use crate::error::RetryAlert;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
@@ -96,7 +97,6 @@ async fn crash(
 ) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
-    let registry = registry()?;
     let segment = Uuid::new_v4();
     let step = if clean { Step::Pass } else { Step::Count };
     let script = Arc::new(Script::one_key(&vec![step; length], length));
@@ -106,14 +106,7 @@ async fn crash(
         inner: dedup.clone(),
         blocked: ids[recorded],
     };
-    let first = test_manager(
-        raw.clone(),
-        stalled.clone(),
-        registry.clone(),
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-    );
+    let first = owner(&raw, stalled.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shutdown = Arc::new(shutdown);
     let shutdown_rx = shutdown.subscribe();
@@ -129,19 +122,12 @@ async fn crash(
         timer_manager: &timers,
         state_manager: &first,
     };
-    let alerts = Alerts::default();
-    let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alerts));
+    let alert = RetryAlert::default();
+    let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alert));
     let stalled = timeout(Duration::from_secs(600), process).await.is_err();
     ensure!(stalled, "the run settled through a stalled record");
 
-    let next = test_manager(
-        raw.clone(),
-        dedup.clone(),
-        registry,
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-    );
+    let next = owner(&raw, dedup.clone(), segment)?;
     // A clean run promoted nothing, so admission keeps the recorded prefix.
     let (kept, expected) = (
         if clean { recorded } else { ran },
@@ -195,8 +181,8 @@ async fn crash(
 /// checkpoint recorded none. Admission records the stalled id, and never the
 /// id of the crashed message or a later one. A second admission changes
 /// nothing. After the next owner processes the messages again, every id has
-/// a record. Only a message whose committed write it processes again counts
-/// twice.
+/// a record. A message that the next owner processes again counts twice only
+/// when its write is committed. Without `runs`, `stalled` has no effect.
 #[test]
 fn prop_crashed_checkpoint_keeps_its_writes() {
     fn property(length: u8, crash: u8, stalled: u8, flags: [bool; 3]) -> Result<()> {
@@ -217,7 +203,6 @@ async fn crash_checkpoint(
 ) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
-    let registry = registry()?;
     let segment = Uuid::new_v4();
     let mut steps = vec![Step::Count; length];
     steps[crash] = Step::Crash { whole };
@@ -228,14 +213,7 @@ async fn crash_checkpoint(
         inner: dedup.clone(),
         blocked: if runs { ids[stalled] } else { Uuid::nil() },
     };
-    let first = test_manager(
-        raw.clone(),
-        blocking.clone(),
-        registry.clone(),
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-    );
+    let first = owner(&raw, blocking.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shutdown_rx = shutdown.subscribe();
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
@@ -244,11 +222,11 @@ async fn crash_checkpoint(
         timer_manager: &timers,
         state_manager: &first,
     };
-    let alerts = Alerts::default();
+    let alert = RetryAlert::default();
     let process = async {
         if runs {
             let run = one_run(queue, length)?;
-            Box::pin(process_run(run, &handler, services, IDENTITY, &alerts)).await;
+            Box::pin(process_run(run, &handler, services, IDENTITY, &alert)).await;
         } else {
             drain(queue, None, &handler, services).await;
         }
@@ -275,14 +253,7 @@ async fn crash_checkpoint(
     let before = |index| recorded && index < crash && (!runs || index != stalled);
     check_ids(&dedup, &ids, before, "before admission").await?;
 
-    let next = test_manager(
-        raw.clone(),
-        dedup.clone(),
-        registry,
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-    );
+    let next = owner(&raw, dedup.clone(), segment)?;
     let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
     for admission in (0..2_u8).filter(|_| admits) {
         let admitted = next.admit(name.clone(), &timers, &next_rx).await;
@@ -309,7 +280,8 @@ async fn crash_checkpoint(
     redeliver(&counting, limit, &dedup, services).await?;
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     // The next owner processes again each message without a record, on the
-    // checkpointed writes, so those up to the crash count twice.
+    // checkpointed writes. With records, only the crashed message counts
+    // twice. Without them, every message up to the crash does.
     let again = if recorded { crash } else { 0 };
     let mut expected: Vec<usize> = (0..=crash).chain(again..length).collect();
     expected.sort_unstable();
@@ -320,6 +292,25 @@ async fn crash_checkpoint(
     );
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
+}
+
+/// The state manager of one owner of the partition `segment`, over the cells
+/// of `raw`, which outlive each owner.
+fn owner<D: DeduplicationStore>(
+    raw: &MemoryCellStore,
+    dedup: D,
+    segment: Uuid,
+) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
+{
+    let loader = MemoryLoader::<Value>::new();
+    Ok(test_manager(
+        raw.clone(),
+        dedup,
+        registry()?,
+        segment,
+        (),
+        loader,
+    ))
 }
 
 /// The sorted indices that the count of `state` lists.

@@ -14,7 +14,7 @@ pub(super) struct Backing<'a> {
 /// for any collection kind — the Deque and Map suites differ only in the op
 /// alphabet, the model, and the assertions, so everything else lives here once:
 /// bind a fresh session per event, apply each op (`apply_op`, which also
-/// asserts mid-trace `pop`/`get` returns and reports mid-handler commits),
+/// asserts mid-trace `pop`/`get` returns and reports checkpoints),
 /// seal, resolve along the event's outcome (promote / rollback / crash →
 /// admission), advance the model — the full scratch on a commit (or always, for
 /// a `ReadUncommitted` collection, whose seal commits everything), the
@@ -55,7 +55,7 @@ where
         let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
 
         let mut scratch = model.clone();
-        // The scratch as of the last mid-handler `commit()` — durable
+        // The scratch as of the last checkpoint (`commit()`) — durable
         // regardless of the event's outcome (the at-least-once `commit()`
         // contract).
         let mut commit_floor: Option<M> = None;
@@ -138,7 +138,7 @@ impl Arbitrary for Outcome {
     }
 }
 
-/// What one applied op observed: keep going, a mid-handler `commit()` landed
+/// What one applied op observed: keep going, a checkpoint (`commit()`) landed
 /// (the runner snapshots the scratch model as immediately durable), or a
 /// return value diverged from the model (property failure).
 pub(super) enum OpOutcome {

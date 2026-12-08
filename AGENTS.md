@@ -519,7 +519,7 @@ A partition that can run writes timer segment layout V5, and the segment bootstr
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
 A failed call and a permanent stage rejection in a run of two or more split the run, and each message then processes again, alone.
-Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base when the call returns. A rollback discards only the call layer.
+Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
 A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records their dedup ids. A split then filters them, and processes the rest again on the committed writes.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.

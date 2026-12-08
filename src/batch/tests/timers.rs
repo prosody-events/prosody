@@ -36,7 +36,7 @@ enum Step {
     Call(Call),
     /// A read of the application timers.
     Read,
-    /// A mid-handler commit, and a step that comes while its flush runs.
+    /// A checkpoint, and a step that comes while its flush runs.
     Commit(During),
     /// A framework timer schedule at the time with this index.
     Framework(u8),

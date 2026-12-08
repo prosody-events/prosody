@@ -341,7 +341,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     Ok(())
 }
 
-/// A mid-handler commit never joins a lane, so it never waits a linger.
+/// A checkpoint never joins a lane, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_lane() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());

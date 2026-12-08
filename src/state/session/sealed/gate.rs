@@ -33,7 +33,7 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// stage → promote → drain; `set`/`remove`/`clear` across their
 /// entry-and-meta updates. `join!`-ed ops therefore execute in *some*
 /// serial order. That order prevents two lost updates: a concurrent `set`
-/// inside `commit()`'s snapshot-to-drain window, and concurrent member
+/// inside `commit()`'s stage-to-drain window, and concurrent member
 /// writes that update the same map or set keyset.
 ///
 /// **A stream acquires the gate at init and once per chunk**, each permit

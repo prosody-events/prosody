@@ -78,9 +78,9 @@ pub(crate) fn shares(demand: DemandType, requested: bool) -> bool {
 /// [`phases`].
 ///
 /// The handler gets a context that holds its sends and application timer calls
-/// until a mid-handler commit or the end of the attempt. A failed call aborts
-/// every object, discards the held work, stages nothing, and returns the
-/// handler's error. A failed phase, a failed mid-handler commit, or a live
+/// until a checkpoint or the end of the attempt. A failed call aborts every
+/// object, discards the held work, stages nothing, and returns the handler's
+/// error. A failed phase, a failed checkpoint, or a live
 /// guard at one aborts each object whose flush did not return `Ok`, and
 /// returns the failure with the call's output. The phases get the floor that
 /// [`apply`] describes, and their signal never fires before the attempt's

@@ -5,7 +5,7 @@
 //! through a real `StateManagerProvider`, all at the same time, as a rebalance
 //! does. Each acquisition is one partition assignment with its own latches.
 //! Writes use both durable write paths: the stage at the end of an attempt
-//! and the mid-handler commit. A plain model holds the expected rows.
+//! and the checkpoint. A plain model holds the expected rows.
 
 use super::*;
 use crate::JsonCodec;
@@ -236,7 +236,7 @@ async fn run_writes(
         let route = (write.slot, write.collection);
         let needs_upsert =
             write.seeded && published(write.collection) && !model.latched.contains(&route);
-        if let (true, Some(_)) = (needs_upsert, failure) {
+        if needs_upsert && failure.is_some() {
             // The route is not durable, so no cell can be durable. A routing
             // failure is never Permanent. The seal and the commit repeat the
             // failure until the harness stops them. A stopped seal fails

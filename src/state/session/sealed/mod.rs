@@ -71,7 +71,7 @@ pub struct Checkpoint<'a> {
 /// completed: the head, and the later messages before message k. Each
 /// variant with messages holds the dedup ids of messages 2 to k − 1.
 pub enum Completed {
-    /// None: the checkpoint ran outside a run, or in a run's first call.
+    /// No message: the checkpoint ran outside a run, or in a run's first call.
     Nothing,
     /// No Committed row names the messages, so their records land in offset
     /// order.
@@ -84,7 +84,8 @@ pub enum Completed {
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
 /// the attempt never sealed. Only this module makes this value. Settle makes
-/// each other record only with it.
+/// each other record of an ended attempt only with it. A checkpoint records
+/// with its [`Checkpoint`].
 pub struct Restored(());
 
 /// The result of one attempt's stage.
@@ -235,8 +236,8 @@ pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
 }
 
 /// Framework-only lifecycle over a dispatch session: the attempt seal, the
-/// stage-result take, the marker record, and the attempt, call, and teardown
-/// verbs.
+/// checkpoint, the stage-result take, the marker record, and the attempt,
+/// call, and teardown verbs.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -271,8 +272,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
     /// held work and the batch objects through both phases, then stages and
     /// promotes every collection that the attempt changed, under a new stage
-    /// id. In a run at message k, the Committed row names messages 1 to
-    /// k − 1, which the checkpoint completes.
+    /// id. It returns the messages that it completed, per [`Completed`].
     ///
     /// # Errors
     ///

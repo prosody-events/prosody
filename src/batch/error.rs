@@ -102,7 +102,7 @@ pub enum HoldError {
     Unregistered,
 
     /// A guard of the attempt is alive. The call fails at once, because the
-    /// task would wait for itself. During a mid-handler `commit()`, a call
+    /// task would wait for itself. During a checkpoint (`commit()`), a call
     /// from another branch of the handler to a batch that the commit flushes
     /// also fails with it. A commit that the handler dropped still flushes to
     /// its end, and an access to its objects fails until then. A guard that
@@ -141,7 +141,7 @@ pub enum OpenError<E> {
     Open(E),
 }
 
-/// A mid-handler `commit()` that could not flush the attempt's batch work
+/// A checkpoint (`commit()`) that could not flush the attempt's batch work
 /// first. It wrote no keyed state, but some held work can already be written.
 /// The attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -202,8 +202,8 @@ pub enum PhaseFailure<F> {
         category: ErrorCategory,
     },
 
-    /// A guard of the batch was alive at a mid-handler commit or when the
-    /// handler returned.
+    /// A guard of the batch was alive at a checkpoint (`commit()`) or when
+    /// the handler returned.
     #[error("a guard of batch {batch} was alive at a commit or when the handler returned")]
     Lent {
         /// The batch type.
@@ -334,8 +334,8 @@ impl<F> ClassifyError for PhaseFailure<F> {
 }
 
 impl<F> PhaseFailure<F> {
-    /// The failure of a mid-handler commit, which names the failed batch. A
-    /// commit's stage votes `Ready`, so only a flush or a live guard fails
+    /// The failure of a checkpoint, which names the failed batch. A
+    /// checkpoint's stage votes `Ready`, so only a flush or a live guard fails
     /// it.
     pub(crate) fn applied(&self) -> ApplyError {
         let category = self.classify_error();

@@ -44,16 +44,6 @@ static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// The run alerts of one partition assignment. Each fires at its higher
-/// level once, and a repeat logs lower.
-#[derive(Debug, Default)]
-pub(crate) struct Alerts {
-    /// The alert of a run that a terminal error abandons, in a stack with no
-    /// retry layer. A retry layer owns the alert of the partition's message
-    /// aborts, per [`RunHandler::abort_alert`].
-    aborts: RetryAlert,
-}
-
 /// What the dispatch of a run does after one run attempt.
 enum Next<P> {
     /// The rest of the run after a cut.
@@ -63,13 +53,14 @@ enum Next<P> {
 }
 
 /// Processes a run of one key, and then the messages that its cuts and
-/// splits leave. `alerts` belong to the partition assignment.
+/// splits leave. `alert` belongs to the partition assignment, per
+/// [`log_abandoned`].
 pub(crate) async fn process_run<T, S, M, P>(
     mut run: Run<UncommittedMessage<P>>,
     handler: &T,
     services: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
-    alerts: &Alerts,
+    alert: &RetryAlert,
 ) where
     T: RunHandler<Payload = P> + EventHandler<Payload = P>,
     S: TriggerStore,
@@ -78,7 +69,7 @@ pub(crate) async fn process_run<T, S, M, P>(
 {
     let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
     let replays = loop {
-        match run_once(run, handler, services, identity, alerts).await {
+        match run_once(run, handler, services, identity, alert).await {
             None => return,
             Some(_) if draining() => return,
             Some(Next::Rest(Rest::Run(rest))) => run = rest,
@@ -124,7 +115,7 @@ async fn run_once<T, S, M, P>(
     handler: &T,
     services: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
-    alerts: &Alerts,
+    alert: &RetryAlert,
 ) -> Option<Next<P>>
 where
     T: RunHandler<Payload = P> + EventHandler<Payload = P>,
@@ -170,7 +161,7 @@ where
             async {
                 let ran = RunHandler::on_run(handler, context.clone(), calls).await;
                 if !context.is_shutdown() {
-                    alerts.abandoned(handler.abort_alert(), &ran);
+                    log_abandoned(alert, handler.abort_alert(), &ran);
                 }
                 // Clear a stale cancel flag before the sources resolve, as
                 // settle does.
@@ -244,36 +235,36 @@ fn repeats(ids: &RunIds) -> bool {
         .any(|(index, id)| ids.iter().skip(index + 1).any(|other| other == id))
 }
 
-impl Alerts {
-    /// Logs the terminal error that abandoned a run. The first message abort
-    /// of the partition assignment logs at error, and a later one at warn. A
-    /// retry layer's `aborts` alert, if any, counts the aborts.
-    fn abandoned<P, O, E: ClassifyError + Error>(
-        &self,
-        aborts: Option<&RetryAlert>,
-        ran: &Ran<P, O, E>,
-    ) {
-        let Ran::Abandoned(sources, results) = ran else {
-            return;
-        };
-        let Some((message, Err(error))) = sources
-            .iter()
-            .zip(results)
-            .find(|(_, result)| abandons(result))
-        else {
-            return;
-        };
-        log_at!(
-            aborts.unwrap_or(&self.aborts).once(),
-            topic = %message.topic(),
-            partition = message.partition(),
-            key = %message.key(),
-            offset = message.offset(),
-            "Prosody cannot process this message of a run: {error:#}. A retry cannot fix this \
-             error, so Prosody commits no later offsets for this partition. Fix the cause, then \
-             restart the consumer."
-        );
-    }
+/// Logs the terminal error that abandoned a run. The first message abort of
+/// the partition assignment logs at error, and a later one at warn. A retry
+/// layer's `aborts` alert, if any, counts the aborts, per
+/// [`RunHandler::abort_alert`]. In a stack with no retry layer, `fallback`
+/// counts them.
+fn log_abandoned<P, O, E: ClassifyError + Error>(
+    fallback: &RetryAlert,
+    aborts: Option<&RetryAlert>,
+    ran: &Ran<P, O, E>,
+) {
+    let Ran::Abandoned(sources, results) = ran else {
+        return;
+    };
+    let Some((message, Err(error))) = sources
+        .iter()
+        .zip(results)
+        .find(|(_, result)| abandons(result))
+    else {
+        return;
+    };
+    log_at!(
+        aborts.unwrap_or(fallback).once(),
+        topic = %message.topic(),
+        partition = message.partition(),
+        key = %message.key(),
+        offset = message.offset(),
+        "Prosody cannot process this message of a run: {error:#}. A retry cannot fix this error, \
+         so Prosody commits no later offsets for this partition. Fix the cause, then restart the \
+         consumer."
+    );
 }
 
 /// Logs why the run of `head` split, at debug.

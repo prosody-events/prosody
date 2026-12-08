@@ -6,12 +6,13 @@ use futures::Stream;
 
 use super::dispatch::{Services, process_event};
 use super::keyed::{KeyManager, Runs, Singles, Unit};
-use super::run::{Alerts, process_run};
+use super::run::process_run;
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::RunHandler;
+use crate::error::RetryAlert;
 use crate::heartbeat::Heartbeat;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
@@ -111,14 +112,14 @@ where
                 .process(handler, services, identity, timer_spans, events, heartbeat)
                 .await;
         };
-        let alerts = Alerts::default();
-        let alerts = &alerts;
+        let alert = RetryAlert::default();
+        let alert = &alert;
         let process = |unit| async move {
             match unit {
                 Unit::One(event) => {
                     process_event(event, handler, services, identity, timer_spans).await;
                 }
-                Unit::Run(run) => process_run(run, handler, services, identity, alerts).await,
+                Unit::Run(run) => process_run(run, handler, services, identity, alert).await,
             }
         };
         KeyManager::new(runs, process)

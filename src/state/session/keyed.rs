@@ -1,6 +1,6 @@
 //! The per-event keyed-state session and its operations.
 
-use super::checkpoint::{Checkpointed, checkpoint, run_to_end};
+use super::checkpoint::{checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{AttemptEpoch, SessionInner, SessionParts};
 use crate::batch::HoldGate;
@@ -386,18 +386,19 @@ where
     /// Returns [`StoreOutcome::Applied`] when the collection had buffered
     /// changes, or [`StoreOutcome::NoOp`].
     ///
-    /// The steps run on their own task under one mutate permit, so the
-    /// caller holds no permit. The attempt's batch work flushes first, so a
-    /// commit never makes keyed state durable ahead of the work that the
+    /// The steps run on their own task, which takes the session gate. So the
+    /// caller must not hold a permit. The attempt's batch work flushes first,
+    /// so a commit never makes keyed state durable ahead of the work that the
     /// handler batched. No type ties the flush to the stage, so keep both in
     /// this one task.
     ///
     /// # Errors
     ///
-    /// An admission refusal. `Terminated` or [`StateAccessError::Apply`] when
-    /// the batch work did not flush, and then it writes nothing. The store's
-    /// rejection of the stage, after a restore; the buffer stays whole.
-    /// `Terminated` when shutdown stops the stage or the promote.
+    /// Returns the admission error. Returns `Terminated` or
+    /// [`StateAccessError::Apply`] when the batch work did not flush, and then
+    /// it writes nothing. Returns the store's rejection of the stage after a
+    /// restore, and the buffer stays whole. Returns `Terminated` when shutdown
+    /// or the end of the event stops a step.
     pub(in crate::state) async fn commit(
         &self,
         state_type: StateType,
@@ -411,17 +412,13 @@ where
         run_to_end(async move {
             let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
-            inner.hold.holds(session.pinned).commit(&permit).await?;
-            let dirty = inner.overlay.dirty().collection_dirty(&id);
-            let names = TouchedCollectionNames::from_iter(
-                dirty.then(|| (id.state_type(), id.name().clone())),
-            );
-            Ok(
-                match checkpoint(inner, names, None, RunList::default()).await? {
-                    Checkpointed::Empty => StoreOutcome::NoOp,
-                    Checkpointed::Direct | Checkpointed::Promoted(_) => StoreOutcome::Applied,
-                },
-            )
+            inner.hold.holds(session.pinned).flush(&permit).await?;
+            if !inner.overlay.dirty().collection_dirty(&id) {
+                return Ok(StoreOutcome::NoOp);
+            }
+            let names = TouchedCollectionNames::from_iter([(id.state_type(), id.name().clone())]);
+            checkpoint(inner, &permit, names, None, RunList::default()).await?;
+            Ok(StoreOutcome::Applied)
         })
         .await
     }

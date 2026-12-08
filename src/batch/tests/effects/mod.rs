@@ -1,4 +1,4 @@
-//! Mid-handler commits and the end of the attempt flush the held work
+//! Checkpoints and the end of the attempt flush the held work
 //! through the hold gate: sends against a model producer, timer calls
 //! against the mock timer store, and a probe object.
 
@@ -56,7 +56,7 @@ struct Harness<'a> {
     clean: bool,
 }
 
-/// Mid-handler commits and the end of the attempt flush each held record and
+/// Checkpoints and the end of the attempt flush each held record and
 /// timer call once, in order, and the first failed commit fails the attempt.
 ///
 /// The attempts run the script on one session until one attempt succeeds. A
@@ -362,7 +362,7 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs a mid-handler commit. When it returns `Ok`, each tag expected
+    /// Runs a checkpoint. When it returns `Ok`, each tag expected
     /// before it must be confirmed, the store must hold the timers of a call
     /// since its start, and a used probe object must have flushed again.
     async fn commit(&self, context: &Held) -> Result<Result<(), StateAccessError>> {

@@ -1,19 +1,19 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Checkpointed, checkpoint};
+use super::checkpoint::checkpoint;
 use super::sealed::{
     Checkpoint, Completed, MarkerIdentity, MessageMarker, OpPermit, Promoted, Rejection,
     StageResult, StageVote, StateLifecycle, restore,
 };
-use super::stage::{committed_touched, stage_event};
+use super::stage::{new_evidence, stage_event};
 use crate::batch::Holds;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
-use crate::state::marker::{EventEvidence, RunList, StageId};
+use crate::state::marker::RunList;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::{EventRef, StateBackend};
 use std::sync::Arc;
@@ -67,13 +67,7 @@ where
         if names.is_empty() {
             return store(self, StageResult::Clean(Promoted(())));
         }
-        let evidence = EventEvidence {
-            stage: StageId::new(),
-            touched: committed_touched(&inner.registry, names.clone()),
-            evidence_ttl: inner.dedup_ttl,
-            dedup: self.message_marker().map(MessageMarker::into_uuid),
-            run,
-        };
+        let evidence = new_evidence(inner, &names, self.message_marker(), run);
         let step = Step {
             action: "stage the changes of the event",
             key: None,
@@ -113,19 +107,24 @@ where
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = self.mutate_permit().await?;
-        self.holds().commit(&permit).await?;
+        // The flush below fails `Terminated` once the call returned, so this
+        // list is the list of the running call.
+        let completed = self.inner.hold.run().completed();
+        self.holds().flush(&permit).await?;
         let inner = &*self.inner;
-        let completed = inner.hold.run().completed();
         let head = completed.as_ref().and(self.message_marker());
         let names = inner
             .overlay
             .dirty()
             .touched_collections(&inner.state_key.key);
         let run = completed.clone().unwrap_or_default();
-        let completed = match (completed, checkpoint(inner, names, head, run).await?) {
+        let completed = match (
+            completed,
+            checkpoint(inner, &permit, names, head, run).await?,
+        ) {
             (None, _) => Completed::Nothing,
-            (Some(later), Checkpointed::Promoted(promoted)) => Completed::Promoted(promoted, later),
-            (Some(later), Checkpointed::Empty | Checkpointed::Direct) => Completed::Clean(later),
+            (Some(later), Some(promoted)) => Completed::Promoted(promoted, later),
+            (Some(later), None) => Completed::Clean(later),
         };
         Ok(Checkpoint {
             _permit: permit,
@@ -159,7 +158,7 @@ where
     }
 
     fn terminate(&self) {
-        self.inner.terminated.store(true, Ordering::Relaxed);
+        self.inner.terminated.store(true, Ordering::Release);
     }
 
     async fn reset(&self, proof: RepinProof) {

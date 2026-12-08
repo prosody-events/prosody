@@ -2,7 +2,7 @@
 //!
 //! The property uses one shared dirty store across successive event scopes.
 //! It checks reads, collection drains, the seal, reset, and admission.
-//! Mid-handler commits form an irreversible committed base. A successful
+//! Checkpoints form an irreversible committed base. A successful
 //! seal drains the overlay and stores one frozen stage.
 //!
 //! Focused tests cover collection isolation, terminated handles, stage retry,
@@ -210,7 +210,7 @@ fn message(n: u128) -> (EventRef, Uuid) {
     (probe(n), Uuid::from_u128(n))
 }
 
-/// A mid-handler `commit()` drains only its own collection: the
+/// A checkpoint (`commit()`) drains only its own collection: the
 /// `commit()`-landed write is durable while the sibling's stays buffered
 /// and unwritten — the drain is collection-scoped, never key-scoped. An example
 /// because the lifecycle property drives a single collection, so it cannot

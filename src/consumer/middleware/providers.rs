@@ -48,7 +48,7 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 /// handler. It holds the subscription's batch tables and the outbox of the
 /// handler's sends. It ends each attempt in the phases that [`crate::batch`]
 /// describes. The handler's context holds its sends and application timer
-/// calls until a mid-handler commit or the end of the attempt.
+/// calls until a checkpoint (`commit()`) or the end of the attempt.
 ///
 /// The leaf's settlement classification is final on both sides, because the
 /// leaf result is the event's own outcome. Each framework wrapper then

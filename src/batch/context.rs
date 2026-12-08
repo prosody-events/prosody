@@ -14,7 +14,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The context of a handler call. It holds the call's sends and application
-/// timer calls until a mid-handler commit or the end of the attempt, and it
+/// timer calls until a checkpoint or the end of the attempt, and it
 /// gives every other call to its inner context.
 ///
 /// An application timer call holds while the attempt's handler call runs. A

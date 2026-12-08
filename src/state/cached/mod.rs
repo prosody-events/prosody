@@ -227,11 +227,9 @@ async fn publish_written<T>(
 /// A dropped **boundary-owned** settle/admission future abandons the retry
 /// harmlessly: the drop coincides with assignment revocation (the keyspace and
 /// any stale entry die with it) or with an idempotent admission that
-/// re-attempts the repair. The `ReadUncommitted` stage of a seal or a
-/// checkpoint, via [`Cached::write_resolved`], is not covered by that
-/// argument, because nothing re-runs a marker-free direct write. It is made
-/// drop-safe instead by `write_resolved`'s pre-call delete of the written
-/// cells, so a drop leaves them cold rather than stale.
+/// re-attempts the repair. [`Cached::write_resolved`] deletes the written
+/// cells before the write, so a write that a drop or a failure stops leaves
+/// them cold rather than stale.
 async fn retry_delete<F, Fut>(fjall: &FjallCellCache, op: &str, mut delete: F)
 where
     F: FnMut() -> Fut,

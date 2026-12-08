@@ -16,7 +16,7 @@
 //! outcome, `ReadUncommitted` commits everything at the seal regardless of
 //! the outcome.
 //!
-//! Both op alphabets include the mid-handler `Commit`: the runner
+//! Both op alphabets include the checkpoint `Commit`: the runner
 //! snapshots the scratch model at each `commit()`, and on a non-committing
 //! outcome the committed read-back must equal the last `commit()`-landed
 //! snapshot — `commit()`-landed ops (entries *and* bookkeeping cells, as one

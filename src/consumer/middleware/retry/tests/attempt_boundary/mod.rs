@@ -26,7 +26,7 @@ enum ReadObs {
     Other(String),
 }
 
-/// What a mid-handler `commit()` observed inside an apply hook.
+/// What a checkpoint (`commit()`) observed inside an apply hook.
 #[derive(Debug, Clone, PartialEq)]
 enum CommitObs {
     /// The commit ran, carrying its outcome.

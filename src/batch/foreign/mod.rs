@@ -71,8 +71,8 @@ pub trait Foreign: Any + Send + Sync {
     /// holding work that no such flush covers. A landed flush and an abort
     /// clear the mark. When the last holder drops a marked object, Prosody
     /// calls its abort on a detached task, best-effort. Work that the client
-    /// adds through a kept reference after a mid-handler commit gets that
-    /// abort only when an access follows the commit.
+    /// adds through a kept reference after a checkpoint (`commit()`) gets
+    /// that abort only when an access follows the checkpoint.
     fn abort(&self) -> BoxFuture<'static, Result<(), ForeignError>>;
 }
 

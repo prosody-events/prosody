@@ -2,16 +2,17 @@
 //! call.
 
 use super::SessionInner;
-use super::sealed::{MessageMarker, Promoted};
-use super::stage::{abort_stages, committed_touched, stage_event};
+use super::sealed::{MessageMarker, OpPermit, Promoted, unmark};
+use super::stage::{abort_stages, new_evidence, stage_event};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
-use crate::state::marker::{EventEvidence, RunList, StageId};
+use crate::state::marker::RunList;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use std::panic::resume_unwind;
+use std::sync::atomic::Ordering;
 use tokio::spawn;
 use tracing::Instrument;
 
@@ -24,72 +25,75 @@ const STAGE: Step<'static> = Step {
                    returns the error to the handler.",
 };
 
-/// What a checkpoint wrote.
-pub(super) enum Checkpointed {
-    /// The collections buffered nothing, so the checkpoint wrote nothing.
-    Empty,
-    /// The collections buffered only `ReadUncommitted` changes, which the
-    /// stage wrote as resolved values. No promote ran.
-    Direct,
-    /// A promote wrote the Committed row of a new stage and its cells.
-    Promoted(Promoted),
-}
-
 /// Stages the collections `names` under a new stage id, promotes the stage
-/// at once, and then drains them from both layers of the buffer.
+/// at once, and then drains them from both layers of the buffer. Returns the
+/// promote, or `None` when no promote ran.
 ///
 /// Each checkpoint owns its stage result: it never fills the session's stage
-/// slot, and it promotes its stage before it returns. The Committed row
-/// names `head` and `run`, the messages that the checkpoint completes, and
-/// never the current event: the stage's event is [`StageId::event`]. The
-/// caller holds the session gate across the whole call, so no keyed-state
-/// change comes between the flush, the stage, and the promote. The drain
-/// runs only after the promote, so a failed checkpoint keeps the buffer, and
-/// the end of the attempt stages the same changes again.
+/// slot, and it promotes its stage before it returns. The stage's event is
+/// [`StageId::event`], and `head` and `run` come from
+/// [`RunGate::completed`]. The permit witnesses the session gate, so no
+/// keyed-state change comes between the flush, the stage, and the promote.
+/// The drain runs only after the promote, so a failed checkpoint keeps the
+/// buffer, and the end of the attempt stages the same changes again.
 ///
 /// # Errors
 ///
 /// The store's rejection of the stage, after a restore of the touched
-/// collections. `Terminated` when shutdown stops the stage or the promote.
+/// collections. `Terminated` when shutdown or the end of the event stops a
+/// step.
+///
+/// [`StageId::event`]: crate::state::marker::StageId::event
+/// [`RunGate::completed`]: crate::batch::RunGate::completed
 pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     inner: &SessionInner<B, L>,
+    _permit: &OpPermit<'_>,
     names: TouchedCollectionNames,
     head: Option<MessageMarker>,
     run: RunList,
-) -> Result<Checkpointed, StateAccessError> {
+) -> Result<Option<Promoted>, StateAccessError> {
     if names.is_empty() {
-        return Ok(Checkpointed::Empty);
+        return Ok(None);
     }
-    let stage = StageId::new();
-    let evidence = EventEvidence {
-        stage,
-        touched: committed_touched(&inner.registry, names.clone()),
-        evidence_ttl: inner.dedup_ttl,
-        dedup: head.map(MessageMarker::into_uuid),
-        run,
-    };
+    let evidence = new_evidence(inner, &names, head, run);
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
-    let stage_event = || stage_event(inner, stage.event(), &evidence, &names);
-    let checkpointed = match retry_step(&alert, shutdown, STAGE, stage_event).await {
-        StepOutcome::Done(None) => Checkpointed::Direct,
-        StepOutcome::Done(Some(staged)) => match staged.promote(&alert, shutdown).await {
-            Some(promoted) => Checkpointed::Promoted(promoted),
-            None => return Err(StateAccessError::Terminated),
-        },
+    let outcome = retry_step(&alert, shutdown, STAGE, || {
+        stage_event(inner, evidence.stage.event(), &evidence, &names)
+    })
+    .await;
+    let promoted = match outcome {
+        // The scope of a dropped event discards the buffer without the gate,
+        // so a stage after its terminate can miss changes. Promote and record
+        // nothing, and leave the stage to admission.
+        StepOutcome::Done(staged) if inner.terminated.load(Ordering::Acquire) => {
+            if let Some(staged) = staged {
+                unmark(&staged.checks, &staged.key).await;
+            }
+            return Err(StateAccessError::Terminated);
+        }
+        StepOutcome::Done(None) => None,
+        StepOutcome::Done(Some(staged)) => Some(
+            staged
+                .promote(&alert, shutdown)
+                .await
+                .ok_or(StateAccessError::Terminated)?,
+        ),
         StepOutcome::Skip(error) => {
-            let lower = inner.overlay.lower();
-            let touched = &evidence.touched;
-            abort_stages(
-                lower,
+            let restored = abort_stages(
+                inner.overlay.lower(),
                 &inner.registry,
                 &inner.state_key,
-                touched,
+                &evidence.touched,
                 &alert,
                 &shutdown,
             )
             .await;
-            return Err(error);
+            return Err(if restored {
+                error
+            } else {
+                StateAccessError::Terminated
+            });
         }
         StepOutcome::Abandon => return Err(StateAccessError::Terminated),
     };
@@ -102,7 +106,7 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             name,
         ));
     }
-    Ok(checkpointed)
+    Ok(promoted)
 }
 
 /// Runs the steps of a checkpoint on their own task, and waits for them.

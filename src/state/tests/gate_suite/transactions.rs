@@ -1,6 +1,9 @@
 //! Session gates serialize writes and commits.
 
 use super::*;
+use color_eyre::eyre::ensure;
+use std::pin::pin;
+use tokio::select;
 
 /// KV4 — a get-fill suspended across a `commit()` of the same cell.
 /// The harness FORCES the round-2 schedule — the fill's lower read completes
@@ -87,13 +90,13 @@ pub(super) fn gate_serializes_fill_against_commit() -> Result<()> {
     })
 }
 
-/// KV4 — a `set` racing `commit()`'s snapshot→drain window. The
-/// commit's promote is withheld after it lands; the racing set parks on
-/// the gate, so its cell is buffered strictly after the drain and survives to
-/// the settle — nothing is lost. Red-proven by making
-/// `OwnerEngine::begin_write` hand back a witness over an already-released
-/// permit: the set buffers into the snapshot→drain window and the drain
-/// silently drops it (the pre-existing lost-update this gate closes).
+/// KV4 — a `set` racing a checkpoint's stage→drain window. The checkpoint's
+/// promote is held after it lands; the racing set parks on the gate, so its
+/// cell is buffered strictly after the drain and survives to the settle —
+/// nothing is lost. Red-proven by making `OwnerEngine::begin_write` hand back
+/// a witness over an already-released permit: the set buffers into the
+/// stage→drain window and the drain silently drops it (the pre-existing
+/// lost-update this gate closes).
 #[test]
 pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
     runtime()?.block_on(async {
@@ -158,6 +161,110 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             Some(Value::from(20_i64)),
             "the racing set was never dropped by the drain"
         );
+        Ok(())
+    })
+}
+
+/// The scope of a dropped event terminates the session and discards its
+/// buffer without the gate, while a detached checkpoint stages. The
+/// checkpoint then fails `Terminated` and promotes nothing, so no stage that
+/// the discard tore is committed. Red-proven by deleting the termination
+/// check after the stage in `checkpoint`: the commit returns `Ok` and commits
+/// `B`.
+#[test]
+pub(super) fn checkpoint_after_scope_discard_promotes_nothing() -> Result<()> {
+    runtime()?.block_on(async {
+        let fx = GateFixture::new("gate_checkpoint_discard")?;
+        seed_committed_v(&fx, &Value::from("A")).await?;
+        let session = fx.session(1);
+        let handle = value_state::<JsonCodec>("v")
+            .bind(&session)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        handle
+            .set(Value::from("B"))
+            .await
+            .map_err(|e| eyre!("set: {e}"))?;
+
+        // Park the stage at its read of the committed base.
+        fx.holds.read().arm(1);
+        let commit_task = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.commit().await }
+        });
+        timeout(HANG_GUARD, fx.holds.read().entered())
+            .await
+            .map_err(|_| eyre!("the stage never reached its hold"))?;
+
+        // The `Drop` of the event's scope.
+        session.terminate();
+        session.discard_dirty();
+        fx.holds.read().release();
+        let committed = timeout(HANG_GUARD, commit_task)
+            .await
+            .map_err(|_| eyre!("commit hung"))??;
+        ensure!(
+            committed.as_ref().is_err_and(is_terminated),
+            "the checkpoint gave {committed:?} after the discard"
+        );
+
+        let marker = fx.cells.marker_state(&fx.id("v")?).await;
+        ensure!(marker.committed.is_none(), "the checkpoint promoted");
+        let verify = fx.session(2);
+        let fresh = value_state::<JsonCodec>("v")
+            .bind(&verify)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        let value = fresh.get().await.map_err(|e| eyre!("get: {e}"))?;
+        ensure!(value == Some(Value::from("A")), "committed {value:?}");
+        Ok(())
+    })
+}
+
+/// A dropped checkpoint cancels only its wait: its steps run to their end.
+/// A second commit takes the gate only after them, and finds the buffer
+/// drained. Red-proven by awaiting the steps in place of a spawn in
+/// `run_to_end`: the drop stops the steps, and the second commit gives
+/// `Applied`.
+#[test]
+pub(super) fn dropped_checkpoint_runs_to_its_end() -> Result<()> {
+    runtime()?.block_on(async {
+        let fx = GateFixture::new("gate_dropped_checkpoint")?;
+        let session = fx.session(1);
+        let handle = value_state::<JsonCodec>("v")
+            .bind(&session)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        handle
+            .set(Value::from("B"))
+            .await
+            .map_err(|e| eyre!("set: {e}"))?;
+
+        // Poll the commit until its promote parks, then drop it.
+        fx.holds.commit_provisional().arm(1);
+        let parked = async {
+            let mut commit = pin!(handle.commit());
+            select! {
+                committed = &mut commit => bail!("the commit ended first: {committed:?}"),
+                () = fx.holds.commit_provisional().entered() => Ok(()),
+            }
+        };
+        timeout(HANG_GUARD, parked)
+            .await
+            .map_err(|_| eyre!("the commit never reached its hold"))??;
+        fx.holds.commit_provisional().release();
+
+        let second = timeout(HANG_GUARD, handle.commit())
+            .await
+            .map_err(|_| eyre!("the second commit hung"))?
+            .map_err(|e| eyre!("commit: {e}"))?;
+        ensure!(
+            second == StoreOutcome::NoOp,
+            "the second commit gave {second:?}"
+        );
+        let verify = fx.session(2);
+        let fresh = value_state::<JsonCodec>("v")
+            .bind(&verify)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        let value = fresh.get().await.map_err(|e| eyre!("get: {e}"))?;
+        ensure!(value == Some(Value::from("B")), "committed {value:?}");
         Ok(())
     })
 }

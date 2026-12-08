@@ -156,14 +156,14 @@ fn paused(work: impl Future<Output = color_eyre::Result<()>>) -> TestResult {
     )
 }
 
-/// The flush step of a mid-handler commit, under the session gate.
+/// The flush step of a checkpoint, under the session gate.
 async fn commit<C>(context: &C) -> Result<(), StateAccessError>
 where
     C: EventContext<State = UnavailableState<Value>>,
 {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let permit = session.gate().read().await;
-    session.holds().commit(&permit).await
+    session.holds().flush(&permit).await
 }
 
 /// A context whose seals vote `vote`.

@@ -21,7 +21,7 @@
 //! A whole checkpoint in a run also records the dedup ids of the messages
 //! that it completed, through [`checkpoint`].
 
-use tracing::error;
+use tracing::{error, instrument};
 
 use super::FallibleHandler;
 use crate::consumer::Uncommitted;
@@ -33,7 +33,7 @@ use crate::state::descriptor::Registered;
 use crate::state::marker::RunList;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{
-    Checkpoint, Completed, MarkerIdentity, MessageMarker, StateLifecycle, restore,
+    Completed, MarkerIdentity, MessageMarker, StateLifecycle, restore,
 };
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote, run_to_end};
 
@@ -148,34 +148,29 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
 }
 
 /// Checkpoints the whole attempt of `context`, then records the dedup ids of
-/// the earlier messages of a run that it completed. The records land at once
-/// after a promote, because its Committed row names them, and in offset
-/// order otherwise. Their offsets and hooks wait for the end of the run. The
-/// steps run to their end even when the caller drops the wait, and they hold
-/// the session gate until the last record lands.
+/// the earlier messages of a run that it completed, in the order that
+/// [`Completed`] gives.
 ///
 /// # Errors
 ///
 /// The error of the checkpoint, or `Terminated` when shutdown stops a
 /// record.
+#[instrument(name = "context.commit", skip_all, err(level = "warn"))]
 pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let context = context.clone();
     run_to_end(async move {
-        // The checkpoint holds the session gate until the records end.
-        let checkpoint: Checkpoint<'_> = session.checkpoint().await?;
+        let checkpoint = session.checkpoint().await?;
         let (later, order) = match &checkpoint.completed {
             Completed::Nothing => return Ok(()),
             Completed::Clean(later) => (later, Order::Offset),
             Completed::Promoted(_, later) => (later, Order::Concurrent),
         };
         let shutdown = || context.is_shutdown();
-        let alert = RetryAlert::default();
-        if record_all(&session, later, order, &alert, shutdown).await {
-            Ok(())
-        } else {
-            Err(StateAccessError::Terminated)
-        }
+        record_all(&session, later, order, &RetryAlert::default(), shutdown)
+            .await
+            .then_some(())
+            .ok_or(StateAccessError::Terminated)
     })
     .await
 }
@@ -354,7 +349,7 @@ where
 ///
 /// The closed gate protects the dirty overlay discard. Admission resolves
 /// durable residue before the next dispatch. Hook reads project committed
-/// values, including any successful mid-handler `commit()`.
+/// values, including any successful checkpoint.
 pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
 where
     T: FallibleHandler,

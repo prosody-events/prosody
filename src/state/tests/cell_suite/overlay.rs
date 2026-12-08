@@ -129,16 +129,17 @@ where
     );
     let collection_ref = CollectionRef::new(id.clone(), None);
     let overlay = Overlay::new(Arc::new(DirtyStore::new()), lower);
+    let base = overlay.dirty().base();
     let mut model = CellModel::default();
 
     for op in trace.ops {
         match op {
             OverlayOp::BufferSet(s, c, b) => {
-                overlay.dirty().base().set(&id, &cell_in(s, c), &bytes(b));
+                base.set_owned(&id, &cell_in(s, c), bytes(b));
                 model.dirty.insert((s, c), Some(bytes(b)));
             }
             OverlayOp::BufferClear(s, c) => {
-                overlay.dirty().base().clear(&id, &cell_in(s, c));
+                base.clear(&id, &cell_in(s, c));
                 model.dirty.insert((s, c), None);
             }
             OverlayOp::CommitSet(s, c, b) => {
@@ -158,10 +159,7 @@ where
                 model.committed.insert((s, c), None);
             }
             OverlayOp::ClearSection(s) => {
-                overlay
-                    .dirty()
-                    .base()
-                    .clear_section(&id, SECTIONS[s as usize % SECTIONS.len()]);
+                base.clear_section(&id, SECTIONS[s as usize % SECTIONS.len()]);
                 // The marker wipes ITS section's buffered cells and hides
                 // that section's committed leg; siblings stay untouched;
                 // later `BufferSet`s repopulate as survivors.
@@ -271,8 +269,9 @@ pub(crate) async fn run_overlay_precedence_pin<S: CellStore>(
         .await?;
     counting.reset();
     // An unsettled dirty section-clear, then a dirty `Set` repopulating coord 5.
-    overlay.dirty().base().clear_section(&id, SECTIONS[0]);
-    overlay.dirty().base().set(&id, &cell_in(0, 5), &bytes(7));
+    let base = overlay.dirty().base();
+    base.clear_section(&id, SECTIONS[0]);
+    base.set_owned(&id, &cell_in(0, 5), bytes(7));
     let batch = batch_of([5, 5])?;
     let got = overlay
         .get_many::<Values>(&id, SECTIONS[0], &batch.as_ref())

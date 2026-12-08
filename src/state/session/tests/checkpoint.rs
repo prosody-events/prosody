@@ -20,18 +20,30 @@ use quickcheck::QuickCheck;
 /// Each written collection in the scope then holds its last write, and its
 /// Committed row names no dedup id, no run, and not the session's event. The
 /// event is a timer with `timer`. With `reject`, the store rejects the stage
-/// of `a`. A checkpoint that writes `a` then fails, commits nothing, and keeps
+/// of `a`, or of `b` when `reject` holds `true`. A checkpoint that writes the
+/// rejected collection in its scope then fails, commits nothing, and keeps
 /// the buffer.
 #[test]
 fn prop_checkpoint_marker_names_no_source() {
-    fn property(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u8)>) -> Result<()> {
+    fn property(
+        timer: bool,
+        whole: bool,
+        reject: Option<bool>,
+        writes: Vec<(bool, u8)>,
+    ) -> Result<()> {
         let writes = writes.into_iter().take(8).collect();
         TEST_RUNTIME.block_on(checkpoint(timer, whole, reject, writes))
     }
-    QuickCheck::new().quickcheck(property as fn(bool, bool, bool, Vec<(bool, u8)>) -> Result<()>);
+    QuickCheck::new()
+        .quickcheck(property as fn(bool, bool, Option<bool>, Vec<(bool, u8)>) -> Result<()>);
 }
 
-async fn checkpoint(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u8)>) -> Result<()> {
+async fn checkpoint(
+    timer: bool,
+    whole: bool,
+    reject: Option<bool>,
+    writes: Vec<(bool, u8)>,
+) -> Result<()> {
     let fx = Fixture::with_collections(&["a", "b"])?;
     let names = [StateName::try_new("a")?, StateName::try_new("b")?];
     let event = if timer {
@@ -49,9 +61,10 @@ async fn checkpoint(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u
     };
     let written = [last(false), last(true)];
     let in_scope = [true, whole];
-    if reject {
+    let poisoned = reject.map(usize::from);
+    if let Some(index) = poisoned {
         fx.set_poison(Some(Poison::WriteProvisional(
-            names[0].clone(),
+            names[index].clone(),
             ErrorCategory::Permanent,
         )));
     }
@@ -78,16 +91,18 @@ async fn checkpoint(timer: bool, whole: bool, reject: bool, writes: Vec<(bool, u
         }
         outcome.map(drop)
     };
-    let rejected = reject && written[0].is_some();
+    let rejected = poisoned.is_some_and(|index| in_scope[index] && written[index].is_some());
     ensure!(
         result.is_err() == rejected,
         "the checkpoint gave {result:?}, rejected {rejected}"
     );
     if rejected {
-        let kept = session
-            .peek(StateType::Application, &names[0], &value_cell())
-            .await?;
-        ensure!(kept == written[0], "a rejected checkpoint lost the buffer");
+        for (name, kept) in names.iter().zip(&written) {
+            let peeked = session
+                .peek(StateType::Application, name, &value_cell())
+                .await?;
+            ensure!(peeked == *kept, "a rejected checkpoint lost the buffer");
+        }
     }
     drop(scope);
 

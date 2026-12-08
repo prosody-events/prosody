@@ -302,7 +302,7 @@ impl<'a> Holds<'a> {
     /// and holds no work, it waits only for the serve that is due. When no
     /// attempt armed the gate, it returns at once.
     ///
-    /// The permit proves that the cut runs under an exclusive session-gate
+    /// The permit proves that the flush runs under an exclusive session-gate
     /// hold. Any permit serves, because write admission belongs to the write.
     ///
     /// # Errors
@@ -311,7 +311,7 @@ impl<'a> Holds<'a> {
     /// call returns before the checkpoint sees the serve of its ticket.
     /// [`StateAccessError::Apply`] when that serve or an earlier one failed
     /// or found a live guard.
-    pub(crate) async fn commit(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
+    pub(crate) async fn flush(&self, _permit: &OpPermit<'_>) -> Result<(), StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
         loop {

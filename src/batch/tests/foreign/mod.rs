@@ -325,8 +325,8 @@ async fn foreign_accesses_outside_the_attempt_fail() -> Result<()> {
     Ok(())
 }
 
-/// A mid-handler commit flushes each object. When the attempt's future then
-/// drops, an object that the handler accessed again after the commit aborts.
+/// A checkpoint flushes each object. When the attempt's future then drops,
+/// an object that the handler accessed again after the checkpoint aborts.
 /// An object that the handler did not access again does not abort.
 #[tokio::test]
 async fn an_access_after_a_commit_owes_the_abort() -> Result<()> {

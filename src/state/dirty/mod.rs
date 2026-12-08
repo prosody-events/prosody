@@ -11,8 +11,8 @@
 //!
 //! [`DirtyStore`] has a base [`Layer`] and a call layer over it. A single
 //! event writes only the base. In a run, the first call writes the base, and
-//! each later call writes the call layer, which the end of the call folds into
-//! the base. So a `rollback()` in a run discards only the current call's
+//! each later call writes the call layer, which folds into the base before the
+//! next call. So a `rollback()` in a run discards only the current call's
 //! changes. Reads, stages, and checkpoints read the call layer over the base.
 //!
 //! # One shared structure, per-key sub-ranges
@@ -127,14 +127,7 @@ pub struct Layer {
 }
 
 impl Layer {
-    /// Buffers a set of one cell's bytes (last-writer-wins), taking the one
-    /// owned copy a staged cell requires.
-    pub fn set(&self, collection: &CollectionId, cell: &CellKey, bytes: &[u8]) {
-        self.set_owned(collection, cell, Bytes::copy_from_slice(bytes));
-    }
-
-    /// [`Self::set`] over an already-owned payload: a caller that encoded into
-    /// its own `Bytes` moves it in rather than paying a second copy.
+    /// Buffers a set of one cell's owned bytes (last-writer-wins).
     pub fn set_owned(&self, collection: &CollectionId, cell: &CellKey, bytes: Bytes) {
         self.entries
             .upsert_sync(dirty_key(collection, cell), DirtyVal::Set(bytes));
@@ -167,7 +160,7 @@ impl Layer {
     ///
     /// [`Overlay`]: crate::state::overlay::Overlay
     #[must_use]
-    pub fn section_cleared(&self, collection: &CollectionId, section: Section) -> bool {
+    fn section_cleared(&self, collection: &CollectionId, section: Section) -> bool {
         self.markers
             .peek_with(&marker_key(collection, section), |_, ()| ())
             .is_some()
@@ -176,15 +169,14 @@ impl Layer {
     /// The cell's buffered outcome, if any — the [`Overlay`] point lookup.
     ///
     /// Uses the lock-free [`scc::TreeIndex::peek_with`], not `read_sync`: a
-    /// [`DirtyVal`] is replaced wholesale by [`Self::set`]/[`Self::clear`]
+    /// [`DirtyVal`] is replaced wholesale by [`Self::set_owned`]/[`Self::clear`]
     /// (never interior-mutated), so the lock-free snapshot read is exactly
     /// right — and it avoids `read_sync`'s lock-retry loop, which spins
-    /// forever on a key that was just drained by [`Self::remove_collection`]
-    /// in the same (single-threaded) event (the `commit()` → re-read path).
+    /// forever on a key that a drain just removed.
     ///
     /// [`Overlay`]: crate::state::overlay::Overlay
     #[must_use]
-    pub fn lookup(&self, collection: &CollectionId, cell: CellRef<'_>) -> Option<DirtyVal> {
+    fn lookup(&self, collection: &CollectionId, cell: CellRef<'_>) -> Option<DirtyVal> {
         self.entries
             .peek_with(&DirtyRef(collection, cell), |_, value| value.clone())
     }
@@ -194,7 +186,7 @@ impl Layer {
     /// its merge. [`crate::state::overlay::Overlay::scan`] uses this
     /// snapshot for either projection.
     #[must_use]
-    pub fn section_snapshot(&self, collection: &CollectionId, section: Section) -> CellSnapshot {
+    fn section_snapshot(&self, collection: &CollectionId, section: Section) -> CellSnapshot {
         let guard = Guard::new();
         self.entries
             .range(SectionScope::range(collection, section), &guard)
@@ -207,7 +199,7 @@ impl Layer {
     /// [`Self::cleared_sections`] is its clear half. Same owned-snapshot
     /// rationale as [`Self::section_snapshot`].
     #[must_use]
-    pub fn collection_snapshot(&self, collection: &CollectionId) -> CellSnapshot {
+    fn collection_snapshot(&self, collection: &CollectionId) -> CellSnapshot {
         let guard = Guard::new();
         self.entries
             .range(CollectionScope::range(collection), &guard)
@@ -218,7 +210,7 @@ impl Layer {
     /// One collection's sections under a standing dirty clear marker: the
     /// clear half of a stage, beside [`Self::collection_snapshot`].
     #[must_use]
-    pub fn cleared_sections(&self, collection: &CollectionId) -> ClearedSections {
+    fn cleared_sections(&self, collection: &CollectionId) -> ClearedSections {
         let guard = Guard::new();
         self.markers
             .range(MarkerCollectionScope::range(collection), &guard)
@@ -226,11 +218,10 @@ impl Layer {
             .collect()
     }
 
-    /// Discards one collection's buffered outcomes and dirty clear markers:
-    /// the drain after a checkpoint promotes, and the discard of
-    /// `rollback()`. Race-free because both callers hold the session
-    /// operation gate (`SessionGate` in [`crate::state::session`]) for their
-    /// whole body, so no other session op can interleave with the drain.
+    /// Discards one collection's buffered outcomes and dirty clear markers.
+    /// Race-free because every caller holds the session operation gate
+    /// (`SessionGate` in [`crate::state::session`]) for its whole body, so no
+    /// other session op can interleave with the drain.
     pub fn remove_collection(&self, collection: &CollectionId) {
         remove_span(&self.entries, CollectionScope::range(collection));
         remove_span(&self.markers, MarkerCollectionScope::range(collection));
@@ -281,7 +272,7 @@ impl Layer {
     /// `key` — the clear-at-settle / reset move. Race-free:
     /// single-writer-per-key makes this key's sub-range exclusively owned
     /// during its event.
-    pub fn clear_event(&self, key: &Key) {
+    fn clear_event(&self, key: &Key) {
         remove_span(&self.entries, KeyScope::range(key.clone()));
         remove_span(&self.markers, MarkerKeyScope::range(key.clone()));
     }

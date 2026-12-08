@@ -111,8 +111,8 @@ pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<
     for (index, attempt, read) in leaf.reads.lock().iter() {
         let read: BTreeSet<usize> = read.iter().copied().collect();
         let settled = &model.settled[*index];
-        // A checkpoint in a run commits the writes of earlier and later
-        // calls of that run, so a replay can read them.
+        // A checkpoint at message k commits the writes of calls 1 to k, so a
+        // replay of an earlier message can read the writes of later ones.
         let first = *attempt == 1 && read == *settled;
         let key = usize::from(script.messages[*index].0);
         let later = *attempt > 1 && read.is_superset(settled) && read.is_subset(&model.lists[key]);

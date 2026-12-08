@@ -49,8 +49,7 @@ where
     if !holds.is_open() {
         holds.arm(tables).await;
     }
-    let call = pin!(call(holding));
-    let (result, failed) = serve(holds.gate(), tables, &context, outbox, call).await;
+    let (result, failed) = serve(holds.gate(), tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
     if let Some(failure) = failed {
         return Err(AttemptError::Phase { output, failure });

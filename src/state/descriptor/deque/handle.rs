@@ -430,11 +430,10 @@ where
         Ok(self.cells.commit().await?)
     }
 
-    /// Discards this deque's buffered uncommitted ops — entries and the window
-    /// bounds together — reverting reads to the last [`commit`](Self::commit),
-    /// or the pre-event committed state if none. Infallible; the mid-handler
-    /// durability section of the [`collection`](crate::state::collection)
-    /// module states the contract.
+    /// Discards this deque's buffered ops of the current call, entries and the
+    /// window bounds together. Infallible; the mid-handler durability section
+    /// of the [`collection`](crate::state::collection) module states the
+    /// contract.
     #[instrument(name = "deque.rollback", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn rollback(&self) -> StoreOutcome
     where

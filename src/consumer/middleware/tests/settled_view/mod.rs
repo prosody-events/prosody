@@ -2,7 +2,7 @@
 //! successfully, the boundary discards this event's uncommitted overlay under
 //! the held closed gate before the apply hook fires. A hook read, and a leaked
 //! hook-window read, then observe settled committed state with no
-//! aborted-attempt residue, while an explicit mid-handler `commit()` floor
+//! aborted-attempt residue, while an explicit checkpoint (`commit()`) floor
 //! survives. Also pins the apply-hook contract (a hook mutation errors
 //! `SessionClosed`, `rollback()` is an effectless `NoOp`), teardown fencing
 //! (post-`terminate` operations return `Terminated`), and hook-window reads.
@@ -378,8 +378,8 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison PENDING's stage so the seal gives a rejected stage; FLOOR's
-    // mid-handler `commit()` uses `write_resolved` and is untouched.
+    // Poison PENDING's stage so the seal gives a rejected stage. FLOOR's
+    // checkpoint stages under its own name, so the poison misses it.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
         StateName::try_new(PENDING)?,

@@ -14,7 +14,7 @@ pub(crate) enum MapStreamStep {
     Remove(i64),
     /// `clear()`.
     Clear,
-    /// Mid-handler `commit()`.
+    /// A checkpoint (`commit()`).
     Commit,
     /// Mid-handler `rollback()`.
     Rollback,
@@ -82,7 +82,7 @@ pub(crate) enum DequeStreamStep {
     PopFront,
     /// `clear()`.
     Clear,
-    /// Mid-handler `commit()`.
+    /// A checkpoint (`commit()`).
     Commit,
     /// Mid-handler `rollback()`.
     Rollback,

@@ -38,7 +38,7 @@ enum ValueOp {
     /// section, so the stage carries a durable marker with clears — a lone
     /// `ClearSection` produces a clears-only stage with an empty write set.
     ClearSection,
-    /// The mid-handler write-through: everything buffered so far becomes
+    /// The checkpoint: everything buffered so far becomes
     /// durable immediately and survives every non-commit outcome.
     Commit,
     /// The mid-handler discard: everything buffered since the last `Commit`
@@ -131,7 +131,7 @@ impl Arbitrary for Trace {
     }
 }
 
-/// The scratch as of the last mid-handler `commit()` this event — durable
+/// The scratch as of the last checkpoint (`commit()`) this event — durable
 /// regardless of the event's outcome.
 #[derive(Clone)]
 enum Floor {
@@ -154,16 +154,16 @@ impl Floor {
 }
 
 /// The per-event projection the property tracks in lockstep with the session:
-/// the running read (`scratch`), the last `commit()` snapshot (`floor`), and
-/// whether anything is buffered since the last drain.
+/// the running read (`scratch`), the last checkpoint snapshot (`floor`), and
+/// whether anything is buffered since the last checkpoint or rollback.
 struct EventModel {
     scratch: Option<Bytes>,
     floor: Floor,
     buffered: bool,
 }
 
-/// The mid-handler drain's `Applied`/`NoOp` contract: `Applied` iff the buffer
-/// held anything since the last drain.
+/// The `Applied`/`NoOp` contract of a checkpoint and a rollback: `Applied`
+/// iff the buffer held anything since the last of either.
 fn expected_outcome(buffered: bool) -> StoreOutcome {
     if buffered {
         StoreOutcome::Applied

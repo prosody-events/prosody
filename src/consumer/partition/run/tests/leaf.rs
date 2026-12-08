@@ -103,7 +103,7 @@ pub(super) struct Leaf {
     /// message index that the call returned. The hooks of one discarded run
     /// share the count.
     pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
-    /// The messages whose mid-handler commit or checkpoint returned `Ok`.
+    /// The messages whose checkpoint returned `Ok`.
     pub(super) committed: Arc<Mutex<Vec<usize>>>,
     signal: Option<Signal>,
     /// The handle of the probe definition when the script has a batch.

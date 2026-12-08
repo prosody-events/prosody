@@ -31,9 +31,8 @@ fn touched(
 }
 
 /// Regression: a `lookup` after a same-collection drain must return `None`
-/// promptly, never hang. `remove_collection` is the mid-handler `commit()`
-/// path (the session drains the collection's buffered cells after writing
-/// them through); a subsequent `get` re-reads the dirty leg via `lookup`. The
+/// promptly, never hang. `remove_collection` is the drain after a checkpoint
+/// promotes; a subsequent `get` re-reads the dirty leg via `lookup`. The
 /// lock-free `peek_with` read makes this terminate — the lock-based
 /// `read_sync` spins forever here under single-threaded execution
 /// (scc 3.7.0).
@@ -45,12 +44,12 @@ fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
         section: Section::new(0),
         coordinate: Coordinate::empty(),
     };
-    store.set(&c, &cell, b"x");
+    store.set_owned(&c, &cell, Bytes::from_static(b"x"));
     assert!(store.lookup(&c, cell.as_ref()).is_some());
     store.remove_collection(&c);
     assert!(store.lookup(&c, cell.as_ref()).is_none());
     // Re-set after the drain must be visible again (no stale tombstone).
-    store.set(&c, &cell, b"y");
+    store.set_owned(&c, &cell, Bytes::from_static(b"y"));
     assert_eq!(
         store.lookup(&c, cell.as_ref()),
         Some(DirtyVal::Set(Bytes::from_static(b"y")))
@@ -76,13 +75,13 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
     let c = fresh_collection("c")?;
 
     // A single meta cell in the lower section, like a deque's head/tail bounds.
-    store.set(
+    store.set_owned(
         &c,
         &CellKey {
             section: Section::new(0),
             coordinate: Coordinate::empty(),
         },
-        b"meta",
+        Bytes::from_static(b"meta"),
     );
 
     // Entry cells in the upper section spanning the i64 sign boundary, inserted
@@ -97,13 +96,13 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
         indices.push(-step - 1);
     }
     for &index in &indices {
-        store.set(
+        store.set_owned(
             &c,
             &CellKey {
                 section: Section::new(1),
                 coordinate: I64KeyCodec::encode(&index),
             },
-            b"e",
+            Bytes::from_static(b"e"),
         );
     }
 
@@ -161,9 +160,10 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
         (0, 3, Some(219)),
     ];
     for &(section, coord, value) in ops {
+        let cell = cell(section, coord);
         match value {
-            Some(byte) => store.set(&c, &cell(section, coord), &[byte]),
-            None => store.clear(&c, &cell(section, coord)),
+            Some(byte) => store.set_owned(&c, &cell, Bytes::copy_from_slice(&[byte])),
+            None => store.clear(&c, &cell),
         }
     }
 
@@ -203,11 +203,11 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
 /// of [`section_snapshot_returns_whole_section_beside_a_lower_section`] for
 /// the cell tree): with the marker tree spanning multiple scc leaf nodes and a
 /// neighbouring key populated below, the key scope must report every marker in
-/// the key's sub-range, `remove_collection` (the mid-handler `commit()` drain)
+/// the key's sub-range, `remove_collection` (the drain after a checkpoint promotes)
 /// must remove exactly its collection's markers, and `clear_event` must remove
 /// exactly the key's. A fat collection bound seeks mid-span and leaves a
-/// leading dirty clear marker standing after the `commit()` wrote the erasure
-/// through — later same-event reads keep answering "cleared" for repopulated
+/// leading dirty clear marker standing after the checkpoint promoted the erasure
+/// — later same-event reads keep answering "cleared" for repopulated
 /// state.
 #[test]
 fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {

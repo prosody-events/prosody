@@ -1,16 +1,14 @@
 //! Staging, abort, and resolution of a session's collections.
 
 use super::SessionInner;
-use super::sealed::{Staged, StagedCollection, unmark};
+use super::sealed::{MessageMarker, Staged, StagedCollection, unmark};
 use crate::error::RetryAlert;
-use crate::state::CommitDecision;
-use crate::state::EventRef;
 use crate::state::access::StateAccessError;
 use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::dirty::{ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames};
 use crate::state::identity::{CollectionId, CollectionRef};
-use crate::state::marker::{EventEvidence, FrozenStage, SectionClear};
+use crate::state::marker::{EventEvidence, FrozenStage, RunList, SectionClear, StageId};
 use crate::state::publication::PublicationStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
@@ -18,8 +16,8 @@ use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
 use crate::state::store::{CELL_BATCH, CellBuffer, CellRead, CellStore, CoordinateBatch};
 use crate::state::{
-    CommitMode, SHARD_FANOUT_CONCURRENCY, STATE_FANOUT_CONCURRENCY, StateBackend, StateKey,
-    StateName, StateType,
+    CommitDecision, CommitMode, EventRef, SHARD_FANOUT_CONCURRENCY, STATE_FANOUT_CONCURRENCY,
+    StateBackend, StateKey, StateName, StateType,
 };
 use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -183,19 +181,18 @@ async fn stage_collection<B: StateBackend, L>(
 
 /// Writes resolved cells and their frozen section clears in one direct write.
 /// A `Cleared` cell in a cleared section is dropped, because the clear's gap
-/// erase covers it and the write must stay row-disjoint. Returns `false` when
-/// there is nothing to write. The routing row becomes durable before the
-/// cells.
+/// erase covers it and the write must stay row-disjoint. The routing row
+/// becomes durable before the cells.
 async fn write_direct<S: CellStore, P: PublicationStore>(
     lower: &S,
     routes: &TopicRoutes<P>,
     collection: &CollectionRef,
     cleared: &ClearedSections,
     mut cells: ResolvedCells,
-) -> Result<bool, StateAccessError> {
+) -> Result<(), StateAccessError> {
     cells.retain(|(cell, data)| data.is_some() || !cleared.contains(&cell.section));
     if cells.is_empty() && cleared.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
     let clears: Vec<SectionClear> = cleared
         .iter()
@@ -205,21 +202,32 @@ async fn write_direct<S: CellStore, P: PublicationStore>(
     lower
         .write_resolved(collection, &cells, &clears)
         .await
-        .map_err(|e| StateAccessError::store(&e))?;
-    Ok(true)
+        .map_err(|e| StateAccessError::store(&e))
 }
 
-/// The sorted `ReadCommitted` collections among the `names` that this
-/// attempt's dirty buffer touched. The stage evidence lists them, and a
-/// rejected stage restores them. A failed stage leaves the buffer whole, so
-/// the list stays valid across repeats.
-pub(super) fn committed_touched(
-    registry: &CollectionDefRegistry,
-    mut names: TouchedCollectionNames,
-) -> Arc<[(StateType, StateName)]> {
-    names.retain(|(kind, name)| registry.commit_mode_for(*kind, name) == CommitMode::ReadCommitted);
-    names.sort_unstable();
-    Arc::from(&names[..])
+/// The evidence of a new stage of `names`. Its touched list is the sorted
+/// `ReadCommitted` collections among `names`; a rejected stage restores them.
+pub(super) fn new_evidence<B: StateBackend, L>(
+    session: &SessionInner<B, L>,
+    names: &TouchedCollectionNames,
+    dedup: Option<MessageMarker>,
+    run: RunList,
+) -> EventEvidence {
+    let mut touched: TouchedCollectionNames = names
+        .iter()
+        .filter(|(kind, name)| {
+            session.registry.commit_mode_for(*kind, name) == CommitMode::ReadCommitted
+        })
+        .cloned()
+        .collect();
+    touched.sort_unstable();
+    EventEvidence {
+        stage: StageId::new(),
+        touched: Arc::from(&touched[..]),
+        evidence_ttl: session.dedup_ttl,
+        dedup: dedup.map(MessageMarker::into_uuid),
+        run,
+    }
 }
 
 /// Stages the buffered changes of the collections `names` as `event`, under
@@ -230,8 +238,7 @@ pub(super) fn committed_touched(
 /// land after a restore reads the markers. Such a write carries this stage
 /// id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
-/// It never drains the buffer: the seal drains after the stage, and a
-/// checkpoint drains after its promote.
+/// It never drains the buffer; the caller drains it after a successful stage.
 pub(super) async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     event: EventRef,

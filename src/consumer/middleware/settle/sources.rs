@@ -22,7 +22,7 @@ use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Promoted, Restored, StateLifecycle,
 };
 
-/// The order in which settle records the dedup ids of its sources.
+/// The order in which the dedup ids of completed messages are recorded.
 #[derive(Clone, Copy)]
 pub(crate) enum Order {
     /// All at once. Admission completes an interrupted record from the

@@ -37,15 +37,18 @@
 //! `commit()` is a checkpoint of one collection. It first flushes the held
 //! work of the attempt. Then it stages the collection's buffered changes and
 //! promotes them at once, under a new stage id, so they survive a restart
-//! after a failure. The stage is atomic per collection, so a multi-cell kind
-//! commits data and bookkeeping together. A large handler keeps incremental
+//! after a failure. A `ReadCommitted` collection stages atomically, so a
+//! multi-cell kind commits data and bookkeeping together. A `ReadUncommitted`
+//! collection writes its resolved values directly. A large handler keeps incremental
 //! progress with it. The handler must give the same result when it runs
 //! again.
 //!
 //! The guarantee is **at-least-once**. A committed write is durable and visible
 //! at once, and no rollback reaches it. In a run, the commit also commits the
-//! writes of the run's earlier calls to the collection. A later split then
-//! processes those messages again on the committed writes. Ops buffered
+//! writes of the run's earlier calls to the collection. If the run then
+//! splits, a replayed message can see the committed writes of later messages.
+//! A handler that must replay on its own state alone does not commit in a
+//! run. Ops buffered
 //! *after* the commit ride the normal stage→settle path. This is **orthogonal
 //! to [`CommitMode`](crate::state::CommitMode)**, which governs only how
 //! *un-committed* writes settle at the event boundary. A dropped commit
@@ -343,7 +346,8 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     /// # Errors
     ///
     /// Admission refusal, a failed flush of the held work, or the store's
-    /// rejection of the stage.
+    /// rejection of the stage, or `Terminated` when shutdown, the end of the
+    /// event, or the return of the call stops it.
     pub(crate) async fn commit(&self) -> Result<StoreOutcome, StateAccessError> {
         <S::Engine as sealed::WriteEngine<S>>::commit(&self.session, self.state_type, &self.name)
             .await
