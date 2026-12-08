@@ -4,8 +4,8 @@
 
 mod definitions;
 
-use super::phases::{Subject, refused};
 use super::probe::Probe;
+use super::subject::{Subject, refused};
 use super::{
     Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, Script, attempt, context, drain,
 };

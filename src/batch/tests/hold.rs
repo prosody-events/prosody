@@ -2,7 +2,7 @@
 //! a handler makes in the middle of its call.
 
 use super::foreign::Erased;
-use super::phases::{Subject, Typed};
+use super::subject::{Subject, Typed};
 use super::{
     Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, SCRIPTS, attempt, context,
     guarded, output, subscribe,

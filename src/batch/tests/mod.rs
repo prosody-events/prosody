@@ -13,6 +13,7 @@ pub(crate) mod probe;
 mod producer;
 mod runs;
 pub(crate) mod signal;
+mod subject;
 mod timers;
 
 use super::{

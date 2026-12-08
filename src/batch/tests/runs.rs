@@ -13,8 +13,8 @@
 //! last checkpoint that flushed it.
 
 use super::foreign::Erased;
-use super::phases::{Subject, Typed};
 use super::probe::{Script as Def, weight};
+use super::subject::{Subject, Typed};
 use super::{Call, Fault, Log, OBJECTS, PLAIN, ProbeError, commit, context, drain, paused};
 use crate::batch::tables::Tables;
 use crate::batch::{HoldError, abort, call, clear, end};
