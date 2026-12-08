@@ -2,8 +2,7 @@
 //! runs one flight at a time.
 //!
 //! The task merges the members that join behind a flight when the flight
-//! ends, in join order. Each gathering is `Empty`, `One`, or `Many`. Only
-//! `Many` holds a group object, and only `Many` flies.
+//! ends, in join order.
 
 use super::flight::fly;
 use super::{Answer, Back, Lane, abort};
@@ -44,11 +43,10 @@ enum Next<'a, B: Batch> {
 /// are the first seats of the lane's gathering, in join order, and `sum`
 /// adds their sizes from their joins.
 ///
-/// Only a gathering of two or more members flies, and no merge takes a group
-/// past the limit. Only `Many` holds a group object, so only `Many` can fly.
-/// [`form`] makes `Many` with two members, and each later merge adds one. A
-/// member that does not fit the limit closes the gathering, and starts the
-/// next one.
+/// Only `Many` holds a group object, so only a gathering of two or more
+/// members flies. [`form`] makes `Many` with two members, and each later merge
+/// adds one. No merge takes a group past the limit: a member that does not
+/// fit closes the gathering, and starts the next one.
 enum Gathering<B> {
     Empty,
     /// One member, and no group object.

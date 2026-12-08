@@ -7,7 +7,7 @@ use crate::batch::hold::Holds;
 use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single};
 use crate::batch::step::Scope;
 use crate::batch::table::Table;
-use crate::batch::{BatchGuard, Definition, Limit, Lingers, OpenError};
+use crate::batch::{BatchGuard, Definition, Limit, OpenError};
 use crate::error::{RetryAlert, log_at};
 use std::array::from_fn;
 use std::num::NonZeroUsize;
@@ -206,12 +206,10 @@ impl Single for Option<ForeignDefinition> {
             alert: RetryAlert::default(),
             runtime: Handle::current(),
         };
+        let definition = Definition { kind, limit };
         let (handle, table) = match linger {
-            None => Single::register(Definition { kind, limit }, setup, bit)?,
-            Some(linger) => {
-                let kind = Lingers { kind, linger };
-                Single::register(Definition { kind, limit }, setup, bit)?
-            }
+            None => Single::register(definition, setup, bit)?,
+            Some(linger) => Single::register(definition.linger(linger), setup, bit)?,
         };
         Ok((Some(handle), Some(table)))
     }

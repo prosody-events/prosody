@@ -20,9 +20,8 @@ use std::time::Duration;
 /// for the end of the run. A failed call leaves its objects for the run's
 /// abort. A guard that is still alive when the call returns fails the call.
 ///
-/// After each call, a used object at its limit or above cuts the run. An
-/// object without its own size counts the calls of the run so far. So a run
-/// passes the limit by the work of one call at most.
+/// After each call, a used object at its limit or above cuts the run. So a
+/// run passes the limit by the work of one call at most.
 pub(crate) async fn call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,

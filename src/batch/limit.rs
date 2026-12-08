@@ -19,10 +19,7 @@ impl Limit {
     /// The size of `batch`: its own size, or `messages` when it has none.
     /// Zero without a limit, so no size is read.
     pub(crate) fn size<B: Batch>(self, batch: &B, messages: usize) -> usize {
-        if self.0.is_none() {
-            return 0;
-        }
-        batch.size().unwrap_or(messages)
+        self.0.map_or(0, |_| batch.size().unwrap_or(messages))
     }
 
     /// The size of `batch` as a lane member, by [`size`](Self::size).
