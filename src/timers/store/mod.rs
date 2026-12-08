@@ -116,8 +116,8 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // Invalid segment version value (not 1, 2, or 3). Indicates data corruption or
-        // incompatible schema version in database. Not recoverable by retry.
+        // A value outside 1 to 5 comes from corrupt data or from a newer
+        // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }
 }

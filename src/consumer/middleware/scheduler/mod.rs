@@ -178,16 +178,25 @@ pub struct SchedulerConfiguration {
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
 
-    /// The most messages of one key that one attempt processes.
+    /// While a handler processes a message, later messages with the same key
+    /// wait in a queue. A run is a group of queued messages with the same key
+    /// that Prosody processes together. Prosody still calls the handler once
+    /// for each message, in order. Prosody saves the keyed-state changes and
+    /// the offsets of the whole run together. A batch object collects the work
+    /// of the whole run. When a call fails, or the work of the run fails to
+    /// save, Prosody processes each message of the run again, one at a time.
     ///
-    /// A key with a backlog processes up to this many queued messages as one
-    /// run. A run calls the handler once for each message, in offset order.
-    /// All calls share one keyed-state transaction, one flush of the batch
-    /// objects, and one settle. A failed run processes each of its messages
-    /// again, alone. The value 1 turns runs off. A run and the backlog behind
-    /// it share `max_uncommitted`. So when runs are on, a `max_uncommitted`
-    /// that the user sets must be at least twice this value, or the consumer
-    /// does not start. An unset `max_uncommitted` meets this rule.
+    /// This value is the most messages in one run. A run takes only the
+    /// messages that already wait, and it can end early. For example, with a
+    /// value of 16 and 40 messages queued for one key, Prosody processes runs
+    /// of 16, 16, and 8. The value 1 turns runs off. To turn runs on, use 16.
+    ///
+    /// Turn runs on in a deploy that changes only this value. Do it after
+    /// every consumer of the group runs a release that supports runs. An older
+    /// release cannot process a partition that a consumer with runs on owned,
+    /// and the value 1 does not undo this. When runs are on, a
+    /// `max_uncommitted` that the user sets must be at least twice this value,
+    /// or the consumer does not start.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
     /// Default: 1

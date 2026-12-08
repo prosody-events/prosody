@@ -118,10 +118,10 @@ impl CellStore for CassandraStore {
         cells: &'a [CellKey],
     ) -> Result<(), Self::Error> {
         let pk = Pk::of(collection.id());
-        // A marker-free single-row primitive. Promotes carry no blob — only
-        // key columns — so every unit weighs the fixed overhead and the count
-        // budget alone splits an enormous promote set. `units` stays a `Vec`
-        // (not a `CellBuffer`) — see the `run_batches` ruling.
+        // Each unit marks one cell row resolved and writes no marker. A
+        // promote carries only key columns, so each unit weighs the fixed
+        // overhead, and the count budget alone splits a large promote set.
+        // `units` stays a `Vec`, per the `run_batches` ruling.
         let units: Vec<BatchUnit<CellBatchRow>> = cells
             .iter()
             .map(|cell| {

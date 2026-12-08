@@ -52,8 +52,8 @@ Three settings bound the memory of records that wait for handlers:
 - Decoded messages number at most `PROSODY_MAX_UNCOMMITTED`.
 
 When `PROSODY_MAX_UNCOMMITTED` is unset, the consumer takes the largest of 64, twice `PROSODY_MAX_CONCURRENCY`, and
-twice `PROSODY_MAX_RUN_LENGTH`, at most 1,024. At the defaults this is 64. A value below `PROSODY_MAX_CONCURRENCY` logs
-a warning at start.
+twice `PROSODY_MAX_RUN_LENGTH` (see [Key runs](#key-runs)), at most 1,024. At the defaults this is 64. A value below
+`PROSODY_MAX_CONCURRENCY` logs a warning at start.
 
 A partition that is behind can wait up to `PROSODY_FETCH_WAIT` for its next fetch. So it fetches
 `PROSODY_PARTITION_PREFETCH` at least once per wait. A shorter wait shortens this delay, but an idle consumer sends
@@ -241,13 +241,37 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 | `PROSODY_SCHEDULER_MAX_WAIT`       | Messages waiting this long get maximum priority                  | 2m      |
 | `PROSODY_SCHEDULER_WAIT_WEIGHT`    | Priority boost for waiting messages (higher = more aggressive)   | 200.0   |
 | `PROSODY_SCHEDULER_CACHE_SIZE`     | Max distinct keys to track                                       | 8192    |
-| `PROSODY_MAX_RUN_LENGTH`           | Max queued messages of one key in one attempt, from 1 to 128     | 1       |
 
-A key with a backlog processes up to `PROSODY_MAX_RUN_LENGTH` queued messages as one run: one handler call for each
-message, on one keyed-state transaction, with one settle. The value 1 turns runs off. When runs are on, a
-`PROSODY_MAX_UNCOMMITTED` that you set must be at least twice this value, or the consumer does not start. An unset value
-meets this rule. In pipeline mode, monopolization detection checks each run once, at its start. Direct mode
-always processes each message alone.
+## Key runs
+
+While a handler processes a message, later messages with the same key wait in a queue. A run is a group of queued
+messages with the same key that Prosody processes together. Prosody still calls the handler once for each message, in
+order. Prosody saves the keyed-state changes and the offsets of the whole run together. A batch object collects the
+work of the whole run. When a call fails, or the work of the run fails to save, Prosody processes each message of the
+run again, one at a time.
+
+| Environment Variable     | Description                            | Default |
+|--------------------------|----------------------------------------|---------|
+| `PROSODY_MAX_RUN_LENGTH` | Max messages in one run, from 1 to 128 | 1       |
+
+A run takes only the messages that already wait, up to `PROSODY_MAX_RUN_LENGTH`. For example, with a value of 16 and
+40 messages queued for one key, Prosody processes runs of 16, 16, and 8. A run ends before a timer of its key. A
+message that requests a response is the last message of its run. A run also ends after a call that fills a batch
+object to its limit. It also ends when the next call could take the run past half of `PROSODY_TIMEOUT`.
+
+The value 1 turns runs off, and it is the default. To turn runs on, use 16. A larger value lowers the fixed cost of
+each message for a key with a backlog, but a failure processes more messages again. When runs are on, a
+`PROSODY_MAX_UNCOMMITTED` that you set must be at least twice this value, or the consumer does not start. An unset
+value meets this rule.
+
+Turn runs on in a deploy that changes only this setting. Do it after every consumer of the group runs a release that
+supports runs. Each consumer logs its release when it starts. A consumer with runs on marks the timer storage of each
+partition that it owns, and an older release cannot process a marked partition. Setting the value back to 1 does not
+remove the mark.
+
+In pipeline mode, monopolization detection checks each run once, before its first call. When the key is over the
+threshold, Prosody processes each message of the run alone, and each message takes the check. Direct mode always
+processes each message alone.
 
 ## Topic Creation
 
