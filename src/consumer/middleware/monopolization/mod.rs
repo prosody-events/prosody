@@ -340,8 +340,7 @@ where
 
 impl<T> MonopolizationHandler<T> {
     /// The share of the window that `tp_key` spent in its handler up to
-    /// `now`, when the share is above the threshold. The check of a single
-    /// event and the run gate both use it.
+    /// `now`, when the share is above the threshold.
     #[expect(
         clippy::cast_precision_loss,
         reason = "nanosecond values for practical windows (< 104 days) stay below 2^53"

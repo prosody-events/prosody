@@ -11,10 +11,9 @@ use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause}
 use crate::error::RetryAlert;
 
 /// Checks a run once, at its start. A run of a key over the threshold splits
-/// before any call, and each message then takes the check alone. A run of any
-/// other key passes through. Each call of a run reports its handler time to
-/// the detector, as a single message does, so a busy key cannot use runs to
-/// escape the check.
+/// before any call, and each message then takes the check alone. Each call of
+/// a run reports its handler time to the detector, as a single message does,
+/// so a busy key cannot use runs to escape the check.
 impl<T> RunHandler for MonopolizationHandler<T>
 where
     T: RunHandler,

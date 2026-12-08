@@ -16,8 +16,7 @@ use tokio::time::sleep;
 mod case;
 
 pub(crate) use case::WindowedCase;
-use case::key;
-use case::{NANOS_PER_MS, TEST_PARTITION, TEST_TOPIC, interval_set, seeded};
+use case::{NANOS_PER_MS, TEST_PARTITION, TEST_TOPIC, interval_set, key, seeded};
 
 #[derive(Clone)]
 struct MockProvider {
