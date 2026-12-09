@@ -1,5 +1,5 @@
-//! The script of the commit property, and the ledger that models one
-//! attempt: the records that the broker must confirm, the application timers
+//! The script of the commit property, and the model of one attempt. The model
+//! tracks the records that the broker must confirm, the application timers
 //! that the store must hold, and the first failed commit.
 
 use super::model::{Answer, Model};
@@ -18,9 +18,9 @@ use std::collections::{BTreeSet, HashSet};
 /// The number of distinct event ids that the records use.
 const IDS: u8 = 3;
 
-/// The span of new timer times of each attempt. Each attempt schedules only
-/// new times, so a time that the store holds twice comes from one call that
-/// two flushes applied.
+/// The count of timer times for each attempt. Each attempt schedules only new
+/// times. A time that the store holds twice therefore means two flushes
+/// applied one call.
 const TIMES: u32 = 64;
 
 /// One application timer call. A schedule and a replace take a new time. An
@@ -59,10 +59,11 @@ pub(super) enum Step {
 /// A commit step. The `during` operations and a `twin` commit come while the
 /// commit's flush runs. A `guarded` commit runs while a guard of the probe
 /// object is alive, in the first attempt only. The handler drops a `dropped`
-/// commit after that many yields. Only a commit with a `twin` drops, because
-/// the twin waits for the flush of the dropped commit, and an access before
-/// that end fails `Busy`. For the same reason, no `during` operation uses the
-/// probe object.
+/// commit after that many yields.
+///
+/// Only a commit with a `twin` drops. The `twin` waits for the flush of the
+/// dropped commit, and an access before that flush ends fails `Busy`. For the
+/// same reason, no `during` operation uses the probe object.
 #[derive(Clone, Debug)]
 pub(super) struct Commit {
     pub(super) during: Vec<Op>,
@@ -73,8 +74,8 @@ pub(super) struct Commit {
 
 /// The steps of each attempt, and the producer's answers and send timeout in
 /// milliseconds. `faults` timer writes fail with `category`. With a `tail`, a
-/// commit starts as the handler returns, and with `Some(true)` its flush
-/// starts before the call ends.
+/// commit starts as the handler returns. With `Some(true)`, its flush starts
+/// before the call ends.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) steps: Vec<Step>,
@@ -85,10 +86,10 @@ pub(super) struct Script {
     pub(super) tail: Option<bool>,
 }
 
-/// The model of one attempt: the next tag, the event ids that the attempt
-/// held, the tags that the broker must confirm, the held timers after each
-/// call, whether the attempt used the probe object, and the error of its
-/// first failed commit.
+/// The model of one attempt. It tracks the next tag, the event ids that the
+/// attempt holds, and the tags that the broker must confirm. It also tracks the
+/// held timers after each call, the use of the probe object, and the first
+/// failed commit.
 #[derive(Default)]
 pub(super) struct Ledger {
     tag: u8,
@@ -220,7 +221,8 @@ impl Timer {
 }
 
 impl Op {
-    /// An operation. One `during` a commit never uses the probe object.
+    /// A random operation. An operation that runs during a commit never uses
+    /// the probe object.
     fn pick(g: &mut Gen, during: bool) -> Self {
         match u8::arbitrary(g) % if during { 4 } else { 9 } {
             0 | 4 | 5 => Self::Send(bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS)),

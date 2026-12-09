@@ -52,7 +52,7 @@ const STALL: Duration = Duration::from_secs(10);
 /// The time that an attempt may take beyond its bound.
 const SLACK: Duration = Duration::from_millis(10);
 
-/// The hang guard of one case. The bound oracle is the assertion.
+/// The hang guard of one case. Only the bound check can fail a case.
 const GUARD: Duration = Duration::from_secs(120);
 
 /// The linger of each definition of an example.
@@ -65,7 +65,7 @@ const PLACES: usize = 128;
 /// The failure of a merger test step.
 const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
 
-/// The warning of the handler timeout when it cuts a handler call.
+/// The warning of the handler timeout when it stops a handler call.
 const TIMED_OUT: &str = "Handler exceeded timeout";
 
 /// The error of a merge task that stopped before its subscription closed it.
@@ -98,28 +98,44 @@ struct Harness<'a, S: Subject> {
 
 /// The attempts of different keys share flushes, and no key sees another.
 ///
-/// Each attempt has the outcome of its key's run alone, and the handler timeout
-/// never cuts a handler call. Each record of a successful attempt succeeds in
-/// exactly one successful flush. A prepared object flushes only after the stage
-/// of each attempt whose work it holds voted `Ready`. Each object ends once,
-/// and each object of a finished attempt that no successful flush covered ends by
-/// `abort`. No `abort` or `post_flush` fails, and a group object gets no
-/// `post_flush`. A gathering of one never makes a group object, and a group of
-/// one member never runs. No group passes its limit, and no member at its limit
-/// joins one. No attempt passes the timeout plus three flush budgets. After the
-/// mergers close, every member place is free. An attempt that may not join a merger
-/// never reaches a group. A clean run shares at least one flush. A subscription
-/// with fewer than two member places refuses each definition with a linger.
-/// No merge task stops before its close. A run joins as one member, and an
-/// object without its own size counts the calls of the run.
+/// The outcome rules:
+/// - Each attempt has the outcome of its key alone.
+/// - The handler timeout never stops a handler call.
+/// - Each record of a successful attempt is in exactly one successful flush.
+///
+/// The object rules:
+/// - A prepared object flushes only after the stage of each attempt whose work
+///   it holds returned `Ready`.
+/// - Each object ends once.
+/// - Each object of a finished attempt that no successful flush covered ends by
+///   `abort`.
+/// - No `abort` or `post_flush` fails, and a group object gets no `post_flush`.
+///
+/// The group rules:
+/// - A merger with one member never makes a group object. A group of one
+///   member never runs.
+/// - No group passes its limit, and no member at its limit joins one.
+/// - An attempt that may not join a merger never reaches a group.
+/// - A clean run shares at least one flush.
+///
+/// The time and close rules:
+/// - No attempt passes the timeout plus three flush budgets.
+/// - After the mergers close, every member place is free.
+/// - No merge task stops before its close.
+///
+/// The configuration rules:
+/// - A subscription with fewer than two member places refuses each definition
+///   with a linger.
+/// - A run joins as one member, and an object without its own size counts the
+///   calls of the run.
 #[test]
 fn prop_merger_isolation() {
     QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
 }
 
 /// [`prop_merger_isolation`] through the batch of a language client. Each
-/// object that no successful flush covers aborts once, also when the future of
-/// its attempt drops.
+/// object that no successful flush covers aborts once, including when the
+/// future of its attempt drops.
 #[test]
 fn prop_erased_merger_isolation() {
     QuickCheck::new().quickcheck(isolation::<erased::Erased> as fn(Case) -> TestResult);
@@ -131,7 +147,7 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
     paused(async move {
         let log = Log::default();
         // A broken rule can stop the merge task from ever ending a group, so
-        // a probe's report ends the case at once.
+        // a probe's report ends the case immediately.
         let checked = select! {
             checked = timeout(GUARD, run_case::<S>(&case, &log)) => {
                 checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
@@ -252,7 +268,8 @@ impl<S: Subject> Harness<'_, S> {
 
     /// Runs one attempt under the handler timeout of the timeout layer.
     /// Returns whether it succeeded, and `None` when its future dropped. A
-    /// dropped run is cleared, as the guard of the dedup fold does.
+    /// dropped run is cleared in the same way as the guard of the dedup
+    /// middleware clears it.
     async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
         let join = may_share(attempt.demand(), attempt.route == Route::Response);
@@ -300,8 +317,9 @@ impl<S: Subject> Harness<'_, S> {
         }
     }
 
-    /// Runs `calls` calls of a run and its end, as the dedup fold does, with
-    /// the run budget of the timeout layer. A failed call aborts the run.
+    /// Runs `calls` calls of a run, then its end, as the dedup middleware
+    /// does, with the run timeout of the timeout layer. A failed call aborts
+    /// the run.
     async fn run_calls<F, K>(
         &self,
         calls: usize,
@@ -393,7 +411,7 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
         let owes = S::DROP_ABORTS || (finished && !grouped);
         ensure!(
             !owes || covered || count(Call::Abort) == 1,
-            "object {object} did not land and did not abort"
+            "object {object} had no completed flush and no abort"
         );
         if grouped {
             ensure!(
@@ -471,7 +489,7 @@ where
     attempt(tables, &(), Duration::ZERO, true, Context::new(), call).await
 }
 
-/// A layout of `rows` rows whose mergers have room for every member.
+/// Batch settings of `rows` rows whose mergers have room for every member.
 fn shared(rows: usize) -> BatchSettings {
     BatchSettings {
         places: PLACES,

@@ -328,9 +328,10 @@ where
     /// message cancel. The timeout cancels an attempt whose handler call
     /// overran, and the held timers of that call must still apply.
     ///
-    /// A change with a clear applies through the inner context, and then the
-    /// defer queue goes. The `DeferredTimer` stays. Its fire finds an empty
-    /// queue and deletes the key, and a new deferral replaces it. On a key
+    /// A change with a clear applies through the inner context. Then the
+    /// context clears the defer queue. The `DeferredTimer` stays. When it
+    /// fires, it finds an empty queue and deletes the key. A new deferral
+    /// replaces it. On a key
     /// that stays deferred, the queue takes each schedule, and each
     /// unschedule applies to the queue and the inner context.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {

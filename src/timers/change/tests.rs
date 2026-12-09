@@ -1,15 +1,17 @@
-//! A held timer change against the same calls written at once.
+//! A held timer change against the same calls written immediately.
 //!
 //! Each case runs the same calls on three keys of one manager. One key writes
-//! each call at once. The other two hold the calls of an attempt in a
+//! each call immediately. The other two hold the calls of an attempt in a
 //! [`TimerChange`]. At the end of the attempt, one applies the change to the
-//! store, and one replays it through the calls of a context. After each call,
-//! the read through the change must equal the timers of the first key. After
-//! each attempt, the three keys must have equal timers. A repeat of the apply
-//! must change nothing. During each apply, the timer events must show all
-//! timers from before or all timers from after the apply, so a crash between
-//! two writes loses none. A `clear_and_schedule` deletes in its own write, so
-//! it is the one exception.
+//! store, and one applies it through the calls of a context.
+//!
+//! After each call, the read through the change must equal the timers of the
+//! first key. After each attempt, the three keys must have equal timers. A
+//! second application of the change must change nothing.
+//!
+//! During each application, the timer events must show all timers from before
+//! or all timers from after. So a crash between two writes loses none. A
+//! `clear_and_schedule` deletes in its own write, so it is the one exception.
 //!
 //! In some cases, a delivery of each key runs through all attempts. Then the
 //! first key keeps the row of the delivery until a `clear_and_schedule` at

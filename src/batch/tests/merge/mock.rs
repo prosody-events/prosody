@@ -45,9 +45,9 @@ impl Merge for Drain {
     }
 }
 
-/// In mock mode, every group aborts its group and returns each member's
-/// object. So the records that a wrong `merge` moved out never land, and
-/// each member of a right `merge` succeeds its own record.
+/// In mock mode, every group aborts its group object and returns each
+/// member's object. A wrong `merge` therefore loses the records that it moved
+/// out, and each member of a right `merge` keeps its own record.
 #[tokio::test(start_paused = true)]
 async fn mock_check_runs_group_failure() -> Result<()> {
     let flushed = flushed_records(true).await?;

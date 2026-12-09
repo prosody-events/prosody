@@ -35,8 +35,8 @@ impl Limit {
     }
 
     /// Whether a group of size `sum` is below the limit, and can take a
-    /// member of `size` and stay within it. So a full group takes no member,
-    /// also one of size zero. Always true without a limit.
+    /// member of `size` and stay within it. A full group takes no member, even
+    /// a member of size zero. Always true without a limit.
     pub(crate) fn takes(self, sum: usize, size: MemberSize) -> bool {
         !self.reached(sum)
             && self.0.is_none_or(|limit| {

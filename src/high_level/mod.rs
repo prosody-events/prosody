@@ -123,9 +123,9 @@ macro_rules! impl_subscribe {
             /// limit or a linger without two member places. Returns
             /// [`HighLevelClientError::Consumer`] with
             /// [`ConsumerError::Startup`](crate::consumer::ConsumerError::Startup)
-            /// when the timeout and the stall threshold give a flush budget of
-            /// zero, or when runs are on and a set `max_uncommitted` is below
-            /// twice the run length.
+            /// in two cases. The timeout and the stall threshold give a flush
+            /// budget of zero. Or runs are on and a set `max_uncommitted` is
+            /// below twice the run length.
             pub fn subscribe_with<S, F>(
                 &self,
                 definitions: S,

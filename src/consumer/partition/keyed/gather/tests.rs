@@ -209,8 +209,8 @@ fn prop_gather_takes_a_valid_prefix() {
 
 /// A key manager under `Runs` dispatches each key's entries in arrival order,
 /// and one unit at a time for each key. A unit of two or more messages starts
-/// only from the queue. Every handler waits until the stream gave all its
-/// entries, so every later entry of a key waits in its queue, and the units
+/// only from the queue. Every handler waits until the stream gives all its
+/// entries. So every later entry of a key waits in its queue. The units then
 /// equal the model of a queue drain.
 #[test]
 fn prop_key_manager_forms_runs() {

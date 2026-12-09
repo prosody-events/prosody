@@ -29,9 +29,10 @@ pub(super) enum Answer {
 }
 
 /// A model producer. It answers each enqueue with the next scripted answer,
-/// and with an immediate delivery when the script ran out. A delivery wakes
-/// once before it completes, as a delivery report does. The tag of a send is
-/// its payload, and the tag of an excise is the text of its key.
+/// and with an immediate delivery when the script has no more answers. A
+/// delivery wakes once before it completes, as a delivery report does. The
+/// tag of a send is its payload, and the tag of an excise is the text of its
+/// key.
 #[derive(Clone, Default)]
 pub(super) struct Model(Arc<Mutex<Broker>>);
 
@@ -72,7 +73,7 @@ impl Model {
         self.0.lock().twice
     }
 
-    /// Forgets the flushes and the confirmed tags of the last attempt.
+    /// Clears the flushes and the confirmed tags of the last attempt.
     pub(super) fn clear(&self) {
         let mut broker = self.0.lock();
         broker.flushes.clear();

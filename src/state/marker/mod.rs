@@ -43,8 +43,8 @@ pub use stage::ProvisionalStage;
 
 /// Identifies one attempt's stage across all collections of that attempt.
 /// A Committed row certifies a Staged row exactly when their stage ids match.
-/// The event and touched list do not select this decision. Each attempt
-/// mints its own id, so a Committed row certifies only its own attempt.
+/// The event and the touched list play no part in the match. Each attempt
+/// creates its own id, so a Committed row certifies only its own attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageId(Uuid);
 
@@ -134,7 +134,7 @@ impl ReaderEvidence {
     /// Whether a reader takes the staged data of the provisional `cell` of
     /// `event`. It does so only when a certified Staged row of the event lists
     /// the cell. A late stage write of an earlier attempt can name the same
-    /// event, but the certified Staged row does not list it, so the reader
+    /// event. The certified Staged row does not list its cell. So the reader
     /// projects the committed value.
     pub(crate) fn accepts(&self, cell: CellRef<'_>, event: EventRef) -> bool {
         self.certified()
@@ -157,8 +157,8 @@ impl ReaderEvidence {
         })
     }
 
-    /// The Staged row, when a sibling or the collection's own Committed row
-    /// certifies it.
+    /// The Staged row, when the Committed row of this collection, or of
+    /// another collection of the same stage, certifies it.
     fn certified(&self) -> Option<&EventMarker> {
         self.state.staged.as_ref().filter(|staged| {
             self.staged_committed
@@ -362,7 +362,7 @@ impl EventMarker {
         &self.inner.run
     }
 
-    /// This marker with the run list that its row stores beside the payload.
+    /// This marker with the later ids that its row stores beside the payload.
     pub(in crate::state) fn with_run(mut self, run: LaterIds) -> Self {
         Arc::make_mut(&mut self.inner).run = run;
         self

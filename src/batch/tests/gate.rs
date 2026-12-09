@@ -70,8 +70,8 @@ async fn busy_commit_writes_nothing() -> Result<()> {
 
 /// A keyed-state `commit()` flushes its batch work before its write, and
 /// holds the session gate from its flush to its write. A change that waits
-/// for the gate during the flush gets it only after the write. So the commit
-/// never writes a change whose batch work did not flush.
+/// for the gate during the flush gets it only after the write. The commit
+/// therefore never writes a change whose batch work did not flush.
 #[tokio::test(start_paused = true)]
 async fn commit_writes_no_change_after_its_flush() -> Result<()> {
     let log = Log::default();
@@ -108,8 +108,8 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 }
 
 /// A guard that is alive when the handler returns fails the attempt
-/// `Transient`. The taken out object ends by a drop with its guard, and the other
-/// objects abort.
+/// `Transient`. The object that the guard locks ends when the guard drops. The
+/// other objects abort.
 #[tokio::test(start_paused = true)]
 async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let log = Log::default();
@@ -141,7 +141,7 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     Ok(())
 }
 
-/// An access after the handler call returned fails `Terminated`. An access
+/// An access after the handler call has returned fails `Terminated`. An access
 /// with the handle of another subscription, or on a context whose leaf has
 /// no batch tables, fails `Unregistered`. No refused access makes an object.
 #[tokio::test(start_paused = true)]
@@ -235,12 +235,12 @@ async fn async_factory_opens_once() -> Result<()> {
 }
 
 /// The calls of a run keep half of the handler timeout for the end. The first
-/// call gets the whole timeout. A later call starts only while the calls so
-/// far and one more as long as the longest stay under half, and it gets what
-/// is left of the half.
+/// call gets the whole timeout. A later call starts only if the time spent
+/// plus the longest call so far stays under half the timeout. It then gets the
+/// time left of that half.
 ///
-/// This property stays apart from `prop_merger_isolation`. The run budget reads
-/// only the call times of the run, so no merger changes it.
+/// Do not fold this into `prop_merger_isolation`: the timeout of a run does
+/// not depend on mergers.
 #[test]
 fn prop_run_budget_keeps_half_for_the_end() {
     fn property(timeout: u16, calls: Vec<u16>) -> Result<bool> {
@@ -309,8 +309,8 @@ async fn outside<S: Subject>() -> Result<()> {
     Ok(())
 }
 
-/// A context over a real session that registers the `cart` collection, the
-/// session's durable cells, and its state key.
+/// Returns a context over a real session with the `cart` collection, the cell
+/// store of that session, and its state key.
 fn cart_context() -> Result<(
     MockEventContext<Value, RecordingSession>,
     MemoryCellStore,

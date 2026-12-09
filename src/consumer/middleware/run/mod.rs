@@ -50,8 +50,8 @@ pub(crate) struct RunIds {
 /// How the calls of one run ended in the stack.
 ///
 /// Each variant holds the sources of the run and one result for each call
-/// that ran, in offset order. The settlement boundary gives each result
-/// exactly one apply hook.
+/// that ran, in offset order. The settlement boundary calls exactly one apply
+/// hook for each result.
 pub(crate) enum RunOutcome<P, O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. Each source holds the output of its own
@@ -133,10 +133,10 @@ pub(crate) trait RunHandler: SettlementHandler {
 
 /// A layer below the dedup filter on the run path.
 ///
-/// The calls hold their batch work, sends, and timer changes, and
+/// The calls queue their batch work, sends, and timer changes, and
 /// [`end`](Self::end) applies all of it once. Do not fold [`call`](Self::call)
-/// into `on_message`: the leaf, timeout, and telemetry layers would then read
-/// session state to choose, so the single-event path would hold run code.
+/// into `on_message`. The leaf, timeout, and telemetry layers would then read
+/// session state, and the single-event path would contain run code.
 pub(crate) trait CallHandler: SettlementHandler {
     /// One call of a run.
     fn call<C>(
@@ -147,8 +147,8 @@ pub(crate) trait CallHandler: SettlementHandler {
     where
         C: EventContext<Payload = Self::Payload>;
 
-    /// Ends the attempt of the calls of the first `ran` messages of `run`:
-    /// runs both phases once, and stages keyed state with their ids.
+    /// Ends the attempt for the first `ran` messages of `run`. Runs both
+    /// phases once. Stages keyed state with the dedup ids of those messages.
     /// `first` is call 1's output. On success, the returned output carries
     /// the run's flushed objects.
     fn end<C>(

@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// The merger subject through the batch of a language client. Definition 0
-/// makes its objects at once, and definition 1 opens them. A poisoned object
+/// makes its objects without waiting, and definition 1 opens them. A poisoned object
 /// also fails its merge into a group, because a merge is a step of a client
 /// object.
 pub(super) struct Erased;
@@ -81,9 +81,9 @@ impl Subject for Erased {
     }
 }
 
-/// A failed merge fails its group at the group's first step, so no group
-/// step reaches the client object. Each member then runs alone, and only the
-/// refused one fails. The second member refuses its merge.
+/// A failed merge fails only its own group. The group fails at its first
+/// step, so no group step reaches the client object. Each member then runs
+/// alone, and only the refused one fails. The second member refuses its merge.
 #[tokio::test(start_paused = true)]
 async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let case = Case {

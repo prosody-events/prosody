@@ -72,7 +72,7 @@ pub enum SegmentVersion {
     V4 = 4,
     /// A keyed-state Committed or Staged row may carry a run list. A release
     /// that does not know V5 refuses the partition, so it never retires only
-    /// the head of a committed run.
+    /// the first message of a committed run.
     V5 = 5,
 }
 

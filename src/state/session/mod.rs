@@ -188,10 +188,11 @@ where
     /// identity only; the commit decision lives in the settle boundary's
     /// typed classification, never in this cell's occupancy.
     reload_marker: SyncMutex<Option<MessageMarker>>,
-    /// Whether the event ended. [`StateLifecycle::terminate`] sets it. The
-    /// `Drop` of [`EventStateScope`](crate::state::manager::EventStateScope)
-    /// calls that on every exit of the dispatch, also when a future drops
-    /// mid-flight. A handle that outlives its event then finds
+    /// Whether the event terminated. [`StateLifecycle::terminate`] sets it.
+    /// The `Drop` of
+    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it on
+    /// every exit of the dispatch, also when the dispatch future drops while
+    /// it runs. A handle that outlives its event then finds
     /// `is_terminated() == true`, and a detached checkpoint stops at its next
     /// await.
     ended: Latch,

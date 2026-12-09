@@ -142,13 +142,16 @@ where
         return None;
     }
 
-    // The stack takes the sources, so keep each message to release it.
+    // The stack takes the sources, so this function keeps each message and
+    // releases its permit later.
     let messages: Vec<_> = calls
         .messages()
         .iter()
         .map(|m| m.message().clone())
         .collect();
     let length = messages.len();
+    // A hand-built span links the run to each message span, which
+    // `#[instrument]` cannot express.
     let span = debug_span!("message.run", run.length = length as i64);
     for message in &messages {
         span.follows_from(message.span().id());
@@ -208,7 +211,7 @@ where
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),
-                "Prosody starts the rest of a cut run as a new attempt"
+                "Prosody starts the remaining messages of a run as a new attempt"
             );
             Some(Next::Rest(rest))
         }

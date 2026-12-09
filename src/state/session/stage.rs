@@ -237,7 +237,7 @@ pub(super) fn new_evidence<B: StateBackend, L>(
 ///
 /// Every collection stages concurrently, and each stage call returns before
 /// this function returns. A chunk write that failed or timed out can still
-/// land after a restore reads the markers. Such a write carries this stage
+/// reach the store after a restore reads the markers. Such a write carries this stage
 /// id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
 async fn stage_event<B: StateBackend, L>(
@@ -262,8 +262,8 @@ async fn stage_event<B: StateBackend, L>(
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)
         // Fold without a short circuit, so every stage call returns before a
         // restore reads the markers. A `try_fold` would drop the stage calls
-        // of other collections, and more late writes would land after the
-        // restore.
+        // of other collections, and more late writes would reach the store
+        // after the restore.
         .fold(
             Ok(Vec::with_capacity(names.len())),
             |acc, staged| async move {

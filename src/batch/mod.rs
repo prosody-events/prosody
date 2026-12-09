@@ -11,31 +11,35 @@
 //!
 //! A batch that implements [`Merge`] can share one flush with the attempts of
 //! other keys. Give its definition a [`linger`](Definition::linger): an
-//! attempt then waits up to the linger for other keys to join its merger. For
-//! two or more members, Prosody makes a group object from the factory, merges
-//! each member's object into it, and runs the same phases on it. A gathering
-//! of one calls no factory, and its object flushes alone. When the group
-//! fails, each member runs its own object alone, so the failure of one key
-//! never fails another key. An attempt with failure demand and one that
-//! requests a result never join. A merger wait is part of the phases at the
-//! end of an attempt, so it never counts as handler time.
+//! attempt then waits up to the linger for other keys to join its merger.
+//! For two or more members, Prosody makes a group object from the factory,
+//! merges each member's object into it, and runs the same phases on it. A
+//! merger with one member calls no factory, and the object of that member
+//! flushes alone.
+//!
+//! When the group fails, each member runs its own object alone. The failure
+//! of one key never fails another key. An attempt with failure demand never
+//! joins a group, and neither does an attempt that requests a result. The
+//! wait in a merger is part of the phases at the end of an attempt, so it
+//! never counts as handler time.
 //!
 //! Give a definition a [`limit`](Definition::limit) to end runs and close
 //! shared flushes by [`Batch::size`].
 //!
-//! The leaf also holds the handler's sends and application timer calls in
-//! Prosody's own batches, and flushes them at each checkpoint (`commit()`) and
-//! at the end of the attempt.
+//! The leaf handler also holds the handler's sends and application timer
+//! calls in Prosody's own batches. It flushes them at each `commit()` and at
+//! the end of the attempt.
 //!
 //! # The end of an attempt
 //!
 //! When the handler returns success, Prosody ends the attempt in two phases:
 //!
-//! 1. Phase 1 runs these steps concurrently: it stages the keyed state, it
-//!    calls [`Batch::pre_flush`] of each object that has a prepare, it calls
-//!    [`Batch::flush`] of each other object, and it flushes the held sends and
-//!    timer calls.
-//! 2. Phase 2 runs only when every step of phase 1 succeeded. It calls `flush`
+//! 1. Phase 1 runs these steps concurrently:
+//!    - It stages the keyed state.
+//!    - It calls [`Batch::pre_flush`] of each object that has a prepare.
+//!    - It calls [`Batch::flush`] of each other object.
+//!    - It flushes the held sends and timer calls.
+//! 2. Phase 2 runs only when every step of phase 1 succeeds. It calls `flush`
 //!    of each prepared object, concurrently.
 //!
 //! Settle then makes the keyed state durable and commits the message. After
@@ -44,9 +48,9 @@
 //! whose flush did not return `Ok`, and the attempt fails. The most severe
 //! category of the failures decides what happens next.
 //!
-//! A prepared object flushes only after keyed state staged and every other
-//! prepare succeeded. This is not an atomic commit: a flush in phase 2 can
-//! fail after another one succeeded.
+//! A prepared object flushes only after Prosody stages the keyed state and
+//! every other prepare succeeds. This is not an atomic commit: a flush in
+//! phase 2 can fail after another flush succeeded.
 
 use std::any::type_name;
 use std::error::Error;
@@ -111,29 +115,28 @@ pub trait Batch: Send + 'static {
     /// A failure. Its category decides retry or the mode's failure path.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
-    /// Applies the work durably. A retry, a redelivery, or a mid-handler
-    /// `commit()` can call it again on the same work, so a repeat must change
-    /// nothing and succeed.
+    /// Applies the work durably. A retry, a redelivery, or `commit()` can call
+    /// it again on the same work. A repeat must change nothing and succeed.
     fn flush(&mut self, signal: Signal<'_>)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// The size of the object's work, in the unit of its definition's
     /// [`limit`](Definition::limit), such as rows or bytes. Prosody reads it
-    /// only for a definition with a limit: after each call of a run, and once
-    /// when the object joins a merger. Keep it fast, with no I/O. The default
-    /// is `None`, which counts messages: the calls of the run, or one for the
-    /// object of one event.
+    /// only for a definition with a limit. It reads it after each call of a
+    /// run, and once when the object joins a merger. Keep it fast, with no
+    /// I/O. The default is `None`. `None` counts messages: one for each call
+    /// of a run, or one for the object of one event.
     fn size(&self) -> Option<usize> {
         None
     }
 
-    /// Prepares the work, or votes. An error votes no. `None` has nothing to
-    /// prepare, so `flush` runs in phase 1. The default is `None`.
+    /// Prepares the work for phase 2. An error rejects the prepare. `None` has
+    /// nothing to prepare, so `flush` runs in phase 1. The default is `None`.
     ///
     /// A repeat must change nothing and succeed, as for `flush`. Key a prepare
-    /// by its work, so that it replaces an earlier prepare of the same work
-    /// that did not commit. A prepare must expire by itself, because a crash
-    /// can leave it.
+    /// by its work. It then replaces an earlier prepare of the same work that
+    /// did not commit. A prepare must expire by itself, because a crash can
+    /// leave it.
     fn pre_flush(
         &mut self,
         _signal: Signal<'_>,
@@ -154,7 +157,7 @@ pub trait Batch: Send + 'static {
     /// changes nothing else. The default does nothing.
     ///
     /// Release only work that no flush finished. A failed flush can have
-    /// succeeded, so do not undo committed work.
+    /// succeeded in part, so do not undo committed work.
     fn abort(self) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         Self: Sized,
@@ -173,7 +176,7 @@ pub trait Merge: Batch {
     fn merge(&mut self, other: &Self);
 }
 
-/// Makes one batch object at once. Each closure `Fn() -> B` is a factory.
+/// Makes one batch object without waiting. Each closure `Fn() -> B` is a factory.
 pub trait Factory: Send + Sync + 'static {
     /// The batch type.
     type Batch: Batch;
@@ -197,14 +200,14 @@ pub trait AsyncFactory: Send + Sync + 'static {
 /// A batch definition: the factory of one batch type. Give it to
 /// `subscribe_with`, which gives its handle to the handler that it builds.
 ///
-/// A definition is not `Clone`, and `subscribe_with` takes it by value. So no
-/// subscription can register one definition twice.
+/// A definition is not `Clone`, and `subscribe_with` takes it by value. A
+/// subscription cannot register one definition twice.
 pub struct Definition<K> {
     kind: K,
     limit: Limit,
 }
 
-/// A factory that makes its object at once.
+/// A factory that makes its object without waiting.
 pub struct Made<F>(F);
 
 /// A factory that opens its object.
@@ -218,10 +221,10 @@ pub struct Shared<K> {
 }
 
 /// Proof that a subscription registered a definition whose factory makes its
-/// object at once. Only `subscribe_with` makes it.
+/// object without waiting. Only `subscribe_with` makes it.
 ///
-/// A handle names its factory type, because a factory can capture state, and
-/// a handle without that type needs a trait object. A handler that stores a
+/// A handle names its factory type, because a factory can capture state. A
+/// handle without the type needs a trait object. A handler that stores a
 /// handle names a factory struct or a `fn() -> B` factory.
 pub struct Handle<F: Factory>(Arc<Table<Made<F>, F::Batch>>);
 
@@ -249,7 +252,7 @@ pub struct Flushed<O, P> {
     objects: P,
 }
 
-/// A definition whose factory makes the object at once.
+/// A definition whose factory makes the object without waiting.
 pub fn batch<F: Factory>(factory: F) -> Definition<Made<F>> {
     Definition::new(Made(factory))
 }
@@ -270,8 +273,8 @@ impl<K> Definition<K> {
 
     /// A size that ends a run and closes a shared flush, in the unit of
     /// [`Batch::size`]. A run of a key ends after the first call that leaves
-    /// a used object at the limit or above. A merger never merges a group past
-    /// the limit, and an object at the limit flushes alone.
+    /// an object with work at the limit or above. A merger never merges a
+    /// group past the limit, and an object at the limit flushes alone.
     #[must_use]
     pub fn limit(self, limit: NonZeroUsize) -> Self {
         Self {
@@ -289,8 +292,8 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// needs `max_concurrency` and `max_uncommitted` of at least 4.
     ///
     /// A factory that takes from a pool must leave a free resource beyond what
-    /// the members hold. Otherwise the group factory waits for the group
-    /// time, and each member flushes alone.
+    /// the members hold. Otherwise the group factory waits until the flush
+    /// budget ends, and each member flushes alone.
     #[must_use]
     pub fn linger(self, linger: Duration) -> Definition<Shared<K>> {
         let Self { kind, limit } = self;

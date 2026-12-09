@@ -144,11 +144,10 @@ where
         self.inner.gate.read().await
     }
 
-    /// Whether this handle/session clone's pinned epoch still equals the live
-    /// session epoch. `false` once the epoch moved (see
-    /// [`Self::bump_epoch`]). It is the pin half of the owner engine's live
-    /// guard, of the mutator admission order, and of [`Self::rollback`]'s
-    /// `NoOp` guard.
+    /// Whether the epoch of this clone still equals the live session epoch. It
+    /// returns `false` after the epoch moves (see [`Self::bump_epoch`]). The
+    /// live guard of the owner engine, the order of mutator admission, and the
+    /// `NoOp` check of [`Self::rollback`] use it.
     pub(in crate::state) fn attempt_current(&self) -> bool {
         self.pinned == self.current_epoch()
     }
@@ -430,7 +429,7 @@ where
     /// section.
     ///
     /// Returns [`StoreOutcome::Applied`] when buffered ops were discarded, or
-    /// [`StoreOutcome::NoOp`] on an empty, closed, stale-pinned, or terminated
+    /// [`StoreOutcome::NoOp`] on an empty, closed, stale, or terminated
     /// session. In a run, it discards only the current call's changes, and
     /// the base keeps the changes of the earlier calls.
     pub(in crate::state) async fn rollback(
@@ -439,11 +438,11 @@ where
         name: &StateName,
     ) -> StoreOutcome {
         // Rollback takes the session gate here, not in the engine. Each handle
-        // path is one delegating call. The gate serializes the drain with the
-        // stage, promote, and drain of commit(). The gate's phase also keeps
-        // the infallible contract. A closed session discards nothing. The seal
-        // or the settle boundary closes it. The signature cannot return
-        // `SessionClosed`, so a closed session gives `NoOp`.
+        // path is one delegating call. The gate orders the drain with the
+        // stage, promote, and drain of `commit()`. A closed session discards
+        // nothing, because the seal or the settle boundary closed it. The
+        // signature cannot return `SessionClosed`, so a closed session returns
+        // `NoOp`.
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.
         if self.check_write_admission(&permit).is_err() {

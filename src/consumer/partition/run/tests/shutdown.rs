@@ -141,8 +141,8 @@ fn prop_shutdown_in_settle_commits_nothing() {
 }
 
 /// A run that a terminal error abandons shares the partition's message abort
-/// alert with a single message: the first abort logs at error, and a later
-/// one at warn. Three messages with a limit of 2 abort a run and then a single
+/// alert with a single message. The first abort logs at error. A later abort
+/// logs at warn. Three messages with a limit of 2 abort a run and then a single
 /// message. Four abort two runs. An abort in a shutdown does not log.
 #[test]
 fn abandoned_run_alerts_once_per_partition() -> Result<()> {

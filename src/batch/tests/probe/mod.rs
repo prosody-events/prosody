@@ -37,7 +37,8 @@ pub(crate) const CATEGORIES: [ErrorCategory; 3] = [
     ErrorCategory::Terminal,
 ];
 
-/// The time of a late group's `abort`: longer than the clock of any group.
+/// The time of a late group's `abort`: longer than the time limit of any
+/// group.
 const ABORT: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
@@ -47,7 +48,7 @@ tokio::task_local! {
 }
 
 /// The tables of a subscription of one probe definition whose factory makes
-/// its objects at once.
+/// its objects without waiting.
 pub(crate) type ProbeTables = <Definition<Made<Make>> as Register>::Tables;
 
 /// The script of one definition.
@@ -62,14 +63,14 @@ pub(crate) struct Script {
     pub(crate) sized: bool,
     /// The step at which each group object fails.
     pub(crate) fails: Option<Step>,
-    /// Whether each group step returns only after its signal fired, and each
-    /// group `abort` outlasts the clock of its group.
+    /// Whether each group step returns only after its signal fires, and each
+    /// group `abort` outlasts the time limit of its group.
     pub(crate) late: bool,
 }
 
 /// What a record does to each object that holds it: the failure of its
 /// prepare and of its flush, and whether those steps return only after the
-/// cancel signal fired. `None` is success.
+/// cancel signal fires. `None` is success.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Fault {
     pub(crate) prepare: Option<ErrorCategory>,
@@ -98,7 +99,7 @@ pub(crate) struct Probe {
     prepared: bool,
 }
 
-/// The factory of a definition whose objects it makes at once.
+/// The factory of a definition whose objects it makes without waiting.
 #[derive(Clone)]
 pub(crate) struct Make {
     pub(crate) def: usize,
@@ -169,8 +170,8 @@ impl Probe {
         (self.script.sized).then(|| self.records.iter().copied().map(weight).sum())
     }
 
-    /// Logs `step`, and gives its future: it yields once, waits for the
-    /// signal of a late step, then gives its scripted result. The future logs
+    /// Logs `step`, and returns its future: it yields once, waits for the
+    /// signal of a late step, then returns its scripted result. The future logs
     /// the result when it returns.
     fn step<'a>(
         &self,
@@ -197,7 +198,7 @@ impl Probe {
     }
 
     /// Checks that the stage of each attempt whose work a prepared object
-    /// holds voted `Ready` before the object flushes. A stage that the log
+    /// holds returned `Ready` before the object flushes. A stage that the log
     /// does not know breaks the rule.
     fn check_order(&self) {
         let unsealed = {
@@ -212,7 +213,7 @@ impl Probe {
         };
         if let Some(attempt) = unsealed {
             self.log.violate(format!(
-                "object {} flushed before the stage of attempt {attempt} voted Ready",
+                "object {} flushed before the stage of attempt {attempt} returned Ready",
                 self.id
             ));
         }

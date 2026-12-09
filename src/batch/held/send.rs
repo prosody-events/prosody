@@ -76,7 +76,7 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// waits until the signal fires.
     fn send_timeout(&self) -> Option<Duration>;
 
-    /// Enqueues `record` at once, with the trace context of `span`. The
+    /// Enqueues `record` immediately, with the trace context of `span`. The
     /// returned future completes when the broker confirms the record.
     ///
     /// # Errors
@@ -174,7 +174,7 @@ impl Sends {
     /// The flush enqueues the records in order. A full queue waits for room,
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
-    /// waits for each delivery in flight. When the signal fires, the flush
+    /// waits for each pending delivery. When the signal cancels, the flush
     /// completes each delivery that is ready, so `sent` knows its record. The
     /// result of each other delivery is unknown, so it fails `stopped`.
     ///
@@ -205,7 +205,7 @@ impl Sends {
             }
         }
 
-        // A fired signal completes `on_cancel` at once, so each later
+        // A fired signal completes `on_cancel` immediately, so each later
         // delivery only polls.
         for (delivery, span) in waits {
             let mut delivery = pin!(delivery);

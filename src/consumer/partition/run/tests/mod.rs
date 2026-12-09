@@ -1,7 +1,8 @@
 //! A run settles as its messages settle alone.
 //!
-//! The harness drives the dispatch of each key the way a key manager does:
-//! the first message alone, then each unit that `Runs` takes from the queue.
+//! The harness drives the dispatch of each key as a key manager does. The
+//! first message runs alone. Then each unit that `Runs` takes from the queue
+//! runs.
 //! The stack is retry, the dedup filter with its fold, and the leaf adapter
 //! with one probe batch definition.
 //! The model processes each message alone, in offset order.
@@ -104,7 +105,7 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// records of the key's earlier messages. The first call of each message
 /// also reads the timers of the key's earlier messages. A later call can see
 /// the timers of a run that split, because the work of a failed attempt can
-/// land.
+/// persist.
 ///
 /// Stage rejections inside runs and failed calls split a run, and the split
 /// loses no message's writes. Checkpoints of both forms and rollbacks run
@@ -124,7 +125,7 @@ fn prop_run_settles_as_singles() {
 /// no earlier checkpoint of the run recorded. The head of the key settles
 /// alone, and the other four messages run as one. The first checkpoint of
 /// calls 2 to 4 records one id, the second checkpoint of each call records
-/// none, and the run's settle records four. So eight records land.
+/// none, and the run's settle records four. So the store holds eight records.
 #[test]
 fn run_checkpoints_record_each_id_once() -> Result<()> {
     let recorded = paused(run(Script::one_key(&[Step::Checkpoint; 5], 5)))?;
@@ -132,16 +133,16 @@ fn run_checkpoints_record_each_id_once() -> Result<()> {
     Ok(())
 }
 
-/// A stage rejection splits the run of the timer and the poison after the
-/// run flushed the timer, as the work of a failed attempt can. The replay of
-/// the timer message sees that timer, and the key still settles as singles.
+/// A stage rejection splits the run of the timer and the poison. The run
+/// already flushed the timer, as a failed attempt can. The replay of the timer
+/// message sees that timer, and the key still settles as singles.
 #[test]
 fn split_run_lands_its_timer() -> Result<()> {
     let steps = [Step::Count, Step::Timer, Step::Poison];
     paused(run(Script::one_key(&steps, 2))).map(drop)
 }
 
-/// Runs `script` through the harness, checks it against the model, and gives
+/// Runs `script` through the harness, checks it against the model, and returns
 /// each dedup id that succeeded, in the order of its record.
 async fn run(script: Script) -> Result<Vec<Uuid>> {
     let raw = MemoryCellStore::new(MemoryCells::new());

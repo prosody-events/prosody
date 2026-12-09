@@ -37,9 +37,9 @@ where
         store.segment().into()
     };
 
-    // A new segment inserts at V4 and then raises, because
-    // `Segment::for_partition` is a frozen identity constructor with several
-    // callers.
+    // Prosody inserts a new segment at V4 and then raises its layout.
+    // `Segment::for_partition` must keep its signature and its V4 result,
+    // because several callers use it.
     let (mut segment, watermark) = stored.into_parts();
     if segment.version < segment_version {
         store

@@ -235,12 +235,11 @@ async fn apply_value_op(
     Ok(read == model.scratch)
 }
 
-/// Clause of the central property: the seal stores `Clean` iff nothing was
-/// buffered since the event's last drain, and a `Staged` result's frozen
-/// records equal the durable event marker the stage wrote. This is
-/// result/durable-marker CONSISTENCY (both sides freeze through
-/// [`EventMarker::frozen`]); survivor semantics are owned by the
-/// crash-equivalence suite's clears dimension in `state::tests::cell_suite`.
+/// Clause of the central property. The seal stores `Clean` if and only if
+/// nothing was buffered since the last drain of the event. A `Staged` result
+/// holds frozen records that equal the durable event marker of the stage. Both
+/// sides freeze through [`EventMarker::frozen`]. The crash-equivalence suite
+/// in `state::tests::cell_suite` owns the semantics of survivors.
 async fn stage_matches_model(
     fx: &Fixture,
     event: EventRef,
@@ -277,9 +276,10 @@ async fn stage_matches_model(
     }
 }
 
-/// Seals the event and checks the Clean-iff / result-consistency clause
-/// ([`stage_matches_model`]). The take empties the slot, so a second take
-/// finds nothing. Yields the stage result; a divergence is an error.
+/// Seals the event and checks that the seal stores `Clean` only when nothing
+/// was buffered, and that the result matches the durable marker
+/// ([`stage_matches_model`]). The take empties the slot, so a second take finds
+/// nothing. Yields the stage result. A divergence is an error.
 async fn checked_seal(
     fx: &Fixture,
     session: &Session,
@@ -299,21 +299,26 @@ async fn checked_seal(
     Ok(stage)
 }
 
-/// Drives the trace through the real session lifecycle, checking the central
-/// property's clauses (the module doc lists them): the session's own read
-/// equals a plain `Option<Bytes>` model after every operation, the seal
-/// stores `Clean` iff nothing was buffered (with the result's frozen records
-/// matching the durable marker, and an empty slot after the take), the
-/// consumed result converges, and the overlay + committed projections equal the
-/// model after every event. Errors carry the divergence reason; `Ok(())` means
-/// the trace upholds the property.
+/// Drives the trace through the real session lifecycle. The module doc lists
+/// the clauses of the central property.
 ///
-/// A mid-event `commit()` snapshots the scratch model as immediately durable:
-/// on a commit the full scratch wins, on every other outcome the durable state
-/// must equal the last `commit()`-landed snapshot (post-commit ops roll back;
-/// `commit()`-landed ops survive) — the at-least-once `commit()` contract. A
-/// `Rollback` reverts the scratch to the commit floor (or the pre-event
-/// committed value) and must report `Applied` iff anything was buffered.
+/// - The read of the session equals a plain `Option<Bytes>` model after every
+///   operation.
+/// - The seal stores `Clean` only when nothing was buffered.
+/// - The frozen records of the result match the durable marker.
+/// - The slot is empty after the take.
+/// - The overlay and committed projections equal the model after every event.
+///
+/// An error carries the reason of the divergence. `Ok(())` means the trace
+/// upholds the property.
+///
+/// A mid-event `commit()` snapshots the scratch model as durable. On a commit,
+/// the full scratch model wins. On every other outcome, the durable state must
+/// equal the last checkpoint snapshot. Ops after the checkpoint roll back, and
+/// ops that the checkpoint made durable survive. This is the at-least-once
+/// contract of `commit()`. A `Rollback` reverts the scratch model to the last
+/// checkpoint, or to the pre-event committed value. It must report `Applied`
+/// if and only if anything was buffered.
 async fn run(trace: Trace) -> Result<()> {
     let fx = Fixture::new()?;
     let mut model: Option<Bytes> = None;
@@ -339,10 +344,10 @@ async fn run(trace: Trace) -> Result<()> {
         match ev.outcome {
             Outcome::Commit => {
                 let stage = checked_seal(&fx, &session, event, ev_model.buffered).await?;
-                // The driver simulates the settle boundary's marker
-                // record — a direct dedup write, strictly after the
-                // stage (the session exposes no marker write; the real
-                // one is settlement-module-private).
+                // The driver simulates the marker record of the settle
+                // boundary with a direct dedup write after the stage. The
+                // session exposes no marker write, because the real one is
+                // private to the settlement module.
                 fx.dedup.insert(dedup_id).await?;
                 if let StageResult::Staged(staged) = stage {
                     promote_staged(&fx, staged).await?;
@@ -355,19 +360,21 @@ async fn run(trace: Trace) -> Result<()> {
                     checked_seal(&fx, &session, event, ev_model.buffered).await?
                 {
                     drop(staged);
-                    // Admission probes the raw cells. The loop-tail reads
-                    // would heal a rollback that skipped its store call.
+                    // Admission probes the raw cells. The reads at the end of
+                    // the loop would hide a rollback that skipped its store
+                    // call.
                     fx.admit_value().await?;
                 }
-                // Post-commit ops roll back to their `prev`, which the
-                // stage captured *after* the `commit()` landed — the
-                // `commit()`-landed snapshot.
+                // Ops after the checkpoint roll back to their `prev`. The
+                // stage captured `prev` after the `commit()` was durable.
+                // That is the checkpoint snapshot.
                 model = ev_model.floor.resolve(model);
             }
             Outcome::Reset => {
                 let _ = session.stage_attempt(LaterIds::default()).await;
-                // Reset restores the stage: a raw probe before the
-                // loop-tail admission, which would heal a skipped restore.
+                // Reset restores the stage. Probe the raw cells before the
+                // admission at the end of the loop, which would repair a
+                // skipped restore.
                 session.reset(RepinProof::for_test()).await;
                 assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
                 model = ev_model.floor.resolve(model);
@@ -380,18 +387,18 @@ async fn run(trace: Trace) -> Result<()> {
             }
         }
         // The scope ends after the outcome, as in production. Its end clears
-        // the shared dirty buffer.
+        // the shared dirty store.
         scope.end().await;
 
         fx.admit_value().await?;
 
-        // The shared dirty buffer is empty for the key — no per-event leak.
+        // The shared dirty store holds no cell of the key after the event.
         ensure!(
             fx.dirty.touched_collections(&key).is_empty(),
-            "the shared dirty buffer leaked past the event"
+            "the shared dirty store kept cells after the event"
         );
         // A fresh overlay read (the dirty short-circuit path) tracks the model:
-        // a leaked dirty cell would surface here as a read of uncommitted state.
+        // a dirty cell left behind would surface here as an uncommitted read.
         ensure!(
             fx.overlay_value().await? == model,
             "the overlay read diverged from the model"

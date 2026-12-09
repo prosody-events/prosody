@@ -165,7 +165,7 @@ impl Script {
     /// fault rejects the stage of each sealed attempt that writes, until the
     /// fault disarms. An attempt that writes nothing stages nothing. The end
     /// of a successful handler call can fail the attempt, as [`Work::end`]
-    /// gives.
+    /// returns.
     pub(super) fn model(&self) -> Model {
         let mut rejections = match self.fault {
             Some(Fault::Stage(ErrorCategory::Permanent, count)) => count,
@@ -243,9 +243,9 @@ impl Script {
 }
 
 impl Work {
-    /// The end of a successful handler call, after a stage that keyed state
-    /// `rejected` or not: the result of the phases, and whether the flush
-    /// returned `Ok`. A rejected stage fails the attempt `Permanent` only
+    /// The end of a successful handler call. It returns the result of the
+    /// phases and whether the flush returned `Ok`. `rejected` tells whether
+    /// the keyed-state stage failed. A rejected stage fails the attempt `Permanent` only
     /// when the object prepares, and then no flush runs. A late step fails
     /// `Transient`.
     fn end(self, rejected: bool) -> (Result<(), ErrorCategory>, bool) {

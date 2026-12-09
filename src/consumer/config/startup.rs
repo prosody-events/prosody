@@ -1,5 +1,5 @@
 //! The rules that a consumer checks before it starts, the flush budget that the
-//! check gives, the resolved `max_uncommitted`, and the start log.
+//! check returns, the resolved `max_uncommitted`, and the start log.
 
 use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
@@ -154,8 +154,8 @@ pub(crate) fn log_start(
         warn!(
             max_uncommitted = set as i64,
             max_concurrency = scheduler.max_concurrency as i64,
-            "PROSODY_MAX_UNCOMMITTED is below PROSODY_MAX_CONCURRENCY, so some handler places \
-             stay empty. Raise PROSODY_MAX_UNCOMMITTED, or unset it."
+            "PROSODY_MAX_UNCOMMITTED is below PROSODY_MAX_CONCURRENCY, so Prosody cannot run that \
+             many handlers at once. Raise PROSODY_MAX_UNCOMMITTED, or unset it."
         );
     }
 }
@@ -179,8 +179,8 @@ impl Display for StartupError {
 pub(crate) enum StartupRule {
     /// The timeout and the stall threshold give a flush budget of zero.
     #[error(
-        "the handler timeout {} and the stall threshold {} leave no time for the end of an \
-         event. Set PROSODY_TIMEOUT above zero and below PROSODY_STALL_THRESHOLD.",
+        "the handler timeout {} and the stall threshold {} leave no time to finish the \
+         batch work of an event. Set PROSODY_TIMEOUT above zero and below PROSODY_STALL_THRESHOLD.",
         format_duration(*timeout),
         format_duration(*stall)
     )]
@@ -193,9 +193,9 @@ pub(crate) enum StartupRule {
 
     /// Runs are on, and `max_uncommitted` is below twice the run length.
     #[error(
-        "the max_uncommitted {value} is below twice the run length {run_length}, so one run can \
-         hold every message permit. Set PROSODY_MAX_UNCOMMITTED to at least {}, unset it, or \
-         lower PROSODY_MAX_RUN_LENGTH.",
+        "PROSODY_MAX_UNCOMMITTED {value} is below twice PROSODY_MAX_RUN_LENGTH {run_length}, so \
+         one run can use every uncommitted message slot, and no other key can start. Set \
+         PROSODY_MAX_UNCOMMITTED to at least {}, unset it, or lower PROSODY_MAX_RUN_LENGTH.",
         run_length.saturating_mul(2)
     )]
     MaxUncommitted {

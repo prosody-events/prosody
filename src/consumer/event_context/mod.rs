@@ -193,12 +193,12 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
-    /// Applies held application timer calls. Prosody builds the change and
-    /// calls this method at each checkpoint (`commit()`) and at the end of the
-    /// attempt, with the calls that no earlier flush took. The default
-    /// replays the change through the timer calls of this context. A context
-    /// that wraps another forwards this method. The handler's own context
-    /// holds `send` and `excise`, so a wrapper below it keeps their defaults.
+    /// Applies held application timer calls. Prosody calls this method at each
+    /// checkpoint (`commit()`) and at the end of the attempt. It passes the
+    /// calls that no earlier flush applied. The default replays the change
+    /// through the timer calls of this context. A context that wraps another
+    /// forwards this method. The handler's own context holds `send` and
+    /// `excise`, so a wrapper below it keeps their defaults.
     ///
     /// # Errors
     ///
@@ -211,17 +211,17 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     }
 
     /// Holds a record for `topic` and `key` until the next mid-handler
-    /// commit or the end of the attempt. The payload serializes now. When the
-    /// producer keeps a duplicate cache, Prosody drops a record whose event
-    /// id the producer already sent, or the attempt already holds, for the
-    /// topic and key. The flush sends the held records in call order, and a
+    /// commit or the end of the attempt. The payload serializes now. The
+    /// producer can keep a duplicate cache. Then Prosody drops a record for
+    /// the same topic and key when the producer already sent its event id, or
+    /// the attempt already holds it. The flush sends the held records in call order, and a
     /// failed delivery fails the attempt.
     ///
     /// # Errors
     ///
-    /// Returns [`BatchAccessError::Unregistered`] without a producer, as in direct
-    /// mode and the low-level consumers, and [`BatchAccessError::Terminated`] when a
-    /// record would join an attempt whose handler call returned. A payload
+    /// Returns [`BatchAccessError::Unregistered`] when the consumer has no
+    /// producer, as in direct mode. Returns [`BatchAccessError::Terminated`]
+    /// when the handler call of the attempt already returned. A payload
     /// that does not serialize fails `Permanent`.
     fn send(
         &self,
@@ -287,10 +287,10 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`BatchAccessError::Terminated`] after the handler call returned,
-    /// [`BatchAccessError::Unregistered`] when this context's subscription did not
-    /// register the handle, and [`BatchAccessError::Busy`] while another guard of the
-    /// batch is alive.
+    /// Returns [`BatchAccessError::Terminated`] after the handler call
+    /// returned. Returns [`BatchAccessError::Unregistered`] when the
+    /// subscription did not register the handle. Returns
+    /// [`BatchAccessError::Busy`] while another guard of the batch lives.
     fn batch<'a, F: Factory>(
         &'a self,
         handle: &Handle<F>,
@@ -324,37 +324,36 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     }
 
     /// Makes the work of the attempt durable inside the handler call. It
-    /// flushes the held sends, timer calls, and batch objects through both
-    /// phases. Then it stages and promotes every keyed-state collection that
+    /// flushes the held sends, timer calls, and batch objects through the two
+    /// phases of [`crate::batch`]. Then it stages and promotes every keyed-state collection that
     /// the attempt changed. A later failure of the attempt does not undo it,
     /// so the handler must give the same result when it runs again.
     ///
-    /// In a run, at message k, it also completes messages 1 to k − 1, so a
-    /// later failure of the run never processes them again. Their offsets
+    /// In a run, a commit at message k also makes messages 1 to k − 1 durable.
+    /// A later failure of the run does not process them again. Their offsets
     /// and hooks still wait for the end of the run. A dropped commit cancels
-    /// only its wait: its steps run to their end.
+    /// only its wait. Its steps run to their end.
     ///
     /// # Errors
     ///
     /// Returns the error of [`state`](Self::state) when the context has no
-    /// keyed-state session, `Terminated` after the handler call returned or
-    /// when shutdown stops a step, [`StateAccessError::Flush`] when a flush
-    /// failed, and the store's error
-    /// when it rejected the stage.
+    /// keyed-state session. Returns `Terminated` after the handler call
+    /// returns or when shutdown stops a step. Returns
+    /// [`StateAccessError::Flush`] when a flush fails. Returns the error of
+    /// the store when it rejects the stage.
     fn commit(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send {
         checkpoint(self)
     }
 
-    /// Rebuilds this context re-pinned to the session's current attempt
-    /// epoch. Wrapper contexts forward it, as they forward
-    /// [`state`](Self::state). Gated by [`RepinProof`], so only its mint sites
-    /// produce a live view. A leaked stale clone can never re-pin itself.
+    /// Rebuilds this context for the current attempt epoch of the session.
+    /// Wrapper contexts forward it, as they forward [`state`](Self::state). It
+    /// needs a [`RepinProof`], which only the `settle` module can make. A
+    /// leaked stale clone cannot rebuild itself.
     ///
-    /// The leaf rebuilds into a **fresh** inner cell, so a leaked clone of the
-    /// prior context keeps its stale pin (and stays fenced). An invalidated
-    /// context (its inner already stored `None`) stays invalidated — re-pin
-    /// must never resurrect it. Wrapper contexts forward to their inner,
-    /// recursively, so the fence reaches the whole stack.
+    /// The leaf rebuilds into a fresh inner cell, so a leaked clone of the
+    /// prior context keeps its stale epoch and stays fenced. An invalidated
+    /// context stays invalidated. Wrapper contexts forward to their inner
+    /// context, so the fence reaches the whole stack.
     #[must_use]
     fn redispatch(&self, proof: RepinProof) -> Self;
 

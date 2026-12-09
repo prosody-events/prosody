@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// The tables of one subscription's definitions, as a list: `()`, or a
 /// [`Head`] and the rest of the list. Each step visits only the definitions
-/// that the attempt used, and joins the steps of all objects, so they run
+/// that the attempt used. It joins the steps of all objects, so they run
 /// concurrently. The list is static, so the joins allocate nothing.
 pub trait Tables: Clone + Send + Sync + 'static {
     /// The locked objects of one attempt: one entry for each definition.
@@ -34,16 +34,16 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// The subscription of the list. A list with no table has none.
     fn subscription(&self) -> Option<&Arc<BatchRegistration>>;
 
-    /// Locks each used slot in `row`. The object of a taken out slot ends by a
-    /// drop with its guard, without `abort`.
+    /// Locks each used slot in `row`. The object of a slot that a live guard
+    /// locks ends when its guard drops, without `abort`.
     fn lock(&self, row: &Row, used: u8) -> Locked<Self>;
 
     /// Empties each used slot in `row`.
     fn clear(&self, row: &Row, used: u8);
 
     /// Phase 1: prepares each object that has a prepare, and flushes each
-    /// other object. An object of a merger joins the merger when `share` lets it.
-    /// Returns the votes of phase 1.
+    /// other object. An object of a merger joins the merger when `share` lets
+    /// it. Returns the result of phase 1.
     fn phase_one<'a>(
         held: &'a mut Self::Entries,
         share: Sharing,
@@ -51,8 +51,8 @@ pub trait Tables: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Tally> + Send + 'a;
 
     /// Reports `ready` to the merger of each object that a group prepared, and
-    /// waits for each decision. Returns the votes of all objects after the
-    /// decisions.
+    /// waits for each approval. Returns the result of all objects after the
+    /// approvals.
     fn decide<'a>(
         held: &'a mut Self::Entries,
         joined: &'a PhaseOneOk,
@@ -69,8 +69,8 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Takes the most severe failure.
     fn worst(held: &mut Self::Entries) -> Option<BatchFailure<Self::Error>>;
 
-    /// Whether an object of `held` reached its limit after `calls` calls of
-    /// a run.
+    /// Whether an object of `held` has reached its limit after `calls` calls
+    /// of a run.
     fn at_limit(held: &Self::Entries, calls: usize) -> bool;
 
     /// The longest merger wait of the objects of `held`, or zero when none has
@@ -111,15 +111,14 @@ pub trait Head: Clone + Send + Sync + 'static {
 /// guard locks.
 pub(crate) type Locked<T> = (<T as Tables>::Entries, Option<&'static str>);
 
-/// Proof that every phase-1 step of a run returned `Ok`. Only `phases` makes
-/// it. An object reports `ready` to its merger only with it.
+/// Proof that every phase-1 step of the attempt returned `Ok`. Only `phases`
+/// makes it. An object reports `ready` to its merger only with it.
 pub struct PhaseOneOk(());
 
-/// Proof that every phase-1 step of a run succeeded, and that each merger that
-/// prepared the run's work decided. Phase 2 takes it, and only `phases` makes
-/// it, from the votes and the decisions of the same run. So a prepared
-/// object flushes only after every other step of phase 1 succeeded, and
-/// after each prepared merger of the run decided.
+/// Proof that every phase-1 step of the attempt succeeded, and that each
+/// merger that prepared the work of the attempt approved its group. Phase 2
+/// takes it. Only `phases` makes it, from the results of phase 1 and the
+/// approvals of the same attempt.
 pub struct AllDecided(());
 
 impl<K: Send + Sync + 'static, B: Batch> Head for Arc<Table<K, B>> {
@@ -278,12 +277,14 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 
 /// Runs phase 1 on `held` concurrently with the stage that `stage` starts
 /// and the flush of the held work. When every step of phase 1 succeeded and
-/// keyed state voted `Ready`, each object that a merger's group prepared
-/// reports `ready`. Phase 2 runs once each such merger decided. An object that
-/// a merger returned prepares alone again first. Returns the most severe
-/// failure. A rejected stage is a failure only when an object of the run
-/// prepares. The stage starts inside, and the caller pins the flush of the
-/// held work, so each future takes space in the attempt's future only once.
+/// the stage returned `Ready`, each object that a merger's group prepared
+/// reports `ready`. Phase 2 runs once each such merger approved its group. An
+/// object that a merger returned prepares alone again first.
+///
+/// Returns the most severe failure. A rejected stage is a failure only when
+/// an object of the attempt prepares. The stage starts inside this function.
+/// The caller pins the flush of the held work. Each future then takes space
+/// in the attempt's future once.
 pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Entries,
     share: Sharing,
@@ -298,8 +299,8 @@ where
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
     let (vote, tally, effect) = join3(stage(), T::phase_one(held, share, signal), effects).await;
-    // The tally of `decide` repeats the phase-1 check. This check comes first
-    // so that a run with a failed step reports `ready` to no merger.
+    // The result of `decide` repeats the phase-1 check. This check comes first
+    // so that an attempt with a failed step reports `ready` to no merger.
     if vote == StageVote::Ready
         && !tally.failed
         && effect.is_none()

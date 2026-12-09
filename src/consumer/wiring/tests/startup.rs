@@ -85,14 +85,16 @@ impl Arbitrary for Startup {
     }
 }
 
-/// The startup check passes exactly when every startup rule holds. Its error
-/// lists each rule that fails, one line each, in rule order. The flush budget
-/// must be above zero. A passed limit is the largest duration whose four
-/// times fits in the timeout and in the stall threshold less the timeout.
-/// When the run length is above 1, the resolved `max_uncommitted` must be at
-/// least twice the run length. Each line names its variables, and each value
-/// follows its name. An unset `max_uncommitted` takes the derived value,
-/// which a passed check returns. Without scheduler settings it takes 64.
+/// The startup check passes exactly when every startup rule holds. The flush
+/// budget must be above zero. A passed limit is the largest duration whose
+/// four times fits in the timeout and in the stall threshold less the
+/// timeout. When the run length is above 1, the resolved `max_uncommitted`
+/// must be at least twice the run length.
+///
+/// The error lists each rule that fails, one line each, in rule order. Each
+/// line names its variables, and each value follows its name. An unset
+/// `max_uncommitted` takes the derived value, which a passed check returns.
+/// Without scheduler settings it takes 64.
 #[quickcheck]
 fn prop_startup_check(input: Startup) -> Result<()> {
     let mut consumer = consumer_config("startup-check")?;
@@ -221,7 +223,10 @@ fn named(rule: &StartupRule) -> [String; 3] {
         StartupRule::MaxUncommitted { value, run_length } => [
             "PROSODY_MAX_UNCOMMITTED".to_owned(),
             "PROSODY_MAX_RUN_LENGTH".to_owned(),
-            format!("max_uncommitted {value} is below twice the run length {run_length},"),
+            format!(
+                "PROSODY_MAX_UNCOMMITTED {value} is below twice PROSODY_MAX_RUN_LENGTH \
+                 {run_length},"
+            ),
         ],
     }
 }

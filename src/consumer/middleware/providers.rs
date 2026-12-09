@@ -1,7 +1,7 @@
 //! The leaf adapter and the basic handler providers.
 //!
 //! [`LeafHandler`] wraps the user's handler at the inner end of the
-//! middleware chain. The cloning providers vend one handler instance for each
+//! middleware chain. The cloning providers give one handler instance to each
 //! Kafka topic-partition.
 //!
 //! # Available Providers
@@ -45,11 +45,12 @@ use crate::timers::Trigger;
 use super::run::{CallHandler, RunMessages};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
-/// The chain terminator that [`into_provider`] mints around the user's
-/// handler. It holds the subscription's batch tables and the outbox of the
-/// handler's sends. It ends each attempt in the phases that [`crate::batch`]
-/// describes. The handler's context holds its sends and application timer
-/// calls until a checkpoint (`commit()`) or the end of the attempt.
+/// The last layer of the chain. [`into_provider`] creates it around the user's
+/// handler. It contains the batch tables of the subscription and the outbox of
+/// the handler's sends. It ends each attempt in the phases that
+/// [`crate::batch`] describes. The handler's context queues its sends and
+/// application timer calls until a checkpoint (`commit()`) or the end of the
+/// attempt.
 ///
 /// The leaf's settlement classification is final on both sides, because the
 /// leaf result is the event's own outcome. Each framework wrapper then
@@ -83,7 +84,7 @@ impl<H> LeafHandler<H> {
     /// Wraps the user's leaf handler without batches or a producer. The only
     /// production caller is
     /// [`into_provider`](super::HandlerMiddleware::into_provider). No phase
-    /// of this leaf takes the signal, so its floor is zero.
+    /// of this leaf reads the signal, so its minimum phase time is zero.
     pub(crate) fn new(handler: H) -> Self {
         Self {
             handler,
@@ -96,8 +97,8 @@ impl<H> LeafHandler<H> {
 
 impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
-    /// subscription and the outbox of its sends. The flush budget is the phase
-    /// floor of an attempt that joins no merger.
+    /// subscription and the outbox of its sends. The flush budget is the
+    /// minimum phase time of an attempt that uses no merger.
     pub(crate) fn with_tables(handler: H, tables: T, outbox: O, limit: FlushBudget) -> Self {
         Self {
             handler,
@@ -225,7 +226,7 @@ where
 }
 
 /// The end returns the run's objects, so `post_flush` runs before the first
-/// `after_commit` of the run. The end joins mergers unless a message that ran
+/// `after_commit` of the run. The end waits for the mergers unless a message that ran
 /// requests a result.
 impl<H, T, O> CallHandler for LeafHandler<H, T, O>
 where

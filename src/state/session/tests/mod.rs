@@ -135,7 +135,7 @@ impl Fixture {
         self.session_with_cancel(event, self.cancel_rx.clone())
     }
 
-    /// Mints a session for `event` over a caller-owned cancel watch. Production
+    /// Creates a session for `event` over a caller-owned cancel watch. Production
     /// gives each event its own cancel signal. The fixture's shared channel
     /// cannot terminate one event alone, which the stale-clone containment
     /// test needs.
@@ -159,12 +159,12 @@ impl Fixture {
         }))
     }
 
-    /// The Value bytes a fresh session reads **through its overlay** — the
-    /// dirty short-circuit then the committed fall-through — minted over the
-    /// shared dirty workspace. Unlike
-    /// [`committed`](Self::committed), a dirty cell left behind
-    /// by a prior event surfaces here, so this is what catches the
-    /// read-of-uncommitted corruption.
+    /// The Value bytes that a fresh session reads **through its overlay**. The
+    /// dirty store answers first, then the committed store. The session is
+    /// created over the shared dirty store. Unlike
+    /// [`committed`](Self::committed), a dirty cell that an earlier event left
+    /// behind shows here. So this read catches a read that returns uncommitted
+    /// data.
     async fn overlay_value(&self) -> Result<Option<Bytes>> {
         let probe = EventRef::Message {
             dedup_id: Uuid::from_u128(u128::MAX - 1),
@@ -301,7 +301,7 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
     // Event 1 completes: its context is invalidated (cancel latched, exactly
     // what `PartitionEventContext::invalidate` does after every dispatch) and its
-    // scope ends, clearing event 1's dirty range.
+    // scope ends, clearing the dirty cells of event 1.
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
     scope1.end().await;

@@ -39,9 +39,9 @@ where
     ) where
         C: EventContext<Payload = T::Payload>,
     {
-        // Invoke the inner FallibleHandler EXACTLY ONCE, then hand its single
-        // result to the shared settle boundary. `settle` fires EXACTLY
-        // ONE apply hook, so the per-invocation invariant holds.
+        // Invoke the inner FallibleHandler once, then pass its single result
+        // to the shared settle boundary. `settle` fires one apply hook, so
+        // the per-invocation invariant holds.
         let (inner_message, uncommitted_offset) = message.into_inner();
         let result =
             FallibleHandler::on_message(self, context.clone(), inner_message, demand_type).await;

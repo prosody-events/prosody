@@ -1,6 +1,6 @@
-//! The leaf's part in a run: each call, the end, and the cleanup of a run
-//! that does not end. The end finds the gate that the calls kept open, and it
-//! applies their work once.
+//! The leaf handler's part in a run: each call, the end, and the cleanup of a
+//! run that does not end. The end finds the gate that the calls kept open, and
+//! it flushes their work once.
 
 use super::Flushed;
 use super::attempt::{AttemptCleanup, finish, serve};
@@ -16,15 +16,16 @@ use crate::state::session::sealed::StateLifecycle;
 use std::pin::pin;
 use std::time::Duration;
 
-/// One call of a run. The first call arms the attempt gate, and every call
-/// leaves it open, so the call's batch work, sends, and timer changes wait
+/// One call of a run. The first call opens the attempt gate. Every call leaves
+/// it open. The batch work, sends, and timer changes of each call then wait
 /// for the end of the run. A failed call leaves its objects for the run's
 /// abort. A guard that is still alive when the call returns fails the call.
-/// A checkpoint in the call runs its flush on the serve beside the call, as
-/// in a single attempt, and a failed serve fails the call.
 ///
-/// After each call, a used object at its limit or above cuts the run. So a
-/// run passes the limit by the work of one call at most.
+/// A commit in the call flushes as in a single attempt. A failed flush fails
+/// the call.
+///
+/// After each call, an object with work at its limit or above cuts the run.
+/// A run passes the limit by the work of one call at most.
 pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -55,7 +56,8 @@ where
         return Err(AttemptError::Phase { output, failure });
     }
 
-    // The slots lock under the gate mutex, and the objects answer outside it.
+    // The slots lock under the gate mutex. The size of each object is read
+    // after the lock ends.
     let gate = holds.run_view();
     let ((held, guard_alive), calls) = gate.end_call(tables);
     if let Some(batch) = guard_alive {
@@ -68,8 +70,8 @@ where
     Ok(Flushed::new(output, T::Objects::default()))
 }
 
-/// Ends a run whose first call returned `output`: applies the held work of
-/// every call once, and stages keyed state with `list`. The end never arms
+/// Ends a run whose first call returned `output`: flushes the held work of
+/// every call once, and stages keyed state with `list`. The end never opens
 /// the gate. `join` is whether its objects may join mergers.
 pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,

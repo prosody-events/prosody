@@ -1,4 +1,4 @@
-//! Marker rows decode by coordinate and keep a valid run list.
+//! Marker rows decode by coordinate and keep valid later ids.
 
 use super::super::super::encoding::Encoding;
 use super::super::{CellCorruptReason, decode_marker_row};
@@ -11,7 +11,7 @@ use color_eyre::eyre::Result;
 use quickcheck::QuickCheck;
 
 /// Coordinates select the marker shape. Both rows require a valid payload.
-/// Both rows keep a run list whose length is a multiple of 16, and reject
+/// Both rows keep later ids whose length is a multiple of 16, and reject
 /// any other length.
 #[test]
 fn prop_marker_slice_decodes_by_coordinate() {
@@ -97,7 +97,7 @@ fn prop_marker_slice_decodes_by_coordinate() {
             state.committed.as_ref().map(|marker| marker.run.as_bytes()),
             Some(run.as_slice())
         );
-        // Prefix every generated coordinate with 2, outside both valid addresses.
+        // Prefix every generated coordinate with 2, outside both valid marker coordinates.
         let invalid: Vec<_> = [2_u8].into_iter().chain(coordinate).collect();
         Ok(matches!(
             decode_marker_row(

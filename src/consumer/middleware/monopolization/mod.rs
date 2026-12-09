@@ -355,9 +355,9 @@ impl<T> MonopolizationHandler<T> {
         let window_nanos = self.window_duration.as_nanos() as u64;
         let window_start = now_nanos.saturating_sub(window_nanos);
 
-        // Clamp each interval to the window and sum directly — equivalent to
-        // intersecting with a single-interval set, without allocating one per
-        // event (intervals outside the window saturate to zero length).
+        // Clamp each interval to the window and sum the lengths. This equals an
+        // intersection with a single-interval set, but allocates no set for
+        // each event. An interval outside the window clamps to zero length.
         let key_time_nanos: u64 = intervals
             .iter()
             .map(|iv| {

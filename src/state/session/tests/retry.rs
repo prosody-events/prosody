@@ -1,5 +1,5 @@
-//! A failed stage keeps the dirty buffer whole, so the seal's repeat stages
-//! the same changes.
+//! A failed stage keeps the dirty store intact, so the repeat of the seal
+//! stages the same changes.
 
 use super::{Fixture, message, promote_staged, seal};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
@@ -10,18 +10,19 @@ use crate::state::{StateName, StateType};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail};
 
-/// A collection that fails mid-stage leaves the buffer **whole**. The drain
-/// runs only after every collection staged, never per collection. The seal
-/// repeats the transient failure, stages the same buffered ops again, and
-/// converges once the store heals. A per-collection (or pre-error) drain
-/// would leave the healed repeat with an empty buffer.
+/// A collection that fails mid-stage leaves the buffer intact. The drain runs
+/// only after every collection staged, never per collection. The seal repeats
+/// the transient failure and stages the same buffered ops again. It succeeds
+/// when the store recovers. A drain per collection, or a drain before the
+/// error, would leave the repeat with an empty buffer.
 #[tokio::test(start_paused = true)]
 async fn failed_stage_repeats_with_the_buffer_whole() -> Result<()> {
     let fx = Fixture::with_collections(&["cart", "wishlist"])?;
     let cart = fx.value_name.clone();
     let wishlist = StateName::try_new("wishlist")?;
-    // Poison wishlist's stage two times: `write_provisional` fails Transient
-    // while cart (racing under buffer_unordered) may or may not stage first.
+    // Inject a fault in the stage of wishlist twice. `write_provisional` fails
+    // Transient, while cart (racing under buffer_unordered) may or may not
+    // stage first.
     fx.set_poison(Some(Poison::Limited(
         Box::new(Poison::WriteProvisional(
             wishlist.clone(),

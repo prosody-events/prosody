@@ -1,41 +1,41 @@
-//! The per-partition dirty cell workspace.
+//! The per-partition dirty store of cells.
 //!
-//! [`DirtyStore`] is the in-memory write buffer the [`Overlay`] reads and
-//! writes: handler `set`/`clear` ops land here as the latest staged outcome per
-//! cell, and the seal reads them back when it stages provisional cells. It
-//! holds, per cell, just [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`] —
-//! single-writer-per-key makes every cell last-writer-wins, so there is no op
-//! algebra and no compaction fold.
+//! [`DirtyStore`] is the in-memory write buffer that the [`Overlay`] reads and
+//! writes. A handler `set` or `clear` stores the latest outcome per cell here.
+//! The seal reads the cells back when it stages provisional cells. Each cell
+//! holds only [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`]. One handler
+//! owns a key at a time, so every cell is last-writer-wins. There is no op
+//! algebra and no compaction.
 //!
 //! # Two layers
 //!
 //! [`DirtyStore`] has a base [`Layer`] and a call layer over it. A single
-//! event writes only the base. In a run, the first call writes the base, and
-//! each later call writes the call layer, which folds into the base before the
-//! next call. So a `rollback()` in a run discards only the current call's
+//! event writes only the base. In a run, the first call writes the base.
+//! Each later call writes the call layer. The call layer merges into the base
+//! before the next call. So a `rollback()` in a run discards only the current call's
 //! changes. Reads, stages, and checkpoints read the call layer over the base.
 //!
 //! # One shared structure, per-key sub-ranges
 //!
 //! Each layer is **one per-partition shared** [`scc::TreeIndex`] keyed by
 //! `DirtyKey` = `(key, state_type, name, cell)`, ordered so a single event's
-//! cells (one Kafka `key`) form a contiguous sub-range. Single-writer-per-key
-//! makes one key's sub-range exclusively owned during its event, so
-//! [`Layer::clear_event`] (a point-removal sweep over that key's
-//! sub-range — see [`remove_span`] for why not `remove_range_sync`) is
-//! race-free, with no `Mutex` and no per-event map; its only allocation is
-//! the doomed-key snapshot, bounded by what the event buffered. The full
-//! `(state_type, name)` in the key prevents same-key / different-collection
-//! collisions in the shared tree.
+//! cells (one Kafka `key`) form a contiguous sub-range. One handler owns a key
+//! at a time, so one key's sub-range has one writer during its event.
+//! [`Layer::clear_event`] sweeps that sub-range with point removals. See
+//! [`remove_span`] for why it does not use `remove_range_sync`. The sweep needs
+//! no `Mutex` and no per-event map. Its only allocation is the snapshot of the
+//! keys to remove, which the cells of the event bound. The full
+//! `(state_type, name)` in the key keeps collections of one key apart in the
+//! shared tree.
 //!
-//! Section clears ride a **sibling marker tree**: [`Layer::clear_section`]
-//! upserts a *dirty clear marker* keyed `(key, state_type, name, section)` and
-//! discards the section's already-buffered cells, so from that program point
-//! the section reads as deleted and later `set`s repopulate it. The overlay
-//! consults the marker on reads ([`Layer::section_cleared`]);
-//! [`Layer::cleared_sections`] reports a collection's cleared sections beside
-//! its cells; [`Layer::clear_event`] / [`Layer::remove_collection`] sweep both
-//! trees.
+//! Section clears use a second tree for dirty clear markers.
+//! [`Layer::clear_section`] stores a *dirty clear marker* keyed
+//! `(key, state_type, name, section)` and discards the buffered cells of the
+//! section. Later reads see the section as deleted. Later `set`s fill it
+//! again. The overlay reads the marker through [`Layer::section_cleared`].
+//! [`Layer::cleared_sections`] reports the cleared sections of a collection
+//! beside its cells. [`Layer::clear_event`] and [`Layer::remove_collection`]
+//! sweep both trees.
 //!
 //! The dirty store is volatile and discarded at each settle/attempt boundary —
 //! it is **never** a durability or recovery source. Crash recovery runs off the
@@ -74,10 +74,10 @@ const COLLECTIONS_INLINE: usize = 4;
 /// coordinate-ordered.
 pub type CellSnapshot = SmallVec<[(CellKey, DirtyVal); CELLS_INLINE]>;
 
-/// One collection's dirty cells in committed-write form (`(cell, data)`),
-/// owned and coordinate-ordered — the [`CellStore::write_resolved`] input
-/// shape, inline like [`CellSnapshot`] so the stage of a Value or a small
-/// Map/Deque allocates nothing.
+/// One collection's dirty cells in committed-write form `(cell, data)`, owned
+/// and in coordinate order. [`CellStore::write_resolved`] takes this shape as
+/// input. The cells are inline, like [`CellSnapshot`], so the stage of a Value
+/// or a small Map or Deque allocates nothing.
 ///
 /// [`CellStore::write_resolved`]: crate::state::store::CellStore::write_resolved
 pub type ResolvedCells = SmallVec<[(CellKey, Option<Bytes>); CELLS_INLINE]>;
@@ -140,23 +140,24 @@ impl Layer {
     }
 
     /// Buffers a dirty clear marker for one collection-section and discards
-    /// the section's already-buffered cells: from this program point the
-    /// section reads as deleted, and later `set`s repopulate it —
-    /// last-writer-wins per cell plus the marker, no op algebra. Discarding
-    /// buffered `Cleared` cells too is sound: under the marker they read
-    /// identically (absent), and the durable clear's gap erase subsumes every
-    /// pre-marker outcome — the seal skips a `Cleared` cell in a cleared
-    /// section for the same reason. Race-free per key for the same reason as
-    /// [`Self::clear_event`].
+    /// the section's already-buffered cells. Later reads see the section as
+    /// deleted, and later `set`s fill it again. Each cell is last-writer-wins,
+    /// and the marker adds no op algebra.
+    ///
+    /// Discarding buffered `Cleared` cells is safe. Under the marker they read
+    /// as absent. The gap erase of the durable clear removes every outcome that
+    /// came before the marker. For the same reason, the seal skips a `Cleared`
+    /// cell in a cleared section. One writer per key makes this call safe for
+    /// the same reason as [`Self::clear_event`].
     pub fn clear_section(&self, collection: &CollectionId, section: Section) {
         self.markers
             .upsert_sync(marker_key(collection, section), ());
         remove_span(&self.entries, SectionScope::range(collection, section));
     }
 
-    /// Whether a dirty clear marker stands for the collection-section — the
-    /// [`Overlay`] read hook. Lock-free [`scc::TreeIndex::peek_with`] for the
-    /// reason on [`Self::lookup`].
+    /// Whether a dirty clear marker covers the section of the collection. The
+    /// [`Overlay`] calls it on reads. It uses the lock-free
+    /// [`scc::TreeIndex::peek_with`] for the reason on [`Self::lookup`].
     ///
     /// [`Overlay`]: crate::state::overlay::Overlay
     #[must_use]
@@ -166,13 +167,14 @@ impl Layer {
             .is_some()
     }
 
-    /// The cell's buffered outcome, if any — the [`Overlay`] point lookup.
+    /// The buffered outcome of the cell, if any. The [`Overlay`] calls it for
+    /// a point lookup.
     ///
-    /// Uses the lock-free [`scc::TreeIndex::peek_with`], not `read_sync`: a
-    /// [`DirtyVal`] is replaced wholesale by [`Self::set_owned`]/[`Self::clear`]
-    /// (never interior-mutated), so the lock-free snapshot read is exactly
-    /// right — and it avoids `read_sync`'s lock-retry loop, which spins
-    /// forever on a key that a drain just removed.
+    /// Uses the lock-free [`scc::TreeIndex::peek_with`], not `read_sync`. A
+    /// [`DirtyVal`] is replaced as a whole by [`Self::set_owned`] and
+    /// [`Self::clear`] and never changed in place, so a lock-free read is
+    /// correct. `read_sync` retries its lock forever on a key that a drain just
+    /// removed.
     ///
     /// [`Overlay`]: crate::state::overlay::Overlay
     #[must_use]
@@ -219,9 +221,9 @@ impl Layer {
     }
 
     /// Discards one collection's buffered outcomes and dirty clear markers.
-    /// Race-free because every caller holds the session operation gate
-    /// (`SessionGate` in [`crate::state::session`]) for its whole body, so no
-    /// other session op can interleave with the drain.
+    /// Every caller holds the session operation gate (`SessionGate` in
+    /// [`crate::state::session`]) for its whole body. So no other session op
+    /// can run during the drain.
     pub fn remove_collection(&self, collection: &CollectionId) {
         remove_span(&self.entries, CollectionScope::range(collection));
         remove_span(&self.markers, MarkerCollectionScope::range(collection));

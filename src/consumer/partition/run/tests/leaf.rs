@@ -84,7 +84,7 @@ pub(super) type Times = Vec<CompactDateTime>;
 /// The indices that a key's count lists, as one call read them.
 pub(super) type Read = Vec<usize>;
 
-/// The leaf: runs each message's step, and records what each call read, how
+/// The leaf. It runs each message's step. It records what each call read, how
 /// many calls and hooks ran, and the order of the commit and abort hooks. Each
 /// call returns its message's offset. With a signal, call `at` sends its phase.
 /// With a batch, each call first holds its message in the probe object.
@@ -255,8 +255,8 @@ impl Leaf {
                 count.rollback().await;
                 Ok(())
             }
-            // A count, a healed, or a repeat step. A pass, a poison, or a
-            // timer step returned above.
+            // Steps that count, heal, or repeat share this arm. Steps that
+            // pass, poison, or set a timer returned above.
             _ => Ok(()),
         }
     }

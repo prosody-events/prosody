@@ -65,7 +65,7 @@ fn checksums_match_baseline() -> Result<()> {
         ),
         (
             "20261205_add_keyed_state_run_dedup.cql",
-            "9de165a42ad9a0e1b1dedaf92616436eaea43f72f8d63d9208a225caf370ff85",
+            "ed3a09f5b3cc84171977a412aa183636c6ae673478e25050777eb76405f41f86",
         ),
     ]
     .into();

@@ -104,11 +104,13 @@ pub(super) fn check_count(
 }
 
 /// Checks what each call of `leaf` read against the model, and what each
-/// first call read against the `visible` timers. Also checks that each call
-/// got one apply hook, that each commit and checkpoint step committed, that
-/// each whole checkpoint followed the records of the key's earlier messages,
-/// that the commit hooks of each key fire in offset order, and that the abort
-/// hooks of a discarded run fire newest first.
+/// first call read against the `visible` timers. It also checks these facts:
+///
+/// - Each call got one apply hook.
+/// - Each commit and checkpoint step committed.
+/// - Each whole checkpoint followed the records of the key's earlier messages.
+/// - The commit hooks of each key fire in offset order.
+/// - The abort hooks of a discarded run fire newest first.
 pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<()> {
     for (index, attempt, read) in leaf.reads.lock().iter() {
         // The call appended its own index last.
@@ -117,8 +119,8 @@ pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<
         };
         let read: BTreeSet<usize> = before.iter().copied().collect();
         let settled = &model.settled[*index];
-        // A checkpoint at message k commits the writes of calls 1 to k, so a
-        // replay of an earlier message can read the writes of later ones.
+        // A checkpoint at message k commits the writes of calls 1 to k. A
+        // replay of an earlier message can then read the writes of later calls.
         let first = *attempt == 1 && read == *settled;
         let key = usize::from(script.messages[*index].0);
         let later = *attempt > 1 && read.is_superset(settled) && read.is_subset(&model.lists[key]);

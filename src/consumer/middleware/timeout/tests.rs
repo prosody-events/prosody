@@ -239,9 +239,11 @@ async fn timeout_cancels_a_handler_that_uses_the_whole_budget() -> color_eyre::R
 /// with a warning, only while the handler call runs. When the phases of the
 /// attempt started, it only marks their deadline. A phase start of an
 /// earlier attempt never counts. A timeout past the range of the clock never
-/// cancels. The handler runs once, the event ends when the handler or the
-/// cancel ends it, and the cancel flag is clear afterwards. A delay is even
-/// and a timeout is odd, so no case ties.
+/// cancels.
+///
+/// The handler runs once, the event ends when the handler or the cancel ends
+/// it, and the cancel flag is clear afterwards. A delay is even and a timeout
+/// is odd, so no case ties.
 #[test]
 fn prop_timeout_cancels_only_an_overrun() {
     fn property(

@@ -43,11 +43,11 @@ type CountingBackend = MemoryBackend<MemoryDeduplicationStore, CountingCell>;
 type CountingSession = KeyedStateSession<CountingBackend, ()>;
 
 /// A single-collection session over a fresh key (row isolation) whose lower
-/// store counts every read the stage issues. Keeps the counting-store handle
-/// (shares the session's op counters), the shared dirty workspace (read for the
-/// stage's input truth before the seal drains it), the dedup store (records
-/// the message marker so a promoted stage's committed projection resolves), and
-/// the collection id / name.
+/// store counts every read the stage issues. The fixture holds four things.
+/// The counting-store handle shares the op counters of the session. The dirty
+/// store gives the stage input before the seal drains it. The dedup store
+/// records the message dedup id, so the committed projection of a promoted
+/// stage resolves. The collection id and name complete the fixture.
 struct CountingFixture {
     session: CountingSession,
     counting: CountingCell,

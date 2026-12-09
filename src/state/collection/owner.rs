@@ -185,8 +185,9 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
-        // Unwitnessed by design: the commit's steps run on their own task,
-        // which takes the gate, so a dropped commit still runs to its end.
+        // This call takes no permit by design. The steps of the commit run on
+        // their own task. That task takes the gate, so a dropped commit still
+        // runs to its end.
         session.commit(state_type, name).await
     }
 

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// A held send reaches the broker through the producer's queue. Its event id
-/// then joins the duplicate cache, so a second send of that id holds nothing.
-/// An excise holds a record with no payload and no event id.
+/// then joins the duplicate cache, so a second send of that id makes no
+/// record. An excise makes a record with no payload and no event id.
 #[tokio::test]
 async fn a_flushed_send_joins_the_duplicate_cache() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());

@@ -23,14 +23,17 @@ type Slot<B> = Mutex<Option<B>>;
 ///
 /// A row holds one slot for each definition. An attempt that can use batch
 /// objects claims one row for its handler call and its phases, and returns it
-/// when the attempt ends. So a row never outlives its attempt, and a free row
-/// holds no object. The row count is the number of attempts that can hold a
-/// dispatch permit at one time: `max_uncommitted` messages, and as many timers
-/// of each timer type. A claim waits only when that count is wrong. The wait
-/// ends when another attempt of the subscription ends, which needs no permit.
+/// when the attempt ends. A row never outlives its attempt, and a free row
+/// holds no object.
+///
+/// The row count is the number of attempts that can hold a dispatch permit at
+/// one time: `max_uncommitted` messages, and as many timers of each timer
+/// type. A claim waits only when the row count is too small. The wait ends
+/// when another attempt of the subscription ends, which needs no permit.
 ///
 /// The subscription also counts the free member places of its mergers. The
-/// members of all its mergers, groups included, never pass the place count.
+/// members of all its mergers, including those in a group, never exceed the
+/// place count.
 pub struct BatchRegistration {
     rows: usize,
     free: SyncMutex<Vec<usize>>,
@@ -52,7 +55,7 @@ pub struct Row {
 /// The slots of one definition: one slot for each row of its subscription.
 ///
 /// Each slot holds at most one object, and only the attempt that claimed its
-/// row reaches it. So each definition has at most one object for each
+/// row reaches it. Each definition therefore has at most one object for each
 /// attempt. `K` is the definition's kind, which holds its factory.
 pub struct Table<K, B> {
     kind: K,

@@ -5,7 +5,7 @@ use crate::Key;
 use crate::state::cell_key::{CellRef, Section};
 use crate::state::identity::CollectionId;
 
-/// The per-partition dirty buffer: a base layer, and a call layer over it.
+/// The per-partition dirty store: a base layer, and a call layer over it.
 ///
 /// A read takes the call layer's outcome of a cell, then the base outcome of a
 /// cell whose section the call layer did not clear. A clear marker of either
@@ -26,7 +26,7 @@ impl DirtyStore {
     }
 
     /// The layer of a single event and of the first call of a run. Earlier
-    /// calls of a run fold into it.
+    /// calls of a run merge into it.
     #[must_use]
     pub fn base(&self) -> &Layer {
         &self.base
@@ -50,8 +50,8 @@ impl DirtyStore {
         })
     }
 
-    /// Whether a dirty clear marker of either layer stands for the
-    /// collection-section.
+    /// Whether a dirty clear marker of either layer covers the section of the
+    /// collection.
     #[must_use]
     pub fn section_cleared(&self, collection: &CollectionId, section: Section) -> bool {
         self.call.section_cleared(collection, section)
@@ -116,9 +116,8 @@ impl DirtyStore {
         names
     }
 
-    /// Moves the call layer's changes of one collection into the base, as if
-    /// each change had gone to the base, and empties them from the call
-    /// layer. The merged reads stay the same.
+    /// Moves the call layer's changes of one collection into the base. The
+    /// merged reads stay the same.
     pub fn merge_call_layer(&self, collection: &CollectionId) {
         for section in self.call.cleared_sections(collection) {
             self.base.clear_section(collection, section);

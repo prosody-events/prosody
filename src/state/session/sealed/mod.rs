@@ -52,16 +52,16 @@ pub struct StagedCollection {
 }
 
 /// Shows that a promote finished, so a Committed row names the messages of
-/// the attempt. Only `Staged::promote` makes this value.
+/// the attempt. Only `Staged::promote` creates this value.
 pub struct Promoted(());
 
 /// Shows that an attempt buffered no change that needs a promote, so no
-/// Committed row names its messages. Only keyed state makes this value.
+/// Committed row names its messages. Only keyed state creates this value.
 pub struct Clean(pub(in crate::state) ());
 
-/// Shows that the keyed state of an attempt is durable. Settle makes the
-/// required dedup record of a success only with it. It also selects the
-/// order of the records.
+/// Shows that the keyed state of an attempt is durable. Settle records the
+/// dedup id of a successful attempt only when it holds this value. The value
+/// also decides the order of the records.
 pub enum Persisted {
     /// A promote finished.
     Promoted(Promoted),
@@ -71,20 +71,20 @@ pub enum Persisted {
 
 /// A whole checkpoint that ended. It holds the session gate until it drops,
 /// so the records of the messages that it completed end before any later
-/// keyed-state change. Only keyed state makes this value.
+/// keyed-state change. Only keyed state creates this value.
 #[must_use]
 pub struct Checkpoint<'a> {
     /// The session gate, which the checkpoint holds until it drops.
     pub(in crate::state) _permit: MutatePermit<'a>,
     /// The earlier messages of a run that the checkpoint completed, messages
-    /// 1 to k − 1, with the proof that their state is durable. `None`
-    /// outside a run and in its first call.
+    /// 1 to k − 1, and a `Persisted` value. `None` outside a run and in its
+    /// first call.
     pub(crate) completed: Option<(Persisted, EarlierCalls)>,
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
-/// the attempt never sealed. Only this module makes this value. Settle makes
-/// each other record of an ended attempt only with it. A checkpoint records
+/// the attempt never sealed. Only this module creates this value. Settle
+/// records each other message of an ended attempt only with it. A checkpoint records
 /// with its [`Checkpoint`].
 pub struct Restored(());
 
@@ -95,6 +95,7 @@ pub struct Restored(());
 /// proof. So does a checkpoint stage that stops when its event ends. That is
 /// safe only because both exits end the partition task, and the next owner
 /// starts with an empty check set.
+///
 /// The session holds at most one result at a time. Only the seal at the end
 /// of an attempt fills the slot, and it checks first that the slot is empty.
 /// Settle, the attempt reset, and an abandon each take the result out.
@@ -112,7 +113,7 @@ pub enum StageResult<S: CellStore, K: AdmissionChecks> {
     Abandoned,
 }
 
-/// The vote of keyed state at the end of an attempt. See
+/// The status of keyed state at the end of an attempt. See
 /// [`StageResult::vote`].
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +126,7 @@ pub enum StageVote {
     Abandoned,
 }
 
-/// One attempt's staged collections. Only a stage constructs this value.
+/// One attempt's staged collections. Only a stage creates this value.
 #[must_use]
 pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(super) store: S,
@@ -151,7 +152,7 @@ pub struct Rejection<S: CellStore> {
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
-    /// The vote that this result casts at the end of an attempt.
+    /// The status of this result at the end of an attempt.
     pub(crate) fn vote(&self) -> StageVote {
         match self {
             Self::Clean(_) | Self::Staged(_) => StageVote::Ready,
@@ -211,8 +212,8 @@ impl<S: CellStore> Rejection<S> {
 impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
     /// Commits every staged collection. Promote writes only framework evidence
     /// and the cells that the stage wrote, so it repeats each failure until
-    /// the store accepts it. Returns the proof that the state is durable, or
-    /// `None` when shutdown stopped it, after it removes the admission proof.
+    /// the store accepts it. Returns a [`Persisted`] value. Returns `None` when
+    /// shutdown stopped the promote, after it removes the admission proof.
     #[must_use]
     pub(crate) async fn promote(
         self,
@@ -231,8 +232,8 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
 /// touched. An attempt that never sealed left no stage result, so it has
 /// nothing to restore. Returns `None` when shutdown stopped the restore or the
 /// stage. Admission then resolves the residue. A [`Restored`] value does not
-/// prove that no residue exists: a failed stage write can land after the
-/// restore. Such a write carries a stage id that no `Committed` row certifies.
+/// show that no residue exists. A failed stage write can still arrive after
+/// the restore. Such a write carries a stage id that no `Committed` row certifies.
 #[must_use]
 pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
     stage: Option<StageResult<S, K>>,
@@ -263,14 +264,14 @@ pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
             %error,
             key = %key,
             "Prosody cannot remove the admission proof of the key. Admission still runs before \
-             the next event for the key."
+             the next event for the key. No action is needed unless this repeats for many keys."
         );
     }
 }
 
-/// Framework-only lifecycle over a dispatch session: the attempt seal, the
-/// checkpoint, the stage-result take, the marker record, and the attempt,
-/// call, and teardown verbs.
+/// Framework-only lifecycle of a dispatch session. It seals an attempt, takes a
+/// checkpoint, takes the stage result, records the message dedup id, and moves
+/// between attempts, calls, and teardown.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -287,15 +288,16 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// Ends a successful attempt. Closes the session gate and stages the
     /// attempt's buffered changes under a new stage id, then stores the
-    /// [`StageResult`] for [`Self::take_stage`] and returns its vote.
+    /// [`StageResult`] for [`Self::take_stage`] and returns its status.
     /// `ReadCommitted` collections stage provisional cells. `ReadUncommitted`
     /// collections write resolved values. An attempt that buffered nothing
-    /// stores `Clean` with no store call, also during shutdown. Transient and
-    /// terminal failures repeat until shutdown. The stage reads both layers
-    /// of the dirty buffer, and a successful stage drains them. A failed stage
-    /// leaves the buffer whole, so a repeat stages the same changes. The
-    /// markers of the stage carry `run`, the dedup ids of the later messages of
-    /// a run. A single event passes an empty list.
+    /// stores `Clean` with no store call, also during shutdown.
+    ///
+    /// Transient and terminal failures repeat until shutdown. The stage reads
+    /// both layers of the dirty store, and a successful stage drains them. A
+    /// failed stage leaves the buffer intact, so a repeat stages the same
+    /// changes. The markers of the stage carry `run`, the dedup ids of the
+    /// later messages of a run. A single event passes no later ids.
     fn stage_attempt(
         &self,
         run: LaterIds,
@@ -306,7 +308,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn attempt_view(&self) -> AttemptView<'_>;
 
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
-    /// held work and the batch objects through both phases, then stages and
+    /// held work and the batch objects through both phases. Then it stages and
     /// promotes every collection that the attempt changed, under a new stage
     /// id. It returns the messages that it completed, per
     /// [`Checkpoint::completed`].
@@ -320,7 +322,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Checkpoint<'_>, StateAccessError>> + Send + use<'_, Self>;
 
     /// Takes the stage result of the current attempt and leaves the slot
-    /// empty. The permit proves that the caller holds a session gate.
+    /// empty. The permit shows that the caller holds a session gate.
     #[must_use]
     fn take_stage(&self, permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, Self::Checks>>;
 
@@ -332,46 +334,49 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         proof: MarkerWrite,
     ) -> impl Future<Output = Result<(), StateAccessError>> + Send + use<'_, Self>;
 
-    /// Discards this event's dirty cells. The permit proves that the caller
+    /// Discards this event's dirty cells. The permit shows that the caller
     /// holds the session gate, so no gated operation reads the buffer while
     /// it changes. The dirty store lives as long as the partition, so each
-    /// event must clear its own cells. A successful [`Self::seal`] drained
-    /// the buffer already. Promote and restore never read the dirty buffer.
-    /// The reload marker stays.
+    /// event must clear its own cells. A successful [`Self::stage_attempt`]
+    /// drained the buffer already.
+    ///
+    /// Promote and restore never read the dirty store. The reload marker
+    /// stays.
     fn discard_dirty(&self, permit: &OpPermit<'_>);
 
     /// Marks this session terminated. It is sync and idempotent. After it,
     /// every op on any clone fails. A read and a `commit()` fail `Terminated`.
-    /// A mutation of a current pin past the closed gate fails `SessionClosed`.
-    /// It writes no epoch, so a leaked stale clone stays fenced by its old pin.
+    /// A mutation of a current clone past the closed gate fails
+    /// `SessionClosed`. It writes no epoch, so a stale clone stays blocked by
+    /// its old epoch.
     fn terminate(&self);
 
-    /// Completes once [`Self::terminate`] ran. A detached checkpoint stops
+    /// Completes after [`Self::terminate`] has run. A detached checkpoint stops
     /// when it completes, so no step of the checkpoint outlives its event.
     fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// The attempt-boundary transition. Under **one** gate hold it reopens
     /// the gate, restores this attempt's stage result, discards the dirty
-    /// overlay, and bumps the epoch. A stale queued write therefore cannot
-    /// land between the clear and the bump and survive into the next attempt.
-    /// The next seal mints a new stage id, so each attempt stages under its
-    /// own id. This and [`next_call`](Self::next_call) are the epoch's only
-    /// bump sites, and this is the gate's only reopen site. Gated by
-    /// [`RepinProof`] so a lone bump (a partial reset with no matching
-    /// re-pin) is unwritable outside the mint sites.
+    /// store, and bumps the epoch. A stale queued write therefore cannot
+    /// arrive between the clear and the bump, and so it cannot survive into
+    /// the next attempt. The next seal creates a new stage id, so each attempt
+    /// stages under its own id. This and [`next_call`](Self::next_call) are the
+    /// only places that bump the epoch, and this is the only place that
+    /// reopens the gate. A [`RepinProof`] value gates this method. So a bump
+    /// with no matching reset cannot happen outside the places that create the
+    /// value.
     fn reset(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// Advances a run to its next call. Under one gate hold, it folds the
-    /// call layer of the dirty buffer into the base, bumps the epoch, and
-    /// moves the open attempt gate to the new epoch. Unlike
-    /// [`reset`](Self::reset), it keeps the dirty overlay and the held work,
-    /// so call k reads what calls 1 to k - 1 wrote, and a rollback in call k
-    /// discards only the writes of call k. A handle of an earlier call fails
-    /// `Terminated`.
+    /// Advances a run to its next call. Under one gate hold, it merges the
+    /// call layer into the base, bumps the epoch, and moves the open attempt
+    /// gate to the new epoch. Unlike [`reset`](Self::reset), it keeps the
+    /// dirty store and the held work. So call k reads what calls 1 to k - 1
+    /// wrote. A rollback in call k discards only the writes of call k. A
+    /// handle of an earlier call fails `Terminated`.
     fn next_call(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// A session clone re-pinned to the current epoch. Gated by
-    /// [`RepinProof`], so only its mint sites produce a live view.
+    /// A clone of this session at the live epoch. A [`RepinProof`] value gates
+    /// it.
     fn repin(&self, proof: RepinProof) -> Self;
 }
 

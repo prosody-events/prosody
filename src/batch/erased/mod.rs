@@ -31,8 +31,8 @@ use tokio::runtime::Handle;
 /// One batch object of a language client. The object stays in its own
 /// runtime, and Rust holds only a reference to it.
 ///
-/// Prosody calls a method only when [`ErasedBatch::methods`] says that the object
-/// has it. Each method returns the client's error with its category.
+/// Prosody calls a method only when [`ErasedBatch::methods`] says that the
+/// object has it. Each method returns the client's error with its category.
 pub trait ErasedBatch: Any + Send + Sync {
     /// The methods that the object has. Prosody reads them once, when the
     /// factory returns the object.
@@ -41,12 +41,13 @@ pub trait ErasedBatch: Any + Send + Sync {
     /// Applies the work durably.
     fn flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// Prepares the work, or votes. An error votes no.
+    /// Prepares the work for phase 2. An error rejects the prepare.
     fn pre_flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// The object's own size, which the binding reads on the client's thread
-    /// before each handler call returns, and keeps. `None` when the object has
-    /// no `size` method, so Prosody counts messages. Run no client code here.
+    /// The object's own size. The binding reads it on the client's thread
+    /// before each handler call returns, and stores the value. `None` when the
+    /// object has no `size` method, so Prosody counts messages. Run no client
+    /// code here.
     fn size(&self) -> Option<usize>;
 
     /// Adds the work of `other`, an object of the same definition. Upcast
@@ -67,12 +68,15 @@ pub trait ErasedBatch: Any + Send + Sync {
     ///
     /// Prosody calls it at most once for each object, and never after a
     /// flush that covers the object's work returned `Ok`. A failed attempt
-    /// calls it. The make, each access, and each prepare mark the object as
-    /// holding work that no such flush covers. A successful flush and an abort
-    /// clear the mark. When the last holder drops a marked object, Prosody
-    /// calls its abort on a detached task, best-effort. Work that the client
-    /// adds through a kept reference after a checkpoint (`commit()`) gets
-    /// that abort only when an access follows the checkpoint.
+    /// calls it.
+    ///
+    /// A new object, each access, and each prepare mark the object as holding
+    /// work that no such flush covers. A successful flush and an abort clear
+    /// the mark. When the last holder drops a marked object, Prosody calls its
+    /// abort on a detached task, best-effort.
+    ///
+    /// The client can keep a reference and add work after a `commit()`. That
+    /// work gets an abort only when an access follows the `commit()`.
     fn abort(&self) -> BoxFuture<'static, Result<(), ErasedBatchError>>;
 }
 
@@ -88,32 +92,32 @@ pub trait ErasedFactory: Send + Sync + 'static {
 ///
 /// An object serves a definition only when it has `flush`, and also `merge`
 /// when the definition has a linger. Without `pre_flush`, the object flushes
-/// in phase 1. Without `abort` or `post_flush`, that end does nothing.
+/// in phase 1. Without `abort` or `post_flush`, that step does nothing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BatchMethods(u8);
 
 /// Access to the client object of one attempt. It dereferences to the
-/// object, which a binding downcasts to its own type. Drop it at once, and
-/// never keep it across an await. While it lives, a sync access of the same
+/// object, which a binding downcasts to its own type. Drop it immediately.
+/// Never keep it across an await. While it lives, a sync access of the same
 /// definition fails `Busy`, and an async access waits for its drop. A guard
 /// that is alive when the handler returns fails the attempt.
 #[derive(Debug)]
 pub struct ErasedGuard<'a>(BatchGuard<'a, ClientBatch>);
 
 /// A client batch object, as a Rust batch. It calls the client's `abort` by
-/// the rule of [`ErasedBatch::abort`]. Only the merger merges it. It stays `pub`,
-/// because the sealed definition traits name it in an associated type.
+/// the rule of [`ErasedBatch::abort`]. Only the merger merges it. It stays
+/// `pub`, because the sealed definition traits name it in an associated type.
 pub struct ClientBatch {
     held: Arc<ClientObject>,
     /// The members that merged into this group object. A group holds each
-    /// member until the group ends, because the group can still land the
-    /// member's work.
+    /// member until the group ends, because the group flush can still cover
+    /// the member's work.
     merged: Vec<Arc<ClientObject>>,
     /// The error of a failed merge. The group's first step fails with it.
     merge_error: Option<ErasedBatchError>,
 }
 
-/// One client object, and whether its drop owes an abort, by the rule of
+/// One client object, and whether its drop must run an abort, by the rule of
 /// [`ErasedBatch::abort`]. The drop spawns the abort on `runtime`, so it also
 /// runs when the object drops on a thread of the client.
 struct ClientObject {
@@ -142,8 +146,8 @@ impl BatchMethods {
         self.0 & methods.0 == methods.0
     }
 
-    /// Checks that an object with these methods can serve a definition that
-    /// `lingers` or not.
+    /// Checks that an object with these methods can serve a definition.
+    /// `lingers` says whether the definition has a linger.
     pub(crate) fn check(self, lingers: bool) -> Result<(), MissingMethod> {
         if !self.has(Self::FLUSH) {
             Err(MissingMethod::Flush)

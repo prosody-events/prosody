@@ -120,17 +120,16 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
     Ok(())
 }
 
-/// Regression: after `clear_section` sweeps one section, range reads over the
-/// **sibling** section must still see every buffered cell.
+/// After `clear_section` sweeps one section, range reads over the other
+/// section must still see every buffered cell.
 ///
-/// With `clear_section` built on [`scc::TreeIndex::remove_range_sync`] (scc
-/// 3.8.4), this exact insert order left the tree in a shape where a later
-/// `range` seek through the strict-separator bounds ([`Edge`]) answered
-/// **empty** for the surviving sibling section — `section_snapshot` and
-/// the stage reads both missed all seven cells while point `lookup`s still
-/// found them, so the seal would silently stage nothing: a lost write. The fix
-/// is [`remove_span`]'s snapshot-then-point-remove; this pin replays the shrunk
-/// trace that exposed it (from `prop_memory_cached_overlay_view`).
+/// A tree built with [`scc::TreeIndex::remove_range_sync`] (scc 3.8.4) could
+/// answer a `range` seek through the strict-separator bounds ([`Edge`]) with
+/// nothing, for the surviving section. Then `section_snapshot` and the stage
+/// reads missed all seven cells, although point `lookup`s found them. The seal
+/// staged nothing, so a write was lost. [`remove_span`] takes a snapshot and
+/// removes each key by point. This test replays the shrunk trace of
+/// `prop_memory_cached_overlay_view`.
 #[test]
 fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     let store = Layer::default();
@@ -169,8 +168,8 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
 
     store.clear_section(&c, Section::new(0));
 
-    // Section 1's seven buffered cells survive the sibling sweep — for the
-    // scan leg (section_snapshot) and the stage reads alike.
+    // Section 1's seven buffered cells survive the sweep of section 0. Both
+    // `section_snapshot` and the stage reads must return them.
     let survivors: Vec<u8> = store
         .section_snapshot(&c, Section::new(1))
         .iter()
@@ -194,21 +193,22 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     assert_eq!(
         staged,
         [0, 1, 2, 4, 5, 7, 9],
-        "the seal work-list lost the sibling section's cells: {cells:?}"
+        "the seal work-list lost the cells of the other section: {cells:?}"
     );
     Ok(())
 }
 
-/// Regression, the marker tree's [`Edge`] fat-bound seek hazard (the analogue
-/// of [`section_snapshot_returns_whole_section_beside_a_lower_section`] for
-/// the cell tree): with the marker tree spanning multiple scc leaf nodes and a
-/// neighbouring key populated below, the key scope must report every marker in
-/// the key's sub-range, `remove_collection` (the drain after a checkpoint promotes)
-/// must remove exactly its collection's markers, and `clear_event` must remove
-/// exactly the key's. A fat collection bound seeks mid-span and leaves a
-/// leading dirty clear marker standing after the checkpoint promoted the erasure
-/// — later same-event reads keep answering "cleared" for repopulated
-/// state.
+/// Regression test for the marker tree. The tree spans several scc leaf nodes,
+/// and a neighbouring key is populated below. The key scope must report every
+/// marker in the sub-range of the key. `remove_collection` is the drain after a
+/// checkpoint promotes. It must remove exactly the markers of its collection.
+/// `clear_event` must remove exactly the markers of the key.
+///
+/// A key bound that spans several scc leaf nodes could hide markers from a
+/// seek. A dirty clear marker then stayed after the checkpoint promoted the
+/// erasure, and later reads in the same event still answered "cleared". See
+/// [`section_snapshot_returns_whole_section_beside_a_lower_section`] for the
+/// same hazard in the cell tree.
 #[test]
 fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
     let store = Layer::default();
@@ -276,9 +276,9 @@ fn marker_scopes_span_multiple_leaf_nodes() -> Result<()> {
         .count();
     assert_eq!(kc_markers, 120, "the key scope must span every kc marker");
 
-    // Drain every even-numbered kb collection so the drains land throughout
-    // the multi-leaf layout, and the stage reads prove each drain removed
-    // exactly its collection's markers.
+    // Drain every even-numbered kb collection so the drains reach every part
+    // of the multi-leaf layout. The stage reads prove that each drain removed
+    // exactly the markers of its collection.
     for i in (0..40_u8).step_by(2) {
         store.remove_collection(&coll("kb", &format!("c{i:02}"))?);
     }

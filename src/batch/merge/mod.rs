@@ -1,12 +1,14 @@
 //! Mergers: one flush for the objects of several keys.
 //!
-//! Each definition whose batch implements [`Merge`] and has a
-//! linger gets one merger and one merge task. At phase 1, an attempt's object
-//! joins the merger instead of its own steps. The merger gathers the objects of
-//! attempts on other keys, merges them into one group object while the sum of
-//! their sizes stays within the definition's limit, and runs the group's
-//! phases in a [`group`]. Each member follows the protocol of
-//! [`member`], and gets its object back with the group's result.
+//! Each definition whose batch implements [`Merge`] and has a linger gets one
+//! merger and one merge task. In phase 1, the object of an attempt joins the
+//! merger instead of running its own steps.
+//!
+//! The merge task collects the objects of attempts on other keys. It merges
+//! them into one group object while the sum of their sizes stays within the
+//! limit of the definition. It then runs the phases of the group, as [`group`]
+//! describes. Each member follows the protocol of [`member`], and gets its
+//! object back with the result of the group.
 //!
 //! The merger holds objects and returns only answers and objects. It has no
 //! access to a handler, so a failed group never fails or reprocesses another
@@ -42,9 +44,10 @@ use tracing::error;
 
 /// The merger of one definition.
 ///
-/// Every member wait ends, because the merger answers it. On every exit, also
-/// a panic or an abort, the merge task answers each member that it holds and
-/// wakes each member. A closed merger gives each object back to its member.
+/// Every member wait ends, because the merger answers it. On every exit,
+/// including a panic or an abort, the merge task answers each member that it
+/// holds and wakes the attempt of each member. A closed merger gives each
+/// object back to its member.
 pub(crate) struct Merger<B> {
     /// The longest wait of a member for other members.
     linger: Duration,
@@ -59,50 +62,51 @@ pub(crate) struct Merger<B> {
     members: Mutex<Members<B>>,
     /// Wakes the merge task.
     wake_task: Notify,
-    /// Wakes the member of each member.
+    /// Wakes the attempt of each member.
     wake_members: Box<[Notify]>,
     /// Whether a group of this merger failed before.
     failed_before: AtomicBool,
 }
 
-/// The members of a merger, and the members that gather for the next group.
+/// The member records of a merger, and the queue of members that wait for the
+/// next group.
 ///
-/// Each member has one member. The mutex never crosses an await, and
-/// only Prosody's own tasks take it. No batch method runs under it, because a
-/// method of a language client's object can wait for the client's runtime. The
-/// mutex never nests with the mutex of a attempt gate.
+/// A merger has one record for each member place. The mutex never crosses an
+/// await, and only Prosody's own tasks take it. No batch method runs under it,
+/// because a method of a language client's object can wait for the client's
+/// runtime. The mutex never nests with the mutex of an attempt gate.
 struct Members<B> {
     records: Box<[Member<B>]>,
-    /// The free members.
+    /// The indexes of the free records.
     free: Vec<usize>,
-    /// The members of the members that wait for the next group and that no
-    /// group holds, with their sizes, in join order. While no group runs,
-    /// only the merge task takes a member out.
+    /// The indexes of the members that wait for the next group and that no
+    /// group holds, with their sizes, in join order. While no group runs, only
+    /// the merge task takes a member out.
     queue: VecDeque<(usize, MemberSize)>,
-    /// The members of the members whose objects the group of the merge task
+    /// The indexes of the members whose objects the group of the merge task
     /// merged, with their sizes, in join order. Each joined before every
     /// queued member. Only a merge adds a member, so the group holds the work
     /// of each grouped member. It is empty while the merge task holds no
     /// group.
     grouped: Vec<(usize, MemberSize)>,
-    /// The members of the group that runs, in join order. Empty while no
-    /// group runs.
+    /// The indexes of the members of the group that runs, in join order. Empty
+    /// while no group runs.
     flushing: Vec<usize>,
     /// Whether the merge task ended. Only a join reads it.
     closed: bool,
 }
 
-/// One member's member.
+/// The record of one member.
 ///
-/// The object stays in the member from the join until an answer gives it
-/// back, or until the member takes it back. The merger takes the object
-/// when its member left, and for the length of a merge, while the member
-/// waits. The merger holds a member while the member is in the queue, the grouped
-/// list, or the group. A member frees only through [`Members::free`],
-/// which decides how the object ends.
+/// The object stays in the record from the join until an answer gives it
+/// back, or until the member takes it back. The merger takes the object when
+/// its member has left, and for the length of a merge, while the member waits.
+/// The merger holds a record while the record is in the queue, the grouped
+/// list, or the group. A record frees only through [`Members::free`], which
+/// decides how the object ends.
 ///
-/// The `merger` module is the trust boundary of a member: its child modules use
-/// the fields under the one mutex.
+/// The `merge` module owns the fields of a record. Its child modules use them
+/// under the one mutex.
 struct Member<B> {
     object: Option<B>,
     joined: Instant,
@@ -116,13 +120,13 @@ struct Member<B> {
 
 /// The merger's answer to one member.
 ///
-/// An answer moves from `Waiting` to `Prepared`, `Flushed`, or `ReturnReason`.
-/// `Prepared` moves to `Commit` or `ReturnReason`, and `Commit` moves to `Flushed`
-/// or `ReturnReason`. Only [`Reply`] makes these moves.
+/// An answer moves from `Waiting` to `Prepared`, `Covered`, or `Returned`.
+/// `Prepared` moves to `Approved` or `Returned`, and `Approved` moves to
+/// `Covered` or `Returned`. Only [`Reply`] makes these moves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Waiting,
-    /// The group prepared, and the member votes.
+    /// The group prepared. The member now reports `ready` or leaves.
     Prepared,
     /// Every member reported `ready`, and the group flushes.
     Approved,
@@ -135,13 +139,13 @@ enum Answer {
 /// Why a merger gives an object back with no flush.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReturnReason {
-    /// The gathering ended with no group. The member runs its object as its
-    /// own.
+    /// The merger ended the wait with no group. The member runs its object as
+    /// its own.
     NoGroup,
-    /// The group failed before a commit. The member runs its object alone.
+    /// The group failed before approval. The member runs its object alone.
     NotApproved,
-    /// No group flush succeeded after the commit. The member prepares and
-    /// flushes its object alone in its phase 2.
+    /// No group flush succeeded after the approval. The member prepares and
+    /// flushes its object alone in phase 2.
     NotFlushed,
 }
 
@@ -156,8 +160,8 @@ pub struct Mergers {
 }
 
 impl<B> Members<B> {
-    /// Takes the object of member `index` out with the way it leaves the merger.
-    /// `None` while the answer is not final.
+    /// Takes the object of the member at `index` out, with the way that it
+    /// leaves the merger. `None` while the answer is not final.
     fn out(&mut self, index: usize) -> Option<(B, Exit)> {
         let member = &mut self.records[index];
         let out = match member.answer.get() {
@@ -172,7 +176,7 @@ impl<B> Members<B> {
     }
 
     /// Takes out the object of the first queued member for a merge, with its
-    /// member. `None` when the member left or took its object back.
+    /// index. `None` when the member has left or took its object back.
     fn take_for_merge(&mut self) -> Option<(usize, B)> {
         let &(index, _) = self.queue.front()?;
         let member = &mut self.records[index];
@@ -182,8 +186,8 @@ impl<B> Members<B> {
         Some((index, member.object.take()?))
     }
 
-    /// Ends the grouping: puts the grouped members back at the front of the
-    /// queue, in join order.
+    /// Ungroups the members: puts them back at the front of the queue, in join
+    /// order.
     fn ungroup(&mut self) {
         while let Some(entry) = self.grouped.pop() {
             self.queue.push_front(entry);
@@ -192,9 +196,10 @@ impl<B> Members<B> {
 }
 
 impl<B: Batch> Members<B> {
-    /// Frees member `index` once its member left and the merger holds the member in
-    /// no list, and gives its place back. Aborts the object that the member
-    /// still held when no flush covered its work. A covered object drops.
+    /// Frees the record at `index` when its member has left and no list holds
+    /// the record. Returns the place to the subscription. Aborts the object
+    /// that the record still held when no flush covered its work. A covered
+    /// object drops.
     fn free(&mut self, index: usize, subscription: &BatchRegistration) {
         let mut waiting = self.queue.iter().chain(&self.grouped);
         let held = waiting.any(|&(member, _)| member == index) || self.flushing.contains(&index);
@@ -209,9 +214,9 @@ impl<B: Batch> Members<B> {
         subscription.free_place();
     }
 
-    /// Ends the grouping and the queue with `end` on the answer of each
-    /// member, and returns the count of members. Aborts the object of each
-    /// member that left.
+    /// Ungroups the members, and ends the answer of each queued member with
+    /// `end`. Returns the number of members. Aborts the object of each member
+    /// that left.
     fn answer(
         &mut self,
         wake_members: &[Notify],
@@ -226,8 +231,8 @@ impl<B: Batch> Members<B> {
         members
     }
 
-    /// Ends the answer of the member of member `index`, which no list holds,
-    /// with `end`, and wakes the member when the answer changed.
+    /// Ends the answer of the member at `index`, which no list holds, with
+    /// `end`. Wakes the member when the answer changed.
     fn give_back(
         &mut self,
         index: usize,
@@ -243,7 +248,7 @@ impl<B: Batch> Members<B> {
 }
 
 impl<B> Member<B> {
-    /// Whether the member left or took its object back.
+    /// Whether the member has left or took its object back.
     fn gone(&self) -> bool {
         self.object.is_none() || self.report.left()
     }
@@ -269,9 +274,9 @@ impl Mergers {
         }
     }
 
-    /// Builds a merger for the objects of `kind`, with one member for each member
-    /// place of `subscription`. Gives the merger to `table`, and starts its
-    /// task. So no merger exists without the task that serves it.
+    /// Builds a merger for the objects of `kind`, with one record for each
+    /// member place of `subscription`. Gives the merger to `table`, and starts
+    /// its task. No merger exists without the task that serves it.
     pub(super) fn open<K: Kind<Batch: Merge>>(
         &mut self,
         linger: Duration,
@@ -305,8 +310,8 @@ impl Mergers {
         table
     }
 
-    /// Closes each merger, and waits up to the flush budget for its task. A close
-    /// fires the clock of each group. A task that is still alive then
+    /// Closes each merger, and waits up to the flush budget for its task. A
+    /// close cancels the signal of each group. A task that is still alive then
     /// stops, and the close logs at error.
     pub(crate) async fn close(mut self) {
         self.close.cancel();
@@ -318,9 +323,9 @@ impl Mergers {
             tasks.iter().for_each(JoinHandle::abort);
             error!(
                 limit = ?self.limit.get(),
-                "The merge task of a shared batch did not stop within the flush budget, so Prosody stopped \
-                 it. Its members flush alone. Find the batch method that ignores its cancel \
-                 signal."
+                "The merge task of a shared batch did not stop within the flush budget, so Prosody \
+                 stopped it. Its members flush alone. Find the batch method that ignores its \
+                 cancel signal."
             );
         }
     }

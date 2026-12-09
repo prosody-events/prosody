@@ -72,9 +72,10 @@ pub enum ScriptedHook {
     AfterAbort(Result<(), ErrorCategory>),
 }
 
-/// Scripted `FallibleHandler` double: succeeds, fails a fixed sequence then
-/// succeeds, or fails every call; counts calls, records demand types and hook
-/// firings, and can request shutdown or advance a mock clock on invocation.
+/// A scripted `FallibleHandler` double. It succeeds, fails a fixed sequence
+/// then succeeds, or fails every call. It counts calls, records demand types
+/// and hooks, and can request shutdown or advance a mock clock on each
+/// invocation.
 #[derive(Clone)]
 pub struct ScriptedHandler {
     /// Remaining scripted failures, consumed front-first; empty ⇒ succeed.
@@ -257,10 +258,10 @@ impl SettlementHandler for ScriptedHandler {
     }
 }
 
-/// Probe leaf whose settlement classification is `Bypassed` for every
-/// result, so a wrapper's delegating rows are provably delegating in the
-/// classification tables — a wrapper hardcoding `Final` fails against it.
-/// `O` is its output, so a wrapper that needs a leaf output can probe it too.
+/// A probe leaf that classifies every result `Bypassed`. A wrapper that
+/// delegates keeps `Bypassed` in the classification tables. A wrapper that
+/// hardcodes `Final` fails against it. `O` is its output, so a wrapper that
+/// needs a leaf output can probe it too.
 pub struct BypassedHandler<O = ()>(PhantomData<fn() -> O>);
 
 impl<O> Clone for BypassedHandler<O> {

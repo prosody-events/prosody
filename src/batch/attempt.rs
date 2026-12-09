@@ -1,5 +1,5 @@
-//! The leaf's run of one attempt: the handler call, the checkpoints that it
-//! asks for, and the two phases at its end.
+//! The leaf handler's run of one attempt: the handler call, the commits that
+//! it asks for, and the two phases at its end.
 
 use super::Flushed;
 use super::context::HoldingContext;
@@ -22,8 +22,8 @@ use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
 use tokio::select;
 
-/// The lease of one attempt on its attempt gate and its row. On every exit of
-/// the attempt, also a dropped future or a panic, its drop closes the hold
+/// The cleanup of one attempt on its attempt gate and its row. On every exit
+/// of the attempt, including a dropped future or a panic, its drop closes the
 /// gate, empties each used slot, and returns the row.
 pub(super) struct AttemptCleanup<'a, T: Tables> {
     gate: &'a AttemptGate,
@@ -32,7 +32,7 @@ pub(super) struct AttemptCleanup<'a, T: Tables> {
 }
 
 impl<'a, T: Tables> AttemptCleanup<'a, T> {
-    /// The lease of an attempt on `gate`, before it closes.
+    /// The cleanup of an attempt on `gate`, before the gate closes.
     pub(super) fn new(gate: &'a AttemptGate, tables: &'a T) -> Self {
         Self {
             gate,
@@ -41,8 +41,8 @@ impl<'a, T: Tables> AttemptCleanup<'a, T> {
         }
     }
 
-    /// Closes the attempt gate, locks the used slots for the phases, and takes
-    /// the work that no serve moved out and the [`Sharing`] of the phases.
+    /// Closes the attempt gate and locks the used slots for the phases. Takes
+    /// the work that no serve moved out, and the [`Sharing`] of the phases.
     pub(super) fn close(&mut self) -> (T::Entries, Option<&'static str>, Unflushed, Sharing) {
         let Some((armed, owed, share)) = self.gate.close() else {
             return Default::default();
@@ -78,13 +78,15 @@ pub(crate) fn may_share(demand: DemandType, requested: bool) -> bool {
 /// [`phases`].
 ///
 /// The handler gets a context that holds its sends and application timer calls
-/// until a checkpoint or the end of the attempt. A failed call aborts every
+/// until a commit or the end of the attempt. A failed call aborts every
 /// object, discards the held work, stages nothing, and returns the handler's
-/// error. A failed phase, a failed checkpoint, or a live
-/// guard at one aborts each object whose flush did not return `Ok`, and
-/// returns the failure with the call's output. The phases get the floor that
-/// [`apply`] describes, and their signal never fires before the attempt's
-/// cancel. `join` is whether its objects may join mergers.
+/// error.
+///
+/// A failed phase, a failed commit, or a live guard at a commit or at the end
+/// aborts each object whose flush did not return `Ok`. The attempt then
+/// returns the failure with the call's output. The phases run with the floor
+/// that [`flush_all`] describes. `join` is whether its objects may join
+/// mergers.
 pub(crate) async fn attempt<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -128,9 +130,9 @@ where
 }
 
 /// Ends an attempt whose calls returned `output`: closes the gate, runs both
-/// phases, and stages keyed state with `list`. A guard that is still alive
-/// fails the attempt. A failed end aborts each object. The phases metric
-/// records the time from the close to the end of phase 2.
+/// phases, and stages keyed state with `list`. A live guard fails the
+/// attempt. A failed end aborts each object. The phases metric records the
+/// time from the close to the end of phase 2.
 pub(super) async fn finish<T, O, C, Out, E>(
     mut lease: AttemptCleanup<'_, T>,
     output: Out,
@@ -164,14 +166,15 @@ where
     }
 }
 
-/// Polls the handler call. Beside it, serves the tickets of checkpoints in
-/// order: moves the held work out, runs both phases on it and on the objects
-/// used so far, and answers. A serve never holds the call without a poll.
-/// When the call returns during a serve, the serve ends first. The first
-/// failed serve ends the serves, and returns with the call's output. The
-/// leaf serves the checkpoints, because only the leaf knows the batch types.
-/// A run serves each of its calls in the same way. The caller pins the call,
-/// so the attempt's future holds it once.
+/// Polls the handler call. Beside it, serves the tickets of commits in order.
+/// A serve moves the held work out, runs both phases on it and on the objects
+/// used so far, and answers the ticket. The call keeps running during a
+/// serve. When the call returns during a serve, the serve ends first. The
+/// first failed serve ends the serves, and returns with the call's output.
+///
+/// The leaf handler serves the commits, because only the leaf handler knows
+/// the batch types. The caller pins the call, so the attempt's future holds it
+/// once.
 pub(super) async fn serve<T, C, O, F>(
     gate: &AttemptGate,
     tables: &T,
@@ -191,8 +194,8 @@ where
             output = &mut call => return (output, None),
             asked = gate.asked(tables) => asked,
         };
-        // The serve releases the slot locks before it answers, so a
-        // checkpoint that returns finds its objects free.
+        // The serve releases the slot locks before it answers, so a commit
+        // that returns finds its objects free.
         let mut flush = pin!(async move {
             let failure = if let Some(batch) = guard_alive {
                 if let Some(subscription) = tables.subscription() {
@@ -200,8 +203,8 @@ where
                 }
                 Some(PhaseFailure::GuardAlive { batch })
             } else {
-                // The checkpoint stages keyed state after the serve, so it
-                // votes `Ready`.
+                // The commit stages keyed state after the serve, so the stage
+                // result is `Ready`.
                 // The objects stay in their slots, so the end of the attempt
                 // flushes them again.
                 let stage = || ready(StageVote::Ready);
@@ -224,12 +227,13 @@ where
     }
 }
 
-/// Runs both phases on the objects of `held` and on the work of `owed`,
-/// beside the stage that `stage` starts. Their clock fires as
-/// [`Canceller::watch`] describes, with a floor of `floor`, plus the longest merger
-/// wait of `held` when `share` lets its objects join a merger. So the group of
-/// another key never fires the signal of a member. A serve passes a zero
-/// floor and never joins, so its phases run inside the handler's budget.
+/// Runs both phases on the objects of `held` and on the unflushed work of
+/// `owed`, beside the stage that `stage` starts. The phases end by the rule of
+/// [`Canceller::watch`]. Its floor is `floor`. When `share` lets the objects
+/// join a merger, the floor also includes the longest merger wait of `held`.
+/// The group of another key then never cancels the signal of a member. A serve
+/// passes a zero floor and never joins, so its phases run inside the handler
+/// timeout.
 async fn flush_all<T, C, O, S, F>(
     held: &mut T::Entries,
     owed: Unflushed,

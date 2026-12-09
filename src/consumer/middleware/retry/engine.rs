@@ -244,7 +244,7 @@ impl<T> RetryHandler<T> {
                         return (Resolution::Abort(error), current);
                     }
                     // Clone the stale view. `next_attempt` then restores the
-                    // stage, discards the dirty overlay, bumps the epoch, and
+                    // stage, discards the dirty overlay, advances the epoch, and
                     // returns the view of attempt N+1. The hook gets the
                     // expired clone, so a `commit()` from it fails
                     // `Terminated`. This attempt was not final, so

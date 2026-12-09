@@ -17,7 +17,7 @@
 //! but they bind the same way. A partition count binds as an `int`, and reads
 //! validate the raw `i32` through `PartitionCount::try_from`. A coordinate
 //! binds as its `blob`, alone or inside an `IN` list, and reads rebuild it
-//! from the raw `Vec<u8>`. A run list binds as its `blob`, and the marker
+//! from the raw `Vec<u8>`. The later ids bind as a `blob`, and the marker
 //! decoder validates the raw bytes through `LaterIds::try_from`.
 
 use crate::state::StateType;

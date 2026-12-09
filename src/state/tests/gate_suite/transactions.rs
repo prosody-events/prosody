@@ -91,13 +91,12 @@ pub(super) fn gate_serializes_fill_against_commit() -> Result<()> {
     })
 }
 
-/// KV4 — a `set` racing a checkpoint's stage→drain window. The checkpoint's
-/// promote is held after it lands; the racing set parks on the gate, so its
-/// cell is buffered strictly after the drain and survives to the settle —
-/// nothing is lost. Red-proven by making `OwnerEngine::begin_write` hand back
-/// a witness over an already-released permit: the set buffers into the
-/// stage→drain window and the drain silently drops it (the pre-existing
-/// lost-update this gate closes).
+/// Invariant KV4: a `set` that races the stage-to-drain window of a
+/// checkpoint. The promote of the checkpoint is held. The `set` waits for the
+/// gate, so its cell is buffered after the drain and survives to the settle.
+/// The test fails if `OwnerEngine::begin_write` returns a permit that is
+/// already released. Then the `set` buffers inside the window and the drain
+/// drops it.
 #[test]
 pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
     runtime()?.block_on(async {
@@ -112,7 +111,8 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             .await
             .map_err(|e| eyre!("{e}"))?;
 
-        // Withhold the commit's promote (it lands; the response parks).
+        // Withhold the response of the promote of the commit. The promote
+        // itself is written.
         fx.holds.commit_provisional().arm(1);
         let commit_task = tokio::spawn({
             let handle = handle.clone();
@@ -184,7 +184,7 @@ pub(super) fn checkpoint_after_scope_drop_writes_nothing() -> Result<()> {
             .await
             .map_err(|e| eyre!("set: {e}"))?;
 
-        // Park the stage at its read of the committed base.
+        // Hold the stage at its read of the committed base.
         let writes = fx.counting.durable_writes();
         fx.holds.read().arm(1);
         let commit_task = tokio::spawn({
@@ -225,8 +225,8 @@ pub(super) fn checkpoint_after_scope_drop_writes_nothing() -> Result<()> {
 
 /// A dropped checkpoint cancels only its wait: its steps run to their end.
 /// A second commit takes the gate only after them, and finds the buffer
-/// drained. Red-proven by awaiting the steps in place of a spawn in
-/// `run_to_end`: the drop stops the steps, and the second commit gives
+/// drained. The test fails if `run_to_end` awaits the steps in place instead of
+/// spawning them. The drop then stops the steps, and the second commit returns
 /// `Applied`.
 #[test]
 pub(super) fn dropped_checkpoint_runs_to_its_end() -> Result<()> {
@@ -241,7 +241,7 @@ pub(super) fn dropped_checkpoint_runs_to_its_end() -> Result<()> {
             .await
             .map_err(|e| eyre!("set: {e}"))?;
 
-        // Poll the commit until its promote parks, then drop it.
+        // Poll the commit until its promote is held, then drop it.
         fx.holds.commit_provisional().arm(1);
         let parked = async {
             let mut commit = pin!(handle.commit());

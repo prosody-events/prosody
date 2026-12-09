@@ -1,6 +1,6 @@
 //! Prosody's own batches: the sends and the application timer calls that a
-//! handler makes through its context. The leaf holds them while the handler
-//! runs, and flushes them in phase 1 beside the user's objects.
+//! handler makes through its context. The leaf handler holds them while the
+//! handler runs, and flushes them in phase 1 beside the user's objects.
 
 mod send;
 
@@ -19,20 +19,22 @@ use std::mem::take;
 
 /// The held work of one attempt.
 ///
-/// A checkpoint moves the work since the last checkpoint out as one
-/// [`Unflushed`] value, which one flush takes by value. So no held call or record
-/// can flush twice, and a call during that flush joins the next value. The
-/// timer calls of the whole attempt also stay, because `scheduled()` reads
-/// through them. That read is exact while an [`Unflushed`] value flushes. Each held
-/// call sets whether its time is scheduled, and a clear sets every time.
+/// A commit moves the work since the last commit out as one [`Unflushed`]
+/// value, which one flush takes by value. No held call or record can flush
+/// twice, and a call during that flush joins the next value.
+///
+/// The attempt keeps all of its timer calls, because `scheduled()` reads
+/// through them. That read is exact while an [`Unflushed`] value flushes. A
+/// held timer call changes the scheduled state of its time. A clear changes
+/// the state of every time.
 #[derive(Default)]
 pub(crate) struct HeldWork {
     owed: Unflushed,
     attempt_timers: TimerChange,
 }
 
-/// The work that one flush owes: the records and the timer calls since the
-/// last commit. `timers` is `None` when no timer call came.
+/// The work that one flush writes: the records and the timer calls since the
+/// last commit. `timers` is `None` when the handler made no timer call.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -49,7 +51,7 @@ impl HeldWork {
     }
 
     /// Holds a timer call. `call` adds it to the change of the attempt and to
-    /// the change that the next flush owes. Each change keeps its own
+    /// the change that the next flush writes. Each change keeps its own
     /// entries. Most attempts hold one timer, so both stay inline.
     pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
         call(&mut self.attempt_timers);
@@ -62,7 +64,7 @@ impl HeldWork {
         self.attempt_timers.read(times);
     }
 
-    /// Whether no flush owes work.
+    /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
         self.owed.sends.is_empty() && self.owed.timers.is_none()
     }

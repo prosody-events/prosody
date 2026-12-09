@@ -36,14 +36,15 @@ pub(super) enum Extent {
 
 /// Stages the collections of `extent` under a new stage id, promotes the
 /// stage at once, and then drains them from both layers of the buffer.
-/// Returns the messages that the checkpoint completed, with the proof that
-/// their state is durable.
+/// Returns the messages that the checkpoint completed, and a `Persisted`
+/// value.
 ///
 /// Each checkpoint owns its stage result: it never fills the session's stage
 /// slot, and it promotes its stage before it returns. The stage's event is
 /// [`StageId::event`], and its markers name the messages that the
-/// checkpoint completes. The proof borrows the permit of its flush, so no
-/// keyed-state change comes between the flush, the stage, and the promote.
+/// checkpoint completes. The `Emptied` value borrows the permit of its flush,
+/// so no keyed-state change comes between the flush, the stage, and the
+/// promote.
 /// The drain runs only after the promote, so a failed checkpoint keeps the
 /// buffer, and the end of the attempt stages the same changes again.
 ///
@@ -106,8 +107,8 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
 /// A dropped checkpoint cancels only this wait: its steps run to their end,
 /// or until the event of `session` ends. The steps hold the session gate, so
 /// every later operation of the session, and the end of the attempt, waits
-/// for them. An ended event drops the steps at their next await, so only a
-/// statement that was in flight can land after the event. A panic of the
+/// for them. A terminated event drops the steps at their next await, so only
+/// a statement that the store already received can finish after the event. A panic of the
 /// steps resumes here.
 ///
 /// # Errors

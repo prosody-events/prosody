@@ -1,5 +1,5 @@
 //! The layer above the leaf: it changes a leaf success as the script says,
-//! and gives each hook to the leaf.
+//! and passes each hook to the leaf.
 
 use super::*;
 

@@ -30,9 +30,7 @@ pub(crate) type ErasedSet = (
 );
 
 /// A batch definition of a language client: its factory, its linger, and its
-/// size limit.
-/// The erased client's `subscribe_with` takes it by value, so no
-/// subscription can register one definition twice.
+/// size limit. See [`Definition`] for the registration rule.
 pub struct ErasedDefinition {
     factory: Box<dyn ErasedFactory>,
     linger: Option<Duration>,
@@ -44,11 +42,13 @@ pub struct ErasedDefinition {
 pub struct ErasedKind {
     factory: Box<dyn ErasedFactory>,
     lingers: bool,
-    /// The member places of the subscription: the most members of a group.
+    /// The member places of the subscription: the largest number of members in
+    /// a group.
     places: usize,
     alert: RetryAlert,
     /// The runtime that registered the definition. It runs the abort of
-    /// each object, so registration runs on the runtime, as a merger does.
+    /// each object. Registration therefore runs on this runtime, as for a
+    /// merger.
     runtime: Handle,
 }
 
@@ -69,9 +69,9 @@ impl ErasedDefinition {
     /// # Errors
     ///
     /// [`BatchConfigurationError::UnknownOption`] for a key other than
-    /// `linger` and `limit`, [`BatchConfigurationError::ZeroLimit`] for a limit of
-    /// zero, and [`BatchConfigurationError::MissingMethod`] for a class that lacks a
-    /// method that the definition needs.
+    /// `linger` and `limit`, [`BatchConfigurationError::ZeroLimit`] for a limit
+    /// of zero, and [`BatchConfigurationError::MissingMethod`] for a class that
+    /// lacks a method that the definition needs.
     pub fn new<I>(
         factory: Box<dyn ErasedFactory>,
         class: Option<BatchMethods>,
@@ -104,9 +104,9 @@ impl ErasedDefinition {
 impl ErasedKind {
     /// Wraps an object that the definition made in `scope`. An object that
     /// lacks a method that the definition needs fails `Transient`. It then
-    /// ends by the rule of [`ErasedBatch::abort`]. The first such attempt
-    /// object of the definition logs at error, and each later one at warn.
-    /// The merger logs the error of a group object.
+    /// ends by the rule of [`ErasedBatch::abort`]. The first such object that
+    /// an attempt makes logs at error, and each later one at warn. The merger
+    /// logs the error of a group object.
     fn wrap(
         &self,
         made: Result<Box<dyn ErasedBatch>, ErasedBatchError>,
@@ -160,10 +160,10 @@ impl ErasedHandle {
     }
 
     /// The attempt's object. The definition's factory opens it at the first
-    /// access, outside the gate mutex and outside the slot's lock. So
-    /// concurrent first accesses can each open an object. The first one in
-    /// the slot wins, and each other one drops. An access waits while
-    /// another task of the attempt holds the slot.
+    /// access, outside the gate mutex and outside the slot's lock. Concurrent
+    /// first accesses can therefore each open an object. The first one in the
+    /// slot wins, and each other one drops. An access waits while another
+    /// task of the attempt holds the slot.
     pub(crate) async fn open<'a>(
         &self,
         holds: &AttemptView<'_>,
@@ -219,8 +219,8 @@ impl Single for Option<ErasedDefinition> {
 ///
 /// # Errors
 ///
-/// [`BatchConfigurationError::TooManyDefinitions`] for more definitions than an attempt
-/// can mark.
+/// [`BatchConfigurationError::TooManyDefinitions`] for more definitions than
+/// an attempt can mark.
 pub(crate) fn set(
     definitions: Vec<ErasedDefinition>,
 ) -> Result<ErasedSet, BatchConfigurationError> {
@@ -244,7 +244,7 @@ pub(crate) fn handles(handles: <ErasedSet as Register>::Handles) -> Vec<ErasedHa
 }
 
 /// The guard of an accessed object. An access can add work that no flush
-/// covers yet, so the object owes its abort again.
+/// covers yet, so the object needs its abort again.
 fn guard<'a>(slot: OwnedMutexGuard<Option<ClientBatch>>, object: ClientBatch) -> ErasedGuard<'a> {
     object.held.mark_unflushed();
     ErasedGuard(BatchGuard::new(OwnedMutexGuard::map(slot, |slot| {

@@ -188,7 +188,7 @@ impl DeduplicationStore for FlushTripDedup {
 }
 
 /// A dedup failure after promote aborts the source. A later call advanced
-/// the epoch, so the context of the settle holds an old pin. The abort hook
+/// the epoch, so the context of the settle has an old epoch. The abort hook
 /// still reads the promoted value.
 #[tokio::test(start_paused = true)]
 async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {

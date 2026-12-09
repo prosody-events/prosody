@@ -1,14 +1,17 @@
 //! A run whose settle stops in its records keeps every message's id.
 //!
 //! The first owner settles a run. The record of one id stalls, and then the
-//! run's future drops, as at a crash. A drain can cut the run first. A clean
-//! run records its ids in offset order, so it stops at the stalled id and
-//! leaves a prefix. A run that promoted records its ids concurrently, so
-//! every other id of its calls succeeds. The next owner admits the key, or its
-//! first run admits it. After a promote, the Committed row lists the ids of
-//! the calls, so admission records each of them, and the run's writes stay
-//! committed. A clean run has no Committed row, so its prefix stays. The next
-//! owner then gets every message again, and processes them alone or in runs.
+//! run's future drops, as at a crash. A drain can cut the run first.
+//!
+//! A clean run records its ids in offset order, so it stops at the stalled id
+//! and leaves a prefix. A run that promoted records its ids concurrently, so
+//! every other id of its calls succeeds.
+//!
+//! The next owner admits the key, or its first run admits it. After a
+//! promote, the Committed row lists the ids of the calls, so admission records
+//! each of them, and the run's writes stay committed. A clean run has no
+//! Committed row, so its prefix stays. The next owner then gets every message
+//! again, and processes them without runs or in runs.
 //!
 //! A crash after a checkpoint's promote keeps its writes. In a run, a whole
 //! checkpoint at message k completes messages 1 to k − 1 and never the
@@ -72,12 +75,13 @@ impl DeduplicationStore for Stalled {
 /// A run of `length` messages drains at call `ran`, and the record of id
 /// `recorded` stalls. Before admission, a clean run holds the ids before the
 /// stalled one, and a run that wrote holds every other id of its calls.
+///
 /// After the next owner's admission, the id of each call of a run that wrote
 /// is in the dedup store, and no other id is. A clean run keeps its recorded
-/// prefix. A second admission changes nothing.
-/// After the next owner processes the messages again, with `runs` or alone,
-/// every id has a record and each message counted once. Without `admits`,
-/// the next owner's first dispatch admits the key.
+/// prefix. A second admission changes nothing. After the next owner processes
+/// the messages again, with `runs` or without, every id has a record and each
+/// message counted once. Without `admits`, the next owner's first dispatch
+/// admits the key.
 #[test]
 fn prop_crashed_run_records_every_id() {
     fn property(length: u8, ran: u8, recorded: u8, flags: [bool; 3]) -> Result<()> {
@@ -175,14 +179,16 @@ async fn crash(
 /// `runs`, each message processes alone.
 ///
 /// Before admission, the count lists the messages up to the crash, and the
-/// key holds the timer that the crashed message scheduled. Alone, the
-/// earlier messages settled. In a run, a whole checkpoint recorded the ids
-/// of the earlier calls except the stalled one, and a collection
-/// checkpoint recorded none. Admission records the stalled id, and never the
-/// id of the crashed message or a later one. A second admission changes
-/// nothing. After the next owner processes the messages again, every id has
-/// a record. A message that the next owner processes again counts twice only
-/// when its write is committed. Without `runs`, `stalled` has no effect.
+/// key holds the timer that the crashed message scheduled. Without `runs`,
+/// the earlier messages settled. In a run, a whole checkpoint recorded the ids
+/// of the earlier calls except the stalled one, and a collection checkpoint
+/// recorded none.
+///
+/// Admission records the stalled id, and never the id of the crashed message
+/// or a later one. A second admission changes nothing. After the next owner
+/// processes the messages again, every id has a record. A message that the
+/// next owner processes again counts twice only when its write is committed.
+/// Without `runs`, `stalled` has no effect.
 #[test]
 fn prop_crashed_checkpoint_keeps_its_writes() {
     fn property(length: u8, crash: u8, stalled: u8, flags: [bool; 3]) -> Result<()> {
@@ -247,8 +253,8 @@ async fn crash_checkpoint(
         scheduled.contains(&fire_time(crash)),
         "the timers after the crash lack the checkpoint's timer: {scheduled:?}"
     );
-    // Alone, the earlier messages settled. In a run, only a whole checkpoint
-    // records ids.
+    // Without `runs`, the earlier messages settled. In a run, only a whole
+    // checkpoint records ids.
     let recorded = !runs || whole;
     let before = |index| recorded && index < crash && (!runs || index != stalled);
     check_ids(&dedup, &ids, before, "before admission").await?;

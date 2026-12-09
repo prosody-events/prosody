@@ -69,9 +69,9 @@ pub(crate) enum Settlement {
     /// the source without state changes.
     Final,
 
-    /// Another operation owns the outcome. Restore the stage, commit the
-    /// source, and discard the dirty overlay. This dispatch records no dedup
-    /// id.
+    /// Another operation owns the outcome. Settle restores the stage, commits
+    /// the source, and discards the dirty overlay. This dispatch records no
+    /// dedup id.
     Bypassed,
 }
 
@@ -85,21 +85,17 @@ pub(crate) enum Settled<S> {
     Abandoned,
 }
 
-/// Crate-internal middleware-chain surface: classifies the final result for
-/// the settlement boundary.
+/// Classifies the final result of the stack for the settlement boundary. Only
+/// this crate uses it.
 ///
-/// Required and non-defaulted so a future swallowing middleware cannot
-/// inherit [`Settlement::Final`] by omission — a swallow classified `Final`
-/// records the swallowed message's marker and dedup-filters its own retry,
-/// the lost-write bug class this trait exists to close. For the same reason
-/// there is deliberately **no blanket impl** over all [`FallibleHandler`]s:
-/// exactly one concrete leaf adapter
-/// ([`LeafHandler`](super::providers::LeafHandler), minted at
-/// `into_provider`) hardcodes `Final`, and every framework wrapper writes one
-/// explicit impl classifying its own Output and error variants (delegating on
-/// pass-through shapes).
+/// The trait has no default method, so a new middleware must classify its own
+/// results. A middleware that swallows an error and reports `Final` records
+/// the message marker, and the dedup filter then drops the retry. No blanket
+/// impl covers all [`FallibleHandler`]s. Only
+/// [`LeafHandler`](super::providers::LeafHandler) returns `Final` without a
+/// check. Each framework wrapper has one explicit impl.
 pub(crate) trait SettlementHandler: FallibleHandler {
-    /// Classifies the stack's final result — both sides — for [`settle`].
+    /// Classifies the final result of the stack, `Ok` and `Err`, for [`settle`].
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement;
 }
 
@@ -110,21 +106,21 @@ pub struct MarkerWrite(());
 
 /// The privilege to move a session epoch and to re-pin a context to it.
 /// Only this module can construct it, in `next_attempt`, `next_call`, and
-/// `fire_apply_hooks`. No other code can bump an epoch without a re-pin,
+/// `fire_apply_hooks`. No other code can advance an epoch without a re-pin,
 /// and a leaked stale context clone cannot re-pin itself.
 ///
 /// It is `pub` because the public [`EventContext::redispatch`] names it.
 pub struct RepinProof(());
 
 impl RepinProof {
-    /// Mints a proof for tests that call `reset`, `repin`, or `redispatch`.
+    /// Makes a proof for tests that call `reset`, `repin`, or `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
     }
 }
 
-/// The verb between two attempts. Consumes the context of attempt N, runs
+/// The step between two attempts. Consumes the context of attempt N, runs
 /// the session reset, and returns the context of attempt N + 1, re-pinned
 /// after the reset. It keeps the cancel flag, because the outer layers that
 /// cancel own it. An invalidated context has no session, so it only
@@ -136,10 +132,9 @@ pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     context.redispatch(RepinProof(()))
 }
 
-/// The run's verb between two calls. Consumes the context of call k, moves
-/// the session to the next epoch with its dirty overlay kept, and returns the
-/// re-pinned context of call k + 1. A handle of call k then fails
-/// `Terminated`.
+/// The step between two calls of a run. Consumes the context of call k. Moves
+/// the session to the next epoch and keeps its dirty overlay. Returns the
+/// context of call k + 1. A handle of call k then fails `Terminated`.
 pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
     if let Ok(session) = settle_lifecycle(&context) {
         session.next_call(RepinProof(())).await;
@@ -147,9 +142,9 @@ pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
     context.redispatch(RepinProof(()))
 }
 
-/// Checkpoints the whole attempt of `context`, then records the dedup ids of
-/// the earlier messages of a run that it completed, in the order that its
-/// [`Persisted`] proof gives. It skips the ids that an earlier checkpoint of
+/// Checkpoints the whole attempt of `context`. Then records the dedup ids of
+/// the earlier messages that the checkpoint completed. The records follow the
+/// order of the [`Persisted`] proof. It skips the ids that an earlier checkpoint of
 /// the run recorded.
 ///
 /// # Errors
@@ -262,7 +257,8 @@ where
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
                 "Prosody found no complete stage for a successful attempt. This is a defect. \
-                 Prosody abandons the attempt, so its events run again."
+                 Prosody abandons the attempt, so its events run again. Report this defect to the \
+                 Prosody maintainers."
             );
             None
         }
@@ -346,20 +342,20 @@ where
 }
 
 /// Abandons the sources that `aborted` aborts, and calls `after_abort` for
-/// each result that it gives back. A run has a source for each message and a
+/// each result that it returns. A run has a source for each message and a
 /// result for each call.
 ///
 /// The closed gate protects the dirty overlay discard. Admission resolves
-/// durable residue before the next dispatch. Hook reads project committed
-/// values, including any successful checkpoint.
+/// durable residue before the next dispatch. Hook reads see the committed
+/// values, including the values of any successful checkpoint.
 pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
 where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
     R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 {
-    // Close the session gate here too — retry calls `abandon` directly, so
-    // the fence must not depend on routing through `settle`.
+    // Close the session gate here too. Retry calls `abandon` directly, so the
+    // fence must not depend on `settle`.
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_gate().await;
         abandon_closed(handler, context, aborted, &lifecycle, permit).await;
@@ -393,7 +389,7 @@ async fn abandon_closed<'a, T, C, R>(
     fire_apply_hooks(handler, &context, false, results).await;
 }
 
-/// Aborts each of `guards`, and gives back `results`.
+/// Aborts each of `guards`, and returns `results`.
 pub(crate) async fn abort<G: Uncommitted, R>(guards: impl IntoIterator<Item = G>, results: R) -> R {
     for guard in guards {
         guard.abort().await;
@@ -419,7 +415,7 @@ fn record_required<L: StateLifecycle>(
 ///
 /// Each hook gets the context re-pinned to the current epoch, through a
 /// [`RepinProof`]. Inner retry resets advance the shared epoch, so the final
-/// context can hold an old pin, and each hook read would fail `Terminated`.
+/// context can have an old epoch, and each hook read would fail `Terminated`.
 /// The re-pin writes no epoch, because the closed gate lets no further
 /// attempt begin. A leaked clone keeps its old pin.
 async fn fire_apply_hooks<T, C>(

@@ -65,7 +65,7 @@ async fn finish<T, C, G>(
 /// A run is one attempt. A failed run splits, and each message then gets its
 /// own retries alone. The dispatch of the run logs a run that a terminal
 /// error abandons, because the layers of a stack can nest. It logs through
-/// the message abort alert of this layer, which is the outermost retry layer
+/// the abort alert of this layer. This layer is the outermost retry layer,
 /// because it does not delegate.
 impl<T> RunHandler for RetryHandler<T>
 where

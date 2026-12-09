@@ -38,18 +38,19 @@ enum Prepare {
 }
 
 /// The close stops a merge task whose group flush ignores its signal after
-/// the commit. At the exit of the task, the objects of the members that left
-/// the group end with `abort`, and the member that stayed gets its object
-/// back and runs it alone.
+/// the approval. At the exit of the task, the objects of the members that left
+/// the group are aborted. The member that stayed gets its object back and runs
+/// it alone.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_merger_answers_each_member() -> Result<()> {
     stopped_merger(Prepare::Passes).await
 }
 
 /// [`a_stopped_merger_answers_each_member`] for a group without a prepare. Its
-/// flush is the phase-1 step, so the task stops before the members vote.
+/// flush is a phase-1 step, so the task stops before the members report
+/// `ready`.
 #[tokio::test(start_paused = true)]
-async fn a_merger_stopped_before_its_vote_answers_each_member() -> Result<()> {
+async fn a_merger_stopped_before_its_approval_answers_each_member() -> Result<()> {
     stopped_merger(Prepare::Without).await
 }
 
@@ -78,9 +79,9 @@ async fn stopped_merger(prepare: Prepare) -> Result<()> {
     Ok(())
 }
 
-/// An attempt whose own prepare fails after a merger committed its other
-/// object waits for that group flush. The flush then succeeds, and the object
-/// gets no `abort`.
+/// An attempt whose own prepare fails waits for the group flush of its other
+/// object, when a merger already approved that group. The flush then
+/// succeeds, and the object gets no `abort`.
 #[tokio::test(start_paused = true)]
 async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
@@ -110,8 +111,9 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
         )
     };
     // The first attempt shares merger `a` with the second, and merger `b` with
-    // the third. The third leaves merger `b` after the first voted, so the
-    // first prepares its object of `b` alone, and that prepare fails.
+    // the third. The third leaves merger `b` after the first reported
+    // `ready`, so the first prepares its object of `b` alone, and that
+    // prepare fails.
     let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageVote::Ready));
     let mut covered = Box::pin(attempt([true, false], Duration::ZERO, StageVote::Ready));
     let rejected = attempt([false, true], LINGER * 3, StageVote::Rejected);
@@ -140,12 +142,12 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     Ok(())
 }
 
-/// A member that reported `ready` and did not see the commit before its merger
-/// task stopped runs its object alone in its phase 2. So the other object of
-/// its attempt flushes, and does not abort in the decide step. The duration
-/// metric counts the member's own steps in the `alone` scope.
+/// A member that reported `ready` and did not see the approval before its
+/// merger task stopped runs its object alone in phase 2. The other object of
+/// its attempt then flushes, and does not abort before phase 2. The duration
+/// metric counts the member's own steps in the `fallback` scope.
 #[tokio::test(start_paused = true)]
-async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
+async fn a_stopped_approval_runs_its_member_alone() -> Result<()> {
     let metrics = GlobalMetrics::install_global();
     let (gate, kept) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     let definitions = (
@@ -178,15 +180,15 @@ async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
     let mut second = Box::pin(attempt(false, Duration::ZERO));
     let mut member = Box::pin(attempt(true, LINGER * 2));
     let voted = timeout(LINGER * 3 / 2, join3(&mut first, &mut second, &mut member)).await;
-    ensure!(voted.is_err(), "an attempt ended before its vote");
+    ensure!(voted.is_err(), "an attempt ended before the group prepare");
     advance(LINGER).await;
     ensure!(
         poll!(member.as_mut()).is_pending(),
-        "the member did not wait for the decision"
+        "the member did not wait for the approval"
     );
 
-    // The member stays unpolled. Its `ready` report lets the group commit,
-    // and the close stops the task in the group flush.
+    // The member stays unpolled. Its `ready` report lets the merger approve
+    // the group, and the close stops the task in the group flush.
     let begun = Instant::now();
     mergers.close().await;
     ensure!(
@@ -212,7 +214,7 @@ async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
     let points = metrics.points("prosody.batch.duration")?;
     ensure!(
         points.iter().any(|(labels, _)| *labels == alone),
-        "no refused prepare counted in the alone scope: {points:?}"
+        "no refused prepare counted in the fallback scope: {points:?}"
     );
     Ok(())
 }

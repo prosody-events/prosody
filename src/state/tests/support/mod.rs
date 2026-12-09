@@ -118,7 +118,7 @@ pub(crate) async fn assert_no_settlement_residue(
 }
 
 /// Seals the session and returns the stage result that the seal stored. The
-/// seal's vote must match the stored result.
+/// status of the seal must match the stored result.
 pub(crate) async fn seal_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
@@ -134,7 +134,7 @@ pub(crate) async fn seal_attempt<L: StateLifecycle>(
     };
     ensure!(
         vote == expected,
-        "the seal voted {vote:?}, but its result votes {expected:?}"
+        "the seal returned status {vote:?}, but its result has status {expected:?}"
     );
     Ok(stage)
 }

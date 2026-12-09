@@ -1,5 +1,5 @@
-//! Checkpoints and the end of the attempt flush the held work
-//! through the attempt gate: sends against a model producer, timer calls
+//! Tests of commits and the end of an attempt. Each flushes held work through
+//! the attempt gate. The work is sends against a model producer, timer calls
 //! against the mock timer store, and a probe object.
 
 mod model;
@@ -57,25 +57,26 @@ struct Harness<'a> {
     clean: bool,
 }
 
-/// Checkpoints and the end of the attempt flush each held record and
-/// timer call once, in order, and the first failed commit fails the attempt.
+/// Commits and the end of the attempt flush each held record and timer call
+/// once, in order, and the first failed commit fails the attempt.
 ///
 /// The attempts run the script on one session until one attempt succeeds. A
-/// commit flushes the work so far while `during` operations and a `twin`
-/// commit come. The handler can drop a commit during its flush, and can end
-/// with a commit that it does not await. Timer writes can fail.
+/// commit flushes the work so far. Operations (`during`) and a second commit
+/// (`twin`) run while that flush runs. The handler can drop a commit during
+/// its flush, and can end with a commit that it does not await. Timer writes
+/// can fail.
 ///
 /// The checks:
-/// - When a commit returns `Ok`, the broker confirmed each record that came
-///   before the commit, and the store holds the timers of a call since the
-///   commit started. When the attempt used the probe object, the object
-///   flushed again.
+/// - When a commit returns `Ok`, the broker has confirmed each earlier
+///   record. The store then holds the timers of each call since the commit
+///   started. If the attempt used the probe object, the object flushes
+///   again.
 /// - A read gives the held timers.
 /// - Each flush enqueues in call order, and no id is confirmed twice.
 /// - After a failed commit, each later commit and the attempt fail with its
 ///   error, and the probe object aborts.
-/// - A successful attempt confirmed each expected record, its store holds
-///   the held timers, and the probe object flushed at its end.
+/// - A successful attempt confirms each expected record. Its store holds the
+///   held timers. The probe object flushes at its end.
 /// - An attempt that fails at its end names the send or the timer flush, and
 ///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
@@ -88,11 +89,12 @@ fn prop_commits_follow_the_model() {
     QuickCheck::new().quickcheck((|script| paused(run_script(script))) as fn(Script) -> TestResult);
 }
 
-/// A delivery that is ready when the signal fires completes, so its record
-/// enters the duplicate cache, and the next flush skips it. The signal fires
-/// while the second record waits for queue room. The delivery of the first
-/// record then wakes once, so the wait sees the signal before the delivery
-/// is ready.
+/// A delivery that is ready when the signal fires completes. Its record then
+/// enters the duplicate cache, and the next flush skips it.
+///
+/// The signal fires while the second record waits for queue room. The delivery
+/// of the first record then wakes once. The wait sees the signal before the
+/// delivery is ready.
 #[tokio::test]
 async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
     let context: Context = MockEventContext::new().with_shutdown();
@@ -146,7 +148,7 @@ fn prop_flush_returns_the_worst_failure() {
         .quickcheck((|answers| paused(worst_failure(answers))) as fn(Vec<Answer>) -> TestResult);
 }
 
-/// Flushes one record for each of `answers`. A full queue fails at once.
+/// Flushes one record for each of `answers`. A full queue fails immediately.
 async fn worst_failure(answers: Vec<Answer>) -> Result<()> {
     let mut sends = Sends::default();
     for tag in 0..answers.len() {
@@ -237,7 +239,8 @@ async fn run_script(script: Script) -> Result<()> {
             *kept = Some(context.clone());
             harness.steps(&context, &script.steps, attempt == 0).await?;
             drop(context.batch(harness.probe)?);
-            // After a failed commit, the tail commit fails at once.
+            // After a failed commit, the commit that starts as the handler
+            // returns fails immediately.
             if let Some(served) = script.tail {
                 if let Poll::Ready(answer) = poll!(pending.as_mut()) {
                     *waiting = false;
@@ -271,7 +274,7 @@ async fn run_script(script: Script) -> Result<()> {
 }
 
 impl Harness<'_> {
-    /// Checks a context whose handler call returned. A hook and a leaked
+    /// Checks a context whose handler call has ended. A hook and a leaked
     /// task see it. Its send, commit, and access fail `Terminated`, so they
     /// hold and flush nothing.
     async fn late(&self, late: &Held) -> Result<()> {
@@ -326,9 +329,9 @@ impl Harness<'_> {
     }
 
     /// Runs a commit `step` through `context`. The `during` operations and the
-    /// `twin` commit wait one yield, so they come while the first commit's
-    /// flush runs. A `dropped` first commit makes no claim. A guard is taken
-    /// only in the `first` attempt.
+    /// `twin` commit wait one yield, so they run while the flush of the first
+    /// commit runs. A `dropped` first commit has no result to check. A guard
+    /// is taken only in the `first` attempt.
     async fn commits(&self, context: &Held, step: &Commit, first: bool) -> Result<()> {
         let guarded = step.guarded && first;
         let guard = guarded.then(|| context.batch(self.probe)).transpose()?;
@@ -363,9 +366,9 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs a checkpoint. When it returns `Ok`, each tag expected
-    /// before it must be confirmed, the store must hold the timers of a call
-    /// since its start, and a used probe object must have flushed again.
+    /// Runs a commit. When it returns `Ok`, the broker must confirm each tag
+    /// expected before it, the store must hold the timers of each call since
+    /// its start, and a used probe object must flush again.
     async fn commit(&self, context: &Held) -> Result<Result<(), StateAccessError>> {
         let (before, from, used) = {
             let ledger = self.ledger.borrow();

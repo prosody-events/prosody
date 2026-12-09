@@ -1,12 +1,12 @@
-//! The success-path marker record is **must-succeed**: `settle` retries a
-//! failed record of ANY category — Transient, Terminal, and Permanent alike —
-//! until the marker lands. Only shutdown stops it, and then the source
-//! aborts. The marker is framework bookkeeping, never a data rejection. A
-//! skipped record can let a committed message run again after a later event
-//! replaces its collection evidence. The marker itself is the session's
-//! boundary-readable event identity (`message_marker()`), so these pins also
-//! prove the identity sources: a message session records its `EventRef`
-//! dedup id; a pure timer session records nothing.
+//! `settle` retries a failed marker record of every error category until the
+//! record succeeds. Only shutdown stops it, and then the source aborts. The
+//! marker is framework bookkeeping, never a data rejection. A skipped record
+//! can let a committed message run again after a later event replaces its
+//! collection evidence.
+//!
+//! The marker is the event identity of the session (`message_marker()`). So
+//! these tests also check the identity sources. A message session records its
+//! `EventRef` dedup id. A pure timer session records nothing.
 use super::*;
 use crate::consumer::middleware::tests::test_support::{
     FlakyMarkerDedup, committed_value, is_provisional, paused,
@@ -79,10 +79,11 @@ fn flaky_session(
 /// The marker gate of each final result. A success of a message records its
 /// marker. A final Permanent error of a message records its marker
 /// best-effort, so the failure deduplicates on redelivery. A final Transient
-/// error records no marker. A pure timer records no message marker on any
-/// path, because its session has no `message_marker()`. No final error
-/// stages the buffered write, and only a success promotes it. Every final
-/// commits its source.
+/// error records no marker. No final error stages the buffered write, and
+/// only a success promotes it. Every final result commits its source.
+///
+/// A pure timer records no message marker on any path, because its session
+/// has no `message_marker()`.
 #[tokio::test]
 async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
     let message = EventRef::Message { dedup_id: DEDUP_ID };

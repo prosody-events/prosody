@@ -28,21 +28,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Stateless session stub: every state op reports
-/// [`StateAccessError::Unavailable`] and the lifecycle is inert. Mounted by
-/// contexts that carry no keyed state, so a bind against them fails Permanent.
+/// A stateless session stub. Every state op returns
+/// [`StateAccessError::Unavailable`], and the lifecycle does nothing. Contexts
+/// without keyed state use it, so a bind against them fails Permanent.
 #[derive(Clone)]
 pub struct UnavailableState<P> {
     loader: MemoryLoader<P>,
     /// The session gate. Clones share it.
     gate: Arc<SessionGate>,
-    /// The hold gate that a test leaf with batch tables arms.
+    /// The attempt gate that a test leaf with batch tables arms.
     hold: Arc<AttemptGate>,
-    /// The attempt epoch of this stub's view of the hold gate.
+    /// The attempt epoch of this stub's view of the attempt gate.
     pinned: AttemptEpoch,
     /// The live epoch, which a next call of a run moves. Clones share it.
     epoch: Arc<Mutex<AttemptEpoch>>,
-    /// The vote that every seal returns.
+    /// The status that every seal returns.
     vote: StageVote,
     /// How long each seal takes.
     stage: Duration,
@@ -69,7 +69,7 @@ where
         }
     }
 
-    /// A stub of the next attempt epoch on the same hold gate.
+    /// A stub of the next attempt epoch on the same attempt gate.
     #[must_use]
     pub fn next_attempt(&self) -> Self {
         let pinned = self.pinned.next();
@@ -80,13 +80,13 @@ where
         }
     }
 
-    /// The stub whose seals vote `vote`.
+    /// The stub whose seals return `vote`.
     #[must_use]
     pub fn with_vote(self, vote: StageVote) -> Self {
         Self { vote, ..self }
     }
 
-    /// The stub whose seals take `stage` before they vote.
+    /// The stub whose seals take `stage` before they return.
     #[must_use]
     pub fn with_stage(self, stage: Duration) -> Self {
         Self { stage, ..self }
@@ -120,12 +120,12 @@ impl<P> fmt::Debug for UnavailableState<P> {
     }
 }
 
-/// The stateless stub's engine. Every command is unreachable by construction:
-/// `verify_registration` refuses before any operation can open over the stub.
+/// The stateless stub's engine. No command can run, because
+/// `verify_registration` refuses before any operation opens over the stub.
 ///
 /// `pub` for the same reason `OwnerEngine` is: it is the value of the sealed
-/// `Session::Engine` associated type. The test module's own visibility is the
-/// seal.
+/// `Session::Engine` associated type. The visibility of the test module keeps
+/// the type private.
 pub struct UnavailableEngine;
 
 /// The stub's write state. `begin_write` always refuses, so one is never built;

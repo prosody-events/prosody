@@ -11,9 +11,9 @@ use quanta::Clock;
 use quickcheck::QuickCheck;
 use std::time::Duration;
 
-/// The interval from a handler's invocation to its end is the time of its
-/// call, for a message and a timer, and for a success, a failed handler, and
-/// failed phases. The phases at the end of its attempt never count.
+/// The interval from the invocation of a handler to its end is the time of its
+/// call. This holds for a message and a timer, and for a success, a failed
+/// handler, and failed phases. The phases at the end of its attempt never count.
 #[test]
 fn prop_handler_interval_ends_at_return() {
     fn property(

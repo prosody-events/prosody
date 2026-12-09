@@ -35,9 +35,9 @@
 //! tombstone (single writer, monotonic timestamps).
 //!
 //! Co-stamping keeps the window move and its entry mutation together. One
-//! invocation stages both into one journal. They buffer as one op, and they
-//! stage under one event marker with one write TS/TTL, applied by the
-//! session's seal at the end of the attempt. Recovery therefore
+//! invocation stages both into one journal. They buffer as one op. They stage
+//! under one event marker with one write timestamp and one TTL. The seal of
+//! the session applies them at the end of the attempt. Recovery therefore
 //! restores both together, whatever the batching does.
 //!
 //! A mid-handler [`DequeHandle::commit`] stages and promotes them together, so

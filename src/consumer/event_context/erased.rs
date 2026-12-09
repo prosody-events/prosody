@@ -85,7 +85,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch`] for a language client.
     /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread. The object ends by the rule of [`ErasedBatch::abort`].
+    /// caller's thread. Prosody ends the object as [`ErasedBatch::abort`] describes.
     ///
     /// # Errors
     ///
@@ -101,8 +101,8 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The erased form of [`EventContext::batch_async`] for a language
     /// client. The definition's factory opens the object at the first access
     /// in the attempt. Concurrent first accesses can each open an object.
-    /// Each access then gets the same object, and each other object ends by
-    /// the rule of [`ErasedBatch::abort`]. An access waits while a guard of
+    /// Each access then gets the same object. Prosody ends every other object
+    /// as [`ErasedBatch::abort`] describes. An access waits while a guard of
     /// another access lives, so concurrent accesses do not fail `Busy`.
     ///
     /// # Errors

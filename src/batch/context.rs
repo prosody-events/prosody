@@ -14,13 +14,13 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The context of a handler call. It holds the call's sends and application
-/// timer calls until a checkpoint or the end of the attempt, and it
-/// gives every other call to its inner context.
+/// timer calls until a commit or the end of the attempt. It passes every
+/// other call to its inner context.
 ///
-/// An application timer call holds while the attempt's handler call runs. A
-/// timer call on a cancelled context goes to the inner context. Other timer
-/// types, and timer calls from a hook or a leaked task, write at once. A send
-/// from a hook or a leaked task fails `Terminated`.
+/// The context holds an application timer call while the attempt's handler
+/// call runs. A timer call on a cancelled context goes to the inner context.
+/// Other timer types write immediately, and so do timer calls from a hook or
+/// a leaked task. A send from a hook or a leaked task fails `Terminated`.
 #[derive(Clone)]
 pub struct HoldingContext<C, O> {
     inner: C,
@@ -34,7 +34,7 @@ impl<C: EventContext, O> HoldingContext<C, O> {
     }
 
     /// Holds an application timer call: `change` applies it to the held
-    /// timer changes. Returns `false` when the call writes at once.
+    /// timer changes. Returns `false` when the call writes immediately.
     fn hold<F>(&self, timer_type: TimerType, change: F) -> bool
     where
         F: Fn(&mut TimerChange),

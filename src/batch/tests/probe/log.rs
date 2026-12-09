@@ -100,12 +100,12 @@ impl Log {
         self.state.lock().violations.clone()
     }
 
-    /// Drops the logged calls. The stages and the violations stay.
+    /// Clears the logged calls. The stages and the violations stay.
     pub(crate) fn clear(&self) {
         self.state.lock().entries.clear();
     }
 
-    /// Completes when an object of definition `def` got `call`.
+    /// Completes when an object of definition `def` receives `call`.
     pub(crate) async fn called(&self, def: usize, call: Call) {
         let called = |entry: &Entry| entry.def == def && entry.call == call;
         self.until(|state| state.entries.iter().any(called)).await;

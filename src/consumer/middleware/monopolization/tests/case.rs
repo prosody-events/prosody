@@ -20,8 +20,8 @@ pub(super) const NANOS_PER_MS: u64 = 1_000_000;
 
 /// One generated scenario: a window, an integer-percent threshold, a check
 /// instant, and the execution intervals of 1 to 3 keys. Everything is
-/// millisecond-granular so occupancies land below, on, and above the
-/// threshold boundary. Key `i` is [`key`]`(i)`.
+/// millisecond-granular so occupancies fall below, on, and above the
+/// threshold. Key `i` is [`key`]`(i)`.
 #[derive(Clone, Debug)]
 pub(crate) struct WindowedCase {
     window_ms: u64,
@@ -37,7 +37,7 @@ pub(crate) struct WindowedCase {
 impl Arbitrary for WindowedCase {
     fn arbitrary(g: &mut Gen) -> Self {
         let window_ms = u64::arbitrary(g) % 991_u64 + 10_u64;
-        // The check instant lands before, inside, or well past the first full
+        // The check instant falls before, inside, or well past the first full
         // window, so `window_start` both saturates to zero and does not.
         let now_ms = u64::arbitrary(g) % (3_u64 * window_ms);
         let key_count = usize::arbitrary(g) % 3_usize + 1_usize;
@@ -96,10 +96,10 @@ impl WindowedCase {
     /// The model: whether key `index` spent more than the threshold of the
     /// window in its handler at the check instant.
     ///
-    /// The integer comparison is the exact form of the production float
-    /// comparison: at millisecond granularity the smallest nonzero gap between
-    /// `occupied / window` and `pct / 100` is ~1e-8, far above f64 rounding
-    /// error, so the two decisions always agree.
+    /// The integer comparison equals the production float comparison. At
+    /// millisecond granularity, the smallest nonzero gap between
+    /// `occupied / window` and `pct / 100` is about 1e-8. That gap is far above
+    /// the f64 rounding error. So the two decisions always agree.
     pub(crate) fn monopolized(&self, index: usize) -> bool {
         let window = self.window_ms * NANOS_PER_MS;
         let now = self.now_ms * NANOS_PER_MS;
@@ -159,10 +159,10 @@ pub(super) fn interval_set(pairs: &[(u64, u64)]) -> Option<IntervalSet<u64>> {
     }))
 }
 
-/// Windowed-occupancy oracle: measures a stored interval set inside the
-/// window `[window_start, now]` with the interval library's own
-/// `intersection` — the allocating form the production clamp-and-sum
-/// replaced, kept here as the reference it must stay equivalent to.
+/// The reference model. It measures a stored interval set inside the window
+/// `[window_start, now]` with the `intersection` of the interval library. The
+/// production clamp-and-sum code replaced this allocating form, and must stay
+/// equal to it.
 fn model_windowed_nanos(intervals: &IntervalSet<u64>, window_start: u64, now: u64) -> u64 {
     intervals
         .intersection(&[(window_start, now)].to_interval_set())

@@ -11,16 +11,22 @@ pub(super) struct Backing<'a> {
 }
 
 /// Drives a generated trace through the real [`KeyedStateSession`] lifecycle
-/// for any collection kind — the Deque and Map suites differ only in the op
-/// alphabet, the model, and the assertions, so everything else lives here once:
-/// bind a fresh session per event, apply each op (`apply_op`, which also
-/// asserts mid-trace `pop`/`get` returns and reports checkpoints),
-/// seal, resolve along the event's outcome (promote / rollback / crash →
-/// admission), advance the model — the full scratch on a commit (or always, for
-/// a `ReadUncommitted` collection, whose seal commits everything), the
-/// last `commit()`-landed snapshot otherwise — then assert the committed
-/// collection through a fresh read-back session (`assert`, which absorbs any
-/// kind-specific check such as Map's `KeysetPresence`).
+/// for any collection kind. The Deque and Map suites differ only in the op
+/// alphabet, the model, and the assertions, so everything else lives here once.
+/// Each event runs these steps:
+///
+/// - Bind a fresh session.
+/// - Apply each op with `apply_op`. It also asserts the returns of `pop` and
+///   `get` and reports checkpoints.
+/// - Seal.
+/// - Resolve by the outcome of the event: promote, rollback, or crash and
+///   admission.
+/// - Advance the model. A commit advances it to the full scratch model, and so
+///   does a `ReadUncommitted` collection, whose seal commits everything. Any
+///   other outcome advances it to the last checkpoint snapshot.
+/// - Assert the committed collection through a fresh read-back session. The
+///   `assert` closure holds any check that belongs to one kind, such as the
+///   `KeysetPresence` check of Map.
 pub(super) async fn run_collection_trace<D, O, M, Apply, Assert>(
     trace: Trace<O>,
     descriptor: D,
@@ -55,9 +61,8 @@ where
         let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
 
         let mut scratch = model.clone();
-        // The scratch as of the last checkpoint (`commit()`) — durable
-        // regardless of the event's outcome (the at-least-once `commit()`
-        // contract).
+        // The scratch model at the last checkpoint. It is durable whatever
+        // the outcome of the event.
         let mut commit_floor: Option<M> = None;
         for op in &ev.ops {
             match apply_op(&handle, *op, &mut scratch).await? {
@@ -138,9 +143,9 @@ impl Arbitrary for Outcome {
     }
 }
 
-/// What one applied op observed: keep going, a checkpoint (`commit()`) landed
-/// (the runner snapshots the scratch model as immediately durable), or a
-/// return value diverged from the model (property failure).
+/// What one applied op observed: keep going, a checkpoint made the writes
+/// durable, or a return value diverged from the model (property failure). After
+/// a checkpoint, the runner snapshots the scratch model as durable.
 pub(super) enum OpOutcome {
     Continue,
     Committed,
@@ -300,10 +305,10 @@ async fn resolve_event(
             }
         }
     }
-    // Every outcome in this runner's alphabet settles fully (promote and
-    // rollback delete the marker; admission resolves it), so no settlement
-    // residue may remain — checked raw, before the resolving read-back below
-    // heals a skipped settle to identical bytes and masks it.
+    // Every outcome settles fully. A promote and a rollback delete the marker,
+    // and admission resolves it. So no settlement residue may remain. Check it
+    // on the raw rows first, because the read-back below would repair a
+    // skipped settle and hide it.
     assert_no_settlement_residue(cells, collection_ref.id()).await?;
     Ok(true)
 }

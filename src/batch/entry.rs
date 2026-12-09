@@ -1,4 +1,4 @@
-//! The state of one object in one pass of the phases.
+//! The phase state of one batch object.
 
 use super::error::{BatchFailure, Method};
 use super::gate::Sharing;
@@ -14,11 +14,11 @@ use std::time::Duration;
 use tokio::sync::OwnedMutexGuard;
 
 /// The locked slot of one used definition, and the state of its object in
-/// the current pass of the phases.
+/// the phases of the attempt.
 ///
 /// The slot is empty from the join of a merger until the merger gives the
-/// object back. Meanwhile the object waits in its member, and the member's merger
-/// token owns it.
+/// object back. Meanwhile the object waits in its member, and the token of
+/// the member owns it.
 pub struct Entry<B: Batch> {
     slot: OwnedMutexGuard<Option<B>>,
     step: Progress<B>,
@@ -26,27 +26,29 @@ pub struct Entry<B: Batch> {
     merger: Option<Arc<Merger<B>>>,
     /// The size limit of the definition.
     limit: Limit,
-    /// The scope of the object's own steps: `Alone` once a failed group
+    /// The scope of the object's own steps: `Fallback` once a failed group
     /// returned the object.
     scope: Scope,
 }
 
-/// The state of one object in one pass of the phases.
+/// The phase-1 and phase-2 step of one object.
 enum Progress<B: Batch> {
     Fresh,
     Prepared,
     Flushed,
     Failed(BatchFailure<B::Error>),
-    /// Failed, and its error moved into the attempt's error.
+    /// Failed. The attempt's error now holds its error.
     Reported,
     /// The group of the object's merger prepared the object's work. The member
-    /// reports to the merger before its phase 2.
+    /// reports `ready` to the merger before phase 2.
     Voted(Voter<B>),
-    /// The merger commits the group. Its flush is the object's phase-2 step.
+    /// The merger approved the group. The group flush is the object's phase-2
+    /// step.
     Approved(Approved<B>),
 }
 
-/// The votes of phase 1 over a set of objects.
+/// What phase 1 reached over a set of objects: whether any object prepared
+/// and whether any object failed.
 #[derive(Clone, Copy, Default)]
 pub struct Tally {
     pub(super) prepared: bool,
@@ -90,9 +92,10 @@ impl<B: Batch> Entry<B> {
         }
     }
 
-    /// Phase 1. An object of a merger that `share` lets join waits for its
-    /// merger's vote. An object at its limit does not join, and runs its own
-    /// step. When the merger gives the object back, `exit` decides its step.
+    /// Phase 1. An object of a merger that `share` lets join waits for the
+    /// group prepare of its merger. An object at its limit does not join, and
+    /// runs its own step. When the merger gives the object back, `exit`
+    /// decides its step.
     pub(super) async fn phase_one(&mut self, share: Sharing, signal: Signal<'_>) -> Tally {
         if let Some(messages) = share.messages()
             && let Some(merger) = self.merger.as_ref()
@@ -115,8 +118,8 @@ impl<B: Batch> Entry<B> {
         self.own_step(signal).await
     }
 
-    /// Reports `ready` to the merger of a voted object, and waits for the
-    /// decision. After an abort, the object prepares alone.
+    /// Reports `ready` to the merger of a waiting object, and waits for the
+    /// approval. After an abort, the object prepares alone.
     pub(super) async fn decide(&mut self, joined: &PhaseOneOk, signal: Signal<'_>) -> Tally {
         match replace(&mut self.step, Progress::Fresh) {
             Progress::Voted(voter) => match voter.ready(joined).await {
@@ -129,7 +132,7 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Phase 2: flushes a prepared object, or waits for the flush of a
-    /// committed group. After a failed group flush, the object prepares and
+    /// approved group. After a failed group flush, the object prepares and
     /// flushes alone.
     pub(super) async fn phase_two(&mut self, _ready: &AllDecided, signal: Signal<'_>) {
         match replace(&mut self.step, Progress::Fresh) {
@@ -176,7 +179,8 @@ impl<B: Batch> Entry<B> {
         self.tally()
     }
 
-    /// The votes of this object. A merger step counts as prepared.
+    /// The phase-1 result of this object. A step in a merger counts as
+    /// prepared.
     fn tally(&self) -> Tally {
         Tally {
             prepared: matches!(
@@ -213,8 +217,8 @@ impl<B: Batch> Entry<B> {
             .map_or(Duration::ZERO, Merger::longest_wait)
     }
 
-    /// Whether the slot's object reached its limit after `calls` calls of a
-    /// run.
+    /// Whether the slot's object has reached its limit after `calls` calls of
+    /// a run.
     pub(super) fn at_limit(&self, calls: usize) -> bool {
         (self.slot.as_ref()).is_some_and(|batch| self.limit.reached(self.limit.size(batch, calls)))
     }
@@ -224,10 +228,10 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Aborts the object, unless its flush at the end of the attempt returned
-    /// `Ok`. A flushed object ends by a drop. An object whose merger commits
-    /// waits for the group flush first: a group flush that returned `Ok`
-    /// flushed the object. A voted object leaves its merger, which is a "no",
-    /// and the merger ends the object in its member.
+    /// `Ok`. A flushed object ends by a drop. An object whose merger approved
+    /// the group waits for the group flush first. A group flush that returned
+    /// `Ok` flushed the object. A waiting object leaves its merger without a
+    /// flush, and the merger aborts the object in its member.
     pub(super) async fn abort(mut self) {
         let flushed = match replace(&mut self.step, Progress::Fresh) {
             Progress::Flushed => true,

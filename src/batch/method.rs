@@ -34,7 +34,7 @@ static PHASES: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-/// Whose object a call works on.
+/// The owner of the object that a call works on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
     /// The object of one attempt.
@@ -92,9 +92,7 @@ where
 /// Runs one phase step of `batch` in `span`, and records its duration. See
 /// [`Signal`] for the category of a late error.
 ///
-/// A combinator chain, not an `async fn`: an `async fn` keeps its argument
-/// beside the future that it moves the argument into, so it stores the step
-/// twice.
+/// Do not write this as an `async fn`. An `async fn` stores the step twice.
 pub(super) fn timed<S, E>(
     span: Span,
     batch: &'static str,
@@ -149,8 +147,8 @@ where
             method,
             scope = scope.label(),
             %error,
-            "A batch object failed in its last call. Prosody continues, because this call cannot \
-             change the outcome of the event. Find why the target of the batch failed."
+            "A batch object failed when Prosody ended it. Prosody continues, because this call \
+             cannot change the outcome of the event. Find why the batch method failed."
         );
     }
 }

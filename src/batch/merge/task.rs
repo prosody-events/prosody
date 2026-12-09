@@ -1,8 +1,7 @@
-//! The merge task: it gathers members, merges them into a group object, and
-//! runs one group at a time.
+//! The merge task: it forms groups from members, merges them into a group
+//! object, and runs one group at a time.
 //!
-//! The task merges the members that join behind a group when the group
-//! ends, in join order.
+//! The members that join during a group form the next group, in join order.
 
 use super::group::{Reply, flush_group};
 use super::{Merger, abort};
@@ -26,16 +25,14 @@ use tracing::{Level, error};
 enum Next<'a, B: Batch> {
     /// Waits for a join, a leave, or the deadline.
     Wait(Option<Instant>),
-    /// Merges the object of the first queued member into the group of a
-    /// `Many` gathering. The group stays in the gathering, because a move out
-    /// needs an else branch that cannot run, and a borrow of the group in the
-    /// variant fails the borrow checker.
+    /// Merges the object of the first queued member into the group object of
+    /// a `Formed` next group.
     Merge(Merging<'a, B>),
-    /// Makes the group object for the first two queued members. The clock
-    /// fires at the deadline.
+    /// Makes the group object for the first two queued members. The group
+    /// ends at the deadline.
     Make(Instant),
-    /// Flies the group. The active ends the group. The clock fires at the
-    /// deadline.
+    /// Runs the phases of the group. The guard ends the group. The group ends
+    /// at the deadline.
     Flush(ActiveGroup<'a, B>, B, Instant),
     /// The merger closed.
     Exit,
@@ -44,11 +41,10 @@ enum Next<'a, B: Batch> {
 /// The group object of the next group, as the merge task sees it. Its
 /// members are the grouped members of the merger.
 ///
-/// Only `Many` holds a group object, so only a gathering of two or more
-/// members flushes. [`form`] merges the first two, and each later merge joins
-/// one. No merge takes a group past the limit: a member that does not fit
-/// closes the gathering, and starts the next one. `Option<B>` is shorter,
-/// but these names carry that rule.
+/// Only `Formed` holds a group object, so only a group of two or more members
+/// flushes. [`start_group`] merges the first two members, and each later merge
+/// adds one. No merge takes a group past the limit: a member that does not fit
+/// closes the group, and starts the next one.
 enum NextGroup<B> {
     Empty,
     Formed { group: B },
@@ -56,20 +52,20 @@ enum NextGroup<B> {
 
 /// Marks its merger closed on every exit of the merge task. Gives back the
 /// object of each member that waits for a group, and wakes that member. The
-/// active of a group that runs drops first, and ends that group.
+/// `ActiveGroup` of a group that runs drops first, and ends that group.
 struct Closing<'a, B: Batch>(&'a Merger<B>);
 
-/// The members of the group that runs. Its drop ends the group on every
-/// exit of the merge task, also a panic or an abort. It stops each answer
-/// that is not final, wakes that member, and frees the members of members that
-/// left. Only the step that fills the group list makes it.
+/// The guard of the group that runs. Its drop ends the group on every exit of
+/// the merge task, including a panic or an abort. It ends each answer that is
+/// not final, wakes that member, and frees the record of each member that has
+/// left. Only the step that fills the list of flushing members makes it.
 struct ActiveGroup<'a, B: Batch>(&'a Merger<B>);
 
-/// The object of the first queued member, member `index`, out of its member
-/// while the merge task merges it outside the member mutex. The member stays
-/// in the queue, so the merger holds its member, and it waits until the object
-/// is back. The drop puts the object back, also when the merge panics. Only
-/// a merge that finished joins the member.
+/// The object of the first queued member, at `index`, out of its record while
+/// the merge task merges it outside the mutex. The member stays in the queue,
+/// so the merger holds its record, and the member waits until the object is
+/// back. The drop puts the object back, including when the merge panics. Only
+/// a merge that finished groups the member.
 struct Merging<'a, B: Batch> {
     merger: &'a Merger<B>,
     index: usize,
@@ -77,7 +73,7 @@ struct Merging<'a, B: Batch> {
 }
 
 impl<B: Batch> NextGroup<B> {
-    /// Ends the gathering. Aborts its group object on a detached task.
+    /// Drops the next group. Aborts its group object on a detached task.
     fn discard(&mut self) {
         if let Self::Formed { group } = replace(self, Self::Empty) {
             abort([group], Scope::Group);
@@ -86,11 +82,11 @@ impl<B: Batch> NextGroup<B> {
 }
 
 impl<B: Merge> Merger<B> {
-    /// Decides the next step of `gathering` by the size `limit`, under the
-    /// member mutex. Takes out the members that left or took their object
-    /// back, and ends a grouping that held one of them. Picks the next merge
-    /// or make by the size rule, and moves a due `Many` into the group. A
-    /// due member that no group holds gets its object back.
+    /// Decides the next step of the merge task, under the mutex of the
+    /// members. Removes the members that left or took their object back, and
+    /// ungroups the members when a grouped member left. Picks the next merge or
+    /// make by the size `limit`. Starts the flush of `gathering` when it is
+    /// due. A due member that no group holds gets its object back.
     fn next(&self, gathering: &mut NextGroup<B>, limit: Limit) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
         let mut guard = self.members.lock();
@@ -144,7 +140,7 @@ impl<B: Merge> Merger<B> {
                     return Next::Make(deadline);
                 }
                 (NextGroup::Empty, (Some(_), None)) | (_, (None, _)) => limit.reached(sum),
-                // The next member does not fit. It closes the gathering, and
+                // The next member does not fit. It closes the group, and
                 // starts the next one.
                 _ => true,
             };
@@ -161,8 +157,8 @@ impl<B: Merge> Merger<B> {
                 }
                 return Next::Flush(ActiveGroup(self), group, deadline);
             }
-            // A due member that no group holds flushes alone, and the next
-            // member starts a new gathering.
+            // A due member that no group holds flushes alone. The next
+            // member starts a new group.
             if let Some((index, _)) = members.queue.pop_front() {
                 members.give_back(
                     index,
@@ -174,9 +170,9 @@ impl<B: Merge> Merger<B> {
         }
     }
 
-    /// Returns the object of each member that waits for a group, which then
-    /// runs alone. A factory that failed with `error` or met the clock ends
-    /// the gathering so.
+    /// Returns the object of each member that waits for a group. Each member
+    /// then runs alone. A factory that failed with `error`, or ran past the
+    /// deadline, ends the wait this way.
     fn give_all_back(&self, error: Option<&B::Error>) {
         let keys = self
             .members
@@ -186,10 +182,10 @@ impl<B: Merge> Merger<B> {
     }
 
     /// Logs a failed group, with the factory's `error` when the factory
-    /// failed. The first failure of the merger logs at warn, and each later one
-    /// at debug, because each member flushes alone and decides its own
-    /// outcome. A close logs at debug. The span of a failed group step holds
-    /// that step's error.
+    /// failed. The first failure of the merger logs at warn. Each later one
+    /// logs at debug. Each member flushes alone and decides its own outcome. A
+    /// close logs at debug. The span of a failed group step holds the error of
+    /// that step.
     pub(super) fn log_failure(&self, step: &'static str, keys: usize, error: Option<&B::Error>) {
         let level = if self.close.is_cancelled() || self.failed_before.swap(true, Ordering::Relaxed)
         {
@@ -210,7 +206,7 @@ impl<B: Merge> Merger<B> {
 }
 
 impl<B: Merge> Merging<'_, B> {
-    /// Merges the member's object into `group`, joins the member, and puts
+    /// Merges the member's object into `group`, groups the member, and puts
     /// the object back. While no group runs, only the merge task takes a
     /// member out of the queue, so the member is still first.
     fn merge_into(self, group: &mut B) {
@@ -269,12 +265,14 @@ impl<B: Batch> Drop for Closing<'_, B> {
 /// Serves `merger` until its subscription closes it. The factory of `table`
 /// makes the group objects.
 ///
-/// One clock covers each group: the factory, the merges, every group phase,
-/// and `group.abort()`. It fires at the group's first join plus
+/// No attempt waits longer than the timeout plus three flush budgets, plus the
+/// time that a group takes to react to its cancel signal.
+///
+/// One canceller covers each group: the factory, the merges, every group
+/// phase, and `group.abort()`. It fires at the first join of the group plus
 /// [`Merger::longest_wait`], or when the merger closes. A member waits on the
-/// merger at most that long, and the phase floor of a member covers this wait. So
-/// no attempt passes the timeout plus three flush budgets, plus the time that a
-/// group takes to obey its clock.
+/// merger at most that long, and the phase floor of the member covers this
+/// wait.
 pub(crate) async fn serve<K>(merger: Arc<Merger<K::Batch>>, table: Arc<Table<K, K::Batch>>)
 where
     K: Kind<Batch: Merge>,
@@ -295,9 +293,9 @@ where
     }
 }
 
-/// Gathers the next group and builds its group object with the factory of
-/// `table`. Returns the active of the group, the group, and the deadline
-/// of the group's clock, or `None` when the merger closes.
+/// Forms the next group and builds its group object with the factory of
+/// `table`. Returns the `ActiveGroup` guard, the group object, and the
+/// deadline of the group, or `None` when the merger closes.
 async fn next_group<'a, K>(
     merger: &'a Merger<K::Batch>,
     table: &Table<K, K::Batch>,
@@ -314,7 +312,7 @@ where
                 if let NextGroup::Formed { group } = &mut gathering {
                     merging.merge_into(group);
                 }
-                // The merges of a large gathering yield to other tasks.
+                // The merges of a large group yield to other tasks.
                 consume_budget().await;
             }
             Next::Exit => return None,
@@ -342,9 +340,9 @@ where
     }
 }
 
-/// Merges the first two queued members into `group`. Gives `Many`, or
-/// `Empty` after it aborts the group and ends the grouping when either
-/// member left or took its object back.
+/// Merges the first two queued members into `group`. Returns `Formed` when
+/// both merges succeed. Returns `Empty` when a member has left or took its
+/// object back. It then aborts the group and ungroups the members.
 async fn start_group<B: Merge>(merger: &Merger<B>, mut group: B) -> NextGroup<B> {
     for _ in 0_u8..2 {
         let taken = merger.members.lock().take_for_merge();

@@ -54,9 +54,9 @@ async fn uncommitted_message()
     Ok((message, tracker))
 }
 
-/// `Ok(Routed)` records nothing and stages nothing: the outcome lives in
-/// the DLQ, so the settle boundary bypasses stage and marker while
-/// committing the offset; the dirty residue dies at the end of the scope.
+/// `Ok(Routed)` records nothing and stages nothing. The outcome is in the
+/// DLQ. So the settle boundary bypasses the stage and the marker, and commits
+/// the offset. The scope end discards the dirty residue.
 #[tokio::test]
 async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Result<()> {
     let ((session, cell_store, dirty, recorded), state_key) = session_fixture()?;
@@ -97,7 +97,7 @@ async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Resu
     let key: Key = Arc::from("user-1");
     assert!(
         dirty.touched_collections(&key).is_empty(),
-        "the end of the scope sweeps the routed attempt's dirty residue",
+        "the scope end discards the dirty residue of the routed attempt",
     );
     Ok(())
 }

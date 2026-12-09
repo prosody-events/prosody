@@ -23,8 +23,8 @@
 //! | `[1]` | data, encoding, version, event, `run_dedup_ids` | `Committed`, version 2 without cells or clears |
 //! | other | any | permanent marker-coordinate corruption |
 //!
-//! A NULL `run_dedup_ids` is an empty run list. A run list whose length is not a
-//! multiple of 16 bytes is permanent corruption.
+//! A NULL `run_dedup_ids` is empty later ids. Later ids whose length is not a
+//! multiple of 16 bytes are permanent corruption.
 //!
 //! Point reads and recovery reads use the same row-shape validation. Recovery
 //! skips only the body decode for a valid resolved row.
@@ -116,7 +116,7 @@ pub(super) type MarkerRow<B = Vec<u8>> = (
     Option<RawEventRef>, // event (the staging event)
 );
 
-/// A marker-slice row with a borrowed coordinate, payload, and run list.
+/// A marker-slice row with a borrowed coordinate, payload, and later ids.
 pub(super) type BorrowedMarkerRow<'frame> = (
     &'frame [u8],
     Option<&'frame [u8]>,
@@ -134,7 +134,8 @@ pub(super) fn decode_marker_row(
 ) -> Result<(), CassandraCellStoreError> {
     let (coordinate, data, encoding, version, event, run) = row;
     let decode = || -> Result<EventMarker, CassandraCellStoreError> {
-        // A NULL run list is a row of a release without runs.
+        // An older release wrote this row, so its later ids are NULL. Read
+        // NULL as no later ids.
         let run = LaterIds::try_from(run.map_or_else(Bytes::new, Bytes::copy_from_slice))
             .map_err(CellCorruptReason::from)?;
         Ok(try_decode_marker((data, encoding, version, event), legacy_ttl)?.with_run(run))
@@ -322,7 +323,7 @@ pub enum CellCorruptReason {
     #[error("an event-marker row is missing its event or payload")]
     IncompleteMarker,
 
-    /// A marker row stores a run list of a bad length.
+    /// A marker row stores later ids of a bad length.
     #[error(transparent)]
     LaterIds(#[from] RunListError),
 }

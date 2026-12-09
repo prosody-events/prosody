@@ -135,8 +135,8 @@ fn register_in_configured_state_binds() -> Result<()> {
 
 /// `subscribe` checks the range of the scheduler settings, then the startup
 /// rules, before it registers batches. A failed check keeps the client
-/// configured. A run length of 600 is out of range, and its derived
-/// `max_uncommitted` also breaks the startup rule, so the order decides the
+/// configured. A run length of 600 is out of range. Its derived
+/// `max_uncommitted` also breaks the startup rule. So the order decides the
 /// error.
 #[test]
 fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {

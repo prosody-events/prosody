@@ -45,8 +45,9 @@ where
                     event = ?event,
                     key = %key,
                     waited_s,
-                    "Prosody waits on the state gate of this event. A state operation of the \
-                     handler has not finished, or its future is held without a poll."
+                    "Prosody waits for the state gate of this event. A state call in the handler \
+                     has not finished. The handler may hold the call without awaiting it. Make \
+                     the handler await every state call."
                 );
             })
             .await
@@ -59,9 +60,9 @@ where
             error!(
                 event = ?inner.event,
                 key = %inner.state_key.key,
-                "Prosody tried to end one attempt two times. This is a defect. Prosody abandons \
-                 the event, and admission resolves its staged changes before the next event for \
-                 the key."
+                "Prosody tried to end one attempt twice. This is a defect. Prosody abandons the \
+                 event. Admission resolves its staged changes before the next event for the \
+                 key. Report this defect."
             );
             earlier.abandon().await;
             return store(self, StageResult::Abandoned);
@@ -136,11 +137,12 @@ where
     }
 
     async fn reset(&self, proof: RepinProof) {
-        // ONE gate hold spans restore, discard, and bump. Separate steps would
-        // let a stale queued write acquire the gate after the clear, buffer
-        // under the old epoch, and survive into attempt N+1. Holding the gate
-        // here also waits out any in-flight session op (the no-un-polled-op
-        // contract still applies), so the discard sees a quiescent dirty range.
+        // One gate hold spans the restore, the discard, and the epoch bump.
+        // Separate steps would let a stale queued write take the gate after
+        // the clear. That write would buffer under the old epoch and survive
+        // into the next attempt. The hold also waits for each running session
+        // op, so the discard sees no concurrent write. A handler must not hold
+        // a session op without polling it.
         let permit = self.inner.gate.open(&proof).await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
@@ -189,7 +191,7 @@ where
     }
 }
 
-/// Stores the stage result of `session`'s attempt and returns its vote.
+/// Stores the stage result of `session`'s attempt and returns its status.
 fn store<B: StateBackend, L>(
     session: &KeyedStateSession<B, L>,
     result: StageResult<B::Cell, B::Checks>,

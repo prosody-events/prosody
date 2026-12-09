@@ -26,7 +26,7 @@ pub(super) trait Subject {
     /// The tables of the two definitions.
     type Tables: Tables;
 
-    /// Whether the drop of an object that no successful flush covers runs its
+    /// Whether the drop of an object that no completed flush covers runs its
     /// abort.
     const DROP_ABORTS: bool;
 

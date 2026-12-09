@@ -66,11 +66,12 @@ async fn check_outcome(
 /// stops abandons the source, and admission completes it from the Committed
 /// row of its sibling.
 ///
-/// Modes: 0 rejects the stage; 1 rejects the promote of the only collection
-/// a few times; 2 does the same beside a healthy sibling; 3 rejects the
-/// promote until shutdown, beside a healthy sibling. The key is admitted
-/// before the event, so admission after the event runs only if settle removed
-/// the proof. Each case runs on its own paused runtime, so each one-second
+/// Mode 0 rejects the stage. Mode 1 rejects the promote of the only
+/// collection a few times. Mode 2 does the same beside a healthy sibling.
+/// Mode 3 rejects the promote until shutdown, beside a healthy sibling.
+///
+/// The key is admitted before the event, so admission after the event runs
+/// only if settle removed the proof. Each case runs on its own paused runtime, so each one-second
 /// retry delay costs nothing.
 #[test]
 fn prop_boundary_permanent_rejection() {

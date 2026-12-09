@@ -20,7 +20,8 @@ use crate::state::registry::CollectionDef;
 /// No crate-wide accessor exists. Code outside settle must write
 /// `context.state(Registered::new(LifecycleAccess))` and
 /// `use sealed::StateLifecycle` by hand, so each use stays easy to find. The
-/// batch module, the event contexts, and the dedup run fold bind it too.
+/// batch module, the event contexts, and the fold of dedup ids over a run also
+/// bind it.
 ///
 /// [`EventContext::state`]: crate::consumer::event_context::EventContext::state
 #[derive(Clone, Copy, Debug)]
@@ -69,8 +70,8 @@ impl StateDescriptor for LifecycleAccess {
 
 /// The marker-identity handle of the defer reload and the dedup filter.
 /// It wraps a session clone but exposes only the two [`MarkerIdentity`]
-/// methods. It never gives the raw session, so it cannot reach the
-/// settlement surface.
+/// methods. It never gives the raw session, so it cannot call the
+/// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {

@@ -1,16 +1,18 @@
 //! The lifecycle of batch objects across the calls of a run.
 //!
 //! The calls of a run share one slot for each object. The end of the run
-//! flushes each used object once, a split aborts each one once, and a dropped
-//! run drops each one. A call that leaves a used object at its limit makes
-//! the run cut before its next call. An object without its own size counts
-//! the calls of the run. A checkpoint in a call flushes each object that the
-//! run used so far. A handle of one call fails `Terminated` once the call
-//! returns.
+//! flushes each used object once. A split aborts each one once. A dropped run
+//! drops each one.
+//!
+//! A call that leaves an object with work at its limit cuts the run before its
+//! next call. An object without its own size counts the calls of the run.
+//!
+//! A `commit()` in a call flushes each object that the run used so far. A
+//! handle of one call fails `Terminated` once the call returns.
 //!
 //! Each check runs for a Rust batch and for the batch of a language client.
 //! A dropped run aborts a client object only when an access came after the
-//! last checkpoint that flushed it.
+//! last `commit()` that flushed it.
 
 use super::erased::Erased;
 use super::probe::{Script as Def, weight};
@@ -45,9 +47,9 @@ enum Close {
     Drop,
 }
 
-/// The objects that each call of a run uses and whether the call checkpoints,
-/// the limit of each definition and whether its objects give their own size,
-/// and how the run closes.
+/// A script of one run. Each call names the objects that it uses and whether it
+/// commits. Each definition has a limit and a flag for its own size. The
+/// script names how the run closes.
 #[derive(Clone, Debug)]
 struct Script {
     calls: Vec<([bool; OBJECTS], bool)>,
@@ -73,15 +75,16 @@ impl Arbitrary for Script {
     }
 }
 
-/// Each object that a run used ends exactly once. Each checkpoint flushes it
-/// once more after its first use. The end flushes it once and aborts nothing,
-/// a split aborts it once, and a dropped run only drops it. After each call,
-/// the run is at its limit exactly when the model says so. A handle that a
-/// call keeps fails `Terminated` after the call returns and in the next call.
+/// Each object that a run used ends exactly once. Each `commit()` flushes it
+/// once more after its first use. The end flushes it once and aborts nothing.
+/// A split aborts it once. A dropped run only drops it.
 ///
-/// This property stays apart from `prop_batch_lifecycle`. A run step in that
-/// generator needs its own oracle for the calls, the limit, and the handles
-/// of earlier calls, so a fold removes only the test wrapper.
+/// After each call, the run is at its limit exactly when the model says so. A
+/// handle that a call keeps fails `Terminated` after the call returns and in
+/// the next call.
+///
+/// Do not fold this into `prop_batch_lifecycle`: that generator has no oracle
+/// for run limits.
 #[test]
 fn prop_run_ends_each_object_once() {
     QuickCheck::new()
@@ -90,7 +93,7 @@ fn prop_run_ends_each_object_once() {
 
 /// [`prop_run_ends_each_object_once`] through the batch of a language
 /// client. An absent method gets no call. A dropped run aborts each object
-/// with `abort` that an access touched after its last checkpoint, and no
+/// with `abort` that an access touched after its last `commit()`, and no
 /// other object.
 #[test]
 fn prop_erased_run_ends_each_object_once() {
@@ -195,15 +198,14 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
     Ok(())
 }
 
-/// The calls that the log of object `id` of subject `S` holds after
-/// `script`: none for an unused object. A used object is made, flushes once
-/// for each checkpoint from its first use on, and then closes. A dropped run
-/// of a subject whose drop aborts also aborts an object that an access
-/// touched after its last checkpoint. The calls that subject `S` lacks are
-/// left out.
+/// Returns the calls that the log of object `id` must show after `script`. An
+/// unused object shows none. A used object is made, flushes once for each
+/// `commit()` from its first use on, and then closes. A dropped run of a
+/// subject whose drop aborts also aborts an object that an access touched
+/// after its last `commit()`. The result omits calls that subject `S` lacks.
 fn expected<S: Subject>(script: &Script, id: usize) -> Vec<Call> {
-    // An access marks a client object as owing its abort, and a checkpoint
-    // flush clears the mark. A call's accesses come before its checkpoint.
+    // An access marks a client object as needing an abort. A commit flush
+    // clears the mark. The accesses of a call come before its commit.
     let owes = (script.calls.iter().rev())
         .take_while(|(_, checkpoint)| !checkpoint)
         .any(|(uses, _)| uses[id]);

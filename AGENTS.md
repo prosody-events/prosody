@@ -448,13 +448,13 @@ this way.
 `some_mw.layer(x)` adds `x` as the new **OUTERMOST** layer (it builds
 `ComposedMiddleware(outer=x, inner=self)`; `with_provider` nests as
 `outer.with_provider(inner.with_provider(base))`). `into_provider(handler)`
-terminates the chain with the handler as the **INNERMOST** component.
+terminates the chain with the leaf adapter as the **INNERMOST** component.
 
-- **Handler is INNERMOST. Retry is OUTERMOST.** Request phase runs
-  OUTER→INNER (retry first, handler last); response phase unwinds INNER→OUTER.
+- **The leaf adapter is INNERMOST. Retry is OUTERMOST.** Request phase runs
+  OUTER→INNER (retry first, leaf adapter last); response phase unwinds INNER→OUTER.
 - The block built by `build_common_middleware`
   (`telemetry.layer(timeout).layer(scheduler).layer(cancellation).layer(dedup)`)
-  is the **innermost** block, directly outside the handler. It carries every
+  is the **innermost** block, directly outside the leaf adapter. It carries every
   cross-mode concern — including the mandatory `dedup` filter — so modes
   layer only their mode-specific middleware OUTSIDE it. Within the block
   OUTER→INNER is
@@ -463,12 +463,11 @@ terminates the chain with the handler as the **INNERMOST** component.
   `retry → message_defer → timer_defer → monopolization →
   dedup → (cancellation → scheduler → timeout → telemetry) → leaf adapter`.
   The leaf adapter (`LeafHandler`) calls the handler and ends each attempt,
-  inside retry. The
-  handler's context holds its sends and its application timer calls. After
-  a successful call, phase 1 stages keyed state concurrently with the prepare
-  or flush of each batch object and the flush of the held work. Phase 2
-  flushes the prepared objects only when every step of phase 1 succeeded.
-  The leaf owns the phase floor. `crate::batch` owns these rules.
+  inside retry. The handler's context holds its sends and its application
+  timer calls. After a successful call, phase 1 runs these steps together:
+  it stages keyed state, prepares or flushes each batch object, and flushes
+  the held work. Phase 2 flushes the prepared objects only when every step of
+  phase 1 succeeded. `crate::batch` owns these rules.
 
 **Only the stage of the keyed-state durability sequence runs in the stack.**
 The rest runs once after the stack returns, owned by the `settle` boundary in
@@ -484,61 +483,83 @@ consulted; the message commit marker is read from the session's event identity
 deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
-A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
-A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt. It holds the session gate and gives its permit to the attempt gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far.
-Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event. Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
-A failed flush or a live guard fails the checkpoint and the attempt. A checkpoint moves the held work out, so no later flush sends or applies it again.
-A definition whose batch implements `Merge` can linger. Its objects from different keys join one merger, which merges each object into one group object at its join and flushes the group once.
-A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A merger never merges a group past the limit, and an object at its limit flushes alone.
-One clock covers each group of a merger: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared mergers decided. Failure demand, a result request, and a checkpoint never join a merger.
-Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.
-The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the flush budget, plus the longest merger wait when the objects can join a merger. A leaf without batches has a floor of zero. Mergers close after the consumer stops.
-Language clients use one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, through `ErasedGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
-Core checks the methods of each client object. An object that lacks one fails its attempt `Transient`, and the first such object of a definition logs at error.
-A client object that drops while it holds work that no successful flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
-Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.
+A rejected stage fails the attempt as `Permanent` only after a batch object prepared. A stage that shutdown stops fails it as `Terminal`.
 Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
+**Checkpoints.** A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
+It holds the session gate and gives its permit to the attempt gate.
+The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. So no later flush sends or applies that work again.
+Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
+Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
+A failed flush, or a guard that the handler still holds, fails the checkpoint and the attempt.
+
+**Shared flushes.** A definition whose batch implements `Merge` can linger. Its objects from different keys join one merger.
+The merger merges each object into one group object at its join, and flushes the group once.
+A merger never merges a group past the size limit of the definition, and an object at its limit flushes alone.
+One clock covers each group of a merger: the factory, the merges, each group step, and the group abort.
+A group failure never fails a member. The member gets its object back and runs its steps alone.
+A member starts phase 2 only after each of its prepared mergers answered. Failure demand, a result request, and a checkpoint never join a merger.
+
+**Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
+Telemetry, the scheduler, and monopolization detection count only handler time.
+
+**Phase signal.** The phase signal fires at the handler deadline, or at the phase start plus the floor, whichever is later. The floor is the least time that the phases get from their start.
+In a high-level subscription, the floor is the flush budget. It also includes the longest merger wait when the objects can join a merger.
+A leaf without batches has a floor of zero. Mergers close after the consumer stops.
+
+**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, through `ErasedGuard`.
+The erased batch, the erased context, and the erased client are the only places that use `dyn` for batches.
+Core fails an attempt as `Transient` when its client object lacks a method, and logs the first such object of a definition at error.
+A client object that Rust drops while it holds work that no successful flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
+
+**Direct writes.** Direct mode, framework timers, `client.send`, and the timer calls of a hook write immediately, with no hold. A send from a hook fails as `Terminated`.
+
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.
-Each attempt mints its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
+Each attempt makes its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
 The promote writes evidence before cell changes. Each stage chunk writes its discovery row atomically with its cells.
+
 Admission runs before the key's first dispatch. It resolves residue and retires committed sources.
-The disk-backed check set records complete admission. A failed stage, a restore, an abandon, and a promote that shutdown stops remove that proof.
+The disk-backed check set records complete admission. A failed stage, a restore, an abandoned event, and a promote that shutdown stops remove that proof.
 Permanent admission errors receive local repair and do not block dispatch.
 A permanent stage rejection restores the touched collections before the source commits.
-Promote repeats every failure until it succeeds or shutdown stops it.
+Promote retries every failure until it succeeds or shutdown stops it.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 
 **Runs.** A key with a backlog can process up to `max_run_length` queued messages as one run.
 A run is one attempt with one session, one stage, and one settle.
 Each message of the run gets its own handler call, and each call reads what the earlier calls wrote.
-The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`, and admission records each id.
-A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
+`max_run_length` 1 dispatches every message alone.
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
-Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
-A run also ends early at each cause of `Cut` in that file.
-The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
-Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer: the first call writes the base, and each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
-A whole checkpoint at message k also completes messages 1 to k − 1: its Committed row names them, and the checkpoint records each dedup id that no earlier checkpoint of the run recorded. Only a run opens the call layer, because only a run makes its dedup ids. A split then filters them, and processes the rest again on the committed writes.
+
+**Run storage.** The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`. Admission records each id.
+A partition that can run writes timer segment layout V5. The segment bootstrap never lowers a stored layout.
+
+**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
+Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and Prosody then checks each message alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
-It uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
-`max_run_length` 1 dispatches every message alone.
-Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and each message then takes the check alone.
+The dispatch uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
+
+**Run checkpoints.** Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer.
+The first call writes the base. Each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
+A whole checkpoint at message k also settles messages 1 to k − 1. Its Committed row names them.
+The checkpoint records each dedup id that no earlier checkpoint of the run recorded.
+Only a run opens the call layer, because only a run makes its dedup ids. A split then filters them, and processes the rest again on the committed writes.
 
 **No WAL.** Durable state consists of provisional cells and collection commit evidence.
 The shared in-memory `DirtyStore` is never a recovery source. Fjall holds the committed-value cache and admission checks.
 Store operations retry transient and terminal failures.
 A permanent rejection skips only a stage, a restore, or a best-effort dedup record.
-Promote and the dedup record of a success repeat every failure. Shutdown can stop the sequence.
+Promote and the dedup record of a success retry every failure. Shutdown can stop the sequence.
 
 Two residual order facts govern middleware placement:
   - `retry` stays OUTERMOST so each attempt is a fresh dispatch, isolated by
-    the `next_attempt` verb between attempts: its `reset` transition restores
-    the failed attempt's stage, discards its dirty overlay, bumps the attempt
-    epoch, and reopens the gate under one gate hold. A handle leaked past its
+    the `next_attempt` verb between attempts. Its `reset` transition does four
+    things under one gate hold. It restores the failed attempt's stage,
+    discards its dirty overlay, bumps the attempt epoch, and reopens the
+    gate. A handle leaked past its
     attempt is fenced (`Terminated`) instead of joining the next attempt's
     transaction. `ReadUncommitted` writes of a failed attempt stay.
   - The dedup filter sits INSIDE message-defer so a deferred reload's

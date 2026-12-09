@@ -1,5 +1,5 @@
 //! The batch of a language client. This module holds a fake client object
-//! over a Rust batch, and the phase subject over it. Its tests check the
+//! over a Rust batch, and the object subject over it. Its tests check the
 //! rules of client accesses and object shapes.
 
 mod definitions;
@@ -46,7 +46,7 @@ pub(super) struct Fake<T> {
 /// A factory that calls its closure.
 pub(super) struct Maker<F>(pub(super) F);
 
-/// The fake object had no batch to call, or a call held it.
+/// The fake object has no batch to call, or a call holds it.
 #[derive(Debug, Error)]
 #[error("the fake client object had no batch to call")]
 struct Gone;
@@ -201,9 +201,9 @@ impl Subject for Erased {
 }
 
 /// Two first opens in one attempt each make an object, and both get the
-/// first one in the slot. The waiter's object comes second, so it finds the
-/// slot locked by the holder's guard and waits for the guard's drop. Its
-/// own object ends by its abort, and the attempt flushes only the other one.
+/// first one in the slot. The waiter's object comes second. It finds the
+/// slot locked by the holder's guard and waits for the guard to drop. That
+/// object ends by abort. The attempt flushes only the holder's object.
 #[tokio::test]
 async fn concurrent_opens_share_one_object() -> Result<()> {
     let log = Log::default();

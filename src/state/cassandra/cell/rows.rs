@@ -174,7 +174,7 @@ pub(super) struct MarkerWriteRow<'a> {
 
 impl<'a> MarkerWriteRow<'a> {
     /// The batch unit of this row under `statement`, weighed by its payload
-    /// and its run list.
+    /// and its later ids.
     pub(super) fn unit(self, statement: &'a PreparedStatement) -> BatchUnit<CellBatchRow<'a>> {
         let weight = (self.payload.len() + self.run.as_bytes().len()) as u64;
         BatchUnit::new(

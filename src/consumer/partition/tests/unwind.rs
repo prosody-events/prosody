@@ -400,8 +400,8 @@ impl EventHandler for PanicLeakHandler {
 ///
 /// Falsify: remove the catch from `run`. Only the `Drop` of
 /// [`EventStateScope`] then runs during the unwind. It terminates, but the
-/// gate stays open, so the leaked `set` errors `Terminated`. The
-/// stale-pin-through-`RetryHandler` half lives in `retry::tests`.
+/// gate stays open, so the leaked `set` fails `Terminated`. The half that
+/// checks a stale epoch through `RetryHandler` lives in `retry::tests`.
 #[tokio::test]
 async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
     init_test_logging();
@@ -451,7 +451,7 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         .map_err(|_| eyre!("tag sender dropped"))?;
     ensure!(
         tag == "SessionClosed",
-        "leaked current-pin set through the production catch must be SessionClosed, got {tag}"
+        "a leaked set through the production catch must fail `SessionClosed`, got {tag}"
     );
     Ok(())
 }

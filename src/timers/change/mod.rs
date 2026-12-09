@@ -43,8 +43,7 @@ enum Change {
     ClearScheduled(Entries<Context>),
     /// `clear_and_schedule(time)`, then the other schedules. A firing timer
     /// loses its row. `unscheduled` marks a later unschedule of `time`. It is
-    /// a flag, not an `Option`, because the apply writes the replace row
-    /// before it deletes it.
+    /// a flag, because `apply` writes the replace row before it deletes it.
     ClearAndSchedule {
         time: CompactDateTime,
         context: Context,
@@ -170,13 +169,14 @@ impl TimerChange {
 }
 
 /// Applies `change` to the timers of `key`. It writes new rows before it
-/// deletes old ones. The one exception is a change that only
-/// `clear_and_schedule` can delete with. That call writes its own timer
-/// first, and the other schedules follow it.
+/// deletes old ones. The one exception is a change whose only deleting call
+/// is `clear_and_schedule`. That call writes its own timer first, and the
+/// other schedules follow it.
 ///
 /// # Errors
 ///
-/// Returns the first failure of a timer operation. A repeat applies the rest.
+/// Returns the first failure of a timer operation. A second call applies the
+/// rest.
 pub(crate) async fn apply<T: TriggerStore>(
     timers: &TimerManager<T>,
     key: &Key,
@@ -228,13 +228,13 @@ pub(crate) async fn apply<T: TriggerStore>(
 }
 
 /// Applies `change` through the timer calls of `context`, one by one. A
-/// context call cannot clear all timers except a set, so the clear runs
+/// context call cannot clear all timers except a set, so the clear step runs
 /// first. The calls start their spans in the current span, so each timer
 /// keeps the trace of its event, but not of its call.
 ///
 /// # Errors
 ///
-/// Returns the first failure of a timer call. A repeat applies the rest.
+/// Returns the first failure of a timer call. A second call applies the rest.
 pub(crate) async fn apply_by_calls<C: EventContext>(
     context: &C,
     change: &TimerChange,

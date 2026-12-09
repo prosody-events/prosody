@@ -51,24 +51,24 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 
 /// The owned, per-event lifetime of a keyed-state session.
 ///
-/// `PartitionStateManager::session` mints exactly one of these per event. It
+/// `PartitionStateManager::session` creates exactly one of these per event. It
 /// is the single owner of the event's state lifetime: non-`Clone` and
-/// `#[must_use]`, so a mint site cannot drop it on the floor. Only `run`
+/// `#[must_use]`, so a caller cannot drop it without using it. Only `run`
 /// gives the session to a dispatch, and it ends the event on a return or an
 /// unwind: it discards the event's buffered dirty cells and terminates the
 /// session. The `Drop` terminates on every exit, also a dropped dispatch. So a
-/// handle leaked into a task that outlives this scope finds
-/// `is_terminated() == true`, and its ops error.
+/// handle that a task keeps after this scope ends finds
+/// `is_terminated() == true`, and its ops fail.
 ///
 /// The session stays a cloned `Arc` handle ([`EventSession`]), because the
 /// [`EventContext`](crate::consumer::event_context::EventContext), the
 /// descriptor handles, and the FFI layer need `Clone + 'static`. The per-op
 /// termination checks on that handle stop writes after the event ends.
 ///
-/// # Residual
+/// # Dropped dispatch
 ///
 /// A dropped dispatch runs only the `Drop`, which terminates the session.
-/// The partition then ends, and its dirty buffer ends with it.
+/// The partition then ends, and its dirty store ends with it.
 #[must_use]
 pub struct EventStateScope<S>(S)
 where
@@ -137,10 +137,10 @@ where
 /// Its associated `Session` lets callers name the manager without its backend
 /// and loader, even with one production implementation, [`StateManager`].
 pub trait PartitionStateManager: Clone + Send + Sync + 'static {
-    /// Session type minted per event.
+    /// Session type created for each event.
     type Session: EventSession;
 
-    /// Mints the per-event session scope for `event` on `key`.
+    /// Creates the per-event session scope for `event` on `key`.
     ///
     /// Returns an [`EventStateScope`]: the single owned, non-`Clone` value
     /// whose lifetime models the event's. Run the dispatch through its
@@ -154,10 +154,10 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 
     /// Repairs the key's durable state before its first dispatch.
     ///
-    /// An interrupted event leaves a Staged row and provisional cells in each
-    /// collection that one of its stages touched and that no promote or
-    /// restore resolved. Admission reads the marker rows
-    /// of every discovered collection and decides each Staged row. A Committed
+    /// An interrupted event can leave a Staged row and provisional cells in a
+    /// collection. This happens when a stage of the event touched the
+    /// collection and no promote or restore resolved it. Admission reads the
+    /// marker rows of every discovered collection and decides each Staged row. A Committed
     /// row with the same stage id certifies a version 2 row. The old commit
     /// point certifies a version 1 row.
     ///

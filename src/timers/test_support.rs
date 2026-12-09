@@ -146,7 +146,7 @@ pub(crate) async fn setup_timer_manager_at(
 }
 
 /// Stores the segment of `store` with each past slab owned, so a manager
-/// that starts over it fires a past timer at once. Returns a time two slabs
+/// that starts on this store fires a past timer immediately. Returns a time two slabs
 /// before now. Call it before the manager starts.
 ///
 /// # Errors

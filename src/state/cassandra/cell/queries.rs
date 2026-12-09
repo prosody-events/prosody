@@ -194,7 +194,7 @@ cassandra_queries! {
         ),
 
         /// Writes a Staged or a Committed marker row: its payload, event, and
-        /// run list, with the bound TTL. It leaves `prev_data` untouched to
+        /// later ids, with the bound TTL. It leaves `prev_data` untouched to
         /// avoid a needless tombstone.
         marker_write: (
             "UPDATE $keyspace.{} USING TTL ? \

@@ -1,7 +1,7 @@
-//! Tests of batch objects at one key and one attempt: the phases against a
-//! one-attempt model, the lifecycle of each object, the attempt gate, the row
-//! pool, the held sends and timer calls, the producer outbox, the phase
-//! clock, and the batch of a language client.
+//! Tests of batch objects at one key and one attempt. The submodules cover the
+//! phases, the lifecycle of each object, the attempt gate, the row pool, the
+//! held sends and timer calls, the producer outbox, the canceller of the
+//! phases, and the batch of a language client.
 
 mod erased;
 mod gate;
@@ -41,16 +41,17 @@ use tokio::time::timeout;
 const OBJECTS: usize = 3;
 
 /// The paused time after which a test counts as hung. On a paused runtime,
-/// time jumps to the next timer when each task is idle. So a lost wake fails
-/// the test at once.
+/// time jumps to the next timer when each task is idle. A task that never
+/// wakes then fails the test immediately.
 const HANG: Duration = Duration::from_secs(3600);
 
 /// The warning of a failed `abort` or `post_flush`. Each probe object ends
-/// without error, so this warning marks a call that Prosody must not make: a
-/// second end of one object, or the end of an absent method.
-const FAILED_END: &str = "failed in its last call";
+/// without error. This warning therefore marks a call that Prosody must not
+/// make. One case is a second `abort` or `post_flush` of one object. Another
+/// is a call to an object without that method.
+const FAILED_END: &str = "failed when Prosody ended it";
 
-/// An object without a prepare, and an object with one.
+/// The scripts of the three probe objects. Only the second object prepares.
 const SCRIPTS: [Script; OBJECTS] = [
     PLAIN,
     Script {
@@ -60,13 +61,13 @@ const SCRIPTS: [Script; OBJECTS] = [
     PLAIN,
 ];
 
-/// A context whose session seals with a scripted vote.
+/// A context whose session returns a scripted stage result.
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
 /// The definitions of a probe subscription. The last one opens its object.
 type Definitions = (Def, Def, Definition<Opened<Open>>);
 
-/// One probe definition whose factory makes its object at once.
+/// One probe definition whose factory makes its object without waiting.
 type Def = Definition<Made<Make>>;
 
 /// The tables of a probe subscription.
@@ -91,7 +92,8 @@ fn subscribe(
     Ok((handles, tables))
 }
 
-/// Runs one attempt of `call` with `tables`, no producer, and no phase floor.
+/// Runs one attempt of `call` with `tables`, no producer, and a zero phase
+/// floor.
 async fn attempt<T, C, Out, E, F, K>(
     tables: &T,
     context: C,
@@ -107,7 +109,7 @@ where
 }
 
 /// Runs `work` as the phases of the attempt of `context` run: after its
-/// handler call returned.
+/// handler call returns.
 ///
 /// # Errors
 ///
@@ -157,7 +159,7 @@ fn paused(work: impl Future<Output = color_eyre::Result<()>>) -> TestResult {
     )
 }
 
-/// The flush step of a checkpoint, under the session gate.
+/// The flush step of a commit, under the session gate.
 async fn commit<C>(context: &C) -> Result<(), StateAccessError>
 where
     C: EventContext<State = UnavailableState<Value>>,
@@ -167,12 +169,12 @@ where
     session.attempt_view().flush(&permit).await.map(drop)
 }
 
-/// A context whose seals vote `vote`.
+/// A context whose stage returns `vote`.
 fn context(vote: StageVote) -> Context {
     MockEventContext::new().with_session(UnavailableState::new().with_vote(vote))
 }
 
-/// A stage vote: `Ready` most of the time.
+/// A random stage result: `Ready` most of the time.
 fn vote(g: &mut Gen) -> StageVote {
     *g.choose(&[
         StageVote::Ready,
@@ -183,8 +185,8 @@ fn vote(g: &mut Gen) -> StageVote {
     .unwrap_or(&StageVote::Ready)
 }
 
-/// Runs the detached aborts until each made object dropped. The bound is a
-/// hang guard, and the oracles are the assertions.
+/// Runs the detached aborts until each object that a factory made is dropped.
+/// The loop bound only guards against a hang. The assertions check the result.
 async fn drain(log: &Log) {
     for _ in 0..64_u8 {
         if log.count(Call::Made) == log.count(Call::Dropped) {
@@ -194,8 +196,8 @@ async fn drain(log: &Log) {
     }
 }
 
-/// Runs `work` to its end, or drops it after `yields` yields of the caller.
-/// Each yield first polls `work` again. Gives `None` when `work` dropped.
+/// Runs `work` to its end, or drops it after the caller yields `yields` times.
+/// Each yield first polls `work` again. Returns `None` when `work` is dropped.
 async fn within<F: Future>(work: F, yields: Option<u8>) -> Option<F::Output> {
     let Some(yields) = yields else {
         return Some(work.await);

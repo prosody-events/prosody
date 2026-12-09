@@ -12,8 +12,8 @@ use crate::error::RetryAlert;
 
 /// Checks a run once, at its start. A run of a key over the threshold splits
 /// before any call, and each message then takes the check alone. Each call of
-/// a run reports its handler time to the detector, as a single message does,
-/// so a busy key cannot use runs to escape the check.
+/// a run reports its handler time to the detector, as a single message does.
+/// A busy key cannot use runs to escape the check.
 impl<T> RunHandler for MonopolizationHandler<T>
 where
     T: RunHandler,

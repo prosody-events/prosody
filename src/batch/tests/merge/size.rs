@@ -1,4 +1,4 @@
-//! The size rule: when a gathering closes and flushes.
+//! The size rule: when a group closes and flushes.
 
 use super::{FAILED, LINGER, joined, shared};
 use crate::batch::tests::paused;
@@ -12,24 +12,25 @@ use std::num::NonZeroUsize;
 use tokio::time::Instant;
 
 /// One merger with a size limit, and the sizes of the members that join it at
-/// once, in join order. Each size is below the limit, so each member joins.
+/// the same time, in join order. Each size is below the limit, so each member
+/// joins.
 #[derive(Clone, Debug)]
 struct Case {
     limit: NonZeroUsize,
     sizes: Vec<usize>,
 }
 
-/// A gathering closes at once when the size rule refuses its next member, or
-/// when its sum reaches the limit. So each member of a closed gathering ends
-/// before the linger, also a member that a closed gathering of one gives
-/// back. Each member of the last gathering ends at the linger, unless its
-/// sum reaches the limit.
+/// A forming group closes immediately when the size rule refuses its next
+/// member, or when its sum reaches the limit. Each member of a closed group
+/// then ends before the linger. So does a member that a closed group of one
+/// gives back. Each member of the last group ends at the linger, unless its sum
+/// reaches the limit.
 #[test]
-fn prop_full_gathering_flies_at_once() {
+fn prop_full_group_closes_before_the_linger() {
     QuickCheck::new().quickcheck((|case| paused(closes(case))) as fn(Case) -> TestResult);
 }
 
-/// Checks [`prop_full_gathering_flies_at_once`] for one case.
+/// Checks [`prop_full_group_closes_before_the_linger`] for one case.
 async fn closes(case: Case) -> Result<()> {
     let script = Script {
         limit: Some(case.limit),
@@ -68,8 +69,8 @@ async fn closes(case: Case) -> Result<()> {
 }
 
 /// Whether each member of `case` ends before the linger. The members join in
-/// order. A gathering takes the next member while its sum is below the limit
-/// and stays within it with that member.
+/// order. A forming group takes the next member while its sum is below the
+/// limit and stays within it with that member.
 fn model(case: &Case) -> Vec<bool> {
     let limit = case.limit.get();
     let mut early = vec![false; case.sizes.len()];

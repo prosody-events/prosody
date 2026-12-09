@@ -262,7 +262,7 @@ impl TelemetryPartitionSender {
     }
 
     /// Emits the end of a handler call that returned `result`. `phases` is
-    /// the time since the call returned, and the event's time leaves it out.
+    /// the time since the call returned. The event time does not include it.
     pub(crate) fn handler_ended<T, E>(
         &self,
         key: Key,

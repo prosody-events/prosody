@@ -1,13 +1,17 @@
-//! Held application timer calls through the leaf, on a memory timer store.
+//! Held application timer calls through the leaf handler, on a memory timer
+//! store. The property checks the store against a model.
 //!
-//! A pure model gives the application timers of the key: a schedule adds a
-//! time, an unschedule removes it, a clear empties the set, and a replace
-//! leaves only its time. A handler call reads its own calls at once, and the
-//! store gets them only at a commit or at the end of a successful call.
-//! A failed call keeps only what its last commit wrote. The attempts share
-//! one session, as the retries of one event do. Framework timers, calls on a
-//! cancelled context, and calls through a context after its attempt write at
-//! once.
+//! The model is a set of the application timers of the key. A schedule adds a
+//! time. An unschedule removes it. A clear empties the set. A replace leaves
+//! only its time.
+//!
+//! A handler call reads its own calls immediately. The store gets them only at
+//! a commit or at the end of a successful call. A failed call keeps only what
+//! its last commit wrote. The attempts share one session, as the retries of
+//! one event do.
+//!
+//! These calls write immediately: framework timers, calls on a cancelled
+//! context, and calls through a context after its attempt.
 
 use super::{AttemptError, attempt, commit, paused};
 use crate::Key;
@@ -36,7 +40,7 @@ enum Step {
     Call(Call),
     /// A read of the application timers.
     Read,
-    /// A checkpoint, and a step that comes while its flush runs.
+    /// A commit, and a step that comes while its flush runs.
     Commit(During),
     /// A framework timer schedule at the time with this index.
     Framework(u8),
@@ -105,12 +109,12 @@ impl Arbitrary for Attempts {
     }
 }
 
-/// The leaf holds each application timer call until a commit or the end of
-/// a successful call, a read sees the held calls, and framework timers write
-/// at once.
+/// The leaf handler holds each application timer call until a commit or the
+/// end of a successful call. A read sees the held calls. Framework timers
+/// write immediately.
 ///
-/// This property stays apart from `prop_batch_lifecycle`. Its model is the
-/// timer set of the key, and the lifecycle property makes no timer call.
+/// Do not fold this into `prop_batch_lifecycle`: that property makes no timer
+/// call.
 #[test]
 fn prop_held_timer_calls_follow_the_model() {
     QuickCheck::new().quickcheck((|attempts| paused(run(attempts))) as fn(Attempts) -> TestResult);

@@ -306,7 +306,7 @@ impl<C: Codec> ProsodyProducer<C> {
 
     /// The duplicate hash of a record with `event_id` for `topic` and `key`.
     /// It is `None` without an event id or a duplicate cache. Breaks, and
-    /// logs the skip, when the cache knows the hash.
+    /// logs the skip, when the cache holds the hash.
     fn dedup(
         &self,
         topic: &Topic,

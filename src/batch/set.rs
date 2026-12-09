@@ -31,7 +31,7 @@ pub trait DefinitionSet: Register {}
 
 impl<S: Register> DefinitionSet for S {}
 
-/// The layout of one subscription's batches, from the consumer settings.
+/// The batch settings of one subscription, from the consumer settings.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BatchSettings {
     /// The rows: one for each attempt that can hold a dispatch permit.
@@ -67,7 +67,7 @@ pub(crate) mod sealed {
         ///
         /// # Errors
         ///
-        /// A definition that the layout cannot serve.
+        /// A definition that the batch settings cannot serve.
         fn register(
             self,
             setup: &mut Setup,
@@ -86,7 +86,7 @@ pub(crate) mod sealed {
         ///
         /// # Errors
         ///
-        /// A definition that the layout cannot serve.
+        /// A definition that the batch settings cannot serve.
         fn register(
             self,
             setup: &mut Setup,
@@ -117,8 +117,8 @@ pub(crate) use sealed::{Kind, Register, Single};
 
 #[cfg(test)]
 impl BatchSettings {
-    /// A layout of `rows` rows with no member places. A definition with a
-    /// linger fails to register on it.
+    /// Settings of `rows` rows with no member places. A definition with a
+    /// linger fails to register with them.
     pub(crate) const fn without_places(rows: usize) -> Self {
         Self {
             rows,
@@ -152,7 +152,7 @@ impl Setup {
             ?linger,
             flush_budget = ?limit,
             places = i64::try_from(places).unwrap_or(i64::MAX),
-            "A batch whose objects can share flushes registered."
+            "Prosody registered a batch whose objects can share flushes."
         );
         Ok(())
     }
@@ -292,13 +292,13 @@ tuples! {
 }
 
 /// Builds the tables, handles, and mergers of `definitions` for one
-/// subscription with `layout`. Each merge task starts on the current runtime.
+/// subscription with `settings`. Each merge task starts on the current runtime.
 ///
 /// # Errors
 ///
-/// [`BatchConfigurationError::LingerTooLong`] for a linger above the flush budget, and
-/// [`BatchConfigurationError::TooFewPlaces`] for a linger in a subscription with
-/// fewer than two member places.
+/// [`BatchConfigurationError::LingerTooLong`] for a linger above the flush
+/// budget, and [`BatchConfigurationError::TooFewPlaces`] for a linger in a
+/// subscription with fewer than two member places.
 pub(crate) fn register<S: DefinitionSet>(
     definitions: S,
     settings: BatchSettings,

@@ -1,4 +1,4 @@
-//! The wire format of a run list, and its decode.
+//! The wire format of the later ids, and their decode.
 
 use super::{LaterIds, RunListError};
 use bytes::Bytes;
@@ -18,7 +18,7 @@ fn frozen_run_list_bytes() -> Result<()> {
         0x0F, 0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D,
         0x1E, 0x0F,
     ];
-    ensure!(list.as_bytes() == frozen, "the run list bytes changed");
+    ensure!(list.as_bytes() == frozen, "the later ids bytes changed");
     let decoded = LaterIds::try_from(Bytes::copy_from_slice(&frozen))?;
     ensure!(
         decoded.ids().eq([first, second]),

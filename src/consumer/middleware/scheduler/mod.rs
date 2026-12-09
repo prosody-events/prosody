@@ -193,8 +193,9 @@ pub struct SchedulerConfiguration {
     ///
     /// Turn runs on in a deploy that changes only this value. Do it after
     /// every consumer of the group runs a release that supports runs. An older
-    /// release cannot process a partition that a consumer with runs on owned,
-    /// and the value 1 does not undo this. When runs are on, a
+    /// release cannot process a partition that a consumer with runs on already
+    /// owned. Setting the value back to 1 does not change this. When runs are
+    /// on, a
     /// `max_uncommitted` that the user sets must be at least twice this value,
     /// or the consumer does not start.
     ///

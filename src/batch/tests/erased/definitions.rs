@@ -33,13 +33,14 @@ const METHODS: [BatchMethods; 5] = [
     BatchMethods::ABORT,
 ];
 
-/// A definition passes exactly when each key is `linger` or `limit`, its
-/// limit is not zero, and its class, when it has one, has the methods that
-/// it needs. The first unknown key fails it. Then a limit of zero fails it.
-/// Then a class without `flush` fails it. Then a class of a definition with a
-/// linger fails it when the class has no `merge`. Each case checks every
-/// class, with and without a linger. When `unknown` is false, each key is
-/// known, so the limit and the class checks decide the cases.
+/// A definition passes exactly when every rule holds:
+/// - Each key is `linger` or `limit`.
+/// - The limit is not zero.
+/// - A class has `flush`, and has `merge` when the definition has a linger.
+///
+/// The first failed rule in that order decides the error. Each case checks
+/// every class, with and without a linger. When `unknown` is false, each key
+/// is known, so the limit and the class checks decide the cases.
 #[test]
 fn prop_erased_definitions() {
     fn property(keys: Vec<u8>, unknown: bool, limit: Option<u8>) -> Result<bool> {
@@ -120,11 +121,10 @@ async fn erased_handles_keep_the_order_of_their_definitions() -> Result<()> {
     Ok(())
 }
 
-/// An object that lacks a method that its definition needs fails its
-/// attempt `Transient` with the shape error, and ends by its abort. One
-/// object lacks `flush`. One object of a definition with a linger lacks
-/// `merge`. The first such object of the definition logs at error, and each
-/// later one at warn.
+/// An object that lacks a needed method fails its attempt `Transient` with the
+/// shape error. The object then aborts. One object lacks `flush`. One object
+/// of a definition with a linger lacks `merge`. The first such object of the
+/// definition logs at error, and each later one at warn.
 #[tokio::test]
 async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
     let shapes = [

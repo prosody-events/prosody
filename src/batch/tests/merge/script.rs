@@ -1,5 +1,5 @@
 //! The scripts of the merger property: keys over partitions, their attempts,
-//! and the events that cut a run short.
+//! and the events that stop an attempt early.
 
 use super::erased::Erased;
 use super::subject::Typed;
@@ -58,7 +58,7 @@ pub(super) struct Attempt {
     /// A run never has failure demand.
     pub(super) calls: usize,
     /// The time of each handler call. The calls of a run stay within the run
-    /// budget, so a fold admits each call.
+    /// timeout, so the dedup middleware admits each call.
     pub(super) work: Duration,
     /// The time of the keyed-state stage.
     pub(super) stage: Duration,
@@ -154,10 +154,10 @@ impl Attempt {
 impl Arbitrary for Case {
     /// A quarter of the cases are clean. An eighth are clean except that the
     /// first attempt poisons one definition, and the other definition
-    /// prepares. That attempt fails phase 1 while its prepared object waits
-    /// in a merger with the work of other keys. Another eighth are clean except
-    /// that the group of one definition prepares and then fails its flush. So
-    /// each member prepares and flushes alone in its phase 2.
+    /// prepares. That attempt fails its prepare step while its prepared object
+    /// waits in a merger with the work of other keys. Another eighth are clean
+    /// except that the group of one definition prepares and then fails its
+    /// flush. Then each member prepares and flushes alone in phase 2.
     fn arbitrary(g: &mut Gen) -> Self {
         let kind = u8::arbitrary(g) % 8;
         let clean = kind < 4;

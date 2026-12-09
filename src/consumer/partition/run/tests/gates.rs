@@ -1,7 +1,7 @@
-//! The timer defer layer splits a run of a key with deferred timers, and the
+//! The timer defer layer splits a run of a key with deferred timers. The
 //! monopolization layer splits a run of a key over its threshold. The dedup
 //! fold stops a run whose end failed, and cuts a run at a size limit. The end
-//! of a run joins a merger unless the run requests a result.
+//! of a run waits for a merger unless the run requests a result.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -216,9 +216,9 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
     Ok(())
 }
 
-/// The end of a run joins the merger of its object, so a run with no other key
-/// waits the linger. A run whose last message requests a result never joins,
-/// so it waits for no other key.
+/// The end of a run waits for the merger of its object, so a run with no other
+/// key waits the linger. A run whose last message requests a result never
+/// waits for a merger, so it waits for no other key.
 #[test]
 fn run_end_joins_unless_it_requests() -> Result<()> {
     const LINGER: Duration = Duration::from_millis(100);

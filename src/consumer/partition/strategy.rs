@@ -25,15 +25,12 @@ use crate::{EventIdentity, EventType};
 ///
 /// [`Singles`] fits every handler, and it contains no run code. `Option<Runs>`
 /// fits a handler of the framework stack, which can process runs. `None`
-/// dispatches singles. The choice is made once for each partition.
-///
-/// A strategy that is generic over the middleware protocol is a possible
-/// later change. Adopt it only if it removes more lines than it adds and
-/// checks no run length at runtime.
+/// dispatches singles. The consumer mode makes the choice once for each
+/// partition.
 pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static {
-    /// The lowest timer segment layout of the partition. A partition that
-    /// can write a run list needs V5, so a release that does not know run
-    /// lists refuses it.
+    /// The lowest timer segment version of the partition. A partition that
+    /// can write the later dedup ids of a run needs V5, so a release that
+    /// does not know them refuses it.
     fn segment_version(self) -> SegmentVersion;
 
     /// Processes `events` until the stream ends or the partition drains.

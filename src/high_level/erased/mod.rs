@@ -277,8 +277,8 @@ where
     }
 
     /// Starts consuming with the batch definitions of a language client.
-    /// `build` gets one handle for each definition, in order, and builds the
-    /// handler before the first event.
+    /// The `build` closure receives one handle for each definition, in order.
+    /// It builds the handler before the first event.
     ///
     /// # Errors
     ///

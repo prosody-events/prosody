@@ -38,12 +38,14 @@ struct Case {
     shutdown: Option<u64>,
 }
 
-/// The signal of the phases at the end of an attempt fires at shutdown, or
-/// at the later of the attempt's cancel and the phase start plus the floor,
-/// whichever comes first. Without either, it never fires. The floor is the
-/// flush budget. When the attempt can join the mergers of its definitions, the
-/// floor adds the longest linger of the used definitions, plus the merger
-/// limit.
+/// The phase floor is the minimum time before a cancel fires the signal of the
+/// phases at the end of an attempt. The signal fires at shutdown or at the
+/// cancel, whichever comes first. A cancel counts only after the phase start
+/// plus the floor. Without a shutdown and a cancel, the signal never fires.
+///
+/// The floor is the flush budget. When the attempt can join the mergers of its
+/// definitions, the floor adds the longest linger of the used definitions,
+/// plus the flush budget of the merger.
 #[test]
 fn prop_phase_floor() {
     QuickCheck::new().quickcheck((|case| paused(floor(case))) as fn(Case) -> TestResult);

@@ -113,9 +113,10 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
             handle.push_front(Value::from(value)).await?;
         }
 
-        // Physical buffered eviction count: entry-section deletes in the dirty
-        // overlay (the meta bounds cell and the appended entry are `Set`s, so a
-        // buffered `Cleared` is exactly an evicted slot — including a holed one).
+        // The count of evictions in the dirty store: the deletes in the entry
+        // section. The meta bounds cell and the appended entry are `Set`s, so
+        // each buffered `Cleared` is one evicted slot. This includes a slot
+        // inside a hole.
         let physical_evictions = dirty
             .collection_snapshot(id)
             .iter()

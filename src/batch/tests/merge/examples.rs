@@ -37,8 +37,8 @@ struct Aborting {
     freed: Arc<Notify>,
 }
 
-/// The merges of [`Slow`] objects, whether the second one waited in vain,
-/// and the aborts of the objects.
+/// The merges of [`Slow`] objects, whether the second merge blocked, and the
+/// aborts of the objects.
 struct Merges {
     count: AtomicUsize,
     second: Notify,
@@ -48,15 +48,15 @@ struct Merges {
     aborted: Notify,
 }
 
-/// A member that leaves a gathering whose factory fails ends its object with
-/// `abort` and frees its place, and the members that stay run alone.
+/// A member that leaves a group whose factory fails aborts its object and
+/// frees its place. The members that stay run alone.
 #[tokio::test(start_paused = true)]
 async fn failed_open_ends_a_left_member() -> Result<()> {
     left_member(Step::Open).await
 }
 
-/// A member that leaves a group whose group fails ends its object with
-/// `abort` and frees its place, and the members that stay run alone.
+/// A member that leaves a group whose flush fails aborts its object and frees
+/// its place. The members that stay run alone.
 #[tokio::test(start_paused = true)]
 async fn failed_group_ends_a_left_member() -> Result<()> {
     left_member(Step::Flush).await
@@ -74,11 +74,11 @@ async fn left_member(fails: Step) -> Result<()> {
     let make = Make::new(1, script, &log);
     let settings = shared(3);
     let (leave, guard) = match fails {
-        // The factory fails one step after the join. The guard comes before
-        // the clock, so a merger that calls the factory again for the members
-        // that stay fails the test.
+        // The factory fails one step after the join. The guard ends before
+        // the group ends. A merger that calls the factory again for the
+        // members that stay then fails the test.
         Step::Open => (LINGER / 4, LINGER * 2),
-        // The late group flush fails at the clock of the group.
+        // The late group flush fails when the group ends.
         Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + settings.flush_budget.get()),
     };
     let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), settings)?;
@@ -114,7 +114,7 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), shared(1))?;
     let mut member = Box::pin(hold_one(&tables, &handle, 0));
     let queued = timeout(LINGER / 4, &mut member).await.is_err();
-    ensure!(queued, "the member did not wait in the gathering");
+    ensure!(queued, "the member did not wait in the queue");
     mergers.close().await;
     drop(member);
     sleep(LINGER).await;
@@ -126,9 +126,9 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
 }
 
 /// A member that leaves while the factory makes the group object leaves a
-/// gathering of one. The group object then ends with no merge, and the
-/// member that stays flushes its object as its own. So the duration metric
-/// counts that flush in the `attempt` scope.
+/// group of one. The group object then ends with no merge, and the member
+/// that stays flushes its object as its own. The duration metric then counts
+/// that flush in the `own` scope.
 #[tokio::test(start_paused = true)]
 async fn a_group_needs_two_members() -> Result<()> {
     let metrics = GlobalMetrics::install_global();
@@ -150,15 +150,11 @@ async fn a_group_needs_two_members() -> Result<()> {
         .iter()
         .any(|entry| entry.ok_flush() && entry.records == [1] && entry.members.is_empty());
     ensure!(alone, "the member that stayed did not flush alone");
-    let own = labels([
-        ("category", "ok"),
-        ("method", "flush"),
-        ("scope", "own"),
-    ]);
+    let own = labels([("category", "ok"), ("method", "flush"), ("scope", "own")]);
     let points = metrics.points("prosody.batch.duration")?;
     ensure!(
         points.iter().any(|(labels, _)| *labels == own),
-        "no flush counted in the attempt scope: {points:?}"
+        "no flush counted in the own scope: {points:?}"
     );
     Ok(())
 }
@@ -192,9 +188,8 @@ async fn a_member_that_leaves_a_group_ends_it() -> Result<()> {
 }
 
 /// A member whose deadline passes behind a group takes its object back from
-/// the gathering, and flushes it alone. It does not wait for the group. A
-/// later member behind it whose shutdown comes first takes out only its own
-/// member.
+/// the queue, and flushes it alone. It does not wait for the group. A later
+/// member behind it whose shutdown comes first leaves only its own place.
 #[tokio::test(start_paused = true)]
 async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
     let log = Log::default();
@@ -241,8 +236,8 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
     Ok(())
 }
 
-/// The merge task merges outside the member mutex. So a member can leave while
-/// a merge waits for it, and the merge then ends.
+/// The merge task merges outside the member mutex. A member can therefore
+/// leave while a merge waits for it, and the merge then ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_blocks_no_member() -> Result<()> {
     let (leave, left) = channel();
@@ -295,8 +290,8 @@ async fn a_merge_blocks_no_member() -> Result<()> {
 }
 
 /// A member whose stage rejects leaves its group before its object aborts.
-/// So the other member flushes alone at once, and does not wait for that
-/// abort or for the clock of the group.
+/// The other member then flushes alone immediately. It waits for neither that
+/// abort nor the end of the group.
 #[tokio::test(start_paused = true)]
 async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     let freed = Arc::new(Notify::new());
@@ -335,7 +330,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     let Ok((_, (ok, took))) = ended else {
         bail!("the attempts did not end");
     };
-    ensure!(ok, "the member whose stage voted Ready failed");
+    ensure!(ok, "the member whose stage returned Ready failed");
     ensure!(
         took < LINGER + settings.flush_budget.get(),
         "the member waited {took:?} for the abort of the rejected member"
@@ -343,7 +338,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     Ok(())
 }
 
-/// A checkpoint never joins a merger, so it never waits a linger.
+/// A commit never joins a merger, so it never waits a linger.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_merger() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());

@@ -1,9 +1,9 @@
 //! A group: one group object and its members, through the group's phases.
 //!
-//! The states of a group are types. Only a group that prepared makes a
-//! [`PreparedGroup`] group, and only its vote makes a [`ApprovedGroup`] group. So
-//! the group of a prepared group flushes only after every member reported
-//! `ready`.
+//! The states of a group are types. Only a [`Group`] that prepared makes a
+//! [`PreparedGroup`]. Only the `ready` report of every member makes an
+//! [`ApprovedGroup`]. A group therefore flushes only after every member
+//! reported `ready`.
 
 use super::{Answer, Members, Merger, Report, ReturnReason};
 use crate::batch::error::Method;
@@ -30,21 +30,21 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 /// The merger's answer in one member. Only a group moves an answer forward.
 /// Other writers can only give the object back, through [`Self::returned`]
 /// or [`Self::stop`], or reset the answer of a new member with
-/// [`Self::WAITING`]. So no other writer can tell a member that its group
-/// prepared, commits, or flushed.
+/// [`Self::WAITING`]. No other writer can tell a member that its group
+/// prepared, was approved, or flushed.
 pub(super) struct Reply(Answer);
 
-/// A group whose group ran no step.
+/// A group that ran no step.
 struct Group<'a, B> {
     merger: &'a Merger<B>,
     signal: Signal<'a>,
     object: B,
 }
 
-/// A group whose group prepared. Its members vote.
+/// A group that prepared. Each member now reports `ready` or leaves.
 struct PreparedGroup<'a, B>(Group<'a, B>);
 
-/// A group whose members all reported `ready`. Its group flushes.
+/// A group whose members all reported `ready`. The merger now flushes it.
 struct ApprovedGroup<'a, B>(Group<'a, B>);
 
 impl Reply {
@@ -64,9 +64,9 @@ impl Reply {
         waiting
     }
 
-    /// Stops the answer of a member whose group did not flush. Before the
-    /// commit, the member runs its object alone. After the commit, it
-    /// prepares and flushes alone in its phase 2. A final answer stays.
+    /// Ends the answer of a member whose group did not flush. Before the
+    /// approval, the member runs its object alone. After the approval, it
+    /// prepares and flushes alone in phase 2. A final answer does not change.
     /// Returns whether the answer changed.
     pub(super) fn stop(&mut self) -> bool {
         let back = match self.0 {
@@ -80,9 +80,9 @@ impl Reply {
 }
 
 impl<'a, B: Merge> Group<'a, B> {
-    /// Runs the group's first step. A group without a prepare flushes, and
-    /// each member gets `Flushed` when the flush returns `Ok`. A group that
-    /// prepared goes to the vote.
+    /// Runs the first step of the group. A group without a prepare flushes,
+    /// and each member gets `Covered` when the flush returns `Ok`. A group
+    /// that prepared waits for each member to report `ready`.
     async fn start(mut self) -> Option<PreparedGroup<'a, B>> {
         let Self { merger, signal, .. } = self;
         if merger.mock {
@@ -115,9 +115,9 @@ impl<'a, B: Merge> Group<'a, B> {
         self.end().await;
     }
 
-    /// Aborts the group, which did not flush, on a detached task, and waits
-    /// for the abort until the clock fires. The active group of the group then
-    /// stops each answer.
+    /// Aborts the group, which did not flush, on a detached task. Waits for
+    /// the abort until the signal cancels. The `ActiveGroup` guard of the
+    /// merge task then ends each answer that is not final.
     async fn end(self) {
         let Self {
             signal,
@@ -133,22 +133,22 @@ impl<'a, B: Merge> Group<'a, B> {
 }
 
 impl<'a, B: Merge> PreparedGroup<'a, B> {
-    /// Commits the group when every member reported `ready`. A member that
-    /// left before it reported `ready`, or the clock, fails the group, and
-    /// each member prepares alone.
+    /// Approves the group when every member reported `ready`. Fails the group
+    /// when a member leaves before it reports `ready`, or when the signal
+    /// cancels. Each member then prepares alone.
     async fn vote(self) -> Option<ApprovedGroup<'a, B>> {
         let Group { merger, signal, .. } = self.0;
         if merger.votes(signal).await {
             merger.give(Answer::Approved);
             return Some(ApprovedGroup(self.0));
         }
-        self.0.fail("vote").await;
+        self.0.fail("ready").await;
         None
     }
 }
 
 impl<B: Merge> ApprovedGroup<'_, B> {
-    /// Flushes the group, and gives each member `Flushed` when the flush
+    /// Flushes the group, and gives each member `Covered` when the flush
     /// returns `Ok`.
     async fn flush(mut self) {
         let Group { merger, signal, .. } = self.0;
@@ -163,9 +163,8 @@ impl<B: Merge> ApprovedGroup<'_, B> {
 
 impl<B> Merger<B> {
     /// Gives `answer` to each member of the group. A group gives only
-    /// `PreparedGroup`, `Commit`, and `Flushed`, and the active group of the group
-    /// gives the object back. An enum of these three answers adds no
-    /// guarantee, because this module owns the [`Reply`] constructor.
+    /// `Prepared`, `Approved`, and `Covered`. Only this module makes a
+    /// [`Reply`].
     fn give(&self, answer: Answer) {
         let mut guard = self.members.lock();
         let Members {
@@ -177,9 +176,9 @@ impl<B> Merger<B> {
         }
     }
 
-    /// Waits until each member of the group reported `ready`, or one left
-    /// before it did. Returns `true` when every member reported `ready`. The
-    /// clock ends the wait with `false`.
+    /// Waits until each member of the group reports `ready`. Returns `true`
+    /// when every member reported `ready`. Returns `false` when a member
+    /// leaves first, or when the signal cancels.
     async fn votes(&self, signal: Signal<'_>) -> bool {
         loop {
             let mut woken = pin!(self.wake_task.notified());
@@ -203,9 +202,9 @@ impl<B> Merger<B> {
     }
 }
 
-/// Runs the phases of `group` for the members of the group. The group
-/// gives each answer that moves forward, and the active group of the group stops
-/// each other answer.
+/// Runs the phases of `group` for the members of the group. The group gives
+/// each answer that moves forward. The `ActiveGroup` guard of the merge task
+/// ends each other answer.
 pub(super) async fn flush_group<B: Merge>(merger: &Merger<B>, signal: Signal<'_>, group: B) {
     let keys = merger.members.lock().flushing.len();
     KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);

@@ -279,8 +279,8 @@ macro_rules! view {
 
 /// Drives a random op trace over both layers against a plain model of each.
 /// After every op it compares each layer's reads with its model, and the
-/// merged reads with [`DirtyModel::merged`]. A fold must also leave the
-/// merged reads as they were.
+/// merged reads with [`DirtyModel::merged`]. A merge of the call layer must also
+/// leave the merged reads as they were.
 fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
     let segment = Uuid::new_v4();
     let ids: Vec<Vec<CollectionId>> = (0..OP_KEYS)
@@ -360,10 +360,10 @@ fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
     Ok(())
 }
 
-/// The dirty store tracks the two-layer model over random set, clear,
-/// clear-section, fold, remove, and clear-event interleavings across 2 keys ×
-/// 2 collections × 2 sections. Each layer's reads and the merged reads are
-/// checked after every op.
+/// The dirty store matches the two-layer model over random traces of set,
+/// clear, clear-section, merge, remove, and clear-event ops. A trace uses 2
+/// keys, 2 collections, and 2 sections. The test checks the reads of each
+/// layer and the merged reads after every op.
 #[test]
 fn prop_dirty_store_tracks_model() {
     fn property(trace: DirtyTrace) -> TestResult {

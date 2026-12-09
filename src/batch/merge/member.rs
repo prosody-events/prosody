@@ -1,6 +1,7 @@
 //! The member side of a merger: the join, and tokens whose types give the
-//! order of the protocol. A member waits for its vote, reports `ready` only
-//! with [`PhaseOneOk`], and waits for the group flush only after a commit.
+//! order of the protocol. A member waits for the group prepare, reports
+//! `ready` only with [`PhaseOneOk`], and waits for the group flush only after
+//! the merger approves the group.
 
 use super::{Answer, Member, Members, Merger, ReturnReason};
 use crate::batch::tables::PhaseOneOk;
@@ -16,53 +17,56 @@ use tokio::time::{Instant, sleep_until};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-/// The time from a member's join to its vote.
+/// The time from a member's join to the group prepare, or to the return of
+/// its object.
 static WAIT: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     meter("prosody")
         .f64_histogram("prosody.batch.group.wait")
-        .with_description("Time from a member's join to the vote of its merger")
+        .with_description("Time from a member's join to the group prepare of its merger")
         .with_unit("s")
         .build()
 });
 
-/// A member that waits for its merger's vote.
+/// A member that waits for the group prepare of its merger.
 pub(crate) struct Queued<B: Batch>(Token<B>);
 
 /// A member whose group prepared. It reports `ready` or leaves.
 pub(crate) struct Voter<B: Batch>(Token<B>);
 
-/// A member whose merger commits the group. It waits for the group flush.
+/// A member whose merger approved the group. It waits for the group flush.
 pub(crate) struct Approved<B: Batch>(Token<B>);
 
 /// How an object leaves its merger, back to its member. All three steps give
-/// this type, because a type for each step still needs a case for an answer
-/// that the merger never gives that step.
+/// this type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Exit {
     /// A group flush covered the object's work.
     Covered,
-    /// The merger gave the object back with no group. The member runs it as
-    /// its own.
+    /// The merger gave the object back with no group. The member runs the
+    /// object as its own.
     Returned,
     /// A failed group gave the object back. The member runs it alone.
     Fallback,
 }
 
 /// What a member reported to its merger. Its fields are private to this
-/// module, and it is not `Copy`. So only the member writes a report.
+/// module, and it is not `Copy`. Only the member writes a report.
 #[derive(Default)]
 pub(super) struct Report {
-    /// The member reported `ready`. The vote stands after the member leaves.
+    /// The member reported `ready`. The report stands after the member leaves.
     ready: bool,
-    /// The member's token dropped. A leave before `ready` votes no.
+    /// The member's token dropped. A member that leaves before `ready`
+    /// rejects the group prepare.
     left: bool,
 }
 
-/// The member's hold on its member, and the only record of its place in the
-/// protocol. Each step consumes the state that wraps the token, and gives
-/// the next state or the object back. Until then the object waits in its
-/// member, and the token owns it. The drop of a token leaves the merger, which
-/// then ends the object by `abort` unless a group flush covered its work.
+/// The claim of a member on its record, and the only evidence of its place in
+/// the protocol. Each step consumes the state that wraps the token, and
+/// returns the next state or the object. Until then the object waits in its
+/// record, and the token owns it.
+///
+/// Dropping the token removes the member from the merger. The merger then
+/// aborts the object, unless a group flush covered its work.
 struct Token<B: Batch> {
     merger: Arc<Merger<B>>,
     member: usize,
@@ -86,9 +90,8 @@ impl<B: Batch> Merger<B> {
         self.linger + self.limit.get()
     }
 
-    /// Members `object` with its `size` in the queue. Gives the object back
-    /// when the merger closed, or when the subscription has no free member
-    /// place.
+    /// Puts `object` with its `size` in the queue. Returns the object when the
+    /// merger has closed, or when the subscription has no free member place.
     pub(crate) fn join(self: &Arc<Self>, object: B, size: MemberSize) -> Result<Queued<B>, B> {
         let link = Span::current().context().span().span_context().clone();
         let member = {
@@ -118,11 +121,11 @@ impl<B: Batch> Merger<B> {
 }
 
 impl<B: Batch> Queued<B> {
-    /// Waits for the merger's vote. Gives a [`Voter`] when the group prepared,
-    /// and the object otherwise.
+    /// Waits for the group prepare of the merger. Returns a [`Voter`] when the
+    /// group prepared, and the object otherwise.
     ///
     /// The member takes its object back and runs it as its own when `signal`
-    /// fires, or when its linger ends while a group runs. Once a group
+    /// has fired, or when its linger ends while a group runs. Once a group
     /// holds the object, the member waits for the group.
     pub(crate) async fn vote(self, signal: Signal<'_>) -> Result<Voter<B>, (B, Exit)> {
         let Token { merger, member } = &self.0;
@@ -144,9 +147,9 @@ impl<B: Batch> Queued<B> {
         turn.map(|()| Voter(self.0))
     }
 
-    /// Gives `Ok` when the group prepared. Takes the object with the merger's
-    /// answer, or takes it back before a group holds it. `None` while the
-    /// member must wait.
+    /// Returns `Ok` when the group prepared. Takes the object with the answer
+    /// of the merger, or takes it back before a group holds it. `None` while
+    /// the member must wait.
     fn poll_vote(&self, cancelled: bool, deadline: Instant) -> Option<Result<(), (B, Exit)>> {
         let Token { merger, member } = &self.0;
         let mut guard = merger.members.lock();
@@ -154,7 +157,7 @@ impl<B: Batch> Queued<B> {
         match members.records[*member].answer.get() {
             Answer::Prepared | Answer::Approved => Some(Ok(())),
             Answer::Waiting => {
-                // An object out of its member is in a merge. The merge task
+                // An object out of its record is in a merge. The merge task
                 // wakes the member when the object is back.
                 members.records[*member].object.as_ref()?;
                 let flushing = !members.flushing.is_empty();
@@ -162,9 +165,10 @@ impl<B: Batch> Queued<B> {
                 if !leave || members.flushing.contains(member) {
                     return None;
                 }
-                // While a group runs, the merge task joins no member, so the
-                // member takes its member out of the queue. Otherwise a group
-                // can hold its work, and only the merge task ends a grouping.
+                // While a group runs, the merge task adds no member to a group,
+                // so the member takes itself out of the queue. Otherwise a
+                // group can already hold its work. Only the merge task can
+                // ungroup members.
                 if flushing {
                     members.queue.retain(|&(index, _)| index != *member);
                 }
@@ -178,8 +182,8 @@ impl<B: Batch> Queued<B> {
 
 impl<B: Batch> Voter<B> {
     /// Reports `ready` with the proof of [`PhaseOneOk`], and waits for the
-    /// decision. Gives a [`Approved`] when the group commits, and the
-    /// object when the group failed before the commit.
+    /// approval. Returns an [`Approved`] when the merger approves the group,
+    /// and the object when the group failed before approval.
     pub(crate) async fn ready(self, _joined: &PhaseOneOk) -> Result<Approved<B>, (B, Exit)> {
         self.0.merger.members.lock().records[self.0.member]
             .report
@@ -205,8 +209,8 @@ impl<B: Batch> Approved<B> {
 }
 
 impl<B: Batch> Token<B> {
-    /// Waits until `turn` gives the member's next move. `turn` runs under
-    /// the member mutex, with the index of the member.
+    /// Waits until `turn` returns a value. `turn` runs under the mutex of the
+    /// members, with the index of the member.
     async fn until<T>(&self, turn: impl Fn(&mut Members<B>, usize) -> Option<T>) -> T {
         loop {
             let mut woken = pin!(self.merger.wake_members[self.member].notified());

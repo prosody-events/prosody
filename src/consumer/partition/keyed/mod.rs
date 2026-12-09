@@ -66,8 +66,8 @@ type HashValue = u64;
 ///
 /// # Units
 ///
-/// `G` decides the unit of work that a key takes when it becomes free with a
-/// backlog: one message under [`Singles`], or a run under [`Runs`]. A message
+/// `G` decides the unit of work of a free key that has a backlog. The unit is
+/// one message under [`Singles`], or a run under [`Runs`]. A message
 /// that finds its key free is always a unit of one.
 pub(crate) struct KeyManager<M, G, F, Fut>
 where
@@ -266,7 +266,10 @@ where
         G::Unit: Debug,
         F: FnMut(G::Unit) -> Fut,
     {
-        debug!(?unit, hash_value, "processing unit");
+        debug!(
+            ?unit,
+            hash_value, "Prosody starts to process a unit of work"
+        );
 
         let future = cooperative(WithValue::new(hash_value, (self.process)(unit)));
 

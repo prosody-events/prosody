@@ -31,9 +31,9 @@ impl Arbitrary for Pool {
     }
 }
 
-/// A claim gives a row that no live claim holds, and waits only when every
-/// row is held. A release frees the row for the next claim, and wakes a claim
-/// that waits.
+/// A claim returns a row that no live claim owns, and waits only when every
+/// row is claimed. A release frees the row for the next claim, and wakes a
+/// claim that waits.
 #[test]
 fn prop_row_pool() {
     fn property(pool: Pool) -> Result<bool> {

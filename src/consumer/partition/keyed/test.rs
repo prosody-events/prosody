@@ -44,7 +44,7 @@ struct Held {
 /// Under `Singles`, a key manager runs every message once. It runs one
 /// message of a key at a time, in the arrival order of the key.
 ///
-/// Every handler waits until the stream gave all its messages. So every later
+/// Every handler waits until the stream gives all its messages. So every later
 /// message of a key waits in its queue, and starts only at a completion.
 #[quickcheck]
 fn runs_each_key_in_order(keys: Vec<u8>) -> Result<()> {
@@ -67,7 +67,7 @@ async fn run_each_key_in_order(keys: Vec<u8>) -> Result<()> {
         async move {
             trace.lock().push(Step::Start(index));
             open.wait_for(|open| *open).await?;
-            // Two handlers of one key that run together interleave here.
+            // Two handlers of one key must not run together.
             yield_now().await;
             trace.lock().push(Step::End(index));
             done.send_modify(|done| *done += 1);
@@ -100,11 +100,11 @@ async fn run_each_key_in_order(keys: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// Holds each handler until the stream gave all its messages, so each later
+/// Holds each handler until the stream gives all its messages, so each later
 /// message of a key waits in its queue. Returns the open signal, the count of
 /// ended messages, and the stream end, which waits until `total` ended. The
-/// manager stops at the end of its stream, so a message that never ends
-/// leaves the count short until the hang guard fails the test.
+/// manager stops at the end of its stream. A message that never ends leaves
+/// the count short, and the hang guard then fails the test.
 pub(super) fn held<T>(
     total: usize,
 ) -> (

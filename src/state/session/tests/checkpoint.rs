@@ -13,8 +13,8 @@ use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 
 /// A checkpoint commits the collections in its scope, and nothing else. The
-/// scope is collection `a`, or with `whole`, every collection that the event
-/// wrote. Each `(to_b, byte)` write sets `a` or `b` to `byte`.
+/// scope is collection `a`. With `whole`, the scope is every collection that
+/// the event wrote. Each `(to_b, byte)` write sets `a` or `b` to `byte`.
 ///
 /// After the checkpoint, the buffer holds each written collection that did
 /// not commit, and only those. Then the session drops without a seal, as at

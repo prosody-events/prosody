@@ -19,10 +19,10 @@ use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use tracing::Level;
 
-/// One attempt: whether each object prepares, the fault of each object, the
-/// definitions that the handler uses, the handler's result, and the vote of
-/// keyed state. When a used fault is late, the handler cancels the attempt
-/// before it returns.
+/// One scripted attempt. It names which objects prepare, the fault of each
+/// object, the definitions that the handler uses, the handler result, and the
+/// stage result of keyed state. When a used fault is late, the handler cancels
+/// the attempt before it returns.
 #[derive(Clone, Copy, Debug)]
 struct Attempt {
     prepares: [bool; OBJECTS],
@@ -55,7 +55,7 @@ impl Attempt {
     }
 
     /// Whether the steps of a used object return only after the cancel
-    /// signal fired.
+    /// signal fires.
     fn late(&self) -> bool {
         (0..OBJECTS).any(|id| self.used[id] && self.faults[id].late)
     }
@@ -174,15 +174,13 @@ impl Arbitrary for Attempts {
 
 /// The attempt's outcome matches the model, and each object gets the calls
 /// that the model gives it. A prepared object flushes only after every step
-/// of phase 1 returned. The most severe failure decides the category, and the
-/// attempt's error classifies as the model's category. An error after the
-/// cancel signal fired classifies `Transient`. No `abort` or `post_flush`
-/// fails.
+/// of phase 1 returns. The most severe failure decides the category, and the
+/// error of the attempt classifies as the category of the model. An error
+/// after the cancel signal has fired classifies `Transient`. No `abort` or
+/// `post_flush` fails.
 ///
-/// This property stays apart from `prop_attempt_stage_equivalence` and
-/// `prop_run_settles_as_singles`. Those check the settled keyed state, the
-/// dedup records, and the hooks of other layers, which this harness does not
-/// have.
+/// Do not fold this into `prop_attempt_stage_equivalence`: this harness has no
+/// keyed state, dedup records, or hooks.
 #[test]
 fn prop_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Typed> as fn(Attempt) -> TestResult);
@@ -196,16 +194,15 @@ fn prop_erased_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Attempt) -> TestResult);
 }
 
-/// Across attempts that end in any way, also by a dropped future, Prosody
-/// makes each object once per attempt and drops it once. The first step of
-/// an object is its prepare exactly when its definition prepares. No object
-/// both aborts and reaches `post_flush`, and an object reaches `post_flush`
-/// only after its flush.
+/// In every attempt, including one whose future drops, Prosody makes each
+/// object once and drops it once. The first step of an object is its prepare
+/// exactly when its definition prepares. No object both aborts and reaches
+/// `post_flush`, and an object reaches `post_flush` only after its flush.
 ///
 /// In an attempt that ends, an object whose flush returned `Ok` never aborts,
 /// and every other object that has `abort` aborts once. No `abort` or
 /// `post_flush` fails. Each attempt returns its row and empties its slots, so
-/// the next attempt on the single row starts at once.
+/// the next attempt on the single row starts immediately.
 #[test]
 fn prop_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Typed> as fn(Attempts) -> TestResult);
@@ -213,7 +210,7 @@ fn prop_batch_lifecycle() {
 
 /// [`prop_batch_lifecycle`] through the batch of a language client. An
 /// attempt whose future drops also aborts each object with `abort` whose
-/// flush did not land.
+/// flush did not complete.
 #[test]
 fn prop_erased_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Erased> as fn(Attempts) -> TestResult);
@@ -310,7 +307,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     && !flushed_ok;
                 ensure!(
                     !owes || count(Call::Abort) == 1,
-                    "attempt {index}, object {id} did not land and did not abort: {calls:?}"
+                    "attempt {index}, object {id} had no completed flush and no abort: {calls:?}"
                 );
             }
             let posted = log.count(Call::PostFlush) > 0;
@@ -328,8 +325,9 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
     })
 }
 
-/// Runs one scripted attempt of subject `S`, then calls `post_flush` of a
-/// success. Returns the outcome and the category of the attempt's error.
+/// Runs one scripted attempt of subject `S`, then calls `post_flush` when the
+/// attempt succeeds. Returns the outcome and the category of the attempt's
+/// error.
 async fn attempt<S: Subject>(
     tables: &S::Tables,
     handles: &S::Handles,
@@ -366,7 +364,8 @@ async fn attempt<S: Subject>(
     (outcome, classified)
 }
 
-/// The calls of the model that subject `S` makes: none of an absent method.
+/// The model calls that subject `S` makes. The result omits calls to absent
+/// methods.
 fn only<S: Subject>(mut calls: [Vec<Call>; OBJECTS]) -> [Vec<Call>; OBJECTS] {
     for (id, calls) in calls.iter_mut().enumerate() {
         calls.retain(|&call| S::has(id, call));

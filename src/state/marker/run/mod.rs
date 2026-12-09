@@ -4,27 +4,27 @@ use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 use uuid::Uuid;
 
-/// The size of one id in a run list.
+/// The size of one id in bytes.
 const ID: usize = size_of::<Uuid>();
 
 /// The dedup ids of the messages after the head of a run, in offset order.
 ///
 /// Each id takes 16 bytes, in the byte order of [`Uuid::as_bytes`]. A single
-/// event has an empty list, which is a value and not a tombstone. The Staged
-/// and Committed rows of a run carry the list, so admission records the id of
-/// every message that the run committed. The read validates a stored list
-/// through [`TryFrom<Bytes>`], and the write binds it through its
+/// event has no later ids, which is an empty value and not a tombstone. The
+/// Staged and Committed rows of a run carry them, so admission records the id
+/// of every message that the run committed. The read validates stored bytes
+/// through [`TryFrom<Bytes>`], and the write binds them through the
 /// `SerializeValue` impl.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaterIds(Bytes);
 
 impl LaterIds {
-    /// The list of a single event.
+    /// The later ids of a single event: none.
     #[cfg(test)]
     pub(crate) const EMPTY: Self = Self(Bytes::new());
 
-    /// The list of `ids`, in their order. It allocates once, at its exact
-    /// size, and an empty list allocates nothing.
+    /// Builds the later ids from `ids`, in order. It allocates once, at the
+    /// exact size, and an empty `ids` allocates nothing.
     pub(crate) fn new<I: ExactSizeIterator<Item = Uuid>>(ids: I) -> Self {
         let mut bytes = BytesMut::with_capacity(ID * ids.len());
         for id in ids {
@@ -72,9 +72,9 @@ impl TryFrom<Bytes> for LaterIds {
     }
 }
 
-/// A stored run list whose length is not a multiple of 16 bytes.
+/// Stored later ids whose length is not a multiple of 16 bytes.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-#[error("a stored run list has {0} bytes, which is not a multiple of 16")]
+#[error("stored later ids have {0} bytes, which is not a multiple of 16")]
 pub struct RunListError(usize);
 
 #[cfg(test)]

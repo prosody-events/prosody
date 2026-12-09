@@ -330,9 +330,9 @@ where
 /// Runs `operation` under the handler `timeout`.
 ///
 /// When the timeout fires first, this signals cancellation through
-/// `context.cancel()`. While the handler call runs, the cancel cuts it. When
+/// `context.cancel()`. While the handler call runs, the cancel stops it. When
 /// the phases at the end of the attempt already started, the cancel only
-/// marks their deadline, and their signal waits for the phase floor. It then
+/// marks their deadline, and their signal waits for the minimum phase time. It then
 /// waits for the operation to end, so that the handler can clean up, and
 /// clears the cancel signal.
 pub(crate) async fn run_with_timeout<C, F, R, E>(
@@ -374,8 +374,8 @@ where
                 debug!(
                     event_type,
                     timeout = %format_duration(timeout),
-                    "The handler timeout passed while the batch phases ran. Their signal waits \
-                     for the phase floor."
+                    "The handler timeout passed while the batch phases ran. Prosody lets the \
+                     phases use their minimum time before it cancels them."
                 );
             }
             context.cancel();

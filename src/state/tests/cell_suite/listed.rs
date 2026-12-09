@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 /// stage id. Only the later Staged row survives, and its Committed row
 /// certifies it. Owner reads and outside readers then give the staged data of
 /// `a` and the previous value of `b`, for point reads, batch reads, and scans.
-/// The event is a run of three messages, and both rows keep its run list.
+/// The event is a run of three messages, and both rows keep its later ids.
 pub(crate) async fn run_reader_lists_cells<S, R>(store: S, reader: R) -> Result<()>
 where
     S: CellStore,
@@ -60,7 +60,7 @@ where
     );
     ensure!(
         runs == (Some(run.clone()), Some(run)),
-        "the rows keep the run lists {runs:?}"
+        "the rows keep the later ids {runs:?}"
     );
 
     let expected = [Some(data.clone()), Some(prev.clone())];

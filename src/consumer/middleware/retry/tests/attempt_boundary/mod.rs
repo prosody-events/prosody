@@ -149,18 +149,15 @@ impl FallibleHandler for AttemptAwareHandler {
     async fn shutdown(self) {}
 }
 
-/// Retry over a real session: attempt 1 buffers `cart` then fails
-/// Transient; the `next_attempt` verb's `reset` discards it (and bumps the
-/// epoch); attempt 2 stages `wishlist` and succeeds; the leaf stages only
-/// attempt 2's work, and `settle` promotes it and records the event's marker
-/// **exactly once** (a retried event yields one marker — the final
-/// attempt's). The committed state must show `wishlist` present and
-/// `cart` **absent**.
+/// Retry over a real session. Attempt 1 buffers `cart` and fails `Transient`.
+/// `next_attempt` calls `reset`, which discards the write and advances the
+/// epoch. Attempt 2 stages `wishlist` and succeeds. The leaf stages only the
+/// work of attempt 2. `settle` promotes it and records the marker of the final
+/// attempt once. The committed state shows `wishlist` and no `cart`.
 ///
-/// Removing the reset's discard fails this: attempt 1's `cart` write would
-/// survive in the dirty overlay, the seal would stage it alongside
-/// `wishlist`, and the read-back would find `cart` committed to attempt 1's
-/// value — precisely the leak the reset exists to prevent.
+/// Removing the discard of the reset fails this test. The `cart` write of
+/// attempt 1 would stay in the dirty overlay, the seal would stage it beside
+/// `wishlist`, and the read-back would find `cart` committed.
 #[tokio::test]
 async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Result<()> {
     let mut registry = CollectionDefRegistry::default();
@@ -366,12 +363,11 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
     Ok(())
 }
 
-/// Final hook reads settled state — nested: an inner retry bumps the epoch
-/// during the outer attempt, leaving the outer's final context pinned
-/// stale; the settle stamp re-pins it current so `after_commit`'s read still
-/// sees the settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hooks`
-/// makes this read `Terminated` (the stale pin no longer matches the
-/// inner-bumped epoch).
+/// The final hook reads the settled state. A nested inner retry advances the
+/// epoch during the outer attempt, so the final context of the outer attempt
+/// is stale. The settle step gives the hook a current context, so the read of
+/// `after_commit` still sees the settled `wishlist`. Without the `redispatch`
+/// stamp in `fire_apply_hooks`, the read fails `Terminated`.
 #[tokio::test]
 async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));

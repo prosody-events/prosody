@@ -27,29 +27,29 @@ use crate::state::session::sealed::{
 /// `record_all` makes it.
 pub(crate) struct RecordedAll(());
 
-/// Shows that the sources can commit. Each dedup record that a success
-/// requires succeeded, or the result requires none, because the stage restored
-/// or the context has no session. Only this module makes this value, and
-/// [`Sources::commit`] is the only step in settle that commits a source.
+/// Shows that the sources can commit. Each dedup record that a success needs
+/// succeeded. A result needs none when the stage restored or the context has
+/// no session. Only this module makes this value, and [`Sources::commit`] is
+/// the only step in settle that commits a source.
 pub(crate) struct Recorded(());
 
 /// The sources that one settle resolves, each with the result of its own
 /// call, in offset order.
 ///
-/// [`One`] holds a single event, and [`Many`] holds a run that ended. Each
-/// dispatch strategy builds only the shapes that it dispatches, so settle
-/// holds no run code for the singles strategy.
+/// [`One`] contains a single event, and [`Many`] contains a run that ended.
+/// Each dispatch strategy builds only the shapes that it dispatches, so the
+/// single-event strategy compiles no run code.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result of each call, in offset order.
     type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
-    /// What a split gives back to the dispatch.
+    /// What a split returns to the dispatch.
     type Split;
 
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
 
     /// Records the session's dedup id and the dedup id of each later source,
-    /// in the order that `persisted` gives. Returns `None` when shutdown
+    /// in the order of `persisted`. Returns `None` when shutdown
     /// stops a record.
     fn record<L: StateLifecycle + MarkerIdentity>(
         &self,
@@ -59,14 +59,14 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send;
 
-    /// Takes the sources apart for a split after a rejected stage, or gives
-    /// them back whole when they cannot split.
+    /// Takes the sources apart for a split after a rejected stage, or returns
+    /// them whole when they cannot split.
     fn into_split(self) -> Result<(Self::Split, Self::Results), Self>;
 
-    /// Commits each source in offset order, and gives back the results.
+    /// Commits each source in offset order, and returns the results.
     fn commit(self, recorded: Recorded) -> impl Future<Output = Self::Results> + Send;
 
-    /// Aborts each source, and gives back the results.
+    /// Aborts each source, and returns the results.
     fn abort(self) -> impl Future<Output = Self::Results> + Send;
 }
 
@@ -132,7 +132,7 @@ where
 }
 
 impl<G, O> Many<G, O> {
-    /// Ends each source with `end`, in offset order, and gives back the
+    /// Ends each source with `end`, in offset order, and returns the
     /// result of each call. The results take one allocation, because each
     /// source leaves its pair.
     async fn end<E, F: Future<Output = ()>>(self, end: impl Fn(G) -> F) -> IntoIter<Result<O, E>> {

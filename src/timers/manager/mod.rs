@@ -317,8 +317,8 @@ where
     ///
     /// This is the path for singleton timer overwrites. The store writes the
     /// new row first, then deletes the rows of the key's other timers of the
-    /// type. A crash between the two can leave both timers, but never
-    /// neither. Memory follows the same change.
+    /// type. A crash between the two can leave both timers. It always
+    /// leaves at least one timer. Memory follows the same change.
     ///
     /// # Errors
     ///

@@ -1,11 +1,13 @@
-//! Settled-view discard: on every settle path that did **not** stage
-//! successfully, the boundary discards this event's uncommitted overlay under
-//! the held closed gate before the apply hook fires. A hook read, and a leaked
-//! hook-window read, then observe settled committed state with no
-//! aborted-attempt residue, while an explicit checkpoint (`commit()`) floor
-//! survives. Also pins the apply-hook contract (a hook mutation errors
-//! `SessionClosed`, `rollback()` is an effectless `NoOp`), teardown fencing
-//! (post-`terminate` operations return `Terminated`), and hook-window reads.
+//! When a settle path does not stage successfully, the boundary discards the
+//! uncommitted overlay of the event before the apply hook fires. The closed
+//! gate stays held. A hook read then sees the settled committed state, with
+//! no residue of the failed attempt. A value that a checkpoint (`commit()`)
+//! made durable stays.
+//!
+//! These tests also check the apply-hook contract, the fence after
+//! `terminate`, and hook reads. A hook mutation fails `SessionClosed`.
+//! `rollback()` is a `NoOp`. An operation after `terminate` returns
+//! `Terminated`.
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::middleware::tests::test_support::{TestLifecycleAccess, committed_value};
@@ -209,7 +211,7 @@ async fn two_collections() -> Result<(Ctx, MemoryCellStore, CollectionId, Collec
     assert_eq!(
         floor.commit().await?,
         StoreOutcome::Applied,
-        "the floor commit() must land a durable write",
+        "the floor commit() must make a write durable",
     );
     let pending: Handle = handle(&context, PENDING)?;
     pending.set(json!("pending")).await?;
@@ -313,16 +315,16 @@ fn assert_arm(
     Ok(())
 }
 
-/// Arms that settle without a promote — no aborted-overlay residue and the
-/// apply-hook contract, over final Permanent, final Transient, and the
-/// direct `abandon` (Terminal). The bypassed arm stages first, so it covers
-/// the restore of a staged result. Each fires its hook after the boundary
-/// discards the uncommitted overlay, so the hook sees `pending == None`
-/// (base, residue gone) and `floor == "floor"` (commit-now floor survived);
-/// a hook mutation is fenced `SessionClosed` and `rollback()` is a `NoOp`;
-/// and `pending` is not durable while `floor` is. Falsify the final
+/// The arms that settle without a promote: final Permanent, final Transient,
+/// and the direct `abandon` (Terminal). The bypassed arm stages first, so it
+/// covers the restore of a staged result.
+///
+/// Each arm fires its hook after the boundary discards the uncommitted
+/// overlay. So the hook sees `pending == None` and `floor == "floor"`, the
+/// checkpointed value. A hook mutation fails `SessionClosed`, and `rollback()`
+/// is a `NoOp`. `pending` is not durable, and `floor` is. Falsify the final
 /// Permanent, final Transient, and terminal arms by deleting the
-/// `discard_dirty` line in `settle` or in `abandon_closed`: `pending` then
+/// `discard_dirty` line in `settle` or in `abandon_closed`. Then `pending`
 /// reads the buffered `"pending"`.
 #[tokio::test]
 async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
@@ -350,11 +352,11 @@ async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
     Ok(())
 }
 
-/// The rejected-stage arm (settled-view cleanup plus the commit-now floor).
-/// A Permanent stage rejection gives a rejected stage result. Settle restores
-/// it and commits, but the seal never drained the buffer, so the boundary
-/// must discard it under the held permit before the hook. The hook then sees
-/// `pending == None` (residue gone) and the commit-now `floor` survives.
+/// The rejected-stage arm. A Permanent stage rejection produces a rejected
+/// stage result. Settle restores it and commits, but the seal never drained
+/// the buffer. So the boundary must discard the buffer under the held permit
+/// before the hook. The hook then sees `pending == None`, and the
+/// checkpointed `floor` stays.
 /// Falsify by deleting the `discard_dirty` line in `settle`: `pending` reads
 /// the buffered `"pending"`.
 #[tokio::test]
@@ -378,7 +380,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison PENDING's stage so the seal gives a rejected stage. FLOOR's
+    // Poison PENDING's stage so the seal produces a rejected stage. FLOOR's
     // checkpoint stages under its own name, so the poison misses it.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),

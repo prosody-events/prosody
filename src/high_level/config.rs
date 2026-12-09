@@ -260,16 +260,17 @@ impl ModeConfiguration {
         }
     }
 
-    /// The layout of a batch subscription.
+    /// The batch settings of the subscription.
     ///
     /// Each in-flight event holds one row. The consumer holds at most its
     /// resolved `max_uncommitted` messages, and the same count of timers of
     /// each type.
-    /// The mergers of the subscription have at most this many members: the
-    /// smallest of [`MAX_PLACES`], half the concurrency, and half of
-    /// `max_uncommitted`. So half of the concurrency stays for other work. A
-    /// run member keeps one `max_uncommitted` permit for each of its messages,
-    /// so half of `max_uncommitted` stays free only when no member is a run.
+    ///
+    /// `places` is the number of member places of the mergers: the smallest of
+    /// [`MAX_PLACES`], half the concurrency, and half of `max_uncommitted`. So
+    /// half of the concurrency stays for other work. A run member keeps one
+    /// `max_uncommitted` permit for each message. So half of `max_uncommitted`
+    /// stays free only when no member is a run.
     ///
     /// # Errors
     ///

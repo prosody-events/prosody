@@ -212,12 +212,10 @@ fn make_offset_tracker() -> OffsetTracker {
 
 #[tokio::test]
 async fn after_commit_or_abort_fires_with_expected_log_per_outcome() -> color_eyre::Result<()> {
-    // One row per `on_message` outcome category the blanket impl
-    // distinguishes; each row's exact-log assertion also proves the
-    // 1:1 invariant (exactly one apply hook fires per dispatch) for
-    // that category, since the expected log contains exactly one
-    // `AfterCommit`/`AfterAbort` entry. Each row also runs through the
-    // pass-through middleware, which must forward the typed result unchanged.
+    // One row for each outcome category of `on_message`. Each row checks the
+    // exact log, which holds one `AfterCommit` or `AfterAbort` entry. Each row
+    // also runs through the pass-through middleware, which must forward the
+    // typed result unchanged.
     let permanent = TestError(ErrorCategory::Permanent, "permanent");
     let transient = TestError(ErrorCategory::Transient, "transient");
     let terminal = TestError(ErrorCategory::Terminal, "terminal");
@@ -463,8 +461,8 @@ where
 /// A permanent stage failure preserves committed state for the apply hook.
 mod staged_restore;
 
-/// Post-settle hook visibility. The apply hooks read the lower store, where
-/// an own-event provisional cell answers its committed base `prev`. They
+/// Post-settle hook visibility. The apply hooks read the durable store. There,
+/// a provisional cell of the same event returns its committed base `prev`. They
 /// never read the dirty overlay of the event. One test covers each window:
 /// a dedup record that shutdown stops, and a rejected promote that repeats
 /// until it completes.

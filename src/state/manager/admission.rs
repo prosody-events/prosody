@@ -54,8 +54,8 @@ pub(super) struct AdmissionScope<'a> {
     alert: RetryAlert,
 }
 
-/// The sources that one marker names: its event, its dedup id, and its run
-/// list.
+/// The sources that one marker names: its event, its dedup id, and its later
+/// ids.
 type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 impl<'a> AdmissionScope<'a> {

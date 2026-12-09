@@ -1,8 +1,8 @@
 //! A stage write of an earlier attempt never commits.
 //!
 //! Attempt 1 stages and its reset restores the stage. A late write of attempt
-//! 1 then lands: it carries the unchanged attempt-1 Staged row and some of its
-//! cells. Attempt 2 stages with a new stage id. Readers, owner reads, and
+//! 1 then reaches the store. It carries the unchanged attempt-1 Staged row and
+//! some of its cells. Attempt 2 stages with a new stage id. Readers, owner reads, and
 //! admission must then project each late cell to its committed base.
 
 use super::{Fixture, Session, message, promote_staged, seal};
@@ -51,7 +51,7 @@ struct LateTrace {
     base: BTreeMap<Cell, u8>,
     /// Attempt 1 writes at least one cell in each collection.
     first: BTreeMap<Cell, u8>,
-    /// The cells of attempt 1 that land after its reset.
+    /// The cells of attempt 1 that arrive after its reset.
     late: BTreeSet<Cell>,
     /// Attempt 2 writes. They can be empty.
     second: BTreeMap<Cell, u8>,
@@ -150,8 +150,8 @@ impl Arbitrary for LateTrace {
     }
 }
 
-/// A late attempt-1 cell commits under neither the reader rule, the owner
-/// read, nor admission. Each attempt has its own stage id, and a reader
+/// No path commits a late attempt-1 cell: not the reader rule, not the owner
+/// read, and not admission. Each attempt has its own stage id, and a reader
 /// accepts a provisional cell only when the certified Staged row lists it.
 #[test]
 fn prop_late_stage_write_never_commits() {
@@ -283,9 +283,9 @@ async fn second_seal_abandons_the_event() -> Result<()> {
     Ok(())
 }
 
-/// A next call of a run fences the handles of the earlier call and keeps the
-/// overlay. A mutation through the earlier pin fails `Terminated`, and the
-/// next pin reads the write of the earlier call.
+/// The next call of a run terminates the handles of the earlier call and keeps
+/// the overlay. A mutation through an earlier handle fails `Terminated`. A
+/// handle of the next call reads the write of the earlier call.
 #[tokio::test]
 async fn next_call_fences_the_earlier_call() -> Result<()> {
     let fx = Fixture::new()?;

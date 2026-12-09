@@ -15,7 +15,7 @@ use uuid::Uuid;
 type HookRead = Result<Option<serde_json::Value>, String>;
 
 /// Records what its `after_commit` read returned, or the fence error. It
-/// shows that the rejected-stage arm stamps the hook context.
+/// shows that the rejected-stage arm gives the hook a current context.
 #[derive(Clone)]
 struct SkipReadProbe {
     read: Arc<Mutex<Option<HookRead>>>,
@@ -89,9 +89,9 @@ impl SettlementHandler for SkipReadProbe {
 }
 
 /// The rejected-stage arm fires `after_commit` through `fire_apply_hooks`. A
-/// nested retry's epoch bump leaves the settle context stale, and the stamp
-/// makes it current before the hook reads. Without the stamp, the hook's read
-/// fails `Terminated`. The read must also return the committed base, not the
+/// nested retry advances the epoch and leaves the settle context stale. The
+/// stamp makes it current before the hook reads. Without the stamp, the
+/// read of the hook fails `Terminated`. The read must also return the committed base, not the
 /// rejected write.
 #[tokio::test]
 async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
@@ -113,7 +113,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     registry.register(&cart(), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison the stage path so the seal gives a rejected stage.
+    // Poison the stage path so the seal produces a rejected stage.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
         StateName::try_new("cart")?,
@@ -138,11 +138,11 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
 
-    // A nested retry's epoch bump: `reset` discards the (empty) dirty and
-    // bumps the shared epoch, leaving THIS clone pinned stale. Buffer the
-    // poisoned write through a live re-pinned clone (shared dirty overlay),
-    // so the seal stages it and hits the poison — while the settle still
-    // receives the stale clone.
+    // A nested retry advances the epoch. `reset` discards the empty dirty
+    // overlay and advances the shared epoch, so this clone is stale. Buffer
+    // the poisoned write through a current clone, which shares the dirty
+    // overlay. The seal then stages the write and hits the poison. The settle
+    // still receives the stale clone.
     session.reset(RepinProof::for_test()).await;
     let live = session.repin(RepinProof::for_test());
     let live_ctx = MockEventContext::new().with_session(live);

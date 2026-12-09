@@ -2,19 +2,21 @@
 //!
 //! The filter reads every id of the run. A seen id splits the run, so each
 //! message meets the single-event filter alone. A store read error also
-//! splits the run, and each message then meets the single filter, which
-//! returns the error. The fold then calls the
-//! inner handler once for each message, in offset order, on one session.
-//! Between two calls, the session moves to the next call's epoch and keeps
-//! its dirty overlay. After each call, the fold stops the run on these
-//! rules, in this order:
+//! splits the run, and each message then meets the single-event filter, which
+//! returns the error.
+//!
+//! The fold calls the inner handler once for each message, in offset order,
+//! on one session. Between two calls, the session moves to the next call's
+//! epoch and keeps its dirty overlay. After each call, the fold stops the run
+//! on these rules, in this order:
 //!
 //! - A terminal error abandons the run.
 //! - A failed call, or an output that does not settle the event, splits the
 //!   run.
-//! - Before the next call, a drain, a batch object at its limit, or a call that
-//!   could exceed half the handler timeout cuts the run. The calls that ran
-//!   settle, and the rest starts a new attempt.
+//! - Before the next call, the fold cuts the run in three cases: a drain, a
+//!   batch object at its limit, or a next call that could exceed half the
+//!   handler timeout. The calls that ran settle, and the rest starts a new
+//!   attempt.
 //!
 //! Then the fold ends the attempt of the calls that ran, once. A failed end
 //! splits the run, or abandons it on a terminal error. Each run that stops

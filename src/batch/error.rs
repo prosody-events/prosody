@@ -15,9 +15,8 @@ pub enum BatchConfigurationError {
     /// The linger is above the flush budget.
     #[error(
         "the linger {} of a batch is above its flush budget {}. The flush budget is a quarter of the \
-         smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less \
-         PROSODY_TIMEOUT. Use a shorter linger. Or set both to give a flush budget of at least the \
-         linger.",
+         smaller of PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD less PROSODY_TIMEOUT. Use a \
+         shorter linger, or increase those two settings.",
         format_duration(*linger),
         format_duration(*limit)
     )]
@@ -34,7 +33,7 @@ pub enum BatchConfigurationError {
         "a batch has a linger, and the number of member places of its subscription is {places}. A \
          shared flush needs at least 2 places. The member places are the smallest of \
          {MAX_PLACES}, half of PROSODY_MAX_CONCURRENCY, and half of PROSODY_MAX_UNCOMMITTED. Set \
-         both to at least 4. Or remove the linger."
+         PROSODY_MAX_CONCURRENCY and PROSODY_MAX_UNCOMMITTED to at least 4, or remove the linger."
     )]
     TooFewPlaces {
         /// The member places of the subscription.
@@ -51,7 +50,9 @@ pub enum BatchConfigurationError {
     ZeroLimit,
 
     /// A language client gave an option that no batch has.
-    #[error("the batch option {key} is not known. The batch options are linger and limit.")]
+    #[error(
+        "Prosody does not know the batch option {key}. The batch options are linger and limit."
+    )]
     UnknownOption {
         /// The option key.
         key: String,
@@ -84,9 +85,9 @@ pub enum MissingMethod {
 /// setup mistake cannot drop a message.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum BatchAccessError {
-    /// The handler call that owns the context already returned.
+    /// The handler call that owns the context has already returned.
     #[error(
-        "the handler call of this context already returned. Await all work that uses a batch \
+        "the handler call of this context has already returned. Await all work that uses a batch \
          before the handler returns."
     )]
     Terminated,
@@ -96,18 +97,21 @@ pub enum BatchAccessError {
     /// consumers.
     #[error(
         "the subscription of this context did not register the batch, or this context cannot \
-         send. Use the handle that subscribe_with gave to this subscription, and send from a \
+         send. Use the handle that subscribe_with gave to this subscription. Send only from a \
          high-level client handler."
     )]
     Unregistered,
 
-    /// A guard of the attempt is alive. The call fails at once, because the
-    /// task would wait for itself. During a checkpoint (`commit()`), a call
-    /// from another branch of the handler to a batch that the commit flushes
-    /// also fails with it. A commit that the handler dropped still flushes to
-    /// its end, and an access to its objects fails until then. A guard that
-    /// the handler takes after it dropped a commit can fail the attempt,
-    /// because the flush of that commit can start later.
+    /// A guard of the attempt is alive. The call fails immediately, because
+    /// the task would wait for itself.
+    ///
+    /// During a `commit()`, a call to a batch that the commit flushes also
+    /// fails with it. This includes a call from another task of the handler.
+    ///
+    /// A commit that the handler dropped still flushes to its end, and an
+    /// access to its objects fails until then. A guard that the handler takes
+    /// after that drop can fail the attempt, because the flush can start
+    /// later.
     #[error(
         "a guard of the batch is still alive in this attempt. Drop the guard before the next \
          access."
@@ -141,14 +145,14 @@ pub enum BatchOpenError<E> {
     Open(E),
 }
 
-/// A checkpoint (`commit()`) that could not flush the attempt's batch work
-/// first. It wrote no keyed state, but some held work can already be written.
-/// The attempt fails with it.
+/// A `commit()` that could not flush the attempt's batch work first. It wrote
+/// no keyed state. Prosody can already have written some held work. The
+/// attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FlushError {
     /// A guard of the batch is alive, so its object cannot flush. This is
-    /// the commit's form of [`BatchAccessError::Busy`]. It names the batch, because
-    /// a commit flushes all the objects of the attempt.
+    /// the commit's form of [`BatchAccessError::Busy`]. It names the batch,
+    /// because a commit flushes all the objects of the attempt.
     #[error("a guard of batch {batch} is still alive, so the commit cannot flush it")]
     Busy {
         /// The batch type.
@@ -183,7 +187,8 @@ pub enum PhaseFailure<F> {
     Batch(BatchFailure<F>),
 
     /// The store rejected the stage of keyed state, and an object of the
-    /// attempt prepares. The rejection is the "no" vote of keyed state.
+    /// attempt prepares. Keyed state cannot commit, so no prepared batch
+    /// flushes.
     #[error("the store rejected the keyed-state changes, so no prepared batch flushed")]
     StageRejected,
 
@@ -202,8 +207,8 @@ pub enum PhaseFailure<F> {
         category: ErrorCategory,
     },
 
-    /// A guard of the batch was alive at a checkpoint (`commit()`) or when
-    /// the handler returned.
+    /// A guard of the batch was alive at a `commit()` or when the handler
+    /// returned.
     #[error("a guard of batch {batch} was alive at a commit or when the handler returned")]
     GuardAlive {
         /// The batch type.
@@ -334,9 +339,8 @@ impl<F> ClassifyError for PhaseFailure<F> {
 }
 
 impl<F> PhaseFailure<F> {
-    /// The failure of a checkpoint, which names the failed batch. A
-    /// checkpoint's stage votes `Ready`, so only a flush or a live guard fails
-    /// it.
+    /// The failure of a commit, which names the failed batch. The stage of a
+    /// commit returns `Ready`, so only a flush or a live guard fails it.
     pub(crate) fn applied(&self) -> FlushError {
         let category = self.classify_error();
         let batch = match self {

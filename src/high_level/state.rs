@@ -51,8 +51,8 @@ pub enum ConsumerState<T, C: Codec> {
         config: ModeConfiguration,
         /// The handler for processing messages.
         handler: T,
-        /// The mergers of the subscription's shared batches. Close them after
-        /// the consumer stops.
+        /// The mergers of the subscription. Close them after the consumer
+        /// stops.
         #[educe(Debug(ignore))]
         mergers: Mergers,
     },

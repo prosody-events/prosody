@@ -1,10 +1,11 @@
 //! Trace + model-oracle property suites for Map, Set, and Deque collections.
 //!
 //! Each runner drives a generated multi-event trace through the **real**
-//! [`KeyedStateSession`] lifecycle — handler ops buffer into the dirty overlay,
-//! the seal stages them in one co-stamped batch, then the event commits
-//! (promote), aborts (rollback), or crashes (a fresh store over the same warm
-//! `MemoryCells` recovers through the admission). After every event the
+//! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
+//! The seal stages them in one batch with one timestamp. Then the event
+//! commits, aborts, or crashes. A commit promotes. An abort rolls back. A
+//! crash opens a fresh store over the same `MemoryCells`, and admission
+//! recovers it. After every event the
 //! collection's observable state must equal a plain `VecDeque`/`BTreeMap` model
 //! — and intermediate `pop`/`get` return values are asserted as they happen, so
 //! a mutation that corrupts the return but heals the final shape is still
@@ -16,14 +17,13 @@
 //! outcome, `ReadUncommitted` commits everything at the seal regardless of
 //! the outcome.
 //!
-//! Both op alphabets include the checkpoint `Commit`: the runner
-//! snapshots the scratch model at each `commit()`, and on a non-committing
-//! outcome the committed read-back must equal the last `commit()`-landed
-//! snapshot — `commit()`-landed ops (entries *and* bookkeeping cells, as one
-//! batch) survive abort and crash-rollback while post-commit ops still roll
-//! back, the at-least-once `commit()` contract. A commit-then-clear-then-abort
-//! trace therefore pins that abort restores the `commit()`-landed state, never
-//! the pre-event state.
+//! Both op alphabets include the checkpoint `Commit`. The runner snapshots the
+//! scratch model at each `commit()`. On an outcome that does not commit, the
+//! committed read-back must equal the last checkpoint snapshot. Ops that a
+//! `commit()` made durable, entries and bookkeeping cells together, survive an
+//! abort and a crash. Later ops still roll back. This is the at-least-once
+//! contract of `commit()`. So an abort after a commit and a clear restores the
+//! checkpoint state, not the state before the event.
 //!
 //! Memory-backed only: the `cell_suite` runners already prove memory ↔
 //! Cassandra parity for the underlying store, and the collection logic lives
@@ -137,9 +137,9 @@ fn make_session(
     make_session_with_dirty(cells, dedup, registry, state_key, event, Arc::default())
 }
 
-/// [`make_session`] over a caller-owned dirty workspace, so a test can snapshot
-/// the per-event buffered cells (the Map TTL keyset-refresh property inspects
-/// what the seal will stage through it).
+/// [`make_session`] over a dirty store that the caller owns, so a test can read
+/// the cells that the event buffered. The Map TTL keyset-refresh property uses
+/// this to inspect what the seal will stage.
 fn make_session_with_dirty(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,

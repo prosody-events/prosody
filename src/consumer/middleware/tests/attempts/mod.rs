@@ -48,10 +48,10 @@ mod script;
 /// The collections that each attempt writes.
 const NAMES: [&str; 2] = ["cart", "wishlist"];
 
-/// The leaf: holds its attempt in the object of the definition that its work
-/// names, writes the attempt number to each collection when its step writes,
-/// starts shutdown
-/// on its scripted attempt, and returns its scripted result. Late work
+/// The leaf. It keeps its attempt in the object of the definition that its
+/// work names. It writes the attempt number to each collection when its step
+/// writes. It starts shutdown on its scripted attempt, and returns its
+/// scripted result. Late work
 /// cancels its attempt, and the next attempt clears the cancel as the
 /// timeout layer does. Each hook records its attempt, its kind, and a batch
 /// access from the hook.
@@ -179,11 +179,13 @@ impl FallibleHandler for Scripted {
 /// residue. A failed step of a batch phase fails the attempt with its
 /// category, and a rejected stage fails an attempt whose object prepares
 /// `Permanent`. Each object of a failed attempt aborts unless it flushed.
-/// A step that returns after the cancel signal fired fails `Transient`.
+/// A step that returns after the cancel signal fires fails `Transient`.
 /// Only the object of the settled success reaches `post_flush`. A hook of an
 /// attempt whose phases failed gets the handler's success in `after_abort`,
-/// and a batch access from a hook fails `Terminated`. Each case runs on its
-/// own paused runtime, so each one-second retry delay costs nothing.
+/// and a batch access from a hook fails `Terminated`.
+///
+/// Each case runs on its own paused runtime, so each one-second retry delay
+/// costs nothing.
 #[test]
 fn prop_attempt_stage_equivalence() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> Result<()>);
