@@ -40,7 +40,7 @@ enum Prepare {
 /// The close stops a merge task whose group flush ignores its signal after
 /// the approval. At the exit of the task, the objects of the members that left
 /// the group are aborted. The member that stayed gets its object back and runs
-/// it alone.
+/// it alone. [`a_stopped_approval_runs_its_member_alone`] checks the approval.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_merger_answers_each_member() -> Result<()> {
     stopped_merger(Prepare::Passes).await
@@ -81,17 +81,19 @@ async fn stopped_merger(prepare: Prepare) -> Result<()> {
 
 /// An attempt whose own prepare fails waits for the group flush of its other
 /// object, when a merger already approved that group. The flush then
-/// succeeds, and the object gets no `abort`.
+/// succeeds, and the object gets no `abort`. The object outside the mergers
+/// never reaches phase 2, so it aborts.
 #[tokio::test(start_paused = true)]
 async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
-    let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let (gate, aborts, own_aborts) = (Arc::new(Notify::new()), Arc::default(), Arc::default());
     let definitions = (
         batch(gated(&gate, &aborts, Prepare::Passes)).linger(LINGER),
         batch(gated(&gate, &Arc::default(), Prepare::Fails)).linger(LINGER),
+        batch(gated(&gate, &own_aborts, Prepare::Passes)),
     );
-    let ((a, b), tables, mergers) = register(definitions, shared(3))?;
-    let (a, b) = (&a, &b);
-    let attempt = |uses: [bool; 2], stage, status| {
+    let ((a, b, own), tables, mergers) = register(definitions, shared(3))?;
+    let (a, b, own) = (&a, &b, &own);
+    let attempt = |uses: [bool; 3], stage, status| {
         let session = UnavailableState::new()
             .with_stage(stage)
             .with_status(status);
@@ -108,6 +110,9 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
                 if uses[1] {
                     holding.batch(b)?;
                 }
+                if uses[2] {
+                    holding.batch(own)?;
+                }
                 Ok::<_, BatchAccessError>(())
             },
         )
@@ -116,9 +121,13 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     // the third. The third leaves merger `b` after the first reported
     // `ready`, so the first prepares its object of `b` alone, and that
     // prepare fails.
-    let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageStatus::Ready));
-    let mut covered = Box::pin(attempt([true, false], Duration::ZERO, StageStatus::Ready));
-    let rejected = attempt([false, true], LINGER * 3, StageStatus::Rejected);
+    let mut failed = Box::pin(attempt([true; 3], Duration::ZERO, StageStatus::Ready));
+    let mut covered = Box::pin(attempt(
+        [true, false, false],
+        Duration::ZERO,
+        StageStatus::Ready,
+    ));
+    let rejected = attempt([false, true, false], LINGER * 3, StageStatus::Rejected);
     let early = timeout(LINGER * 5, &mut failed);
     let (early, ..) = join3(early, timeout(LINGER * 5, &mut covered), rejected).await;
     ensure!(
@@ -140,6 +149,11 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     ensure!(
         aborts == 0,
         "{aborts} objects aborted after their group flush"
+    );
+    let own_aborts = own_aborts.load(Ordering::Relaxed);
+    ensure!(
+        own_aborts == 1,
+        "the object outside the mergers aborted {own_aborts} times"
     );
     Ok(())
 }

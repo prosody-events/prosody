@@ -111,6 +111,7 @@ struct Harness<'a, S: Subject> {
 /// - Each object ends once.
 /// - Each object of a finished attempt that no successful flush covered ends by
 ///   `abort`.
+/// - A group object whose step failed ends by `abort`.
 /// - No `abort` or `post_flush` fails, and a group object gets no `post_flush`.
 ///
 /// The group rules:
@@ -413,7 +414,8 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
             .find_map(|entry| entry.records.first())
             .and_then(|&id| ended.get(id))
             .is_some_and(|end| end.ok.is_some());
-        let owes = S::DROP_ABORTS || (finished && !grouped);
+        let failed = calls(object).any(|entry| entry.ok == Some(false));
+        let owes = S::DROP_ABORTS || (finished && !grouped) || (grouped && failed);
         ensure!(
             !owes || covered || count(Call::Abort) == 1,
             "object {object} had no completed flush and no abort"

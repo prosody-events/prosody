@@ -162,6 +162,7 @@ async fn a_group_needs_two_members() -> Result<()> {
 /// A member whose deadline passes behind a group takes its object back from
 /// the queue, and flushes it alone. It does not wait for the group. A later
 /// member behind it whose shutdown comes first leaves only its own place.
+/// Both free their places while the group runs.
 #[tokio::test(start_paused = true)]
 async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
     let log = Log::default();
@@ -181,7 +182,8 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
         let begun = Instant::now();
         let later = hold_in(&tables, &handle, 3, shutdown.clone());
         let (ok, _) = join(hold_one(&tables, &handle, 2), later).await;
-        (ok, begun.elapsed())
+        let free = Tables::subscription(&tables).map(|subscription| subscription.free_places());
+        (ok, begun.elapsed(), free)
     };
     let leaves = async {
         sleep(LINGER * 7 / 4).await;
@@ -191,12 +193,16 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
     let ended = timeout(GUARD, Box::pin(join3(group, behind, leaves))).await;
     mergers.close().await;
 
-    let Ok((_, (ok, took), ())) = ended else {
+    let Ok((_, (ok, took, free), ())) = ended else {
         bail!("the members did not end");
     };
     ensure!(
         ok && took < settings.flush_budget.get(),
         "the member behind the group gave {ok} after {took:?}"
+    );
+    ensure!(
+        free == Some(settings.places - 2),
+        "{free:?} places were free while the group of two ran"
     );
     let entries = log.entries();
     let grouped =
