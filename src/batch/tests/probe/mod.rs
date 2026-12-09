@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::task::yield_now;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 mod log;
 
@@ -153,6 +153,7 @@ impl Probe {
             ok: None,
             records: self.records.clone(),
             members: self.members.clone(),
+            at: Instant::now(),
         }
     }
 

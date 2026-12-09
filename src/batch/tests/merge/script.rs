@@ -152,15 +152,16 @@ impl Attempt {
 }
 
 impl Arbitrary for Case {
-    /// A quarter of the cases are clean. An eighth are clean except that the
-    /// first attempt poisons one definition, and the other definition
-    /// prepares. That attempt fails its prepare step while its prepared object
-    /// waits in a merger with the work of other keys. Another eighth are clean
-    /// except that the group of one definition prepares and then fails its
-    /// flush. Then each member prepares and flushes alone in phase 2.
+    /// A fifth of the cases are clean. Three tenths are clean except for one
+    /// event. In the first, the first attempt poisons one definition, and the
+    /// other definition prepares. That attempt fails its prepare step while
+    /// its prepared object waits in a merger with the work of other keys. In
+    /// the second, the group of one definition prepares and then fails its
+    /// flush. Then each member prepares and flushes alone in phase 2. In the
+    /// third, the first attempt drops while its object is in a group.
     fn arbitrary(g: &mut Gen) -> Self {
-        let kind = u8::arbitrary(g) % 8;
-        let clean = kind < 4;
+        let kind = u8::arbitrary(g) % 10;
+        let clean = kind < 5;
         let mut keys: Vec<Key> = (0..2 + usize::from(u8::arbitrary(g) % 7))
             .map(|_| Key::arbitrary(g, clean))
             .collect();
@@ -174,6 +175,9 @@ impl Arbitrary for Case {
         if kind == 3 {
             defs[def].prepares = true;
             defs[def].fails = Some(Step::Flush);
+        }
+        if kind == 4 {
+            keys[0].attempts[0].drop = Some(lingers[0].min(lingers[1]) / 2);
         }
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {

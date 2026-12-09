@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// One call on an object, or its end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +36,7 @@ pub(crate) struct Entry {
     pub(crate) records: Vec<usize>,
     /// The objects that merged into the object before the call.
     pub(crate) members: Vec<usize>,
+    pub(crate) at: Instant,
 }
 
 /// The calls on every probe object, the stage of each attempt, and each

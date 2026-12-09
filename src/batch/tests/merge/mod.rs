@@ -86,6 +86,8 @@ struct Ended {
     /// `None` when the attempt's future dropped.
     ok: Option<bool>,
     took: Duration,
+    /// When the attempt ended or its future dropped.
+    at: Instant,
 }
 
 /// The parts of one case that each attempt borrows.
@@ -116,6 +118,8 @@ struct Harness<'a, S: Subject> {
 ///   member never runs.
 /// - No group passes its limit, and no member at its limit joins one.
 /// - An attempt that may not join a merger never reaches a group.
+/// - A member that leaves a group without a prepare before its flush ends the
+///   group.
 /// - A clean run shares at least one flush.
 ///
 /// The time and close rules:
@@ -261,6 +265,7 @@ impl<S: Subject> Harness<'_, S> {
                 partition: key.partition,
                 ok,
                 took: begun.elapsed(),
+                at: Instant::now(),
             });
         }
         ended
@@ -431,6 +436,12 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
             let shared = entries.iter().filter(mine).find(|entry| group(entry));
             ensure!(shared.is_none(), "ineligible attempt {id} reached a group");
         }
+        let after = |entry: &&Entry| !case.defs[entry.def].prepares && entry.at > end.at;
+        let late = entries.iter().filter(ok_flush).filter(mine).find(after);
+        ensure!(
+            end.ok.is_some() || late.is_none(),
+            "attempt {id} left, and a later flush held its work: {late:?}"
+        );
         let attempt = end.attempt;
         let poisoned = (0..2).any(|def| attempt.uses[def] && attempt.poison[def]);
         if attempt.status != StageStatus::Ready || poisoned {

@@ -3,7 +3,7 @@
 use super::{Context, FAILED, GUARD, LINGER, joined, shared};
 use crate::batch::tests::commit;
 use crate::batch::tests::probe::{
-    Call, Entry, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
+    Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, Factory, Handle, Merge, Signal,
@@ -156,34 +156,6 @@ async fn a_group_needs_two_members() -> Result<()> {
         points.iter().any(|(labels, _)| *labels == own),
         "no flush counted in the own scope: {points:?}"
     );
-    Ok(())
-}
-
-/// A member that leaves a group before the group flushes ends the group. The
-/// members that stay then share a new group without its work.
-#[tokio::test(start_paused = true)]
-async fn a_member_that_leaves_a_group_ends_it() -> Result<()> {
-    let log = Log::default();
-    let make = Make::new(0, PLAIN, &log);
-    let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), shared(3))?;
-    let left = timeout(LINGER / 2, hold_one(&tables, &handle, 1));
-    let members = join3(
-        hold_one(&tables, &handle, 0),
-        left,
-        hold_one(&tables, &handle, 2),
-    );
-    let ended = timeout(GUARD, Box::pin(members)).await;
-    mergers.close().await;
-
-    let Ok((first, _, last)) = ended else {
-        bail!("the members that stayed did not end");
-    };
-    ensure!(first && last, "a member that stayed failed");
-    let ok_flushes: Vec<_> = (log.entries().into_iter())
-        .filter(Entry::ok_flush)
-        .map(|entry| entry.records)
-        .collect();
-    ensure!(ok_flushes == [[0, 2]], "the flushes held {ok_flushes:?}");
     Ok(())
 }
 
