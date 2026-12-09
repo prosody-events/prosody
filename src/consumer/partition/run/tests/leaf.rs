@@ -353,6 +353,7 @@ impl Arbitrary for Step {
             6 => Self::Timer,
             7 => Self::Repeat,
             8 => Self::Checkpoint,
+            9 => Self::Request,
             _ => Self::Count,
         }
     }

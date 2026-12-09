@@ -373,6 +373,9 @@ async fn drain<T, M>(
                 .await;
             }
             Unit::Run(run) => {
+                // Only the last message of a run can request a result.
+                let mut earlier = run.messages().iter().rev().skip(1);
+                assert!(!earlier.any(|message| message.message().response_requested()));
                 Box::pin(process_run(run, handler, services, IDENTITY, &alert)).await;
             }
         }
