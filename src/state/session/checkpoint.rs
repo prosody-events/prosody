@@ -42,10 +42,10 @@ pub(super) enum Extent {
 /// Each checkpoint owns its stage result: it never fills the session's stage
 /// slot, and it promotes its stage before it returns. The stage's event is
 /// [`StageId::event`], and its markers name the messages that the
-/// checkpoint completes. The proof borrows the permit of its flush, so no keyed-state
-/// change comes between the flush, the stage, and the promote. The drain
-/// runs only after the promote, so a failed checkpoint keeps the buffer, and
-/// the end of the attempt stages the same changes again.
+/// checkpoint completes. The proof borrows the permit of its flush, so no
+/// keyed-state change comes between the flush, the stage, and the promote.
+/// The drain runs only after the promote, so a failed checkpoint keeps the
+/// buffer, and the end of the attempt stages the same changes again.
 ///
 /// # Errors
 ///

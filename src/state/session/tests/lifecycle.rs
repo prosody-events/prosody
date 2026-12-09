@@ -55,8 +55,8 @@ enum Outcome {
     /// `reset` restores the stage and discards the buffer.
     Reset,
     /// The handler-error path: the event ends with no seal and no discard.
-    /// The buffered write must neither commit nor linger — only the scope's
-    /// `Drop` clears it.
+    /// The buffered write must neither commit nor linger. Only the end of
+    /// the scope clears it.
     Failed,
 }
 

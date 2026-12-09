@@ -79,11 +79,11 @@ struct Seating<B> {
     /// group holds, with their sizes, in join order. While no flight runs,
     /// only the lane task takes a seat out.
     queue: VecDeque<(usize, MemberSize)>,
-    /// The seats of the members of the group that the lane task makes or
-    /// holds, with their sizes, in join order. Each joined before every
-    /// queued member. It is empty while the lane task neither makes nor
-    /// holds a group, except after a failed merge: the next step of the lane
-    /// task then ends the boarding.
+    /// The seats of the members whose objects the group of the lane task
+    /// merged, with their sizes, in join order. Each joined before every
+    /// queued member. Only a merge adds a seat, so the group holds the work
+    /// of each boarded member. It is empty while the lane task holds no
+    /// group.
     boarded: Vec<(usize, MemberSize)>,
     /// The seats of the flight that runs, in join order. Empty while no
     /// flight runs.
@@ -169,11 +169,10 @@ impl<B> Seating<B> {
         seat.object.take().map(|object| (object, out))
     }
 
-    /// Takes out the object of the boarded member at `position` for a
-    /// merge, with its seat. `None` when the member left or took its object
-    /// back.
-    fn lend(&mut self, position: usize) -> Option<(usize, B)> {
-        let &(index, _) = self.boarded.get(position)?;
+    /// Takes out the object of the first queued member for a merge, with its
+    /// seat. `None` when the member left or took its object back.
+    fn lend(&mut self) -> Option<(usize, B)> {
+        let &(index, _) = self.queue.front()?;
         let seat = &mut self.seats[index];
         if seat.report.left() {
             return None;

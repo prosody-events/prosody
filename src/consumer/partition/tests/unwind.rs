@@ -1,5 +1,5 @@
-//! Exit fencing through [`guarded_dispatch`], the single panic-unwind catch
-//! site that `process_event` wraps every dispatch in. On a return or an
+//! Exit fencing through [`EventStateScope::run`], the single panic-unwind
+//! catch site that `process_event` runs every dispatch in. On a return or an
 //! unwind, `EventStateScope::end` closes the gate, discards the dirty cells,
 //! and terminates the session. An unwind then resumes. On a dropped dispatch
 //! future, the `Drop` of the scope only terminates. In each case, a handle
@@ -114,33 +114,26 @@ async fn expect_unwind<F>(scope: EventStateScope<TestSession>, dispatch: F) -> R
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let joined = spawn(async move {
-        guarded_dispatch(&scope, dispatch).await;
-    })
-    .await;
+    let joined = spawn(scope.run(|_| dispatch)).await;
     match joined {
         Err(e) if e.is_panic() => Ok(()),
-        other => bail!("guarded_dispatch must resume the unwind, got {other:?}"),
+        other => bail!("the run must resume the unwind, got {other:?}"),
     }
 }
 
 /// Arm A/C — a handler (or final apply hook) panics with no attempt bump,
 /// so a handle leaked past it keeps a CURRENT pin. After the catch resumes
-/// the panic: a leaked read errors `Terminated`, a leaked `commit()` errors
-/// `SessionClosed` (current pin, gate Closed — Closed is checked before
-/// termination), and the dirty overlay is empty.
+/// the panic, a leaked read errors `Terminated`. A leaked `set` errors
+/// `SessionClosed`, because the pin is current and the closed gate is
+/// checked before termination. A leaked `commit()` errors `Terminated`,
+/// because a checkpoint stops when its event ends. The dirty overlay is
+/// empty.
 ///
-/// Falsify: drop the `close_gate()` acquire from the catch arm — the gate
-/// stays Open, so the current-pin `commit()` falls through to the
-/// termination check and errors `Terminated`, not `SessionClosed`. Closing
-/// the gate under the panic is the catch's uniquely-pinned contribution
-/// here. The read-`Terminated` postcondition is also produced by the `Drop`
-/// of [`EventStateScope`], which runs `terminate` as the still-live scope
-/// unwinds. So a delete of `terminate` from `end` alone is masked. The
-/// `Drop` only terminates, and
-/// [`dropped_dispatch_future_terminates_the_session`] covers it. The discard
-/// in `end` waits for the gate, so it also removes the residue of a mutator
-/// admitted before the close.
+/// Falsify: remove the catch from `run`. Only the `Drop` of
+/// [`EventStateScope`] then runs. It terminates, but the gate stays open
+/// and the buffer keeps the write. So the leaked `set` errors `Terminated`.
+/// A delete of `terminate` from `end` alone is masked by the `Drop`, and
+/// [`dropped_dispatch_future_terminates_the_session`] covers the `Drop`.
 #[tokio::test]
 #[expect(
     clippy::panic,
@@ -165,9 +158,13 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
         Err(CellStateError::Access(StateAccessError::Terminated)) => {}
         other => bail!("leaked read must be Terminated, got {other:?}"),
     }
-    match leaked.commit().await {
+    match leaked.set(json!("late")).await {
         Err(e) if tag(&e) == "SessionClosed" => {}
-        other => bail!("current-pin leaked commit must be SessionClosed, got {other:?}"),
+        other => bail!("current-pin leaked set must be SessionClosed, got {other:?}"),
+    }
+    match leaked.commit().await {
+        Err(e) if tag(&e) == "Terminated" => {}
+        other => bail!("a leaked commit must be Terminated, got {other:?}"),
     }
     assert_eq!(
         fx.residue().await?,
@@ -179,16 +176,16 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
 
 /// Arm B — an intermediate `after_abort` panics mid retry loop, AFTER a
 /// `next_attempt` bump, so the leaked handle predates the bump and is
-/// STALE. Its `commit()` then errors `Terminated` (the pin compare fires
-/// before the closed-gate check), distinguishing it from the current-pin
-/// arms. Falsify: swap the pin/closed order in `mutate_permit` → this flips
-/// to `SessionClosed`.
+/// STALE. Its `set` then errors `Terminated`, because the pin compare runs
+/// before the closed-gate check. That separates it from the current-pin
+/// arms. Falsify: swap the pin and closed checks in
+/// `check_write_admission`. This test then sees `SessionClosed`.
 #[tokio::test]
 #[expect(
     clippy::panic,
     reason = "the unwind pins drive a deliberate panic through the catch"
 )]
-async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
+async fn intermediate_bump_makes_leaked_set_terminated() -> Result<()> {
     let fx = Fixture::new()?;
     let session = fx.session();
     let scope = EventStateScope::new(session.clone());
@@ -205,9 +202,9 @@ async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
     })
     .await?;
 
-    match leaked.commit().await {
+    match leaked.set(json!("late")).await {
         Err(e) if tag(&e) == "Terminated" => Ok(()),
-        other => bail!("stale-pin leaked commit must be Terminated, got {other:?}"),
+        other => bail!("stale-pin leaked set must be Terminated, got {other:?}"),
     }
 }
 
@@ -230,11 +227,12 @@ async fn dropped_dispatch_future_terminates_the_session() -> Result<()> {
     // task drops the future, running the scope's Drop.
     let task = spawn(async move {
         let scope = EventStateScope::new(session);
-        guarded_dispatch(&scope, async move {
-            parked_tx.send(()).ok();
-            let _ = never_rx.await;
-        })
-        .await;
+        scope
+            .run(|_| async move {
+                parked_tx.send(()).ok();
+                let _ = never_rx.await;
+            })
+            .await;
     });
     parked_rx
         .await
@@ -252,8 +250,9 @@ async fn dropped_dispatch_future_terminates_the_session() -> Result<()> {
 /// The end of the scope waits for the gate, and then discards the write of
 /// the event and terminates the session.
 ///
-/// Falsify: remove `scope.end().await` from `guarded_dispatch`. The dispatch
-/// then completes while the gate is held, and the write stays in the buffer.
+/// Falsify: remove `self.end().await` from `EventStateScope::run`. The
+/// dispatch then completes while the gate is held, and the write stays in
+/// the buffer.
 #[tokio::test]
 async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
     let fx = Fixture::new()?;
@@ -274,7 +273,7 @@ async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
         .await
         .map_err(|_| eyre!("holder never took the gate"))?;
 
-    let dispatch = guarded_dispatch(&scope, ready(()));
+    let dispatch = scope.run(|_| ready(()));
     tokio::pin!(dispatch);
     ensure!(
         poll!(&mut dispatch).is_pending(),
@@ -303,19 +302,19 @@ async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
 /// then panics — the same current-pin leak as
 /// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
 /// exercised through the production `process_event` wiring rather than a
-/// direct [`guarded_dispatch`] call. The leaked task parks until the test
-/// releases it (strictly after the catch has run), then reports its
-/// `commit()` error tag.
+/// direct [`EventStateScope::run`] call. The leaked task parks until the
+/// test releases it (strictly after the catch has run), then reports the
+/// error tag of its `set`.
 struct PanicLeakHandler {
     /// Fires with the in-attempt `set` outcome the instant before the
     /// panic, so the test knows the message was dispatched (ruling out a
     /// `Draining` drop race) and the leaked handle was admitted while the
     /// attempt was live.
     reached: SyncMutex<Option<oneshot::Sender<Result<(), String>>>>,
-    /// Releases the leaked task's `commit()` — the test sends this only
-    /// after `shutdown()` has joined the panicked partition task.
+    /// Releases the leaked task's `set` — the test sends this only after
+    /// `shutdown()` has joined the panicked partition task.
     go: SyncMutex<Option<oneshot::Receiver<()>>>,
-    /// Reports the leaked `commit()`'s error tag back to the test.
+    /// Reports the error tag of the leaked `set` back to the test.
     tag: SyncMutex<Option<oneshot::Sender<String>>>,
 }
 
@@ -351,14 +350,14 @@ impl EventHandler for PanicLeakHandler {
             };
             let set_outcome = handle.set(json!("leaked")).await.map_err(|e| tag(&e));
             // Leak the CURRENT-pin handle into a detached task that outlives
-            // the attempt; it commits only once the test releases `go`,
+            // the attempt; it writes only once the test releases `go`,
             // which it does strictly after the catch has closed the gate.
             spawn(async move {
                 if go.await.is_err() {
                     return;
                 }
-                let outcome = match handle.commit().await {
-                    Ok(_) => "Ok".to_owned(),
+                let outcome = match handle.set(json!("late")).await {
+                    Ok(()) => "Ok".to_owned(),
                     Err(e) => tag(&e),
                 };
                 tag_tx.send(outcome).ok();
@@ -392,25 +391,17 @@ impl EventHandler for PanicLeakHandler {
 /// Abnormal-exit fencing through the PRODUCTION entry — the same
 /// current-pin leak as
 /// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
-/// driven through `process_event` (which wraps every dispatch in
-/// [`guarded_dispatch`]) instead of calling `guarded_dispatch` directly, so
-/// the zero-orchestration production wiring is what fences the leak. A
-/// handler leaks a live-attempt handle into a detached task and panics;
-/// after `shutdown()` joins the panicked partition task — which completes
-/// only once the catch has run `close_gate` → `resume_unwind` — the leaked
-/// `commit()` errors `SessionClosed`: current pin, closed gate, no epoch
-/// bump.
+/// driven through `process_event`, which runs every dispatch through
+/// [`EventStateScope::run`]. So the production wiring is what fences the
+/// leak. A handler leaks a live-attempt handle into a detached task and
+/// panics. `shutdown()` joins the panicked partition task, which completes
+/// only once the catch has ended the scope and resumed. The leaked `set`
+/// then errors `SessionClosed`: current pin, closed gate, no epoch bump.
 ///
-/// Falsify: in `process_event`'s message arm, replace
-/// `guarded_dispatch(&scope, …).await` with `….await` (keeping the trailing
-/// `cloned_context.invalidate();`). With no catch, only
-/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate only; the
-/// gate stays open), so the leaked
-/// `commit()` falls through to the termination check and errors
-/// `Terminated`, not `SessionClosed`. This is
-/// the half of the abnormal-exit fencing the direct-`guarded_dispatch` unit
-/// arms above cannot reach; the stale-pin-through-`RetryHandler` half lives
-/// in `retry::tests`.
+/// Falsify: remove the catch from `run`. Only the `Drop` of
+/// [`EventStateScope`] then runs during the unwind. It terminates, but the
+/// gate stays open, so the leaked `set` errors `Terminated`. The
+/// stale-pin-through-`RetryHandler` half lives in `retry::tests`.
 #[tokio::test]
 async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
     init_test_logging();
@@ -446,11 +437,11 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         bail!("in-attempt set must succeed, got {t}");
     }
 
-    // Joins the panicked partition task: `guarded_dispatch`'s catch (close
-    // gate, discard, terminate, resume) has fully run once shutdown returns.
+    // Joins the panicked partition task: the catch of the run (close gate,
+    // discard, terminate, resume) has fully run once shutdown returns.
     partition_manager.shutdown().await;
 
-    // Release the leaked handle's commit, now strictly after the catch.
+    // Release the leaked handle's set, now strictly after the catch.
     if go_tx.send(()).is_err() {
         bail!("leaked task dropped its release channel before committing");
     }
@@ -460,7 +451,7 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         .map_err(|_| eyre!("tag sender dropped"))?;
     ensure!(
         tag == "SessionClosed",
-        "leaked current-pin commit through the production catch must be SessionClosed, got {tag}"
+        "leaked current-pin set through the production catch must be SessionClosed, got {tag}"
     );
     Ok(())
 }
@@ -472,6 +463,6 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
 // expose. Its no-residue outcome is covered by
 // `handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared` (the
 // catch discards the handler's buffered write); the FIFO ordering itself —
-// `close_gate().await` strictly before the discard in `guarded_dispatch` —
+// `close_gate().await` strictly before the discard in `EventStateScope::end` —
 // is a code invariant backed by the gate-serialization pins in
 // `state::tests::gate_suite`.

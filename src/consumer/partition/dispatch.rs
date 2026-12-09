@@ -1,5 +1,4 @@
 use std::future::{Future, Ready, ready};
-use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use aho_corasick::{AhoCorasick, Anchored, Input};
 use async_stream::stream;
@@ -18,7 +17,7 @@ use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
-use crate::state::manager::{Admission, EventStateScope, PartitionStateManager};
+use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
@@ -37,12 +36,13 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
-    /// on its context under [`guarded_dispatch`], and then invalidates the
-    /// context.
+    /// on its context through
+    /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
+    /// and then invalidates the context.
     ///
-    /// [`guarded_dispatch`] ends the scope under the gate, while per-key
-    /// serialization still holds the key. So the next event for this key
-    /// reads no dirty state of this one.
+    /// The run ends the scope under the gate, while per-key serialization
+    /// still holds the key. So the next event for this key reads no dirty
+    /// state of this one.
     pub(super) async fn dispatch<F, Fut>(
         self,
         key: Key,
@@ -57,14 +57,18 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
         let scope = self.state_manager.session(key.clone(), event, watch);
-        let context = PartitionEventContext::new(
-            key,
-            self.shutdown_rx.clone(),
-            (cancel_tx, cancel_rx),
-            self.timer_manager.clone(),
-            scope.handle(),
-        );
-        let output = guarded_dispatch(&scope, dispatch(context.clone())).await;
+        let (context, output) = scope
+            .run(|session| {
+                let context = PartitionEventContext::new(
+                    key,
+                    self.shutdown_rx.clone(),
+                    (cancel_tx, cancel_rx),
+                    self.timer_manager.clone(),
+                    session,
+                );
+                dispatch(context.clone()).map(|output| (context, output))
+            })
+            .await;
         context.invalidate();
         output
     }
@@ -190,25 +194,6 @@ async fn process_timer<T, S, M, P>(
                 .instrument(dispatch_span)
         })
         .await;
-}
-
-/// Runs the dispatch of one unit under a panic-unwind guard. It is the one
-/// catch site above every [`EventHandler`] impl, retry included.
-///
-/// On every exit, normal or unwind, it ends the scope: it closes the gate,
-/// discards the dirty overlay, and terminates the session. On an unwind it
-/// then resumes, so a panic still stops the partition task.
-///
-/// It writes no epoch. Termination fences the reads of a leaked handle, and
-/// the closed gate fences its mutations, `commit()` included.
-pub(super) async fn guarded_dispatch<S, F>(scope: &EventStateScope<S>, dispatch: F) -> F::Output
-where
-    S: EventSession,
-    F: Future,
-{
-    let output = AssertUnwindSafe(dispatch).catch_unwind().await;
-    scope.end().await;
-    output.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// Builds a message processing stream with filtering over `records`, which

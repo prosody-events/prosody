@@ -49,8 +49,6 @@ mod strategy;
 mod util;
 
 #[cfg(test)]
-use dispatch::guarded_dispatch;
-#[cfg(test)]
 pub(crate) use run::tests::run_messages;
 use runtime::handle_messages;
 

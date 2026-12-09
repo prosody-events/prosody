@@ -29,9 +29,10 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 
 /// The lane's answer in one seat. Only a flight moves an answer forward.
 /// Other writers can only give the object back, through [`Self::returned`]
-/// or [`Self::stop`]. So no other writer can tell a member that its group
-/// prepared, commits, or flushed, and no writer gives a committed object
-/// back as a failure.
+/// or [`Self::stop`], or reset the answer of a new seat with
+/// [`Self::WAITING`]. So no other writer can tell a member that its group
+/// prepared, commits, or flushed. A stop gives a committed object back as
+/// `Unlanded`, never as `Failed`.
 pub(super) struct Reply(Answer);
 
 /// A flight whose group ran no step.

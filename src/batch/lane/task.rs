@@ -27,13 +27,13 @@ use tracing::{Level, error};
 enum Next<'a, B: Batch> {
     /// Waits for a join, a leave, or the deadline.
     Wait(Option<Instant>),
-    /// Merges the object of the member that boarded last into the group of a
+    /// Merges the object of the first queued member into the group of a
     /// `Many` gathering. The group stays in the gathering, because a move out
     /// needs an else branch that cannot run, and a borrow of the group in the
     /// variant fails the borrow checker.
     Merge(Merging<'a, B>),
-    /// Makes the group object for the two boarded members. The clock fires
-    /// at the deadline.
+    /// Makes the group object for the first two queued members. The clock
+    /// fires at the deadline.
     Make(Instant),
     /// Flies the group. The manifest ends the flight. The clock fires at the
     /// deadline.
@@ -46,10 +46,11 @@ enum Next<'a, B: Batch> {
 /// members are the boarded seats of the lane.
 ///
 /// Only `Many` holds a group object, so only a gathering of two or more
-/// members flies. The lane boards two members for the factory, and [`form`]
-/// merges them. Each later merge boards one. No merge takes a group past the
-/// limit: a member that does not fit closes the gathering, and starts the
-/// next one. `Option<B>` is shorter, but these names carry that rule.
+/// members flies. Only a merge boards a member, so the group holds the work
+/// of each boarded member. [`form`] merges the first two, and each later
+/// merge boards one. No merge takes a group past the limit: a member that
+/// does not fit closes the gathering, and starts the next one. `Option<B>`
+/// is shorter, but these names carry that rule.
 enum Gathering<B> {
     Empty,
     Many { group: B },
@@ -66,9 +67,11 @@ struct Closing<'a, B: Batch>(&'a Lane<B>);
 /// left. Only the step that fills the flight list makes it.
 struct Manifest<'a, B: Batch>(&'a Lane<B>);
 
-/// The object of the member at `index`, out of its seat while the lane task
-/// merges it outside the seat mutex. The member waits until the object is
-/// back. The drop puts the object back, also when the merge panics.
+/// The object of the first queued member, seat `index`, out of its seat
+/// while the lane task merges it outside the seat mutex. The member stays
+/// in the queue, so the lane holds its seat, and it waits until the object
+/// is back. The drop puts the object back, also when the merge panics. Only
+/// a merge that finished boards the member.
 struct Merging<'a, B: Batch> {
     lane: &'a Lane<B>,
     index: usize,
@@ -130,8 +133,6 @@ impl<B: Merge> Lane<B> {
             let next = (seats.queue.front().copied(), seats.queue.get(1).copied());
             match (&*gathering, next) {
                 (Gathering::Many { .. }, (Some((index, size)), _)) if limit.takes(sum, size) => {
-                    seats.queue.pop_front();
-                    seats.boarded.push((index, size));
                     let object = seats.seats[index].object.take();
                     return Next::Merge(Merging {
                         lane: self,
@@ -140,7 +141,6 @@ impl<B: Merge> Lane<B> {
                     });
                 }
                 (Gathering::Empty, (Some((_, a)), Some((_, b)))) if limit.takes(a.get(), b) => {
-                    seats.boarded.extend(seats.queue.drain(..2));
                     return Next::Make(deadline);
                 }
                 (Gathering::Empty, (Some(_), None)) | (_, (None, _)) => {}
@@ -204,10 +204,16 @@ impl<B: Merge> Lane<B> {
 }
 
 impl<B: Merge> Merging<'_, B> {
-    /// Merges the member's object into `group`, and puts it back.
+    /// Merges the member's object into `group`, boards the member, and puts
+    /// the object back. While no flight runs, only the lane task takes a
+    /// seat out of the queue, so the member is still first.
     fn merge_into(self, group: &mut B) {
         if let Some(object) = &self.object {
             group.merge(object);
+        }
+        let mut seats = self.lane.seats.lock();
+        if let Some(entry) = seats.queue.pop_front() {
+            seats.boarded.push(entry);
         }
     }
 }
@@ -329,15 +335,15 @@ where
     }
 }
 
-/// Merges the two boarded members into `group`. Gives `Many`, or `Empty`
-/// after it aborts the group when either member left or took its object
-/// back. The next step of the lane task then ends the boarding, and boards
-/// the members that stay again.
+/// Merges the first two queued members into `group`. Gives `Many`, or
+/// `Empty` after it aborts the group and ends the boarding when either
+/// member left or took its object back.
 async fn form<B: Merge>(lane: &Lane<B>, mut group: B) -> Gathering<B> {
-    for position in 0..2 {
-        let lent = lane.seats.lock().lend(position);
+    for _ in 0_u8..2 {
+        let lent = lane.seats.lock().lend();
         let Some((index, object)) = lent else {
             abort([group], Scope::Group);
+            lane.seats.lock().unboard();
             return Gathering::Empty;
         };
         Merging {

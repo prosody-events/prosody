@@ -39,8 +39,10 @@ use crate::timers::TimerManager;
 use crate::timers::duration::CompactDuration;
 use crate::timers::store::TriggerStore;
 use crate::{Key, Partition, SegmentId, Topic};
+use futures::FutureExt;
 use std::error::Error;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -51,13 +53,12 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 ///
 /// `PartitionStateManager::session` mints exactly one of these per event. It
 /// is the single owner of the event's state lifetime: non-`Clone` and
-/// `#[must_use]`, so a mint site cannot drop it on the floor. Its `Drop` runs
-/// on every exit path: success, error, abandon, task cancellation, or panic
-/// unwind. The drop always marks the session terminated (the sealed
-/// lifecycle's `terminate`). So a handle leaked into a task that outlives
-/// this scope finds `is_terminated() == true`, and its ops error. A dispatch
-/// that returned or panicked also calls `end`, which discards the event's
-/// buffered dirty cells.
+/// `#[must_use]`, so a mint site cannot drop it on the floor. Only `run`
+/// gives the session to a dispatch, and it ends the event on a return or an
+/// unwind: it discards the event's buffered dirty cells and terminates the
+/// session. The `Drop` terminates on every exit, also a dropped dispatch. So a
+/// handle leaked into a task that outlives this scope finds
+/// `is_terminated() == true`, and its ops error.
 ///
 /// The session stays a cloned `Arc` handle ([`EventSession`]), because the
 /// [`EventContext`](crate::consumer::event_context::EventContext), the
@@ -83,16 +84,38 @@ where
         Self(session)
     }
 
-    /// A cheap (`Arc`) clone of the session handle for the context and handlers
-    /// to share. The scope keeps owning the lifetime; this hands out a view.
-    pub fn handle(&self) -> S {
+    /// A cheap (`Arc`) clone of the session handle, for tests that drive a
+    /// session with no dispatch.
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> S {
         self.0.clone()
     }
 
-    /// Ends a dispatch that returned or panicked. Under the closed gate, it
-    /// discards the dirty cells of the event and terminates the session. The
-    /// gate waits for each admitted operation, so a detached operation ends
-    /// before the discard.
+    /// Runs the dispatch of one event on the session, and then ends the
+    /// event. It is the one catch site above every
+    /// [`EventHandler`](crate::consumer::EventHandler) impl, retry included.
+    ///
+    /// On a return or an unwind, it ends the scope, per [`Self::end`]. On an
+    /// unwind it then resumes, so a panic still stops the partition task.
+    ///
+    /// It writes no epoch. Termination fences the reads of a leaked handle,
+    /// and the closed gate fences its mutations. A leaked `commit()` fails
+    /// `Terminated`, because a checkpoint stops when its event ends.
+    pub(crate) async fn run<F, Fut>(self, dispatch: F) -> Fut::Output
+    where
+        F: FnOnce(S) -> Fut,
+        Fut: Future,
+    {
+        let output = AssertUnwindSafe(dispatch(self.0.clone()))
+            .catch_unwind()
+            .await;
+        self.end().await;
+        output.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Ends the event. Under the closed gate, it discards the dirty cells of
+    /// the event and terminates the session. The gate waits for each
+    /// admitted operation, so a detached operation ends before the discard.
     pub(crate) async fn end(&self) {
         let permit = self.0.close_gate().await;
         self.0.discard_dirty(&permit);
@@ -128,10 +151,8 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// Mints the per-event session scope for `event` on `key`.
     ///
     /// Returns an [`EventStateScope`]: the single owned, non-`Clone` value
-    /// whose lifetime models the event's. Build the context from its
-    /// [`handle`](EventStateScope::handle) and keep the scope on the stack
-    /// through dispatch; its `Drop` terminates the session on every exit
-    /// path.
+    /// whose lifetime models the event's. Run the dispatch through its
+    /// `run`, which gives the session to the dispatch and ends the event.
     fn session(
         &self,
         key: Key,

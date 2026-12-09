@@ -219,7 +219,7 @@ fn message(n: u128) -> (EventRef, Uuid) {
 async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<()> {
     let fx = Fixture::with_collections(&["cart", "wishlist"])?;
     let (event, _dedup) = message(1);
-    // The scope stays alive so its `Drop` clear does not race the dirty probe.
+    // The scope stays alive so its `Drop` does not terminate the session.
     let scope = fx.session(event);
     let session = scope.handle();
 
