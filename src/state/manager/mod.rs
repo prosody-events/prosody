@@ -68,8 +68,7 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 /// # Residual
 ///
 /// A dropped dispatch runs only the `Drop`, which terminates the session.
-/// The partition then ends, and its dirty buffer ends with it. A detached
-/// checkpoint stops at its next await after the terminate.
+/// The partition then ends, and its dirty buffer ends with it.
 #[must_use]
 pub struct EventStateScope<S>(S)
 where
@@ -97,10 +96,6 @@ where
     ///
     /// On a return or an unwind, it ends the scope, per [`Self::end`]. On an
     /// unwind it then resumes, so a panic still stops the partition task.
-    ///
-    /// It writes no epoch. Termination fences the reads of a leaked handle,
-    /// and the closed gate fences its mutations. A leaked `commit()` fails
-    /// `Terminated`, because a checkpoint stops when its event ends.
     pub(crate) async fn run<F, Fut>(self, dispatch: F) -> Fut::Output
     where
         F: FnOnce(S) -> Fut,
@@ -128,9 +123,6 @@ where
     S: EventSession,
 {
     fn drop(&mut self) {
-        // A dropped dispatch future runs no other teardown, so this is the
-        // only fence for a leaked handle. The partition ends after a dropped
-        // dispatch, and its dirty buffer ends with it.
         self.0.terminate();
     }
 }

@@ -169,10 +169,8 @@ where
         let later = self.later.ids().map(MessageMarker::new);
         let markers = lifecycle.message_marker().into_iter().chain(later);
         let count = NonZeroUsize::MIN.saturating_add(self.later.len());
-        async move {
-            let landed = record_all(lifecycle, markers, count, &persisted, alert, shutdown);
-            landed.await.map(|_| Recorded(()))
-        }
+        let landed = record_all(lifecycle, markers, count, persisted, alert, shutdown);
+        landed.map(|landed| landed.map(|_| Recorded(())))
     }
 
     /// A run of one call does not split. Its source commits with no record,
@@ -206,7 +204,7 @@ pub(super) async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
     count: NonZeroUsize,
-    persisted: &Persisted,
+    persisted: Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<Landed> {

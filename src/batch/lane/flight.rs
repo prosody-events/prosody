@@ -31,8 +31,7 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 /// Other writers can only give the object back, through [`Self::returned`]
 /// or [`Self::stop`], or reset the answer of a new seat with
 /// [`Self::WAITING`]. So no other writer can tell a member that its group
-/// prepared, commits, or flushed. A stop gives a committed object back as
-/// `Unlanded`, never as `Failed`.
+/// prepared, commits, or flushed.
 pub(super) struct Reply(Answer);
 
 /// A flight whose group ran no step.

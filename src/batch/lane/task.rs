@@ -46,11 +46,10 @@ enum Next<'a, B: Batch> {
 /// members are the boarded seats of the lane.
 ///
 /// Only `Many` holds a group object, so only a gathering of two or more
-/// members flies. Only a merge boards a member, so the group holds the work
-/// of each boarded member. [`form`] merges the first two, and each later
-/// merge boards one. No merge takes a group past the limit: a member that
-/// does not fit closes the gathering, and starts the next one. `Option<B>`
-/// is shorter, but these names carry that rule.
+/// members flies. [`form`] merges the first two, and each later merge boards
+/// one. No merge takes a group past the limit: a member that does not fit
+/// closes the gathering, and starts the next one. `Option<B>` is shorter,
+/// but these names carry that rule.
 enum Gathering<B> {
     Empty,
     Many { group: B },
@@ -129,9 +128,8 @@ impl<B: Merge> Lane<B> {
             let deadline = seats.seats[first].joined + self.longest_wait();
 
             let sum = seats.boarded.iter().map(|(_, size)| size.get()).sum();
-            let mut full = limit.reached(sum);
             let next = (seats.queue.front().copied(), seats.queue.get(1).copied());
-            match (&*gathering, next) {
+            let full = match (&*gathering, next) {
                 (Gathering::Many { .. }, (Some((index, size)), _)) if limit.takes(sum, size) => {
                     let object = seats.seats[index].object.take();
                     return Next::Merge(Merging {
@@ -143,11 +141,11 @@ impl<B: Merge> Lane<B> {
                 (Gathering::Empty, (Some((_, a)), Some((_, b)))) if limit.takes(a.get(), b) => {
                     return Next::Make(deadline);
                 }
-                (Gathering::Empty, (Some(_), None)) | (_, (None, _)) => {}
+                (Gathering::Empty, (Some(_), None)) | (_, (None, _)) => limit.reached(sum),
                 // The next member does not fit. It closes the gathering, and
                 // starts the next one.
-                _ => full = true,
-            }
+                _ => true,
+            };
 
             let due = full || self.subscription.unplaced() == 0 || Instant::now() >= lingered;
             if !due {
@@ -233,10 +231,7 @@ impl<B: Batch> Drop for Manifest<'_, B> {
         let lane = self.0;
         let mut seats = lane.seats.lock();
         while let Some(index) = seats.flight.pop() {
-            if seats.seats[index].answer.stop() {
-                lane.wakes[index].notify_one();
-            }
-            seats.release(index, &lane.subscription);
+            seats.give_back(index, &lane.wakes, Reply::stop, &lane.subscription);
         }
     }
 }

@@ -387,7 +387,7 @@ where
     /// The steps run on their own task, which takes the session gate. So the
     /// caller must not hold a permit. The attempt's batch work flushes first,
     /// so a commit never makes keyed state durable ahead of the work that the
-    /// handler batched. The flush gives the proof that the stage takes.
+    /// handler batched.
     ///
     /// # Errors
     ///

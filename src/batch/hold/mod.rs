@@ -104,8 +104,7 @@ pub(super) struct Ticket(u32);
 /// has a row.
 pub(super) struct Armed {
     pub(super) row: Option<Row>,
-    /// The epoch of the run's latest call. `close` copies it into
-    /// `Hold::Closed`, which `phase_start` reads.
+    /// The epoch of the run's latest call.
     epoch: AttemptEpoch,
     pub(super) used: u8,
     /// The error of the first serve that failed. It never changes.
@@ -320,7 +319,6 @@ impl<'a> Holds<'a> {
     ///
     /// The permit proves that the flush runs under an exclusive session-gate
     /// hold. Any permit serves, because write admission belongs to the write.
-    /// The flush returns the [`Emptied`] proof that a checkpoint takes.
     ///
     /// # Errors
     ///

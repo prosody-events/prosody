@@ -297,7 +297,6 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
     scope1.end().await;
-    drop(scope1);
 
     // Event 2 for the same key on a fresh, live cancel watch buffers W.
     let (_cancel_tx2, cancel_rx2) = watch::channel(false);

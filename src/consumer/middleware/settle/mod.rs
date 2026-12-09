@@ -169,10 +169,9 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
             return Ok(());
         };
         let alert = RetryAlert::default();
-        let landed = record_all(&steps, markers, count, &persisted, &alert, || {
-            context.is_shutdown()
-        });
-        let landed = landed.await.ok_or(StateAccessError::Terminated)?;
+        let shutdown = || context.is_shutdown();
+        let landed = record_all(&steps, markers, count, persisted, &alert, shutdown).await;
+        let landed = landed.ok_or(StateAccessError::Terminated)?;
         steps.holds().run_gate().recorded(returned, landed);
         Ok(())
     })

@@ -332,22 +332,15 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// Discards this event's dirty cells. The permit proves that the caller
     /// holds the session gate, so no gated operation reads the buffer while
     /// it changes. The dirty store lives as long as the partition, so each
-    /// event must clear its own cells. [`Self::reset`] calls it before the
-    /// epoch bump, and
-    /// [`EventStateScope::end`](crate::state::manager::EventStateScope::end)
-    /// calls it under the closed gate. A successful [`Self::seal`] drained
+    /// event must clear its own cells. A successful [`Self::seal`] drained
     /// the buffer already. Promote and restore never read the dirty buffer.
     /// The reload marker stays.
     fn discard_dirty(&self, permit: &OpPermit<'_>);
 
-    /// Marks this session terminated. It is sync and idempotent.
-    /// [`EventStateScope::end`](crate::state::manager::EventStateScope::end)
-    /// calls it under the closed gate for a returned or a panicked dispatch.
-    /// The `Drop` of the scope calls it on every exit, also when a future
-    /// drops mid-flight. After it, every op on any clone fails. A read and a
-    /// `commit()` fail `Terminated`. A mutation of a current pin past the
-    /// closed gate fails `SessionClosed`. It writes no epoch, so a leaked
-    /// stale clone stays fenced by its old pin.
+    /// Marks this session terminated. It is sync and idempotent. After it,
+    /// every op on any clone fails. A read and a `commit()` fail `Terminated`.
+    /// A mutation of a current pin past the closed gate fails `SessionClosed`.
+    /// It writes no epoch, so a leaked stale clone stays fenced by its old pin.
     fn terminate(&self);
 
     /// Completes once [`Self::terminate`] ran. A detached checkpoint stops

@@ -167,8 +167,7 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
 }
 
 /// The scope of a dropped event terminates the session while a detached
-/// checkpoint stages. The scope drop only terminates. The checkpoint stops
-/// at its next await: it fails
+/// checkpoint stages. The checkpoint stops at its next await: it fails
 /// `Terminated` and writes nothing more to the store, so it cannot write over
 /// the next owner of the key.
 #[test]
