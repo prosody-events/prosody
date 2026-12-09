@@ -126,7 +126,6 @@ pub(super) async fn flush_group<B: Merge>(merger: &Merger<B>, signal: Signal<'_>
 }
 
 /// Runs the steps of `group`, and gives each member the answer of each step.
-/// A group with a prepare flushes only after every member reported `ready`.
 /// Returns the name of the step that failed.
 async fn steps<B: Merge>(
     merger: &Merger<B>,
