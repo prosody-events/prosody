@@ -7,13 +7,13 @@ use crate::timers::error::TimerManagerError;
 use crate::timers::store::{SegmentVersion, StoredSegment, TriggerStore};
 use tracing::info;
 
-/// Retrieves or creates the store's segment, at `layout` or later.
+/// Retrieves or creates the store's segment, at `segment_version` or later.
 ///
 /// If a segment already exists in the store, it is returned with its slab
 /// watermark. Otherwise, a new segment is inserted using the store's segment
 /// identity, and it has no watermark.
 ///
-/// A stored version below `layout` is raised to `layout`, and a stored version
+/// A stored version below `segment_version` is raised to `segment_version`, and a stored version
 /// never decreases. So a partition whose keyed-state rows can carry a run list
 /// stays at V5, and a release that does not know V5 refuses it.
 pub(super) async fn get_or_create_segment<T>(
@@ -37,7 +37,7 @@ where
         store.segment().into()
     };
 
-    // Prosody inserts a new segment at V4 and then raises its layout.
+    // Prosody inserts a new segment at V4 and then raises its version.
     // `Segment::for_partition` must keep its signature and its V4 result,
     // because several callers use it.
     let (mut segment, watermark) = stored.into_parts();
@@ -50,8 +50,8 @@ where
             segment = %segment.id,
             from = ?segment.version,
             to = ?segment_version,
-            "Prosody raised the storage layout of the partition, because its consumer processes \
-             runs of messages. A release that does not know this layout cannot process the \
+            "Prosody raised the timer segment version of the partition, because its consumer processes \
+             runs of messages. A release that does not know this version cannot process the \
              partition."
         );
         segment.version = segment_version;

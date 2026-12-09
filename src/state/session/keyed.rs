@@ -101,7 +101,7 @@ where
                 reload_marker: SyncMutex::new(None),
                 ended: Latch::default(),
                 gate: SessionGate::new(),
-                hold: AttemptGate::default(),
+                attempt_gate: AttemptGate::default(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),
             }),
             // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.
@@ -368,7 +368,7 @@ where
     /// never opens a run, so it writes only the base.
     fn writes(&self) -> &Layer {
         let dirty = self.inner.overlay.dirty();
-        if self.inner.hold.run_view().writes_call_layer() {
+        if self.inner.attempt_gate.run_view().writes_call_layer() {
             dirty.call()
         } else {
             dirty.base()
@@ -409,7 +409,7 @@ where
             let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
             let emptied = inner
-                .hold
+                .attempt_gate
                 .attempt_view(session.pinned)
                 .flush(&permit)
                 .await?;
@@ -440,7 +440,7 @@ where
         // Rollback takes the session gate here, not in the engine. Each handle
         // path is one delegating call. The gate orders the drain with the
         // stage, promote, and drain of `commit()`. A closed session discards
-        // nothing, because the seal or the settle boundary closed it. The
+        // nothing, because the attempt stage or the settle boundary closed it. The
         // signature cannot return `SessionClosed`, so a closed session returns
         // `NoOp`.
         let permit = self.permit().await;

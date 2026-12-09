@@ -29,7 +29,7 @@ use std::mem::take;
 /// the state of every time.
 #[derive(Default)]
 pub(crate) struct HeldWork {
-    owed: Unflushed,
+    unflushed: Unflushed,
     attempt_timers: TimerChange,
 }
 
@@ -47,7 +47,7 @@ pub(crate) struct Unflushed {
 impl HeldWork {
     /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
-        self.owed.sends.push(record);
+        self.unflushed.sends.push(record);
     }
 
     /// Holds a timer call. `call` adds it to the change of the attempt and to
@@ -55,7 +55,7 @@ impl HeldWork {
     /// entries. Most attempts hold one timer, so both stay inline.
     pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
         call(&mut self.attempt_timers);
-        call(self.owed.timers.get_or_insert_default());
+        call(self.unflushed.timers.get_or_insert_default());
     }
 
     /// Applies every held timer call of the attempt to `times`, a read of
@@ -66,12 +66,12 @@ impl HeldWork {
 
     /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
-        self.owed.sends.is_empty() && self.owed.timers.is_none()
+        self.unflushed.sends.is_empty() && self.unflushed.timers.is_none()
     }
 
     /// Moves out the work since the last commit.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
-        take(&mut self.owed)
+        take(&mut self.unflushed)
     }
 }
 

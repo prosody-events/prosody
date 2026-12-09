@@ -1,9 +1,9 @@
 //! Session operations must match the value model.
 //!
 //! The property uses one shared dirty store across successive event scopes.
-//! It checks reads, collection drains, the seal, reset, and admission.
+//! It checks reads, collection drains, the attempt stage, reset, and admission.
 //! Checkpoints form an irreversible committed base. A successful
-//! seal drains the overlay and stores one frozen stage.
+//! attempt stage drains the overlay and stores one frozen stage.
 //!
 //! Focused tests cover collection isolation, terminated handles, stage retry,
 //! and the durable marker. Middleware tests exercise the settlement boundary.
@@ -25,7 +25,7 @@ use crate::state::store::CellRead;
 use crate::state::tests::cell_suite::{
     FailingCellStore, MemoryDeduplicationStore, Poison, PoisonHandle, value_cell,
 };
-pub(super) use crate::state::tests::support::seal_attempt as seal;
+pub(super) use crate::state::tests::support::stage_one_attempt as stage_one;
 use crate::state::tests::support::{
     admit_collection, assert_no_settlement_residue, probe, promote_fully,
 };

@@ -5,9 +5,9 @@ use super::erased::Erased;
 use super::subject::Typed;
 use super::{PLACES, isolation};
 use crate::batch::tests::probe::{PLAIN, Script, Step};
-use crate::batch::tests::vote;
+use crate::batch::tests::status;
 use crate::consumer::DemandType;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen};
 use std::num::NonZeroUsize;
@@ -62,7 +62,7 @@ pub(super) struct Attempt {
     pub(super) work: Duration,
     /// The time of the keyed-state stage.
     pub(super) stage: Duration,
-    pub(super) vote: StageVote,
+    pub(super) status: StageStatus,
     pub(super) route: Route,
     /// When the attempt's future drops, from its start.
     pub(super) drop: Option<Duration>,
@@ -87,10 +87,10 @@ impl Attempt {
         if self.fails || (0..2).any(|def| self.uses[def] && self.poison[def]) {
             return false;
         }
-        match self.vote {
-            StageVote::Ready => true,
-            StageVote::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].prepares),
-            StageVote::Abandoned => false,
+        match self.status {
+            StageStatus::Ready => true,
+            StageStatus::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].prepares),
+            StageStatus::Abandoned => false,
         }
     }
 
@@ -144,7 +144,7 @@ impl Attempt {
                 (false, _) => millis(g, 150),
             },
             stage: millis(g, 300),
-            vote: if clean { StageVote::Ready } else { vote(g) },
+            status: if clean { StageStatus::Ready } else { status(g) },
             route,
             drop: rare(g).then(|| millis(g, 1_200)),
         }
@@ -239,7 +239,7 @@ impl Key {
 }
 
 /// The script of one definition. A clean script has no limit, or a limit
-/// that any two members fit: a member holds at most [`CALLS`] records, and a
+/// that any two members fit. A member holds at most [`CALLS`] records, and a
 /// record weighs at most 3.
 fn script(g: &mut Gen, clean: bool) -> Script {
     let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 4 == 0;
@@ -295,7 +295,7 @@ fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
             calls: 1,
             work: Duration::from_millis(work),
             stage: Duration::from_millis(work.min(300)),
-            vote: StageVote::Ready,
+            status: StageStatus::Ready,
             route: Route::Normal,
             drop: None,
         }],

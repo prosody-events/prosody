@@ -44,7 +44,7 @@ pub(super) struct RunState {
     longest: Duration,
 }
 
-/// The run view of a attempt gate.
+/// The run view of an attempt gate.
 #[derive(Clone, Copy)]
 pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 
@@ -102,9 +102,9 @@ impl RunView<'_> {
             run.calls
         });
         let locked = match &mut state.status {
-            AttemptStatus::Open(armed) => {
-                armed.tickets = None;
-                armed.lock(tables)
+            AttemptStatus::Open(open) => {
+                open.tickets = None;
+                open.lock(tables)
             }
             AttemptStatus::NotStarted | AttemptStatus::Closed { .. } => Default::default(),
         };

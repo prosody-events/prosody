@@ -29,11 +29,11 @@ async fn test_get_or_create_segment_new() -> Result<()> {
     Ok(())
 }
 
-/// Each bootstrap raises the stored layout to its own, and never lowers it.
+/// Each bootstrap raises the stored version to its own, and never lowers it.
 /// The returned segment carries the stored version, and a repeat bootstrap
 /// keeps the identity and the slab watermark of the segment.
 #[test]
-fn prop_layout_never_decreases() {
+fn prop_version_never_decreases() {
     fn property(runs: Vec<bool>) -> Result<bool> {
         Builder::new_current_thread()
             .enable_all()
@@ -50,13 +50,13 @@ async fn bootstraps(runs: Vec<bool>) -> Result<()> {
     let mut highest = created.version;
     let mut watermark = None;
     for with_runs in runs {
-        let layout = if with_runs {
+        let version = if with_runs {
             SegmentVersion::V5
         } else {
             SegmentVersion::V4
         };
-        highest = highest.max(layout);
-        let (segment, read) = get_or_create_segment(&store, layout).await?.into_parts();
+        highest = highest.max(version);
+        let (segment, read) = get_or_create_segment(&store, version).await?.into_parts();
         eyre::ensure!(
             read == watermark,
             "watermark {read:?}, expected {watermark:?}"
@@ -72,7 +72,7 @@ async fn bootstraps(runs: Vec<bool>) -> Result<()> {
             .into_parts();
         eyre::ensure!(
             stored.version == highest,
-            "a {layout:?} bootstrap stored {:?}, expected {highest:?}",
+            "a {version:?} bootstrap stored {:?}, expected {highest:?}",
             stored.version
         );
         eyre::ensure!(segment.version == stored.version);

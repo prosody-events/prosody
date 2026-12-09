@@ -286,7 +286,7 @@ async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::session::StageResult;
     use crate::state::session::sealed::restore;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
-    use crate::state::tests::support::seal_attempt;
+    use crate::state::tests::support::stage_one_attempt;
     use crate::timers::test_support::setup_timer_manager;
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
@@ -343,7 +343,7 @@ async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
             )));
         }
         let alert = RetryAlert::default();
-        let stage = seal_attempt(&session).await?;
+        let stage = stage_one_attempt(&session).await?;
         if rejected {
             ensure!(matches!(stage, StageResult::Rejected(_)));
             ensure!(restore(Some(stage), &alert, || false).await.is_some());

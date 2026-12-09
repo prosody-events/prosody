@@ -21,7 +21,7 @@ use crate::state::access::StateAccessError;
 use crate::state::descriptor::{CellStateError, Registered};
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::future::join;
@@ -114,7 +114,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
 async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     let log = Log::default();
     let ((a, b, _), tables) = subscribe(SCRIPTS, &log)?;
-    let outer = context(StageVote::Ready);
+    let outer = context(StageStatus::Ready);
     let mut kept = None;
     let (slot, view) = (&mut kept, &outer);
     let result = guarded(attempt(&tables, outer.clone(), |context| async move {
@@ -214,7 +214,7 @@ async fn async_factory_opens_once() -> Result<()> {
     let (handle, tables, _mergers) = register(batch_async(open), BatchSettings::without_places(1))?;
     let result = guarded(attempt(
         &tables,
-        context(StageVote::Ready),
+        context(StageStatus::Ready),
         |context| async move {
             let first = context.batch_async(&handle).await.map(drop);
             let second = context.batch_async(&handle).await.map(drop);
@@ -290,13 +290,13 @@ async fn outside<S: Subject>() -> Result<()> {
     let (handles, other) = (&handles, &other);
     let unregistered = [Some(BatchAccessError::Unregistered); 2];
 
-    let bare = attempt(&(), context(StageVote::Ready), |holding| async move {
+    let bare = attempt(&(), context(StageStatus::Ready), |holding| async move {
         Ok::<_, ProbeError>(refused(&holding, handles))
     });
     let bare = output(bare.await)?;
     ensure!(bare == unregistered, "the bare accesses gave {bare:?}");
 
-    let inside = attempt(&tables, context(StageVote::Ready), |holding| async move {
+    let inside = attempt(&tables, context(StageStatus::Ready), |holding| async move {
         let inside = refused(&holding, other);
         Ok::<_, ProbeError>((holding, inside))
     });

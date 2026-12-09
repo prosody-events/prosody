@@ -83,7 +83,7 @@ pub struct Checkpoint<'a> {
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
-/// the attempt never sealed. Only this module creates this value. Settle
+/// the attempt never staged. Only this module creates this value. Settle
 /// records each other message of an ended attempt only with it. A checkpoint records
 /// with its [`Checkpoint`].
 pub struct Restored(());
@@ -96,7 +96,7 @@ pub struct Restored(());
 /// safe only because both exits end the partition task, and the next owner
 /// starts with an empty check set.
 ///
-/// The session holds at most one result at a time. Only the seal at the end
+/// The session holds at most one result at a time. Only the attempt stage at the end
 /// of an attempt fills the slot, and it checks first that the slot is empty.
 /// Settle, the attempt reset, and an abandon each take the result out.
 #[must_use]
@@ -114,10 +114,10 @@ pub enum StageResult<S: CellStore, K: AdmissionChecks> {
 }
 
 /// The status of keyed state at the end of an attempt. See
-/// [`StageResult::vote`].
+/// [`StageResult::status`].
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StageVote {
+pub enum StageStatus {
     /// The attempt staged its changes, or had none.
     Ready,
     /// The store rejected the stage.
@@ -153,11 +153,11 @@ pub struct Rejection<S: CellStore> {
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
     /// The status of this result at the end of an attempt.
-    pub(crate) fn vote(&self) -> StageVote {
+    pub(crate) fn status(&self) -> StageStatus {
         match self {
-            Self::Clean(_) | Self::Staged(_) => StageVote::Ready,
-            Self::Rejected(_) => StageVote::Rejected,
-            Self::Abandoned => StageVote::Abandoned,
+            Self::Clean(_) | Self::Staged(_) => StageStatus::Ready,
+            Self::Rejected(_) => StageStatus::Rejected,
+            Self::Abandoned => StageStatus::Abandoned,
         }
     }
 
@@ -229,11 +229,13 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
 }
 
 /// Restores the committed state of each collection that an attempt's stage
-/// touched. An attempt that never sealed left no stage result, so it has
+/// touched. An attempt that never staged left no stage result, so it has
 /// nothing to restore. Returns `None` when shutdown stopped the restore or the
-/// stage. Admission then resolves the residue. A [`Restored`] value does not
-/// show that no residue exists. A failed stage write can still arrive after
-/// the restore. Such a write carries a stage id that no `Committed` row certifies.
+/// stage. Admission then resolves the residue.
+///
+/// A [`Restored`] value does not show that no residue exists. A failed stage
+/// write can still arrive after the restore. Such a write carries a stage id
+/// that no `Committed` row certifies.
 #[must_use]
 pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
     stage: Option<StageResult<S, K>>,
@@ -269,7 +271,7 @@ pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
     }
 }
 
-/// Framework-only lifecycle of a dispatch session. It seals an attempt, takes a
+/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes a
 /// checkpoint, takes the stage result, records the message dedup id, and moves
 /// between attempts, calls, and teardown.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
@@ -301,7 +303,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn stage_attempt(
         &self,
         run: LaterIds,
-    ) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
+    ) -> impl Future<Output = StageStatus> + Send + use<'_, Self>;
 
     /// The attempt gate of the attempts' batch objects, seen from this clone's
     /// attempt epoch.
@@ -359,8 +361,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// the gate, restores this attempt's stage result, discards the dirty
     /// store, and bumps the epoch. A stale queued write therefore cannot
     /// arrive between the clear and the bump, and so it cannot survive into
-    /// the next attempt. The next seal creates a new stage id, so each attempt
-    /// stages under its own id. This and [`next_call`](Self::next_call) are the
+    /// the next attempt.
+    ///
+    /// The next attempt stage creates a new stage id, so each attempt stages
+    /// under its own id. This and [`next_call`](Self::next_call) are the
     /// only places that bump the epoch, and this is the only place that
     /// reopens the gate. A [`RepinProof`] value gates this method. So a bump
     /// with no matching reset cannot happen outside the places that create the
@@ -390,16 +394,16 @@ pub trait MarkerIdentity {
     /// current dispatch loaded from the defer queue. Only the message-defer
     /// reload calls it, after the load and before the inner dispatch.
     ///
-    /// The last call wins, and nothing clears the override. After an unclear
-    /// queue advance, a retry of the same defer timer can load the next
-    /// queued message, so the override must move to that id. A clear is not
+    /// The last call wins, and nothing clears the override. An unclear queue
+    /// advance can happen. Then a retry of the same defer timer can load the
+    /// next queued message, so the override must move to that id. A clear is not
     /// necessary. Each settle path that reads [`Self::message_marker`] ran the
     /// inner handler of the final attempt. That attempt's reload set the
     /// override.
     fn set_reload_marker(&self, marker: MessageMarker);
 
-    /// The dedup id of this event: the id of a message session, the reload
-    /// override of a timer session, or `None` for a pure timer, whose
+    /// The dedup id of this event. It is the id of a message session or the
+    /// reload override of a timer session. A pure timer has `None`, because its
     /// trigger commit is its dedup. A message session never reads the
     /// override.
     fn message_marker(&self) -> Option<MessageMarker>;

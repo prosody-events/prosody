@@ -7,7 +7,7 @@
 //! abort, so a reversed pairing diverges.
 
 use super::stage::{StageOp, apply_stage_ops, cell_in, replay_dirty, touched_cells};
-use super::{Fixture, message, promote_staged, seal};
+use super::{Fixture, message, promote_staged, stage_one};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
@@ -45,7 +45,7 @@ type CountingSession = KeyedStateSession<CountingBackend, ()>;
 /// A single-collection session over a fresh key (row isolation) whose lower
 /// store counts every read the stage issues. The fixture holds four things.
 /// The counting-store handle shares the op counters of the session. The dirty
-/// store gives the stage input before the seal drains it. The dedup store
+/// store gives the stage input before the attempt stage drains it. The dedup store
 /// records the message dedup id, so the committed projection of a promoted
 /// stage resolves. The collection id and name complete the fixture.
 struct CountingFixture {
@@ -123,7 +123,7 @@ impl CountingFixture {
     /// The `get_many` batches the RC stage will issue, derived the way
     /// `stage_collection` groups its input: survivors (dirty cells not subsumed
     /// by a section clear) per section, ceil-divided by `CELL_BATCH`. Zero when
-    /// nothing survives. Read from the live dirty store before the seal
+    /// nothing survives. Read from the live dirty store before the attempt stage
     /// drains it, so it is the stage's input, never its output.
     fn expected_batches(&self) -> usize {
         let id = CollectionId::new(
@@ -157,7 +157,7 @@ impl CountingFixture {
             }
             StageResult::Clean(_) => Ok(()),
             StageResult::Rejected(_) | StageResult::Abandoned => {
-                bail!("the seal failed on a healthy store")
+                bail!("the attempt stage failed on a healthy store")
             }
         }
     }
@@ -194,7 +194,7 @@ impl Arbitrary for StagePop {
     }
 }
 
-/// Drives one staging population through the real seal and checks the
+/// Drives one staging population through the real attempt stage and checks the
 /// query-count law plus the committed projection.
 async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     let fx = CountingFixture::new(pop.ru, "qc")?;
@@ -203,7 +203,7 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     // The expected batch count, derived from the stage's dirty input.
     let expected_batches = fx.expected_batches();
     fx.counting.reset();
-    let stage = seal(&fx.session).await?;
+    let stage = stage_one(&fx.session).await?;
 
     // Query-count law: never a visible point read; RC issues exactly the
     // per-section batch count, RU reads no bases at all.
@@ -265,7 +265,7 @@ async fn stage_query_count_section_size(n: usize, expected_batches: usize) -> Re
             .await;
     }
     fx.counting.reset();
-    let stage = seal(&fx.session).await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(fx.counting.batch_reads(), expected_batches);
     fx.settle(stage).await
@@ -308,7 +308,7 @@ async fn stage_query_count_splits_per_section() -> Result<()> {
             .await;
     }
     fx.counting.reset();
-    let stage = seal(&fx.session).await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(
         fx.counting.batch_reads(),
@@ -332,7 +332,7 @@ async fn stage_clears_only_issues_no_read() -> Result<()> {
         .seed(StateType::Application, &fx.name, &cell_in(0, 7), None)
         .await;
     fx.counting.reset();
-    let stage = seal(&fx.session).await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(
         fx.counting.batch_reads(),
         0,
@@ -362,7 +362,7 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"B"))
         .await;
-    let StageResult::Staged(staged) = seal(&session).await? else {
+    let StageResult::Staged(staged) = stage_one(&session).await? else {
         bail!("the seeding event must stage");
     };
     fx.dedup.insert(dedup).await?;
@@ -377,7 +377,7 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"Y"))
         .await;
-    let StageResult::Staged(staged) = seal(&session).await? else {
+    let StageResult::Staged(staged) = stage_one(&session).await? else {
         bail!("the overwriting event must stage");
     };
     drop(staged);

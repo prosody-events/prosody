@@ -46,11 +46,11 @@ where
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
-    let holds = session.attempt_view();
-    if !holds.is_open() {
-        holds.start_attempt(tables).await;
+    let view = session.attempt_view();
+    if !view.is_open() {
+        view.start_attempt(tables).await;
     }
-    let (result, failed) = serve(holds.gate(), tables, &context, outbox, pin!(call(holding))).await;
+    let (result, failed) = serve(view.gate(), tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
     if let Some(failure) = failed {
         return Err(AttemptError::Phase { output, failure });
@@ -58,7 +58,7 @@ where
 
     // The slots lock under the gate mutex. The size of each object is read
     // after the lock ends.
-    let gate = holds.run_view();
+    let gate = view.run_view();
     let ((held, guard_alive), calls) = gate.end_call(tables);
     if let Some(batch) = guard_alive {
         let failure = PhaseFailure::GuardAlive { batch };
@@ -90,8 +90,8 @@ where
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return Ok(Flushed::new(output, T::Objects::default()));
     };
-    let lease = AttemptCleanup::new(session.attempt_view().gate(), tables);
-    finish(lease, output, join, &context, outbox, floor, list).await
+    let cleanup = AttemptCleanup::new(session.attempt_view().gate(), tables);
+    finish(cleanup, output, join, &context, outbox, floor, list).await
 }
 
 /// Aborts each object of a run that splits before its end, and empties its

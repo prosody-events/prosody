@@ -311,7 +311,7 @@ struct PanicLeakHandler {
     /// `Draining` drop race) and the leaked handle was admitted while the
     /// attempt was live.
     reached: SyncMutex<Option<oneshot::Sender<Result<(), String>>>>,
-    /// Releases the leaked task's `set` — the test sends this only after
+    /// Releases the leaked task's `set`. The test sends this only after
     /// `shutdown()` has joined the panicked partition task.
     go: SyncMutex<Option<oneshot::Receiver<()>>>,
     /// Reports the error tag of the leaked `set` back to the test.
@@ -462,7 +462,7 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
 // the buffer write needs store instrumentation the memory backend does not
 // expose. Its no-residue outcome is covered by
 // `handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared` (the
-// catch discards the handler's buffered write); the FIFO ordering itself —
-// `close_gate().await` strictly before the discard in `EventStateScope::end` —
-// is a code invariant backed by the gate-serialization pins in
-// `state::tests::gate_suite`.
+// catch discards the handler's buffered write). The FIFO ordering itself is a
+// code invariant: `close_gate().await` runs strictly before the discard in
+// `EventStateScope::end`. The gate-serialization pins in
+// `state::tests::gate_suite` back it.

@@ -124,7 +124,7 @@ pub enum BatchAccessError {
 pub enum SendError<E> {
     /// Prosody refused the send.
     #[error(transparent)]
-    Hold(#[from] BatchAccessError),
+    Access(#[from] BatchAccessError),
 
     /// The payload did not serialize. It is `Permanent`.
     #[error("the payload of the send did not serialize: {0}")]
@@ -137,7 +137,7 @@ pub enum SendError<E> {
 pub enum BatchOpenError<E> {
     /// Prosody refused the access.
     #[error(transparent)]
-    Hold(#[from] BatchAccessError),
+    Access(#[from] BatchAccessError),
 
     /// The factory failed to open the object. It keeps the factory error's
     /// category.
@@ -274,7 +274,7 @@ impl ClassifyError for BatchAccessError {
 impl<E> ClassifyError for SendError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Hold(error) => error.classify_error(),
+            Self::Access(error) => error.classify_error(),
             Self::Serialization(_) => ErrorCategory::Permanent,
         }
     }
@@ -283,7 +283,7 @@ impl<E> ClassifyError for SendError<E> {
 impl<E: ClassifyError> ClassifyError for BatchOpenError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Hold(error) => error.classify_error(),
+            Self::Access(error) => error.classify_error(),
             Self::Open(error) => error.classify_error(),
         }
     }

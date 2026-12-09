@@ -226,10 +226,10 @@ pub(crate) fn resolve_for_reader<'a, P: Projection>(
     match cell {
         Cell::Provisional(cell) if evidence.accepts(key, cell.event()) => cell.data(),
         // Some provisional cells have no certified Staged row that lists them.
-        // Five cases leave such cells: legacy split stages, legacy residue
-        // that admission orphaned, a late stage write of an earlier attempt of
-        // the same event, concurrent version 4 chunks, and delayed retries.
-        // Each case projects `prev` until a later write replaces the cell or
+        // Five cases leave such cells. Two are legacy split stages and legacy
+        // residue that admission orphaned. One is a late stage write of an
+        // earlier attempt of the same event. Two are concurrent version 4
+        // chunks and delayed retries. Each case projects `prev` until a later write replaces the cell or
         // its TTL ends it.
         _ => cell.project_committed(),
     }

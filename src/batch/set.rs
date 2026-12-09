@@ -135,7 +135,7 @@ impl Setup {
         self.subscription.places()
     }
 
-    /// Checks that a definition with `linger` can form a merger: the linger is
+    /// Checks that a definition with `linger` can form a merger. The linger is
     /// at most the flush budget, and the subscription has at least two member
     /// places.
     fn check_merger<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {

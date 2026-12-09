@@ -2,27 +2,35 @@
 //!
 //! Each runner drives a generated multi-event trace through the **real**
 //! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
-//! The seal stages them in one batch with one timestamp. Then the event
+//! The attempt stage stages them in one batch with one timestamp. Then the event
 //! commits, aborts, or crashes. A commit promotes. An abort rolls back. A
 //! crash opens a fresh store over the same `MemoryCells`, and admission
-//! recovers it. After every event the
-//! collection's observable state must equal a plain `VecDeque`/`BTreeMap` model
-//! — and intermediate `pop`/`get` return values are asserted as they happen, so
-//! a mutation that corrupts the return but heals the final shape is still
-//! caught. This single property proves dense-window / exact-keyset invariants,
-//! key/positional ordering, containment, whole-collection `Clear` (in-event
-//! emptiness, survivor repopulation, abort exactness), and the
-//! keyset-and-entries-promote-together crash atomicity. The lifecycle
-//! properties run in **both** commit modes: `ReadCommitted` settles along the
-//! outcome, `ReadUncommitted` commits everything at the seal regardless of
-//! the outcome.
+//! recovers it.
 //!
-//! Both op alphabets include the checkpoint `Commit`. The runner snapshots the
-//! scratch model at each `commit()`. On an outcome that does not commit, the
-//! committed read-back must equal the last checkpoint snapshot. Ops that a
-//! `commit()` made durable, entries and bookkeeping cells together, survive an
-//! abort and a crash. Later ops still roll back. This is the at-least-once
-//! contract of `commit()`. So an abort after a commit and a clear restores the
+//! After every event the observable state of the collection must equal a plain
+//! `VecDeque` or `BTreeMap` model. The suite also asserts each intermediate
+//! `pop` and `get` value as it happens. So a mutation that corrupts the return
+//! but heals the final shape is still caught.
+//!
+//! This single property proves these invariants:
+//! - the dense window and the exact keyset;
+//! - key and positional ordering, and containment;
+//! - whole-collection `Clear`: in-event emptiness, survivor repopulation, and
+//!   abort exactness;
+//! - the crash atomicity of a keyset and its entries, which promote together.
+//!
+//! The lifecycle properties run in **both** commit modes. `ReadCommitted`
+//! settles along the outcome. `ReadUncommitted` commits everything at the
+//! attempt stage regardless of the outcome.
+//!
+//! Both op alphabets include `Commit`. The runner snapshots the scratch model
+//! at each `commit()`. On an outcome that does not commit, the committed
+//! read-back must equal the last snapshot. Ops that a `commit()` made durable
+//! survive an abort and a crash. This covers entries and bookkeeping cells
+//! together.
+//!
+//! Later ops still roll back. This is the at-least-once contract of
+//! `commit()`. So an abort after a commit and a clear restores the
 //! checkpoint state, not the state before the event.
 //!
 //! Memory-backed only: the `cell_suite` runners already prove memory ↔
@@ -53,7 +61,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
 use crate::state::tests::support::seed_commit_evidence;
-use crate::state::tests::support::{admit_collection, promote_fully, seal_attempt};
+use crate::state::tests::support::{admit_collection, promote_fully, stage_one_attempt};
 use crate::state::{
     CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
     StateName, StateType,
@@ -139,7 +147,7 @@ fn make_session(
 
 /// [`make_session`] over a dirty store that the caller owns, so a test can read
 /// the cells that the event buffered. The Map TTL keyset-refresh property uses
-/// this to inspect what the seal will stage.
+/// this to inspect what the attempt stage will stage.
 fn make_session_with_dirty(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -189,7 +197,7 @@ where
     Ok((Arc::new(registry), collection_ref))
 }
 
-/// Seals and promotes an event, then records its dedup id.
+/// Stages and promotes an event, then records its dedup id.
 /// The physical cells must contain no settlement residue afterward.
 pub(crate) async fn stage_and_promote<L>(
     session: &L,
@@ -201,7 +209,7 @@ pub(crate) async fn stage_and_promote<L>(
 where
     L: StateLifecycle,
 {
-    let stage = seal_attempt(session).await?;
+    let stage = stage_one_attempt(session).await?;
     dedup
         .insert(dedup_id)
         .await
@@ -213,7 +221,7 @@ where
         }
         StageResult::Clean(_) => Ok(()),
         StageResult::Rejected(_) | StageResult::Abandoned => {
-            bail!("the seal failed on a healthy store")
+            bail!("the attempt stage failed on a healthy store")
         }
     }
 }

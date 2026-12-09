@@ -2,7 +2,7 @@
 //!
 //! [`DirtyStore`] is the in-memory write buffer that the [`Overlay`] reads and
 //! writes. A handler `set` or `clear` stores the latest outcome per cell here.
-//! The seal reads the cells back when it stages provisional cells. Each cell
+//! The attempt stage reads the cells back when it stages provisional cells. Each cell
 //! holds only [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`]. One handler
 //! owns a key at a time, so every cell is last-writer-wins. There is no op
 //! algebra and no compaction.
@@ -11,9 +11,11 @@
 //!
 //! [`DirtyStore`] has a base [`Layer`] and a call layer over it. A single
 //! event writes only the base. In a run, the first call writes the base.
-//! Each later call writes the call layer. The call layer merges into the base
-//! before the next call. So a `rollback()` in a run discards only the current call's
-//! changes. Reads, stages, and checkpoints read the call layer over the base.
+//! Each later call writes the call layer.
+//!
+//! The call layer merges into the base before the next call. So a `rollback()`
+//! in a run discards only the changes of the current call. Reads, stages, and
+//! checkpoints read the call layer over the base.
 //!
 //! # One shared structure, per-key sub-ranges
 //!
@@ -22,9 +24,10 @@
 //! cells (one Kafka `key`) form a contiguous sub-range. One handler owns a key
 //! at a time, so one key's sub-range has one writer during its event.
 //! [`Layer::clear_event`] sweeps that sub-range with point removals. See
-//! [`remove_span`] for why it does not use `remove_range_sync`. The sweep needs
-//! no `Mutex` and no per-event map. Its only allocation is the snapshot of the
-//! keys to remove, which the cells of the event bound. The full
+//! [`remove_span`] for why it does not use `remove_range_sync`.
+//!
+//! The sweep needs no `Mutex` and no per-event map. Its only allocation is the
+//! snapshot of the keys to remove, which the cells of the event bound. The full
 //! `(state_type, name)` in the key keeps collections of one key apart in the
 //! shared tree.
 //!
@@ -37,9 +40,9 @@
 //! beside its cells. [`Layer::clear_event`] and [`Layer::remove_collection`]
 //! sweep both trees.
 //!
-//! The dirty store is volatile and discarded at each settle/attempt boundary —
-//! it is **never** a durability or recovery source. Crash recovery runs off the
-//! Cassandra provisional cells and collection evidence.
+//! The dirty store is volatile and discarded at each settle or attempt
+//! boundary. It is **never** a durability or recovery source. Crash recovery
+//! runs off the Cassandra provisional cells and collection evidence.
 //!
 //! [`Overlay`]: crate::state::overlay::Overlay
 
@@ -146,7 +149,7 @@ impl Layer {
     ///
     /// Discarding buffered `Cleared` cells is safe. Under the marker they read
     /// as absent. The gap erase of the durable clear removes every outcome that
-    /// came before the marker. For the same reason, the seal skips a `Cleared`
+    /// came before the marker. For the same reason, the attempt stage skips a `Cleared`
     /// cell in a cleared section. One writer per key makes this call safe for
     /// the same reason as [`Self::clear_event`].
     pub fn clear_section(&self, collection: &CollectionId, section: Section) {

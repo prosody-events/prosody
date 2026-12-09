@@ -3,7 +3,7 @@
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, checkpoint};
 use super::sealed::{
-    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, StageResult, StageVote,
+    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, StageResult, StageStatus,
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
@@ -18,8 +18,8 @@ use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend};
 use tracing::{error, warn};
 
-/// The stage step of the seal.
-const SEAL: Step<'static> = Step {
+/// The step that stages the keyed state of an attempt.
+const STAGE_ATTEMPT: Step<'static> = Step {
     action: "stage the changes of the event",
     key: None,
     collection: None,
@@ -53,7 +53,7 @@ where
             .await
     }
 
-    async fn stage_attempt(&self, run: LaterIds) -> StageVote {
+    async fn stage_attempt(&self, run: LaterIds) -> StageStatus {
         let permit = self.close_gate().await;
         let inner = &*self.inner;
         if let Some(earlier) = self.take_stage(&permit) {
@@ -81,18 +81,18 @@ where
             inner.event,
             &names,
             evidence,
-            SEAL,
+            STAGE_ATTEMPT,
             &RetryAlert::default(),
         )
         .await;
-        if result.vote() == StageVote::Ready {
+        if result.status() == StageStatus::Ready {
             self.discard_dirty(&permit);
         }
         store(self, result)
     }
 
     fn attempt_view(&self) -> AttemptView<'_> {
-        self.inner.hold.attempt_view(self.pinned)
+        self.inner.attempt_gate.attempt_view(self.pinned)
     }
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
@@ -162,7 +162,7 @@ where
         }
         self.bump_epoch();
         self.inner
-            .hold
+            .attempt_gate
             .attempt_view(self.current_epoch())
             .next_call(&permit);
     }
@@ -195,8 +195,8 @@ where
 fn store<B: StateBackend, L>(
     session: &KeyedStateSession<B, L>,
     result: StageResult<B::Cell, B::Checks>,
-) -> StageVote {
-    let vote = result.vote();
+) -> StageStatus {
+    let status = result.status();
     *session.inner.stage.lock() = Some(result);
-    vote
+    status
 }

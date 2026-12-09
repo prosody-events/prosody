@@ -120,7 +120,7 @@ impl Arbitrary for Script {
             _ => None,
         };
         let stop = (u8::arbitrary(g) % 4 == 0).then(|| 1 + usize::arbitrary(g) % steps.len());
-        // The attempt that starts shutdown uses no batch, so its seal alone
+        // The attempt that starts shutdown uses no batch, so its attempt stage alone
         // decides its outcome.
         if let Some(step) = stop.and_then(|stop| steps.get_mut(stop - 1)) {
             step.work = None;
@@ -162,7 +162,7 @@ impl Script {
     }
 
     /// The model: retry repeats each transient result. A permanent stage
-    /// fault rejects the stage of each sealed attempt that writes, until the
+    /// fault rejects the stage of each staged attempt that writes, until the
     /// fault disarms. An attempt that writes nothing stages nothing. The end
     /// of a successful handler call can fail the attempt, as [`Work::end`]
     /// returns.

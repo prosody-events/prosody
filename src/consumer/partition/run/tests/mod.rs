@@ -360,9 +360,9 @@ async fn drain<T, M>(
     }
 }
 
-/// `Singles` and a run limit below 2 keep the V4 layout. Runs raise it to V5.
+/// `Singles` and a run limit below 2 keep timer segment version V4. Runs raise it to V5.
 #[test]
-fn layout_follows_the_run_limit() {
+fn version_follows_the_run_limit() {
     assert_eq!(
         Strategy::<Stack>::segment_version(Singles),
         SegmentVersion::V4

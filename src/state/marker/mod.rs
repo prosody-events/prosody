@@ -234,7 +234,7 @@ impl SectionClear {
     }
 
     /// [`Self::frozen`]'s resolved-shape twin for the direct-apply paths
-    /// (the `ReadUncommitted` stage of a seal or a checkpoint): survivors are
+    /// (the `ReadUncommitted` stage of an attempt stage or a checkpoint): survivors are
     /// the section's present-data resolved cells. Shares the survivor
     /// definition with `frozen` — only the input shape differs.
     #[must_use]

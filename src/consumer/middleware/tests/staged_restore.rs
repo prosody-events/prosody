@@ -113,7 +113,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     registry.register(&cart(), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison the stage path so the seal produces a rejected stage.
+    // Poison the stage path so the attempt stage produces a rejected stage.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
         StateName::try_new("cart")?,
@@ -141,7 +141,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     // A nested retry advances the epoch. `reset` discards the empty dirty
     // overlay and advances the shared epoch, so this clone is stale. Buffer
     // the poisoned write through a current clone, which shares the dirty
-    // overlay. The seal then stages the write and hits the poison. The settle
+    // overlay. The attempt stage then stages the write and hits the poison. The settle
     // still receives the stale clone.
     session.reset(RepinProof::for_test()).await;
     let live = session.repin(RepinProof::for_test());

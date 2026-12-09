@@ -244,9 +244,11 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 
 ## Key runs
 
-While a handler processes a message, later messages with the same key wait in a queue. A run is a group of queued
+While a handler processes a message, later messages with the same key wait in a queue. A run is a set of queued
 messages with the same key that Prosody processes together. Prosody still calls the handler once for each message, in
-order. Prosody saves the keyed-state changes and the offsets of the whole run together. A batch object holds the work
+order. Prosody saves the keyed-state changes and the offsets of the whole run together.
+
+A batch object holds the work
 that a handler gives to another system, such as rows to insert. Its flush covers the whole run. When a call fails, or
 the work of the run fails to save, Prosody processes each message of the run again, one at a time.
 
@@ -263,14 +265,14 @@ ends after a call that brings a batch object to its size limit. A run also ends 
 past half of `PROSODY_TIMEOUT`.
 
 The value 1 turns runs off. To turn runs on, use 16. A larger value lowers the cost of saving and flushing for each
-message of a key with a backlog, but a failure makes Prosody process more messages a second time. When runs are on, a
+message of a key with a backlog. A failure then makes Prosody process more messages a second time. When runs are on, a
 `PROSODY_MAX_UNCOMMITTED` that you set must be at least twice this value, or the consumer does not start. An unset
 value meets this rule.
 
-Turn runs on in a rollout that changes only this setting. Do it after every consumer of the group runs a release that
-supports runs. Each consumer logs its release when it starts. A consumer with runs on writes timer segment layout V5 for
+Turn runs on in a rollout that changes only this setting. Do it after every consumer of the consumer group runs a release that
+supports runs. Each consumer logs its release when it starts. A consumer with runs on writes timer segment version V5 for
 each partition that it owns, and an older release cannot process such a partition. Setting the value back to 1 does
-not lower the layout.
+not lower the version.
 
 In pipeline mode, monopolization detection checks each run once, before its first call. When the key is over the
 threshold, Prosody splits the run and processes each message alone. Prosody then checks each message. Direct mode always

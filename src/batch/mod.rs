@@ -12,8 +12,8 @@
 //! A batch that implements [`Merge`] can share one flush with the attempts of
 //! other keys. Give its definition a [`linger`](Definition::linger): an
 //! attempt then waits up to the linger for other keys to join its merger.
-//! For two or more members, Prosody makes a group object from the factory,
-//! merges each member's object into it, and runs the same phases on it. A
+//! For two or more members, Prosody makes a group object from the factory.
+//! It merges each member's object into it and runs the same phases on it. A
 //! merger with one member calls no factory, and the object of that member
 //! flushes alone.
 //!

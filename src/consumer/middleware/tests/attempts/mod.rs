@@ -176,10 +176,11 @@ impl FallibleHandler for Scripted {
 /// The settled state matches the one-attempt model for every event kind.
 /// Retry, bypass, permanent and terminal results, attempts that write
 /// nothing, store faults, and shutdown all leave no stage result and no
-/// residue. A failed step of a batch phase fails the attempt with its
-/// category, and a rejected stage fails an attempt whose object prepares
-/// `Permanent`. Each object of a failed attempt aborts unless it flushed.
-/// A step that returns after the cancel signal fires fails `Transient`.
+/// residue.
+///
+/// A failed step of a batch phase fails the attempt with its category, and a
+/// rejected stage fails an attempt whose object prepares `Permanent`. Each
+/// object of a failed attempt aborts unless it flushed. A step that returns after the cancel signal fires fails `Transient`.
 /// Only the object of the settled success reaches `post_flush`. A hook of an
 /// attempt whose phases failed gets the handler's success in `after_abort`,
 /// and a batch access from a hook fails `Terminated`.

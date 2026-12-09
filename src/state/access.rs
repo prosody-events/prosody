@@ -73,7 +73,7 @@ pub enum StateAccessError {
         category: ErrorCategory,
     },
 
-    /// A checkpoint could not flush the attempt's batch work first. See
+    /// A commit could not flush the attempt's batch work first. See
     /// [`FlushError`].
     #[error(transparent)]
     Flush(#[from] FlushError),

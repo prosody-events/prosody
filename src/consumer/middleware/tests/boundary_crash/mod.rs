@@ -17,7 +17,7 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::MarkerIdentity;
 use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::support::{promote_fully, seal_attempt, seed_commit_evidence};
+use crate::state::tests::support::{promote_fully, seed_commit_evidence, stage_one_attempt};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
@@ -159,7 +159,7 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
     match cut {
         0 => {}
         1..=3 => {
-            let stage = seal_attempt(session).await?;
+            let stage = stage_one_attempt(session).await?;
             if cut == 2 {
                 seed_commit_evidence(cell, collection).await?;
             }

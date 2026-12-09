@@ -11,7 +11,7 @@ use crate::batch::{
 };
 use crate::consumer::event_context::DynEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, ensure};
 use parking_lot::Mutex as SyncMutex;
@@ -107,7 +107,7 @@ async fn erased_handles_keep_the_order_of_their_definitions() -> Result<()> {
         let (handles, tables, _mergers) = register(set?, BatchSettings::without_places(1))?;
         let handles = erased_handles(handles);
         ensure!(handles.len() == count, "{} handles", handles.len());
-        let opened = attempt(&tables, context(StageVote::Ready), |context| async move {
+        let opened = attempt(&tables, context(StageStatus::Ready), |context| async move {
             for handle in handles.iter().flat_map(|handle| [handle, handle]) {
                 drop(DynEventContext::batch_async(&context, handle).await?);
             }
@@ -149,7 +149,7 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
 
         for (level, logs) in [(Level::ERROR, 1), (Level::ERROR, 0), (Level::WARN, 1)] {
             let (events, _guard) = capture_events(level);
-            let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+            let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
                 let mut make = || Ok(boxed(Fake::new(make.make(), methods)));
                 DynEventContext::batch(&context, &handles[0], &mut make).map(drop)
             })
@@ -190,11 +190,11 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
         BatchSettings::without_places(1),
     )?;
     let (handles, make) = (&erased_handles(handles), &make);
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
         let mut misshaped = || Ok(boxed(Fake::new(make.make(), BatchMethods::ABORT)));
         let access = || DynEventContext::batch(&context, &handles[0], &mut misshaped).map(drop);
         let accessed = scope(|scope| scope.spawn(access).join());
-        accessed.unwrap_or(Err(BatchOpenError::Hold(BatchAccessError::Terminated)))
+        accessed.unwrap_or(Err(BatchOpenError::Access(BatchAccessError::Terminated)))
     })
     .await;
     ensure!(result.is_err(), "a misshaped object served its attempt");

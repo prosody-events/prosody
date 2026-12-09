@@ -18,11 +18,11 @@ pub(super) struct Backing<'a> {
 /// - Bind a fresh session.
 /// - Apply each op with `apply_op`. It also asserts the returns of `pop` and
 ///   `get` and reports checkpoints.
-/// - Seal.
+/// - Stage.
 /// - Resolve by the outcome of the event: promote, rollback, or crash and
 ///   admission.
 /// - Advance the model. A commit advances it to the full scratch model, and so
-///   does a `ReadUncommitted` collection, whose seal commits everything. Any
+///   does a `ReadUncommitted` collection, whose attempt stage commits everything. Any
 ///   other outcome advances it to the last checkpoint snapshot.
 /// - Assert the committed collection through a fresh read-back session. The
 ///   `assert` closure holds any check that belongs to one kind, such as the
@@ -72,7 +72,7 @@ where
             }
         }
 
-        let stage = seal_attempt(&session).await?;
+        let stage = stage_one_attempt(&session).await?;
         if ev.outcome.commits() {
             dedup
                 .insert(event_dedup(event))
@@ -83,9 +83,9 @@ where
             return Ok(false);
         }
         model = if commit_mode == CommitMode::ReadUncommitted || ev.outcome.commits() {
-            // ReadUncommitted commits everything at the seal — any outcome
-            // that reached it takes the full scratch (nothing provisional
-            // exists for admission to resolve).
+            // ReadUncommitted commits everything at the attempt stage. Any
+            // outcome that reached it takes the full scratch. Nothing
+            // provisional exists for admission to resolve.
             scratch
         } else {
             // Abort / crash-rollback revert only the post-commit
@@ -270,7 +270,7 @@ async fn resolve_event(
 ) -> Result<bool> {
     ensure!(
         !matches!(stage, StageResult::Rejected(_) | StageResult::Abandoned),
-        "the seal failed on a healthy store"
+        "the attempt stage failed on a healthy store"
     );
     match outcome {
         Outcome::Commit => {

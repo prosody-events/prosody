@@ -1,7 +1,8 @@
 //! Tests of batch objects at one key and one attempt. The submodules cover the
-//! phases, the lifecycle of each object, the attempt gate, the row pool, the
-//! held sends and timer calls, the producer outbox, the canceller of the
-//! phases, and the batch of a language client.
+//! phases, the lifecycle of each object, and the attempt gate. They also cover
+//! the row pool and the held sends and timer calls. The last submodules cover
+//! the producer outbox, the canceller of the phases, and the batch of a language
+//! client.
 
 mod erased;
 mod gate;
@@ -24,7 +25,7 @@ use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{LifecycleAccess, StageVote};
+use crate::state::session::{LifecycleAccess, StageStatus};
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::CapturedEvents;
 use color_eyre::eyre::{Report, bail, ensure};
@@ -169,20 +170,20 @@ where
     session.attempt_view().flush(&permit).await.map(drop)
 }
 
-/// A context whose stage returns `vote`.
-fn context(vote: StageVote) -> Context {
-    MockEventContext::new().with_session(UnavailableState::new().with_vote(vote))
+/// A context whose stage returns `status`.
+fn context(status: StageStatus) -> Context {
+    MockEventContext::new().with_session(UnavailableState::new().with_status(status))
 }
 
 /// A random stage result: `Ready` most of the time.
-fn vote(g: &mut Gen) -> StageVote {
+fn status(g: &mut Gen) -> StageStatus {
     *g.choose(&[
-        StageVote::Ready,
-        StageVote::Ready,
-        StageVote::Rejected,
-        StageVote::Abandoned,
+        StageStatus::Ready,
+        StageStatus::Ready,
+        StageStatus::Rejected,
+        StageStatus::Abandoned,
     ])
-    .unwrap_or(&StageVote::Ready)
+    .unwrap_or(&StageStatus::Ready)
 }
 
 /// Runs the detached aborts until each object that a factory made is dropped.

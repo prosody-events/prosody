@@ -11,7 +11,9 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::support::{MemoryDeduplicationStore, probe, promote_fully, seal_attempt};
+use crate::state::tests::support::{
+    MemoryDeduplicationStore, probe, promote_fully, stage_one_attempt,
+};
 use crate::state::{EventRef, MemoryBackend};
 use crate::state_reader::PartitionCount;
 use crate::state_reader::partition_for_key;
@@ -91,22 +93,22 @@ fn owner_session<C: CellStore>(
     })
 }
 
-/// Seals and promotes the event's staged cells.
+/// Stages and promotes the event's staged cells.
 /// An incomplete promote fails the seed on both memory and Cassandra.
 async fn promote<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
-    if let StageResult::Staged(staged) = seal_attempt(&session).await? {
+    if let StageResult::Staged(staged) = stage_one_attempt(&session).await? {
         promote_fully(staged).await?;
     }
     Ok(())
 }
 
-/// Seals without promoting: the staged provisional cells are durable,
+/// Stages without promoting: the staged provisional cells are durable,
 /// but the committed value stays at its prior contents. This is the
 /// commit-to-promote window; a cross-group reader must read `prev` from it.
 /// Dropping the stage result leaves the write in the "committed step not yet
 /// applied" state.
 async fn stage_only<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
-    let _staged = seal_attempt(&session).await?;
+    let _staged = stage_one_attempt(&session).await?;
     Ok(())
 }
 

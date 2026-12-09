@@ -35,7 +35,7 @@ use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Persisted, StateLifecycle, restore,
 };
-use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote, run_to_end};
+use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageStatus, run_to_end};
 
 mod sources;
 
@@ -176,14 +176,14 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     .await
 }
 
-/// Ends one successful attempt: stages its keyed state for the settle
-/// boundary and returns the vote of keyed state. `run` lists the dedup ids of
-/// a run's later messages, and a single event passes an empty list. Only the
-/// leaf calls it. An invalidated context has no state, so it votes `Ready`.
-pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> StageVote {
+/// Ends one successful attempt. It stages keyed state for the settle boundary
+/// and returns the stage status. `run` lists the dedup ids of a run's later
+/// messages, and a single event passes an empty list. Only the leaf calls it.
+/// An invalidated context has no state, so it returns `Ready`.
+pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> StageStatus {
     match settle_lifecycle(context) {
         Ok(lifecycle) => lifecycle.stage_attempt(run).await,
-        Err(_) => StageVote::Ready,
+        Err(_) => StageStatus::Ready,
     }
 }
 

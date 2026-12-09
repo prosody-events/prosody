@@ -13,7 +13,7 @@ use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
 use crate::state::session::{
-    AttemptEpoch, MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageVote,
+    AttemptEpoch, MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageStatus,
 };
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
@@ -37,17 +37,17 @@ pub struct UnavailableState<P> {
     /// The session gate. Clones share it.
     gate: Arc<SessionGate>,
     /// The attempt gate that a test leaf with batch tables arms.
-    hold: Arc<AttemptGate>,
+    attempt_gate: Arc<AttemptGate>,
     /// The attempt epoch of this stub's view of the attempt gate.
     pinned: AttemptEpoch,
     /// The live epoch, which a next call of a run moves. Clones share it.
     epoch: Arc<Mutex<AttemptEpoch>>,
-    /// The status that every seal returns.
-    vote: StageVote,
-    /// How long each seal takes.
+    /// The status that every attempt stage returns.
+    status: StageStatus,
+    /// How long each attempt stage takes.
     stage: Duration,
-    /// Whether a seal returned. Clones share it.
-    sealed: Arc<AtomicBool>,
+    /// Whether an attempt stage returned. Clones share it.
+    staged: Arc<AtomicBool>,
 }
 
 impl<P> UnavailableState<P>
@@ -60,12 +60,12 @@ where
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
-            hold: Arc::new(AttemptGate::default()),
+            attempt_gate: Arc::new(AttemptGate::default()),
             pinned: AttemptEpoch::INITIAL,
             epoch: Arc::new(Mutex::new(AttemptEpoch::INITIAL)),
-            vote: StageVote::Ready,
+            status: StageStatus::Ready,
             stage: Duration::ZERO,
-            sealed: Arc::new(AtomicBool::new(false)),
+            staged: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -80,13 +80,13 @@ where
         }
     }
 
-    /// The stub whose seals return `vote`.
+    /// The stub whose attempt stages return `status`.
     #[must_use]
-    pub fn with_vote(self, vote: StageVote) -> Self {
-        Self { vote, ..self }
+    pub fn with_status(self, status: StageStatus) -> Self {
+        Self { status, ..self }
     }
 
-    /// The stub whose seals take `stage` before they return.
+    /// The stub whose attempt stages take `stage` before they return.
     #[must_use]
     pub fn with_stage(self, stage: Duration) -> Self {
         Self { stage, ..self }
@@ -98,10 +98,10 @@ where
         &self.gate
     }
 
-    /// Whether a seal of this stub or a clone returned.
+    /// Whether an attempt stage of this stub or a clone returned.
     #[must_use]
-    pub fn sealed(&self) -> bool {
-        self.sealed.load(Ordering::Acquire)
+    pub fn staged(&self) -> bool {
+        self.staged.load(Ordering::Acquire)
     }
 }
 
@@ -302,16 +302,16 @@ where
         self.gate.close(|_waited_s| {}).await
     }
 
-    async fn stage_attempt(&self, _run: LaterIds) -> StageVote {
+    async fn stage_attempt(&self, _run: LaterIds) -> StageStatus {
         if !self.stage.is_zero() {
             sleep(self.stage).await;
         }
-        self.sealed.store(true, Ordering::Release);
-        self.vote
+        self.staged.store(true, Ordering::Release);
+        self.status
     }
 
     fn attempt_view(&self) -> batch::AttemptView<'_> {
-        self.hold.attempt_view(self.pinned)
+        self.attempt_gate.attempt_view(self.pinned)
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
@@ -354,7 +354,7 @@ where
             *epoch = epoch.next();
             *epoch
         };
-        self.hold.attempt_view(next).next_call(&permit);
+        self.attempt_gate.attempt_view(next).next_call(&permit);
     }
 
     fn repin(&self, _proof: RepinProof) -> Self {

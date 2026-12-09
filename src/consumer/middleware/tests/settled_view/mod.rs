@@ -353,7 +353,7 @@ async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
 }
 
 /// The rejected-stage arm. A Permanent stage rejection produces a rejected
-/// stage result. Settle restores it and commits, but the seal never drained
+/// stage result. Settle restores it and commits, but the attempt stage never drained
 /// the buffer. So the boundary must discard the buffer under the held permit
 /// before the hook. The hook then sees `pending == None`, and the
 /// checkpointed `floor` stays.
@@ -380,7 +380,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison PENDING's stage so the seal produces a rejected stage. FLOOR's
+    // Poison PENDING's stage so the attempt stage produces a rejected stage. FLOOR's
     // checkpoint stages under its own name, so the poison misses it.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),

@@ -1,7 +1,7 @@
-//! A failed stage keeps the dirty store intact, so the repeat of the seal
+//! A failed stage keeps the dirty store intact, so the repeat of the attempt stage
 //! stages the same changes.
 
-use super::{Fixture, message, promote_staged, seal};
+use super::{Fixture, message, promote_staged, stage_one};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::error::ErrorCategory;
 use crate::state::session::StageResult;
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use color_eyre::eyre::{Result, bail};
 
 /// A collection that fails mid-stage leaves the buffer intact. The drain runs
-/// only after every collection staged, never per collection. The seal repeats
+/// only after every collection staged, never per collection. The attempt stage repeats
 /// the transient failure and stages the same buffered ops again. It succeeds
 /// when the store recovers. A drain per collection, or a drain before the
 /// error, would leave the repeat with an empty buffer.
@@ -46,7 +46,7 @@ async fn failed_stage_repeats_with_the_buffer_whole() -> Result<()> {
         )
         .await;
 
-    let StageResult::Staged(staged) = seal(&session).await? else {
+    let StageResult::Staged(staged) = stage_one(&session).await? else {
         bail!("the repeated stage must stage from the intact buffer");
     };
     fx.dedup.insert(dedup_id).await?;

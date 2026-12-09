@@ -10,7 +10,7 @@ use crate::batch::{
     Tables, attempt, batch, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::{GlobalMetrics, labels};
 use color_eyre::eyre::{Result, bail, ensure};
@@ -303,8 +303,8 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     let settings = shared(2);
     let (handle, tables, mergers) = register(definition.linger(LINGER), settings)?;
     let handle = &handle;
-    let attempt = |vote, waits| {
-        let context = Context::new().with_session(UnavailableState::new().with_vote(vote));
+    let attempt = |status, waits| {
+        let context = Context::new().with_session(UnavailableState::new().with_status(status));
         attempt(
             &tables,
             &(),
@@ -319,11 +319,11 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     };
     let ready_member = async {
         let begun = Instant::now();
-        let ok = attempt(StageVote::Ready, false).await.is_ok();
+        let ok = attempt(StageStatus::Ready, false).await.is_ok();
         freed.notify_one();
         (ok, begun.elapsed())
     };
-    let rejected = attempt(StageVote::Rejected, true);
+    let rejected = attempt(StageStatus::Rejected, true);
     let ended = timeout(GUARD, Box::pin(join(rejected, ready_member))).await;
     mergers.close().await;
 

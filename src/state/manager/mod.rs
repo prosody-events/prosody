@@ -54,11 +54,13 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 /// `PartitionStateManager::session` creates exactly one of these per event. It
 /// is the single owner of the event's state lifetime: non-`Clone` and
 /// `#[must_use]`, so a caller cannot drop it without using it. Only `run`
-/// gives the session to a dispatch, and it ends the event on a return or an
-/// unwind: it discards the event's buffered dirty cells and terminates the
-/// session. The `Drop` terminates on every exit, also a dropped dispatch. So a
-/// handle that a task keeps after this scope ends finds
-/// `is_terminated() == true`, and its ops fail.
+/// gives the session to a dispatch. It ends the event on a return or an
+/// unwind. It discards the event's buffered dirty cells and terminates the
+/// session.
+///
+/// The `Drop` terminates on every exit, also a dropped dispatch. So a handle
+/// that a task keeps after this scope ends finds `is_terminated() == true`,
+/// and its ops fail.
 ///
 /// The session stays a cloned `Arc` handle ([`EventSession`]), because the
 /// [`EventContext`](crate::consumer::event_context::EventContext), the

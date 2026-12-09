@@ -15,7 +15,7 @@
 //!
 //! **Response Path:**
 //! 1. Receive result from inner layers
-//! 2. **Record handler completion** - Log success/failure at the time the
+//! 2. **Record handler completion**: log success or failure at the time the
 //!    handler call returned
 //! 3. Pass original result through unchanged
 //!

@@ -132,7 +132,7 @@ struct State {
     /// changes it. A serve moves its unflushed work out, and `close` empties
     /// it. It sits beside the status, not inside `OpenAttempt`, so that the
     /// status stays small and needs no box.
-    effects: HeldWork,
+    held: HeldWork,
 }
 
 #[derive(Default)]
@@ -165,13 +165,13 @@ impl AttemptGate {
     pub(super) fn close(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
         let closed = {
             let mut state = self.state.lock();
-            let owed = take(&mut state.effects).take_unflushed();
+            let unflushed = take(&mut state.held).take_unflushed();
             match take(&mut state.status) {
-                AttemptStatus::Open(armed) => {
-                    let (epoch, start) = (armed.epoch, Instant::now());
+                AttemptStatus::Open(open) => {
+                    let (epoch, start) = (open.epoch, Instant::now());
                     state.status = AttemptStatus::Closed { epoch, start };
                     let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
-                    Some((armed, owed, Sharing { messages }))
+                    Some((open, unflushed, Sharing { messages }))
                 }
                 hold => {
                     state.status = hold;
@@ -193,13 +193,13 @@ impl AttemptGate {
             {
                 let mut guard = self.state.lock();
                 let state = &mut *guard;
-                if let AttemptStatus::Open(armed) = &state.status
-                    && armed.failed.is_none()
-                    && let Some(tickets) = &armed.tickets
+                if let AttemptStatus::Open(open) = &state.status
+                    && open.failed.is_none()
+                    && let Some(tickets) = &open.tickets
                     && tickets.done < tickets.asked
                 {
                     let ticket = Ticket(tickets.asked);
-                    return (armed.lock(tables), state.effects.take_unflushed(), ticket);
+                    return (open.lock(tables), state.held.take_unflushed(), ticket);
                 }
             }
             asked.await;
@@ -210,9 +210,9 @@ impl AttemptGate {
     /// `failed`. Wakes the commits that wait. The leaf handler ends each serve
     /// before it closes the gate, so the attempt is still open.
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
-        if let AttemptStatus::Open(armed) = &mut self.state.lock().status {
-            armed.failed = armed.failed.or(failed);
-            if let Some(tickets) = &mut armed.tickets {
+        if let AttemptStatus::Open(open) = &mut self.state.lock().status {
+            open.failed = open.failed.or(failed);
+            if let Some(tickets) = &mut open.tickets {
                 tickets.done = tickets.done.max(ticket);
             }
         }
@@ -254,9 +254,9 @@ impl<'a> AttemptView<'a> {
     /// Moves the open attempt to this view's epoch, the epoch of the run's
     /// next call. The permit witnesses the held session gate.
     pub(crate) fn next_call(&self, _permit: &OpPermit<'_>) {
-        if let AttemptStatus::Open(armed) = &mut self.gate.state.lock().status {
-            armed.epoch = self.pinned;
-            armed.tickets = Some(Tickets::default());
+        if let AttemptStatus::Open(open) = &mut self.gate.state.lock().status {
+            open.epoch = self.pinned;
+            open.tickets = Some(Tickets::default());
         }
     }
 
@@ -265,8 +265,8 @@ impl<'a> AttemptView<'a> {
     ///
     /// # Errors
     ///
-    /// `Unregistered` for a gate that no attempt of `subscription` opened,
-    /// `Terminated` for a use outside the open attempt, and `Busy` when `lock`
+    /// `Unregistered` when no attempt of `subscription` opened the gate.
+    /// `Terminated` for a use outside the open attempt. `Busy` when `lock`
     /// fails because the slot is locked.
     pub(super) fn lock<R, E, L>(
         &self,
@@ -278,19 +278,19 @@ impl<'a> AttemptView<'a> {
         L: FnOnce(&Row) -> Result<R, E>,
     {
         let mut state = self.gate.state.lock();
-        let armed = match &mut state.status {
+        let open = match &mut state.status {
             AttemptStatus::NotStarted => return Err(BatchAccessError::Unregistered),
             AttemptStatus::Closed { .. } => return Err(BatchAccessError::Terminated),
-            AttemptStatus::Open(armed) => armed,
+            AttemptStatus::Open(open) => open,
         };
-        let Some(row) = armed.row.as_ref().filter(|row| row.is_of(subscription)) else {
+        let Some(row) = open.row.as_ref().filter(|row| row.is_of(subscription)) else {
             return Err(BatchAccessError::Unregistered);
         };
-        if !armed.is_current_call(self.pinned) {
+        if !open.is_current_call(self.pinned) {
             return Err(BatchAccessError::Terminated);
         }
         let held = lock(row).map_err(|_| BatchAccessError::Busy)?;
-        armed.used |= 1 << bit;
+        open.used |= 1 << bit;
         Ok(held)
     }
 
@@ -300,15 +300,15 @@ impl<'a> AttemptView<'a> {
     /// # Errors
     ///
     /// `Terminated` for a use outside the open attempt.
-    pub(super) fn effects<R, F>(&self, change: F) -> Result<R, BatchAccessError>
+    pub(super) fn held_work<R, F>(&self, change: F) -> Result<R, BatchAccessError>
     where
         F: FnOnce(&mut HeldWork) -> R,
     {
         let mut guard = self.gate.state.lock();
         let state = &mut *guard;
         match &state.status {
-            AttemptStatus::Open(armed) if armed.is_current_call(self.pinned) => {
-                Ok(change(&mut state.effects))
+            AttemptStatus::Open(open) if open.is_current_call(self.pinned) => {
+                Ok(change(&mut state.held))
             }
             AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Closed { .. } => {
                 Err(BatchAccessError::Terminated)
@@ -327,10 +327,10 @@ impl<'a> AttemptView<'a> {
     ///
     /// # Errors
     ///
-    /// `Terminated` for a commit outside the running call, or when the call
-    /// returns before the commit sees the serve of its ticket.
-    /// [`StateAccessError::Flush`] when that serve or an earlier one failed
-    /// or found a live guard.
+    /// `Terminated` for a commit outside the running call. It also fails this
+    /// way when the call returns before the commit sees the serve of its
+    /// ticket. [`StateAccessError::Flush`] when that serve or an earlier one
+    /// failed or found a live guard.
     pub(crate) async fn flush<'p>(
         &self,
         _permit: &'p OpPermit<'_>,
@@ -347,23 +347,20 @@ impl<'a> AttemptView<'a> {
                     returned: state.run.as_ref().and_then(RunState::returned),
                     permit: PhantomData,
                 };
-                let armed = match &mut state.status {
+                let open = match &mut state.status {
                     AttemptStatus::NotStarted => return Ok(emptied()),
-                    AttemptStatus::Open(armed) => armed,
+                    AttemptStatus::Open(open) => open,
                     AttemptStatus::Closed { .. } => return Err(StateAccessError::Terminated),
                 };
-                let Some(tickets) = armed
-                    .tickets
-                    .as_mut()
-                    .filter(|_| armed.epoch == self.pinned)
+                let Some(tickets) = open.tickets.as_mut().filter(|_| open.epoch == self.pinned)
                 else {
                     return Err(StateAccessError::Terminated);
                 };
-                if let Some(error) = armed.failed {
+                if let Some(error) = open.failed {
                     return Err(error.into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
-                    if armed.used != 0 || !state.effects.is_empty() {
+                    if open.used != 0 || !state.held.is_empty() {
                         tickets.asked += 1;
                     }
                     tickets.asked
@@ -421,9 +418,9 @@ pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return None;
     };
-    let holds = session.attempt_view();
-    match holds.gate.state.lock().status {
-        AttemptStatus::Closed { epoch, start } if epoch == holds.pinned => Some(start),
+    let view = session.attempt_view();
+    match view.gate.state.lock().status {
+        AttemptStatus::Closed { epoch, start } if epoch == view.pinned => Some(start),
         AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Closed { .. } => None,
     }
 }

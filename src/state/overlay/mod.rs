@@ -38,14 +38,14 @@ impl<L> Overlay<L> {
         Self { dirty, lower }
     }
 
-    /// The shared dirty store. The seal reads it.
+    /// The shared dirty store. The attempt stage reads it.
     #[must_use]
     pub fn dirty(&self) -> &Arc<DirtyStore> {
         &self.dirty
     }
 
     /// The lower committed store. The session reads the committed base from it
-    /// and stages through it at the seal. The stage result keeps a clone for
+    /// and stages through it at the attempt stage. The stage result keeps a clone for
     /// the promote or the restore.
     #[must_use]
     pub fn lower(&self) -> &L {

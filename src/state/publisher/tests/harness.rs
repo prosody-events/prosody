@@ -14,7 +14,7 @@ type Process = StateManagerProvider<
     (),
 >;
 
-/// The paused time after which the harness shuts a seal down.
+/// The paused time after which the harness shuts an attempt stage down.
 const STOP_AFTER: Duration = Duration::from_secs(3);
 
 /// The state manager of one partition assignment.
@@ -165,10 +165,10 @@ impl Harness {
     }
 
     /// Runs write number `n` through a new session of its assignment. Returns
-    /// whether the commit applied or the seal staged, and whether a cell is
-    /// durable afterwards. A failure returns its error category. The seal
+    /// whether the commit applied or the attempt stage staged, and whether a cell is
+    /// durable afterwards. A failure returns its error category. The attempt stage
     /// and the commit repeat a failure until shutdown, so the harness shuts
-    /// its session down after [`STOP_AFTER`] of paused time. A stopped seal
+    /// its session down after [`STOP_AFTER`] of paused time. A stopped attempt stage
     /// fails `Terminal`, and a stopped commit fails `Transient`.
     pub(super) async fn write(
         &self,

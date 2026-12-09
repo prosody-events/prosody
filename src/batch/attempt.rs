@@ -16,19 +16,19 @@ use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{LifecycleAccess, StageVote};
+use crate::state::session::{LifecycleAccess, StageStatus};
 use std::future::ready;
 use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
 use tokio::select;
 
-/// The cleanup of one attempt on its attempt gate and its row. On every exit
-/// of the attempt, including a dropped future or a panic, its drop closes the
-/// gate, empties each used slot, and returns the row.
+/// The cleanup of one attempt on its attempt gate and its row. Its drop closes
+/// the gate, empties each used slot, and returns the row. The drop runs on every
+/// exit, including a dropped future or a panic.
 pub(super) struct AttemptCleanup<'a, T: Tables> {
     gate: &'a AttemptGate,
     tables: &'a T,
-    armed: Option<OpenAttempt>,
+    open: Option<OpenAttempt>,
 }
 
 impl<'a, T: Tables> AttemptCleanup<'a, T> {
@@ -37,18 +37,18 @@ impl<'a, T: Tables> AttemptCleanup<'a, T> {
         Self {
             gate,
             tables,
-            armed: None,
+            open: None,
         }
     }
 
     /// Closes the attempt gate and locks the used slots for the phases. Takes
     /// the work that no serve moved out, and the [`Sharing`] of the phases.
     pub(super) fn close(&mut self) -> (T::Entries, Option<&'static str>, Unflushed, Sharing) {
-        let Some((armed, owed, share)) = self.gate.close() else {
+        let Some((open, unflushed, share)) = self.gate.close() else {
             return Default::default();
         };
-        let (held, guard_alive) = self.armed.insert(armed).lock(self.tables);
-        (held, guard_alive, owed, share)
+        let (held, guard_alive) = self.open.insert(open).lock(self.tables);
+        (held, guard_alive, unflushed, share)
     }
 }
 
@@ -59,9 +59,9 @@ impl<T: Tables> Drop for AttemptCleanup<'_, T> {
             used,
             ..
         }) = self
-            .armed
+            .open
             .take()
-            .or_else(|| self.gate.close().map(|(armed, ..)| armed))
+            .or_else(|| self.gate.close().map(|(open, ..)| open))
         {
             self.tables.clear(&row, used);
         }
@@ -82,9 +82,9 @@ pub(crate) fn may_share(demand: DemandType, requested: bool) -> bool {
 /// object, discards the held work, stages nothing, and returns the handler's
 /// error.
 ///
-/// A failed phase, a failed commit, or a live guard at a commit or at the end
-/// aborts each object whose flush did not return `Ok`. The attempt then
-/// returns the failure with the call's output. The phases run with the floor
+/// A failed phase or a failed commit aborts each object whose flush did not
+/// return `Ok`. A live guard at a commit or at the end does the same. The
+/// attempt then returns the failure with the call's output. The phases run with the floor
 /// that [`flush_all`] describes. `join` is whether its objects may join
 /// mergers.
 pub(crate) async fn attempt<T, O, C, Out, E, F, K>(
@@ -111,20 +111,20 @@ where
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
-    let holds = session.attempt_view();
-    holds.start_attempt(tables).await;
-    let mut lease = AttemptCleanup::new(holds.gate(), tables);
-    let (result, failed) = serve(holds.gate(), tables, &context, outbox, pin!(call(holding))).await;
+    let view = session.attempt_view();
+    view.start_attempt(tables).await;
+    let mut cleanup = AttemptCleanup::new(view.gate(), tables);
+    let (result, failed) = serve(view.gate(), tables, &context, outbox, pin!(call(holding))).await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
             let list = LaterIds::default();
-            return finish(lease, output, join, &context, outbox, floor, list).await;
+            return finish(cleanup, output, join, &context, outbox, floor, list).await;
         }
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
     };
-    let (held, ..) = lease.close();
+    let (held, ..) = cleanup.close();
     T::abort(held).await;
     Err(error)
 }
@@ -134,7 +134,7 @@ where
 /// attempt. A failed end aborts each object. The phases metric records the
 /// time from the close to the end of phase 2.
 pub(super) async fn finish<T, O, C, Out, E>(
-    mut lease: AttemptCleanup<'_, T>,
+    mut cleanup: AttemptCleanup<'_, T>,
     output: Out,
     join: bool,
     context: &C,
@@ -148,13 +148,13 @@ where
     C: EventContext,
 {
     let started = Instant::now();
-    let (mut held, guard_alive, owed, share) = lease.close();
+    let (mut held, guard_alive, unflushed, share) = cleanup.close();
     let failure = if let Some(batch) = guard_alive {
         Some(PhaseFailure::GuardAlive { batch })
     } else {
         let share = share.only_if(join);
         let stage = || end_attempt(context, list);
-        flush_all::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage).await
+        flush_all::<T, _, _, _, _>(&mut held, unflushed, share, context, outbox, floor, stage).await
     };
     phases_ended(started, failure.as_ref().map(ClassifyError::classify_error));
     match failure {
@@ -189,7 +189,7 @@ where
     F: Future,
 {
     loop {
-        let ((mut held, guard_alive), owed, ticket) = select! {
+        let ((mut held, guard_alive), unflushed, ticket) = select! {
             biased;
             output = &mut call => return (output, None),
             asked = gate.asked(tables) => asked,
@@ -207,10 +207,12 @@ where
                 // result is `Ready`.
                 // The objects stay in their slots, so the end of the attempt
                 // flushes them again.
-                let stage = || ready(StageVote::Ready);
+                let stage = || ready(StageStatus::Ready);
                 let (share, floor) = (Sharing::default(), Duration::ZERO);
-                flush_all::<T, _, _, _, _>(&mut held, owed, share, context, outbox, floor, stage)
-                    .await
+                flush_all::<T, _, _, _, _>(
+                    &mut held, unflushed, share, context, outbox, floor, stage,
+                )
+                .await
             };
             drop(held);
             gate.served(ticket, failure.as_ref().map(PhaseFailure::applied));
@@ -228,7 +230,7 @@ where
 }
 
 /// Runs both phases on the objects of `held` and on the unflushed work of
-/// `owed`, beside the stage that `stage` starts. The phases end by the rule of
+/// `unflushed`, beside the stage that `stage` starts. The phases end by the rule of
 /// [`Canceller::watch`]. Its floor is `floor`. When `share` lets the objects
 /// join a merger, the floor also includes the longest merger wait of `held`.
 /// The group of another key then never cancels the signal of a member. A serve
@@ -236,7 +238,7 @@ where
 /// timeout.
 async fn flush_all<T, C, O, S, F>(
     held: &mut T::Entries,
-    owed: Unflushed,
+    unflushed: Unflushed,
     share: Sharing,
     context: &C,
     outbox: &O,
@@ -248,16 +250,16 @@ where
     C: EventContext,
     O: Outbox<C::Payload>,
     S: FnOnce() -> F,
-    F: Future<Output = StageVote>,
+    F: Future<Output = StageStatus>,
 {
     let floor = if share.messages().is_some() {
         floor + T::group_wait(held)
     } else {
         floor
     };
-    let clock = Canceller::default();
-    let signal = clock.signal();
-    let flush = pin!(owed.flush(context, outbox, signal));
+    let canceller = Canceller::default();
+    let signal = canceller.signal();
+    let flush = pin!(unflushed.flush(context, outbox, signal));
     let phases = pin!(phases::<T, _, _, _>(held, share, signal, stage, flush));
-    clock.watch(context, floor, phases).await
+    canceller.watch(context, floor, phases).await
 }

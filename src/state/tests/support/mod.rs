@@ -18,7 +18,7 @@ use crate::state::memory::MemoryPublicationStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
 use crate::state::session::sealed::{Staged, StateLifecycle};
-use crate::state::session::{StageResult, StageVote};
+use crate::state::session::{StageResult, StageStatus};
 use crate::state::store::{
     CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
     provisional_point_loop,
@@ -117,24 +117,24 @@ pub(crate) async fn assert_no_settlement_residue(
     Ok(())
 }
 
-/// Seals the session and returns the stage result that the seal stored. The
-/// status of the seal must match the stored result.
-pub(crate) async fn seal_attempt<L: StateLifecycle>(
+/// Stages the session and returns the stage result that the attempt stage stored. The
+/// status of the attempt stage must match the stored result.
+pub(crate) async fn stage_one_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
-    let vote = session.stage_attempt(LaterIds::default()).await;
+    let status = session.stage_attempt(LaterIds::default()).await;
     let permit = session.close_gate().await;
     let stage = session
         .take_stage(&permit)
-        .ok_or_else(|| eyre!("the seal stored no stage result"))?;
+        .ok_or_else(|| eyre!("the attempt stage stored no stage result"))?;
     let expected = match stage {
-        StageResult::Clean(_) | StageResult::Staged(_) => StageVote::Ready,
-        StageResult::Rejected(_) => StageVote::Rejected,
-        StageResult::Abandoned => StageVote::Abandoned,
+        StageResult::Clean(_) | StageResult::Staged(_) => StageStatus::Ready,
+        StageResult::Rejected(_) => StageStatus::Rejected,
+        StageResult::Abandoned => StageStatus::Abandoned,
     };
     ensure!(
-        vote == expected,
-        "the seal returned status {vote:?}, but its result has status {expected:?}"
+        status == expected,
+        "the attempt stage returned status {status:?}, but its result has status {expected:?}"
     );
     Ok(stage)
 }

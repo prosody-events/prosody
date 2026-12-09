@@ -123,11 +123,11 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
 /// After `clear_section` sweeps one section, range reads over the other
 /// section must still see every buffered cell.
 ///
-/// A tree built with [`scc::TreeIndex::remove_range_sync`] (scc 3.8.4) could
-/// answer a `range` seek through the strict-separator bounds ([`Edge`]) with
+/// A tree built with [`scc::TreeIndex::remove_range_sync`] in scc 3.8.4 could
+/// answer a `range` seek through the strict-separator bounds of [`Edge`] with
 /// nothing, for the surviving section. Then `section_snapshot` and the stage
-/// reads missed all seven cells, although point `lookup`s found them. The seal
-/// staged nothing, so a write was lost. [`remove_span`] takes a snapshot and
+/// reads missed all seven cells, although point `lookup`s found them. The
+/// attempt stage staged nothing, so a write was lost. [`remove_span`] takes a snapshot and
 /// removes each key by point. This test replays the shrunk trace of
 /// `prop_memory_cached_overlay_view`.
 #[test]
@@ -193,7 +193,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     assert_eq!(
         staged,
         [0, 1, 2, 4, 5, 7, 9],
-        "the seal work-list lost the cells of the other section: {cells:?}"
+        "the attempt stage work-list lost the cells of the other section: {cells:?}"
     );
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! The value lifecycle property: session operations across successive
 //! events match an independent value model.
 
-use super::{Fixture, Session, TestStore, message, promote_staged, seal};
+use super::{Fixture, Session, TestStore, message, promote_staged, stage_one};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
@@ -48,13 +48,13 @@ enum ValueOp {
 
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
-    /// The success path: seal, record, and promote.
+    /// The success path: stage, record, and promote.
     Commit,
     Abort,
-    /// The attempt boundary (retry between attempts): the seal stages, and
+    /// The attempt boundary (retry between attempts): the attempt stage stages, and
     /// `reset` restores the stage and discards the buffer.
     Reset,
-    /// The handler-error path: the event ends with no seal and no discard.
+    /// The handler-error path: the event ends with no attempt stage and no discard.
     /// The buffered write must neither commit nor linger. Only the end of
     /// the scope clears it.
     Failed,
@@ -131,7 +131,7 @@ impl Arbitrary for Trace {
     }
 }
 
-/// The scratch as of the last checkpoint (`commit()`) this event — durable
+/// The scratch as of the last checkpoint (`commit()`) this event. It is durable
 /// regardless of the event's outcome.
 #[derive(Clone)]
 enum Floor {
@@ -235,7 +235,7 @@ async fn apply_value_op(
     Ok(read == model.scratch)
 }
 
-/// Clause of the central property. The seal stores `Clean` if and only if
+/// Clause of the central property. The attempt stage stores `Clean` if and only if
 /// nothing was buffered since the last drain of the event. A `Staged` result
 /// holds frozen records that equal the durable event marker of the stage. Both
 /// sides freeze through [`EventMarker::frozen`]. The crash-equivalence suite
@@ -247,8 +247,10 @@ async fn stage_matches_model(
     buffered: bool,
 ) -> Option<&'static str> {
     match stage {
-        StageResult::Clean(_) if buffered => Some("the seal stored Clean over a buffered op"),
-        StageResult::Staged(_) if !buffered => Some("the seal staged a drained buffer"),
+        StageResult::Clean(_) if buffered => {
+            Some("the attempt stage stored Clean over a buffered op")
+        }
+        StageResult::Staged(_) if !buffered => Some("the attempt stage staged a drained buffer"),
         StageResult::Clean(_) => None,
         StageResult::Staged(staged) => {
             let [collection] = staged.collections.as_slice() else {
@@ -271,22 +273,22 @@ async fn stage_matches_model(
             )
         }
         StageResult::Rejected(_) | StageResult::Abandoned => {
-            Some("the seal failed on a healthy store")
+            Some("the attempt stage failed on a healthy store")
         }
     }
 }
 
-/// Seals the event and checks that the seal stores `Clean` only when nothing
+/// Stages the event and checks that the attempt stage stores `Clean` only when nothing
 /// was buffered, and that the result matches the durable marker
 /// ([`stage_matches_model`]). The take empties the slot, so a second take finds
 /// nothing. Yields the stage result. A divergence is an error.
-async fn checked_seal(
+async fn checked_stage(
     fx: &Fixture,
     session: &Session,
     event: EventRef,
     buffered: bool,
 ) -> Result<StageResult<TestStore, ()>> {
-    let stage = seal(session).await?;
+    let stage = stage_one(session).await?;
     if let Some(reason) = stage_matches_model(fx, event, &stage, buffered).await {
         bail!("{reason}");
     }
@@ -304,7 +306,7 @@ async fn checked_seal(
 ///
 /// - The read of the session equals a plain `Option<Bytes>` model after every
 ///   operation.
-/// - The seal stores `Clean` only when nothing was buffered.
+/// - The attempt stage stores `Clean` only when nothing was buffered.
 /// - The frozen records of the result match the durable marker.
 /// - The slot is empty after the take.
 /// - The overlay and committed projections equal the model after every event.
@@ -313,8 +315,10 @@ async fn checked_seal(
 /// upholds the property.
 ///
 /// A mid-event `commit()` snapshots the scratch model as durable. On a commit,
-/// the full scratch model wins. On every other outcome, the durable state must
-/// equal the last checkpoint snapshot. Ops after the checkpoint roll back, and
+/// the full scratch model wins.
+///
+/// On every other outcome, the durable state must equal the last checkpoint
+/// snapshot. Ops after the checkpoint roll back, and
 /// ops that the checkpoint made durable survive. This is the at-least-once
 /// contract of `commit()`. A `Rollback` reverts the scratch model to the last
 /// checkpoint, or to the pre-event committed value. It must report `Applied`
@@ -343,7 +347,7 @@ async fn run(trace: Trace) -> Result<()> {
 
         match ev.outcome {
             Outcome::Commit => {
-                let stage = checked_seal(&fx, &session, event, ev_model.buffered).await?;
+                let stage = checked_stage(&fx, &session, event, ev_model.buffered).await?;
                 // The driver simulates the marker record of the settle
                 // boundary with a direct dedup write after the stage. The
                 // session exposes no marker write, because the real one is
@@ -357,7 +361,7 @@ async fn run(trace: Trace) -> Result<()> {
             }
             Outcome::Abort => {
                 if let StageResult::Staged(staged) =
-                    checked_seal(&fx, &session, event, ev_model.buffered).await?
+                    checked_stage(&fx, &session, event, ev_model.buffered).await?
                 {
                     drop(staged);
                     // Admission probes the raw cells. The reads at the end of
@@ -379,7 +383,7 @@ async fn run(trace: Trace) -> Result<()> {
                 assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
                 model = ev_model.floor.resolve(model);
             }
-            // Handler-error path: no seal, no `reset`. Only the end of
+            // Handler-error path: no attempt stage, no `reset`. Only the end of
             // the scope clears the buffered write. A `commit()` already
             // wrote its snapshot through, and it must survive.
             Outcome::Failed => {

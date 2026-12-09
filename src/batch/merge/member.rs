@@ -31,7 +31,7 @@ static WAIT: LazyLock<Histogram<f64>> = LazyLock::new(|| {
 pub(crate) struct Queued<B: Batch>(Token<B>);
 
 /// A member whose group prepared. It reports `ready` or leaves.
-pub(crate) struct Voter<B: Batch>(Token<B>);
+pub(crate) struct PreparedMember<B: Batch>(Token<B>);
 
 /// A member whose merger approved the group. It waits for the group flush.
 pub(crate) struct Approved<B: Batch>(Token<B>);
@@ -121,20 +121,23 @@ impl<B: Batch> Merger<B> {
 }
 
 impl<B: Batch> Queued<B> {
-    /// Waits for the group prepare of the merger. Returns a [`Voter`] when the
+    /// Waits for the group prepare of the merger. Returns a [`PreparedMember`] when the
     /// group prepared, and the object otherwise.
     ///
     /// The member takes its object back and runs it as its own when `signal`
     /// has fired, or when its linger ends while a group runs. Once a group
     /// holds the object, the member waits for the group.
-    pub(crate) async fn vote(self, signal: Signal<'_>) -> Result<Voter<B>, (B, Exit)> {
+    pub(crate) async fn wait_prepared(
+        self,
+        signal: Signal<'_>,
+    ) -> Result<PreparedMember<B>, (B, Exit)> {
         let Token { merger, member } = &self.0;
         let joined = merger.members.lock().records[*member].joined;
         let deadline = joined + merger.linger;
         let turn = loop {
             let mut woken = pin!(merger.wake_members[*member].notified());
             woken.as_mut().enable();
-            if let Some(turn) = self.poll_vote(signal.should_cancel(), deadline) {
+            if let Some(turn) = self.poll_prepared(signal.should_cancel(), deadline) {
                 break turn;
             }
             select! {
@@ -144,13 +147,13 @@ impl<B: Batch> Queued<B> {
             }
         };
         WAIT.record(joined.elapsed().as_secs_f64(), &[]);
-        turn.map(|()| Voter(self.0))
+        turn.map(|()| PreparedMember(self.0))
     }
 
     /// Returns `Ok` when the group prepared. Takes the object with the answer
     /// of the merger, or takes it back before a group holds it. `None` while
     /// the member must wait.
-    fn poll_vote(&self, cancelled: bool, deadline: Instant) -> Option<Result<(), (B, Exit)>> {
+    fn poll_prepared(&self, cancelled: bool, deadline: Instant) -> Option<Result<(), (B, Exit)>> {
         let Token { merger, member } = &self.0;
         let mut guard = merger.members.lock();
         let members = &mut *guard;
@@ -180,7 +183,7 @@ impl<B: Batch> Queued<B> {
     }
 }
 
-impl<B: Batch> Voter<B> {
+impl<B: Batch> PreparedMember<B> {
     /// Reports `ready` with the proof of [`PhaseOneOk`], and waits for the
     /// approval. Returns an [`Approved`] when the merger approves the group,
     /// and the object when the group failed before approval.

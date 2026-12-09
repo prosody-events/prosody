@@ -16,7 +16,7 @@ use crate::batch::{
 };
 use crate::consumer::event_context::{DynEventContext, ErasedCategory};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
 use futures::future::{BoxFuture, join, ready};
@@ -233,7 +233,7 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
         BatchSettings::without_places(1),
     )?;
     let (handles, released) = (&erased_handles(handles), &released);
-    let result = attempt(&tables, context(StageVote::Ready), |context| async move {
+    let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
         let open = || DynEventContext::batch_async(&context, &handles[0]);
         let waiter = async { open().await.map(drop) };
         let holder = async {
@@ -268,7 +268,7 @@ async fn a_wait_past_the_attempt_fails() -> Result<()> {
     let ((handles, _), tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
     let mut kept = None;
     let (handle, keep) = (&handles[2], &mut kept);
-    let ended = attempt(&tables, context(StageVote::Ready), |context| async move {
+    let ended = attempt(&tables, context(StageStatus::Ready), |context| async move {
         let guard = DynEventContext::batch_async(&context, handle).await?;
         let (context, handle) = (context.clone(), handle.clone());
         let mut waiting = Box::pin(async move {
@@ -291,7 +291,7 @@ async fn a_wait_past_the_attempt_fails() -> Result<()> {
     let late = waiting.await;
     let terminated = matches!(
         late,
-        Err(BatchOpenError::Hold(BatchAccessError::Terminated))
+        Err(BatchOpenError::Access(BatchAccessError::Terminated))
     );
     ensure!(terminated, "a late access gave {late:?}");
     drain(&log).await;

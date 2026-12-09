@@ -151,13 +151,15 @@ impl FallibleHandler for AttemptAwareHandler {
 
 /// Retry over a real session. Attempt 1 buffers `cart` and fails `Transient`.
 /// `next_attempt` calls `reset`, which discards the write and advances the
-/// epoch. Attempt 2 stages `wishlist` and succeeds. The leaf stages only the
+/// epoch.
+///
+/// Attempt 2 stages `wishlist` and succeeds. The leaf stages only the
 /// work of attempt 2. `settle` promotes it and records the marker of the final
 /// attempt once. The committed state shows `wishlist` and no `cart`.
 ///
 /// Removing the discard of the reset fails this test. The `cart` write of
-/// attempt 1 would stay in the dirty overlay, the seal would stage it beside
-/// `wishlist`, and the read-back would find `cart` committed.
+/// attempt 1 would stay in the dirty overlay. The attempt stage would stage it
+/// beside `wishlist`. The read-back would then find `cart` committed.
 #[tokio::test]
 async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Result<()> {
     let mut registry = CollectionDefRegistry::default();

@@ -47,7 +47,7 @@ impl<C: EventContext, O> HoldingContext<C, O> {
                 .is_ok_and(|session| {
                     session
                         .attempt_view()
-                        .effects(|effects| effects.hold_timer(change))
+                        .held_work(|held| held.hold_timer(change))
                         .is_ok()
                 })
     }
@@ -58,7 +58,7 @@ impl<C: EventContext, O> HoldingContext<C, O> {
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| BatchAccessError::Terminated)?
             .attempt_view()
-            .effects(|effects| effects.push(record))
+            .held_work(|held| held.push(record))
     }
 }
 
@@ -158,7 +158,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
             if let Some(Ok(session)) = session {
                 let _closed = session
                     .attempt_view()
-                    .effects(|effects| effects.read(&mut times));
+                    .held_work(|held| held.read(&mut times));
             }
             Ok(times)
         }

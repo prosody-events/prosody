@@ -136,9 +136,9 @@ impl<'a, B: Merge> PreparedGroup<'a, B> {
     /// Approves the group when every member reported `ready`. Fails the group
     /// when a member leaves before it reports `ready`, or when the signal
     /// cancels. Each member then prepares alone.
-    async fn vote(self) -> Option<ApprovedGroup<'a, B>> {
+    async fn approve(self) -> Option<ApprovedGroup<'a, B>> {
         let Group { merger, signal, .. } = self.0;
-        if merger.votes(signal).await {
+        if merger.all_ready(signal).await {
             merger.give(Answer::Approved);
             return Some(ApprovedGroup(self.0));
         }
@@ -179,7 +179,7 @@ impl<B> Merger<B> {
     /// Waits until each member of the group reports `ready`. Returns `true`
     /// when every member reported `ready`. Returns `false` when a member
     /// leaves first, or when the signal cancels.
-    async fn votes(&self, signal: Signal<'_>) -> bool {
+    async fn all_ready(&self, signal: Signal<'_>) -> bool {
         loop {
             let mut woken = pin!(self.wake_task.notified());
             woken.as_mut().enable();
@@ -214,7 +214,7 @@ pub(super) async fn flush_group<B: Merge>(merger: &Merger<B>, signal: Signal<'_>
         object: group,
     };
     if let Some(prepared) = formed.start().await
-        && let Some(approved) = prepared.vote().await
+        && let Some(approved) = prepared.approve().await
     {
         approved.flush().await;
     }

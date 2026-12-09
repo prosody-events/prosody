@@ -89,7 +89,7 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`BatchOpenError::Hold`] for the reasons of [`EventContext::batch`],
+    /// Returns [`BatchOpenError::Access`] for the reasons of [`EventContext::batch`],
     /// and [`BatchOpenError::Open`] when `make` fails or its object lacks a method
     /// that the definition needs.
     fn batch(

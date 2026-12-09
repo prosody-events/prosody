@@ -36,7 +36,7 @@
 //!
 //! Co-stamping keeps the window move and its entry mutation together. One
 //! invocation stages both into one journal. They buffer as one op. They stage
-//! under one event marker with one write timestamp and one TTL. The seal of
+//! under one event marker with one write timestamp and one TTL. The attempt stage of
 //! the session applies them at the end of the attempt. Recovery therefore
 //! restores both together, whatever the batching does.
 //!

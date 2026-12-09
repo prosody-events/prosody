@@ -52,7 +52,7 @@ pub struct TimerManagerConfig<T> {
     pub telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     pub source: Arc<str>,
-    /// The lowest segment layout. The bootstrap raises a lower stored one.
+    /// The lowest timer segment version. The bootstrap raises a lower stored one.
     pub segment_version: SegmentVersion,
 }
 

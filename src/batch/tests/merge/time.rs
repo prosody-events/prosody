@@ -43,9 +43,9 @@ struct Case {
 /// cancel, whichever comes first. A cancel counts only after the phase start
 /// plus the floor. Without a shutdown and a cancel, the signal never fires.
 ///
-/// The floor is the flush budget. When the attempt can join the mergers of its
-/// definitions, the floor adds the longest linger of the used definitions,
-/// plus the flush budget of the merger.
+/// The floor is the flush budget. Suppose the attempt can join the mergers of
+/// its definitions. Then the floor adds the longest linger of the used
+/// definitions, plus the flush budget of the merger.
 #[test]
 fn prop_phase_floor() {
     QuickCheck::new().quickcheck((|case| paused(floor(case))) as fn(Case) -> TestResult);

@@ -18,7 +18,7 @@ mod group;
 mod member;
 mod task;
 
-pub(crate) use member::{Approved, Exit, Voter};
+pub(crate) use member::{Approved, Exit, PreparedMember};
 
 use group::Reply;
 use member::Report;

@@ -34,14 +34,15 @@
 //! `Collection::rollback`: those two are `pub(crate)`, so the public handle
 //! docs cannot link to them.
 //!
-//! `commit()` is a checkpoint of one collection. It first flushes the held
-//! work of the attempt. Then it stages the collection's buffered changes and
-//! promotes them at once, under a new stage id, so they survive a restart
-//! after a failure. A `ReadCommitted` collection stages atomically, so a
-//! multi-cell kind commits data and bookkeeping together. A `ReadUncommitted`
-//! collection writes its resolved values directly. A handler that does large
-//! work can keep its progress this way. The handler must give the same result
-//! when it runs again.
+//! `commit()` makes the changes of one collection durable. It first flushes
+//! the held work of the attempt. Then it stages the collection's buffered
+//! changes and promotes them at once, under a new stage id, so they survive a
+//! restart after a failure. A `ReadCommitted` collection stages atomically, so
+//! a multi-cell kind commits data and bookkeeping together.
+//!
+//! A `ReadUncommitted` collection writes its resolved values directly. A
+//! handler that does large work can keep its progress this way. The handler
+//! must give the same result when it runs again.
 //!
 //! The guarantee is **at-least-once**. A committed write is durable and visible
 //! at once, and no rollback reaches it. In a run, the commit also commits the
@@ -103,7 +104,7 @@ pub(crate) mod sealed;
 /// layout macro emits this marker, so a collection kind cannot exist without a
 /// declared durable layout.
 pub(crate) mod sealed_spec {
-    /// The seal marker; see the module item's doc.
+    /// The attempt stage marker; see the module item's doc.
     pub trait SealedSpec {}
 }
 
@@ -367,11 +368,13 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     /// It is still infallible, because it touches only the in-memory dirty
     /// store. A terminated session and a closed session discard nothing and
     /// return [`StoreOutcome::NoOp`]. A session terminates when the partition
-    /// shuts down or the event is cancelled. The seal or the settle boundary
-    /// closes a session. Every other command gets the same containment from the
-    /// live guard and the closure check of the gate. The signature cannot
-    /// return an error, so it returns `NoOp`. This stops a stale clone from
-    /// draining the buffer of a later event for the same key.
+    /// shuts down or the event is cancelled. The attempt stage or the settle
+    /// boundary closes a session.
+    ///
+    /// Every other command gets the same containment from the live guard and
+    /// the closure check of the gate. The signature cannot return an error, so
+    /// it returns `NoOp`. This stops a stale clone from draining the buffer of
+    /// a later event for the same key.
     pub(crate) async fn rollback(&self) -> StoreOutcome {
         <S::Engine as sealed::WriteEngine<S>>::rollback(&self.session, self.state_type, &self.name)
             .await

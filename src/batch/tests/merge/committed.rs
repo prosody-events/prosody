@@ -5,7 +5,7 @@ use super::{Context, FAILED, GUARD, LINGER, shared};
 use crate::batch::tests::probe::ProbeError;
 use crate::batch::{Batch, BatchAccessError, Factory, Merge, Signal, attempt, batch, register};
 use crate::consumer::event_context::EventContext;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::{GlobalMetrics, labels};
 use color_eyre::eyre::{Result, bail, ensure};
@@ -91,8 +91,10 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     );
     let ((a, b), tables, mergers) = register(definitions, shared(3))?;
     let (a, b) = (&a, &b);
-    let attempt = |uses: [bool; 2], stage, vote| {
-        let session = UnavailableState::new().with_stage(stage).with_vote(vote);
+    let attempt = |uses: [bool; 2], stage, status| {
+        let session = UnavailableState::new()
+            .with_stage(stage)
+            .with_status(status);
         attempt(
             &tables,
             &(),
@@ -114,9 +116,9 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
     // the third. The third leaves merger `b` after the first reported
     // `ready`, so the first prepares its object of `b` alone, and that
     // prepare fails.
-    let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageVote::Ready));
-    let mut covered = Box::pin(attempt([true, false], Duration::ZERO, StageVote::Ready));
-    let rejected = attempt([false, true], LINGER * 3, StageVote::Rejected);
+    let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageStatus::Ready));
+    let mut covered = Box::pin(attempt([true, false], Duration::ZERO, StageStatus::Ready));
+    let rejected = attempt([false, true], LINGER * 3, StageStatus::Rejected);
     let early = timeout(LINGER * 5, &mut failed);
     let (early, ..) = join3(early, timeout(LINGER * 5, &mut covered), rejected).await;
     ensure!(
@@ -179,8 +181,8 @@ async fn a_stopped_approval_runs_its_member_alone() -> Result<()> {
     let mut first = Box::pin(attempt(false, Duration::ZERO));
     let mut second = Box::pin(attempt(false, Duration::ZERO));
     let mut member = Box::pin(attempt(true, LINGER * 2));
-    let voted = timeout(LINGER * 3 / 2, join3(&mut first, &mut second, &mut member)).await;
-    ensure!(voted.is_err(), "an attempt ended before the group prepare");
+    let waited = timeout(LINGER * 3 / 2, join3(&mut first, &mut second, &mut member)).await;
+    ensure!(waited.is_err(), "an attempt ended before the group prepare");
     advance(LINGER).await;
     ensure!(
         poll!(member.as_mut()).is_pending(),

@@ -5,7 +5,7 @@
 //! some of its cells. Attempt 2 stages with a new stage id. Readers, owner reads, and
 //! admission must then project each late cell to its committed base.
 
-use super::{Fixture, Session, message, promote_staged, seal};
+use super::{Fixture, Session, message, promote_staged, stage_one};
 use crate::consumer::middleware::RepinProof;
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::CellKey;
@@ -178,7 +178,7 @@ async fn run(trace: LateTrace) -> Result<()> {
         let scope = fx.session(message(1).0);
         let session = scope.handle();
         write(&session, &names, &trace.base).await;
-        if let StageResult::Staged(staged) = seal(&session).await? {
+        if let StageResult::Staged(staged) = stage_one(&session).await? {
             promote_staged(&fx, staged).await?;
         }
     }
@@ -229,7 +229,7 @@ async fn run(trace: LateTrace) -> Result<()> {
     let staged: Vec<_> = (0..ids.len())
         .filter(|&collection| trace.second.keys().any(|cell| cell.0 == collection))
         .collect();
-    match (seal(&next).await?, trace.cut) {
+    match (stage_one(&next).await?, trace.cut) {
         (StageResult::Clean(_), _) if staged.is_empty() => {}
         (StageResult::Staged(_), Cut::StagedOnly) => {}
         (StageResult::Staged(_), Cut::Evidence(index)) => {
@@ -249,18 +249,18 @@ async fn run(trace: LateTrace) -> Result<()> {
     Ok(())
 }
 
-/// A second seal without a reset is a defect. It abandons the first stage
+/// A second attempt stage without a reset is a defect. It abandons the first stage
 /// and stores `Abandoned`, so the first stage never commits and admission
 /// restores the base.
 #[tokio::test(start_paused = true)]
-async fn second_seal_abandons_the_event() -> Result<()> {
+async fn second_stage_abandons_the_event() -> Result<()> {
     let fx = Fixture::new()?;
     let names = [fx.value_name.clone()];
     let cell = (0, 0);
 
     let base = fx.session(message(1).0);
     write(&base.handle(), &names, &BTreeMap::from([(cell, 1)])).await;
-    let StageResult::Staged(staged) = seal(&base.handle()).await? else {
+    let StageResult::Staged(staged) = stage_one(&base.handle()).await? else {
         bail!("the base event must stage");
     };
     promote_staged(&fx, staged).await?;
@@ -270,8 +270,8 @@ async fn second_seal_abandons_the_event() -> Result<()> {
     write(&session, &names, &BTreeMap::from([(cell, 7)])).await;
     let _ = session.stage_attempt(LaterIds::default()).await;
     ensure!(
-        matches!(seal(&session).await?, StageResult::Abandoned),
-        "the second seal must store an abandoned stage result"
+        matches!(stage_one(&session).await?, StageResult::Abandoned),
+        "the second attempt stage must store an abandoned stage result"
     );
 
     fx.admit_value().await?;

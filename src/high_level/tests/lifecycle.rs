@@ -275,7 +275,7 @@ const GROUP: &str = "group-aaa";
 /// produced Kafka record. The in-process mock cluster cannot do that: it
 /// delivers no records and does not serve admin topic creation. Instead this
 /// test seeds the committed write directly into the retained bundle's shared
-/// stores, using the same owner `KeyedStateSession` path (seal then
+/// stores, using the same owner `KeyedStateSession` path (stage then
 /// promote) as the reader-suite seeding helpers. It then reads the value back
 /// through a reader the client composes.
 ///

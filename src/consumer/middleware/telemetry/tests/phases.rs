@@ -4,7 +4,7 @@ use super::*;
 use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{ScriptedHandler, paused};
 use crate::propagator::new_propagator;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use color_eyre::eyre::{bail, ensure};
 use quanta::Clock;
@@ -30,10 +30,10 @@ fn prop_handler_interval_ends_at_return() {
         } else {
             Duration::from_millis(u64::from(phases))
         };
-        let vote = if abandoned {
-            StageVote::Abandoned
+        let status = if abandoned {
+            StageStatus::Abandoned
         } else {
-            StageVote::Ready
+            StageStatus::Ready
         };
         let (clock, mock) = Clock::mock();
         // The advance covers the call and the phases after it, so telemetry
@@ -50,7 +50,9 @@ fn prop_handler_interval_ends_at_return() {
             sender: TelemetryPartitionSender::new("test-topic".into(), 0, tx, clock, propagator),
             source: Arc::from("test-group"),
         };
-        let session = UnavailableState::new().with_stage(phases).with_vote(vote);
+        let session = UnavailableState::new()
+            .with_stage(phases)
+            .with_status(status);
         let context = MockEventContext::new().with_session(session);
 
         let result = paused(async {

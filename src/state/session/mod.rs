@@ -5,9 +5,9 @@
 //! operations through the session gate. The gate serializes operations and
 //! fences stale attempt handles.
 //!
-//! The seal at the end of each successful attempt closes the gate and stages
+//! The attempt stage at the end of each successful attempt closes the gate and stages
 //! each `ReadCommitted` collection under a stage id of that attempt.
-//! `ReadUncommitted` collections write resolved values during the seal. The
+//! `ReadUncommitted` collections write resolved values during the attempt stage. The
 //! session holds the stage result until settle takes it. Settle promotes a
 //! successful stage, then records dedup evidence and commits the source.
 //! Settle restores every other stage first.
@@ -30,7 +30,7 @@ use crate::timers::duration::CompactDuration;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
-pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageVote};
+pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageStatus};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -198,8 +198,8 @@ where
     ended: Latch,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
-    /// The attempt gate of the attempts' batch objects — see [`AttemptGate`].
-    hold: AttemptGate,
+    /// The attempt gate of the batch objects of the session. See [`AttemptGate`].
+    attempt_gate: AttemptGate,
     /// The shared live attempt epoch — the truth every clone of this session
     /// compares its pin against (see [`AttemptEpoch`]). Behind an `RwLock` so
     /// the store-visibility window a bare atomic exposes cannot let a racing

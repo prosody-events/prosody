@@ -69,8 +69,8 @@ impl ErasedDefinition {
     /// # Errors
     ///
     /// [`BatchConfigurationError::UnknownOption`] for a key other than
-    /// `linger` and `limit`, [`BatchConfigurationError::ZeroLimit`] for a limit
-    /// of zero, and [`BatchConfigurationError::MissingMethod`] for a class that
+    /// `linger` and `limit`. [`BatchConfigurationError::ZeroLimit`] for a limit
+    /// of zero. [`BatchConfigurationError::MissingMethod`] for a class that
     /// lacks a method that the definition needs.
     pub fn new<I>(
         factory: Box<dyn ErasedFactory>,
@@ -146,10 +146,10 @@ impl ErasedHandle {
     /// The attempt's object. `make` makes it at the first access.
     pub(crate) fn get<'a>(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
         make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
     ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
-        let mut slot = self.0.hold(holds)?;
+        let mut slot = self.0.hold(view)?;
         let object = match slot.take() {
             Some(object) => object,
             None => (self.0.kind())
@@ -166,12 +166,12 @@ impl ErasedHandle {
     /// task of the attempt holds the slot.
     pub(crate) async fn open<'a>(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
         let kind = self.0.kind();
         let mut made = None;
         loop {
-            let mut slot = self.0.wait(holds).await?;
+            let mut slot = self.0.wait(view).await?;
             if let Some(object) = slot.take().or_else(|| made.take()) {
                 return Ok(guard(slot, object));
             }

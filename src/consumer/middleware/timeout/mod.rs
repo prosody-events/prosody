@@ -266,7 +266,7 @@ where
 }
 
 /// The handler timeout is the budget of a whole run. See
-/// [`RunView::admits_call`](crate::batch::RunGate::admits_call) for the rule.
+/// [`RunView::admits_call`](crate::batch::RunView::admits_call) for the rule.
 impl<T> CallHandler for TimeoutHandler<T>
 where
     T: CallHandler,
@@ -332,9 +332,9 @@ where
 /// When the timeout fires first, this signals cancellation through
 /// `context.cancel()`. While the handler call runs, the cancel stops it. When
 /// the phases at the end of the attempt already started, the cancel only
-/// marks their deadline, and their signal waits for the minimum phase time. It then
-/// waits for the operation to end, so that the handler can clean up, and
-/// clears the cancel signal.
+/// marks their deadline. Their signal then waits for the minimum phase time.
+/// The function then waits for the operation to end, so that the handler can
+/// clean up. It then clears the cancel signal.
 pub(crate) async fn run_with_timeout<C, F, R, E>(
     timeout: Duration,
     context: C,

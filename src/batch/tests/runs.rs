@@ -27,7 +27,7 @@ use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
@@ -111,7 +111,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         ..PLAIN
     });
     let (handles, tables) = S::subscribe(defs, &log)?;
-    let mut context = context(StageVote::Ready);
+    let mut context = context(StageStatus::Ready);
     context
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()

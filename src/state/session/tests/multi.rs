@@ -2,7 +2,7 @@
 //! an independent model.
 
 use super::stage::{StageOp, cell_in};
-use super::{Fixture, Session, message, promote_staged, seal};
+use super::{Fixture, Session, message, promote_staged, stage_one};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell_key::{CellKey, Section};
@@ -19,12 +19,12 @@ use std::collections::{HashMap, HashSet};
 /// One event's outcome in the multi-section equivalence trace.
 #[derive(Clone, Copy, Debug)]
 enum MultiOutcome {
-    /// Seal and promote.
+    /// Stage and promote.
     Commit,
-    /// Seal and drop the stage. Admission resolves it.
+    /// Stage and drop the stage. Admission resolves it.
     Abort,
-    /// Seal, reset, then re-apply on the next attempt and commit — the
-    /// retry stages over the base that the reset restored.
+    /// Stage, reset, then re-apply on the next attempt and commit. The retry
+    /// stages over the base that the reset restored.
     Retry,
 }
 
@@ -215,20 +215,20 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
 
             match ev.outcome {
                 MultiOutcome::Commit => {
-                    let stage = seal(&session).await?;
+                    let stage = stage_one(&session).await?;
                     fx.dedup.insert(dedup).await?;
                     if let StageResult::Staged(staged) = stage {
                         promote_staged(&fx, staged).await?;
                     }
                     commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }
-                MultiOutcome::Abort => drop(seal(&session).await?),
+                MultiOutcome::Abort => drop(stage_one(&session).await?),
                 MultiOutcome::Retry => {
                     let _ = session.stage_attempt(LaterIds::default()).await;
                     session.reset(RepinProof::for_test()).await;
                     let next = session.repin(RepinProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;
-                    let stage = seal(&next).await?;
+                    let stage = stage_one(&next).await?;
                     fx.dedup.insert(dedup).await?;
                     if let StageResult::Staged(staged) = stage {
                         promote_staged(&fx, staged).await?;

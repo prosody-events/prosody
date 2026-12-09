@@ -482,13 +482,15 @@ consulted; the message commit marker is read from the session's event identity
 (`message_marker()` — the message `EventRef`'s dedup id, or the
 deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
+
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt as `Permanent` only after a batch object prepared. A stage that shutdown stops fails it as `Terminal`.
 Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
-**Checkpoints.** A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
+**Checkpoints.** "Checkpoint" is the internal name of one `commit()` call. User text says "commit". The call is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
 It holds the session gate and gives its permit to the attempt gate.
 The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. So no later flush sends or applies that work again.
+
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
 Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush, or a guard that the handler still holds, fails the checkpoint and the attempt.
@@ -496,7 +498,8 @@ A failed flush, or a guard that the handler still holds, fails the checkpoint an
 **Shared flushes.** A definition whose batch implements `Merge` can linger. Its objects from different keys join one merger.
 The merger merges each object into one group object at its join, and flushes the group once.
 A merger never merges a group past the size limit of the definition, and an object at its limit flushes alone.
-One clock covers each group of a merger: the factory, the merges, each group step, and the group abort.
+
+One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
 A member starts phase 2 only after each of its prepared mergers answered. Failure demand, a result request, and a checkpoint never join a merger.
 
@@ -534,10 +537,11 @@ The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
 
 **Run storage.** The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`. Admission records each id.
-A partition that can run writes timer segment layout V5. The segment bootstrap never lowers a stored layout.
+A partition that can run writes timer segment version V5. The segment bootstrap never lowers a stored version.
 
 **Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
 Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+
 Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and Prosody then checks each message alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
 The dispatch uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.

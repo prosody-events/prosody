@@ -7,7 +7,7 @@
 use crate::batch::set::Register;
 use crate::batch::{AsyncFactory, Batch, Definition, Factory, Made, Merge, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use quickcheck::{Arbitrary, Gen};
 use std::future::ready;
 use std::num::NonZeroUsize;
@@ -68,9 +68,9 @@ pub(crate) struct Script {
     pub(crate) late: bool,
 }
 
-/// What a record does to each object that holds it: the failure of its
-/// prepare and of its flush, and whether those steps return only after the
-/// cancel signal fires. `None` is success.
+/// What a record does to each object that holds it. It sets the failure of the
+/// prepare and of the flush. It also sets whether those steps return only after
+/// the cancel signal fires. `None` is success.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Fault {
     pub(crate) prepare: Option<ErrorCategory>,
@@ -201,17 +201,19 @@ impl Probe {
     /// holds returned `Ready` before the object flushes. A stage that the log
     /// does not know breaks the rule.
     fn check_order(&self) {
-        let unsealed = {
+        let unstaged = {
             let state = self.log.state.lock();
             self.records.iter().copied().find(|&attempt| {
                 state
                     .stages
                     .get(attempt)
                     .and_then(Option::as_ref)
-                    .is_none_or(|(session, vote)| !session.sealed() || *vote != StageVote::Ready)
+                    .is_none_or(|(session, status)| {
+                        !session.staged() || *status != StageStatus::Ready
+                    })
             })
         };
-        if let Some(attempt) = unsealed {
+        if let Some(attempt) = unstaged {
             self.log.violate(format!(
                 "object {} flushed before the stage of attempt {attempt} returned Ready",
                 self.id

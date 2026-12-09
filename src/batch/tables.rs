@@ -8,7 +8,7 @@ use super::method::{Scope, end_object};
 use super::table::{BatchRegistration, Row, Table};
 use super::{Batch, Signal};
 use crate::error::ClassifyError;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use futures::future::{OptionFuture, join, join3};
 use std::convert::Infallible;
 use std::error::Error;
@@ -290,32 +290,33 @@ pub(super) async fn phases<T, S, F, X>(
     share: Sharing,
     signal: Signal<'_>,
     stage: S,
-    effects: Pin<&mut X>,
+    held_flush: Pin<&mut X>,
 ) -> Option<PhaseFailure<T::Error>>
 where
     T: Tables,
     S: FnOnce() -> F,
-    F: Future<Output = StageVote>,
+    F: Future<Output = StageStatus>,
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
-    let (vote, tally, effect) = join3(stage(), T::phase_one(held, share, signal), effects).await;
+    let (status, tally, held_failure) =
+        join3(stage(), T::phase_one(held, share, signal), held_flush).await;
     // The result of `decide` repeats the phase-1 check. This check comes first
     // so that an attempt with a failed step reports `ready` to no merger.
-    if vote == StageVote::Ready
+    if status == StageStatus::Ready
         && !tally.failed
-        && effect.is_none()
+        && held_failure.is_none()
         && !T::decide(held, &PhaseOneOk(()), signal).await.failed
     {
         T::phase_two(held, &AllDecided(()), signal).await;
     }
-    let stage = match vote {
-        StageVote::Ready => None,
-        StageVote::Rejected => tally.prepared.then_some(PhaseFailure::StageRejected),
-        StageVote::Abandoned => Some(PhaseFailure::StageAbandoned),
+    let stage = match status {
+        StageStatus::Ready => None,
+        StageStatus::Rejected => tally.prepared.then_some(PhaseFailure::StageRejected),
+        StageStatus::Abandoned => Some(PhaseFailure::StageAbandoned),
     };
 
     // The stage comes last, so it wins a tie of severity.
-    [T::worst(held).map(PhaseFailure::Batch), effect, stage]
+    [T::worst(held).map(PhaseFailure::Batch), held_failure, stage]
         .into_iter()
         .flatten()
         .max_by_key(|failure| failure.classify_error().severity())

@@ -52,11 +52,10 @@
 //!
 //! # Usage
 //!
-//! Compose middleware with [`HandlerMiddleware::layer`] — each call adds a new
-//! **outermost** layer — and finish with
-//! [`HandlerMiddleware::into_provider`], which places the handler as the
-//! **innermost** component. Retry belongs outermost, since it
-//! re-drives the whole stack:
+//! Compose middleware with [`HandlerMiddleware::layer`]. Each call adds a new
+//! **outermost** layer. Finish with [`HandlerMiddleware::into_provider`], which
+//! places the handler as the **innermost** component. Retry belongs outermost,
+//! since it re-drives the whole stack:
 //!
 //! ```rust,no_run
 //! # use prosody::consumer::middleware::*;

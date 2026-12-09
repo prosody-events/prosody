@@ -75,7 +75,7 @@ impl<T> EventContextError for T where T: StdError + ClassifyError + Send + Sync 
 /// - Unschedule one or all existing timers for the key.
 /// - Clear any scheduled timers and reschedule a fresh one.
 /// - Inspect all scheduled timer execution times for the key.
-/// - Hold records to send at a checkpoint (`commit()`) or at the end of the
+/// - Hold records to send at a `commit()` or at the end of the
 ///   attempt.
 /// - Check synchronously if cancellation has been requested.
 pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
@@ -126,7 +126,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Schedule a new timer at the given execution time for this key.
     ///
     /// In a handler call of a consumer, an application timer call changes the
-    /// attempt's held timers. The next checkpoint (`commit()`) or the end of a
+    /// attempt's held timers. The next `commit()` or the end of a
     /// successful attempt applies the change, and a store failure then fails
     /// the attempt. A failed handler call discards the calls that no commit
     /// applied. Other timer types, hooks, and direct mode write at once.
@@ -194,7 +194,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
     /// Applies held application timer calls. Prosody calls this method at each
-    /// checkpoint (`commit()`) and at the end of the attempt. It passes the
+    /// `commit()` and at the end of the attempt. It passes the
     /// calls that no earlier flush applied. The default replays the change
     /// through the timer calls of this context. A context that wraps another
     /// forwards this method. The handler's own context holds `send` and
@@ -308,7 +308,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`BatchOpenError::Hold`] for the reasons of [`Self::batch`], and
+    /// Returns [`BatchOpenError::Access`] for the reasons of [`Self::batch`], and
     /// [`BatchOpenError::Open`] when the factory fails.
     fn batch_async<'a, F: AsyncFactory>(
         &'a self,

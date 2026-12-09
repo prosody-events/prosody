@@ -85,9 +85,9 @@ impl<B: Merge> Merger<B> {
     /// Decides the next step of the merge task, under the mutex of the
     /// members. Removes the members that left or took their object back, and
     /// ungroups the members when a grouped member left. Picks the next merge or
-    /// make by the size `limit`. Starts the flush of `gathering` when it is
+    /// make by the size `limit`. Starts the flush of `next_group` when it is
     /// due. A due member that no group holds gets its object back.
-    fn next(&self, gathering: &mut NextGroup<B>, limit: Limit) -> Next<'_, B> {
+    fn next(&self, next_group: &mut NextGroup<B>, limit: Limit) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
         let mut guard = self.members.lock();
         let members = &mut *guard;
@@ -97,7 +97,7 @@ impl<B: Merge> Merger<B> {
             .iter()
             .any(|&(index, _)| members.records[index].gone());
         if left {
-            gathering.discard();
+            next_group.discard();
             members.ungroup();
         }
         let mut position = 0;
@@ -110,7 +110,7 @@ impl<B: Merge> Merger<B> {
             }
         }
         if closing {
-            gathering.discard();
+            next_group.discard();
             return Next::Exit;
         }
 
@@ -127,7 +127,7 @@ impl<B: Merge> Merger<B> {
                 members.queue.front().copied(),
                 members.queue.get(1).copied(),
             );
-            let full = match (&*gathering, next) {
+            let full = match (&*next_group, next) {
                 (NextGroup::Formed { .. }, (Some((index, size)), _)) if limit.takes(sum, size) => {
                     let object = members.records[index].object.take();
                     return Next::Merge(Merging {
@@ -149,7 +149,7 @@ impl<B: Merge> Merger<B> {
             if !due {
                 return Next::Wait(Some(lingered));
             }
-            if let NextGroup::Formed { group } = replace(gathering, NextGroup::Empty) {
+            if let NextGroup::Formed { group } = replace(next_group, NextGroup::Empty) {
                 let grouped = members.grouped.drain(..).map(|(index, _)| index);
                 members.flushing.extend(grouped);
                 for &(index, _) in &members.queue {
@@ -280,15 +280,15 @@ where
     let merger = &*merger;
     let _closing = Closing(merger);
     while let Some((_active, group, deadline)) = next_group(merger, &table).await {
-        let clock = Canceller::default();
+        let canceller = Canceller::default();
         let fire = async {
             select! {
                 () = sleep_until(deadline) => {}
                 () = merger.close.cancelled() => {}
             }
         };
-        clock
-            .race(fire, pin!(flush_group(merger, clock.signal(), group)))
+        canceller
+            .race(fire, pin!(flush_group(merger, canceller.signal(), group)))
             .await;
     }
 }
@@ -303,13 +303,13 @@ async fn next_group<'a, K>(
 where
     K: Kind<Batch: Merge>,
 {
-    let mut gathering = NextGroup::Empty;
+    let mut next_group = NextGroup::Empty;
     loop {
         let mut woken = pin!(merger.wake_task.notified());
         woken.as_mut().enable();
-        match merger.next(&mut gathering, table.limit()) {
+        match merger.next(&mut next_group, table.limit()) {
             Next::Merge(merging) => {
-                if let NextGroup::Formed { group } = &mut gathering {
+                if let NextGroup::Formed { group } = &mut next_group {
                     merging.merge_into(group);
                 }
                 // The merges of a large group yield to other tasks.
@@ -328,7 +328,7 @@ where
                     () = sleep_until(deadline) => Err(None),
                     () = merger.close.cancelled() => continue,
                 };
-                gathering = match made {
+                next_group = match made {
                     Ok(group) => start_group(merger, group).await,
                     Err(error) => {
                         merger.give_all_back(error.as_ref());

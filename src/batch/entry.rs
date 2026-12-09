@@ -2,7 +2,7 @@
 
 use super::error::{BatchFailure, Method};
 use super::gate::Sharing;
-use super::merge::{Approved, Exit, Merger, Voter};
+use super::merge::{Approved, Exit, Merger, PreparedMember};
 use super::method::{Scope, call, end_object};
 use super::tables::{AllDecided, PhaseOneOk};
 use super::{Batch, Limit, Signal};
@@ -37,11 +37,11 @@ enum Progress<B: Batch> {
     Prepared,
     Flushed,
     Failed(BatchFailure<B::Error>),
-    /// Failed. The attempt's error now holds its error.
+    /// A step failed. The error of the attempt keeps the failure.
     Reported,
     /// The group of the object's merger prepared the object's work. The member
     /// reports `ready` to the merger before phase 2.
-    Voted(Voter<B>),
+    GroupPrepared(PreparedMember<B>),
     /// The merger approved the group. The group flush is the object's phase-2
     /// step.
     Approved(Approved<B>),
@@ -104,12 +104,12 @@ impl<B: Batch> Entry<B> {
             && let Some(batch) = self.slot.take()
         {
             let turn = match merger.join(batch, size) {
-                Ok(queued) => queued.vote(signal).await,
+                Ok(queued) => queued.wait_prepared(signal).await,
                 Err(batch) => Err((batch, Exit::Returned)),
             };
             return match turn {
-                Ok(voter) => {
-                    self.step = Progress::Voted(voter);
+                Ok(prepared_member) => {
+                    self.step = Progress::GroupPrepared(prepared_member);
                     self.tally()
                 }
                 Err(left) => self.exit(left, signal).await,
@@ -119,10 +119,10 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Reports `ready` to the merger of a waiting object, and waits for the
-    /// approval. After an abort, the object prepares alone.
+    /// approval. After a failed group, the object prepares alone.
     pub(super) async fn decide(&mut self, joined: &PhaseOneOk, signal: Signal<'_>) -> Tally {
         match replace(&mut self.step, Progress::Fresh) {
-            Progress::Voted(voter) => match voter.ready(joined).await {
+            Progress::GroupPrepared(prepared_member) => match prepared_member.ready(joined).await {
                 Ok(committer) => self.step = Progress::Approved(committer),
                 Err(left) => return self.exit(left, signal).await,
             },
@@ -131,7 +131,7 @@ impl<B: Batch> Entry<B> {
         self.tally()
     }
 
-    /// Phase 2: flushes a prepared object, or waits for the flush of a
+    /// Phase 2: flushes a prepared object, or waits for the flush of an
     /// approved group. After a failed group flush, the object prepares and
     /// flushes alone.
     pub(super) async fn phase_two(&mut self, _ready: &AllDecided, signal: Signal<'_>) {
@@ -186,7 +186,7 @@ impl<B: Batch> Entry<B> {
             prepared: matches!(
                 self.step,
                 Progress::Prepared
-                    | Progress::Voted(_)
+                    | Progress::GroupPrepared(_)
                     | Progress::Approved(_)
                     | Progress::Failed(BatchFailure {
                         method: Method::PreFlush,
@@ -195,7 +195,10 @@ impl<B: Batch> Entry<B> {
             ),
             failed: !matches!(
                 self.step,
-                Progress::Prepared | Progress::Flushed | Progress::Voted(_) | Progress::Approved(_)
+                Progress::Prepared
+                    | Progress::Flushed
+                    | Progress::GroupPrepared(_)
+                    | Progress::Approved(_)
             ),
         }
     }

@@ -13,9 +13,9 @@
 //! - A terminal error abandons the run.
 //! - A failed call, or an output that does not settle the event, splits the
 //!   run.
-//! - Before the next call, the fold cuts the run in three cases: a drain, a
-//!   batch object at its limit, or a next call that could exceed half the
-//!   handler timeout. The calls that ran settle, and the rest starts a new
+//! - Before the next call, the fold cuts the run in three cases. These are a
+//!   drain, a batch object at its limit, and a next call that could exceed half
+//!   the handler timeout. The calls that ran settle, and the rest starts a new
 //!   attempt.
 //!
 //! Then the fold ends the attempt of the calls that ran, once. A failed end

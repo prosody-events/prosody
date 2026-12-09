@@ -110,7 +110,7 @@ pub(super) fn opened<G, E>(
     opened: Result<G, BatchOpenError<E>>,
 ) -> Result<G, Option<BatchAccessError>> {
     opened.map_err(|error| match error {
-        BatchOpenError::Hold(error) => Some(error),
+        BatchOpenError::Access(error) => Some(error),
         BatchOpenError::Open(_) => None,
     })
 }

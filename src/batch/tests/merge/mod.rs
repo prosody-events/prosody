@@ -29,7 +29,7 @@ use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::FlushBudget;
 use crate::error::ErrorCategory;
 use crate::state::marker::LaterIds;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
@@ -250,9 +250,9 @@ impl<S: Subject> Harness<'_, S> {
         for (offset, attempt) in key.attempts.iter().enumerate() {
             let id = first + offset;
             let session = UnavailableState::new()
-                .with_vote(attempt.vote)
+                .with_status(attempt.status)
                 .with_stage(attempt.stage);
-            self.log.stage(id, session.clone(), attempt.vote);
+            self.log.stage(id, session.clone(), attempt.status);
             let context = partition.sibling().with_session(session);
             let begun = Instant::now();
             let ok = self.run_attempt(id, attempt, &context).await;
@@ -433,7 +433,7 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
         }
         let attempt = end.attempt;
         let poisoned = (0..2).any(|def| attempt.uses[def] && attempt.poison[def]);
-        if attempt.vote != StageVote::Ready || poisoned {
+        if attempt.status != StageStatus::Ready || poisoned {
             let prepared = |entry: &&Entry| case.defs[entry.def].prepares;
             let flushed = entries.iter().filter(ok_flush).filter(mine).find(prepared);
             ensure!(

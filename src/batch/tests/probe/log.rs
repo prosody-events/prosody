@@ -1,7 +1,7 @@
 //! The log of the probe objects: every call on them, the stage of each
 //! attempt, and each broken rule that a probe saw.
 
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -52,7 +52,7 @@ pub(crate) struct Log {
 pub(super) struct State {
     pub(super) objects: usize,
     pub(super) entries: Vec<Entry>,
-    pub(super) stages: Vec<Option<(UnavailableState<Value>, StageVote)>>,
+    pub(super) stages: Vec<Option<(UnavailableState<Value>, StageStatus)>>,
     violations: Vec<String>,
 }
 
@@ -65,12 +65,17 @@ impl Entry {
 
 impl Log {
     /// Adds the stage of attempt `attempt`.
-    pub(crate) fn stage(&self, attempt: usize, session: UnavailableState<Value>, vote: StageVote) {
+    pub(crate) fn stage(
+        &self,
+        attempt: usize,
+        session: UnavailableState<Value>,
+        status: StageStatus,
+    ) {
         let stages = &mut self.state.lock().stages;
         if stages.len() <= attempt {
             stages.resize_with(attempt + 1, || None);
         }
-        stages[attempt] = Some((session, vote));
+        stages[attempt] = Some((session, status));
     }
 
     /// Every logged call, in order.

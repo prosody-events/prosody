@@ -6,30 +6,30 @@ use super::probe::outcome;
 use super::subject::{Subject, Typed};
 use super::{
     Call, Context, Fault, Log, OBJECTS, PLAIN, ProbeError, Script, context, drain, no_failed_end,
-    paused, vote, within,
+    paused, status, within,
 };
 use crate::batch::tables::Tables;
 use crate::batch::{AttemptError, BatchFailure, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{OptionExt, WrapErr, ensure};
 use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use tracing::Level;
 
-/// One scripted attempt. It names which objects prepare, the fault of each
-/// object, the definitions that the handler uses, the handler result, and the
-/// stage result of keyed state. When a used fault is late, the handler cancels
-/// the attempt before it returns.
+/// One scripted attempt. It names which objects prepare and the fault of each
+/// object. It also names the definitions that the handler uses, the handler
+/// result, and the stage result of keyed state. When a used fault is late, the
+/// handler cancels the attempt before it returns.
 #[derive(Clone, Copy, Debug)]
 struct Attempt {
     prepares: [bool; OBJECTS],
     faults: [Fault; OBJECTS],
     used: [bool; OBJECTS],
     handler: Option<ErrorCategory>,
-    vote: StageVote,
+    status: StageStatus,
 }
 
 /// How an attempt ended.
@@ -40,7 +40,7 @@ enum Outcome {
     Batch(ErrorCategory),
     StageRejected,
     StageAbandoned,
-    Lent,
+    GuardAlive,
 }
 
 /// A sequence of attempts on one subscription with one row. Each attempt
@@ -99,10 +99,10 @@ impl Attempt {
             flushed[id] = !prepares && result.is_none();
         }
         let prepared = used().any(|id| self.prepares[id]);
-        let stage = match self.vote {
-            StageVote::Ready => None,
-            StageVote::Rejected => prepared.then_some(Outcome::StageRejected),
-            StageVote::Abandoned => Some(Outcome::StageAbandoned),
+        let stage = match self.status {
+            StageStatus::Ready => None,
+            StageStatus::Rejected => prepared.then_some(Outcome::StageRejected),
+            StageStatus::Abandoned => Some(Outcome::StageAbandoned),
         };
         if stage.is_none() && failures.is_empty() {
             for id in used().filter(|&id| self.prepares[id]) {
@@ -144,7 +144,7 @@ impl Arbitrary for Attempt {
             faults: [(); OBJECTS].map(|()| Fault::arbitrary(g)),
             used: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             handler: outcome(g),
-            vote: vote(g),
+            status: status(g),
         }
     }
 }
@@ -223,7 +223,7 @@ fn equivalence<S: Subject>(script: Attempt) -> TestResult {
         let log = Log::default();
         let (handles, tables) = S::subscribe(script.scripts(), &log)?;
         let (outcome, classified) =
-            attempt::<S>(&tables, &handles, context(script.vote), &script).await;
+            attempt::<S>(&tables, &handles, context(script.status), &script).await;
         drain(&log).await;
 
         let (expected, calls) = script.model::<S>();
@@ -274,7 +274,7 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                 ..script
             };
             log.clear();
-            let context = context(script.vote);
+            let context = context(script.status);
             let ended = within(attempt::<S>(&tables, &handles, context, &script), polls).await;
             drain(&log).await;
 
@@ -358,7 +358,7 @@ async fn attempt<S: Subject>(
             | PhaseFailure::HeldWork { category, .. } => Outcome::Batch(category),
             PhaseFailure::StageRejected => Outcome::StageRejected,
             PhaseFailure::StageAbandoned => Outcome::StageAbandoned,
-            PhaseFailure::GuardAlive { .. } => Outcome::Lent,
+            PhaseFailure::GuardAlive { .. } => Outcome::GuardAlive,
         },
     };
     (outcome, classified)
@@ -380,6 +380,6 @@ fn category(outcome: Outcome) -> Option<ErrorCategory> {
         Outcome::Handler(category) | Outcome::Batch(category) => Some(category),
         Outcome::StageRejected => Some(ErrorCategory::Permanent),
         Outcome::StageAbandoned => Some(ErrorCategory::Terminal),
-        Outcome::Lent => Some(ErrorCategory::Transient),
+        Outcome::GuardAlive => Some(ErrorCategory::Transient),
     }
 }

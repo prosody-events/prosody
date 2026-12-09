@@ -306,7 +306,7 @@ where
 }
 
 /// Test-only access to the full settlement session of an event. Tests that
-/// drive `seal` and `get` through the event's own session use this binder.
+/// drive `stage_attempt` and `get` through the event's own session use this binder.
 pub trait TestLifecycleAccess: EventContext {
     /// Binds the event's session through [`LifecycleAccess`], returning it so
     /// the test drives the sealed lifecycle. Fails only when the context is

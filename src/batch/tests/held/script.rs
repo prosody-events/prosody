@@ -114,8 +114,8 @@ impl Ledger {
     }
 
     /// Sends the next tag with `id` through `context`. The record is expected
-    /// when it has no id, or when its id is new in the attempt and the
-    /// producer did not send it yet.
+    /// when it has no id. It is also expected when its id is new in the attempt
+    /// and the producer did not send it yet.
     pub(super) fn send(&mut self, context: &Held, model: &Model, id: Option<u8>) -> Result<()> {
         if id.is_none_or(|id| !model.sent(id.into()) && self.ids.insert(id)) {
             self.expected.push(self.tag);

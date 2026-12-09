@@ -168,7 +168,7 @@ impl scc::Comparable<DirtyKey> for KeyScope {
     }
 }
 
-/// Bounding query for every [`DirtyKey`] in one collection — the stage and
+/// Bounding query for every [`DirtyKey`] in one collection. It is the stage and
 /// `rollback()` sub-range, for [`Layer::collection_snapshot`] and
 /// [`Layer::remove_collection`]. Compares on
 /// `(key, state_type, name)`, ignoring the cell, so the range spans the

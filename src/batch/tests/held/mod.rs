@@ -19,7 +19,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::error::ClassifyError;
 use crate::state::access::StateAccessError;
-use crate::state::session::StageVote;
+use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
@@ -61,8 +61,8 @@ struct Harness<'a> {
 /// once, in order, and the first failed commit fails the attempt.
 ///
 /// The attempts run the script on one session until one attempt succeeds. A
-/// commit flushes the work so far. Operations (`during`) and a second commit
-/// (`twin`) run while that flush runs. The handler can drop a commit during
+/// commit flushes the work so far. The `during` operations run while that flush
+/// runs. The `twin` commit runs then too. The handler can drop a commit during
 /// its flush, and can end with a commit that it does not await. Timer writes
 /// can fail.
 ///
@@ -77,7 +77,7 @@ struct Harness<'a> {
 ///   error, and the probe object aborts.
 /// - A successful attempt confirms each expected record. Its store holds the
 ///   held timers. The probe object flushes at its end.
-/// - An attempt that fails at its end names the send or the timer flush, and
+/// - An attempt that fails at its end names the send or the timer flush. It
 ///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
 ///   through the attempt's context fail `Terminated`.
@@ -183,7 +183,7 @@ async fn worst_failure(answers: Vec<Answer>) -> Result<()> {
 /// A leaf without a producer refuses each send and excise.
 #[tokio::test]
 async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
-    let result = attempt(&(), context(StageVote::Ready), |context| async move {
+    let result = attempt(&(), context(StageStatus::Ready), |context| async move {
         let sent = context.send(TOPIC.into(), KEY, json!({ "tag": 0_u8 }));
         let excised = context.excise(TOPIC.into(), KEY);
         Ok::<_, ProbeError>((sent, excised))
@@ -281,7 +281,7 @@ impl Harness<'_> {
         let sent = send(late, 0, None);
         ensure!(matches!(
             sent,
-            Err(SendError::Hold(BatchAccessError::Terminated))
+            Err(SendError::Access(BatchAccessError::Terminated))
         ));
         let answer = commit(late).await;
         ensure!(
@@ -366,9 +366,9 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs a commit. When it returns `Ok`, the broker must confirm each tag
-    /// expected before it, the store must hold the timers of each call since
-    /// its start, and a used probe object must flush again.
+    /// Runs a commit. When it returns `Ok`, three facts hold. The broker has
+    /// confirmed each tag expected before it. The store holds the timers of
+    /// each call since the start. A used probe object flushes again.
     async fn commit(&self, context: &Held) -> Result<Result<(), StateAccessError>> {
         let (before, from, used) = {
             let ledger = self.ledger.borrow();
