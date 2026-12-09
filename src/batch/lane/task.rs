@@ -90,8 +90,8 @@ impl<B: Batch> Gathering<B> {
 impl<B: Merge> Lane<B> {
     /// Decides the next step of `gathering` by the size `limit`, under the
     /// seat mutex. Takes out the members that left or took their object
-    /// back, and ends a boarding that held one of them. Boards the next
-    /// members by the size rule, and moves a due `Many` into the flight. A
+    /// back, and ends a boarding that held one of them. Picks the next merge
+    /// or make by the size rule, and moves a due `Many` into the flight. A
     /// due member that no group holds gets its object back.
     fn next(&self, gathering: &mut Gathering<B>, limit: Limit) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
