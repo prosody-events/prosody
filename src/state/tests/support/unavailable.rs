@@ -1,7 +1,7 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
 use crate::batch::{self, AttemptGate, CallScope, HandleScope};
-use crate::consumer::middleware::{MarkerWrite, RepinProof};
+use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
@@ -20,7 +20,7 @@ use crate::state::{StateName, StateType, StoreOutcome};
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
 use std::fmt;
-use std::future::{Future, pending, ready};
+use std::future::{Future, ready};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -314,7 +314,7 @@ where
 
     /// Flushes the held work as a real session does, and stages nothing.
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
-        let permit = MutatePermit::witness(self.gate.read().await);
+        let permit = MutatePermit::witness(self.gate.lock().await);
         drop(self.attempt_view().flush(&permit).await?);
         Ok(Checkpoint {
             _permit: permit,
@@ -337,30 +337,32 @@ where
 
     fn discard_dirty(&self, _permit: &OpPermit<'_>) {}
 
-    fn terminate(&self) {}
-
-    fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, P> {
-        pending()
+    fn terminate(&self) {
+        self.attempt_gate.end();
     }
 
-    async fn reset(&self, _proof: RepinProof) {
-        let _permit = self.gate.read().await;
+    async fn ended(&self) {
+        self.attempt_gate.ended().await;
+    }
+
+    async fn reset(&self, _proof: DispatchProof) {
+        let _permit = self.gate.lock().await;
         self.attempt_gate.reopen();
     }
 
     async fn next_call(&self) {}
 
-    fn repin(&self, _proof: RepinProof) -> Self {
+    fn in_dispatch(&self, _proof: DispatchProof) -> Self {
         Self {
             scope: self.attempt_gate.dispatch_scope(),
             ..self.clone()
         }
     }
 
-    fn in_call(&self, call: CallScope) -> Self {
+    fn in_call(self, call: CallScope) -> Self {
         Self {
             scope: call.into(),
-            ..self.clone()
+            ..self
         }
     }
 }

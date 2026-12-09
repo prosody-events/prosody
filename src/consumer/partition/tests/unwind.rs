@@ -121,7 +121,7 @@ where
     }
 }
 
-/// Arm A/C — a handler (or final apply hook) panics with no reset, so a
+/// A handler (or final apply hook) panics with no reset, so a
 /// handle leaked past it keeps the CURRENT scope. After the catch resumes
 /// the panic, a leaked read, `set`, and `commit()` each error `Terminated`,
 /// because the event ended. The dirty overlay is empty.
@@ -136,7 +136,7 @@ where
     clippy::panic,
     reason = "the unwind pins drive a deliberate panic through the catch"
 )]
-async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Result<()> {
+async fn handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared() -> Result<()> {
     let fx = Fixture::new()?;
     let session = fx.session();
     let scope = EventStateScope::new(session.clone());
@@ -171,7 +171,7 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
     Ok(())
 }
 
-/// Arm B — an intermediate `after_abort` panics mid retry loop, AFTER a
+/// An intermediate `after_abort` panics mid retry loop, AFTER a
 /// `next_attempt` reset, so the leaked handle predates the reset and is
 /// STALE. Its `set` then errors `Terminated`. Falsify: map
 /// `Access::Refused` to `SessionClosed` in `check_write_admission`. This
@@ -181,7 +181,7 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
     clippy::panic,
     reason = "the unwind pins drive a deliberate panic through the catch"
 )]
-async fn intermediate_bump_makes_leaked_set_terminated() -> Result<()> {
+async fn reset_makes_leaked_set_terminated() -> Result<()> {
     let fx = Fixture::new()?;
     let session = fx.session();
     let scope = EventStateScope::new(session.clone());
@@ -204,7 +204,7 @@ async fn intermediate_bump_makes_leaked_set_terminated() -> Result<()> {
     }
 }
 
-/// Arm E — the dispatch future is DROPPED mid-flight (task cancellation),
+/// The dispatch future is DROPPED mid-flight (task cancellation),
 /// which no catch ever sees. The scope's `Drop` flips termination
 /// synchronously, so a handle leaked past it errors `Terminated`. The drop
 /// makes no claim about residue: it only terminates. Falsify: remove
@@ -296,7 +296,7 @@ async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
 
 /// A handler that leaks a bound keyed-state handle into a detached task,
 /// then panics — the same current-scope leak as
-/// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`], but
 /// exercised through the production `process_event` wiring rather than a
 /// direct [`EventStateScope::run`] call. The leaked task parks until the
 /// test releases it (strictly after the catch has run), then reports the
@@ -386,7 +386,7 @@ impl EventHandler for PanicLeakHandler {
 
 /// Abnormal-exit fencing through the PRODUCTION entry — the same
 /// current-scope leak as
-/// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`], but
 /// driven through `process_event`, which runs every dispatch through
 /// [`EventStateScope::run`]. So the production wiring is what fences the
 /// leak. A handler leaks a live-attempt handle into a detached task and
@@ -394,9 +394,13 @@ impl EventHandler for PanicLeakHandler {
 /// only once the catch has ended the scope and resumed. The leaked `set`
 /// then errors `Terminated`, because the event ended.
 ///
-/// Falsify: run the dispatch outside [`EventStateScope`] in
-/// `process_event`. The leaked `set` then succeeds. The half that checks a
-/// stale scope through `RetryHandler` lives in `retry::tests`.
+/// This test is a smoke test of the wiring. Three guards fence the leaked
+/// `set`: the call end in the drop of `LiveCall`, the end of the scope, and
+/// the shutdown of the partition. No single injection makes it fail, so a
+/// dispatch outside [`EventStateScope::run`] still passes it.
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`] proves
+/// the catch. The half that checks a stale scope through `RetryHandler` lives
+/// in `retry::tests`.
 #[tokio::test]
 async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
     init_test_logging();
@@ -451,12 +455,12 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
     Ok(())
 }
 
-// Arm D (the paused-time admitted-mutator FIFO race — a detached `set`
+// The paused-time admitted-mutator FIFO race (a detached `set`
 // parked mid-op while the catch's `close_gate()` waits behind its permit)
 // is not a unit-level pin: forcing the park *between* `mutate_permit` and
 // the buffer write needs store instrumentation the memory backend does not
 // expose. Its no-residue outcome is covered by
-// `handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared` (the
+// `handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared` (the
 // catch discards the handler's buffered write). The FIFO ordering itself is a
 // code invariant: `close_gate().await` runs strictly before the discard in
 // `EventStateScope::end`. The gate-serialization pins in

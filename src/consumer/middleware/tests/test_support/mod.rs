@@ -30,7 +30,7 @@ use crate::consumer::handler::EventHandler;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{
-    DemandType, FallibleHandler, RepinProof, Settlement, SettlementHandler,
+    DemandType, DispatchProof, FallibleHandler, Settlement, SettlementHandler,
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::{Keyed, Uncommitted};

@@ -221,12 +221,12 @@ async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Resul
     Ok(())
 }
 
-// --- the settle-stamp hook-view arms: the final stamp and the expired
-// intermediate ---
+// --- the hook-view arms of the redispatch step: the final hook and the
+// expired intermediate ---
 
 /// Fails attempt 1 (`Normal`) Transient; on attempt 2 (`Failure`) stages
 /// `wishlist = {attempt:2}` and succeeds. Its `after_commit` re-reads
-/// `wishlist` through the (stamped) hook context and records the outcome.
+/// `wishlist` through the (rescoped) hook context and records the outcome.
 #[derive(Clone)]
 struct FinalHookReadHandler {
     read: Arc<Mutex<Option<ReadObs>>>,
@@ -337,7 +337,7 @@ fn hook_fixture(
 /// Final hook reads settled state — simple: after one retry the final
 /// `after_commit` reads attempt 2's `wishlist` — the post-settle read
 /// contract survives a retry. (The final context is already current here,
-/// so this arm is the green baseline; the stamp's load-bearing case is
+/// so this arm is the green baseline; the redispatch step matters in
 /// the nested arm.)
 #[tokio::test]
 async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
@@ -369,7 +369,7 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
 /// attempts during the outer attempt, so the final context of the outer
 /// attempt is stale. The settle step gives the hook a current context, so the
 /// read of `after_commit` still sees the settled `wishlist`. Without the
-/// `redispatch` stamp in `fire_apply_hooks`, the read fails `Terminated`.
+/// `redispatch` step in `fire_apply_hooks`, the read fails `Terminated`.
 #[tokio::test]
 async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
@@ -388,8 +388,8 @@ async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     assert_eq!(
         read.lock().clone(),
         Some(ReadObs::Value(Some(json!({ "attempt": 2_i32 })))),
-        "the stamp gives the final hook the current scope, so its read sees the settled wishlist \
-         despite the inner retry's resets",
+        "the redispatch step gives the final hook the current scope, so its read sees the settled \
+         wishlist despite the inner retry's resets",
     );
     assert_eq!(
         committed_json_value(&cell_store, state_key, "wishlist").await?,

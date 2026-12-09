@@ -133,6 +133,15 @@ fn run_checkpoints_record_each_id_once() -> Result<()> {
     Ok(())
 }
 
+/// A rollback in a later call of a run keeps the writes of the earlier calls.
+/// The head settles alone, and the other three messages run as one. The first
+/// call of a run writes the base layer, so the rollback is in the third call.
+#[test]
+fn run_rollback_keeps_the_earlier_calls() -> Result<()> {
+    let steps = [Step::Count, Step::Count, Step::Count, Step::Rollback];
+    paused(run(Script::one_key(&steps, 3))).map(drop)
+}
+
 /// A stage rejection splits the run of the timer and the poison. The run
 /// already flushed the timer, as a failed attempt can. The replay of the timer
 /// message sees that timer, and the key still settles as singles.

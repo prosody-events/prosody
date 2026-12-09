@@ -3,7 +3,7 @@
 
 use super::stage::{StageOp, cell_in};
 use super::{Fixture, Session, message, promote_staged, stage_one};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::marker::LaterIds;
@@ -225,8 +225,8 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                 MultiOutcome::Abort => drop(stage_one(&session).await?),
                 MultiOutcome::Retry => {
                     let _ = session.stage_attempt(LaterIds::default()).await;
-                    session.reset(RepinProof::for_test()).await;
-                    let next = session.repin(RepinProof::for_test());
+                    session.reset(DispatchProof::for_test()).await;
+                    let next = session.in_dispatch(DispatchProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;
                     let stage = stage_one(&next).await?;
                     fx.dedup.insert(dedup).await?;

@@ -1,8 +1,7 @@
 //! The run state of an attempt gate: the call count, the handler timeout, and
 //! the dedup ids of a run.
 //!
-//! A run keeps its gate open from its first call to its end. Each call starts
-//! with its own epoch, so a handle of an earlier call fails `Terminated`.
+//! A run keeps its gate open from its first call to its end.
 
 use super::{AttemptGate, AttemptStatus};
 use crate::batch::tables::{Locked, Tables};

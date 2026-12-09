@@ -9,7 +9,7 @@ use super::sealed::{
 use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::middleware::{MarkerWrite, RepinProof};
+use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
@@ -139,14 +139,10 @@ where
         self.inner.attempt_gate.ended().await;
     }
 
-    async fn reset(&self, _proof: RepinProof) {
-        // One gate hold spans the restore, the discard, and the reopen.
-        // Separate steps would let a stale queued write take the gate after
-        // the clear. That write would then survive into the next attempt. The
-        // hold also waits for each running session op, so the discard sees no
-        // concurrent write. A handler must not hold a session op without
-        // polling it.
-        let permit = self.inner.gate.read().await;
+    async fn reset(&self, _proof: DispatchProof) {
+        // One gate hold spans the restore, the discard, and the reopen; see
+        // [`StateLifecycle::reset`].
+        let permit = self.inner.gate.lock().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
         let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
@@ -165,17 +161,17 @@ where
         }
     }
 
-    fn repin(&self, _proof: RepinProof) -> Self {
+    fn in_dispatch(&self, _proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.clone(),
             scope: self.inner.attempt_gate.dispatch_scope(),
         }
     }
 
-    fn in_call(&self, call: CallScope) -> Self {
+    fn in_call(self, call: CallScope) -> Self {
         Self {
-            inner: self.inner.clone(),
             scope: call.into(),
+            ..self
         }
     }
 }

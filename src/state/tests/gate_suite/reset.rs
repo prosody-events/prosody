@@ -1,4 +1,5 @@
-//! Attempt resets fence stale handles and preserve current writes.
+//! Attempt resets and call returns fence stale handles and preserve current
+//! writes.
 
 use super::*;
 use crate::batch::attempt;
@@ -69,7 +70,7 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 //
 // A handle, stream, or session clone keeps the scope it got when it was made.
 // Every cell op fails `Terminated` once a reset opened a later attempt. These
-// pins drive `reset` and `repin` directly through `RepinProof::for_test()` at
+// pins drive `reset` and `in_dispatch` directly through `DispatchProof::for_test()` at
 // the typed layer, so each fence rule is isolated. The property
 // `prop_handles_work_only_in_their_scope` covers a plain op of a stale handle.
 
@@ -123,7 +124,7 @@ pub(super) async fn settle_and_verify(
 /// partial `Vec`. `ensure_live` fences at the first `raw_get_many` before any
 /// cell is read, and the `Result<Vec<_>>` shape makes a partial answer
 /// unrepresentable. Red-proven by deleting the scope term of
-/// `is_terminated`: the stale `get_many` then answers live.
+/// `KeyedStateSession::is_terminated`: the stale `get_many` then answers live.
 #[test]
 pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
     runtime()?.block_on(async {
@@ -134,7 +135,7 @@ pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
             .map_err(|e| eyre!("bind: {e}"))?;
 
         // Attempt boundary: discard and reopen. `map` keeps the stale scope.
-        session.reset(RepinProof::for_test()).await;
+        session.reset(DispatchProof::for_test()).await;
 
         match Box::pin(map.get_many(&[0, 1, 2])).await {
             Err(ref e) if map_item_terminated(e) => {}
@@ -157,10 +158,10 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Attempt boundary, then seed N+1's dirty through a live (repin-ed)
+        // Attempt boundary, then seed N+1's dirty through a live (rescoped)
         // handle over the SAME collection.
-        session.reset(RepinProof::for_test()).await;
-        let live = session.repin(RepinProof::for_test());
+        session.reset(DispatchProof::for_test()).await;
+        let live = session.in_dispatch(DispatchProof::for_test());
         let live_handle = value_state::<JsonCodec>("v")
             .bind(&live)
             .map_err(|e| eyre!("bind: {e}"))?;
@@ -222,7 +223,7 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
         // Reset queues on the gate FIRST (behind the parked fill).
         let reset_task = spawn({
             let session = session.clone();
-            async move { session.reset(RepinProof::for_test()).await }
+            async move { session.reset(DispatchProof::for_test()).await }
         });
         let_task_park().await;
         // The stale set queues on the gate SECOND (behind reset).
@@ -266,8 +267,9 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
 /// it. A parked fill holds the gate while the handler queues the `set` and
 /// returns. The release then lets the `set` take the gate after the return,
 /// before the stage. The leaf of a single attempt ends the call before it
-/// stages, so this is the one place a property over attempt points cannot
-/// reach. Red-proven by an empty `Drop` of `LiveCall` together with no call
+/// stages, so a property over attempt points cannot reach this case. The
+/// other such case is `a_return_during_a_serve_ends_the_call_at_once` in the
+/// batch gate tests. Red-proven by an empty `Drop` of `LiveCall` together with no call
 /// end in `take_attempt`: either one alone ends the call before the stage.
 /// The `set` then joins the attempt, and the stage is `Staged`.
 #[test]
@@ -291,18 +293,20 @@ pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()>
                 timeout(HANG_GUARD, fx.holds.read().entered()).await?;
                 let set = spawn(async move { handle.set(Value::from("B")).await });
                 let_task_park().await;
-                returned_tx.send(()).ok();
+                returned_tx
+                    .send(())
+                    .map_err(|()| eyre!("the release future dropped"))?;
                 Ok::<_, Report>((get, set))
             }
         });
         let release = async {
-            returned_rx.await.ok();
+            returned_rx.await?;
             fx.holds.read().release();
+            Ok::<_, Report>(())
         };
-        let (ended, ()) = join!(leaf, release);
-        let Ok(ended) = ended else {
-            bail!("the attempt failed");
-        };
+        let (ended, released) = join!(leaf, release);
+        released?;
+        let ended = ended.map_err(|e| eyre!("the attempt failed: {e:?}"))?;
         let (get, set) = ended.into_parts().0;
         timeout(HANG_GUARD, get)
             .await??

@@ -6,7 +6,7 @@
 //! admission must then project each late cell to its committed base.
 
 use super::{Fixture, Session, message, promote_staged, stage_one};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::CellKey;
 use crate::state::marker::LaterIds;
@@ -198,7 +198,7 @@ async fn run(trace: LateTrace) -> Result<()> {
                 .ok_or_else(|| eyre!("attempt 1 must stage {id:?}"))?,
         );
     }
-    session.reset(RepinProof::for_test()).await;
+    session.reset(DispatchProof::for_test()).await;
     for id in &ids {
         ensure!(fx.cells.provisional_coordinates(id).await.is_empty());
         ensure!(fx.cells.unsettled_marker_of(id).await.is_none());
@@ -224,7 +224,7 @@ async fn run(trace: LateTrace) -> Result<()> {
     }
 
     // Attempt 2 stages with a new stage id. Then the cut applies.
-    let next = session.repin(RepinProof::for_test());
+    let next = session.in_dispatch(DispatchProof::for_test());
     write(&next, &names, &trace.second).await;
     let staged: Vec<_> = (0..ids.len())
         .filter(|&collection| trace.second.keys().any(|cell| cell.0 == collection))

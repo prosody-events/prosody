@@ -5,7 +5,7 @@ use super::gate::CallScope;
 use super::held::{Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -26,16 +26,14 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub struct HoldingContext<C, O> {
     inner: C,
     outbox: O,
-    /// `Some` during a handler call: the state handles of this context work
-    /// only during that call. `None` in a hook: the handles keep the scope of
-    /// the inner context.
+    /// `Some` during a handler call: the handles of this context work only
+    /// during that call. `None` in a hook or for a context without a session:
+    /// the handles keep the scope of the inner context.
     call: Option<CallScope>,
 }
 
 impl<C: EventContext, O> HoldingContext<C, O> {
-    /// The context over `inner`, whose sends go to `outbox`. The leaf gives
-    /// each handler call its `call` scope. Hooks and contexts without a
-    /// session pass `None`.
+    /// The context over `inner`, whose sends go to `outbox`.
     pub(crate) fn new(inner: C, outbox: O, call: Option<CallScope>) -> Self {
         Self {
             inner,
@@ -159,8 +157,8 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     /// Reads the timers, then applies every held call of the attempt under
-    /// the gate mutex. After the attempt ends, the read gives the timers as
-    /// they are.
+    /// the gate mutex. Outside a live handler call, the read gives the timers
+    /// as they are.
     fn scheduled(
         &self,
         timer_type: TimerType,
@@ -203,17 +201,10 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     where
         DESC: StateDescriptor,
     {
-        match self.call {
-            Some(_) => registered.descriptor().bind(&self.session()?),
-            None => self.inner.state(registered),
-        }
+        registered.descriptor().bind(&self.session()?)
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
-        Self {
-            inner: self.inner.redispatch(proof),
-            outbox: self.outbox.clone(),
-            call: self.call,
-        }
+    fn redispatch(&self, proof: DispatchProof) -> Self {
+        Self::new(self.inner.redispatch(proof), self.outbox.clone(), self.call)
     }
 }

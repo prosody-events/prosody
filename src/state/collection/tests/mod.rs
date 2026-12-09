@@ -22,7 +22,7 @@ use super::{
     StateSession, collection_layout, collection_methods, decode_cell,
 };
 use crate::codec::{I64Codec, I64CodecError};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::loader::MemoryLoader;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;

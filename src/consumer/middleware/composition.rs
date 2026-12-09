@@ -47,8 +47,7 @@ pub trait FallibleHandlerProvider: Send + Sync + 'static {
 /// event's state. A successful handler call closes the state before it
 /// returns to the middleware. So write state before you call the inner
 /// handler. After the inner handler returns `Ok`, a write fails and a read
-/// still works. A handle from the handler's context works only during that
-/// handler call.
+/// still works.
 pub trait HandlerMiddleware<P: Send + Sync + 'static> {
     /// The provider type that wraps another fallible handler provider.
     ///

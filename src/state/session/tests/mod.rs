@@ -5,8 +5,8 @@
 //! Checkpoints form an irreversible committed base. A successful
 //! attempt stage drains the overlay and stores one frozen stage.
 //!
-//! Focused tests cover collection isolation, terminated handles, stage retry,
-//! and the durable marker. Middleware tests exercise the settlement boundary.
+//! Focused tests cover collection isolation, stage retry, and the durable
+//! marker. The `scopes` property covers the lifetime of each handle. Middleware tests exercise the settlement boundary.
 
 use super::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::codec::JsonCodec;
@@ -355,7 +355,7 @@ async fn promote_staged(fx: &Fixture, staged: super::sealed::Staged<TestStore, (
 /// The seams **arrange** state; they never model a mutation. Each seeding seam
 /// takes the operation gate — so a seed serializes against a concurrent scoped
 /// operation rather than tearing one — but skips the mutator admission order
-/// (stale pin, closed session, termination), which is what the real handles
+/// (ended scope, closed session, termination), which is what the real handles
 /// exercise in the gate suite. A seed therefore succeeds on a session a handle
 /// would refuse, which is the point: a test can seed the state a refusal is
 /// asserted against. Consecutive seeds are not one atomic unit; each releases

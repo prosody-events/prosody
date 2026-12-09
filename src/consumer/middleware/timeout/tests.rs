@@ -251,7 +251,7 @@ fn prop_timeout_cancels_only_an_overrun() {
         timeout: Option<u8>,
         failing: bool,
         // The attempt gate: whether the delay runs in the phases, and whether
-        // an earlier attempt of the session closed the gate.
+        // an earlier attempt ran its phases before a reset.
         (phases, stale): (bool, bool),
         timer: bool,
     ) -> color_eyre::Result<()> {

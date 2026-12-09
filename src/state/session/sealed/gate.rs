@@ -8,17 +8,19 @@ use std::time::Duration;
 use tokio::sync::{Mutex as TokioMutex, MutexGuard};
 use tokio::time::timeout;
 
-/// How long a gate close waits between rate-limited warnings while a
+/// How long a close of the state waits between rate-limited warnings while a
 /// still-running session op holds the gate.
 const GATE_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Counts each wait to close the gate, at the attempt stage or at settle, that
-/// lasts past a warn interval. It adds one per tick (see
+/// Counts each wait for the session gate at a close of the state, at the
+/// attempt stage or at settle, that lasts past a warn interval. It adds one per tick (see
 /// [`SessionGate::acquire`]).
 static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_counter("prosody.state.settle_gate_waits")
-        .with_description("Waits to close the session gate that last past a warn interval")
+        .with_description(
+            "Waits for the session gate at a close of the state that last past a warn interval",
+        )
         .with_unit("{wait}")
         .build()
 });
@@ -71,12 +73,13 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// the end of a successful attempt holds the permit across the stage.
 ///
 /// Settle closes the state again. It holds the permit across the promote, the
-/// dedup record, and the source commit. After the close, mutators fail with
-/// [`StateAccessError::SessionClosed`]. The check runs after the op acquires
+/// dedup record, and the source commit. After the close, a middleware handle
+/// fails [`StateAccessError::SessionClosed`] on a write. The batch
+/// `Lifecycle` says what every other handle may do. The check runs after the op acquires
 /// the gate. So an op that waited for the close fails and does not change a
 /// session that the stage already read.
 ///
-/// Reads still proceed. A read between the attempt stage and settle projects
+/// A middleware handle still reads. A read between the attempt stage and settle projects
 /// the committed value of each staged cell. A read after settle observes the
 /// settled state, as the apply hooks require.
 ///
@@ -94,8 +97,8 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// A second shape is **detaching** a session clone, handle, or scan stream
 /// into a task that outlives its scope. A detached clone fails where it takes
 /// effect, per the attempt gate's lifecycle. A stream checks at each
-/// emission, so no buffered item crosses the end of its scope. The fence is
-/// the backstop, not a license to detach.
+/// emission, so no buffered item crosses the end of its scope. The lifecycle
+/// is the backstop, not a license to detach.
 ///
 /// Perf posture: uncontended for any handler that does not `join!` its
 /// session ops — one uncontended tokio `Mutex` lock per op; the gate
@@ -113,7 +116,7 @@ impl SessionGate {
     }
 
     /// Acquires the gate for one operation.
-    pub(crate) async fn read(&self) -> OpPermit<'_> {
+    pub(crate) async fn lock(&self) -> OpPermit<'_> {
         OpPermit {
             _guard: self.inner.lock().await,
         }
@@ -156,10 +159,10 @@ impl SessionGate {
 /// engine's read state and the hold [`SessionGate::acquire`] returns, and a
 /// mutator's [`MutatePermit`] derefs to it. The read-vs-mutate split
 /// encodes write admission, **not** shared-vs-exclusive access: both permits
-/// are exclusive holds (a session read is not pure — a point-get miss does
-/// durable read-repair and publishes a cache fill, which KV4's
-/// fill-vs-write-through exclusion assumes runs under full
-/// mutual exclusion). [`SessionGate`] owns the conventional half of the
+/// are exclusive holds. A session read is not pure. A point-get miss does
+/// durable read-repair and publishes a cache fill. KV4's
+/// fill-vs-write-through exclusion assumes that this runs under full mutual
+/// exclusion. [`SessionGate`] owns the conventional half of the
 /// contract: one acquire per public op, no re-acquire beneath it, same
 /// session.
 pub struct OpPermit<'a> {
@@ -169,8 +172,7 @@ pub struct OpPermit<'a> {
 /// A held gate permit that additionally witnesses a session **mutation**.
 ///
 /// Minted only through [`Self::witness`], from a held read permit once the
-/// caller has sequenced the mutator admission order (scope → closed →
-/// termination — see the session's `mutate_permit`). The write engine's
+/// caller has applied the session's `check_write_admission`. The write engine's
 /// `validate_write` and journal `apply`
 /// (`crate::state::collection::owner`) demand `&MutatePermit<'_>`, which is
 /// the owner engine's write state. A read permit at a write does not

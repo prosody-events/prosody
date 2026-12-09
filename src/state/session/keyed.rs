@@ -33,7 +33,7 @@ where
 {
     pub(super) inner: Arc<SessionInner<B, L>>,
     /// The scope of this clone. [`Clone`] copies it. Only
-    /// [`StateLifecycle::repin`] and [`StateLifecycle::in_call`] make a clone
+    /// [`StateLifecycle::in_dispatch`] and [`StateLifecycle::in_call`] make a clone
     /// with another scope.
     pub(super) scope: HandleScope,
 }
@@ -117,7 +117,7 @@ where
     /// Acquires the session operation gate for one command — the owner
     /// engine's read state. See [`SessionGate`].
     pub(in crate::state) async fn permit(&self) -> OpPermit<'_> {
-        self.inner.gate.read().await
+        self.inner.gate.lock().await
     }
 
     /// What this clone's handles may do now, per its scope.
@@ -242,25 +242,12 @@ where
         }
     }
 
-    /// Acquires the operation gate for a mutator, then applies the one total
-    /// admission order under the held permit before returning the witness:
-    ///
-    /// 1. **scope**: a handle whose scope ended errors
-    ///    [`StateAccessError::Terminated`].
-    /// 2. **closed**: the state closed, so a mutation of the current attempt
-    ///    errors [`StateAccessError::SessionClosed`].
-    /// 3. **termination**: shutdown or cancellation errors
-    ///    [`StateAccessError::Terminated`].
-    ///
-    /// The closed check runs before the termination check. So a mutation of
-    /// the current attempt after the close classifies `SessionClosed`, even
-    /// under shutdown or cancellation.
+    /// Takes the operation gate, then applies [`Self::check_write_admission`]
+    /// under the permit.
     ///
     /// # Errors
     ///
-    /// [`StateAccessError::Terminated`] for an ended scope or a
-    /// shutting-down/cancelled session, or [`StateAccessError::SessionClosed`]
-    /// once the state has closed.
+    /// As [`Self::check_write_admission`].
     pub(in crate::state) async fn mutate_permit(
         &self,
     ) -> Result<MutatePermit<'_>, StateAccessError> {
@@ -271,12 +258,17 @@ where
 
     /// The one total write-admission order, applied under a held `permit` — the
     /// single definition [`Self::mutate_permit`] runs to mint its witness and
-    /// the owner engine re-runs before each staged mutation. See
-    /// [`Self::mutate_permit`] for the order and why it is that order.
+    /// the owner engine re-runs before each staged mutation.
+    ///
+    /// A handle whose scope ended fails `Terminated`. A middleware handle after
+    /// the close fails `SessionClosed`, also under shutdown. Otherwise
+    /// shutdown or cancellation fails `Terminated`. The permit keeps the close
+    /// out until the operation ends.
     ///
     /// # Errors
     ///
-    /// As [`Self::mutate_permit`].
+    /// [`StateAccessError::Terminated`] or [`StateAccessError::SessionClosed`],
+    /// as above.
     pub(in crate::state) fn check_write_admission(
         &self,
         _permit: &OpPermit<'_>,

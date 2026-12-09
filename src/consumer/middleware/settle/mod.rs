@@ -15,9 +15,6 @@
 //! shapes in [`sources`]. A rejected stage records no dedup id. The sources
 //! commit only after state resolution.
 //!
-//! Apply hooks run after the permit drops. The boundary gives their context the
-//! current middleware scope, so reads observe the settled state.
-//!
 //! A whole checkpoint in a run also records the dedup ids of the messages
 //! that it completed, through [`checkpoint`].
 
@@ -110,10 +107,10 @@ pub struct MarkerWrite(());
 /// an earlier scope cannot give itself the current scope.
 ///
 /// It is `pub` because the public [`EventContext::redispatch`] names it.
-pub struct RepinProof(());
+pub struct DispatchProof(());
 
-impl RepinProof {
-    /// Makes a proof for tests that call `reset`, `repin`, or `redispatch`.
+impl DispatchProof {
+    /// Makes a proof for tests that call `reset`, `in_dispatch`, or `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
@@ -127,15 +124,12 @@ impl RepinProof {
 /// it only rebuilds.
 pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     if let Ok(session) = settle_lifecycle(&context) {
-        session.reset(RepinProof(())).await;
+        session.reset(DispatchProof(())).await;
     }
-    context.redispatch(RepinProof(()))
+    context.redispatch(DispatchProof(()))
 }
 
-/// The step between two calls of a run. Merges the writes of call k into the
-/// base of the buffer, and keeps the dirty overlay. The context keeps its
-/// scope. The leaf gives each call a new call scope, so a handle of call k
-/// fails in call k + 1.
+/// The step between two calls of a run. See [`StateLifecycle::next_call`].
 pub(crate) async fn next_call<C: EventContext>(context: &C) {
     if let Ok(session) = settle_lifecycle(context) {
         session.next_call().await;
@@ -236,7 +230,7 @@ where
         }
     };
 
-    // Hold the closed gate until the sources commit, so a queued read sees
+    // Hold the gate after the close until the sources commit, so a queued read sees
     // the settled state.
     let permit = lifecycle.close_gate().await;
     let alert = RetryAlert::default();
@@ -345,7 +339,7 @@ where
 /// each result that it returns. A run has a source for each message and a
 /// result for each call.
 ///
-/// The closed gate protects the dirty overlay discard. Admission resolves
+/// The held gate of the closed state protects the dirty overlay discard. Admission resolves
 /// durable residue before the next dispatch. Hook reads see the committed
 /// values, including the values of any successful checkpoint.
 pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
@@ -364,7 +358,7 @@ where
     }
 }
 
-/// Abandons the sources under the held closed gate. Leaves the attempt's
+/// Abandons the sources under the held gate, after the close. Leaves the attempt's
 /// stage result to admission, awaits `aborted`, and discards the dirty
 /// overlay. Then it releases the gate and calls `after_abort` for each
 /// result. The permit proves that the caller holds a session gate, which is
@@ -414,7 +408,7 @@ fn record_required<L: StateLifecycle>(
 /// is the only site that fires an apply hook.
 ///
 /// Each hook gets the context with the middleware scope of the current
-/// attempt, through a [`RepinProof`]. Inner retry resets open new attempts, so
+/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
 /// the final context can have an old scope, and each hook read would fail
 /// `Terminated`. A leaked clone keeps its old scope.
 async fn fire_apply_hooks<T, C>(
@@ -426,7 +420,7 @@ async fn fire_apply_hooks<T, C>(
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
-    let stamped = || context.redispatch(RepinProof(()));
+    let stamped = || context.redispatch(DispatchProof(()));
     if commit {
         for result in results {
             handler.after_commit(stamped(), result).await;

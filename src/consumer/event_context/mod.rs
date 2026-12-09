@@ -17,7 +17,7 @@ use crate::batch::{
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::{RepinProof, checkpoint};
+use crate::consumer::middleware::{DispatchProof, checkpoint};
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::ClassifyError;
 use crate::loader::MessageLoader;
@@ -266,12 +266,12 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// cheap `Arc`-backed clone of the session, so it is `Send + Sync +
     /// 'static`; repeated binds of one collection share the per-event
     /// transaction.
+    ///
     /// A state handle works only during the handler call that got it, so
     /// await all state work before the handler returns. A task that keeps a
     /// handle gets [`StateAccessError::Terminated`] after the return. A handle
     /// from a middleware's context works until Prosody closes the event's
     /// state. See [`HandlerMiddleware`](crate::consumer::middleware::HandlerMiddleware).
-    ///
     ///
     /// # Errors
     ///
@@ -354,7 +354,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// Rebuilds this context with the middleware scope of the session's
     /// current attempt.
     /// Wrapper contexts forward it, as they forward [`state`](Self::state). It
-    /// needs a [`RepinProof`], which only the `settle` module can make. A
+    /// needs a [`DispatchProof`], which only the `settle` module can make. A
     /// leaked stale clone cannot rebuild itself.
     ///
     /// The leaf rebuilds into a fresh inner cell, so a leaked clone of the
@@ -362,7 +362,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// context stays invalidated. Wrapper contexts forward to their inner
     /// context, so the fence reaches the whole stack.
     #[must_use]
-    fn redispatch(&self, proof: RepinProof) -> Self;
+    fn redispatch(&self, proof: DispatchProof) -> Self;
 
     /// Return a boxed, type-erased event context for the FFI seam.
     ///

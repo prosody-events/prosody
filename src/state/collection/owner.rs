@@ -236,10 +236,8 @@ where
 {
 }
 
-/// Guards every owner command: a session whose partition is shutting down,
-/// whose event is cancelled, or whose scope no longer allows a read (a handle
-/// or stream leaked past its scope) refuses with
-/// [`StateAccessError::Terminated`]. The published reader has no such
+/// Refuses every owner command with [`StateAccessError::Terminated`] when
+/// [`KeyedStateSession::is_terminated`]. The published reader has no such
 /// state, so its engine needs no counterpart.
 ///
 /// # Errors

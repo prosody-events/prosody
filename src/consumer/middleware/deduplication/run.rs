@@ -7,7 +7,7 @@
 //!
 //! The fold calls the inner handler once for each message, in offset order,
 //! on one session. Between two calls, the session merges the writes of the
-//! earlier call and keeps its dirty overlay. After each call, the fold stops
+//! earlier call into its dirty overlay. After each call, the fold stops
 //! the run on these rules, in this order:
 //!
 //! - A terminal error abandons the run.
@@ -93,11 +93,11 @@ where
             context: &context,
         };
 
-        let call = |context: &C, message: &Source<T::Payload>| {
+        let call = |message: &Source<T::Payload>| {
             let call = self.inner.call(context.clone(), message.message().clone());
             call.instrument(message.span())
         };
-        let first = match step::<T>(call(&context, run.head()).await) {
+        let first = match step::<T>(call(run.head()).await) {
             AfterCall::Next(output) => output,
             AfterCall::Stop(stop, result) => {
                 return stopped(&self.inner, context.clone(), stop, run, vec![result]).await;
@@ -111,7 +111,7 @@ where
                 break;
             }
             next_call(&context).await;
-            match step::<T>(call(&context, &run.messages()[index]).await) {
+            match step::<T>(call(&run.messages()[index]).await) {
                 AfterCall::Next(output) => rest.push(output),
                 AfterCall::Stop(stop, result) => {
                     let calls = once(Ok(first))

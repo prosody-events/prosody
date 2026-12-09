@@ -22,9 +22,9 @@ use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
 use tokio::select;
 
-/// The cleanup of one attempt on its attempt gate and its row. Its drop closes
-/// the gate, empties each used slot, and returns the row. The drop runs on every
-/// exit, including a dropped future or a panic.
+/// The cleanup of one attempt on its attempt gate and its row. Its drop takes
+/// the open attempt out of the gate, empties each used slot, and returns the
+/// row. The drop runs on every exit, including a dropped future or a panic.
 pub(super) struct AttemptCleanup<'a, T: Tables> {
     gate: &'a AttemptGate,
     tables: &'a T,
@@ -32,7 +32,7 @@ pub(super) struct AttemptCleanup<'a, T: Tables> {
 }
 
 impl<'a, T: Tables> AttemptCleanup<'a, T> {
-    /// The cleanup of an attempt on `gate`, before the gate closes.
+    /// The cleanup of an attempt on `gate`, before it takes the attempt.
     pub(super) fn new(gate: &'a AttemptGate, tables: &'a T) -> Self {
         Self {
             gate,
@@ -132,10 +132,10 @@ where
     Err(error)
 }
 
-/// Ends an attempt whose calls returned `output`: closes the gate, runs both
-/// phases, and stages keyed state with `list`. A live guard fails the
-/// attempt. A failed end aborts each object. The phases metric records the
-/// time from the close to the end of phase 2.
+/// Ends an attempt whose calls returned `output`: takes the attempt out of the
+/// gate, runs both phases, and stages keyed state with `list`. A live guard
+/// fails the attempt. A failed end aborts each object. The phases metric
+/// records the time from that take to the end of phase 2.
 pub(super) async fn finish<T, O, C, Out, E>(
     mut cleanup: AttemptCleanup<'_, T>,
     output: Out,
@@ -172,13 +172,14 @@ where
 /// Polls the handler call. Beside it, serves the tickets of commits in order.
 /// A serve moves the held work out, runs both phases on it and on the objects
 /// used so far, and answers the ticket. The call keeps running during a
-/// serve. When the call returns during a serve, the serve ends first. The
-/// first failed serve ends the serves, and returns with the call's output.
+/// serve. When the call returns during a serve, the call ends at once, and
+/// then the serve ends. The first failed serve ends the serves, and returns
+/// with the call's output.
 ///
 /// The leaf handler serves the commits, because only the leaf handler knows
 /// the batch types. The caller pins the call, so the attempt's future holds it
-/// once. The call returns when `serve` returns or drops, because `serve` owns
-/// its [`LiveCall`].
+/// once. `serve` owns the [`LiveCall`], so the call also ends when `serve`
+/// drops.
 pub(super) async fn serve<T, C, O, F>(
     live: LiveCall<'_>,
     tables: &T,
@@ -226,7 +227,10 @@ where
         let failure = select! {
             biased;
             failure = &mut flush => failure,
-            output = &mut call => return (output, flush.await),
+            output = &mut call => {
+                drop(live);
+                return (output, flush.await);
+            }
         };
         if failure.is_some() {
             return (call.await, failure);

@@ -1,9 +1,9 @@
 //! Event context state owned by the assigned partition.
 
 use super::{
-    Arc, ArcSwapOption, AsyncFnOnce, CompactDateTime, Educe, Empty, EventContext, EventSession,
-    Future, FutureExt, Instrument, Key, MessageLoader, Registered, RepinProof, ShutdownPhase, Span,
-    StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
+    Arc, ArcSwapOption, AsyncFnOnce, CompactDateTime, DispatchProof, Educe, Empty, EventContext,
+    EventSession, Future, FutureExt, Instrument, Key, MessageLoader, Registered, ShutdownPhase,
+    Span, StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
     TimerRequest, TimerType, TriggerStore, display, ready, select, timer_span, watch,
 };
 use crate::batch::BatchAccessError;
@@ -215,10 +215,10 @@ where
         registered.descriptor().bind(&inner.session)
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
+    fn redispatch(&self, proof: DispatchProof) -> Self {
         let guard = self.inner.load();
         let Some(inner) = guard.as_ref() else {
-            // Invalidated context: nothing to re-pin, and re-pin must never
+            // Invalidated context: nothing to rescope, and a rescope must never
             // resurrect it — return an equally-invalidated (stateless) clone.
             return self.clone();
         };
@@ -226,16 +226,16 @@ where
         // context share the OLD Arc (old session, old scope) and stay fenced,
         // while the new session shares the SAME `SessionInner`. Only its scope
         // differs.
-        let repinned = Inner {
+        let rebuilt = Inner {
             key: inner.key.clone(),
             shutdown_rx: inner.shutdown_rx.clone(),
             message_cancel_tx: inner.message_cancel_tx.clone(),
             message_cancel_rx: inner.message_cancel_rx.clone(),
             timers: inner.timers.clone(),
-            session: inner.session.repin(proof),
+            session: inner.session.in_dispatch(proof),
         };
         Self {
-            inner: Arc::new(ArcSwapOption::new(Some(Arc::new(repinned)))),
+            inner: Arc::new(ArcSwapOption::new(Some(Arc::new(rebuilt)))),
         }
     }
 

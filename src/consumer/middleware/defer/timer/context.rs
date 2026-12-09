@@ -19,7 +19,7 @@ use crate::Key;
 use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::{context_with_parent, mark_failed};
@@ -172,8 +172,8 @@ where
         self.inner.state(registered)
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
-        // Forward the re-pin to the inner context (compiler-enforced, like
+    fn redispatch(&self, proof: DispatchProof) -> Self {
+        // Forward the rescope to the inner context (compiler-enforced, like
         // `state`); the store/key are cheap clones this wrapper owns.
         Self {
             inner: self.inner.redispatch(proof),

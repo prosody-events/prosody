@@ -12,6 +12,7 @@ use crate::batch::{
     FlushError, HoldingContext, PhaseFailure, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::next_attempt;
 use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingSession, cart, committed_json_value, recording_session,
@@ -23,7 +24,7 @@ use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::StageStatus;
 use crate::state::{EventRef, StateKey};
-use color_eyre::eyre::{Result, bail, ensure};
+use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::join;
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// A keyed-state `commit()` that finds a live guard fails `Busy`, writes
@@ -46,7 +48,7 @@ async fn busy_commit_writes_nothing() -> Result<()> {
         cart.set(json!(1_u8)).await?;
         let committed = cart.commit().await.map(drop);
         drop(guard);
-        Ok::<_, color_eyre::Report>(committed)
+        Ok::<_, Report>(committed)
     }))
     .await?;
 
@@ -84,17 +86,17 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
             view.called(0, Call::Flush).await;
             let early = committed_json_value(stored, key.clone(), "cart").await?;
             cart.set(json!(2_u8)).await?;
-            Ok::<_, color_eyre::Report>(early)
+            Ok::<_, Report>(early)
         };
         let first = async {
             drop(context.batch(&a)?);
             cart.set(json!(1_u8)).await?;
             cart.commit().await?;
-            Ok::<_, color_eyre::Report>(())
+            Ok::<_, Report>(())
         };
         let (early, first) = join(later, first).await;
         first?;
-        Ok::<_, color_eyre::Report>((early?, committed_json_value(stored, key, "cart").await?))
+        Ok::<_, Report>((early?, committed_json_value(stored, key, "cart").await?))
     }))
     .await?;
 
@@ -141,7 +143,8 @@ async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
     Ok(())
 }
 
-/// An access after the handler call has returned fails `Terminated`. An access
+/// An access after the handler call has returned fails `Terminated`, also
+/// after a reset opens a later attempt that no call started yet. An access
 /// with the handle of another subscription, or on a context whose leaf has
 /// no batch tables, fails `Unregistered`. No refused access makes an object.
 #[tokio::test(start_paused = true)]
@@ -154,6 +157,65 @@ async fn accesses_outside_the_attempt_fail() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn erased_accesses_outside_the_attempt_fail() -> Result<()> {
     guarded(outside::<Erased>()).await?
+}
+
+/// A handler call that returns during the serve of a commit ends at once, and
+/// then the serve ends. While the serve flush still runs, the waiting commit
+/// fails `Terminated`. A batch use and a keyed-state write through the
+/// handles of the call also fail `Terminated`.
+///
+/// Red-proofs: without the `drop(live)` in `serve`, the commit waits for the
+/// held flush, and the hang guard fires. Without the wake in the drop of
+/// `LiveCall`, the commit never wakes, and the hang guard fires.
+#[tokio::test(start_paused = true)]
+async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
+    let log = Log::default();
+    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
+    let (context, ..) = cart_context()?;
+    let (kept_tx, kept_rx) = oneshot::channel();
+    let (view, a, outer) = (&log, &a, context.clone());
+    let late = Fault {
+        late: true,
+        ..Fault::default()
+    };
+    let handler = attempt(&tables, context, |holding| async move {
+        holding.batch(a)?.hold(0, late);
+        let cart = holding.state(Registered::new(cart()))?;
+        cart.set(json!(1_u8)).await?;
+        let kept = (holding, cart);
+        kept_tx.send(kept).map_err(|_| eyre!("the check dropped"))?;
+        view.called(0, Call::Flush).await;
+        Ok::<_, Report>(())
+    });
+    let check = async {
+        let (kept, cart) = kept_rx.await?;
+        let committed = cart.commit().await.map(drop);
+        ensure!(
+            matches!(
+                committed,
+                Err(CellStateError::Access(StateAccessError::Terminated))
+            ),
+            "the commit gave {committed:?}"
+        );
+        let used = kept.batch(a).map(drop);
+        ensure!(
+            used == Err(BatchAccessError::Terminated),
+            "the batch use gave {used:?}"
+        );
+        let set = cart.set(json!(2_u8)).await.map(drop);
+        ensure!(
+            matches!(
+                set,
+                Err(CellStateError::Access(StateAccessError::Terminated))
+            ),
+            "the set gave {set:?}"
+        );
+        outer.cancel();
+        Ok::<_, Report>(())
+    };
+    let (result, checked) = guarded(join(handler, check)).await?;
+    checked?;
+    output(result)
 }
 
 /// A failed flush during a commit fails the commit with the flush's
@@ -172,7 +234,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
         context.batch(&a)?.hold(0, fault);
         let cart = context.state(Registered::new(cart()))?;
         cart.set(json!(1_u8)).await?;
-        Ok::<_, color_eyre::Report>(cart.commit().await.map(drop))
+        Ok::<_, Report>(cart.commit().await.map(drop))
     }))
     .await?;
 
@@ -296,7 +358,8 @@ async fn outside<S: Subject>() -> Result<()> {
     let bare = output(bare.await)?;
     ensure!(bare == unregistered, "the bare accesses gave {bare:?}");
 
-    let inside = attempt(&tables, context(StageStatus::Ready), |holding| async move {
+    let outer = context(StageStatus::Ready);
+    let inside = attempt(&tables, outer.clone(), |holding| async move {
         let inside = refused(&holding, other);
         Ok::<_, ProbeError>((holding, inside))
     });
@@ -305,6 +368,9 @@ async fn outside<S: Subject>() -> Result<()> {
     let late = refused(&kept, handles);
     let terminated = [Some(BatchAccessError::Terminated); 2];
     ensure!(late == terminated, "the late accesses gave {late:?}");
+    drop(next_attempt(outer).await);
+    let stale = refused(&kept, handles);
+    ensure!(stale == terminated, "the stale accesses gave {stale:?}");
     ensure!(log.entries().is_empty(), "an access made an object");
     Ok(())
 }

@@ -185,10 +185,10 @@ pub(crate) use settle::{
     Many, MarkerWrite, One, RecordedAll, Settled, Settlement, SettlementHandler, abandon, abort,
     checkpoint, end_attempt, next_attempt, next_call, settle, split,
 };
-// `RepinProof` is named by the public `EventContext::redispatch` signature, so
+// `DispatchProof` is named by the public `EventContext::redispatch` signature, so
 // it must be publicly reachable — its constructor stays module-private, so the
 // re-export exposes only an unconstructable token (the `MarkerWrite` idiom).
-pub use settle::RepinProof;
+pub use settle::DispatchProof;
 
 #[cfg(test)]
 pub(crate) mod tests;

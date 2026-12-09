@@ -151,7 +151,7 @@ async fn plan_fences_after_its_last_item() -> Result<()> {
                 }
             }
 
-            session.reset(RepinProof::for_test()).await;
+            session.reset(DispatchProof::for_test()).await;
             match stream.next().await {
                 Some(Err(CellStateError::Access(StateAccessError::Terminated))) => {}
                 other => {

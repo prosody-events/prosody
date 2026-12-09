@@ -2,7 +2,7 @@
 //! events match an independent value model.
 
 use super::{Fixture, Session, TestStore, message, promote_staged, stage_one};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
 use crate::state::cell_key::Section;
@@ -379,7 +379,7 @@ async fn run(trace: Trace) -> Result<()> {
                 // Reset restores the stage. Probe the raw cells before the
                 // admission at the end of the loop, which would repair a
                 // skipped restore.
-                session.reset(RepinProof::for_test()).await;
+                session.reset(DispatchProof::for_test()).await;
                 assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
                 model = ev_model.floor.resolve(model);
             }

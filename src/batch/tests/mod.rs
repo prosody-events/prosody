@@ -166,7 +166,7 @@ where
     C: EventContext<State = UnavailableState<Value>>,
 {
     let session = context.state(Registered::new(LifecycleAccess))?;
-    let permit = session.gate().read().await;
+    let permit = session.gate().lock().await;
     session.attempt_view().flush(&permit).await.map(drop)
 }
 

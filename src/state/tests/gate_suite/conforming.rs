@@ -30,8 +30,8 @@ impl Arbitrary for ValueOp {
 /// `Terminated` would surface here as a failed property (the `?` propagates
 /// it). The subject is called for every generated op, so this is a real
 /// property, not a tautology. Red-proven by inverting the scope term of
-/// `is_terminated`: every conforming op then fences and the property's `?`
-/// fails.
+/// `KeyedStateSession::is_terminated`: each op that reaches `ensure_live` then
+/// fences, and the property's `?` fails.
 #[test]
 pub(super) fn conforming_within_attempt_never_fenced() {
     fn property(ops: Vec<ValueOp>) -> Result<bool> {

@@ -159,10 +159,13 @@ impl ScopeTrace {
                 Origin::Dispatch(a),
                 Point::Start(b) | Point::InCall(b, _) | Point::AfterReturn(b, _),
             ) if a == b => Outcome::Done,
-            (Origin::Dispatch(a), Point::AfterClose) if a == self.last() && write => {
-                Outcome::Closed
+            (Origin::Dispatch(a), Point::AfterClose) if a == self.last() => {
+                if write {
+                    Outcome::Closed
+                } else {
+                    Outcome::Done
+                }
             }
-            (Origin::Dispatch(a), Point::AfterClose) if a == self.last() => Outcome::Done,
             _ => Outcome::Terminated,
         }
     }

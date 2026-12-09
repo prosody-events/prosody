@@ -3,8 +3,8 @@
 use super::{AttemptGate, State};
 
 /// The lifecycle of one event's keyed state and batch work. The attempt gate
-/// holds it under its mutex. Only the named transitions on [`AttemptGate`]
-/// change it.
+/// holds it under its mutex. Only the transitions on [`AttemptGate`] and the
+/// drop of [`LiveCall`] change it.
 ///
 /// A handle works only while its [`HandleScope`] allows it:
 ///
@@ -80,8 +80,8 @@ pub(crate) struct LiveCall<'a> {
 }
 
 impl Epoch {
-    /// The next epoch. It wraps, because 2^64 steps never occur, and a
-    /// checked add would be a reachable panic.
+    /// The next epoch. It wraps without a check, because it never reaches
+    /// 2^64 steps.
     pub(super) fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
     }
@@ -112,25 +112,20 @@ impl State {
         }
     }
 
-    /// The tickets of the live call, when a handle of `scope` may write in
-    /// it.
-    pub(super) fn live_tickets(&mut self, scope: HandleScope) -> Option<&mut Tickets> {
-        let write = self.access(scope) == Access::Write;
-        match &mut self.lifecycle {
-            Lifecycle::CallLive(tickets) if write => Some(tickets),
-            _ => None,
-        }
+    /// Whether a handle of `scope` may write in a live call.
+    pub(super) fn writes_in_call(&self, scope: HandleScope) -> bool {
+        matches!(self.lifecycle, Lifecycle::CallLive(_)) && self.access(scope) == Access::Write
     }
 }
 
-impl LiveCall<'_> {
+impl<'a> LiveCall<'a> {
     /// The scope of the handles of this call.
     pub(crate) fn scope(&self) -> CallScope {
         CallScope(self.call)
     }
 
     /// The gate of this call.
-    pub(in crate::batch) fn gate(&self) -> &AttemptGate {
+    pub(in crate::batch) fn gate(&self) -> &'a AttemptGate {
         self.gate
     }
 }

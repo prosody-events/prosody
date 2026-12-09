@@ -23,14 +23,14 @@ use tokio::time::Instant;
 
 /// The attempt gate of one session.
 ///
-/// The leaf handler opens the gate at the start of each attempt, and closes it
+/// The leaf starts each handler call on the gate, and takes the attempt out
 /// when the attempt ends. It holds the attempt's sends and timer calls, and
 /// the [`Lifecycle`] that every state handle and batch use checks.
 ///
-/// Every access checks the gate under its mutex. A use outside the live call
-/// fails `Terminated`. A guard starts only under the gate mutex while the
-/// gate is open. An access that waits for a slot lock
-/// checks the gate again after the wait. After the close, no new guard can
+/// Every access checks the gate under its mutex. A batch use or a commit
+/// outside the live call fails `Terminated`. A guard starts only under the
+/// gate mutex while the attempt is open. An access that waits for a slot lock
+/// checks the gate again after the wait. After the take, no new guard can
 /// appear, and the leaf handler sees each live guard.
 ///
 /// A `commit()` takes a ticket. The leaf handler serves the tickets in order,
@@ -164,8 +164,9 @@ impl AttemptGate {
 
     /// Starts a handler call. Claims a row of the subscription of `tables`
     /// and opens the batch attempt, unless an earlier call of the run opened
-    /// it. Only the leaf calls it. Something takes the session gate between
-    /// two calls, so no commit of an earlier call still waits on a ticket.
+    /// it. Only the leaf calls it. [`StateLifecycle::next_call`] takes the
+    /// session gate between two calls, so no commit of an earlier call still
+    /// waits on a ticket.
     pub(in crate::batch) async fn start_call<T: Tables>(&self, tables: &T) -> LiveCall<'_> {
         let open = matches!(self.state.lock().status, AttemptStatus::Open(_));
         if !open {
@@ -188,9 +189,8 @@ impl AttemptGate {
         }
     }
 
-    /// Closes the state: a write then fails, and a read of the current
-    /// attempt still works. `StateLifecycle::close_gate` calls it under the
-    /// session gate.
+    /// Closes the state. See [`Lifecycle`] for what each handle may then do.
+    /// `StateLifecycle::close_gate` calls it under the session gate.
     pub(crate) fn close_state(&self) {
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {
@@ -288,7 +288,7 @@ impl AttemptGate {
 
     /// Records the end of the serve of `ticket`, with its error if it
     /// `failed`. Wakes the commits that wait. The leaf handler ends each serve
-    /// before it closes the gate, so the attempt is still open.
+    /// before it takes the attempt, so the attempt is still open.
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
         let mut state = self.state.lock();
         if let AttemptStatus::Open(open) = &mut state.status {
@@ -342,7 +342,7 @@ impl<'a> AttemptView<'a> {
         if state.access(self.scope) == Access::Refused {
             return Err(BatchAccessError::Terminated);
         }
-        let live = state.live_tickets(self.scope).is_some();
+        let live = state.writes_in_call(self.scope);
         let open = match &mut state.status {
             AttemptStatus::NotStarted => return Err(BatchAccessError::Unregistered),
             AttemptStatus::Phases { .. } => return Err(BatchAccessError::Terminated),
@@ -370,7 +370,7 @@ impl<'a> AttemptView<'a> {
         F: FnOnce(&mut HeldWork) -> R,
     {
         let mut state = self.gate.state.lock();
-        let live = state.live_tickets(self.scope).is_some();
+        let live = state.writes_in_call(self.scope);
         match state.status {
             AttemptStatus::Open(_) if live => Ok(change(&mut state.held)),
             AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Phases { .. } => {
@@ -452,9 +452,9 @@ impl Sharing {
     }
 }
 
-/// When the phases of the attempt of `context` started: when its handler
-/// call returned. `None` while the call runs, before the attempt, and for a
-/// context without a session.
+/// When the phases of the current attempt of the session of `context`
+/// started: when its handler call returned. `None` while the call runs,
+/// before the attempt, and for a context without a session.
 ///
 /// The phases at the end of the attempt are phase time. The handler timeout
 /// does not cut them. Telemetry does not count them as handler time. Both

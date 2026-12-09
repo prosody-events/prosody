@@ -5,8 +5,9 @@
 //! operations through the session gate. The gate serializes operations. The
 //! attempt gate refuses a handle whose scope ended.
 //!
-//! The attempt stage at the end of each successful attempt closes the gate and stages
-//! each `ReadCommitted` collection under a stage id of that attempt.
+//! The attempt stage at the end of each successful attempt takes the gate,
+//! closes the state, and stages each `ReadCommitted` collection under a stage
+//! id of that attempt.
 //! `ReadUncommitted` collections write resolved values during the attempt stage. The
 //! session holds the stage result until settle takes it. Settle promotes a
 //! successful stage, then records dedup evidence and commits the source.

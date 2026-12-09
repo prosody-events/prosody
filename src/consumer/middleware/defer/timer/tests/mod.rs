@@ -14,7 +14,7 @@ use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::{HandlerOutcome, OutcomeError, OutcomeSlot};
-use crate::consumer::middleware::{FallibleHandler, RepinProof};
+use crate::consumer::middleware::{DispatchProof, FallibleHandler};
 use crate::otel::SpanRelation;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -133,8 +133,8 @@ impl EventContext for MockContext {
         registered.descriptor().bind(&UnavailableState::new())
     }
 
-    fn redispatch(&self, _proof: RepinProof) -> Self {
-        // Leaf mock over stateless keyed state: nothing to re-pin.
+    fn redispatch(&self, _proof: DispatchProof) -> Self {
+        // Leaf mock over stateless keyed state: nothing to rescope.
         self.clone()
     }
 

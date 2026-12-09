@@ -41,14 +41,14 @@ async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Resul
 
 /// A mutation of the current attempt after settle closes the state errors
 /// `SessionClosed`, even when the event is also cancelled, because
-/// `mutate_permit` checks the close before the termination watch. After the
-/// end of the event, the same mutation errors `Terminated`. The stale-scope
-/// half is in
+/// `check_write_admission` checks the close before the termination watch.
+/// After the end of the event, the same mutation errors `Terminated`. The
+/// stale-scope half is in
 /// `gate_suite::stale_mutator_on_closed_session_is_terminated_not_closed`.
 /// Falsify by checking the termination watch before the close in
 /// `check_write_admission`: the first mutation then errors `Terminated`.
 #[tokio::test]
-async fn current_hook_mutation_is_closed_even_when_cancelled() -> Result<()> {
+async fn current_mutation_is_closed_even_when_cancelled() -> Result<()> {
     let mut registry = CollectionDefRegistry::default();
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let state_key = StateKey::new(Uuid::from_u128(0x5D), Arc::from("user-1"));
