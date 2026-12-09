@@ -299,9 +299,10 @@ async fn uncommitted_message(offset: Offset) -> Result<(UncommittedMessage<Value
 }
 
 /// `Ok(Deferred)` records nothing and stages nothing, so the deferred reload
-/// runs again. The scope end discards the dirty write of the swallowed
-/// attempt, no marker records, and the offset commits. Then the defer timer
-/// fires and runs the leaf unfiltered.
+/// runs again. No marker records, and the offset commits. No dirty residue
+/// remains after the scope end. The settle path clears the buffer, so this
+/// test cannot see the scope end discard alone. Then the defer timer fires and
+/// runs the leaf unfiltered.
 #[tokio::test]
 async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     let fx = Fixture::new()?;
@@ -337,7 +338,7 @@ async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     scope.end().await;
     assert!(
         dirty.touched_collections(&Key::from(KEY)).is_empty(),
-        "the scope end discards the dirty residue of the swallowed attempt",
+        "no dirty residue of the swallowed attempt remains after the scope end",
     );
 
     // The reload re-runs: seed the loader, fire the defer timer with the

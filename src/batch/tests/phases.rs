@@ -282,11 +282,11 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                 let calls = log.calls(id);
                 let count = |call| calls.iter().filter(|made| **made == call).count();
                 let made = count(Call::Made);
-                let mut unflushed = calls.iter().take_while(|call| **call != Call::Flush);
+                let mut before_flush = calls.iter().take_while(|call| **call != Call::Flush);
                 let broken = made > 1
                     || made != count(Call::Dropped)
                     || count(Call::Abort) + count(Call::PostFlush) > 1
-                    || unflushed.any(|call| *call == Call::PostFlush)
+                    || before_flush.any(|call| *call == Call::PostFlush)
                     || calls.last().is_some_and(|call| *call != Call::Dropped);
                 ensure!(!broken, "attempt {index}, object {id}: {calls:?}");
                 let step = calls
@@ -301,12 +301,12 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     ended.is_none() || !flushed_ok || count(Call::Abort) == 0,
                     "attempt {index}, object {id} aborted after its flush returned Ok: {calls:?}"
                 );
-                let owes = (ended.is_some() || S::DROP_ABORTS)
+                let unflushed = (ended.is_some() || S::DROP_ABORTS)
                     && S::has(id, Call::Abort)
                     && made == 1
                     && !flushed_ok;
                 ensure!(
-                    !owes || count(Call::Abort) == 1,
+                    !unflushed || count(Call::Abort) == 1,
                     "attempt {index}, object {id} had no completed flush and no abort: {calls:?}"
                 );
             }

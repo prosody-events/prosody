@@ -19,7 +19,7 @@ use tokio::time::{Instant, sleep};
 /// never fires.
 const NEVER: Duration = Duration::from_secs(10);
 
-/// One attempt whose objects wait for the phase signal. Times are in
+/// One attempt whose objects wait for the cancel signal. Times are in
 /// milliseconds. The work and each linger keep a 10 ms grid. The cancel and
 /// the shutdown are 5 ms off it, so no two events tie.
 #[derive(Clone, Debug)]
@@ -78,7 +78,7 @@ async fn floor(case: Case) -> Result<()> {
         register((definition(0), definition(1)), settings)?
     };
 
-    // Each used object waits for the phase signal in its step, so the
+    // Each used object waits for the cancel signal in its step, so the
     // attempt ends when the signal fires. The handler's sleep ignores the
     // cancel, so the phases start at `work`.
     let context = Context::new();

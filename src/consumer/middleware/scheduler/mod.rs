@@ -179,7 +179,7 @@ pub struct SchedulerConfiguration {
     pub cache_size: usize,
 
     /// While a handler processes a message, later messages with the same key
-    /// wait in a queue. A run is a group of queued messages with the same key
+    /// wait in a queue. A run is a set of queued messages with the same key
     /// that Prosody processes together. Prosody still calls the handler once
     /// for each message, in order. Prosody saves the keyed-state changes and
     /// the offsets of the whole run together. A batch object collects the work
@@ -195,9 +195,8 @@ pub struct SchedulerConfiguration {
     /// every consumer of the group runs a release that supports runs. An older
     /// release cannot process a partition that a consumer with runs on already
     /// owned. Setting the value back to 1 does not change this. When runs are
-    /// on, a
-    /// `max_uncommitted` that the user sets must be at least twice this value,
-    /// or the consumer does not start.
+    /// on, a `max_uncommitted` that the user sets must be at least twice this
+    /// value, or the consumer does not start.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
     /// Default: 1

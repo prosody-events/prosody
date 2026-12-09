@@ -90,7 +90,7 @@ impl<B: Batch> Merger<B> {
     /// that a group has beyond it. Both are at most the flush budget, so the
     /// sum cannot overflow.
     pub(crate) fn longest_wait(&self) -> Duration {
-        self.linger + self.limit.get()
+        self.linger + self.budget.get()
     }
 
     /// Puts `object` with its `size` in the queue. Returns the object when the

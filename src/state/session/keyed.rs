@@ -136,8 +136,8 @@ where
         self.inner.registry.def_for(state_type, name)
     }
 
-    /// Returns `true` once the partition is shutting down, the event has been
-    /// cancelled, or this clone's scope ended. The owner engine guards every
+    /// Returns `true` once the partition shuts down, a cancel stops the event,
+    /// or this clone's scope ended. The owner engine guards every
     /// command on this.
     pub(in crate::state) fn is_terminated(&self) -> bool {
         self.inner.termination.is_terminated() || self.access() == Access::Refused

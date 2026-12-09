@@ -36,7 +36,7 @@ mod gather;
 #[cfg(test)]
 mod test;
 
-pub(crate) use gather::{Gather, Rest, Run, Runs, Singles, Unit};
+pub(crate) use gather::{Gather, Rest, Run, RunBuf, Runs, Singles, Unit};
 
 /// A hash value used for keying messages.
 type HashValue = u64;

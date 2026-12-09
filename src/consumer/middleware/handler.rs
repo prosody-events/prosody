@@ -118,7 +118,7 @@ use crate::timers::Trigger;
 ///
 /// 1. **Forward the handler methods.** The stack calls middleware
 ///    [`on_message`](Self::on_message) for messages and excise records. Apply
-///    the same message policy to both record types. The leaf adapter calls the
+///    the same message policy to both record types. The leaf handler calls the
 ///    user's matching method. Forward timers through
 ///    [`on_timer`](Self::on_timer). Implement [`on_excise`](Self::on_excise)
 ///    because the trait requires it. Cascade `shutdown` to the inner handler.

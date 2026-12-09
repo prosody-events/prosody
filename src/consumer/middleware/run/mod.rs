@@ -23,7 +23,7 @@ use super::{Many, SettlementHandler};
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
-use crate::consumer::partition::{Rest, Run, ShutdownPhase};
+use crate::consumer::partition::{Rest, Run, RunBuf, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::LaterIds;
 use crate::{EventIdentity, Key};
@@ -52,15 +52,19 @@ pub(crate) struct RunIds {
 /// Each variant holds the sources of the run and one result for each call
 /// that ran, in offset order. The settlement boundary calls exactly one apply
 /// hook for each result.
+///
+/// The outputs stay in a `Vec` that is sized once. An output holds the
+/// flushed objects of the run, and a measured output was 112 bytes. An
+/// inline array would copy each output at each layer that maps it.
 pub(crate) enum RunOutcome<P, O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. Each source holds the output of its own
     /// call. A cut leaves the messages after the calls for a new attempt.
     Ended(Many<Source<P>, O>, Option<(Cut, Rest<Source<P>>)>),
     /// Every message of the run processes again, alone.
-    Split(SplitCause, Vec<Source<P>>, Vec<Result<O, E>>),
+    Split(SplitCause, RunBuf<Source<P>>, Vec<Result<O, E>>),
     /// A terminal error or shutdown stopped the run. Every source aborts.
-    Abandoned(Vec<Source<P>>, Vec<Result<O, E>>),
+    Abandoned(RunBuf<Source<P>>, Vec<Result<O, E>>),
 }
 
 /// The source of a message of a run: its offset guard.
@@ -214,14 +218,15 @@ impl<P> RunMessages<P> {
     }
 
     /// The sources, in offset order.
-    pub(crate) fn into_sources(self) -> Vec<Source<P>> {
+    pub(crate) fn into_sources(self) -> RunBuf<Source<P>> {
         self.run.into_messages()
     }
 
     /// The run that ended after its calls. Pairs the head with `first`, and
     /// each output of `rest` with the next message. Each output is the output
     /// of its own message's call. A `cut` leaves the messages after the calls
-    /// for a new attempt.
+    /// for a new attempt. `cut` is `Some` exactly when the calls stopped
+    /// before the last message.
     pub(crate) fn ended<O, E>(
         self,
         first: O,

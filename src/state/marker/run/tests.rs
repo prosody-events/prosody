@@ -1,6 +1,6 @@
 //! The wire format of the later ids, and their decode.
 
-use super::{LaterIds, RunListError};
+use super::{LaterIds, LaterIdsError};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 /// The `run_dedup_ids` column holds the 16 big-endian bytes of each id, in offset
 /// order, with no header.
 #[test]
-fn frozen_run_list_bytes() -> Result<()> {
+fn frozen_later_ids_bytes() -> Result<()> {
     let first = Uuid::from_u128(0x0001_0203_0405_0607_0809_0A0B_0C0D_0E0F);
     let second = Uuid::from_u128(0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
     let list = LaterIds::new([first, second].into_iter());
@@ -31,7 +31,7 @@ fn frozen_run_list_bytes() -> Result<()> {
 /// prefix longer than the list is the whole list. A stored blob decodes only
 /// when its length is a multiple of 16.
 #[test]
-fn prop_run_list_decodes() {
+fn prop_later_ids_decode() {
     fn property(ids: Vec<u128>, count: usize, junk: Vec<u8>) -> Result<bool> {
         let ids: Vec<Uuid> = ids.into_iter().map(Uuid::from_u128).collect();
         let list = LaterIds::new(ids.iter().copied());
@@ -55,7 +55,7 @@ fn prop_run_list_decodes() {
             ensure!(decoded.is_ok(), "a blob of {length} bytes failed to decode");
         } else {
             ensure!(
-                decoded == Err(RunListError(length)),
+                decoded == Err(LaterIdsError(length)),
                 "a blob of {length} bytes decoded"
             );
         }

@@ -2,10 +2,11 @@
 //!
 //! Each runner drives a generated multi-event trace through the **real**
 //! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
-//! The attempt stage stages them in one batch with one timestamp. Then the event
-//! commits, aborts, or crashes. A commit promotes. An abort rolls back. A
-//! crash opens a fresh store over the same `MemoryCells`, and admission
-//! recovers it.
+//! The attempt stage stages them in one batch with one timestamp. Then the
+//! event commits, aborts, or crashes.
+//!
+//! A commit promotes. An abort rolls back. A crash opens a fresh store over
+//! the same `MemoryCells`, and admission recovers it.
 //!
 //! After every event the observable state of the collection must equal a plain
 //! `VecDeque` or `BTreeMap` model. The suite also asserts each intermediate

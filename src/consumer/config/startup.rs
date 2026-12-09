@@ -20,9 +20,9 @@ const MIN_DERIVED_UNCOMMITTED: usize = 64;
 /// The phases of an attempt of a high-level subscription get at least this
 /// long after they start.
 ///
-/// The limit is never zero. Outside tests, only [`check`] makes one, and it
+/// The budget is never zero. Outside tests, only [`check`] makes one, and it
 /// refuses a timeout and a stall threshold that give zero. So no later code
-/// tests the limit for zero. When each batch step obeys its signal, an
+/// tests the budget for zero. When each batch step obeys its signal, an
 /// attempt that uses mergers ends within the timeout plus three flush budgets.
 /// That bound is below the stall threshold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,17 +40,17 @@ impl FlushBudget {
         Self::new(timeout, stall)
     }
 
-    /// The flush budget of `timeout` and `stall`, or the rule that a zero limit
-    /// breaks.
+    /// The flush budget of `timeout` and `stall`, or the rule that a zero
+    /// budget breaks.
     fn new(timeout: Duration, stall: Duration) -> Result<Self, StartupRule> {
-        let limit = timeout.min(stall.saturating_sub(timeout)) / 4;
-        if limit.is_zero() {
+        let budget = timeout.min(stall.saturating_sub(timeout)) / 4;
+        if budget.is_zero() {
             return Err(StartupRule::FlushBudget { timeout, stall });
         }
-        Ok(Self(limit))
+        Ok(Self(budget))
     }
 
-    /// The limit. It is above zero.
+    /// The budget. It is above zero.
     pub(crate) fn get(self) -> Duration {
         self.0
     }
@@ -59,11 +59,11 @@ impl FlushBudget {
 /// The `max_uncommitted` of a consumer: the value that the user set, or else
 /// a derived value. The derived value is the largest of 64, twice
 /// `max_concurrency`, and twice `max_run_length`, at most
-/// [`MAX_UNCOMMITTED`]. A run and the backlog behind it share this limit,
+/// [`MAX_UNCOMMITTED`]. A run and the backlog behind it share this value,
 /// and each merger member keeps one permit. So twice the run length keeps half
 /// of the permits for other keys.
 ///
-/// Every reader of the limit takes this value, never the configuration
+/// Every reader of the value takes this type, never the configuration
 /// field. [`check`] returns it to the consumer that it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MaxUncommitted(usize);
@@ -88,7 +88,7 @@ impl MaxUncommitted {
         Self(consumer.max_uncommitted.unwrap_or(MIN_DERIVED_UNCOMMITTED))
     }
 
-    /// The limit.
+    /// The value.
     pub(crate) fn get(self) -> usize {
         self.0
     }
@@ -113,7 +113,7 @@ pub(crate) fn check(
     common: &CommonConfiguration,
 ) -> Result<(FlushBudget, MaxUncommitted), StartupError> {
     let stall = consumer.stall_threshold;
-    let limit = FlushBudget::new(common.timeout.effective(stall), stall);
+    let budget = FlushBudget::new(common.timeout.effective(stall), stall);
 
     let run_length = common.scheduler.max_run_length;
     let max_uncommitted = MaxUncommitted::new(consumer, &common.scheduler);
@@ -124,8 +124,8 @@ pub(crate) fn check(
         },
     );
 
-    match (limit, runs) {
-        (Ok(limit), None) => Ok((limit, max_uncommitted)),
+    match (budget, runs) {
+        (Ok(budget), None) => Ok((budget, max_uncommitted)),
         (Ok(_), Some(rule)) => Err(StartupError(rule, None)),
         (Err(rule), runs) => Err(StartupError(rule, runs)),
     }

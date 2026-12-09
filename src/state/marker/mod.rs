@@ -37,7 +37,7 @@ pub use payload::MarkerPayloadError;
 pub(in crate::state) use payload::{
     decode_marker_payload, encode_committed_payload, encode_marker_payload,
 };
-pub use run::{LaterIds, RunListError};
+pub use run::{LaterIds, LaterIdsError};
 pub(crate) use stage::FrozenStage;
 pub use stage::ProvisionalStage;
 

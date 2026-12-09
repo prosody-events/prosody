@@ -10,6 +10,7 @@ mod committed;
 mod erased;
 mod examples;
 mod mock;
+mod oracle;
 mod script;
 mod size;
 mod subject;
@@ -19,7 +20,7 @@ use super::super::{
     AttemptError, BatchConfigurationError, BatchSettings, Flushed, HoldingContext, RunView, Tables,
     abort_run, attempt, clear_run, end_run, may_share, run_call, with_run_view,
 };
-use super::probe::{Call, Entry, Fault, HANDLER, Log, ProbeError};
+use super::probe::{Fault, HANDLER, Log, ProbeError};
 use super::{no_failed_end, paused};
 use crate::batch::attempt as batch_attempt;
 use crate::consumer::middleware::next_call;
@@ -29,10 +30,9 @@ use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::FlushBudget;
 use crate::error::ErrorCategory;
 use crate::state::marker::LaterIds;
-use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
-use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use futures::future::{join, join_all};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS, Route};
@@ -66,7 +66,7 @@ const PLACES: usize = 128;
 const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
 
 /// The warning of the handler timeout when it stops a handler call.
-const TIMED_OUT: &str = "Handler exceeded timeout";
+const TIMED_OUT: &str = "The handler ran longer than PROSODY_TIMEOUT";
 
 /// The error of a merge task that stopped before its subscription closed it.
 /// Its members then flush alone, so no other oracle sees the stop.
@@ -234,8 +234,8 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     // Let each detached abort run.
     sleep(GUARD / 4).await;
 
-    check_attempts(case, &ended, settings)?;
-    check_objects::<S>(case, &ended, log)?;
+    oracle::check_attempts(case, &ended, settings)?;
+    oracle::check_objects::<S>(case, &ended, log)?;
     let violations = log.violations();
     ensure!(violations.is_empty(), "{violations:?}");
     let subscription = Tables::subscription(&tables);
@@ -325,7 +325,9 @@ impl<S: Subject> Harness<'_, S> {
 
     /// Runs `calls` calls of a run, then its end, as the dedup middleware
     /// does, with the run timeout of the timeout layer. A failed call aborts
-    /// the run.
+    /// the run. The test has no handler stack, so it repeats how the timeout
+    /// layer times a run. `run_end_gets_the_rest_of_the_timeout` tests that
+    /// layer.
     async fn run_calls<F, K>(
         &self,
         calls: usize,
@@ -359,134 +361,6 @@ impl<S: Subject> Harness<'_, S> {
         let work = end_run(self.tables, &(), floor, join, context.clone(), list, ());
         run_with_timeout(limit.unwrap_or(TIMEOUT), context, work, "run").await
     }
-}
-
-/// Checks the outcome and the bound of each attempt.
-fn check_attempts(case: &Case, ended: &[Ended], settings: BatchSettings) -> Result<()> {
-    let bound = TIMEOUT + settings.flush_budget.get() * 3 + SLACK;
-    for (id, end) in ended.iter().enumerate() {
-        ensure!(end.took <= bound, "attempt {id} took {:?}", end.took);
-        let revoked = case
-            .revoke
-            .is_some_and(|(partition, _)| partition == end.partition);
-        if revoked {
-            continue;
-        }
-        if let Some(ok) = end.ok {
-            let model = end.attempt.model(&case.defs);
-            ensure!(ok == model, "attempt {id}: ok {ok}, alone {model}");
-        }
-    }
-    Ok(())
-}
-
-/// Checks the log of every object of subject `S`.
-fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<()> {
-    let entries = log.entries();
-    let objects = entries.iter().map(|entry| entry.object).max().unwrap_or(0);
-    let calls = |object: usize| entries.iter().filter(move |entry| entry.object == object);
-    let ok_flush = |entry: &&Entry| entry.ok_flush();
-    let group = |entry: &Entry| !entry.members.is_empty();
-
-    for object in 1..=objects {
-        let count = |call: Call| calls(object).filter(|entry| entry.call == call).count();
-        let (made, dropped) = (count(Call::Made), count(Call::Dropped));
-        ensure!(
-            made == 1 && dropped == 1,
-            "object {object} made {made} and dropped {dropped} times"
-        );
-        ensure!(
-            count(Call::Abort) + count(Call::PostFlush) <= 1,
-            "object {object} ended twice"
-        );
-        let covered = entries
-            .iter()
-            .filter(ok_flush)
-            .any(|entry| entry.object == object || entry.members.contains(&object));
-        ensure!(
-            !(covered && count(Call::Abort) > 0),
-            "object {object} aborted after its flush"
-        );
-        // Each member object holds the records of one attempt, and the ended
-        // attempts keep the order of their ids.
-        let grouped = calls(object).any(group);
-        let finished = calls(object)
-            .find_map(|entry| entry.records.first())
-            .and_then(|&id| ended.get(id))
-            .is_some_and(|end| end.ok.is_some());
-        let failed = calls(object).any(|entry| entry.ok == Some(false));
-        let owes = S::DROP_ABORTS || (finished && !grouped) || (grouped && failed);
-        ensure!(
-            !owes || covered || count(Call::Abort) == 1,
-            "object {object} had no completed flush and no abort"
-        );
-        if grouped {
-            ensure!(
-                count(Call::PostFlush) == 0,
-                "group object {object} got post_flush"
-            );
-            let stepped = calls(object).find(|entry| {
-                matches!(entry.call, Call::PreFlush | Call::Flush) && entry.members.len() < 2
-            });
-            ensure!(stepped.is_none(), "a group of one member ran: {stepped:?}");
-        }
-    }
-
-    for (id, end) in ended.iter().enumerate() {
-        let mine = |entry: &&Entry| entry.records.contains(&id);
-        if !end.attempt.eligible() {
-            let shared = entries.iter().filter(mine).find(|entry| group(entry));
-            ensure!(shared.is_none(), "ineligible attempt {id} reached a group");
-        }
-        let after = |entry: &&Entry| !case.defs[entry.def].prepares && entry.at > end.at;
-        let late = entries.iter().filter(ok_flush).filter(mine).find(after);
-        ensure!(
-            end.ok.is_some() || late.is_none(),
-            "attempt {id} left, and a later flush held its work: {late:?}"
-        );
-        let attempt = end.attempt;
-        let poisoned = (0..2).any(|def| attempt.uses[def] && attempt.poison[def]);
-        if attempt.status != StageStatus::Ready || poisoned {
-            let prepared = |entry: &&Entry| case.defs[entry.def].prepares;
-            let flushed = entries.iter().filter(ok_flush).filter(mine).find(prepared);
-            ensure!(
-                flushed.is_none(),
-                "attempt {id} failed phase 1, and its prepared work flushed: {flushed:?}"
-            );
-        }
-        if end.ok == Some(true) {
-            for def in (0..2).filter(|&def| end.attempt.uses[def]) {
-                let flushes = entries
-                    .iter()
-                    .filter(ok_flush)
-                    .filter(mine)
-                    .filter(|entry| entry.def == def)
-                    .count();
-                ensure!(
-                    flushes == 1,
-                    "attempt {id} flushed in {flushes} flushes of {def}"
-                );
-            }
-        }
-    }
-
-    if case.shares {
-        for def in 0..2 {
-            let users = case
-                .keys
-                .iter()
-                .filter(|key| key.attempts.first().is_some_and(|first| first.uses[def]))
-                .count();
-            let shared = entries
-                .iter()
-                .filter(ok_flush)
-                .any(|entry| entry.def == def && entry.members.len() >= 2);
-            if users >= 2 && !shared {
-                bail!("a clean run of {users} keys shared no flush of {def}");
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Runs one attempt that may join a merger, on a fresh context.

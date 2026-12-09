@@ -90,15 +90,15 @@ pub struct Restored(());
 
 /// The result of one attempt's stage.
 ///
-/// Every stage result is promoted or restored once, or left to admission.
-/// A result that a panic or a dropped dispatch discards keeps the admission
-/// proof. So does a checkpoint stage that stops when its event ends. That is
-/// safe only because both exits end the partition task, and the next owner
-/// starts with an empty check set.
+/// Prosody promotes or restores every stage result once, or leaves it to
+/// admission. A result that a panic or a dropped dispatch discards keeps the
+/// admission proof. So does a checkpoint stage that stops when its event ends.
+/// That is safe only because both exits end the partition task, and the next
+/// owner starts with an empty check set.
 ///
-/// The session holds at most one result at a time. Only the attempt stage at the end
-/// of an attempt fills the slot, and it checks first that the slot is empty.
-/// Settle, the attempt reset, and an abandon each take the result out.
+/// The session holds at most one result at a time. Only the attempt stage at
+/// the end of an attempt fills the slot, and it checks first that the slot is
+/// empty. Settle, the attempt reset, and an abandon each take the result out.
 #[must_use]
 pub enum StageResult<S: CellStore, K: AdmissionChecks> {
     /// The attempt buffered no `ReadCommitted` change, so its state is
@@ -293,6 +293,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// [`Self::close_state`]. Stages the attempt's buffered changes under a
     /// new stage id. Stores the [`StageResult`] for [`Self::take_stage`] and
     /// returns its status.
+    ///
     /// `ReadCommitted` collections stage provisional cells. `ReadUncommitted`
     /// collections write resolved values. An attempt that buffered nothing
     /// stores `Clean` with no store call, also during shutdown.

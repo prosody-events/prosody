@@ -2,7 +2,7 @@
 //! event settles exactly one attempt.
 //!
 //! The stack is retry, then a layer that can change the leaf result, then the
-//! leaf adapter. Each attempt writes its number to two collections, or writes
+//! leaf handler. Each attempt writes its number to two collections, or writes
 //! nothing, and can use one batch object. The state at rest and the ends of
 //! the objects must equal a model with one attempt per event.
 
@@ -180,7 +180,9 @@ impl FallibleHandler for Scripted {
 ///
 /// A failed step of a batch phase fails the attempt with its category, and a
 /// rejected stage fails an attempt whose object prepares `Permanent`. Each
-/// object of a failed attempt aborts unless it flushed. A step that returns after the cancel signal fires fails `Transient`.
+/// object of a failed attempt aborts unless it flushed. A step that returns
+/// after the cancel signal fires fails `Transient`.
+///
 /// Only the object of the settled success reaches `post_flush`. A hook of an
 /// attempt whose phases failed gets the handler's success in `after_abort`,
 /// and a batch access from a hook fails `Terminated`.

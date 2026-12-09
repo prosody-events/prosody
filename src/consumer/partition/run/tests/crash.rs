@@ -35,6 +35,7 @@ use super::{
     Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
 };
 use crate::Key;
+use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
@@ -188,7 +189,8 @@ async fn crash(
 /// or a later one. A second admission changes nothing. After the next owner
 /// processes the messages again, every id has a record. A message that the
 /// next owner processes again counts twice only when its write is committed.
-/// Without `runs`, `stalled` has no effect.
+/// Without `runs`, `stalled` has no effect. The crash releases the permit
+/// of each message that it dispatched, though a clone of the message lives.
 #[test]
 fn prop_crashed_checkpoint_keeps_its_writes() {
     fn property(length: u8, crash: u8, stalled: u8, flags: [bool; 3]) -> Result<()> {
@@ -215,6 +217,13 @@ async fn crash_checkpoint(
     let script = Arc::new(Script::one_key(&steps, length));
     let tracker = tracker(length);
     let ([queue, ..], ids) = events(&script, &tracker).await?;
+    let clones: Vec<_> = queue
+        .iter()
+        .filter_map(|event| match event {
+            UncommittedEvent::Message(message) => Some(message.message().clone()),
+            _ => None,
+        })
+        .collect();
     let blocking = Stalled {
         inner: dedup.clone(),
         blocked: if runs { ids[stalled] } else { Uuid::nil() },
@@ -240,6 +249,15 @@ async fn crash_checkpoint(
     };
     let crashed = timeout(Duration::from_secs(600), process).await.is_err();
     ensure!(crashed, "the crashed message returned");
+    // A run dispatches every message. Without `runs`, the messages after the
+    // crash wait in the queue.
+    for (index, clone) in clones.iter().enumerate() {
+        let dispatched = runs || index <= crash;
+        ensure!(
+            !dispatched || clone.is_released(),
+            "message {index} kept its permit after the crash"
+        );
+    }
 
     let name: Key = Arc::from("k0");
     let state = StateKey::new(segment, name.clone());

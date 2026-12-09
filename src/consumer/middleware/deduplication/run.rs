@@ -58,6 +58,14 @@ enum Stop {
     Split(SplitCause),
 }
 
+/// What the fold does after one call.
+enum AfterCall<O, E> {
+    /// The call's output settles its event, so the run goes on.
+    Next(O),
+    /// The result stops the run.
+    Stop(Stop, Result<O, E>),
+}
+
 /// The results of a run's calls, in offset order.
 type Calls<T> = Vec<Result<<T as FallibleHandler>::Output, <T as FallibleHandler>::Error>>;
 
@@ -185,14 +193,6 @@ fn cut_before<P>(run: &RunMessages<P>, gate: RunView<'_>) -> Option<Cut> {
     } else {
         None
     }
-}
-
-/// What the fold does after one call.
-enum AfterCall<O, E> {
-    /// The call's output settles its event, so the run goes on.
-    Next(O),
-    /// The result stops the run.
-    Stop(Stop, Result<O, E>),
 }
 
 /// The step of the fold after a call returned `result`.

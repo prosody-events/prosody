@@ -13,9 +13,9 @@ use tracing::info;
 /// watermark. Otherwise, a new segment is inserted using the store's segment
 /// identity, and it has no watermark.
 ///
-/// A stored version below `segment_version` is raised to `segment_version`, and a stored version
-/// never decreases. So a partition whose keyed-state rows can carry a run list
-/// stays at V5, and a release that does not know V5 refuses it.
+/// Prosody raises a stored version below `segment_version` to it. A stored
+/// version never decreases. So a partition whose keyed-state rows can carry
+/// later ids stays at V5, and a release that does not know V5 refuses it.
 pub(super) async fn get_or_create_segment<T>(
     store: &T,
     segment_version: SegmentVersion,

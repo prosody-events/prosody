@@ -331,9 +331,9 @@ where
     /// A change with a clear applies through the inner context. Then the
     /// context clears the defer queue. The `DeferredTimer` stays. When it
     /// fires, it finds an empty queue and deletes the key. A new deferral
-    /// replaces it. On a key
-    /// that stays deferred, the queue takes each schedule, and each
-    /// unschedule applies to the queue and the inner context.
+    /// replaces it. On a key that stays deferred, the queue takes each
+    /// schedule, and each unschedule applies to the queue and the inner
+    /// context.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         let deferred = is_deferred(&self.store, &self.key).await?;
         let Some(entries) = change.entries().filter(|_| deferred) else {

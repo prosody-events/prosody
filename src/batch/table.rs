@@ -27,9 +27,9 @@ type Slot<B> = Mutex<Option<B>>;
 /// holds no object.
 ///
 /// The row count is the number of attempts that can hold a dispatch permit at
-/// one time: `max_uncommitted` messages, and as many timers of each timer
-/// type. A claim waits only when the row count is too small. The wait ends
-/// when another attempt of the subscription ends, which needs no permit.
+/// one time. That is `max_uncommitted` messages, and as many timers of each
+/// timer type. A claim waits only when the row count is too small. The wait
+/// ends when another attempt of the subscription ends, which needs no permit.
 ///
 /// The subscription also counts the free member places of its mergers. The
 /// members of all its mergers, including those in a group, never exceed the
@@ -190,9 +190,9 @@ impl<K, B: Batch> Table<K, B> {
     /// Locks the attempt's slot under the gate mutex.
     pub(super) fn hold(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<OwnedMutexGuard<Option<B>>, BatchAccessError> {
-        let locked = holds.lock(&self.subscription, self.bit, |row| {
+        let locked = view.lock(&self.subscription, self.bit, |row| {
             self.slot(row).try_lock_owned()
         });
         if matches!(locked, Err(BatchAccessError::Busy)) {
@@ -208,13 +208,13 @@ impl<K, B: Batch> Table<K, B> {
     /// itself.
     pub(super) async fn wait(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<OwnedMutexGuard<Option<B>>, BatchAccessError> {
-        let slot = holds.lock(&self.subscription, self.bit, |row| {
+        let slot = view.lock(&self.subscription, self.bit, |row| {
             Ok::<_, Infallible>(self.slot(row))
         })?;
         let locked = slot.lock_owned().await;
-        holds.lock(&self.subscription, self.bit, |_| Ok::<_, Infallible>(()))?;
+        view.lock(&self.subscription, self.bit, |_| Ok::<_, Infallible>(()))?;
         Ok(locked)
     }
 
@@ -247,8 +247,8 @@ impl<K, B: Batch> Table<K, B> {
 
 impl<F: Factory> Table<Made<F>, F::Batch> {
     /// The attempt's object, made by the factory at its first access.
-    pub(crate) fn get(&self, holds: &AttemptView<'_>) -> Result<Guard<F::Batch>, BatchAccessError> {
-        let slot = self.hold(holds)?;
+    pub(crate) fn get(&self, view: &AttemptView<'_>) -> Result<Guard<F::Batch>, BatchAccessError> {
+        let slot = self.hold(view)?;
         Ok(OwnedMutexGuard::map(slot, |object| {
             object.get_or_insert_with(|| self.kind.0.make())
         }))
@@ -260,9 +260,9 @@ impl<F: AsyncFactory> Table<Opened<F>, F::Batch> {
     /// factory runs outside the gate mutex, under the slot's lock.
     pub(crate) async fn open(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<Guard<F::Batch>, BatchOpenError<<F::Batch as Batch>::Error>> {
-        let mut slot = self.hold(holds)?;
+        let mut slot = self.hold(view)?;
         let object = match slot.take() {
             Some(object) => object,
             None => self.kind.0.open().await.map_err(BatchOpenError::Open)?,

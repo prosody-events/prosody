@@ -118,7 +118,7 @@ pub(super) fn coordinate_stream_fences_buffered_entries_after_reset() -> Result<
 
 /// A mutation with a stale scope on a closed session fails `Terminated`,
 /// never `SessionClosed`. `mutate_permit` refuses an ended scope before it
-/// checks the close, so an op of an ended attempt fails the same way whether
+/// checks the close. So an op of an ended attempt fails the same way, whether
 /// or not the state closed. This test isolates the order of admission.
 /// `ensure_live` never runs when the permit fails `SessionClosed` first, so
 /// only this test can observe a swapped order. Red-proven by mapping

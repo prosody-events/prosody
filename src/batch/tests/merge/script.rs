@@ -153,12 +153,14 @@ impl Attempt {
 
 impl Arbitrary for Case {
     /// A fifth of the cases are clean. Three tenths are clean except for one
-    /// event. In the first, the first attempt poisons one definition, and the
-    /// other definition prepares. That attempt fails its prepare step while
-    /// its prepared object waits in a merger with the work of other keys. In
-    /// the second, the group of one definition prepares and then fails its
-    /// flush. Then each member prepares and flushes alone in phase 2. In the
-    /// third, the first attempt drops while its object is in a group.
+    /// event of these three:
+    ///
+    /// - The first attempt poisons one definition, and the other definition
+    ///   prepares. That attempt fails its prepare step while its prepared
+    ///   object waits in a merger with the work of other keys.
+    /// - The group of one definition prepares and then fails its flush. Then
+    ///   each member prepares and flushes alone in phase 2.
+    /// - The first attempt drops while its object is in a group.
     fn arbitrary(g: &mut Gen) -> Self {
         let kind = u8::arbitrary(g) % 10;
         let clean = kind < 5;

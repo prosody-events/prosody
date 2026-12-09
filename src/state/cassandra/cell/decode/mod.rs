@@ -58,7 +58,7 @@ use crate::state::cassandra::error::CassandraCellStoreError;
 use crate::state::cassandra::udt::RawEventRef;
 use crate::state::cell::{Cell, Committed, ProvisionalCell, Values};
 use crate::state::marker::{
-    CommittedMarker, EventMarker, LaterIds, MarkerState, MarkerVersion, RunListError,
+    CommittedMarker, EventMarker, LaterIds, LaterIdsError, MarkerState, MarkerVersion,
     decode_marker_payload,
 };
 use crate::timers::duration::CompactDuration;
@@ -325,7 +325,7 @@ pub enum CellCorruptReason {
 
     /// A marker row stores later ids of a bad length.
     #[error(transparent)]
-    LaterIds(#[from] RunListError),
+    LaterIds(#[from] LaterIdsError),
 }
 
 #[cfg(test)]

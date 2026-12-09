@@ -319,7 +319,7 @@ fn prop_timeout_cancels_only_an_overrun() {
         ensure!(handler.observed_cancellation() == overrun);
         ensure!(handler.call_count() == 1);
         ensure!(!context.should_cancel(), "the cancel flag stayed set");
-        let warned = events.count("Handler exceeded timeout");
+        let warned = events.count("The handler ran longer than PROSODY_TIMEOUT");
         ensure!(
             warned == usize::from(overrun && !phases),
             "the timeout warned {warned} times"

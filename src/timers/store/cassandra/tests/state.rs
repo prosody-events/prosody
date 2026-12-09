@@ -101,7 +101,8 @@ async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
     let t1 = CompactDateTime::from(1_000_000u32);
     let t2 = CompactDateTime::from(2_000_000u32);
 
-    // Set up: Application inline (1 timer), DeferredMessage overflow (2 timers).
+    // Set up: one inline Application timer, and two overflow DeferredMessage
+    // timers.
     store
         .clear_and_schedule_key(Trigger::for_testing(
             key.clone(),
@@ -153,13 +154,11 @@ async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
     Ok(())
 }
 
-/// Verifies the inline timer state machine lifecycle:
-/// Absent → Inline → Inline (replacement) → Overflow (after promotion)
-/// → Inline
+/// Checks the states of an inline timer, in this order: Absent, Inline, a
+/// replacement Inline, Overflow after a promotion, and Inline again.
 ///
-/// This confirms the tombstone-free optimization actually transitions
-/// through the expected states, and that type isolation holds between
-/// timer types.
+/// The writes without tombstones go through these states, and the state of
+/// one timer type does not change the state of another.
 #[tokio::test]
 async fn test_inline_state_round_trip() -> Result<()> {
     init_test_logging();
@@ -172,7 +171,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let t3 = CompactDateTime::from(3_000_000u32);
     let t4 = CompactDateTime::from(4_000_000u32);
 
-    // Phase 1: Initial state — no data, state is Absent.
+    // Phase 1: with no data, the state is Absent.
     let (handle, _) = store
         .resolve_state(&segment_id, &key, TimerType::Application)
         .await?;
@@ -182,7 +181,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 1: expected Absent"
     );
 
-    // Phase 2: clear_and_schedule_key(t1) → Inline(t1)
+    // Phase 2: clear_and_schedule_key(t1) gives Inline(t1).
     let trigger1 = Trigger::for_testing(key.clone(), t1, TimerType::Application);
     store.clear_and_schedule_key(trigger1).await?;
 
@@ -195,8 +194,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 2: expected Inline(t1), got {state:?}"
     );
 
-    // Phase 3: clear_and_schedule_key(t2) → Inline(t2) (Inline→Inline, no
-    // tombstone)
+    // Phase 3: clear_and_schedule_key(t2) gives Inline(t2). A change from
+    // Inline to Inline writes no tombstone.
     let trigger2 = Trigger::for_testing(key.clone(), t2, TimerType::Application);
     store.clear_and_schedule_key(trigger2).await?;
 
@@ -209,8 +208,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 3: expected Inline(t2), got {state:?}"
     );
 
-    // Phase 4: upsert_key_trigger(t3) promotes inline to clustering → state
-    // becomes Overflow
+    // Phase 4: upsert_key_trigger(t3) promotes the inline timer to clustering
+    // rows, so the state becomes Overflow.
     let trigger3 = Trigger::for_testing(key.clone(), t3, TimerType::Application);
     store.upsert_key_trigger(trigger3).await?;
 
@@ -223,8 +222,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 4: expected Overflow after promotion"
     );
 
-    // Phase 5: clear_and_schedule_key(t4) on an overflow key → back to
-    // Inline(t4)
+    // Phase 5: clear_and_schedule_key(t4) on an overflow key gives Inline(t4)
+    // again.
     let trigger4 = Trigger::for_testing(key.clone(), t4, TimerType::Application);
     store.clear_and_schedule_key(trigger4).await?;
 
@@ -248,7 +247,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 6: get_key_times should return exactly [t4]"
     );
 
-    // Phase 7: Type isolation — DeferredMessage state is still Absent.
+    // Phase 7: the DeferredMessage state is still Absent, because each timer
+    // type has its own state.
     let (handle, _) = store
         .resolve_state(&segment_id, &key, TimerType::DeferredMessage)
         .await?;
@@ -258,7 +258,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
         "phase 7: DeferredMessage state should be Absent"
     );
 
-    // Phase 8: Cleanup — clear_key_triggers_all_types resets everything.
+    // Phase 8: clear_key_triggers_all_types resets every timer type.
     store.clear_key_triggers_all_types(&key).await?;
 
     let (handle, _) = store
@@ -276,12 +276,12 @@ async fn test_inline_state_round_trip() -> Result<()> {
 }
 
 /// Regression test: `current_trigger` must return the correct tag for Inline
-/// timers (single trigger stored in `state` static column).
+/// timers. An Inline timer stores one trigger in the `state` static column.
 ///
-/// The quickcheck property test found that after `upsert_key_trigger` (which
-/// stores the trigger as Inline in the `state` column), `current_trigger`
-/// returned `None` (only checked clustering rows). This test pins the fix:
-/// Inline triggers must be queryable via `current_trigger`.
+/// The quickcheck property test found a defect. `upsert_key_trigger` stores
+/// the trigger as Inline in the `state` column. `current_trigger` then
+/// returned `None`, because it read only the clustering rows. This test checks
+/// that `current_trigger` finds an Inline trigger.
 #[tokio::test]
 async fn test_current_trigger_inline_trigger() -> Result<()> {
     use crate::timers::store::TriggerStore;

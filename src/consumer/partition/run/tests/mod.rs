@@ -3,7 +3,7 @@
 //! The harness drives the dispatch of each key as a key manager does. The
 //! first message runs alone. Then each unit that `Runs` takes from the queue
 //! runs.
-//! The stack is retry, the dedup filter with its fold, and the leaf adapter
+//! The stack is retry, the dedup filter with its fold, and the leaf handler
 //! with one probe batch definition.
 //! The model processes each message alone, in offset order.
 
@@ -65,7 +65,7 @@ use model::{check_count, check_leaf, model};
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
 
-/// The leaf adapter over the leaf, with its probe definition.
+/// The leaf handler over the leaf, with its probe definition.
 type Adapted = LeafHandler<Leaf, ProbeTables>;
 
 /// The handler stack of the harness, over the dedup store `D`.
@@ -246,7 +246,7 @@ fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
     })
 }
 
-/// The leaf adapter over `leaf`, with the probe definition of its script.
+/// The leaf handler over `leaf`, with the probe definition of its script.
 fn adapt(leaf: Leaf) -> Result<Adapted> {
     let script = leaf.script.batch.unwrap_or(PLAIN);
     let definition = limited(script, batch(Make::new(0, script, &Log::default())));

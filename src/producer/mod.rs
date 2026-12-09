@@ -322,7 +322,10 @@ impl<C: Codec> ProsodyProducer<C> {
         }
         let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);
         span.in_scope(|| {
-            info!("message with id {event_id} already produced; skipping");
+            info!(
+                event_id,
+                "Prosody skipped a record that its producer already sent. No action is needed."
+            );
         });
         ControlFlow::Break(())
     }

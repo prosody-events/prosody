@@ -13,10 +13,11 @@ use futures::StreamExt;
 use futures::stream::iter;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
+use smallvec::smallvec;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::{Gather, QueueEntry, Rest, Runs, Singles, Unit};
+use super::{Gather, QueueEntry, Rest, RunBuf, Runs, Singles, Unit};
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::KeyManager;
@@ -156,15 +157,15 @@ fn prop_gather_takes_a_valid_prefix() {
                 let count = cut % (all.len() + 1);
                 let (done, rest) = run.cut(count);
                 let rest = match rest {
-                    None => Vec::new(),
-                    Some(Rest::One(message)) => vec![message],
+                    None => RunBuf::new(),
+                    Some(Rest::One(message)) => smallvec![message],
                     Some(Rest::Run(rest)) => {
                         ensure!(rest.messages().len() >= 2, "a cut left a run of one");
                         rest.into_messages()
                     }
                 };
                 ensure!(
-                    done == all[..count] && rest == all[count..],
+                    done[..] == all[..count] && rest[..] == all[count..],
                     "a cut at {count} reordered the run"
                 );
                 all.into_iter().map(Entry::from).collect()

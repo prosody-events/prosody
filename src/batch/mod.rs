@@ -289,7 +289,9 @@ impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// exists only for a batch that implements [`Merge`], and it is at most
     /// the flush budget. With a linger of zero, an attempt shares only with
     /// attempts that join before the merger forms the group. A linger
-    /// needs `max_concurrency` and `max_uncommitted` of at least 4.
+    /// needs `max_concurrency` and `max_uncommitted` of at least 4. The flush
+    /// budget is a quarter of the smaller of two values: `PROSODY_TIMEOUT`,
+    /// and `PROSODY_STALL_THRESHOLD` less `PROSODY_TIMEOUT`.
     ///
     /// A factory that takes from a pool must leave a free resource beyond what
     /// the members hold. Otherwise the group factory waits until the flush
@@ -333,9 +335,9 @@ impl<F: Factory> Handle<F> {
     /// The attempt's object.
     pub(crate) fn get<'a>(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<BatchGuard<'a, F::Batch>, BatchAccessError> {
-        self.0.get(holds).map(BatchGuard::new)
+        self.0.get(view).map(BatchGuard::new)
     }
 }
 
@@ -343,9 +345,9 @@ impl<F: AsyncFactory> AsyncHandle<F> {
     /// The attempt's object.
     pub(crate) async fn open<'a>(
         &self,
-        holds: &AttemptView<'_>,
+        view: &AttemptView<'_>,
     ) -> Result<BatchGuard<'a, F::Batch>, BatchOpenError<<F::Batch as Batch>::Error>> {
-        self.0.open(holds).await.map(BatchGuard::new)
+        self.0.open(view).await.map(BatchGuard::new)
     }
 }
 

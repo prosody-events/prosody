@@ -34,7 +34,7 @@ static PHASES: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-/// The owner of the object that a call works on.
+/// Whose object a call works on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
     /// The object of one attempt.

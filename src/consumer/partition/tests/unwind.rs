@@ -134,7 +134,7 @@ where
 #[tokio::test]
 #[expect(
     clippy::panic,
-    reason = "the unwind pins drive a deliberate panic through the catch"
+    reason = "the unwind tests drive a deliberate panic through the catch"
 )]
 async fn handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared() -> Result<()> {
     let fx = Fixture::new()?;
@@ -179,7 +179,7 @@ async fn handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared() -> R
 #[tokio::test]
 #[expect(
     clippy::panic,
-    reason = "the unwind pins drive a deliberate panic through the catch"
+    reason = "the unwind tests drive a deliberate panic through the catch"
 )]
 async fn reset_makes_leaked_set_terminated() -> Result<()> {
     let fx = Fixture::new()?;
@@ -319,7 +319,7 @@ impl EventHandler for PanicLeakHandler {
 
     #[expect(
         clippy::panic,
-        reason = "the unwind pin drives a deliberate panic through the catch"
+        reason = "the unwind test drives a deliberate panic through the catch"
     )]
     fn on_message<C>(
         &self,

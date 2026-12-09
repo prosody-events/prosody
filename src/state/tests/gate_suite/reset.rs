@@ -196,10 +196,11 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
 /// test deterministic without paused time. A parked fill holds the gate. The
 /// reset queues first, and the stale set queues second. The release lets the
 /// reset finish, and then the scope check of the set's admission refuses it.
+///
 /// The held permit decides this race between the check and the write.
-/// Red-proven by mapping `Access::Refused` to `Ok` in `check_write_admission`
-/// and by deleting the scope term of `is_terminated`. Either change alone
-/// still refuses the racing set.
+/// Red-proven by mapping `Access::Refused` to `Ok` in `check_write_admission`.
+/// A delete of the scope term of `is_terminated` alone still refuses the
+/// racing set.
 #[test]
 pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
     runtime()?.block_on(async {

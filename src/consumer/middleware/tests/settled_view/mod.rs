@@ -357,6 +357,7 @@ async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
 /// the buffer. So the boundary must discard the buffer under the held permit
 /// before the hook. The hook then sees `pending == None`, and the
 /// checkpointed `floor` stays.
+///
 /// Falsify by deleting the `discard_dirty` line in `settle`: `pending` reads
 /// the buffered `"pending"`.
 #[tokio::test]

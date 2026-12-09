@@ -207,7 +207,7 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
         }
     };
     let first = (1..=messages).find(|&ran| size(ran) >= limit.get());
-    let (calls, model) = (1 + many.rest.len(), first.unwrap_or(messages));
+    let (calls, model) = (many.calls(), first.unwrap_or(messages));
     ensure!(calls == model, "the run ran {calls} calls, model {model}");
     let cut = cut.map(|(cut, _)| cut);
     let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);

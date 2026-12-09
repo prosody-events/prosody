@@ -424,6 +424,12 @@ impl<P> ConsumerMessage<P> {
         self.processing_state.store(None);
     }
 
+    /// Whether the message released its span and buffer permit.
+    #[cfg(test)]
+    pub(crate) fn is_released(&self) -> bool {
+        self.processing_state.load().is_none()
+    }
+
     /// Convert into `UncommittedMessage` by attaching offset-tracking state.
     #[must_use]
     pub fn into_uncommitted(self, uncommitted_offset: UncommittedOffset) -> UncommittedMessage<P> {

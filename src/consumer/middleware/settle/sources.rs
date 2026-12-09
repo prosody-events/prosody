@@ -15,6 +15,7 @@ use super::{abort, record_required};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::SplitCause;
+use crate::consumer::partition::RunBuf;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
@@ -78,12 +79,14 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 /// offset order. The head holds the output of the end, which carries the
 /// run's flushed objects. `later` holds the dedup ids of the other sources.
 ///
-/// [`RunMessages::ended`](crate::consumer::middleware::run::RunMessages::ended)
-/// makes it in the fold that ran the calls.
+/// Only [`RunMessages::ended`](crate::consumer::middleware::run::RunMessages::ended)
+/// makes it, in the fold that ran the calls, and only
+/// [`RunOutcome::map`](crate::consumer::middleware::run::RunOutcome::map)
+/// changes it.
 pub(crate) struct Many<G, O> {
-    pub(crate) first: (G, O),
-    pub(crate) rest: Vec<(G, O)>,
-    pub(crate) later: LaterIds,
+    pub(in crate::consumer::middleware) first: (G, O),
+    pub(in crate::consumer::middleware) rest: Vec<(G, O)>,
+    pub(in crate::consumer::middleware) later: LaterIds,
 }
 
 impl From<Restored> for Recorded {
@@ -132,6 +135,11 @@ where
 }
 
 impl<G, O> Many<G, O> {
+    /// The count of calls that ran, one for each source.
+    pub(crate) fn calls(&self) -> usize {
+        self.rest.len() + 1
+    }
+
     /// Ends each source with `end`, in offset order, and returns the
     /// result of each call. The results take one allocation, because each
     /// source leaves its pair.
@@ -152,7 +160,7 @@ where
     E: Send,
 {
     type Results = IntoIter<Result<O, E>>;
-    type Split = (SplitCause, Vec<G>);
+    type Split = (SplitCause, RunBuf<G>);
 
     /// The output of the end, which settles every call of the run.
     fn result(&self) -> Result<&O, &E> {
@@ -180,7 +188,7 @@ where
             return Err(self);
         }
         let pairs = once(self.first).chain(self.rest);
-        let (guards, results): (_, Vec<_>) =
+        let (guards, results): (RunBuf<_>, Vec<_>) =
             pairs.map(|(guard, output)| (guard, Ok(output))).unzip();
         Ok(((SplitCause::StageRejected, guards), results.into_iter()))
     }

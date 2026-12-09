@@ -448,21 +448,21 @@ this way.
 `some_mw.layer(x)` adds `x` as the new **OUTERMOST** layer (it builds
 `ComposedMiddleware(outer=x, inner=self)`; `with_provider` nests as
 `outer.with_provider(inner.with_provider(base))`). `into_provider(handler)`
-terminates the chain with the leaf adapter as the **INNERMOST** component.
+terminates the chain with the leaf handler as the **INNERMOST** component.
 
-- **The leaf adapter is INNERMOST. Retry is OUTERMOST.** Request phase runs
-  OUTER→INNER (retry first, leaf adapter last); response phase unwinds INNER→OUTER.
+- **The leaf handler is INNERMOST. Retry is OUTERMOST.** Request phase runs
+  OUTER→INNER (retry first, leaf handler last); response phase unwinds INNER→OUTER.
 - The block built by `build_common_middleware`
   (`telemetry.layer(timeout).layer(scheduler).layer(cancellation).layer(dedup)`)
-  is the **innermost** block, directly outside the leaf adapter. It carries every
+  is the **innermost** block, directly outside the leaf handler. It carries every
   cross-mode concern — including the mandatory `dedup` filter — so modes
   layer only their mode-specific middleware OUTSIDE it. Within the block
   OUTER→INNER is
-  `dedup → cancellation → scheduler → timeout → telemetry → leaf adapter`.
+  `dedup → cancellation → scheduler → timeout → telemetry → leaf handler`.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
-  dedup → (cancellation → scheduler → timeout → telemetry) → leaf adapter`.
-  The leaf adapter (`LeafHandler`) calls the handler and ends each attempt,
+  dedup → (cancellation → scheduler → timeout → telemetry) → leaf handler`.
+  The leaf handler (`LeafHandler`) calls the handler and ends each attempt,
   inside retry. The handler's context holds its sends and its application
   timer calls. After a successful call, phase 1 runs these steps together:
   it stages keyed state, prepares or flushes each batch object, and flushes
@@ -476,7 +476,7 @@ The rest runs once after the stack returns, owned by the `settle` boundary in
 through the same `settle`/`abandon`). Whether a dispatch settles the event at
 all is a pure function of the stack's final result: the crate-internal
 `Settlement` classification (`SettlementHandler::settlement`, one explicit
-impl per framework wrapper, the leaf adapter minted at `into_provider`
+impl per framework wrapper, the leaf handler minted at `into_provider`
 hardcoding `Final`) decides `Final` vs `Bypassed` before the error category is
 consulted; the message commit marker is read from the session's event identity
 (`message_marker()` — the message `EventRef`'s dedup id, or the
@@ -506,7 +506,7 @@ A member starts phase 2 only after each of its prepared mergers answered. Failur
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
 Telemetry, the scheduler, and monopolization detection count only handler time.
 
-**Phase signal.** The phase signal fires at the handler deadline, or at the phase start plus the floor, whichever is later. The floor is the least time that the phases get from their start.
+**Cancel signal.** The cancel signal fires at the handler deadline, or at the phase start plus the floor, whichever is later. The floor is the least time that the phases get from their start.
 In a high-level subscription, the floor is the flush budget. It also includes the longest merger wait when the objects can join a merger.
 A leaf without batches has a floor of zero. Mergers close after the consumer stops.
 

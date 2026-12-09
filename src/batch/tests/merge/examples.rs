@@ -342,21 +342,21 @@ async fn commit_never_joins_a_merger() -> Result<()> {
 }
 
 /// A linger above the flush budget fails the registration, and one at the
-/// limit passes.
+/// budget passes.
 #[tokio::test]
 async fn linger_past_flush_budget_rejects() -> Result<()> {
     let settings = shared(1);
-    let limit = settings.flush_budget.get();
+    let budget = settings.flush_budget.get();
     let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
 
-    let linger = limit + Duration::from_millis(1);
+    let linger = budget + Duration::from_millis(1);
     let past = register(definition(linger), settings).map(drop);
-    let expected = Err(BatchConfigurationError::LingerTooLong { linger, limit });
+    let expected = Err(BatchConfigurationError::LingerTooLong { linger, budget });
     ensure!(
         past == expected,
         "a linger past the flush budget gave {past:?}"
     );
-    let (_, _, mergers) = register(definition(limit), settings)?;
+    let (_, _, mergers) = register(definition(budget), settings)?;
     mergers.close().await;
     Ok(())
 }

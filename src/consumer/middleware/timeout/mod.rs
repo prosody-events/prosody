@@ -368,7 +368,8 @@ where
                 warn!(
                     event_type,
                     timeout = %format_duration(timeout),
-                    "Handler exceeded timeout, signaling cancellation"
+                    "The handler ran longer than PROSODY_TIMEOUT, so Prosody cancels it. Find why \
+                     the handler is slow."
                 );
             } else {
                 debug!(

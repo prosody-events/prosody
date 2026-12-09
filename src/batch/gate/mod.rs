@@ -125,8 +125,8 @@ struct State {
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
     /// changes it. A serve moves its unflushed work out, and `take_attempt`
-    /// empties it. It sits beside the status, not inside `OpenAttempt`, so
-    /// that the status stays small and needs no box.
+    /// empties it. Do not move it into `OpenAttempt`: the status would then
+    /// grow and need a box.
     held: HeldWork,
 }
 

@@ -139,9 +139,9 @@ impl Setup {
     /// at most the flush budget, and the subscription has at least two member
     /// places.
     fn check_merger<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
-        let limit = self.settings.flush_budget.get();
-        if linger > limit {
-            return Err(BatchConfigurationError::LingerTooLong { linger, limit });
+        let budget = self.settings.flush_budget.get();
+        if linger > budget {
+            return Err(BatchConfigurationError::LingerTooLong { linger, budget });
         }
         let places = self.places();
         if places < 2 {
@@ -150,7 +150,7 @@ impl Setup {
         info!(
             batch = type_name::<B>(),
             ?linger,
-            flush_budget = ?limit,
+            flush_budget = ?budget,
             places = i64::try_from(places).unwrap_or(i64::MAX),
             "Prosody registered a batch whose objects can share flushes."
         );

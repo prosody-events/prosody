@@ -70,7 +70,7 @@ pub enum SegmentVersion {
     V3 = 3,
     /// Collection promotes commit events. No operation arms `StateRecovery`.
     V4 = 4,
-    /// A keyed-state Committed or Staged row may carry a run list. A release
+    /// A keyed-state Committed or Staged row may carry later ids. A release
     /// that does not know V5 refuses the partition, so it never retires only
     /// the first message of a committed run.
     V5 = 5,

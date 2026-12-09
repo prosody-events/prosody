@@ -61,13 +61,13 @@ impl LaterIds {
 }
 
 impl TryFrom<Bytes> for LaterIds {
-    type Error = RunListError;
+    type Error = LaterIdsError;
 
     fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {
         if bytes.len().is_multiple_of(ID) {
             Ok(Self(bytes))
         } else {
-            Err(RunListError(bytes.len()))
+            Err(LaterIdsError(bytes.len()))
         }
     }
 }
@@ -75,7 +75,7 @@ impl TryFrom<Bytes> for LaterIds {
 /// Stored later ids whose length is not a multiple of 16 bytes.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("stored later ids have {0} bytes, which is not a multiple of 16")]
-pub struct RunListError(usize);
+pub struct LaterIdsError(usize);
 
 #[cfg(test)]
 mod tests;

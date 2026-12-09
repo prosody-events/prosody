@@ -95,7 +95,7 @@ fn excise_returns_one_response() -> Result<()> {
 /// The layer answers the settlement boundary with its inner handler's own
 /// classification, on both result arms.
 ///
-/// Production always nests the layer around the chain's leaf adapter, whose
+/// Production always nests the layer around the chain's leaf handler, whose
 /// classification is final on both arms. The bypassed rows therefore pin this
 /// implementation rather than a reachable production state — the layer stays
 /// correct over any inner handler, which is why it delegates instead of

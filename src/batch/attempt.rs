@@ -87,9 +87,9 @@ pub(crate) fn may_share(demand: DemandType, requested: bool) -> bool {
 ///
 /// A failed phase or a failed commit aborts each object whose flush did not
 /// return `Ok`. A live guard at a commit or at the end does the same. The
-/// attempt then returns the failure with the call's output. The phases run with the floor
-/// that [`flush_all`] describes. `join` is whether its objects may join
-/// mergers.
+/// attempt then returns the failure with the call's output. The phases run
+/// with the floor that [`flush_all`] describes. `join` is whether its objects
+/// may join mergers.
 pub(crate) async fn attempt<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,

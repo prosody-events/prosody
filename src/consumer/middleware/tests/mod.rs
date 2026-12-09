@@ -66,7 +66,7 @@ impl ClassifyError for TestError {
 
 impl FallibleEventHandler for ProbeHandler {}
 
-/// A probe behind the leaf adapter stages keyed state like a production leaf.
+/// A probe behind the leaf handler stages keyed state like a production leaf.
 impl FallibleEventHandler for LeafHandler<ProbeHandler> {}
 
 impl SettlementHandler for ProbeHandler {

@@ -17,7 +17,7 @@ use tracing::{Instrument, debug, debug_span};
 
 use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
-use super::keyed::{Rest, Run};
+use super::keyed::{Rest, Run, RunBuf};
 use crate::EventIdentity;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
@@ -49,7 +49,23 @@ enum Next<P> {
     /// The rest of the run after a cut.
     Rest(Rest<UncommittedMessage<P>>),
     /// Each message processes again, alone.
-    Replay(Vec<UncommittedMessage<P>>),
+    Replay(RunBuf<UncommittedMessage<P>>),
+}
+
+/// The messages of a run attempt. When it drops, it releases the span and the
+/// buffer permit of its first `released` messages, as the process scope of a
+/// single message does. So an unwind or a dropped future releases them too.
+struct Release<P> {
+    messages: RunBuf<ConsumerMessage<P>>,
+    released: usize,
+}
+
+impl<P> Drop for Release<P> {
+    fn drop(&mut self) {
+        for message in self.messages.iter().take(self.released) {
+            message.release();
+        }
+    }
 }
 
 /// Processes a run of one key, and then the messages that its cuts and
@@ -142,18 +158,18 @@ where
         return None;
     }
 
-    // The stack takes the sources, so this function keeps each message and
-    // releases its permit later.
-    let messages: Vec<_> = calls
-        .messages()
-        .iter()
-        .map(|m| m.message().clone())
-        .collect();
-    let length = messages.len();
+    // The stack takes the sources, so this function keeps each message. An
+    // abandoned run releases every message.
+    let length = calls.messages().len();
+    let messages = calls.messages().iter().map(|m| m.message().clone());
+    let mut kept = Release {
+        messages: messages.collect(),
+        released: length,
+    };
     // A hand-built span links the run to each message span, which
     // `#[instrument]` cannot express.
     let span = debug_span!("message.run", run.length = length as i64);
-    for message in &messages {
+    for message in &kept.messages {
         span.follows_from(message.span().id());
     }
     let event = EventRef::Message {
@@ -173,7 +189,7 @@ where
                     // A run that ended settles one source for each call. The
                     // messages after the calls start a new attempt.
                     RunOutcome::Ended(sources, rest) => {
-                        let ended = sources.rest.len() + 1;
+                        let ended = sources.calls();
                         let settled = settle(handler, context, sources).await;
                         (settled, ended, rest)
                     }
@@ -191,18 +207,16 @@ where
         })
         .await;
 
-    let (settled, end) = match (&outcome, &rest) {
+    let (released, end) = match (&outcome, &rest) {
         (Settled::Committed, None) => (ended, "complete"),
         (Settled::Committed, Some((cut, _))) => (ended, <&str>::from(cut)),
         (Settled::Split((cause, _)), _) => (0, <&str>::from(cause)),
         (Settled::Abandoned, _) => (length, "abandoned"),
     };
-    for message in messages.iter().take(settled) {
-        message.release();
-    }
+    kept.released = released;
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
-    debug!(length, settled, "Prosody processed a run of messages");
-    let head = &messages[0];
+    debug!(length, released, "Prosody processed a run of messages");
+    let head = &kept.messages[0];
     match outcome {
         Settled::Committed => {
             let (cut, rest) = rest?;

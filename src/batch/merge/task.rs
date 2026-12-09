@@ -115,7 +115,6 @@ impl<B: Merge> Merger<B> {
         }
 
         loop {
-            // Members join in join order, so the first one joined earliest.
             let Some(&(first, _)) = members.grouped.first().or(members.queue.front()) else {
                 return Next::Wait(None);
             };

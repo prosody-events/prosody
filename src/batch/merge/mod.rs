@@ -52,7 +52,7 @@ pub(crate) struct Merger<B> {
     /// The longest wait of a member for other members.
     linger: Duration,
     /// The time that a group has beyond the linger.
-    limit: FlushBudget,
+    budget: FlushBudget,
     /// Whether the mock mode runs the group failure path on each group.
     mock: bool,
     /// Fires when the subscription closes its mergers.
@@ -141,7 +141,7 @@ pub struct Mergers {
     tasks: Vec<JoinHandle<()>>,
     /// The flush budget: the time that a group has beyond its linger, and the
     /// longest wait of a close for the merge tasks.
-    limit: FlushBudget,
+    budget: FlushBudget,
 }
 
 impl<B> Members<B> {
@@ -234,12 +234,12 @@ impl<B> Member<B> {
 }
 
 impl Mergers {
-    /// The mergers of a subscription with the flush budget `limit`.
-    pub(super) fn new(limit: FlushBudget) -> Self {
+    /// The mergers of a subscription with the flush budget `budget`.
+    pub(super) fn new(budget: FlushBudget) -> Self {
         Self {
             close: CancellationToken::new(),
             tasks: Vec::new(),
-            limit,
+            budget,
         }
     }
 
@@ -257,7 +257,7 @@ impl Mergers {
         let now = Instant::now();
         let merger = Arc::new(Merger {
             linger,
-            limit: self.limit,
+            budget: self.budget,
             mock,
             close: self.close.clone(),
             members: Mutex::new(Members {
@@ -285,13 +285,13 @@ impl Mergers {
     pub(crate) async fn close(mut self) {
         self.close.cancel();
         let mut tasks = take(&mut self.tasks);
-        if timeout(self.limit.get(), join_all(tasks.iter_mut()))
+        if timeout(self.budget.get(), join_all(tasks.iter_mut()))
             .await
             .is_err()
         {
             tasks.iter().for_each(JoinHandle::abort);
             error!(
-                limit = ?self.limit.get(),
+                flush_budget = ?self.budget.get(),
                 "The merge task of a shared batch did not stop within the flush budget, so Prosody \
                  stopped it. Its members flush alone. Find the batch method that ignores its \
                  cancel signal."

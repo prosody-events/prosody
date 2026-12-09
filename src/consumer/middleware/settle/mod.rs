@@ -24,6 +24,7 @@ use super::FallibleHandler;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::SplitCause;
+use crate::consumer::partition::RunBuf;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
@@ -118,8 +119,8 @@ impl DispatchProof {
     }
 }
 
-/// The step between two attempts. Consumes the context of attempt N, runs
-/// the session reset, and returns the context of attempt N + 1, with the
+/// The step between two attempts. Consumes the context of attempt N and runs
+/// the session reset. Returns the context of attempt N + 1, with the
 /// middleware scope of that attempt. It keeps the cancel flag, because the
 /// outer layers that cancel own it. An invalidated context has no session, so
 /// it only redispatches.
@@ -311,9 +312,9 @@ pub(crate) async fn split<T, C, G>(
     handler: &T,
     context: C,
     cause: SplitCause,
-    guards: Vec<G>,
+    guards: RunBuf<G>,
     results: Vec<Result<T::Output, T::Error>>,
-) -> Settled<(SplitCause, Vec<G>)>
+) -> Settled<(SplitCause, RunBuf<G>)>
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,

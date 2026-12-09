@@ -31,9 +31,9 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
     store
         .add_key_trigger_clustering(&segment_id, Trigger::for_testing(key_a.clone(), t1, tt))
         .await?;
-    // Pre-backfill: state is Absent (no MAP entry).
-    // Uses fetch_state (DB-direct): add_key_trigger_clustering does not update the
-    // cache.
+    // Before the backfill, no MAP entry exists, so the state is Absent. The
+    // read goes to the database, because add_key_trigger_clustering does not
+    // update the cache.
     let state = store.fetch_state(&segment_id, &key_a, tt).await?;
     assert_eq!(
         state,
@@ -59,8 +59,8 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
     store
         .add_key_trigger_clustering(&segment_id, Trigger::for_testing(key_b.clone(), t2, tt))
         .await?;
-    // Uses fetch_state (DB-direct): add_key_trigger_clustering does not update the
-    // cache.
+    // The read goes to the database, because add_key_trigger_clustering does
+    // not update the cache.
     let state = store.fetch_state(&segment_id, &key_b, tt).await?;
     assert_eq!(
         state,

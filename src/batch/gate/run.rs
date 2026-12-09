@@ -155,7 +155,7 @@ impl RunView<'_> {
 }
 
 /// The messages 1 to `calls` of a run, whose calls have returned. A later call
-/// of the run is running. Only the flush of a commit makes it, in its
+/// of the run runs. Only the flush of a commit makes it, in its
 /// [`Emptied`](super::Emptied) proof, so the head and the later ids always
 /// come from one run.
 pub struct EarlierCalls {

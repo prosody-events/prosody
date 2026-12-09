@@ -1,4 +1,4 @@
-//! The leaf adapter and the basic handler providers.
+//! The leaf handler and the basic handler providers.
 //!
 //! [`LeafHandler`] wraps the user's handler at the inner end of the
 //! middleware chain. The cloning providers give one handler instance to each
@@ -99,12 +99,12 @@ impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
     /// subscription and the outbox of its sends. The flush budget is the
     /// minimum phase time of an attempt that uses no merger.
-    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, limit: FlushBudget) -> Self {
+    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, budget: FlushBudget) -> Self {
         Self {
             handler,
             tables,
             outbox,
-            floor: limit.get(),
+            floor: budget.get(),
         }
     }
 }

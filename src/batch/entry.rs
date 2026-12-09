@@ -123,7 +123,7 @@ impl<B: Batch> Entry<B> {
     pub(super) async fn decide(&mut self, joined: &PhaseOneOk, signal: Signal<'_>) -> Tally {
         match replace(&mut self.step, Progress::Fresh) {
             Progress::GroupPrepared(prepared_member) => match prepared_member.ready(joined).await {
-                Ok(committer) => self.step = Progress::Approved(committer),
+                Ok(approved) => self.step = Progress::Approved(approved),
                 Err(left) => return self.exit(left, signal).await,
             },
             step => self.step = step,
@@ -136,8 +136,8 @@ impl<B: Batch> Entry<B> {
     /// flushes alone.
     pub(super) async fn phase_two(&mut self, _ready: &AllDecided, signal: Signal<'_>) {
         match replace(&mut self.step, Progress::Fresh) {
-            Progress::Approved(committer) => {
-                self.exit(committer.wait_for_flush().await, signal).await;
+            Progress::Approved(approved) => {
+                self.exit(approved.wait_for_flush().await, signal).await;
             }
             step => self.step = step,
         }
@@ -238,8 +238,8 @@ impl<B: Batch> Entry<B> {
     pub(super) async fn abort(mut self) {
         let flushed = match replace(&mut self.step, Progress::Fresh) {
             Progress::Flushed => true,
-            Progress::Approved(committer) => {
-                let (batch, out) = committer.wait_for_flush().await;
+            Progress::Approved(approved) => {
+                let (batch, out) = approved.wait_for_flush().await;
                 *self.slot = Some(batch);
                 out == Exit::Covered
             }

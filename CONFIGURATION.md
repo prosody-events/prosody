@@ -248,9 +248,9 @@ While a handler processes a message, later messages with the same key wait in a 
 messages with the same key that Prosody processes together. Prosody still calls the handler once for each message, in
 order. Prosody saves the keyed-state changes and the offsets of the whole run together.
 
-A batch object holds the work
-that a handler gives to another system, such as rows to insert. Its flush covers the whole run. When a call fails, or
-the work of the run fails to save, Prosody processes each message of the run again, one at a time.
+A batch object holds the work that a handler gives to another system, such as rows to insert. Its flush covers the whole
+run. When a call fails, or the work of the run fails to save, Prosody processes each message of the run again, one at a
+time.
 
 Use runs when one key gets a backlog and each message costs a fixed amount of I/O.
 

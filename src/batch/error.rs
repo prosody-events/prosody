@@ -15,16 +15,16 @@ pub enum BatchConfigurationError {
     /// The linger is above the flush budget.
     #[error(
         "the linger {} of a batch is above its flush budget {}. The flush budget is a quarter of the \
-         smaller of PROSODY_TIMEOUT and PROSODY_STALL_THRESHOLD less PROSODY_TIMEOUT. Use a \
-         shorter linger, or increase those two settings.",
+         smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less PROSODY_TIMEOUT. \
+         Use a shorter linger, or increase those two settings.",
         format_duration(*linger),
-        format_duration(*limit)
+        format_duration(*budget)
     )]
     LingerTooLong {
         /// The linger of the definition.
         linger: Duration,
         /// The flush budget.
-        limit: Duration,
+        budget: Duration,
     },
 
     /// A definition has a linger, and its subscription has fewer than two

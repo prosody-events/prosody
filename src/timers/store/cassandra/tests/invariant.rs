@@ -94,14 +94,12 @@ async fn verify_tags_for_key_type(
 /// `expected_tags`, and re-verifies every known tag on the affected
 /// `(key, timer_type)` pair after writes.
 ///
-/// We snapshot the tag the store *actually* holds right after each write
-/// (rather than the trigger's constructed tag) so the invariant pins
-/// tag-stability between writes — catching any path that silently drops
-/// or rewrites the tag of an unrelated, untouched timer (e.g. the OLD
-/// inline timer during Inline→Overflow promotion). Recording the
-/// trigger-constructed tag instead would over-specify against the
-/// production contract: duplicate `(key, time, type)` writes are upserts, so
-/// this records the replacement metadata chosen by the store.
+/// After each write, the test records the tag that the store holds, not the
+/// tag of the written trigger. So the check finds a path that drops or
+/// changes the tag of a timer that no write touched. An example is the old
+/// inline timer in a promotion from Inline to Overflow. A write of a
+/// duplicate `(key, time, type)` replaces the row, so the store chooses the
+/// tag that it keeps.
 async fn apply_op_and_verify_tags(
     store: &CassandraTriggerStore,
     op: &KeyTriggerOperation,

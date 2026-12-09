@@ -346,7 +346,7 @@ impl<T> MonopolizationHandler<T> {
         reason = "nanosecond values for practical windows (< 104 days) stay below 2^53"
     )]
     fn usage(&self, tp_key: &TopicPartitionKey, now: Instant) -> Option<f64> {
-        // No intervals tracked for this key yet - fast path
+        // A key with no tracked intervals returns at once.
         let intervals = self.key_intervals.as_ref()?.get(tp_key)?;
 
         let now_nanos = now
@@ -412,7 +412,8 @@ where
             usage = %format_args!("{percentage:.1}%"),
             limit = %format_args!("{threshold_pct:.1}%"),
             window = %format_duration(self.window_duration),
-            "Key exceeded monopolization threshold"
+            "A key used more than its share of handler time, so Prosody retries the message \
+             later. Find why the handlers of this key are slow."
         );
 
         Some(MonopolizationError::Monopolization {

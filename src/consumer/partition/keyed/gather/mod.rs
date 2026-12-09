@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 
 use educe::Educe;
+use smallvec::{SmallVec, smallvec};
 
 use crate::consumer::Keyed;
 
@@ -59,8 +60,12 @@ pub(crate) enum Unit<M: QueueEntry> {
 /// result. Only [`Runs::gather`] and [`Run::cut`] make a run, so every run
 /// holds these rules.
 pub(crate) struct Run<T> {
-    messages: Vec<T>,
+    messages: RunBuf<T>,
 }
+
+/// The buffer of the messages of a run. It holds 16 messages inline, the run
+/// length that the configuration guide recommends.
+pub(crate) type RunBuf<T> = SmallVec<[T; 16]>;
 
 /// The messages of a run after a cut: one message, or a run.
 pub(crate) enum Rest<T> {
@@ -101,8 +106,7 @@ impl<M: QueueEntry> Gather<M> for Runs {
         let Some(second) = next::<M>(queue, &head) else {
             return Unit::One(head.into());
         };
-        let mut messages = Vec::with_capacity(self.limit.min(queue.len() + 2));
-        messages.extend([head, second]);
+        let mut messages: RunBuf<_> = smallvec![head, second];
         while messages.len() < self.limit
             && !messages.last().is_some_and(M::requests_result)
             && let Some(message) = next::<M>(queue, &messages[0])
@@ -126,15 +130,16 @@ impl<T> Run<T> {
     }
 
     /// The messages, in offset order.
-    pub(crate) fn into_messages(self) -> Vec<T> {
+    pub(crate) fn into_messages(self) -> RunBuf<T> {
         self.messages
     }
 
     /// Splits the run after its first `count` messages: those messages, and
     /// the rest, if any. A suffix of a run is a run of the same key, so the
     /// rest keeps every rule of a run.
-    pub(crate) fn cut(mut self, count: usize) -> (Vec<T>, Option<Rest<T>>) {
-        let mut rest = self.messages.split_off(count.min(self.messages.len()));
+    pub(crate) fn cut(mut self, count: usize) -> (RunBuf<T>, Option<Rest<T>>) {
+        let count = count.min(self.messages.len());
+        let mut rest: RunBuf<T> = self.messages.drain(count..).collect();
         let rest = match rest.len() {
             0 => None,
             1 => rest.pop().map(Rest::One),
@@ -146,9 +151,9 @@ impl<T> Run<T> {
 
 impl<T> Rest<T> {
     /// The messages, in offset order.
-    pub(crate) fn into_messages(self) -> Vec<T> {
+    pub(crate) fn into_messages(self) -> RunBuf<T> {
         match self {
-            Self::One(message) => vec![message],
+            Self::One(message) => smallvec![message],
             Self::Run(run) => run.messages,
         }
     }

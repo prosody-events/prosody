@@ -207,13 +207,13 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
 fn expected<S: Subject>(script: &Script, id: usize) -> Vec<Call> {
     // An access marks a client object as needing an abort. A commit flush
     // clears the mark. The accesses of a call come before its commit.
-    let owes = (script.calls.iter().rev())
+    let unflushed = (script.calls.iter().rev())
         .take_while(|(_, checkpoint)| !checkpoint)
         .any(|(uses, _)| uses[id]);
     let close: &[Call] = match script.close {
         Close::End => &[Call::Flush, Call::PostFlush, Call::Dropped],
         Close::Abort => &[Call::Abort, Call::Dropped],
-        Close::Drop if S::DROP_ABORTS && owes => &[Call::Abort, Call::Dropped],
+        Close::Drop if S::DROP_ABORTS && unflushed => &[Call::Abort, Call::Dropped],
         Close::Drop => &[Call::Dropped],
     };
     let Some(first) = script.calls.iter().position(|(uses, _)| uses[id]) else {
