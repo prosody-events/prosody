@@ -18,7 +18,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::select;
-use tokio::sync::Notify;
 use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep_until};
 use tracing::{Level, error};
@@ -56,7 +55,7 @@ enum Gathering<B> {
 }
 
 /// Marks its lane closed on every exit of the lane task. Gives back the
-/// object of each member that waits for a flight, and wakes each member. The
+/// object of each member that waits for a flight, and wakes that member. The
 /// manifest of a flight that runs drops first, and ends that flight.
 struct Closing<'a, B: Batch>(&'a Lane<B>);
 
@@ -243,7 +242,6 @@ impl<B: Batch> Drop for Closing<'_, B> {
         seats.closed = true;
         seats.answer(&lane.wakes, Reply::returned, &lane.subscription);
         drop(seats);
-        lane.wakes.iter().for_each(Notify::notify_one);
         if !lane.close.is_cancelled() {
             error!(
                 batch = type_name::<B>(),

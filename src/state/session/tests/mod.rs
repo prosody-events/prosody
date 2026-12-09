@@ -285,11 +285,19 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
 async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     let fx = Fixture::new()?;
 
-    // Event 1 over its own cancel watch; leak a stale clone (the handle a
-    // handler could move into a spawned task).
+    // Event 1 over its own cancel watch buffers V; leak a stale clone (the
+    // handle a handler could move into a spawned task).
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let scope1 = fx.session_with_cancel(message(1).0, cancel_rx);
     let stale = scope1.handle();
+    stale
+        .seed(
+            StateType::Application,
+            &fx.value_name,
+            &value_cell(),
+            Some(b"V"),
+        )
+        .await;
 
     // Event 1 completes: its context is invalidated (cancel latched, exactly
     // what `PartitionEventContext::invalidate` does after every dispatch) and its
@@ -297,6 +305,7 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
     scope1.end().await;
+    assert!(fx.dirty.touched_collections(&fx.state_key.key).is_empty());
 
     // Event 2 for the same key on a fresh, live cancel watch buffers W.
     let (_cancel_tx2, cancel_rx2) = watch::channel(false);

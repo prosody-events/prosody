@@ -11,6 +11,7 @@ mod examples;
 mod foreign;
 mod mock;
 mod script;
+mod size;
 mod subject;
 mod time;
 
@@ -435,7 +436,7 @@ fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log) -> Result<
         }
     }
 
-    if case.clean() {
+    if case.shares {
         for def in 0..2 {
             let users = case
                 .keys

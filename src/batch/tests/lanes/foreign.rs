@@ -95,6 +95,7 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
         keys: Vec::new(),
         close: None,
         revoke: None,
+        shares: false,
     };
     let log = Log::default();
     let (handles, tables, lanes) = Erased::register(&case, &log, shared(2))?;

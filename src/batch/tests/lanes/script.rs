@@ -1,11 +1,14 @@
 //! The scripts of the lane property: keys over partitions, their attempts,
 //! and the events that cut a run short.
 
-use super::PLACES;
-use crate::batch::tests::probe::{Script, Step};
+use super::foreign::Erased;
+use super::subject::Typed;
+use super::{PLACES, isolation};
+use crate::batch::tests::probe::{PLAIN, Script, Step};
 use crate::batch::tests::vote;
 use crate::consumer::DemandType;
 use crate::state::session::StageVote;
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -28,6 +31,10 @@ pub(super) struct Case {
     pub(super) close: Option<Duration>,
     /// The partition that a rebalance revokes, and when.
     pub(super) revoke: Option<(usize, Duration)>,
+    /// Whether the first attempts of the keys share flushes. Only a clean
+    /// case with no poison and no failed group sets it. A shrink keeps it,
+    /// because a shrink only removes keys, attempts, events, and calls.
+    pub(super) shares: bool,
 }
 
 /// One key: its partition and its attempts, which run one after another.
@@ -72,25 +79,6 @@ pub(super) enum Route {
     /// An attempt whose caller waits for a response. In a run, the last
     /// message requests it.
     Response,
-}
-
-impl Case {
-    /// Whether no step, event, or rule keeps the first attempts of the keys
-    /// from sharing flushes.
-    pub(super) fn clean(&self) -> bool {
-        self.places == PLACES
-            && self.close.is_none()
-            && self.revoke.is_none()
-            && self.defs.iter().all(|def| def.fails.is_none() && !def.late)
-            && self.keys.iter().all(|key| {
-                key.attempts.iter().all(|attempt| {
-                    attempt.drop.is_none()
-                        && attempt.poison == [false; 2]
-                        && !attempt.fails
-                        && attempt.vote == StageVote::Ready
-                })
-            })
-    }
 }
 
 impl Attempt {
@@ -200,6 +188,7 @@ impl Arbitrary for Case {
             keys,
             close: rare(g).then(|| millis(g, 1_500)),
             revoke: rare(g).then(|| (usize::from(u8::arbitrary(g)) % PARTITIONS, millis(g, 1_500))),
+            shares: kind < 2,
         }
     }
 
@@ -285,4 +274,46 @@ fn linger(g: &mut Gen, clean: bool) -> Duration {
 /// A duration of whole 50 ms steps up to `max` milliseconds.
 fn millis(g: &mut Gen, max: u64) -> Duration {
     Duration::from_millis(u64::from(u8::arbitrary(g)) % (max / 50 + 1) * 50)
+}
+
+/// The share rule holds only for a case that the generator built to share.
+/// A case built apart can have no failure and still share no flush. Here the
+/// first definition has no linger, and the two keys join at different times.
+#[test]
+fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
+    let def = |prepares| Script {
+        prepares,
+        sized: true,
+        ..PLAIN
+    };
+    let key = |uses, work| Key {
+        partition: 1,
+        attempts: vec![Attempt {
+            uses,
+            poison: [false; 2],
+            fails: false,
+            calls: 1,
+            work: Duration::from_millis(work),
+            stage: Duration::from_millis(work.min(300)),
+            vote: StageVote::Ready,
+            route: Route::Normal,
+            drop: None,
+        }],
+    };
+    let case = Case {
+        defs: [def(true), def(false)],
+        lingers: [Duration::ZERO, Duration::from_millis(250)],
+        places: PLACES,
+        keys: vec![key([true, false], 350), key([true, true], 150)],
+        close: None,
+        revoke: None,
+        shares: false,
+    };
+    let typed = isolation::<Typed>(case.clone());
+    let erased = isolation::<Erased>(case);
+    ensure!(
+        !typed.is_failure() && !erased.is_failure(),
+        "a case built apart failed"
+    );
+    Ok(())
 }

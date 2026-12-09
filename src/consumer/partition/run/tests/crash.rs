@@ -323,7 +323,8 @@ async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
 
 /// Delivers every message of `script` again to the owner of `services`, as
 /// after a crash before any offset commit. It processes them alone, or in
-/// runs up to `runs`, so a run can be the key's first dispatch.
+/// runs up to `runs`, so a run can be the key's first dispatch. Checks that
+/// every offset commits.
 async fn redeliver<M>(
     script: &Arc<Script>,
     runs: Option<Runs>,
@@ -334,9 +335,14 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
     let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
-    let tracker = tracker(script.messages.len());
+    let total = script.messages.len();
+    let tracker = tracker(total);
     let ([queue, ..], _ids) = events(script, &tracker).await?;
     drain(queue, runs, &handler, services).await;
+    ensure!(
+        tracker.shutdown().await == Some(i64::try_from(total)? - 1),
+        "the next owner left an offset uncommitted"
+    );
     Ok(())
 }
 
