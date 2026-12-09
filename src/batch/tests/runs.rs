@@ -123,16 +123,10 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         if index > 0 {
             next_call(&context).await;
         }
-        if let Some(earlier) = leaked.take() {
-            let access = S::refusal(&earlier, &handles, 0);
-            ensure!(
-                access == Some(BatchAccessError::Terminated),
-                "a handle of call {} gave {access:?} in call {index}",
-                index - 1
-            );
-        }
-        let (handles, kept) = (&handles, &mut leaked);
+        let (earlier, mut stale) = (leaked.take(), None);
+        let (handles, kept, during) = (&handles, &mut leaked, &mut stale);
         let called = run_call(&tables, &(), context.clone(), |holding| async move {
+            *during = earlier.map(|earlier| S::refusal(&earlier, handles, 0));
             *kept = Some(holding.clone());
             for id in (0..OBJECTS).filter(|&id| used[id]) {
                 S::hold(&holding, handles, id, index, Fault::default()).await?;
@@ -146,6 +140,13 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         })
         .await;
         ensure!(called.is_ok(), "call {index} failed");
+        if let Some(access) = stale {
+            ensure!(
+                access == Some(BatchAccessError::Terminated),
+                "a handle of call {} gave {access:?} in call {index}",
+                index - 1
+            );
+        }
         if let Some(kept) = &leaked {
             let access = S::refusal(kept, handles, 0);
             ensure!(

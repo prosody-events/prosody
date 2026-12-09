@@ -80,7 +80,8 @@ struct Harness<'a> {
 /// - An attempt that fails at its end names the send or the timer flush. It
 ///   aborts the probe object after its prepare, without a flush.
 /// - After the call and in the next attempt, a send, a commit, and an access
-///   through the attempt's context fail `Terminated`.
+///   through the attempt's context fail `Terminated`. In the next attempt, an
+///   access through the middleware context of the earlier attempt fails too.
 /// - Without a fault or a guard, each commit and the first attempt succeed,
 ///   and the producer accepts exactly the expected records.
 /// - No attempt hangs.
@@ -213,6 +214,7 @@ async fn run_script(script: Script) -> Result<()> {
     let ((_, probe, _), tables) = subscribe(SCRIPTS, &log)?;
     let mut state = UnavailableState::new();
     let mut previous: Option<Held> = None;
+    let mut earlier: Option<Context> = None;
 
     for attempt in 0..script.answers.len() + usize::from(script.faults) + 2 {
         model.clear();
@@ -230,11 +232,19 @@ async fn run_script(script: Script) -> Result<()> {
         let outside = context.clone();
         let (mut tail, mut waits) = (pin!(commit(&outside)), script.tail.is_some());
         let (late, kept) = (previous.take(), &mut previous);
+        let former = earlier.replace(context.clone());
         let (pending, waiting) = (&mut tail, &mut waits);
         let (harness, script) = (&harness, &script);
         let handler = |context: Held| async move {
             if let Some(late) = late {
                 harness.late(&late).await?;
+            }
+            if let Some(former) = former {
+                let access = former.batch(harness.probe).map(drop);
+                ensure!(
+                    access == Err(BatchAccessError::Terminated),
+                    "a middleware handle of the earlier attempt gave {access:?}"
+                );
             }
             *kept = Some(context.clone());
             harness.steps(&context, &script.steps, attempt == 0).await?;
