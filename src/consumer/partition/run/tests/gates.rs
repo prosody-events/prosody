@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use itertools::iproduct;
 use quanta::{Clock, with_clock};
 use quickcheck::QuickCheck;
 use tokio::runtime::Builder;
@@ -170,14 +171,12 @@ fn failed_end_stops_the_run() -> Result<()> {
 /// runs every call. An object without its own size counts the calls of the
 /// run.
 #[test]
-fn prop_run_cuts_at_the_limit() {
-    fn property(messages: u8, limit: u8, sized: bool) -> Result<bool> {
-        let messages = usize::from(messages % 5) + 2;
-        let limit = NonZeroUsize::MIN.saturating_add(usize::from(limit % 6));
+fn prop_run_cuts_at_the_limit() -> Result<()> {
+    let limits = (1..7).filter_map(NonZeroUsize::new);
+    for (messages, limit, sized) in iproduct!(2..7, limits, [false, true]) {
         TEST_RUNTIME.block_on(check_cut(messages, limit, sized))?;
-        Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, bool) -> Result<bool>);
+    Ok(())
 }
 
 /// Runs `messages` messages of one key that each hold their index in an
