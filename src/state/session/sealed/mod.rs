@@ -287,11 +287,12 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// permit. The batch `Lifecycle` says what each handle may then do. The
     /// wait warnings name this session's event and key. See
     /// [`SessionGate::acquire`].
-    fn close_gate(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
+    fn close_state(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
 
-    /// Ends a successful attempt. Closes the state through [`Self::close_gate`]
-    /// and stages the attempt's buffered changes under a new stage id, then
-    /// stores the [`StageResult`] for [`Self::take_stage`] and returns its status.
+    /// Ends a successful attempt. Closes the state through
+    /// [`Self::close_state`]. Stages the attempt's buffered changes under a
+    /// new stage id. Stores the [`StageResult`] for [`Self::take_stage`] and
+    /// returns its status.
     /// `ReadCommitted` collections stage provisional cells. `ReadUncommitted`
     /// collections write resolved values. An attempt that buffered nothing
     /// stores `Clean` with no store call, also during shutdown.
@@ -357,26 +358,27 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// when it completes, so no step of the checkpoint outlives its event.
     fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// The attempt-boundary transition. Under **one** gate hold it restores
-    /// this attempt's stage result, discards the dirty store, and opens the
-    /// state for the next attempt. A stale queued write therefore cannot
-    /// arrive between the clear and the reopen, and so it cannot survive into
-    /// the next attempt.
+    /// The attempt-boundary transition. Under **one** session-gate permit it
+    /// restores this attempt's stage result, discards the dirty store, and
+    /// starts the next attempt on the attempt gate. A stale queued write
+    /// therefore cannot arrive between the clear and that start, and so it
+    /// cannot survive into the next attempt.
     ///
     /// The next attempt stage creates a new stage id, so each attempt stages
     /// under its own id. A [`DispatchProof`] value gates this method.
     fn reset(&self, proof: DispatchProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// Merges the call layer of a run into the base, under one gate hold.
+    /// Merges the call layer of a run into the base, under one session-gate
+    /// permit.
     /// Unlike [`reset`](Self::reset), it keeps the dirty store and the held
     /// work. So call k reads what calls 1 to k - 1 wrote. A rollback in call
-    /// k discards only the writes of call k. Its gate hold also makes each
+    /// k discards only the writes of call k. Its permit also makes each
     /// commit of the earlier call end before the next call starts.
     fn next_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// A clone of this session with the middleware scope of the current
     /// attempt. A [`DispatchProof`] value gates it.
-    fn in_dispatch(&self, proof: DispatchProof) -> Self;
+    fn in_middleware(&self, proof: DispatchProof) -> Self;
 
     /// A clone of this session whose handles work only during the handler
     /// call `call`. Only the leaf calls it, with the scope of the call that

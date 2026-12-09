@@ -292,10 +292,10 @@ async fn checked_stage(
     if let Some(reason) = stage_matches_model(fx, event, &stage, buffered).await {
         bail!("{reason}");
     }
-    let permit = session.close_gate().await;
+    let permit = session.close_state().await;
     ensure!(
         session.take_stage(&permit).is_none(),
-        "the slot kept a stage result after the take"
+        "the slot kept a stage result after `take_stage`"
     );
     drop(permit);
     Ok(stage)
@@ -308,7 +308,7 @@ async fn checked_stage(
 ///   operation.
 /// - The attempt stage stores `Clean` only when nothing was buffered.
 /// - The frozen records of the result match the durable marker.
-/// - The slot is empty after the take.
+/// - The slot is empty after `take_stage`.
 /// - The overlay and committed projections equal the model after every event.
 ///
 /// An error carries the reason of the divergence. `Ok(())` means the trace

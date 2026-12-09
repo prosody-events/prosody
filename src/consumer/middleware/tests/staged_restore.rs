@@ -144,7 +144,7 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     // overlay. The attempt stage then stages the write and hits the poison. The settle
     // still receives the stale clone.
     session.reset(DispatchProof::for_test()).await;
-    let live = session.in_dispatch(DispatchProof::for_test());
+    let live = session.in_middleware(DispatchProof::for_test());
     let live_ctx = MockEventContext::new().with_session(live);
     let live_handle = live_ctx
         .state(Registered::new(cart()))

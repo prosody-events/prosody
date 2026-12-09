@@ -36,7 +36,7 @@ enum Point {
     Start(usize),
     /// Inside call `k` of attempt `a`.
     InCall(usize, usize),
-    /// After call `k` of attempt `a` returned, while the state is open.
+    /// After call `k` of attempt `a` returned, before the state closes.
     AfterReturn(usize, usize),
     /// After the end of the last attempt closed the state.
     AfterClose,
@@ -50,7 +50,7 @@ enum Origin {
     /// The handler's context in call `k` of attempt `a`.
     Call(usize, usize),
     /// The middleware context of attempt `a`.
-    Dispatch(usize),
+    Middleware(usize),
 }
 
 /// The result of one handle operation.
@@ -156,10 +156,10 @@ impl ScopeTrace {
         match (origin, point) {
             (Origin::Call(a, k), Point::InCall(b, j)) if (a, k) == (b, j) => Outcome::Done,
             (
-                Origin::Dispatch(a),
+                Origin::Middleware(a),
                 Point::Start(b) | Point::InCall(b, _) | Point::AfterReturn(b, _),
             ) if a == b => Outcome::Done,
-            (Origin::Dispatch(a), Point::AfterClose) if a == self.last() => {
+            (Origin::Middleware(a), Point::AfterClose) if a == self.last() => {
                 if write {
                     Outcome::Closed
                 } else {
@@ -291,7 +291,7 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
     let mut model = Model::new(trace);
 
     for (a, &called) in trace.failed.iter().enumerate() {
-        model.mint(Origin::Dispatch(a), &context)?;
+        model.mint(Origin::Middleware(a), &context)?;
         model.at(Point::Start(a)).await?;
         if called {
             let calling = &mut model;
@@ -311,7 +311,7 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
     }
 
     let last = trace.last();
-    model.mint(Origin::Dispatch(last), &context)?;
+    model.mint(Origin::Middleware(last), &context)?;
     model.at(Point::Start(last)).await?;
     if trace.calls == 1 {
         let calling = &mut model;
@@ -358,7 +358,7 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
     model.at(Point::AfterClose).await?;
 
     let session = context.state(Registered::new(LifecycleAccess))?;
-    let permit = session.close_gate().await;
+    let permit = session.close_state().await;
     let stage = session.take_stage(&permit);
     drop(permit);
     match stage {

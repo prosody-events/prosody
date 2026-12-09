@@ -212,9 +212,9 @@ where
     }
 
     fn redispatch(&self, proof: DispatchProof) -> Self {
-        // Field-wise rebuild (mirrors `with_session`) rescoping the session:
-        // a `recording_session`-backed mock rescopes the real
-        // `KeyedStateSession`; the default `UnavailableState` rescope is a clone.
+        // Copy each field, as `with_session` does, and redispatch the session.
+        // A mock over `recording_session` redispatches the real
+        // `KeyedStateSession`. The default `UnavailableState` makes a clone.
         Self {
             shutdown_tx: self.shutdown_tx.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
@@ -223,7 +223,7 @@ where
             durable_timers: self.durable_timers.clone(),
             timer_fail_count: self.timer_fail_count.clone(),
             timer_fail_category: self.timer_fail_category,
-            session: self.session.in_dispatch(proof),
+            session: self.session.in_middleware(proof),
             _payload: PhantomData,
         }
     }

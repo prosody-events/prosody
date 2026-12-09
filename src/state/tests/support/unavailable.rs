@@ -54,12 +54,12 @@ where
     /// Creates the stateless stub.
     #[must_use]
     pub fn new() -> Self {
-        let attempt_gate = Arc::new(AttemptGate::default());
+        let (attempt_gate, scope) = AttemptGate::with_scope();
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
-            scope: attempt_gate.dispatch_scope(),
-            attempt_gate,
+            scope,
+            attempt_gate: Arc::new(attempt_gate),
             status: StageStatus::Ready,
             stage: Duration::ZERO,
             staged: Arc::new(AtomicBool::new(false)),
@@ -67,13 +67,9 @@ where
     }
 
     /// Opens the next attempt on the same attempt gate, and returns its stub.
-    #[must_use]
-    pub fn next_attempt(&self) -> Self {
-        self.attempt_gate.reopen();
-        Self {
-            scope: self.attempt_gate.dispatch_scope(),
-            ..self.clone()
-        }
+    pub async fn next_attempt(&self) -> Self {
+        self.reset(DispatchProof::for_test()).await;
+        self.in_middleware(DispatchProof::for_test())
     }
 
     /// The stub whose attempt stages return `status`.
@@ -293,10 +289,10 @@ where
     type Cell = MemoryCellStore;
     type Checks = ();
 
-    async fn close_gate(&self) -> OpPermit<'_> {
+    async fn close_state(&self) -> OpPermit<'_> {
         // Inert session: nothing contends, so no wait tags are needed.
         let permit = self.gate.acquire(|_waited_s| {}).await;
-        self.attempt_gate.close_state();
+        self.attempt_gate.close_state(&permit);
         permit
     }
 
@@ -346,15 +342,15 @@ where
     }
 
     async fn reset(&self, _proof: DispatchProof) {
-        let _permit = self.gate.lock().await;
-        self.attempt_gate.reopen();
+        let permit = self.gate.lock().await;
+        self.attempt_gate.reset(&permit);
     }
 
     async fn next_call(&self) {}
 
-    fn in_dispatch(&self, _proof: DispatchProof) -> Self {
+    fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {
-            scope: self.attempt_gate.dispatch_scope(),
+            scope: self.attempt_gate.middleware_scope(proof),
             ..self.clone()
         }
     }

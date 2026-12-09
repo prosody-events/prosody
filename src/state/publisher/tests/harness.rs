@@ -205,7 +205,7 @@ impl Harness {
         } else {
             let _ = join!(session.stage_attempt(LaterIds::default()), stop_later);
             let stage = {
-                let permit = session.close_gate().await;
+                let permit = session.close_state().await;
                 session.take_stage(&permit)
             };
             match stage {

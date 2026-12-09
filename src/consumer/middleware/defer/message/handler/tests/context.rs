@@ -170,7 +170,7 @@ impl EventContext for KeyedCapturingContext {
     }
 
     fn redispatch(&self, _proof: DispatchProof) -> Self {
-        // Leaf mock over stateless keyed state: nothing to rescope.
+        // Leaf mock over stateless keyed state: nothing to redispatch.
         self.clone()
     }
 

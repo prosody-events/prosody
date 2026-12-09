@@ -40,7 +40,7 @@ async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Resul
 }
 
 /// A mutation of the current attempt after settle closes the state errors
-/// `SessionClosed`, even when the event is also cancelled, because
+/// `SessionClosed`, also when the event is cancelled. The reason is that
 /// `check_write_admission` checks the close before the termination watch.
 /// After the end of the event, the same mutation errors `Terminated`. The
 /// stale-scope half is in
@@ -57,7 +57,7 @@ async fn current_mutation_is_closed_even_when_cancelled() -> Result<()> {
     let context: Ctx = MockEventContext::new().with_session(session.clone());
     let leaked: Handle = handle(&context, PENDING)?;
 
-    drop(session.close_gate().await);
+    drop(session.close_state().await);
     match leaked.set(json!("x")).await {
         Err(CellStateError::Access(StateAccessError::SessionClosed)) => {}
         other => bail!("closed-before-cancelled precedence broke: {other:?}"),

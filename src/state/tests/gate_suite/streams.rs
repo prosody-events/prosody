@@ -116,12 +116,12 @@ pub(super) fn coordinate_stream_fences_buffered_entries_after_bump() -> Result<(
     })
 }
 
-/// A stale-scope mutation on an already-closed session classifies
-/// `Terminated`, never `SessionClosed` — `mutate_permit` refuses an ended
-/// scope before it checks the close, so a dead-attempt op is fenced uniformly
-/// regardless of the close. Isolates the admission ORDER: `ensure_live` never
-/// runs when the permit errors `SessionClosed` first, so the order flip is
-/// observable only here. Red-proven by mapping `Access::Refused` to
+/// A mutation with a stale scope on a closed session fails `Terminated`,
+/// never `SessionClosed`. `mutate_permit` refuses an ended scope before it
+/// checks the close, so an op of an ended attempt fails the same way whether
+/// or not the state closed. This test isolates the order of admission.
+/// `ensure_live` never runs when the permit fails `SessionClosed` first, so
+/// only this test can observe a swapped order. Red-proven by mapping `Access::Refused` to
 /// `SessionClosed` in `check_write_admission`: the stale `set` then returns
 /// `SessionClosed`.
 #[test]
@@ -135,7 +135,7 @@ pub(super) fn stale_mutator_on_closed_session_is_terminated_not_closed() -> Resu
 
         // Open a later attempt, then close the gate as the settle boundary would.
         session.reset(DispatchProof::for_test()).await;
-        drop(session.close_gate().await);
+        drop(session.close_state().await);
 
         match handle.set(Value::from(8_i64)).await {
             Err(ref e) if is_terminated(e) => {}

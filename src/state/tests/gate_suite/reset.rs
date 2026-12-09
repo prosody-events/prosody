@@ -39,7 +39,7 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 
         // The settle boundary's close: acquire once, mark Closed, drop the
         // permit before the hooks fire.
-        let permit = session.close_gate().await;
+        let permit = session.close_state().await;
         drop(permit);
 
         // A detached mutator errors SessionClosed.
@@ -65,13 +65,13 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 }
 
 // ==========================================================================
-// Scope fence pins
+// Scope checks
 // ==========================================================================
 //
 // A handle, stream, or session clone keeps the scope it got when it was made.
-// Every cell op fails `Terminated` once a reset opened a later attempt. These
-// pins drive `reset` and `in_dispatch` directly through `DispatchProof::for_test()` at
-// the typed layer, so each fence rule is isolated. The property
+// Every cell op fails `Terminated` once a reset started a later attempt.
+// These tests drive `reset` and `in_middleware` directly through
+// `DispatchProof::for_test()` at the typed layer, so each rule is isolated. The property
 // `prop_handles_work_only_in_their_scope` covers a plain op of a stale handle.
 
 /// Whether a fenced cell op returned the `Terminated` access error.
@@ -134,7 +134,7 @@ pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Attempt boundary: discard and reopen. `map` keeps the stale scope.
+        // Attempt boundary: discard and reset. `map` keeps the stale scope.
         session.reset(DispatchProof::for_test()).await;
 
         match Box::pin(map.get_many(&[0, 1, 2])).await {
@@ -158,10 +158,10 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Attempt boundary, then seed N+1's dirty through a live (rescoped)
+        // Attempt boundary, then seed N+1's dirty through a live (redispatched)
         // handle over the SAME collection.
         session.reset(DispatchProof::for_test()).await;
-        let live = session.in_dispatch(DispatchProof::for_test());
+        let live = session.in_middleware(DispatchProof::for_test());
         let live_handle = value_state::<JsonCodec>("v")
             .bind(&live)
             .map_err(|e| eyre!("bind: {e}"))?;
@@ -190,14 +190,15 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
     })
 }
 
-/// A `set` forced to queue on the gate behind the reset transition never joins
-/// attempt N+1's committed transaction (paused-time-free but deterministic via
-/// FIFO gate ordering). A parked fill holds the gate; reset queues first, the
-/// stale set second; releasing lets reset reopen, then the set's admission
-/// scope check fences it — the interleaving case where the check-then-mint
-/// race is resolved by the held permit. Red-proven by mapping
-/// `Access::Refused` to `Ok` in `check_write_admission` and deleting the scope
-/// term of `is_terminated`: either alone still fences the racing set.
+/// A `set` that queues on the gate behind the reset never joins the
+/// committed transaction of attempt N+1. The FIFO order of the gate makes the
+/// test deterministic without paused time. A parked fill holds the gate. The
+/// reset queues first, and the stale set queues second. The release lets the
+/// reset finish, and then the scope check of the set's admission refuses it.
+/// The held permit decides this race between the check and the write.
+/// Red-proven by mapping `Access::Refused` to `Ok` in `check_write_admission`
+/// and by deleting the scope term of `is_terminated`. Either change alone
+/// still refuses the racing set.
 #[test]
 pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
     runtime()?.block_on(async {
@@ -233,7 +234,7 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
         });
         let_task_park().await;
 
-        // Release the fill: reset acquires (discard and reopen), then the set.
+        // Release the fill: reset acquires the gate and resets, then the set.
         fx.holds.read().release();
         timeout(HANG_GUARD, get_task)
             .await
@@ -263,15 +264,17 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
 }
 
 /// A handler's `set` that queues on the gate before its call returns fails
-/// `Terminated` once the call returns, and the attempt stages no trace of
-/// it. A parked fill holds the gate while the handler queues the `set` and
-/// returns. The release then lets the `set` take the gate after the return,
-/// before the stage. The leaf of a single attempt ends the call before it
-/// stages, so a property over attempt points cannot reach this case. The
-/// other such case is `a_return_during_a_serve_ends_the_call_at_once` in the
-/// batch gate tests. Red-proven by an empty `Drop` of `LiveCall` together with no call
-/// end in `take_attempt`: either one alone ends the call before the stage.
-/// The `set` then joins the attempt, and the stage is `Staged`.
+/// `Terminated` after the return. The attempt stages no trace of it. A
+/// parked fill holds the gate while the handler queues the `set` and
+/// returns. The release then lets the `set` take the gate after the return
+/// and before the stage.
+///
+/// The leaf of a single attempt ends the call before it stages, so a
+/// property over attempt points cannot reach this case. The other such case
+/// is `a_return_during_a_serve_ends_the_call_at_once` in the batch gate
+/// tests. Red-proven by an empty `Drop` of `LiveCall` together with no call
+/// end in `take_attempt`. Either one alone ends the call before the stage.
+/// With both, the `set` joins the attempt, and the stage is `Staged`.
 #[test]
 pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()> {
     runtime()?.block_on(async {
@@ -316,7 +319,7 @@ pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()>
             other => bail!("a set that waited past its return must be Terminated, got {other:?}"),
         }
 
-        let permit = session.close_gate().await;
+        let permit = session.close_state().await;
         let stage = session.take_stage(&permit);
         ensure!(
             matches!(stage, Some(StageResult::Clean(_))),

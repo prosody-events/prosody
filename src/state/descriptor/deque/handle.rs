@@ -222,7 +222,7 @@ where
     /// Planning and point fetches hold session admission. Resolution and yields
     /// hold no admission; range scans run without admission after planning.
     /// The handler can mutate this deque between items. Every completion checks
-    /// the attempt fence, including errors and exhaustion.
+    /// the scope check, including errors and exhaustion.
     pub fn values(
         &self,
     ) -> DequeRead<

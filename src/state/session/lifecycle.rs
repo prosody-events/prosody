@@ -35,7 +35,7 @@ where
     type Cell = B::Cell;
     type Checks = B::Checks;
 
-    async fn close_gate(&self) -> OpPermit<'_> {
+    async fn close_state(&self) -> OpPermit<'_> {
         let event = self.inner.event;
         let key = &self.inner.state_key.key;
         let permit = self
@@ -52,12 +52,12 @@ where
                 );
             })
             .await;
-        self.inner.attempt_gate.close_state();
+        self.inner.attempt_gate.close_state(&permit);
         permit
     }
 
     async fn stage_attempt(&self, run: LaterIds) -> StageStatus {
-        let permit = self.close_gate().await;
+        let permit = self.close_state().await;
         let inner = &*self.inner;
         if let Some(earlier) = self.take_stage(&permit) {
             error!(
@@ -140,8 +140,8 @@ where
     }
 
     async fn reset(&self, _proof: DispatchProof) {
-        // One gate hold spans the restore, the discard, and the reopen; see
-        // [`StateLifecycle::reset`].
+        // One session-gate permit spans the restore, the discard, and the
+        // reset of the attempt gate. See [`StateLifecycle::reset`].
         let permit = self.inner.gate.lock().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
@@ -150,7 +150,7 @@ where
         })
         .await;
         self.discard_dirty(&permit);
-        self.inner.attempt_gate.reopen();
+        self.inner.attempt_gate.reset(&permit);
     }
 
     async fn next_call(&self) {
@@ -161,10 +161,10 @@ where
         }
     }
 
-    fn in_dispatch(&self, _proof: DispatchProof) -> Self {
+    fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.clone(),
-            scope: self.inner.attempt_gate.dispatch_scope(),
+            scope: self.inner.attempt_gate.middleware_scope(proof),
         }
     }
 

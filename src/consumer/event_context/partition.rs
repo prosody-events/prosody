@@ -218,21 +218,20 @@ where
     fn redispatch(&self, proof: DispatchProof) -> Self {
         let guard = self.inner.load();
         let Some(inner) = guard.as_ref() else {
-            // Invalidated context: nothing to rescope, and a rescope must never
-            // resurrect it — return an equally-invalidated (stateless) clone.
+            // An invalidated context has nothing to redispatch. Return a clone
+            // that is also invalidated, so the redispatch never revives it.
             return self.clone();
         };
-        // A FRESH outer `Arc<ArcSwapOption<Inner>>`: leaked clones of the prior
-        // context share the OLD Arc (old session, old scope) and stay fenced,
-        // while the new session shares the SAME `SessionInner`. Only its scope
-        // differs.
+        // Build a new outer `Arc`. A leaked clone of the old context keeps the
+        // old `Arc`, so it keeps the old scope. The new session shares the
+        // same `SessionInner`. Only its scope differs.
         let rebuilt = Inner {
             key: inner.key.clone(),
             shutdown_rx: inner.shutdown_rx.clone(),
             message_cancel_tx: inner.message_cancel_tx.clone(),
             message_cancel_rx: inner.message_cancel_rx.clone(),
             timers: inner.timers.clone(),
-            session: inner.session.in_dispatch(proof),
+            session: inner.session.in_middleware(proof),
         };
         Self {
             inner: Arc::new(ArcSwapOption::new(Some(Arc::new(rebuilt)))),

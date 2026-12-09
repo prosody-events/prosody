@@ -226,7 +226,7 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                 MultiOutcome::Retry => {
                     let _ = session.stage_attempt(LaterIds::default()).await;
                     session.reset(DispatchProof::for_test()).await;
-                    let next = session.in_dispatch(DispatchProof::for_test());
+                    let next = session.in_middleware(DispatchProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;
                     let stage = stage_one(&next).await?;
                     fx.dedup.insert(dedup).await?;

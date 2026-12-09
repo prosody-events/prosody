@@ -32,9 +32,9 @@ where
     B: StateBackend,
 {
     pub(super) inner: Arc<SessionInner<B, L>>,
-    /// The scope of this clone. [`Clone`] copies it. Only
-    /// [`StateLifecycle::in_dispatch`] and [`StateLifecycle::in_call`] make a clone
-    /// with another scope.
+    /// The scope of this clone. [`Clone`] copies it. Only `in_middleware` and
+    /// `in_call` of [`StateLifecycle`](super::sealed::StateLifecycle) make a
+    /// clone with another scope.
     pub(super) scope: HandleScope,
 }
 
@@ -83,6 +83,7 @@ where
             routes,
             termination,
         } = parts;
+        let (attempt_gate, scope) = AttemptGate::with_scope();
         let inner = Arc::new(SessionInner {
             stage: SyncMutex::new(None),
             overlay: Overlay::new(dirty, cell),
@@ -97,9 +98,8 @@ where
             termination,
             reload_marker: SyncMutex::new(None),
             gate: SessionGate::new(),
-            attempt_gate: AttemptGate::default(),
+            attempt_gate,
         });
-        let scope = inner.attempt_gate.dispatch_scope();
         Self { inner, scope }
     }
 

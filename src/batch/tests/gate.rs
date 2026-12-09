@@ -164,7 +164,7 @@ async fn erased_accesses_outside_the_attempt_fail() -> Result<()> {
 /// fails `Terminated`. A batch use and a keyed-state write through the
 /// handles of the call also fail `Terminated`.
 ///
-/// Red-proofs: without the `drop(live)` in `serve`, the commit waits for the
+/// Red-proven by two changes. Without the `drop(live)` in `serve`, the commit waits for the
 /// held flush, and the hang guard fires. Without the wake in the drop of
 /// `LiveCall`, the commit never wakes, and the hang guard fires.
 #[tokio::test(start_paused = true)]

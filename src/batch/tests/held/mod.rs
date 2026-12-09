@@ -268,7 +268,7 @@ async fn run_script(script: Script) -> Result<()> {
         if harness.check(result)? {
             return Ok(());
         }
-        state = state.next_attempt();
+        state = state.next_attempt().await;
     }
     bail!("no attempt succeeded")
 }

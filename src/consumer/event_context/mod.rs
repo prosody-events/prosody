@@ -351,14 +351,14 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         checkpoint(self)
     }
 
-    /// Rebuilds this context with the middleware scope of the session's
-    /// current attempt.
-    /// Wrapper contexts forward it, as they forward [`state`](Self::state). It
-    /// needs a [`DispatchProof`], which only the `settle` module can make. A
-    /// leaked stale clone cannot rebuild itself.
+    /// Redispatches this context: a copy with the middleware scope of the
+    /// session's current attempt. Wrapper contexts forward it, as they forward
+    /// [`state`](Self::state). It needs a [`DispatchProof`], which only the
+    /// `settle` module can make. A leaked stale clone cannot redispatch
+    /// itself.
     ///
-    /// The leaf rebuilds into a fresh inner cell, so a leaked clone of the
-    /// prior context keeps its stale scope and stays fenced. An invalidated
+    /// The leaf copies into a new inner cell, so a leaked clone of the prior
+    /// context keeps its stale scope and stays fenced. An invalidated
     /// context stays invalidated. Wrapper contexts forward to their inner
     /// context, so the fence reaches the whole stack.
     #[must_use]

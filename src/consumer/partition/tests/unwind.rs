@@ -261,7 +261,7 @@ async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
     let (held_tx, held_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let holder = spawn(async move {
-        let _permit = session.close_gate().await;
+        let _permit = session.close_state().await;
         held_tx.send(()).ok();
         release_rx.await.ok();
     });
@@ -294,10 +294,10 @@ async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
     }
 }
 
-/// A handler that leaks a bound keyed-state handle into a detached task,
-/// then panics — the same current-scope leak as
-/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`], but
-/// exercised through the production `process_event` wiring rather than a
+/// A handler that leaks a bound keyed-state handle into a detached task, and
+/// then panics. It is the same leak of the current scope as
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`]. This
+/// test runs it through the production `process_event` path, not through a
 /// direct [`EventStateScope::run`] call. The leaked task parks until the
 /// test releases it (strictly after the catch has run), then reports the
 /// error tag of its `set`.
@@ -456,12 +456,12 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
 }
 
 // The paused-time admitted-mutator FIFO race (a detached `set`
-// parked mid-op while the catch's `close_gate()` waits behind its permit)
+// parked mid-op while the catch's `close_state()` waits behind its permit)
 // is not a unit-level pin: forcing the park *between* `mutate_permit` and
 // the buffer write needs store instrumentation the memory backend does not
 // expose. Its no-residue outcome is covered by
 // `handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared` (the
 // catch discards the handler's buffered write). The FIFO ordering itself is a
-// code invariant: `close_gate().await` runs strictly before the discard in
+// code invariant: `close_state().await` runs strictly before the discard in
 // `EventStateScope::end`. The gate-serialization pins in
 // `state::tests::gate_suite` back it.

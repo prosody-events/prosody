@@ -12,9 +12,9 @@ use tokio::time::timeout;
 /// still-running session op holds the gate.
 const GATE_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Counts each wait for the session gate at a close of the state, at the
-/// attempt stage or at settle, that lasts past a warn interval. It adds one per tick (see
-/// [`SessionGate::acquire`]).
+/// Counts each wait for the session gate at a close of the state that lasts
+/// past a warn interval. The attempt stage and settle both close the state.
+/// It adds one for each warn tick. See [`SessionGate::acquire`].
 static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_counter("prosody.state.settle_gate_waits")
@@ -25,9 +25,9 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// The per-event **session operation gate** — the in-handler leg of KV4 (a
-/// read-back fill can never overwrite a newer write-through; the invariant
-/// lives on [`Cached`](crate::state::cached::Cached)'s module doc).
+/// The per-event **session operation gate**. It gives the handler its part of
+/// the cache invariant on [`Cached`](crate::state::cached::Cached): a
+/// read-back fill never overwrites a newer write-through.
 ///
 /// One gate per event session. Every collection-handle operation acquires it
 /// for its **whole body**. A `get` holds it from the overlay check to the
@@ -44,7 +44,7 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// dropped before the next; every other public op acquires it once for its
 /// whole body. Nothing beneath a public wrapper re-acquires while holding —
 /// a tokio `Mutex` is not reentrant, so an internal re-acquire is a
-/// deadlock the KV4 pins would surface as a hang.
+/// deadlock that the cache tests would show as a hang.
 ///
 /// **Streams hold the gate only per chunk (`StreamYieldFree`).** A
 /// point-get stream covers a sub-threshold deque window, or a `Tracked` map
@@ -68,20 +68,17 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// resolve. It never waits for the whole stream. A close queues FIFO the same
 /// way.
 ///
-/// **The gate orders the close of the state.** `close_gate` takes the gate,
+/// **The gate orders the close of the state.** `close_state` takes the gate,
 /// then closes the state in the attempt gate's lifecycle. The attempt stage at
-/// the end of a successful attempt holds the permit across the stage.
+/// the end of a successful attempt holds the permit across the stage. Settle
+/// closes the state again. It holds the permit across the promote, the dedup
+/// record, and the source commit.
 ///
-/// Settle closes the state again. It holds the permit across the promote, the
-/// dedup record, and the source commit. After the close, a middleware handle
-/// fails [`StateAccessError::SessionClosed`] on a write. The batch
-/// `Lifecycle` says what every other handle may do. The check runs after the op acquires
-/// the gate. So an op that waited for the close fails and does not change a
-/// session that the stage already read.
-///
-/// A middleware handle still reads. A read between the attempt stage and settle projects
-/// the committed value of each staged cell. A read after settle observes the
-/// settled state, as the apply hooks require.
+/// The batch `Lifecycle` says what each handle may do after the close. An op
+/// checks it after the op acquires the gate. So an op that waited for the
+/// close does not change a session that the stage already read. A read
+/// between the attempt stage and settle projects the committed value of each
+/// staged cell.
 ///
 /// **The one forbidden pattern** is futurelock. Never hold a session-op future
 /// without polling it while you issue more session ops. Drop it instead.
@@ -97,8 +94,8 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// A second shape is **detaching** a session clone, handle, or scan stream
 /// into a task that outlives its scope. A detached clone fails where it takes
 /// effect, per the attempt gate's lifecycle. A stream checks at each
-/// emission, so no buffered item crosses the end of its scope. The lifecycle
-/// is the backstop, not a license to detach.
+/// emission, so no buffered item crosses the end of its scope. Do not detach
+/// on purpose. The lifecycle only limits the harm.
 ///
 /// Perf posture: uncontended for any handler that does not `join!` its
 /// session ops — one uncontended tokio `Mutex` lock per op; the gate
@@ -156,12 +153,13 @@ impl SessionGate {
 /// journal-replay sinks (`stage_cell` and `stage_section_clear`) demand
 /// `&OpPermit<'_>`, so "forgot to acquire the gate" and "let the acquire
 /// outlive the op" cannot compile. The same type is both the owner
-/// engine's read state and the hold [`SessionGate::acquire`] returns, and a
+/// engine's read state and the permit [`SessionGate::acquire`] returns, and a
 /// mutator's [`MutatePermit`] derefs to it. The read-vs-mutate split
 /// encodes write admission, **not** shared-vs-exclusive access: both permits
-/// are exclusive holds. A session read is not pure. A point-get miss does
-/// durable read-repair and publishes a cache fill. KV4's
-/// fill-vs-write-through exclusion assumes that this runs under full mutual
+/// are exclusive permits. A session read is not pure. A point-get miss does
+/// durable read-repair and publishes a cache fill. The cache invariant on
+/// `Cached` requires that a read-back fill never overwrites a newer
+/// write-through. That invariant assumes that this runs under full mutual
 /// exclusion. [`SessionGate`] owns the conventional half of the
 /// contract: one acquire per public op, no re-acquire beneath it, same
 /// session.

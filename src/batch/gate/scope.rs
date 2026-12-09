@@ -18,34 +18,39 @@ use super::{AttemptGate, State};
 /// apply. An operation that passed both checks before the call returned can
 /// finish after the return.
 ///
-/// `CallLive` occurs only while the batch status is `Open`. A call start sets
+/// `InCall` occurs only while the batch status is `Open`. A call start sets
 /// both, and [`AttemptGate::take_attempt`] ends a live call first.
 #[derive(Default)]
 pub(super) enum Lifecycle {
     /// A handler call runs. It holds the tickets of its commits.
-    CallLive(Tickets),
-    /// No handler call runs, and the state is open.
+    InCall(Tickets),
+    /// No handler call runs. A middleware handle may write.
     #[default]
     Idle,
     /// The end of an attempt or settle closed the state.
     Closed,
-    /// The event ended. Nothing opens it again.
+    /// The event ended. No transition changes it after this.
     Ended,
 }
 
 /// When the handles of one context clone work. See [`Lifecycle`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HandleScope {
-    /// A handle of the handler call that started at this epoch.
-    Call(Epoch),
-    /// A handle of a middleware in the attempt that opened at this epoch.
-    Dispatch(Epoch),
+    /// A handle of one handler call.
+    Call(CallScope),
+    /// A handle of a middleware in one attempt.
+    Middleware(MiddlewareScope),
 }
 
 /// The scope of one handler call. Only [`LiveCall`] makes it, so only the
 /// leaf gives a context the call scope.
 #[derive(Clone, Copy, Debug)]
-pub struct CallScope(Epoch);
+pub struct CallScope(pub(super) Epoch);
+
+/// The middleware scope of the attempt that started at this epoch. Only the
+/// gate makes it: for a new session, or with a `DispatchProof`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MiddlewareScope(pub(super) Epoch);
 
 /// What a handle of one scope may do now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +66,7 @@ pub(crate) enum Access {
 /// A value of the gate's one counter. It advances at the start of each
 /// handler call and at each reset. Only the gate advances it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Epoch(u64);
+pub(super) struct Epoch(u64);
 
 /// The tickets of one call.
 #[derive(Default)]
@@ -72,8 +77,8 @@ pub(super) struct Tickets {
     pub(super) done: u32,
 }
 
-/// The guard of one handler call. Its drop returns the call on every exit:
-/// a return, an error, a dropped future, or a panic.
+/// The guard of one handler call. Its drop ends the call on every exit: a
+/// return, an error, a dropped future, or a panic.
 pub(crate) struct LiveCall<'a> {
     pub(super) gate: &'a AttemptGate,
     pub(super) call: Epoch,
@@ -88,7 +93,7 @@ impl Epoch {
 }
 
 impl From<CallScope> for HandleScope {
-    fn from(CallScope(call): CallScope) -> Self {
+    fn from(call: CallScope) -> Self {
         Self::Call(call)
     }
 }
@@ -97,15 +102,16 @@ impl State {
     /// What a handle of `scope` may do now. See [`Lifecycle`].
     pub(super) fn access(&self, scope: HandleScope) -> Access {
         match (&self.lifecycle, scope) {
-            (Lifecycle::CallLive(_), HandleScope::Call(call)) if call == self.epoch => {
+            (Lifecycle::InCall(_), HandleScope::Call(CallScope(call))) if call == self.epoch => {
                 Access::Write
             }
-            (Lifecycle::CallLive(_) | Lifecycle::Idle, HandleScope::Dispatch(attempt))
+            (
+                Lifecycle::InCall(_) | Lifecycle::Idle,
+                HandleScope::Middleware(MiddlewareScope(attempt)),
+            ) if attempt == self.opened => Access::Write,
+            (Lifecycle::Closed, HandleScope::Middleware(MiddlewareScope(attempt)))
                 if attempt == self.opened =>
             {
-                Access::Write
-            }
-            (Lifecycle::Closed, HandleScope::Dispatch(attempt)) if attempt == self.opened => {
                 Access::Read
             }
             _ => Access::Refused,
@@ -114,7 +120,7 @@ impl State {
 
     /// Whether a handle of `scope` may write in a live call.
     pub(super) fn writes_in_call(&self, scope: HandleScope) -> bool {
-        matches!(self.lifecycle, Lifecycle::CallLive(_)) && self.access(scope) == Access::Write
+        matches!(self.lifecycle, Lifecycle::InCall(_)) && self.access(scope) == Access::Write
     }
 }
 
@@ -133,7 +139,7 @@ impl<'a> LiveCall<'a> {
 impl Drop for LiveCall<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock();
-        if state.epoch == self.call && matches!(state.lifecycle, Lifecycle::CallLive(_)) {
+        if state.epoch == self.call && matches!(state.lifecycle, Lifecycle::InCall(_)) {
             state.lifecycle = Lifecycle::Idle;
         }
         drop(state);

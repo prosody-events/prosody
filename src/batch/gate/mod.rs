@@ -6,6 +6,7 @@ use super::table::{BatchRegistration, Row};
 use super::tables::{Locked, Tables};
 use super::{BatchAccessError, FlushError};
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::DispatchProof;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
@@ -13,7 +14,7 @@ use crate::state::session::{LifecycleAccess, OpPermit};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
-use scope::{Epoch, Lifecycle, Tickets};
+use scope::{Epoch, Lifecycle, MiddlewareScope, Tickets};
 use std::marker::PhantomData;
 use std::mem::take;
 use std::pin::pin;
@@ -27,11 +28,10 @@ use tokio::time::Instant;
 /// when the attempt ends. It holds the attempt's sends and timer calls, and
 /// the [`Lifecycle`] that every state handle and batch use checks.
 ///
-/// Every access checks the gate under its mutex. A batch use or a commit
-/// outside the live call fails `Terminated`. A guard starts only under the
-/// gate mutex while the attempt is open. An access that waits for a slot lock
-/// checks the gate again after the wait. After the take, no new guard can
-/// appear, and the leaf handler sees each live guard.
+/// Every access checks the gate under its mutex. A guard starts only under
+/// the gate mutex while the attempt is open. An access that waits for a slot
+/// lock checks the gate again after the wait. After `take_attempt`, no new
+/// guard can appear, and the leaf handler sees each live guard.
 ///
 /// A `commit()` takes a ticket. The leaf handler serves the tickets in order,
 /// while each call of a single attempt or a run runs. Each serve moves the
@@ -125,8 +125,8 @@ struct State {
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
     /// changes it. A serve moves its unflushed work out, and `take_attempt`
-    /// empties it. It sits beside the status, not inside `OpenAttempt`, so that the
-    /// status stays small and needs no box.
+    /// empties it. It sits beside the status, not inside `OpenAttempt`, so
+    /// that the status stays small and needs no box.
     held: HeldWork,
 }
 
@@ -142,6 +142,17 @@ enum AttemptStatus {
 }
 
 impl AttemptGate {
+    /// A new gate, and the middleware scope of its first attempt.
+    pub(crate) fn with_scope() -> (Self, HandleScope) {
+        let scope = HandleScope::Middleware(MiddlewareScope(Epoch::default()));
+        (Self::default(), scope)
+    }
+
+    /// The middleware scope of the current attempt.
+    pub(crate) fn middleware_scope(&self, _proof: DispatchProof) -> HandleScope {
+        HandleScope::Middleware(MiddlewareScope(self.state.lock().opened))
+    }
+
     /// The view from a context clone of `scope`.
     pub(crate) fn attempt_view(&self, scope: HandleScope) -> AttemptView<'_> {
         AttemptView { gate: self, scope }
@@ -155,11 +166,6 @@ impl AttemptGate {
     /// What a handle of `scope` may do now. See [`Lifecycle`].
     pub(crate) fn access(&self, scope: HandleScope) -> Access {
         self.state.lock().access(scope)
-    }
-
-    /// The middleware scope of the current attempt.
-    pub(crate) fn dispatch_scope(&self) -> HandleScope {
-        HandleScope::Dispatch(self.state.lock().opened)
     }
 
     /// Starts a handler call. Claims a row of the subscription of `tables`
@@ -181,7 +187,7 @@ impl AttemptGate {
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
         if let Lifecycle::Idle = state.lifecycle {
-            state.lifecycle = Lifecycle::CallLive(Tickets::default());
+            state.lifecycle = Lifecycle::InCall(Tickets::default());
         }
         LiveCall {
             gate: self,
@@ -190,8 +196,8 @@ impl AttemptGate {
     }
 
     /// Closes the state. See [`Lifecycle`] for what each handle may then do.
-    /// `StateLifecycle::close_gate` calls it under the session gate.
-    pub(crate) fn close_state(&self) {
+    /// The permit shows that no operation that holds the session gate runs.
+    pub(crate) fn close_state(&self, _permit: &OpPermit<'_>) {
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {
             state.lifecycle = Lifecycle::Closed;
@@ -200,10 +206,9 @@ impl AttemptGate {
         self.changed.notify_waiters();
     }
 
-    /// Opens the state for the next attempt. Each handle of an earlier
-    /// attempt then fails. `StateLifecycle::reset` calls it under the session
-    /// gate.
-    pub(crate) fn reopen(&self) {
+    /// Starts the next attempt. Each handle of an earlier attempt then fails.
+    /// The permit shows that the reset is one hold of the session gate.
+    pub(crate) fn reset(&self, _permit: &OpPermit<'_>) {
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {
             state.lifecycle = Lifecycle::Idle;
@@ -241,7 +246,7 @@ impl AttemptGate {
     pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
         let closed = {
             let mut state = self.state.lock();
-            if let Lifecycle::CallLive(_) = state.lifecycle {
+            if let Lifecycle::InCall(_) = state.lifecycle {
                 state.lifecycle = Lifecycle::Idle;
             }
             let unflushed = take(&mut state.held).take_unflushed();
@@ -275,7 +280,7 @@ impl AttemptGate {
                 let state = &mut *guard;
                 if let AttemptStatus::Open(open) = &state.status
                     && open.failed.is_none()
-                    && let Lifecycle::CallLive(tickets) = &state.lifecycle
+                    && let Lifecycle::InCall(tickets) = &state.lifecycle
                     && tickets.done < tickets.asked
                 {
                     let ticket = Ticket(tickets.asked);
@@ -294,7 +299,7 @@ impl AttemptGate {
         if let AttemptStatus::Open(open) = &mut state.status {
             open.failed = open.failed.or(failed);
         }
-        if let Lifecycle::CallLive(tickets) = &mut state.lifecycle {
+        if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
             tickets.done = tickets.done.max(ticket);
         }
         drop(state);
@@ -416,7 +421,7 @@ impl<'a> AttemptView<'a> {
                     AttemptStatus::Open(open) => open,
                     AttemptStatus::Phases { .. } => return Err(StateAccessError::Terminated),
                 };
-                let (true, Lifecycle::CallLive(tickets)) = (write, &mut state.lifecycle) else {
+                let (true, Lifecycle::InCall(tickets)) = (write, &mut state.lifecycle) else {
                     return Err(StateAccessError::Terminated);
                 };
                 if let Some(error) = open.failed {

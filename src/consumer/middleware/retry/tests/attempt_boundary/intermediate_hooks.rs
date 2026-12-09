@@ -90,11 +90,11 @@ impl FallibleHandler for IntermediateHookHandler {
     async fn shutdown(self) {}
 }
 
-/// The intermediate hook is state-dead: the between-attempts `after_abort`
-/// holds the EXPIRED pre-verb context (the scope of the failed attempt, after
-/// the reset opened the next one), so both its `get()` and its `commit()` error
-/// `Terminated` and its `commit()` has zero durable effect — a mid-loop
-/// commit of the failed attempt's overlay is impossible. With
+/// The intermediate hook cannot use state. The `after_abort` between attempts
+/// holds the expired context of the failed attempt, and the reset already
+/// started the next attempt. So both its `get()` and its `commit()` error
+/// `Terminated`, and its `commit()` has no durable effect. A commit of the
+/// overlay of the failed attempt inside the loop is impossible. With
 /// `succeed_on = 3`, attempts 1 and 2 fail so two intermediate hooks fire,
 /// exercising the repeated-hook shape. Passing the LIVE post-verb context
 /// to the hook instead of the expired clone makes the reads succeed

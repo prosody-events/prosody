@@ -138,7 +138,7 @@ async fn run(attempts: Attempts) -> Result<()> {
             manager.clone(),
             session.clone(),
         );
-        session = session.next_attempt();
+        session = session.next_attempt().await;
         let (manager, key, instants) = (&manager, &key, &instants);
         let mut written = stored.clone();
         let committed = &mut written;

@@ -560,9 +560,9 @@ Promote and the dedup record of a success retry every failure. Shutdown can stop
 
 Two residual order facts govern middleware placement:
   - `retry` stays OUTERMOST so each attempt is a fresh dispatch, isolated by
-    the `next_attempt` verb between attempts. Its `reset` transition does three
-    things under one gate hold. It restores the failed attempt's stage,
-    discards its dirty overlay, and opens the state for a new attempt. A
+    the `next_attempt` verb between attempts. Its `reset` transition does
+    three things under one permit of the session gate. It restores the failed
+    attempt's stage, discards its dirty overlay, and starts a new attempt. A
     handle of an earlier attempt fails `Terminated` instead of joining the
     next attempt's transaction. A handle from the handler's context fails
     once its call returns. A handle from a middleware's context works until

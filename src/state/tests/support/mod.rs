@@ -123,7 +123,7 @@ pub(crate) async fn stage_one_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {
     let status = session.stage_attempt(LaterIds::default()).await;
-    let permit = session.close_gate().await;
+    let permit = session.close_state().await;
     let stage = session
         .take_stage(&permit)
         .ok_or_else(|| eyre!("the attempt stage stored no stage result"))?;

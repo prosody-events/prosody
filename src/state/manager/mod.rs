@@ -110,12 +110,12 @@ where
         output.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
-    /// Ends the event. Under the held gate, after the close, it discards the
-    /// dirty cells of the event and terminates the session. The gate waits for
-    /// each admitted operation, so a detached operation ends before the
-    /// discard.
+    /// Ends the event. Under the session-gate permit of the close, it
+    /// discards the dirty cells of the event and terminates the session. The
+    /// session gate waits for each admitted operation, so a detached operation
+    /// ends before the discard.
     pub(crate) async fn end(&self) {
-        let permit = self.0.close_gate().await;
+        let permit = self.0.close_state().await;
         self.0.discard_dirty(&permit);
         self.0.terminate();
     }

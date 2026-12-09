@@ -224,7 +224,7 @@ async fn run(trace: LateTrace) -> Result<()> {
     }
 
     // Attempt 2 stages with a new stage id. Then the cut applies.
-    let next = session.in_dispatch(DispatchProof::for_test());
+    let next = session.in_middleware(DispatchProof::for_test());
     write(&next, &names, &trace.second).await;
     let staged: Vec<_> = (0..ids.len())
         .filter(|&collection| trace.second.keys().any(|cell| cell.0 == collection))

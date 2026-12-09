@@ -173,7 +173,7 @@ where
     }
 
     fn redispatch(&self, proof: DispatchProof) -> Self {
-        // Forward the rescope to the inner context (compiler-enforced, like
+        // Forward the redispatch to the inner context (compiler-enforced, like
         // `state`); the store/key are cheap clones this wrapper owns.
         Self {
             inner: self.inner.redispatch(proof),

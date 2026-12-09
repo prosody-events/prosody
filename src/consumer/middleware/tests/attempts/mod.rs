@@ -249,7 +249,7 @@ async fn run(script: Script) -> Result<()> {
         "the source committed {committed}, expected {expect:?}"
     );
     let session = scope.handle();
-    let permit = session.close_gate().await;
+    let permit = session.close_state().await;
     ensure!(
         session.take_stage(&permit).is_none(),
         "a stage result survived the event"

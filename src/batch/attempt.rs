@@ -135,7 +135,7 @@ where
 /// Ends an attempt whose calls returned `output`: takes the attempt out of the
 /// gate, runs both phases, and stages keyed state with `list`. A live guard
 /// fails the attempt. A failed end aborts each object. The phases metric
-/// records the time from that take to the end of phase 2.
+/// records the time from the call to `take_attempt` to the end of phase 2.
 pub(super) async fn finish<T, O, C, Out, E>(
     mut cleanup: AttemptCleanup<'_, T>,
     output: Out,

@@ -226,7 +226,7 @@ async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Resul
 
 /// Fails attempt 1 (`Normal`) Transient; on attempt 2 (`Failure`) stages
 /// `wishlist = {attempt:2}` and succeeds. Its `after_commit` re-reads
-/// `wishlist` through the (rescoped) hook context and records the outcome.
+/// `wishlist` through the (redispatched) hook context and records the outcome.
 #[derive(Clone)]
 struct FinalHookReadHandler {
     read: Arc<Mutex<Option<ReadObs>>>,
@@ -374,9 +374,9 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
 async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
     let handler = FinalHookReadHandler { read: read.clone() };
-    // Inner retry (FallibleHandler) drives the attempts and resets the
-    // session; the outer retry (EventHandler) settles on its own
-    // attempt-1 context, now stale relative to the inner's resets.
+    // The inner retry drives the attempts and resets the session. The outer
+    // retry settles on its own context of attempt 1. That context is stale
+    // after the resets of the inner retry.
     let nested = create_retry_handler(create_retry_handler(LeafHandler::new(handler), 10), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;

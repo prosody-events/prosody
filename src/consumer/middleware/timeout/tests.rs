@@ -285,7 +285,7 @@ fn prop_timeout_cancels_only_an_overrun() {
                     phase_start(&earlier).is_some(),
                     "the earlier attempt left no phase start on the gate"
                 );
-                session.next_attempt()
+                session.next_attempt().await
             } else {
                 session
             };

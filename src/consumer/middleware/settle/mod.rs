@@ -2,8 +2,8 @@
 //!
 //! The leaf stages keyed state at the end of each successful attempt, inside
 //! retry, concurrently with the first phase of the attempt's batch objects.
-//! The boundary closes the session gate after the middleware stack returns.
-//! Then it takes that stage result.
+//! The boundary closes the state after the middleware stack returns. Then it
+//! takes that stage result.
 //!
 //! A successful final result promotes the stage, records the dedup ids, and
 //! commits the sources. Every other non-terminal result restores the stage
@@ -101,8 +101,9 @@ pub(crate) trait SettlementHandler: FallibleHandler {
 /// capability. The sealed lifecycle carries it in its write signature.
 pub struct MarkerWrite(());
 
-/// The privilege to open a session for the next attempt, and to give a
-/// context the middleware scope of the current attempt. Only this module can
+/// The privilege to start the next attempt of a session, and to give a
+/// context the middleware scope of the current attempt. `reset`,
+/// `in_middleware`, and `redispatch` require it. Only this module can
 /// construct it, in `next_attempt` and `fire_apply_hooks`. A leaked clone of
 /// an earlier scope cannot give itself the current scope.
 ///
@@ -110,7 +111,7 @@ pub struct MarkerWrite(());
 pub struct DispatchProof(());
 
 impl DispatchProof {
-    /// Makes a proof for tests that call `reset`, `in_dispatch`, or `redispatch`.
+    /// Makes a proof for tests that call `reset`, `in_middleware`, or `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
@@ -121,7 +122,7 @@ impl DispatchProof {
 /// the session reset, and returns the context of attempt N + 1, with the
 /// middleware scope of that attempt. It keeps the cancel flag, because the
 /// outer layers that cancel own it. An invalidated context has no session, so
-/// it only rebuilds.
+/// it only redispatches.
 pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     if let Ok(session) = settle_lifecycle(&context) {
         session.reset(DispatchProof(())).await;
@@ -230,9 +231,9 @@ where
         }
     };
 
-    // Hold the gate after the close until the sources commit, so a queued read sees
-    // the settled state.
-    let permit = lifecycle.close_gate().await;
+    // Hold the session-gate permit after the close until the sources commit,
+    // so a queued read sees the settled state.
+    let permit = lifecycle.close_state().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let recorded = match (settlement, category, lifecycle.take_stage(&permit)) {
@@ -319,7 +320,7 @@ where
     G: Uncommitted + Send,
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
-        let permit = lifecycle.close_gate().await;
+        let permit = lifecycle.close_state().await;
         let stage = lifecycle.take_stage(&permit);
         if restore(stage, &RetryAlert::default(), || context.is_shutdown())
             .await
@@ -339,8 +340,8 @@ where
 /// each result that it returns. A run has a source for each message and a
 /// result for each call.
 ///
-/// The held gate of the closed state protects the dirty overlay discard. Admission resolves
-/// durable residue before the next dispatch. Hook reads see the committed
+/// The session-gate permit of the close protects the discard of the dirty
+/// overlay. Admission resolves durable residue before the next dispatch. Hook reads see the committed
 /// values, including the values of any successful checkpoint.
 pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
 where
@@ -348,20 +349,20 @@ where
     C: EventContext<Payload = T::Payload>,
     R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 {
-    // Close the session gate here too. Retry calls `abandon` directly, so the
-    // fence must not depend on `settle`.
+    // Close the state here too. Retry calls `abandon` directly, so the close
+    // must not depend on `settle`.
     if let Ok(lifecycle) = settle_lifecycle(&context) {
-        let permit = lifecycle.close_gate().await;
+        let permit = lifecycle.close_state().await;
         abandon_closed(handler, context, aborted, &lifecycle, permit).await;
     } else {
         fire_apply_hooks(handler, &context, false, aborted.await).await;
     }
 }
 
-/// Abandons the sources under the held gate, after the close. Leaves the attempt's
-/// stage result to admission, awaits `aborted`, and discards the dirty
-/// overlay. Then it releases the gate and calls `after_abort` for each
-/// result. The permit proves that the caller holds a session gate, which is
+/// Abandons the sources under the session-gate permit of the close. Leaves
+/// the attempt's stage result to admission, awaits `aborted`, and discards
+/// the dirty overlay. Then it releases the permit and calls `after_abort` for
+/// each result. The permit proves that the caller holds a session gate, which is
 /// not reentrant.
 async fn abandon_closed<'a, T, C, R>(
     handler: &T,
@@ -420,14 +421,14 @@ async fn fire_apply_hooks<T, C>(
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
-    let stamped = || context.redispatch(DispatchProof(()));
+    let redispatched = || context.redispatch(DispatchProof(()));
     if commit {
         for result in results {
-            handler.after_commit(stamped(), result).await;
+            handler.after_commit(redispatched(), result).await;
         }
     } else {
         for result in results.into_iter().rev() {
-            handler.after_abort(stamped(), result).await;
+            handler.after_abort(redispatched(), result).await;
         }
     }
 }
