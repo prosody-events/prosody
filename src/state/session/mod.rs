@@ -18,7 +18,7 @@
 //! attempt epoch. A deferred reload retains its last message identity across
 //! that reset.
 
-use crate::batch::{HoldGate, Latch};
+use crate::batch::{AttemptGate, Latch};
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
@@ -197,8 +197,8 @@ where
     ended: Latch,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
-    /// The hold gate of the attempts' batch objects — see [`HoldGate`].
-    hold: HoldGate,
+    /// The attempt gate of the attempts' batch objects — see [`AttemptGate`].
+    hold: AttemptGate,
     /// The shared live attempt epoch — the truth every clone of this session
     /// compares its pin against (see [`AttemptEpoch`]). Behind an `RwLock` so
     /// the store-visibility window a bare atomic exposes cannot let a racing

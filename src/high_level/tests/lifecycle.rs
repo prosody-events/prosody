@@ -146,7 +146,7 @@ fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {
     scheduler.max_run_length(600_usize);
     let cases = [
         (
-            "zero-lane-limit",
+            "zero-flush-budget",
             ConsumerBuilders {
                 timeout,
                 ..ConsumerBuilders::new()?
@@ -168,7 +168,9 @@ fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {
                 client.unsubscribe().await?;
             }
             let matched = match &subscribed {
-                Err(HighLevelClientError::Consumer(ConsumerError::Startup(_))) => "zero-lane-limit",
+                Err(HighLevelClientError::Consumer(ConsumerError::Startup(_))) => {
+                    "zero-flush-budget"
+                }
                 Err(HighLevelClientError::Consumer(ConsumerError::Configuration(_))) => {
                     "run-length-range"
                 }

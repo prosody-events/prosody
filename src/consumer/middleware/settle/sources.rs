@@ -17,18 +17,18 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::SplitCause;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Persisted, Restored, StateLifecycle,
 };
 
-/// Shows that every record of one call of [`record_all`] landed. Only
+/// Shows that every record of one call of [`record_all`] succeeded. Only
 /// `record_all` makes it.
-pub(crate) struct Landed(());
+pub(crate) struct RecordedAll(());
 
 /// Shows that the sources can commit. Each dedup record that a success
-/// requires landed, or the result requires none, because the stage restored
+/// requires succeeded, or the result requires none, because the stage restored
 /// or the context has no session. Only this module makes this value, and
 /// [`Sources::commit`] is the only step in settle that commits a source.
 pub(crate) struct Recorded(());
@@ -83,7 +83,7 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 pub(crate) struct Many<G, O> {
     pub(crate) first: (G, O),
     pub(crate) rest: Vec<(G, O)>,
-    pub(crate) later: RunList,
+    pub(crate) later: LaterIds,
 }
 
 impl From<Restored> for Recorded {
@@ -169,8 +169,8 @@ where
         let later = self.later.ids().map(MessageMarker::new);
         let markers = lifecycle.message_marker().into_iter().chain(later);
         let count = NonZeroUsize::MIN.saturating_add(self.later.len());
-        let landed = record_all(lifecycle, markers, count, persisted, alert, shutdown);
-        landed.map(|landed| landed.map(|_| Recorded(())))
+        let recorded_all = record_all(lifecycle, markers, count, persisted, alert, shutdown);
+        recorded_all.map(|recorded_all| recorded_all.map(|_| Recorded(())))
     }
 
     /// A run of one call does not split. Its source commits with no record,
@@ -182,7 +182,7 @@ where
         let pairs = once(self.first).chain(self.rest);
         let (guards, results): (_, Vec<_>) =
             pairs.map(|(guard, output)| (guard, Ok(output))).unzip();
-        Ok(((SplitCause::Stage, guards), results.into_iter()))
+        Ok(((SplitCause::StageRejected, guards), results.into_iter()))
     }
 
     fn commit(self, _: Recorded) -> impl Future<Output = Self::Results> + Send {
@@ -194,7 +194,7 @@ where
     }
 }
 
-/// Records the dedup ids `markers`, each until it lands. After a promote,
+/// Records the dedup ids `markers`, each until it succeeds. After a promote,
 /// the records run at once, at most `count` together, and admission
 /// completes an interrupted record from the Committed row. After a clean
 /// stage, they run in offset order. An interrupted record then leaves a
@@ -207,17 +207,17 @@ pub(super) async fn record_all<L: StateLifecycle>(
     persisted: Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
-) -> Option<Landed> {
+) -> Option<RecordedAll> {
     let markers = stream::iter(markers);
     let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
-    let landed = match persisted {
+    let recorded_all = match persisted {
         Persisted::Promoted(_) => {
             let concurrent = markers.map(write).buffer_unordered(count.get());
             concurrent.all(ready).await
         }
         Persisted::Clean(_) => markers.then(write).all(ready).await,
     };
-    landed.then_some(Landed(()))
+    recorded_all.then_some(RecordedAll(()))
 }
 
 /// Binds the sealed session lifecycle of `context` for the settlement

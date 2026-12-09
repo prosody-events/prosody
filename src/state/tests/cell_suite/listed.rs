@@ -1,7 +1,7 @@
 //! A certified Staged row commits only the cells that it lists.
 
 use super::*;
-use crate::state::marker::{EventEvidence, RunList};
+use crate::state::marker::{EventEvidence, LaterIds};
 use crate::state::tests::support::fresh_collection;
 use crate::state_reader::CommittedCellSource;
 use futures::TryStreamExt;
@@ -22,7 +22,7 @@ where
     let event = EventRef::Message {
         dedup_id: Uuid::new_v4(),
     };
-    let run = RunList::new([Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()].into_iter());
+    let run = LaterIds::new([Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()].into_iter());
     let (listed_cell, unlisted_cell) = (cell_in(0, 1), cell_in(0, 2));
     let prev = bytes(0);
     let data = bytes(1);

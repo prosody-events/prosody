@@ -11,13 +11,13 @@
 //!
 //! A batch that implements [`Merge`] can share one flush with the attempts of
 //! other keys. Give its definition a [`linger`](Definition::linger): an
-//! attempt then waits up to the linger for other keys to join its lane. For
+//! attempt then waits up to the linger for other keys to join its merger. For
 //! two or more members, Prosody makes a group object from the factory, merges
 //! each member's object into it, and runs the same phases on it. A gathering
 //! of one calls no factory, and its object flushes alone. When the group
 //! fails, each member runs its own object alone, so the failure of one key
 //! never fails another key. An attempt with failure demand and one that
-//! requests a result never join. A lane wait is part of the phases at the
+//! requests a result never join. A merger wait is part of the phases at the
 //! end of an attempt, so it never counts as handler time.
 //!
 //! Give a definition a [`limit`](Definition::limit) to end runs and close
@@ -46,7 +46,7 @@
 //!
 //! A prepared object flushes only after keyed state staged and every other
 //! prepare succeeded. This is not an atomic commit: a flush in phase 2 can
-//! fail after another one landed.
+//! fail after another one succeeded.
 
 use std::any::type_name;
 use std::error::Error;
@@ -64,39 +64,42 @@ use crate::error::ClassifyError;
 mod attempt;
 mod calls;
 mod context;
-mod effects;
 mod entry;
+mod erased;
 mod error;
-mod foreign;
-mod hold;
-mod lane;
+mod gate;
+mod held;
 mod limit;
+mod merge;
+mod method;
 mod set;
 mod signal;
-mod step;
 mod table;
 mod tables;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use attempt::{run, shares};
-pub(crate) use calls::{abort, call, clear, end};
-pub(crate) use context::Holding;
-pub(crate) use effects::{Enqueue, Outbox, Record};
+pub(crate) use attempt::{attempt, may_share};
+pub(crate) use calls::{abort_run, clear_run, end_run, run_call};
+pub(crate) use context::HoldingContext;
 use entry::Entry;
+pub use erased::{
+    BatchMethods, ErasedBatch, ErasedBatchError, ErasedDefinition, ErasedFactory, ErasedGuard,
+    ErasedHandle,
+};
+pub(crate) use erased::{handles as erased_handles, set as erased_set};
 pub use error::{
-    ApplyError, AttemptError, BatchConfigurationError, BatchFailure, Cause, HoldError,
-    HoldSendError, Method, MissingMethod, OpenError, PhaseFailure,
+    AttemptError, BatchAccessError, BatchConfigurationError, BatchFailure, BatchOpenError, Cause,
+    FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
-pub use foreign::{
-    Foreign, ForeignDefinition, ForeignError, ForeignFactory, ForeignGuard, ForeignHandle, Methods,
+pub(crate) use gate::{
+    AttemptGate, AttemptView, EarlierCalls, Emptied, RunView, phase_start, with_run_view,
 };
-pub(crate) use foreign::{handles as foreign_handles, set as foreign_set};
-pub(crate) use hold::{Emptied, HoldGate, Holds, Returned, RunGate, phase_start, with_gate};
-pub(crate) use lane::Lanes;
+pub(crate) use held::{EnqueueError, Outbox, Record};
 use limit::{Limit, MemberSize};
+pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
-pub(crate) use set::{Layout, MAX_PLACES, register};
+pub(crate) use set::{BatchSettings, MAX_PLACES, register};
 pub(crate) use signal::Latch;
 pub use signal::Signal;
 use table::Table;
@@ -117,7 +120,7 @@ pub trait Batch: Send + 'static {
     /// The size of the object's work, in the unit of its definition's
     /// [`limit`](Definition::limit), such as rows or bytes. Prosody reads it
     /// only for a definition with a limit: after each call of a run, and once
-    /// when the object joins a lane. Keep it fast, with no I/O. The default
+    /// when the object joins a merger. Keep it fast, with no I/O. The default
     /// is `None`, which counts messages: the calls of the run, or one for the
     /// object of one event.
     fn size(&self) -> Option<usize> {
@@ -151,7 +154,7 @@ pub trait Batch: Send + 'static {
     /// changes nothing else. The default does nothing.
     ///
     /// Release only work that no flush finished. A failed flush can have
-    /// landed, so do not undo committed work.
+    /// succeeded, so do not undo committed work.
     fn abort(self) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         Self: Sized,
@@ -202,14 +205,14 @@ pub struct Definition<K> {
 }
 
 /// A factory that makes its object at once.
-pub struct Now<F>(F);
+pub struct Made<F>(F);
 
 /// A factory that opens its object.
-pub struct Opens<F>(F);
+pub struct Opened<F>(F);
 
 /// A definition kind whose objects wait up to `linger` for other keys, and
 /// share one flush.
-pub struct Lingers<K> {
+pub struct Shared<K> {
     kind: K,
     linger: Duration,
 }
@@ -220,11 +223,11 @@ pub struct Lingers<K> {
 /// A handle names its factory type, because a factory can capture state, and
 /// a handle without that type needs a trait object. A handler that stores a
 /// handle names a factory struct or a `fn() -> B` factory.
-pub struct Handle<F: Factory>(Arc<Table<Now<F>, F::Batch>>);
+pub struct Handle<F: Factory>(Arc<Table<Made<F>, F::Batch>>);
 
 /// Proof that a subscription registered a definition whose factory opens its
 /// object. Only `subscribe_with` makes it.
-pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<Opens<F>, F::Batch>>);
+pub struct AsyncHandle<F: AsyncFactory>(Arc<Table<Opened<F>, F::Batch>>);
 
 /// Exclusive access to the object of one attempt. It dereferences to the
 /// object. Drop it before the handler returns and before a commit: a live
@@ -247,13 +250,13 @@ pub struct Flushed<O, P> {
 }
 
 /// A definition whose factory makes the object at once.
-pub fn batch<F: Factory>(factory: F) -> Definition<Now<F>> {
-    Definition::new(Now(factory))
+pub fn batch<F: Factory>(factory: F) -> Definition<Made<F>> {
+    Definition::new(Made(factory))
 }
 
 /// A definition whose factory opens the object.
-pub fn batch_async<F: AsyncFactory>(factory: F) -> Definition<Opens<F>> {
-    Definition::new(Opens(factory))
+pub fn batch_async<F: AsyncFactory>(factory: F) -> Definition<Opened<F>> {
+    Definition::new(Opened(factory))
 }
 
 impl<K> Definition<K> {
@@ -267,7 +270,7 @@ impl<K> Definition<K> {
 
     /// A size that ends a run and closes a shared flush, in the unit of
     /// [`Batch::size`]. A run of a key ends after the first call that leaves
-    /// a used object at the limit or above. A lane never merges a group past
+    /// a used object at the limit or above. A merger never merges a group past
     /// the limit, and an object at the limit flushes alone.
     #[must_use]
     pub fn limit(self, limit: NonZeroUsize) -> Self {
@@ -281,18 +284,18 @@ impl<K> Definition<K> {
 impl<K: set::Kind<Batch: Merge>> Definition<K> {
     /// The longest wait of an attempt for other keys to join its flush. It
     /// exists only for a batch that implements [`Merge`], and it is at most
-    /// the lane limit. With a linger of zero, an attempt shares only with
-    /// attempts that join before the lane task takes the gathering. A linger
+    /// the flush budget. With a linger of zero, an attempt shares only with
+    /// attempts that join before the merger forms the group. A linger
     /// needs `max_concurrency` and `max_uncommitted` of at least 4.
     ///
     /// A factory that takes from a pool must leave a free resource beyond what
-    /// the members hold. Otherwise the group factory waits for the flight
-    /// clock, and each member flushes alone.
+    /// the members hold. Otherwise the group factory waits for the group
+    /// time, and each member flushes alone.
     #[must_use]
-    pub fn linger(self, linger: Duration) -> Definition<Lingers<K>> {
+    pub fn linger(self, linger: Duration) -> Definition<Shared<K>> {
         let Self { kind, limit } = self;
         Definition {
-            kind: Lingers { kind, linger },
+            kind: Shared { kind, linger },
             limit,
         }
     }
@@ -325,7 +328,10 @@ where
 
 impl<F: Factory> Handle<F> {
     /// The attempt's object.
-    pub(crate) fn get<'a>(&self, holds: &Holds<'_>) -> Result<BatchGuard<'a, F::Batch>, HoldError> {
+    pub(crate) fn get<'a>(
+        &self,
+        holds: &AttemptView<'_>,
+    ) -> Result<BatchGuard<'a, F::Batch>, BatchAccessError> {
         self.0.get(holds).map(BatchGuard::new)
     }
 }
@@ -334,8 +340,8 @@ impl<F: AsyncFactory> AsyncHandle<F> {
     /// The attempt's object.
     pub(crate) async fn open<'a>(
         &self,
-        holds: &Holds<'_>,
-    ) -> Result<BatchGuard<'a, F::Batch>, OpenError<<F::Batch as Batch>::Error>> {
+        holds: &AttemptView<'_>,
+    ) -> Result<BatchGuard<'a, F::Batch>, BatchOpenError<<F::Batch as Batch>::Error>> {
         self.0.open(holds).await.map(BatchGuard::new)
     }
 }

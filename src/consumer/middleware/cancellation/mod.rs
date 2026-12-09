@@ -54,7 +54,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunCall, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunMessages};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
@@ -260,9 +260,9 @@ where
 /// A run checks the cancel flags before each call, as a single event does.
 /// The end does not check the flags, because it finishes the work of the
 /// calls that ran.
-impl<T> RunCall for CancellationHandler<T>
+impl<T> CallHandler for CancellationHandler<T>
 where
-    T: RunCall,
+    T: CallHandler,
 {
     async fn call<C>(
         &self,

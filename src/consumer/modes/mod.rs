@@ -26,7 +26,7 @@ use crate::batch::Flushed;
 use crate::consumer::decode::{IgnoreRequests, ResultRequestReader};
 use crate::consumer::middleware::providers::FallibleCloneProvider;
 use crate::consumer::middleware::respond::{RespondHandler, Responder};
-use crate::consumer::middleware::run::RunCall;
+use crate::consumer::middleware::run::CallHandler;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider};
 use crate::peer::Router;
 use crate::subsystem::SubsystemName;
@@ -49,7 +49,7 @@ pub(crate) trait ResponsePolicy<L>
 where
     L: FallibleHandler + Clone,
 {
-    type Provider: FallibleHandlerProvider<Handler: RunCall<Payload = L::Payload>>;
+    type Provider: FallibleHandlerProvider<Handler: CallHandler<Payload = L::Payload>>;
     type Requests: ResultRequestReader + 'static;
 
     fn request_subsystem(&self) -> Option<&SubsystemName>;
@@ -58,7 +58,7 @@ where
 
 impl<L> ResponsePolicy<L> for NoResponses
 where
-    L: RunCall + Clone,
+    L: CallHandler + Clone,
 {
     type Provider = FallibleCloneProvider<L>;
     type Requests = IgnoreRequests;
@@ -86,7 +86,7 @@ impl<C, R, L, O, P> ResponsePolicy<L> for Responding<'_, C, R>
 where
     C: Codec<Payload = O>,
     R: Router,
-    L: RunCall<Output = Flushed<O, P>> + Clone,
+    L: CallHandler<Output = Flushed<O, P>> + Clone,
     L::Error: Sync + 'static,
     O: Send + Sync + 'static,
     P: Send,

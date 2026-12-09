@@ -9,7 +9,7 @@
 //! Two traits split the stack at the dedup filter. A layer at or above the
 //! filter implements [`RunHandler`], and it decides whether the run goes on
 //! as one attempt. The filter folds the calls. A layer below the filter
-//! implements [`RunCall`], which carries each call and the one end.
+//! implements [`CallHandler`], which carries each call and the one end.
 
 use std::future::Future;
 use std::iter::once;
@@ -25,7 +25,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
 use crate::consumer::partition::{Rest, Run, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::{EventIdentity, Key};
 
 /// The messages of one [`Run`] and their dedup ids, in offset order.
@@ -44,7 +44,7 @@ pub(crate) struct RunMessages<P> {
 #[derive(Clone, Debug)]
 pub(crate) struct RunIds {
     head: Uuid,
-    list: RunList,
+    list: LaterIds,
 }
 
 /// How the calls of one run ended in the stack.
@@ -52,7 +52,7 @@ pub(crate) struct RunIds {
 /// Each variant holds the sources of the run and one result for each call
 /// that ran, in offset order. The settlement boundary gives each result
 /// exactly one apply hook.
-pub(crate) enum Ran<P, O, E> {
+pub(crate) enum RunOutcome<P, O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. Each source holds the output of its own
     /// call. A cut leaves the messages after the calls for a new attempt.
@@ -73,7 +73,7 @@ pub(crate) type Source<P> = UncommittedMessage<P>;
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Cut {
     /// The next call could exceed half of the handler timeout.
-    Budget,
+    Timeout,
     /// A used batch object reached its limit.
     Limit,
     /// The partition drains, so the rest of the run waits for a new owner.
@@ -86,7 +86,7 @@ pub(crate) enum Cut {
 /// A cause only labels the split: every split settles its sources and the
 /// results of its calls the same way. So the causes before a call and the
 /// causes after a call share one enum. A cause before a call holds no call.
-/// The stack splits through [`Ran::split`], and the partition splits a
+/// The stack splits through [`RunOutcome::split`], and the partition splits a
 /// repeated run before the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -94,21 +94,21 @@ pub(crate) enum SplitCause {
     /// The key has deferred messages or deferred timers.
     Deferred,
     /// The dedup store holds an id of the run, or its read failed.
-    Seen,
+    Dedup,
     /// The context of the run has no keyed-state session.
-    Session,
+    NoSession,
     /// A call failed.
-    Call,
+    CallFailed,
     /// A call returned an output that does not settle the event.
-    Output,
+    Bypassed,
     /// The end of the attempt failed.
-    Phase,
+    EndFailed,
     /// The store rejected the run's stage.
-    Stage,
+    StageRejected,
     /// The key was over the monopolization threshold when the run started.
     Monopolized,
     /// Two messages of the run have the same dedup id.
-    Repeated,
+    RepeatedId,
 }
 
 /// A layer at or above the dedup filter on the run path.
@@ -121,7 +121,7 @@ pub(crate) trait RunHandler: SettlementHandler {
         &self,
         context: C,
         run: RunMessages<Self::Payload>,
-    ) -> impl Future<Output = Ran<Self::Payload, Self::Output, Self::Error>> + Send
+    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>;
 
@@ -137,7 +137,7 @@ pub(crate) trait RunHandler: SettlementHandler {
 /// [`end`](Self::end) applies all of it once. Do not fold [`call`](Self::call)
 /// into `on_message`: the leaf, timeout, and telemetry layers would then read
 /// session state to choose, so the single-event path would hold run code.
-pub(crate) trait RunCall: SettlementHandler {
+pub(crate) trait CallHandler: SettlementHandler {
     /// One call of a run.
     fn call<C>(
         &self,
@@ -181,7 +181,7 @@ impl<P: EventIdentity> RunMessages<P> {
         let id = |message: &Source<P>| dedup_uuid_for_message(identity, message.message());
         let ids = RunIds {
             head: id(&messages[0]),
-            list: RunList::new(messages[1..].iter().map(id)),
+            list: LaterIds::new(messages[1..].iter().map(id)),
         };
         Self { run, ids, shutdown }
     }
@@ -222,14 +222,19 @@ impl<P> RunMessages<P> {
     /// each output of `rest` with the next message. Each output is the output
     /// of its own message's call. A `cut` leaves the messages after the calls
     /// for a new attempt.
-    pub(crate) fn ended<O, E>(self, first: O, rest: Vec<O>, cut: Option<Cut>) -> Ran<P, O, E> {
+    pub(crate) fn ended<O, E>(
+        self,
+        first: O,
+        rest: Vec<O>,
+        cut: Option<Cut>,
+    ) -> RunOutcome<P, O, E> {
         let calls = rest.len() + 1;
         let later = self.ids.list(calls);
         let (mut sources, after) = self.run.cut(calls);
         // A run is never empty, so the cut keeps its head.
         let first = (sources.remove(0), first);
         let rest = sources.into_iter().zip(rest).collect();
-        Ran::Ended(Many { first, rest, later }, cut.zip(after))
+        RunOutcome::Ended(Many { first, rest, later }, cut.zip(after))
     }
 }
 
@@ -240,7 +245,7 @@ impl RunIds {
     pub(crate) fn for_test() -> Self {
         Self {
             head: Uuid::nil(),
-            list: RunList::EMPTY,
+            list: LaterIds::EMPTY,
         }
     }
 
@@ -255,19 +260,23 @@ impl RunIds {
     }
 
     /// The ids of messages 2 to `calls`.
-    pub(crate) fn list(&self, calls: usize) -> RunList {
+    pub(crate) fn list(&self, calls: usize) -> LaterIds {
         self.list.prefix(calls.saturating_sub(1))
     }
 }
 
-impl<P, O, E> Ran<P, O, E> {
+impl<P, O, E> RunOutcome<P, O, E> {
     /// A run that splits before any call ran.
     pub(crate) fn split(cause: SplitCause, run: RunMessages<P>) -> Self {
         Self::Split(cause, run.into_sources(), Vec::new())
     }
 
     /// Maps each call's result into an outer layer's shape.
-    pub(crate) fn map<O2, E2>(self, ok: impl Fn(O) -> O2, err: impl Fn(E) -> E2) -> Ran<P, O2, E2> {
+    pub(crate) fn map<O2, E2>(
+        self,
+        ok: impl Fn(O) -> O2,
+        err: impl Fn(E) -> E2,
+    ) -> RunOutcome<P, O2, E2> {
         let calls = |calls: Vec<Result<O, E>>| {
             calls
                 .into_iter()
@@ -279,10 +288,12 @@ impl<P, O, E> Ran<P, O, E> {
             Self::Ended(Many { first, rest, later }, cut) => {
                 let first = pair(first);
                 let rest = rest.into_iter().map(&pair).collect();
-                Ran::Ended(Many { first, rest, later }, cut)
+                RunOutcome::Ended(Many { first, rest, later }, cut)
             }
-            Self::Split(cause, sources, results) => Ran::Split(cause, sources, calls(results)),
-            Self::Abandoned(sources, results) => Ran::Abandoned(sources, calls(results)),
+            Self::Split(cause, sources, results) => {
+                RunOutcome::Split(cause, sources, calls(results))
+            }
+            Self::Abandoned(sources, results) => RunOutcome::Abandoned(sources, calls(results)),
         }
     }
 }

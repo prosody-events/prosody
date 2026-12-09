@@ -13,18 +13,18 @@
 //! `DeserializeValue` impl would raise a `Terminal` driver error instead, and
 //! that error stops the partition.
 //!
-//! [`PartitionCount`], [`Coordinate`], and [`RunList`] are not discriminators,
+//! [`PartitionCount`], [`Coordinate`], and [`LaterIds`] are not discriminators,
 //! but they bind the same way. A partition count binds as an `int`, and reads
 //! validate the raw `i32` through `PartitionCount::try_from`. A coordinate
 //! binds as its `blob`, alone or inside an `IN` list, and reads rebuild it
 //! from the raw `Vec<u8>`. A run list binds as its `blob`, and the marker
-//! decoder validates the raw bytes through `RunList::try_from`.
+//! decoder validates the raw bytes through `LaterIds::try_from`.
 
 use crate::state::StateType;
 use crate::state::cassandra::cell::CellKind;
 use crate::state::cassandra::cell::Encoding;
 use crate::state::cell_key::Coordinate;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state_reader::PartitionCount;
 use scylla::_macro_internal::{CellWriter, ColumnType, WrittenCellProof};
 use scylla::serialize::SerializationError;
@@ -70,7 +70,7 @@ impl SerializeValue for Coordinate {
     }
 }
 
-impl SerializeValue for RunList {
+impl SerializeValue for LaterIds {
     fn serialize<'b>(
         &self,
         typ: &ColumnType,

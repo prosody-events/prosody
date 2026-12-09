@@ -485,20 +485,20 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
 A rejected stage fails the attempt `Permanent` only when a batch object prepares. A stage that shutdown stops fails it `Terminal`.
-A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt. It holds the session gate and gives its permit to the hold gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far.
+A checkpoint is `collection.commit()` for one collection, or `context.commit()` for the whole attempt. It holds the session gate and gives its permit to the attempt gate. The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far.
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event. Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush or a live guard fails the checkpoint and the attempt. A checkpoint moves the held work out, so no later flush sends or applies it again.
-A definition whose batch implements `Merge` can linger. Its objects from different keys join one lane, which merges each object into one group object at its join and flushes the group once.
-A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A lane never merges a group past the limit, and an object at its limit flushes alone.
-One clock covers each flight of a lane: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared lanes decided. Failure demand, a result request, and a checkpoint never join a lane.
+A definition whose batch implements `Merge` can linger. Its objects from different keys join one merger, which merges each object into one group object at its join and flushes the group once.
+A definition can set a size limit. A run cuts after the first call that leaves a used object at its limit. A merger never merges a group past the limit, and an object at its limit flushes alone.
+One clock covers each group of a merger: the factory, the merges, each group step, and the group abort. A group failure never fails a member: the member gets its object back and runs its steps alone.
+A member starts phase 2 only after each of its prepared mergers decided. Failure demand, a result request, and a checkpoint never join a merger.
 Handler time ends when the handler call returns. The handler timeout cuts only a handler call. Telemetry, the scheduler, and monopolization detection count only handler time.
-The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the lane limit, plus the longest lane wait when the objects can join a lane. A leaf without batches has a floor of zero. Lanes close after the consumer stops.
-Language clients use one erased batch, `ForeignBatch` in `crate::batch::foreign`. A binding reaches only the client object, through `ForeignGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
+The signal of the phases fires at the later of the handler deadline and the phase start plus a floor. In a high-level subscription, the floor is the flush budget, plus the longest merger wait when the objects can join a merger. A leaf without batches has a floor of zero. Mergers close after the consumer stops.
+Language clients use one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, through `ErasedGuard`. The erased batch, the erased context, and the erased client are the only homes of `dyn` for batches.
 Core checks the methods of each client object. An object that lacks one fails its attempt `Transient`, and the first such object of a definition logs at error.
-A client object that drops while it holds work that no landed flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
+A client object that drops while it holds work that no successful flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
 Direct mode, framework timers, `client.send`, and the timer calls of a hook write at once. A send from a hook fails `Terminated`.
-Read `StateLifecycle::seal`, `batch::run`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
+Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.
 Each attempt mints its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
@@ -514,7 +514,7 @@ No new event arms a `StateRecovery` timer. An old timer runs admission and commi
 **Runs.** A key with a backlog can process up to `max_run_length` queued messages as one run.
 A run is one attempt with one session, one stage, and one settle.
 Each message of the run gets its own handler call, and each call reads what the earlier calls wrote.
-The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup`, and admission records each id.
+The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`, and admission records each id.
 A partition that can run writes timer segment layout V5, and the segment bootstrap never lowers a stored layout.
 The dedup filter folds the calls of a run in `deduplication/run.rs`.
 One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.

@@ -47,7 +47,7 @@ use crate::consumer::DemandType;
 use crate::consumer::HandlerProvider;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
@@ -204,7 +204,7 @@ where
         &self,
         context: C,
         run: RunMessages<Self::Payload>,
-    ) -> impl Future<Output = Ran<Self::Payload, Self::Output, Self::Error>> + Send
+    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
     {

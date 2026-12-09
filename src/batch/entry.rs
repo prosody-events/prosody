@@ -1,10 +1,10 @@
 //! The state of one object in one pass of the phases.
 
 use super::error::{BatchFailure, Method};
-use super::hold::Share;
-use super::lane::{Committer, Lane, Out, Voter};
-use super::step::{Scope, call, release};
-use super::tables::{Joined, Ready};
+use super::gate::Sharing;
+use super::merge::{Approved, Exit, Merger, Voter};
+use super::method::{Scope, call, end_object};
+use super::tables::{AllDecided, PhaseOneOk};
 use super::{Batch, Limit, Signal};
 use futures::future::Either;
 use std::any::type_name;
@@ -16,14 +16,14 @@ use tokio::sync::OwnedMutexGuard;
 /// The locked slot of one used definition, and the state of its object in
 /// the current pass of the phases.
 ///
-/// The slot is empty from the join of a lane until the lane gives the
-/// object back. Meanwhile the object waits in its seat, and the member's lane
+/// The slot is empty from the join of a merger until the merger gives the
+/// object back. Meanwhile the object waits in its member, and the member's merger
 /// token owns it.
 pub struct Entry<B: Batch> {
     slot: OwnedMutexGuard<Option<B>>,
-    step: Step<B>,
-    /// The lane of the definition, if it has one.
-    lane: Option<Arc<Lane<B>>>,
+    step: Progress<B>,
+    /// The merger of the definition, if it has one.
+    merger: Option<Arc<Merger<B>>>,
     /// The size limit of the definition.
     limit: Limit,
     /// The scope of the object's own steps: `Alone` once a failed group
@@ -32,18 +32,18 @@ pub struct Entry<B: Batch> {
 }
 
 /// The state of one object in one pass of the phases.
-enum Step<B: Batch> {
+enum Progress<B: Batch> {
     Fresh,
     Prepared,
     Flushed,
     Failed(BatchFailure<B::Error>),
     /// Failed, and its error moved into the attempt's error.
     Reported,
-    /// The group of the object's lane prepared the object's work. The member
-    /// reports to the lane before its phase 2.
+    /// The group of the object's merger prepared the object's work. The member
+    /// reports to the merger before its phase 2.
     Voted(Voter<B>),
-    /// The lane commits the group. Its flush is the object's phase-2 step.
-    Committed(Committer<B>),
+    /// The merger commits the group. Its flush is the object's phase-2 step.
+    Approved(Approved<B>),
 }
 
 /// The votes of phase 1 over a set of objects.
@@ -62,7 +62,7 @@ impl Tally {
     }
 }
 
-impl<B: Batch> Step<B> {
+impl<B: Batch> Progress<B> {
     /// The step after a call of `method` that returned `result`.
     fn after(method: Method, result: Result<(), BatchFailure<B::Error>>) -> Self {
         match result {
@@ -74,53 +74,53 @@ impl<B: Batch> Step<B> {
 }
 
 impl<B: Batch> Entry<B> {
-    /// A locked slot that holds an object of a definition with `lane` and
+    /// A locked slot that holds an object of a definition with `merger` and
     /// `limit`.
     pub(crate) fn new(
         slot: OwnedMutexGuard<Option<B>>,
-        lane: Option<Arc<Lane<B>>>,
+        merger: Option<Arc<Merger<B>>>,
         limit: Limit,
     ) -> Self {
         Self {
             slot,
-            step: Step::Fresh,
-            lane,
+            step: Progress::Fresh,
+            merger,
             limit,
-            scope: Scope::Attempt,
+            scope: Scope::Own,
         }
     }
 
-    /// Phase 1. An object of a lane that `share` lets join waits for its
-    /// lane's vote. An object at its limit does not join, and runs its own
-    /// step. When the lane gives the object back, `exit` decides its step.
-    pub(super) async fn phase_one(&mut self, share: Share, signal: Signal<'_>) -> Tally {
+    /// Phase 1. An object of a merger that `share` lets join waits for its
+    /// merger's vote. An object at its limit does not join, and runs its own
+    /// step. When the merger gives the object back, `exit` decides its step.
+    pub(super) async fn phase_one(&mut self, share: Sharing, signal: Signal<'_>) -> Tally {
         if let Some(messages) = share.messages()
-            && let Some(lane) = self.lane.as_ref()
+            && let Some(merger) = self.merger.as_ref()
             && let Some(size) =
                 (self.slot.as_ref()).and_then(|batch| self.limit.member(batch, messages))
             && let Some(batch) = self.slot.take()
         {
-            let turn = match lane.join(batch, size) {
-                Ok(seated) => seated.vote(signal).await,
-                Err(batch) => Err((batch, Out::Returned)),
+            let turn = match merger.join(batch, size) {
+                Ok(queued) => queued.vote(signal).await,
+                Err(batch) => Err((batch, Exit::Returned)),
             };
             return match turn {
                 Ok(voter) => {
-                    self.step = Step::Voted(voter);
+                    self.step = Progress::Voted(voter);
                     self.tally()
                 }
                 Err(left) => self.exit(left, signal).await,
             };
         }
-        self.step_one(signal).await
+        self.own_step(signal).await
     }
 
-    /// Reports `ready` to the lane of a voted object, and waits for the
+    /// Reports `ready` to the merger of a voted object, and waits for the
     /// decision. After an abort, the object prepares alone.
-    pub(super) async fn decide(&mut self, joined: &Joined, signal: Signal<'_>) -> Tally {
-        match replace(&mut self.step, Step::Fresh) {
-            Step::Voted(voter) => match voter.ready(joined).await {
-                Ok(committer) => self.step = Step::Committed(committer),
+    pub(super) async fn decide(&mut self, joined: &PhaseOneOk, signal: Signal<'_>) -> Tally {
+        match replace(&mut self.step, Progress::Fresh) {
+            Progress::Voted(voter) => match voter.ready(joined).await {
+                Ok(committer) => self.step = Progress::Approved(committer),
                 Err(left) => return self.exit(left, signal).await,
             },
             step => self.step = step,
@@ -131,39 +131,39 @@ impl<B: Batch> Entry<B> {
     /// Phase 2: flushes a prepared object, or waits for the flush of a
     /// committed group. After a failed group flush, the object prepares and
     /// flushes alone.
-    pub(super) async fn phase_two(&mut self, _ready: &Ready, signal: Signal<'_>) {
-        match replace(&mut self.step, Step::Fresh) {
-            Step::Committed(committer) => {
-                self.exit(committer.landed().await, signal).await;
+    pub(super) async fn phase_two(&mut self, _ready: &AllDecided, signal: Signal<'_>) {
+        match replace(&mut self.step, Progress::Fresh) {
+            Progress::Approved(committer) => {
+                self.exit(committer.wait_for_flush().await, signal).await;
             }
             step => self.step = step,
         }
-        if let (Step::Prepared, Some(batch)) = (&self.step, self.slot.as_mut()) {
+        if let (Progress::Prepared, Some(batch)) = (&self.step, self.slot.as_mut()) {
             let flush = batch.flush(signal);
             let result = call(type_name::<B>(), Method::Flush, self.scope, signal, flush).await;
-            self.step = Step::after(Method::Flush, result);
+            self.step = Progress::after(Method::Flush, result);
         }
     }
 
-    /// Puts an object that left its lane back in the slot. A covered object
+    /// Puts an object that left its merger back in the slot. A covered object
     /// counts as flushed. Any other object runs its phase-1 step on its own.
-    async fn exit(&mut self, (batch, out): (B, Out), signal: Signal<'_>) -> Tally {
+    async fn exit(&mut self, (batch, out): (B, Exit), signal: Signal<'_>) -> Tally {
         *self.slot = Some(batch);
         match out {
-            Out::Flushed => {
-                self.step = Step::Flushed;
+            Exit::Covered => {
+                self.step = Progress::Flushed;
                 self.tally()
             }
-            Out::Returned => self.step_one(signal).await,
-            Out::Alone => {
-                self.scope = Scope::Alone;
-                self.step_one(signal).await
+            Exit::Returned => self.own_step(signal).await,
+            Exit::Fallback => {
+                self.scope = Scope::Fallback;
+                self.own_step(signal).await
             }
         }
     }
 
     /// Prepares the object when it has a prepare, and flushes it otherwise.
-    async fn step_one(&mut self, signal: Signal<'_>) -> Tally {
+    async fn own_step(&mut self, signal: Signal<'_>) -> Tally {
         if let Some(batch) = self.slot.as_mut() {
             let (method, step) = if let Some(prepare) = batch.pre_flush(signal) {
                 (Method::PreFlush, Either::Left(prepare))
@@ -171,34 +171,34 @@ impl<B: Batch> Entry<B> {
                 (Method::Flush, Either::Right(batch.flush(signal)))
             };
             let result = call(type_name::<B>(), method, self.scope, signal, step).await;
-            self.step = Step::after(method, result);
+            self.step = Progress::after(method, result);
         }
         self.tally()
     }
 
-    /// The votes of this object. A lane step counts as prepared.
+    /// The votes of this object. A merger step counts as prepared.
     fn tally(&self) -> Tally {
         Tally {
             prepared: matches!(
                 self.step,
-                Step::Prepared
-                    | Step::Voted(_)
-                    | Step::Committed(_)
-                    | Step::Failed(BatchFailure {
+                Progress::Prepared
+                    | Progress::Voted(_)
+                    | Progress::Approved(_)
+                    | Progress::Failed(BatchFailure {
                         method: Method::PreFlush,
                         ..
                     })
             ),
             failed: !matches!(
                 self.step,
-                Step::Prepared | Step::Flushed | Step::Voted(_) | Step::Committed(_)
+                Progress::Prepared | Progress::Flushed | Progress::Voted(_) | Progress::Approved(_)
             ),
         }
     }
 
     pub(super) fn take_failure(&mut self) -> Option<BatchFailure<B::Error>> {
-        match replace(&mut self.step, Step::Reported) {
-            Step::Failed(failure) => Some(failure),
+        match replace(&mut self.step, Progress::Reported) {
+            Progress::Failed(failure) => Some(failure),
             step => {
                 self.step = step;
                 None
@@ -206,11 +206,11 @@ impl<B: Batch> Entry<B> {
         }
     }
 
-    /// The longest wait of the object in its lane, or zero without a lane.
-    pub(super) fn lane_wait(&self) -> Duration {
-        self.lane
+    /// The longest wait of the object in its merger, or zero without a merger.
+    pub(super) fn group_wait(&self) -> Duration {
+        self.merger
             .as_deref()
-            .map_or(Duration::ZERO, Lane::longest_wait)
+            .map_or(Duration::ZERO, Merger::longest_wait)
     }
 
     /// Whether the slot's object reached its limit after `calls` calls of a
@@ -224,24 +224,24 @@ impl<B: Batch> Entry<B> {
     }
 
     /// Aborts the object, unless its flush at the end of the attempt returned
-    /// `Ok`. A flushed object ends by a drop. An object whose lane commits
+    /// `Ok`. A flushed object ends by a drop. An object whose merger commits
     /// waits for the group flush first: a group flush that returned `Ok`
-    /// flushed the object. A voted object leaves its lane, which is a "no",
-    /// and the lane ends the object in its seat.
+    /// flushed the object. A voted object leaves its merger, which is a "no",
+    /// and the merger ends the object in its member.
     pub(super) async fn abort(mut self) {
-        let flushed = match replace(&mut self.step, Step::Fresh) {
-            Step::Flushed => true,
-            Step::Committed(committer) => {
-                let (batch, out) = committer.landed().await;
+        let flushed = match replace(&mut self.step, Progress::Fresh) {
+            Progress::Flushed => true,
+            Progress::Approved(committer) => {
+                let (batch, out) = committer.wait_for_flush().await;
                 *self.slot = Some(batch);
-                out == Out::Flushed
+                out == Exit::Covered
             }
             _ => false,
         };
         if let Some(batch) = self.slot.take()
             && !flushed
         {
-            release::<B, _>("abort", self.scope, batch.abort()).await;
+            end_object::<B, _>("abort", self.scope, batch.abort()).await;
         }
     }
 }

@@ -4,7 +4,7 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
-use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages};
+use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome};
 use crate::error::RetryAlert;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
@@ -280,7 +280,7 @@ where
         &self,
         context: C,
         run: RunMessages<Self::Payload>,
-    ) -> Ran<Self::Payload, Self::Output, Self::Error>
+    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {

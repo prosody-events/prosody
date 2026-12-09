@@ -248,7 +248,7 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
     let (guard, committed, aborted) = RecordingGuard::new();
 
     let live = context.redispatch(RepinProof::for_test());
-    let _ = end_attempt(&live, RunList::default()).await;
+    let _ = end_attempt(&live, LaterIds::default()).await;
     settle(&handler, context, One(guard, Ok(0))).await;
 
     assert_eq!(
@@ -348,7 +348,7 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
     let handler = HookProbe::new(vec![cart, wishlist]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
-    let _ = end_attempt(&context, RunList::default()).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
     settle(&handler, context, One(guard, Ok(0))).await;
 
     assert!(poison.lock().is_none(), "both promote rejections fired");

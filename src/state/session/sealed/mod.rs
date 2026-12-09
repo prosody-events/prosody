@@ -1,13 +1,13 @@
 use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::{Holds, Returned};
+use crate::batch::{AttemptView, EarlierCalls};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
-use crate::state::marker::{FrozenStage, RunList};
+use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
 use crate::state::{StateBackend, StateKey};
@@ -79,7 +79,7 @@ pub struct Checkpoint<'a> {
     /// The earlier messages of a run that the checkpoint completed, messages
     /// 1 to k − 1, with the proof that their state is durable. `None`
     /// outside a run and in its first call.
-    pub(crate) completed: Option<(Persisted, Returned)>,
+    pub(crate) completed: Option<(Persisted, EarlierCalls)>,
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
@@ -296,11 +296,14 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// leaves the buffer whole, so a repeat stages the same changes. The
     /// markers of the stage carry `run`, the dedup ids of the later messages of
     /// a run. A single event passes an empty list.
-    fn seal(&self, run: RunList) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
+    fn stage_attempt(
+        &self,
+        run: LaterIds,
+    ) -> impl Future<Output = StageVote> + Send + use<'_, Self>;
 
-    /// The hold gate of the attempts' batch objects, seen from this clone's
+    /// The attempt gate of the attempts' batch objects, seen from this clone's
     /// attempt epoch.
-    fn holds(&self) -> Holds<'_>;
+    fn attempt_view(&self) -> AttemptView<'_>;
 
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
     /// held work and the batch objects through both phases, then stages and
@@ -360,7 +363,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// Advances a run to its next call. Under one gate hold, it folds the
     /// call layer of the dirty buffer into the base, bumps the epoch, and
-    /// moves the open hold gate to the new epoch. Unlike
+    /// moves the open attempt gate to the new epoch. Unlike
     /// [`reset`](Self::reset), it keeps the dirty overlay and the held work,
     /// so call k reads what calls 1 to k - 1 wrote, and a rollback in call k
     /// discards only the writes of call k. A handle of an earlier call fails

@@ -10,7 +10,7 @@ use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::dirty::{ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames};
 use crate::state::identity::{CollectionId, CollectionRef};
-use crate::state::marker::{EventEvidence, FrozenStage, RunList, SectionClear, StageId};
+use crate::state::marker::{EventEvidence, FrozenStage, LaterIds, SectionClear, StageId};
 use crate::state::publication::PublicationStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
@@ -213,7 +213,7 @@ pub(super) fn new_evidence<B: StateBackend, L>(
     session: &SessionInner<B, L>,
     names: &TouchedCollectionNames,
     dedup: Option<MessageMarker>,
-    run: RunList,
+    run: LaterIds,
 ) -> EventEvidence {
     let mut touched: TouchedCollectionNames = names
         .iter()

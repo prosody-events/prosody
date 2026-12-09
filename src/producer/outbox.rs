@@ -1,7 +1,7 @@
 //! The producer as the outbox of the sends that a handler holds.
 
 use super::{ProducerError, ProsodyProducer};
-use crate::batch::{Enqueue, HoldError, HoldSendError, Outbox, Record};
+use crate::batch::{BatchAccessError, EnqueueError, Outbox, Record, SendError};
 use crate::codec::SerializeBufGuard;
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -18,7 +18,7 @@ where
     C::Payload: EventIdentity,
 {
     type Error = ProducerError<C::Error>;
-    type SendError = HoldSendError<C::Error>;
+    type SendError = SendError<C::Error>;
 
     fn hold(
         &self,
@@ -34,12 +34,12 @@ where
         // their exact size.
         let mut serialized = SerializeBufGuard::acquire();
         C::with_cached_local(|codec| codec.serialize(payload, &mut serialized))
-            .map_err(HoldSendError::Serialization)?;
+            .map_err(SendError::Serialization)?;
         let payload = Some(serialized.as_slice().into());
         Ok(Some(Record::new(topic, key, payload, id)))
     }
 
-    fn excise(&self, topic: Topic, key: &str) -> Result<Record, HoldError> {
+    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
         Ok(Record::new(topic, key, None, None))
     }
 
@@ -60,7 +60,7 @@ where
         &'a self,
         record: &'a Record,
         span: &Span,
-    ) -> Result<impl Future<Output = Result<(), Self::Error>> + Send + 'a, Enqueue<Self::Error>>
+    ) -> Result<impl Future<Output = Result<(), Self::Error>> + Send + 'a, EnqueueError<Self::Error>>
     {
         let headers = OwnedHeaders::new_with_capacity(1);
         let built = self
@@ -71,15 +71,15 @@ where
                 record.payload.as_deref(),
                 span,
             )
-            .map_err(Enqueue::Failed)?;
+            .map_err(EnqueueError::Failed)?;
         let delivery = self
             .producer
             .send_result(built)
             .map_err(|(error, _)| match error {
                 KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull) => {
-                    Enqueue::Full(ProducerError::Kafka(error))
+                    EnqueueError::Full(ProducerError::Kafka(error))
                 }
-                error => Enqueue::Failed(ProducerError::Kafka(error)),
+                error => EnqueueError::Failed(ProducerError::Kafka(error)),
             })?;
         let span = span.clone();
         Ok(async move {

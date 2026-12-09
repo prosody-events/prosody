@@ -1,6 +1,6 @@
 -- Migration: add_keyed_state_run_dedup
 -- Timestamp: 20261205
--- Purpose: Add the `run_dedup` blob to the keyed-state cell table. A key can
+-- Purpose: Add the `run_dedup_ids` blob to the keyed-state cell table. A key can
 --          process several queued messages as one run, which commits in one
 --          transaction. The Staged and Committed marker rows of a run store
 --          the dedup ids of the messages after the head, 16 bytes each, in
@@ -16,4 +16,4 @@
 --   partition whose rows can carry a list is at timer segment version 5, which
 --   older releases refuse.
 
-ALTER TABLE {{KEYSPACE}}.{{TABLE_KEYED_STATE_CELL}} ADD run_dedup blob;
+ALTER TABLE {{KEYSPACE}}.{{TABLE_KEYED_STATE_CELL}} ADD run_dedup_ids blob;

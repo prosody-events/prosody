@@ -1,7 +1,7 @@
 //! The phases of one attempt against a one-attempt model, and the lifecycle
 //! of every object across attempts that end in any way.
 
-use super::foreign::Erased;
+use super::erased::Erased;
 use super::probe::outcome;
 use super::subject::{Subject, Typed};
 use super::{
@@ -192,7 +192,7 @@ fn prop_batch_attempt_equivalence() {
 /// client. A client error is never `Terminal`, and an absent method gets no
 /// call.
 #[test]
-fn prop_foreign_batch_attempt_equivalence() {
+fn prop_erased_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Attempt) -> TestResult);
 }
 
@@ -215,7 +215,7 @@ fn prop_batch_lifecycle() {
 /// attempt whose future drops also aborts each object with `abort` whose
 /// flush did not land.
 #[test]
-fn prop_foreign_batch_lifecycle() {
+fn prop_erased_batch_lifecycle() {
     QuickCheck::new().quickcheck(lifecycle::<Erased> as fn(Attempts) -> TestResult);
 }
 
@@ -299,15 +299,15 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     step.is_none_or(|step| (*step == Call::PreFlush) == script.prepares[id]),
                     "attempt {index}, object {id} broke the prepare of its definition: {calls:?}"
                 );
-                let landed = calls.contains(&Call::Flush) && fault.flush.is_none();
+                let flushed_ok = calls.contains(&Call::Flush) && fault.flush.is_none();
                 ensure!(
-                    ended.is_none() || !landed || count(Call::Abort) == 0,
-                    "attempt {index}, object {id} aborted after its flush landed: {calls:?}"
+                    ended.is_none() || !flushed_ok || count(Call::Abort) == 0,
+                    "attempt {index}, object {id} aborted after its flush returned Ok: {calls:?}"
                 );
                 let owes = (ended.is_some() || S::DROP_ABORTS)
                     && S::has(id, Call::Abort)
                     && made == 1
-                    && !landed;
+                    && !flushed_ok;
                 ensure!(
                     !owes || count(Call::Abort) == 1,
                     "attempt {index}, object {id} did not land and did not abort: {calls:?}"
@@ -357,10 +357,10 @@ async fn attempt<S: Subject>(
         Err(AttemptError::Handler(error)) => Outcome::Handler(error.0),
         Err(AttemptError::Phase { failure, .. }) => match failure {
             PhaseFailure::Batch(BatchFailure { category, .. })
-            | PhaseFailure::Effect { category, .. } => Outcome::Batch(category),
+            | PhaseFailure::HeldWork { category, .. } => Outcome::Batch(category),
             PhaseFailure::StageRejected => Outcome::StageRejected,
             PhaseFailure::StageAbandoned => Outcome::StageAbandoned,
-            PhaseFailure::Lent { .. } => Outcome::Lent,
+            PhaseFailure::GuardAlive { .. } => Outcome::Lent,
         },
     };
     (outcome, classified)

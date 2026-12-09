@@ -1,11 +1,11 @@
-//! The scripted batch object that the batch, lane, and middleware tests share.
+//! The scripted batch object that the batch, merger, and middleware tests share.
 //!
 //! A probe holds the records of the attempts whose work it took, and logs each
 //! call with them. A step fails when a record that the object holds fails that
 //! step. A group object also fails or waits as its definition says.
 
 use crate::batch::set::Register;
-use crate::batch::{AsyncFactory, Batch, Definition, Factory, Merge, Now, Signal};
+use crate::batch::{AsyncFactory, Batch, Definition, Factory, Made, Merge, Signal};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageVote;
 use quickcheck::{Arbitrary, Gen};
@@ -37,18 +37,18 @@ pub(crate) const CATEGORIES: [ErrorCategory; 3] = [
     ErrorCategory::Terminal,
 ];
 
-/// The time of a late group's `abort`: longer than the clock of any flight.
+/// The time of a late group's `abort`: longer than the clock of any group.
 const ABORT: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
     /// Set while a handler runs, so a factory can tell the open of an
-    /// attempt's object from the open of a lane's group.
+    /// attempt's object from the open of a merger's group.
     pub(crate) static HANDLER: ();
 }
 
 /// The tables of a subscription of one probe definition whose factory makes
 /// its objects at once.
-pub(crate) type ProbeTables = <Definition<Now<Make>> as Register>::Tables;
+pub(crate) type ProbeTables = <Definition<Made<Make>> as Register>::Tables;
 
 /// The script of one definition.
 #[derive(Clone, Copy, Debug)]
@@ -63,7 +63,7 @@ pub(crate) struct Script {
     /// The step at which each group object fails.
     pub(crate) fails: Option<Step>,
     /// Whether each group step returns only after its signal fired, and each
-    /// group `abort` outlasts the clock of its flight.
+    /// group `abort` outlasts the clock of its group.
     pub(crate) late: bool,
 }
 
@@ -159,7 +159,7 @@ impl Probe {
         self.log.push(self.entry(call))
     }
 
-    /// Whether a lane's group holds this object.
+    /// Whether a merger's group holds this object.
     fn group(&self) -> bool {
         !self.members.is_empty()
     }
@@ -250,7 +250,7 @@ impl Batch for Probe {
         self.step(Step::Flush, signal)
     }
 
-    /// Checks that no lane asks a group object for its size.
+    /// Checks that no merger asks a group object for its size.
     fn size(&self) -> Option<usize> {
         if self.group() {
             self.log
@@ -286,7 +286,7 @@ impl Batch for Probe {
 }
 
 impl Merge for Probe {
-    /// Checks that the lane merges no member at its limit, and no member
+    /// Checks that the merger merges no member at its limit, and no member
     /// that takes the group past the limit. An object without its own size
     /// counts one message for each record, because each call holds one.
     fn merge(&mut self, other: &Self) {

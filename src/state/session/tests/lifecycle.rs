@@ -6,7 +6,7 @@ use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
 use crate::state::cell_key::Section;
-use crate::state::marker::{EventEvidence, EventMarker, RunList};
+use crate::state::marker::{EventEvidence, EventMarker, LaterIds};
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::cell_suite::value_cell;
@@ -263,7 +263,7 @@ async fn stage_matches_model(
                     touched: vec![(StateType::Application, fx.value_id().name().clone())].into(),
                     evidence_ttl: CompactDuration::new(30),
                     dedup: collection.stage.marker().dedup(),
-                    run: RunList::default(),
+                    run: LaterIds::default(),
                     stage: collection.stage.marker().stage(),
                 },
             );
@@ -365,7 +365,7 @@ async fn run(trace: Trace) -> Result<()> {
                 model = ev_model.floor.resolve(model);
             }
             Outcome::Reset => {
-                let _ = session.seal(RunList::default()).await;
+                let _ = session.stage_attempt(LaterIds::default()).await;
                 // Reset restores the stage: a raw probe before the
                 // loop-tail admission, which would heal a skipped restore.
                 session.reset(RepinProof::for_test()).await;

@@ -49,7 +49,7 @@ use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunCall, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunMessages};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -198,9 +198,9 @@ where
 /// Each call of a run reports its handler events. The end reports its own
 /// handler events, and then the outcome of each message of the run. The end
 /// runs only the phases, so its handler interval ends where it starts.
-impl<T> RunCall for TelemetryHandler<T>
+impl<T> CallHandler for TelemetryHandler<T>
 where
-    T: RunCall,
+    T: CallHandler,
 {
     async fn call<C>(
         &self,

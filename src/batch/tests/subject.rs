@@ -4,14 +4,14 @@
 
 use super::{Call, Context, Fault, Handles, Log, OBJECTS, ProbeError, Script, subscribe};
 use crate::batch::tables::Tables;
-use crate::batch::{BatchConfigurationError, HoldError, Holding, OpenError};
+use crate::batch::{BatchAccessError, BatchConfigurationError, BatchOpenError, HoldingContext};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;
 use futures::FutureExt;
 
 /// The path from a handler to the probe objects: a Rust batch, or the batch
 /// of a language client over a fake client object. It stays apart from the
-/// lane `Subject`. The two register different definitions and give different
+/// merger `Subject`. The two register different definitions and give different
 /// handles, so one trait would still keep both registrations in each impl.
 pub(super) trait Subject {
     /// The handles of a probe subscription.
@@ -23,7 +23,7 @@ pub(super) trait Subject {
     /// The category that a `Terminal` failure of a step reports.
     const TERMINAL: ErrorCategory;
 
-    /// Whether the drop of an object that no landed flush covers runs its
+    /// Whether the drop of an object that no successful flush covers runs its
     /// abort.
     const DROP_ABORTS: bool;
 
@@ -37,20 +37,20 @@ pub(super) trait Subject {
     /// and drops the guard. Fails with the hold error of a refused access,
     /// and with `None` for any other failure.
     async fn hold(
-        context: &Holding<Context, ()>,
+        context: &HoldingContext<Context, ()>,
         handles: &Self::Handles,
         id: usize,
         record: usize,
         fault: Fault,
-    ) -> Result<(), Option<HoldError>>;
+    ) -> Result<(), Option<BatchAccessError>>;
 
     /// The hold error of an access to the object of definition `id`, and
     /// `None` for an access that held a record, failed otherwise, or waits.
     fn refusal(
-        context: &Holding<Context, ()>,
+        context: &HoldingContext<Context, ()>,
         handles: &Self::Handles,
         id: usize,
-    ) -> Option<HoldError> {
+    ) -> Option<BatchAccessError> {
         Self::hold(context, handles, id, 0, Fault::default())
             .now_or_never()?
             .err()?
@@ -78,12 +78,12 @@ impl Subject for Typed {
     }
 
     async fn hold(
-        context: &Holding<Context, ()>,
+        context: &HoldingContext<Context, ()>,
         (a, b, c): &Handles,
         id: usize,
         record: usize,
         fault: Fault,
-    ) -> Result<(), Option<HoldError>> {
+    ) -> Result<(), Option<BatchAccessError>> {
         match id {
             0 => context.batch(a)?.hold(record, fault),
             1 => context.batch(b)?.hold(record, fault),
@@ -98,17 +98,19 @@ impl Subject for Typed {
 }
 
 /// A failed access fails the handler `Terminal`.
-impl From<Option<HoldError>> for ProbeError {
-    fn from(_: Option<HoldError>) -> Self {
+impl From<Option<BatchAccessError>> for ProbeError {
+    fn from(_: Option<BatchAccessError>) -> Self {
         Self(ErrorCategory::Terminal)
     }
 }
 
 /// The guard of an access that can fail to open its object. Fails with the
 /// hold error of a refused access, and with `None` for a failed open.
-pub(super) fn opened<G, E>(opened: Result<G, OpenError<E>>) -> Result<G, Option<HoldError>> {
+pub(super) fn opened<G, E>(
+    opened: Result<G, BatchOpenError<E>>,
+) -> Result<G, Option<BatchAccessError>> {
     opened.map_err(|error| match error {
-        OpenError::Hold(error) => Some(error),
-        OpenError::Open(_) => None,
+        BatchOpenError::Hold(error) => Some(error),
+        BatchOpenError::Open(_) => None,
     })
 }

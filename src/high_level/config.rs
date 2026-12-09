@@ -7,7 +7,7 @@
 
 use crate::PeerConfiguration;
 use crate::Topic;
-use crate::batch::{Layout, MAX_PLACES};
+use crate::batch::{BatchSettings, MAX_PLACES};
 use crate::cassandra::{CassandraConfiguration, config::CassandraConfigurationBuilderError};
 use crate::consumer::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
@@ -265,7 +265,7 @@ impl ModeConfiguration {
     /// Each in-flight event holds one row. The consumer holds at most its
     /// resolved `max_uncommitted` messages, and the same count of timers of
     /// each type.
-    /// The lanes of the subscription have at most this many members: the
+    /// The mergers of the subscription have at most this many members: the
     /// smallest of [`MAX_PLACES`], half the concurrency, and half of
     /// `max_uncommitted`. So half of the concurrency stays for other work. A
     /// run member keeps one `max_uncommitted` permit for each of its messages,
@@ -276,17 +276,17 @@ impl ModeConfiguration {
     /// [`ConsumerError::Configuration`] when the scheduler settings are out of
     /// range, or [`ConsumerError::Startup`] when the configuration breaks a
     /// startup rule.
-    pub(crate) fn batch_layout(&self) -> Result<Layout, ConsumerError> {
+    pub(crate) fn batch_settings(&self) -> Result<BatchSettings, ConsumerError> {
         let consumer = self.consumer_config();
         let (Self::Pipeline { common, .. }
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
         common.scheduler.validate()?;
-        let (lane_limit, max_uncommitted) = startup::check(consumer, common)?;
+        let (flush_budget, max_uncommitted) = startup::check(consumer, common)?;
         let max_uncommitted = max_uncommitted.get();
-        Ok(Layout {
+        Ok(BatchSettings {
             rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
-            lane_limit,
+            flush_budget,
             places: (max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
                 .min(MAX_PLACES),

@@ -1,6 +1,6 @@
 //! The row pool of a subscription.
 
-use crate::batch::table::{Row, Subscription};
+use crate::batch::table::{BatchRegistration, Row};
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
@@ -38,7 +38,7 @@ impl Arbitrary for Pool {
 fn prop_row_pool() {
     fn property(pool: Pool) -> Result<bool> {
         let rows = usize::from(pool.rows);
-        let subscription = Subscription::new(rows, 0);
+        let subscription = BatchRegistration::new(rows, 0);
         let mut held: Vec<Row> = Vec::new();
         let mut waiting = None;
         for release in pool.releases {

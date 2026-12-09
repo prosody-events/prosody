@@ -119,7 +119,7 @@ impl DirtyStore {
     /// Moves the call layer's changes of one collection into the base, as if
     /// each change had gone to the base, and empties them from the call
     /// layer. The merged reads stay the same.
-    pub fn fold(&self, collection: &CollectionId) {
+    pub fn merge_call_layer(&self, collection: &CollectionId) {
         for section in self.call.cleared_sections(collection) {
             self.base.clear_section(collection, section);
         }

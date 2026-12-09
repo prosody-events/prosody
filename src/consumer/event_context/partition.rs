@@ -6,7 +6,7 @@ use super::{
     StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
     TimerRequest, TimerType, TriggerStore, display, ready, select, timer_span, watch,
 };
-use crate::batch::HoldError;
+use crate::batch::BatchAccessError;
 use crate::otel::mark_failed;
 use crate::timers::TimerChange;
 use crate::timers::change::apply;
@@ -198,7 +198,7 @@ where
 {
     type Error = TimerManagerError<T::Error>;
     type Payload = <S::Loader as MessageLoader>::Payload;
-    type SendError = HoldError;
+    type SendError = BatchAccessError;
     type State = S;
 
     fn state<DESC>(&self, registered: Registered<DESC>) -> Result<DESC::Handle<S>, StateAccessError>

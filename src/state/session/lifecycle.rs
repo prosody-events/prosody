@@ -7,13 +7,13 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::Holds;
+use crate::batch::AttemptView;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend};
 use tracing::{error, warn};
@@ -52,7 +52,7 @@ where
             .await
     }
 
-    async fn seal(&self, run: RunList) -> StageVote {
+    async fn stage_attempt(&self, run: LaterIds) -> StageVote {
         let permit = self.close_gate().await;
         let inner = &*self.inner;
         if let Some(earlier) = self.take_stage(&permit) {
@@ -90,13 +90,13 @@ where
         store(self, result)
     }
 
-    fn holds(&self) -> Holds<'_> {
-        self.inner.hold.holds(self.pinned)
+    fn attempt_view(&self) -> AttemptView<'_> {
+        self.inner.hold.attempt_view(self.pinned)
     }
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = self.mutate_permit().await?;
-        let emptied = self.holds().flush(&permit).await?;
+        let emptied = self.attempt_view().flush(&permit).await?;
         let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
         Ok(Checkpoint {
             _permit: permit,
@@ -156,12 +156,12 @@ where
         let permit = self.permit().await;
         let (dirty, state_key) = (self.inner.overlay.dirty(), &self.inner.state_key);
         for (state_type, name) in dirty.call().touched_collections(&state_key.key) {
-            dirty.fold(&CollectionId::new(state_key.clone(), state_type, name));
+            dirty.merge_call_layer(&CollectionId::new(state_key.clone(), state_type, name));
         }
         self.bump_epoch();
         self.inner
             .hold
-            .holds(self.current_epoch())
+            .attempt_view(self.current_epoch())
             .next_call(&permit);
     }
 

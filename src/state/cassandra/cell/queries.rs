@@ -198,7 +198,7 @@ cassandra_queries! {
         /// avoid a needless tombstone.
         marker_write: (
             "UPDATE $keyspace.{} USING TTL ? \
-             SET data = ?, encoding = ?, version = ?, event = ?, run_dedup = ? \
+             SET data = ?, encoding = ?, version = ?, event = ?, run_dedup_ids = ? \
              WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \
              AND kind = ? AND section = ? AND coordinate = ?",
             TABLE_KEYED_STATE_CELL
@@ -206,7 +206,7 @@ cassandra_queries! {
 
         /// Reads both rows of the marker slice.
         marker_state: (
-            "SELECT coordinate, data, encoding, version, event, run_dedup \
+            "SELECT coordinate, data, encoding, version, event, run_dedup_ids \
              FROM $keyspace.{} \
              WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \
              AND kind = ?",

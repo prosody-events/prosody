@@ -109,7 +109,7 @@ fn prop_drain_stops_a_run() {
 /// A run whose promote or dedup record shutdown stops commits no source and
 /// records no id. The store fails the step with a transient error or a
 /// rejection, and both repeat until shutdown. The record comes after a
-/// promote that landed, and only the record lets the sources commit.
+/// promote that succeeded, and only the record lets the sources commit.
 #[test]
 fn prop_shutdown_in_settle_commits_nothing() {
     fn property(length: u8, permanent: bool, record: bool) -> Result<()> {

@@ -1,6 +1,6 @@
 //! The phase clock against work that uses the whole task budget in each poll.
 
-use crate::batch::signal::Clock;
+use crate::batch::signal::Canceller;
 use color_eyre::eyre::{Result, ensure};
 use std::future::ready;
 use std::pin::pin;
@@ -30,7 +30,7 @@ pub(crate) async fn spin(past: Duration, cancelled: impl Fn() -> bool) -> bool {
 /// poll.
 #[tokio::test(start_paused = true)]
 async fn the_signal_fires_while_the_work_uses_the_whole_budget() -> Result<()> {
-    let clock = Clock::default();
+    let clock = Canceller::default();
     let signal = clock.signal();
     let deadline = Duration::from_millis(1);
     let work = pin!(spin(deadline * 2, || signal.should_cancel()));

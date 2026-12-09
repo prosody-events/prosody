@@ -4,7 +4,7 @@
 use super::SessionInner;
 use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
 use super::stage::{new_evidence, stage};
-use crate::batch::{Emptied, Returned};
+use crate::batch::{EarlierCalls, Emptied};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
@@ -57,7 +57,7 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     inner: &SessionInner<B, L>,
     emptied: Emptied<'_>,
     extent: Extent,
-) -> Result<Option<(Persisted, Returned)>, StateAccessError> {
+) -> Result<Option<(Persisted, EarlierCalls)>, StateAccessError> {
     let dirty = inner.overlay.dirty();
     let (names, returned) = match extent {
         Extent::Whole => (
@@ -72,7 +72,7 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     if names.is_empty() {
         return Ok(returned.map(|returned| (Persisted::Clean(Clean(())), returned)));
     }
-    let (head, run) = returned.as_ref().map(Returned::evidence).unzip();
+    let (head, run) = returned.as_ref().map(EarlierCalls::evidence).unzip();
     let evidence = new_evidence(inner, &names, head, run.unwrap_or_default());
     let event = evidence.stage.event();
     let alert = RetryAlert::default();

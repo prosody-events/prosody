@@ -8,14 +8,14 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::OnCall;
-use crate::consumer::middleware::run::{RunCall, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunMessages};
 
 /// Each call of a run takes a permit. The end takes its own permit, because
 /// it runs the run's phases, and a permit failure fails the end. That failure
 /// drops call 1's output, so call 1 gets no apply hook.
-impl<T> RunCall for SchedulerHandler<T>
+impl<T> CallHandler for SchedulerHandler<T>
 where
-    T: RunCall,
+    T: CallHandler,
 {
     async fn call<C>(
         &self,

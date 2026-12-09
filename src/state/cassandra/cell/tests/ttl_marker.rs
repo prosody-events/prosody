@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::cell::Values;
-use crate::state::marker::{EventEvidence, RunList, StageId};
+use crate::state::marker::{EventEvidence, LaterIds, StageId};
 use crate::state::store::CellRead;
 use crate::state::tests::support::evidence;
 use crate::state::tests::support::listed;
@@ -93,7 +93,7 @@ fn marker_rows_carry_evidence_ttl() {
                     .into(),
                     evidence_ttl: floor,
                     dedup: None,
-                    run: RunList::default(),
+                    run: LaterIds::default(),
                     stage: StageId::new(),
                 },
             );

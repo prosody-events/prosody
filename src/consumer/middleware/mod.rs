@@ -183,7 +183,7 @@ pub use composition::{ComposedMiddleware, FallibleHandlerProvider, HandlerMiddle
 pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
 pub(crate) use settle::{
-    Landed, Many, MarkerWrite, One, Settled, Settlement, SettlementHandler, abandon, abort,
+    Many, MarkerWrite, One, RecordedAll, Settled, Settlement, SettlementHandler, abandon, abort,
     checkpoint, end_attempt, next_attempt, next_call, settle, split,
 };
 // `RepinProof` is named by the public `EventContext::redispatch` signature, so

@@ -39,7 +39,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{Ran, RunHandler, RunMessages, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::RetryAlert;
@@ -246,7 +246,7 @@ where
         &self,
         context: C,
         run: RunMessages<Self::Payload>,
-    ) -> Ran<Self::Payload, Self::Output, Self::Error>
+    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
@@ -257,7 +257,7 @@ where
                 let ran = self.handler.on_run(context, run).await;
                 ran.map(TimerDeferOutput::Inner, DeferError::Handler)
             }
-            _ => Ran::split(SplitCause::Deferred, run),
+            _ => RunOutcome::split(SplitCause::Deferred, run),
         }
     }
 

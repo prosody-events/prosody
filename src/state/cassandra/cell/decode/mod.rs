@@ -19,11 +19,11 @@
 //!
 //! | Coordinate | Payload | Decode |
 //! | --- | --- | --- |
-//! | `[]` | data, encoding, version, event, `run_dedup` | `Staged`, payload version 1 or 2 |
-//! | `[1]` | data, encoding, version, event, `run_dedup` | `Committed`, version 2 without cells or clears |
+//! | `[]` | data, encoding, version, event, `run_dedup_ids` | `Staged`, payload version 1 or 2 |
+//! | `[1]` | data, encoding, version, event, `run_dedup_ids` | `Committed`, version 2 without cells or clears |
 //! | other | any | permanent marker-coordinate corruption |
 //!
-//! A NULL `run_dedup` is an empty run list. A run list whose length is not a
+//! A NULL `run_dedup_ids` is an empty run list. A run list whose length is not a
 //! multiple of 16 bytes is permanent corruption.
 //!
 //! Point reads and recovery reads use the same row-shape validation. Recovery
@@ -58,7 +58,7 @@ use crate::state::cassandra::error::CassandraCellStoreError;
 use crate::state::cassandra::udt::RawEventRef;
 use crate::state::cell::{Cell, Committed, ProvisionalCell, Values};
 use crate::state::marker::{
-    CommittedMarker, EventMarker, MarkerState, MarkerVersion, RunList, RunListError,
+    CommittedMarker, EventMarker, LaterIds, MarkerState, MarkerVersion, RunListError,
     decode_marker_payload,
 };
 use crate::timers::duration::CompactDuration;
@@ -135,7 +135,7 @@ pub(super) fn decode_marker_row(
     let (coordinate, data, encoding, version, event, run) = row;
     let decode = || -> Result<EventMarker, CassandraCellStoreError> {
         // A NULL run list is a row of a release without runs.
-        let run = RunList::try_from(run.map_or_else(Bytes::new, Bytes::copy_from_slice))
+        let run = LaterIds::try_from(run.map_or_else(Bytes::new, Bytes::copy_from_slice))
             .map_err(CellCorruptReason::from)?;
         Ok(try_decode_marker((data, encoding, version, event), legacy_ttl)?.with_run(run))
     };
@@ -324,7 +324,7 @@ pub enum CellCorruptReason {
 
     /// A marker row stores a run list of a bad length.
     #[error(transparent)]
-    RunList(#[from] RunListError),
+    LaterIds(#[from] RunListError),
 }
 
 #[cfg(test)]

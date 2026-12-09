@@ -24,7 +24,7 @@
 //! the writes behind it. When an object of the attempt prepares, a rejected
 //! stage fails the attempt `Permanent`, so the answer carries that failure.
 use super::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
-use super::run::{RunCall, RunMessages};
+use super::run::{CallHandler, RunMessages};
 use super::{FallibleHandler, Settlement, SettlementHandler};
 use crate::batch::Flushed;
 use crate::codec::Codec;
@@ -271,9 +271,9 @@ where
 
 /// A run passes each call through, and its end keeps the first call's
 /// request. Only the last message of a run can request a result.
-impl<H, C, R, O, P> RunCall for RespondHandler<H, C, R>
+impl<H, C, R, O, P> CallHandler for RespondHandler<H, C, R>
 where
-    H: RunCall<Output = Flushed<O, P>>,
+    H: CallHandler<Output = Flushed<O, P>>,
     H::Error: Sync + 'static,
     O: Send + Sync + 'static,
     P: Send,

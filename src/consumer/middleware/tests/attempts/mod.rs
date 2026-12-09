@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::batch::tests::probe::{self, Call, Log, Make, PLAIN};
-use crate::batch::{AttemptError, Flushed, Handle, HoldError, Layout, Tables, batch, register};
+use crate::batch::{
+    AttemptError, BatchAccessError, BatchSettings, Flushed, Handle, Tables, batch, register,
+};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::retry::RetryHandler;
@@ -66,7 +68,7 @@ struct Scripted {
 
 /// One hook call: the attempt, whether it is `after_commit`, whether its
 /// result is `Ok`, and the result of a batch access in the hook.
-type Hook = (usize, bool, bool, Result<(), HoldError>);
+type Hook = (usize, bool, bool, Result<(), BatchAccessError>);
 
 impl Scripted {
     async fn run<C: EventContext<Payload = Value>>(&self, context: C) -> Result<(), TestError> {
@@ -290,8 +292,8 @@ fn stack(
     let calls = Arc::new(AtomicUsize::new(0));
     let make = |def, prepares| batch(Make::new(def, probe::Script { prepares, ..PLAIN }, log));
     let definitions = (make(0, false), make(1, true));
-    let layout = Layout::alone(1);
-    let (handles, tables, _lanes) = register(definitions, layout)?;
+    let settings = BatchSettings::without_places(1);
+    let (handles, tables, _mergers) = register(definitions, settings)?;
     let leaf = Scripted {
         script: script.clone(),
         calls: calls.clone(),
@@ -301,7 +303,7 @@ fn stack(
         hooks: hooks.clone(),
     };
     retry(AfterLeaf {
-        inner: LeafHandler::with_tables(leaf, tables, (), layout.lane_limit),
+        inner: LeafHandler::with_tables(leaf, tables, (), settings.flush_budget),
         script: script.clone(),
         calls,
     })
@@ -320,13 +322,13 @@ fn check_objects(model: &Model, log: &Log, hooks: &[Hook]) -> Result<()> {
     ensure!(
         hooks
             .iter()
-            .all(|hook| hook.3 == Err(HoldError::Terminated)),
+            .all(|hook| hook.3 == Err(BatchAccessError::Terminated)),
         "a hook reached a batch: {hooks:?}"
     );
     for &attempt in &model.phases {
         let calls: Vec<_> = hooks.iter().filter(|hook| hook.0 == attempt).collect();
         ensure!(
-            calls == [&(attempt, false, true, Err(HoldError::Terminated))],
+            calls == [&(attempt, false, true, Err(BatchAccessError::Terminated))],
             "attempt {attempt} hooks {calls:?}"
         );
     }

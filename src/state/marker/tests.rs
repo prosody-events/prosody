@@ -5,7 +5,7 @@ use super::{
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::{CellKey, Coordinate, Section};
 use crate::state::event_ref::EventRef;
-use crate::state::marker::{EventEvidence, RunList};
+use crate::state::marker::{EventEvidence, LaterIds};
 use crate::state::tests::support::arb_coordinate;
 use crate::state::{StateName, StateType};
 use crate::timers::duration::CompactDuration;
@@ -77,7 +77,7 @@ impl Arbitrary for ArbMarker {
                 touched: [].into(),
                 evidence_ttl: CompactDuration::new(3600),
                 dedup: None,
-                run: RunList::default(),
+                run: LaterIds::default(),
                 stage: StageId(Uuid::from_u128(0xA77E)),
             },
         ))
@@ -126,7 +126,7 @@ fn prop_marker_payload_round_trips() {
             touched: touched.into(),
             evidence_ttl: CompactDuration::new(ttl.unwrap_or(0) % 630_720_000 + 1),
             dedup: dedup.map(Uuid::from_u128),
-            run: RunList::default(),
+            run: LaterIds::default(),
         });
         let bytes = match encode_marker_payload(&marker) {
             Ok(bytes) => bytes,
@@ -257,7 +257,7 @@ fn frozen_marker_payload_bytes() -> color_eyre::Result<()> {
             touched: [].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: None,
-            run: RunList::default(),
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );
@@ -269,7 +269,7 @@ fn frozen_marker_payload_bytes() -> color_eyre::Result<()> {
             touched: vec![(StateType::Application, StateName::try_new("x")?)].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: Some(Uuid::from_u128(0xD3D0)),
-            run: RunList::default(),
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );
@@ -351,7 +351,7 @@ fn trailing_garbage_is_rejected() -> color_eyre::Result<()> {
             touched: [].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: None,
-            run: RunList::default(),
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );

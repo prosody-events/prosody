@@ -173,7 +173,7 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         4 => {
             let (guard, entered, _release, ..) = GatedGuard::new();
             let task = tokio::spawn(async move {
-                let _ = end_attempt(&context, RunList::default()).await;
+                let _ = end_attempt(&context, LaterIds::default()).await;
                 settle(&handler, context, One(guard, Ok(0))).await;
             });
             entered.await?;
@@ -182,7 +182,7 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         }
         _ => {
             let (guard, committed, _) = RecordingGuard::new();
-            let _ = end_attempt(&context, RunList::default()).await;
+            let _ = end_attempt(&context, LaterIds::default()).await;
             settle(&handler, context, One(guard, Ok(0))).await;
             ensure!(committed.load(Ordering::SeqCst) == 1);
         }
@@ -199,7 +199,7 @@ async fn write_value<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         .set(json!(value))
         .await?;
     let (guard, ..) = RecordingGuard::new();
-    let _ = end_attempt(&context, RunList::default()).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
     settle(&ProbeHandler::ok(0), context, One(guard, Ok(0))).await;
     Ok(())
 }
@@ -227,7 +227,7 @@ async fn replay<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
             .state(Registered::new(cart()))?
             .set(json!(value))
             .await?;
-        let _ = end_attempt(&context, RunList::default()).await;
+        let _ = end_attempt(&context, LaterIds::default()).await;
     }
     let (guard, ..) = RecordingGuard::new();
     settle(&filter, context, One(guard, result)).await;

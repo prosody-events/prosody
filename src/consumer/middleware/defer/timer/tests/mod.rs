@@ -3,7 +3,7 @@
 //! Contains integration tests, property-based tests, and test utilities for
 //! verifying [`TimerDeferHandler`](super::TimerDeferHandler) behavior.
 
-use crate::batch::HoldError;
+use crate::batch::BatchAccessError;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::StateAccessError;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
@@ -120,7 +120,7 @@ impl TerminationSignals for MockContext {
 impl EventContext for MockContext {
     type Error = Infallible;
     type Payload = serde_json::Value;
-    type SendError = HoldError;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(

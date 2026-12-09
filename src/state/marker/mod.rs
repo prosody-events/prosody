@@ -37,7 +37,7 @@ pub use payload::MarkerPayloadError;
 pub(in crate::state) use payload::{
     decode_marker_payload, encode_committed_payload, encode_marker_payload,
 };
-pub use run::{RunList, RunListError};
+pub use run::{LaterIds, RunListError};
 pub(crate) use stage::FrozenStage;
 pub use stage::ProvisionalStage;
 
@@ -97,8 +97,8 @@ pub(crate) struct CommittedMarker {
     pub(crate) event: EventRef,
     pub(crate) dedup: Option<Uuid>,
     pub(crate) touched: Arc<[(StateType, StateName)]>,
-    /// The event's [`RunList`].
-    pub(crate) run: RunList,
+    /// The event's [`LaterIds`].
+    pub(crate) run: LaterIds,
 }
 
 impl CommittedMarker {
@@ -295,7 +295,7 @@ struct EventMarkerData {
     touched: Arc<[(StateType, StateName)]>,
     evidence_ttl: CompactDuration,
     dedup: Option<Uuid>,
-    run: RunList,
+    run: LaterIds,
 }
 
 impl EventMarker {
@@ -357,13 +357,13 @@ impl EventMarker {
         self.inner.dedup
     }
 
-    /// The event's [`RunList`].
-    pub(crate) fn run(&self) -> &RunList {
+    /// The event's [`LaterIds`].
+    pub(crate) fn run(&self) -> &LaterIds {
         &self.inner.run
     }
 
     /// This marker with the run list that its row stores beside the payload.
-    pub(in crate::state) fn with_run(mut self, run: RunList) -> Self {
+    pub(in crate::state) fn with_run(mut self, run: LaterIds) -> Self {
         Arc::make_mut(&mut self.inner).run = run;
         self
     }
@@ -417,7 +417,7 @@ pub(crate) struct EventEvidence {
     pub(crate) touched: Arc<[(StateType, StateName)]>,
     pub(crate) evidence_ttl: CompactDuration,
     pub(crate) dedup: Option<Uuid>,
-    pub(crate) run: RunList,
+    pub(crate) run: LaterIds,
 }
 
 /// Sorts `items` ascending and removes duplicates. A sorted input costs one

@@ -111,7 +111,7 @@ async fn finals_record_only_the_marker_of_a_message() -> Result<()> {
         let result = category.map_err(|category| TestError(category, "final"));
         let success = result.is_ok();
         if success {
-            let _ = end_attempt(&context, RunList::default()).await;
+            let _ = end_attempt(&context, LaterIds::default()).await;
         }
         settle(&ProbeHandler::ok(0), context, One(guard, result)).await;
 
@@ -163,7 +163,7 @@ fn prop_marker_record_gates_the_commit() {
             let handler = ProbeHandler::ok(0);
             let (guard, committed, aborted) = RecordingGuard::new();
 
-            let _ = end_attempt(&context, RunList::default()).await;
+            let _ = end_attempt(&context, LaterIds::default()).await;
             settle(&handler, context, One(guard, Ok(0))).await;
 
             let committed = committed.load(Ordering::SeqCst);

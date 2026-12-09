@@ -86,7 +86,7 @@ impl Arbitrary for Startup {
 }
 
 /// The startup check passes exactly when every startup rule holds. Its error
-/// lists each rule that fails, one line each, in rule order. The lane limit
+/// lists each rule that fails, one line each, in rule order. The flush budget
 /// must be above zero. A passed limit is the largest duration whose four
 /// times fits in the timeout and in the stall threshold less the timeout.
 /// When the run length is above 1, the resolved `max_uncommitted` must be at
@@ -106,7 +106,7 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     let (stall, run_length) = (input.stall, input.run_length);
     let timeout = common.timeout.effective(stall);
     let quantum = Duration::from_nanos(4);
-    let lane = timeout >= quantum && timeout.checked_add(quantum).is_some_and(|end| end <= stall);
+    let merger = timeout >= quantum && timeout.checked_add(quantum).is_some_and(|end| end <= stall);
     let derived = 64_usize
         .max(input.concurrency.saturating_mul(2))
         .max(run_length.saturating_mul(2))
@@ -117,7 +117,7 @@ fn prop_startup_check(input: Startup) -> Result<()> {
             .checked_mul(2)
             .is_none_or(|twice| resolved < twice);
     let expected: Vec<StartupRule> = [
-        (!lane).then_some(StartupRule::LaneLimit { timeout, stall }),
+        (!merger).then_some(StartupRule::FlushBudget { timeout, stall }),
         runs.then_some(StartupRule::MaxUncommitted {
             value: resolved,
             run_length,
@@ -210,7 +210,7 @@ async fn pipeline_takes_the_startup_checks() -> Result<()> {
 /// after its name.
 fn named(rule: &StartupRule) -> [String; 3] {
     match *rule {
-        StartupRule::LaneLimit { timeout, stall } => {
+        StartupRule::FlushBudget { timeout, stall } => {
             let [timeout, stall] = [timeout, stall].map(format_duration);
             [
                 "PROSODY_TIMEOUT".to_owned(),

@@ -212,7 +212,7 @@ async fn run_partition<T, D, S, M, P, Q>(
                 telemetry: telemetry_sender
                     .partition_sender(partition_info.topic, partition_info.partition),
                 source: group_id.clone(),
-                layout: strategy.layout(),
+                segment_version: strategy.segment_version(),
             };
             TimerManager::new(
                 config,

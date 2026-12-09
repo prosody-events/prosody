@@ -18,7 +18,7 @@
 //! can store one more row, at the firing time. After the deliveries commit,
 //! the three keys must store equal rows.
 
-use super::{APPLICATION, Change, TimerChange, apply, replay, request};
+use super::{APPLICATION, Change, TimerChange, apply, apply_by_calls, request};
 use crate::Key;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
@@ -177,11 +177,11 @@ where
             );
             kept_throughout(&change, &held, &before, &applied, firing, &mut events)?;
         }
-        replay(&context, &change).await?;
+        apply_by_calls(&context, &change).await?;
         let read = scheduled(manager, &replayed).await?;
         ensure!(
             read == expected,
-            "the replay gave {read:?}, not {expected:?}"
+            "the calls gave {read:?}, not {expected:?}"
         );
         let rows = stored(store, &immediate).await?;
         ensure!(
@@ -285,13 +285,13 @@ fn kept_throughout(
                 .all(|time| Some(*time) == firing || present.contains(time))
         };
         let kept = match &change.0 {
-            Change::Replace { others, .. } => before
+            Change::ClearAndSchedule { others, .. } => before
                 .iter()
                 .filter(|time| {
                     after.contains(time) && others.iter().all(|(other, _)| other != *time)
                 })
                 .all(|time| present.contains(time)),
-            Change::Keep(_) | Change::Scheduled(_) => holds(before) || holds(after),
+            Change::NoClear(_) | Change::ClearScheduled(_) => holds(before) || holds(after),
         };
         ensure!(kept, "{change:?} deleted a timer before it wrote the rest");
     }
@@ -360,7 +360,7 @@ pub(crate) fn hold(change: &mut TimerChange, instants: &[CompactDateTime; TIMES]
         Call::Schedule(index) => change.schedule(time(index), Context::new()),
         Call::Unschedule(index) => change.unschedule(time(index)),
         Call::Clear => change.clear(),
-        Call::Replace(index) => change.replace(time(index), Context::new()),
+        Call::Replace(index) => change.clear_and_schedule(time(index), Context::new()),
     }
 }
 

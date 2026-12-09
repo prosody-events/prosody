@@ -104,7 +104,7 @@ where
         consumer_config,
         scheduler,
         max_uncommitted,
-        providers.strategy.layout(),
+        providers.strategy.segment_version(),
     );
 
     let watermark_version: Arc<WatermarkVersion> = Arc::default();

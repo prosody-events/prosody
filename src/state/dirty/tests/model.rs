@@ -188,7 +188,7 @@ impl DirtyModel {
     }
 
     /// Moves the call layer's changes of one collection into the base.
-    fn fold(&mut self, key: u8, coll: u8) {
+    fn merge_call_layer(&mut self, key: u8, coll: u8) {
         let ours = |k: u8, c: u8| k == key && c == coll;
         let markers: Vec<_> = self.call.markers.iter().copied().collect();
         for (k, c, s) in markers {
@@ -325,12 +325,12 @@ fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
             }
             DirtyOp::Fold(key, coll) => {
                 let before = view!(&store, &ids);
-                store.fold(&ids[key as usize][coll as usize]);
+                store.merge_call_layer(&ids[key as usize][coll as usize]);
                 ensure!(
                     view!(&store, &ids) == before,
                     "{op:?} changed the merged reads"
                 );
-                model.fold(key, coll);
+                model.merge_call_layer(key, coll);
             }
             DirtyOp::RemoveCollection(key, coll) => {
                 store.remove_collection(&ids[key as usize][coll as usize]);

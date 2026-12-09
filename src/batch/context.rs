@@ -1,7 +1,7 @@
 //! The context that the leaf gives to the handler.
 
-use super::HoldError;
-use super::effects::{Outbox, Record};
+use super::BatchAccessError;
+use super::held::{Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::RepinProof;
@@ -22,12 +22,12 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// types, and timer calls from a hook or a leaked task, write at once. A send
 /// from a hook or a leaked task fails `Terminated`.
 #[derive(Clone)]
-pub struct Holding<C, O> {
+pub struct HoldingContext<C, O> {
     inner: C,
     outbox: O,
 }
 
-impl<C: EventContext, O> Holding<C, O> {
+impl<C: EventContext, O> HoldingContext<C, O> {
     /// The context of a handler call over `inner`, whose sends go to `outbox`.
     pub(crate) fn new(inner: C, outbox: O) -> Self {
         Self { inner, outbox }
@@ -46,23 +46,23 @@ impl<C: EventContext, O> Holding<C, O> {
                 .state(Registered::new(LifecycleAccess))
                 .is_ok_and(|session| {
                     session
-                        .holds()
+                        .attempt_view()
                         .effects(|effects| effects.hold_timer(change))
                         .is_ok()
                 })
     }
 
     /// Holds `record` in the attempt of this context.
-    fn push(&self, record: Record) -> Result<(), HoldError> {
+    fn push(&self, record: Record) -> Result<(), BatchAccessError> {
         self.inner
             .state(Registered::new(LifecycleAccess))
-            .map_err(|_| HoldError::Terminated)?
-            .holds()
+            .map_err(|_| BatchAccessError::Terminated)?
+            .attempt_view()
             .effects(|effects| effects.push(record))
     }
 }
 
-impl<C: TerminationSignals, O> TerminationSignals for Holding<C, O> {
+impl<C: TerminationSignals, O> TerminationSignals for HoldingContext<C, O> {
     fn is_shutdown(&self) -> bool {
         self.inner.is_shutdown()
     }
@@ -80,7 +80,7 @@ impl<C: TerminationSignals, O> TerminationSignals for Holding<C, O> {
     }
 }
 
-impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
+impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, O> {
     type Error = C::Error;
     type Payload = C::Payload;
     type SendError = O::SendError;
@@ -116,7 +116,9 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         timer_type: TimerType,
     ) -> Result<(), C::Error> {
         let context = Span::current().context();
-        if self.hold(timer_type, |timers| timers.replace(time, context.clone())) {
+        if self.hold(timer_type, |timers| {
+            timers.clear_and_schedule(time, context.clone());
+        }) {
             return Ok(());
         }
         self.inner.clear_and_schedule(time, timer_type).await
@@ -154,7 +156,9 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         async move {
             let mut times = read.await?;
             if let Some(Ok(session)) = session {
-                let _closed = session.holds().effects(|effects| effects.read(&mut times));
+                let _closed = session
+                    .attempt_view()
+                    .effects(|effects| effects.read(&mut times));
             }
             Ok(times)
         }
@@ -174,7 +178,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for Holding<C, O> {
         Ok(())
     }
 
-    fn excise(&self, topic: Topic, key: &str) -> Result<(), HoldError> {
+    fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
         self.push(self.outbox.excise(topic, key)?)
     }
 

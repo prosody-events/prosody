@@ -1,6 +1,6 @@
 //! The keyed-state capability error.
 
-use crate::batch::ApplyError;
+use crate::batch::FlushError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::StructuralIdentity;
 use std::error::Error;
@@ -74,9 +74,9 @@ pub enum StateAccessError {
     },
 
     /// A checkpoint could not flush the attempt's batch work first. See
-    /// [`ApplyError`].
+    /// [`FlushError`].
     #[error(transparent)]
-    Apply(#[from] ApplyError),
+    Flush(#[from] FlushError),
 }
 
 impl StateAccessError {
@@ -131,7 +131,7 @@ impl ClassifyError for StateAccessError {
             // context is a transient condition (retry decides).
             Self::Terminated => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
-            Self::Apply(error) => error.classify_error(),
+            Self::Flush(error) => error.classify_error(),
         }
     }
 }

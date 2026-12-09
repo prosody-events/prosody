@@ -34,7 +34,7 @@ pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static 
     /// The lowest timer segment layout of the partition. A partition that
     /// can write a run list needs V5, so a release that does not know run
     /// lists refuses it.
-    fn layout(self) -> SegmentVersion;
+    fn segment_version(self) -> SegmentVersion;
 
     /// Processes `events` until the stream ends or the partition drains.
     fn process<S, M, Q>(
@@ -56,7 +56,7 @@ pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static 
 }
 
 impl<T: EventHandler + Sync> Strategy<T> for Singles {
-    fn layout(self) -> SegmentVersion {
+    fn segment_version(self) -> SegmentVersion {
         SegmentVersion::V4
     }
 
@@ -87,7 +87,7 @@ impl<T> Strategy<T> for Option<Runs>
 where
     T: RunHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
 {
-    fn layout(self) -> SegmentVersion {
+    fn segment_version(self) -> SegmentVersion {
         self.map_or(SegmentVersion::V4, |_| SegmentVersion::V5)
     }
 

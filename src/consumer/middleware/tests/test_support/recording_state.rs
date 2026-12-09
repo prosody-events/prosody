@@ -84,7 +84,7 @@ impl FlakyMarkerDedup {
         Self { stop, ..self }
     }
 
-    /// The ids that landed, in order.
+    /// The ids that the store recorded, in order.
     #[must_use]
     pub fn recorded(&self) -> Vec<Uuid> {
         self.recorded.lock().clone()

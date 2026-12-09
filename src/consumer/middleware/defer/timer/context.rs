@@ -16,7 +16,7 @@
 //! through unchanged - these are middleware-internal.
 
 use crate::Key;
-use crate::batch::HoldError;
+use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::RepinProof;
@@ -156,7 +156,7 @@ where
 {
     type Error = TimerDeferContextError<C::Error, S::Error>;
     type Payload = C::Payload;
-    type SendError = HoldError;
+    type SendError = BatchAccessError;
     // The keyed-state session rides the inner context; this wrapper only
     // intercepts timer operations. The compiler enforces the forward — a
     // wrapper without `state` does not build.
@@ -335,7 +335,7 @@ where
     /// unschedule applies to the queue and the inner context.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         let deferred = is_deferred(&self.store, &self.key).await?;
-        let Some(entries) = change.kept().filter(|_| deferred) else {
+        let Some(entries) = change.entries().filter(|_| deferred) else {
             self.inner
                 .apply_timers(change)
                 .await

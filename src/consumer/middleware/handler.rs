@@ -4,7 +4,7 @@ use std::future::Future;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::run::RunCall;
+use crate::consumer::middleware::run::CallHandler;
 use crate::error::ClassifyError;
 use crate::timers::Trigger;
 
@@ -380,7 +380,7 @@ pub trait FallibleHandler: Send + Sync + 'static {
 /// Selects a record-dispatch method of a [`FallibleHandler`].
 ///
 /// [`OnMessage`] selects `on_message`, [`OnExcise`] selects `on_excise`, and
-/// [`OnCall`] selects [`RunCall::call`]. A pass-through middleware writes one
+/// [`OnCall`] selects [`CallHandler::call`]. A pass-through middleware writes one
 /// `handle::<H, _>` body for each of them instead of duplicated arms.
 ///
 /// Ruling: the folded helpers add one monomorphized future layer per
@@ -444,13 +444,13 @@ where
     }
 }
 
-/// Selects [`RunCall::call`]: one call of a run, below the dedup filter. A
+/// Selects [`CallHandler::call`]: one call of a run, below the dedup filter. A
 /// run call always has `Normal` demand.
 pub(crate) struct OnCall;
 
 impl<H> HandlerMethod<H> for OnCall
 where
-    H: RunCall,
+    H: CallHandler,
 {
     type MessagePayload = H::Payload;
 

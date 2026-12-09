@@ -1,7 +1,7 @@
 //! The timer defer layer splits a run of a key with deferred timers, and the
 //! monopolization layer splits a run of a key over its threshold. The dedup
 //! fold stops a run whose end failed, and cuts a run at a size limit. The end
-//! of a run joins a lane unless the run requests a result.
+//! of a run joins a merger unless the run requests a result.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::{Adapted, Leaf, Script, Step, adapt, run_messages, script_run};
 use crate::Partition;
 use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
-use crate::batch::{Layout, batch, register};
+use crate::batch::{BatchSettings, batch, register};
 use crate::consumer::DemandType;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
@@ -27,7 +27,7 @@ use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, Ti
 use crate::consumer::middleware::monopolization::MonopolizationError;
 use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
-use crate::consumer::middleware::run::{Cut, Ran, RunHandler, SplitCause};
+use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_trigger_with, paused,
 };
@@ -66,7 +66,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             .on_run(MockEventContext::new(), run_messages(2).await?)
             .await;
         ensure!(
-            !matches!(ran, Ran::Split(SplitCause::Deferred, ..)),
+            !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
@@ -75,7 +75,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             .on_run(MockEventContext::new(), run_messages(2).await?)
             .await;
         ensure!(
-            matches!(&ran, Ran::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
+            matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
             "a run of a key with a deferred timer did not split before its calls"
         );
         Ok(())
@@ -109,7 +109,7 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
                     .on_run(MockEventContext::new(), run_messages(2).await?)
                     .await;
                 match ran {
-                    Ran::Split(SplitCause::Monopolized, sources, calls) => {
+                    RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
                         ensure!(
                             monopolized && calls.is_empty(),
                             "the gate split a run of a key under the threshold, or after a call"
@@ -152,8 +152,8 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
             let stopped = match handler.on_run(context, run_messages(2).await?).await {
-                Ran::Split(SplitCause::Phase, _, calls) => !terminal && calls.len() == 2,
-                Ran::Abandoned(_, calls) => terminal && calls.len() == 2,
+                RunOutcome::Split(SplitCause::EndFailed, _, calls) => !terminal && calls.len() == 2,
+                RunOutcome::Abandoned(_, calls) => terminal && calls.len() == 2,
                 _ => false,
             };
             ensure!(
@@ -196,7 +196,7 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
     let ran = fold(script)?
         .on_run(context, run_messages(messages).await?)
         .await;
-    let Ran::Ended(many, cut) = ran else {
+    let RunOutcome::Ended(many, cut) = ran else {
         bail!("a run of {messages} did not end");
     };
 
@@ -216,7 +216,7 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
     Ok(())
 }
 
-/// The end of a run joins the lane of its object, so a run with no other key
+/// The end of a run joins the merger of its object, so a run with no other key
 /// waits the linger. A run whose last message requests a result never joins,
 /// so it waits for no other key.
 #[test]
@@ -229,29 +229,29 @@ fn run_end_joins_unless_it_requests() -> Result<()> {
                 ..Script::one_key(&[Step::Pass, last], 2)
             };
             let definition = batch(Make::new(0, PLAIN, &Log::default())).linger(LINGER);
-            let layout = Layout {
+            let settings = BatchSettings {
                 places: 2,
-                ..Layout::alone(1)
+                ..BatchSettings::without_places(1)
             };
-            let (handle, tables, lanes) = register(definition, layout)?;
+            let (handle, tables, mergers) = register(definition, settings)?;
             let leaf = Leaf::new(Arc::new(script.clone()), None).holding(handle);
             let handler = DeduplicationHandler {
-                inner: LeafHandler::with_tables(leaf, tables, (), layout.lane_limit),
+                inner: LeafHandler::with_tables(leaf, tables, (), settings.flush_budget),
                 store: MemoryDeduplicationStore::new(),
             };
             let context = MockEventContext::new().with_session(UnavailableState::new());
             let begun = Instant::now();
             let ran = handler.on_run(context, script_run(&script).await?).await;
             let took = begun.elapsed();
-            lanes.close().await;
+            mergers.close().await;
             ensure!(
-                matches!(ran, Ran::Ended(_, None)),
+                matches!(ran, RunOutcome::Ended(_, None)),
                 "the run of {last:?} did not end"
             );
             let joined = last == Step::Pass;
             ensure!(
                 (took >= LINGER) == joined,
-                "the run of {last:?} took {took:?}, and joins a lane: {joined}"
+                "the run of {last:?} took {took:?}, and joins a merger: {joined}"
             );
         }
         Ok(())

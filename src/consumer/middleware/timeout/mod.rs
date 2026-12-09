@@ -33,12 +33,12 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::{phase_start, with_gate};
+use crate::batch::{phase_start, with_run_view};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunCall, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunMessages};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -266,10 +266,10 @@ where
 }
 
 /// The handler timeout is the budget of a whole run. See
-/// [`RunGate::admits_call`](crate::batch::RunGate::admits_call) for the rule.
-impl<T> RunCall for TimeoutHandler<T>
+/// [`RunView::admits_call`](crate::batch::RunGate::admits_call) for the rule.
+impl<T> CallHandler for TimeoutHandler<T>
 where
-    T: RunCall,
+    T: CallHandler,
 {
     async fn call<C>(
         &self,
@@ -279,12 +279,12 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let allowance =
-            with_gate(&context, |gate| gate.call_allowance(self.timeout)).unwrap_or(self.timeout);
+        let allowance = with_run_view(&context, |gate| gate.call_allowance(self.timeout))
+            .unwrap_or(self.timeout);
         let start = Instant::now();
         let call = self.handler.call(context.clone(), message);
         let result = run_with_timeout(allowance, context.clone(), call, "message").await;
-        with_gate(&context, |gate| gate.record_call(start.elapsed()));
+        with_run_view(&context, |gate| gate.record_call(start.elapsed()));
         result
     }
 
@@ -298,8 +298,8 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let allowance =
-            with_gate(&context, |gate| gate.end_allowance(self.timeout)).unwrap_or(self.timeout);
+        let allowance = with_run_view(&context, |gate| gate.end_allowance(self.timeout))
+            .unwrap_or(self.timeout);
         let end = self.handler.end(context.clone(), run, ran, first);
         run_with_timeout(allowance, context, end, "run").await
     }
@@ -350,7 +350,7 @@ where
     let mut operation = pin!(operation);
 
     // The operation comes first. So the end of a run with no time left closes
-    // its hold gate before the timeout reads the phase start. The sleep runs
+    // its attempt gate before the timeout reads the phase start. The sleep runs
     // outside the task budget, so an operation that uses the whole budget in
     // each poll still gets its cancel.
     select! {

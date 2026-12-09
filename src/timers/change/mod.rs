@@ -38,14 +38,14 @@ pub struct TimerChange(Change);
 #[derive(Debug)]
 enum Change {
     /// No clear.
-    Keep(Entries<Entry>),
+    NoClear(Entries<Entry>),
     /// `clear_scheduled`, then these schedules. A firing timer keeps its row.
-    Scheduled(Entries<Context>),
+    ClearScheduled(Entries<Context>),
     /// `clear_and_schedule(time)`, then the other schedules. A firing timer
     /// loses its row. `unscheduled` marks a later unschedule of `time`. It is
     /// a flag, not an `Option`, because the apply writes the replace row
     /// before it deletes it.
-    Replace {
+    ClearAndSchedule {
         time: CompactDateTime,
         context: Context,
         unscheduled: bool,
@@ -65,7 +65,7 @@ type Entries<T> = SmallVec<[(CompactDateTime, T); 1]>;
 
 impl Default for Change {
     fn default() -> Self {
-        Self::Keep(Entries::new())
+        Self::NoClear(Entries::new())
     }
 }
 
@@ -73,9 +73,9 @@ impl TimerChange {
     /// Adds a `schedule` at `time` with the call's trace context.
     pub(crate) fn schedule(&mut self, time: CompactDateTime, context: Context) {
         match &mut self.0 {
-            Change::Keep(entries) => set(entries, time, Entry::Schedule(context)),
-            Change::Scheduled(entries) => set(entries, time, context),
-            Change::Replace {
+            Change::NoClear(entries) => set(entries, time, Entry::Schedule(context)),
+            Change::ClearScheduled(entries) => set(entries, time, context),
+            Change::ClearAndSchedule {
                 time: replaced,
                 context: current,
                 unscheduled,
@@ -84,20 +84,22 @@ impl TimerChange {
                 *current = context;
                 *unscheduled = false;
             }
-            Change::Replace { others, .. } => set(others, time, context),
+            Change::ClearAndSchedule { others, .. } => set(others, time, context),
         }
     }
 
     /// Adds an `unschedule` at `time`.
     pub(crate) fn unschedule(&mut self, time: CompactDateTime) {
         match &mut self.0 {
-            Change::Keep(entries) => set(entries, time, Entry::Unschedule),
-            Change::Replace {
+            Change::NoClear(entries) => set(entries, time, Entry::Unschedule),
+            Change::ClearAndSchedule {
                 time: replaced,
                 unscheduled,
                 ..
             } if *replaced == time => *unscheduled = true,
-            Change::Scheduled(others) | Change::Replace { others, .. } => remove(others, time),
+            Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
+                remove(others, time);
+            }
         }
     }
 
@@ -105,8 +107,10 @@ impl TimerChange {
     /// the stronger clear.
     pub(crate) fn clear(&mut self) {
         match &mut self.0 {
-            Change::Keep(_) | Change::Scheduled(_) => self.0 = Change::Scheduled(Entries::new()),
-            Change::Replace {
+            Change::NoClear(_) | Change::ClearScheduled(_) => {
+                self.0 = Change::ClearScheduled(Entries::new());
+            }
+            Change::ClearAndSchedule {
                 unscheduled,
                 others,
                 ..
@@ -118,8 +122,8 @@ impl TimerChange {
     }
 
     /// Adds a `clear_and_schedule` at `time` with the call's trace context.
-    pub(crate) fn replace(&mut self, time: CompactDateTime, context: Context) {
-        self.0 = Change::Replace {
+    pub(crate) fn clear_and_schedule(&mut self, time: CompactDateTime, context: Context) {
+        self.0 = Change::ClearAndSchedule {
             time,
             context,
             unscheduled: false,
@@ -128,10 +132,10 @@ impl TimerChange {
     }
 
     /// The calls at each time, or `None` when the change clears the timers.
-    pub(crate) fn kept(&self) -> Option<&[(CompactDateTime, Entry)]> {
+    pub(crate) fn entries(&self) -> Option<&[(CompactDateTime, Entry)]> {
         match &self.0 {
-            Change::Keep(entries) => Some(entries),
-            Change::Scheduled(_) | Change::Replace { .. } => None,
+            Change::NoClear(entries) => Some(entries),
+            Change::ClearScheduled(_) | Change::ClearAndSchedule { .. } => None,
         }
     }
 
@@ -139,7 +143,7 @@ impl TimerChange {
     /// the change.
     pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
         match &self.0 {
-            Change::Keep(entries) => {
+            Change::NoClear(entries) => {
                 for (time, entry) in entries {
                     match entry {
                         Entry::Schedule(_) => times.push(*time),
@@ -147,12 +151,12 @@ impl TimerChange {
                     }
                 }
             }
-            Change::Scheduled(others) | Change::Replace { others, .. } => {
+            Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
                 times.clear();
                 times.extend(others.iter().map(|(time, _)| *time));
             }
         }
-        if let Change::Replace {
+        if let Change::ClearAndSchedule {
             time,
             unscheduled: false,
             ..
@@ -179,7 +183,7 @@ pub(crate) async fn apply<T: TriggerStore>(
     change: &TimerChange,
 ) -> Result<(), TimerManagerError<T::Error>> {
     match &change.0 {
-        Change::Keep(entries) => {
+        Change::NoClear(entries) => {
             for (time, entry) in entries {
                 if let Entry::Schedule(context) = entry {
                     schedule(timers, key, *time, context).await?;
@@ -191,14 +195,14 @@ pub(crate) async fn apply<T: TriggerStore>(
                 }
             }
         }
-        Change::Scheduled(entries) => {
+        Change::ClearScheduled(entries) => {
             for (time, context) in entries {
                 schedule(timers, key, *time, context).await?;
             }
             let kept = entries.iter().map(|(time, _)| *time).collect();
             timers.unschedule_except(key, APPLICATION, kept).await?;
         }
-        Change::Replace {
+        Change::ClearAndSchedule {
             time,
             context,
             unscheduled,
@@ -231,12 +235,12 @@ pub(crate) async fn apply<T: TriggerStore>(
 /// # Errors
 ///
 /// Returns the first failure of a timer call. A repeat applies the rest.
-pub(crate) async fn replay<C: EventContext>(
+pub(crate) async fn apply_by_calls<C: EventContext>(
     context: &C,
     change: &TimerChange,
 ) -> Result<(), C::Error> {
     match &change.0 {
-        Change::Keep(entries) => {
+        Change::NoClear(entries) => {
             for (time, entry) in entries {
                 if let Entry::Schedule(_) = entry {
                     context.schedule(*time, APPLICATION).await?;
@@ -248,13 +252,13 @@ pub(crate) async fn replay<C: EventContext>(
                 }
             }
         }
-        Change::Scheduled(entries) => {
+        Change::ClearScheduled(entries) => {
             context.clear_scheduled(APPLICATION).await?;
             for (time, _) in entries {
                 context.schedule(*time, APPLICATION).await?;
             }
         }
-        Change::Replace {
+        Change::ClearAndSchedule {
             time,
             unscheduled,
             others,

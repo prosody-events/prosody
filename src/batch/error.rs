@@ -12,19 +12,19 @@ use thiserror::Error;
 /// A batch definition that Prosody refused.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum BatchConfigurationError {
-    /// The linger is above the lane limit.
+    /// The linger is above the flush budget.
     #[error(
-        "the linger {} of a batch is above its lane limit {}. The lane limit is a quarter of the \
+        "the linger {} of a batch is above its flush budget {}. The flush budget is a quarter of the \
          smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less \
-         PROSODY_TIMEOUT. Use a shorter linger. Or set both to give a lane limit of at least the \
+         PROSODY_TIMEOUT. Use a shorter linger. Or set both to give a flush budget of at least the \
          linger.",
         format_duration(*linger),
         format_duration(*limit)
     )]
-    Linger {
+    LingerTooLong {
         /// The linger of the definition.
         linger: Duration,
-        /// The lane limit.
+        /// The flush budget.
         limit: Duration,
     },
 
@@ -32,11 +32,11 @@ pub enum BatchConfigurationError {
     /// member places.
     #[error(
         "a batch has a linger, and the number of member places of its subscription is {places}. A \
-         lane needs at least 2. The member places are the smallest of {MAX_PLACES}, half of \
-         PROSODY_MAX_CONCURRENCY, and half of PROSODY_MAX_UNCOMMITTED. Set both to at least 4. Or \
-         remove the linger."
+         shared flush needs at least 2 places. The member places are the smallest of \
+         {MAX_PLACES}, half of PROSODY_MAX_CONCURRENCY, and half of PROSODY_MAX_UNCOMMITTED. Set \
+         both to at least 4. Or remove the linger."
     )]
-    Places {
+    TooFewPlaces {
         /// The member places of the subscription.
         places: usize,
     },
@@ -44,11 +44,11 @@ pub enum BatchConfigurationError {
     /// A batch class or object of a language client lacks a method that its
     /// definition needs.
     #[error(transparent)]
-    Methods(#[from] MissingMethod),
+    MissingMethod(#[from] MissingMethod),
 
     /// A language client gave a batch limit of zero.
     #[error("the limit of a batch is 0. Give a limit of at least 1, or remove the limit.")]
-    Limit,
+    ZeroLimit,
 
     /// A language client gave an option that no batch has.
     #[error("the batch option {key} is not known. The batch options are linger and limit.")]
@@ -59,7 +59,7 @@ pub enum BatchConfigurationError {
 
     /// A language client gave more definitions than one subscription can hold.
     #[error("a subscription has {count} batch definitions. Give it at most {MAX_DEFINITIONS}.")]
-    TooMany {
+    TooManyDefinitions {
         /// The number of definitions.
         count: usize,
     },
@@ -83,7 +83,7 @@ pub enum MissingMethod {
 /// A batch access that Prosody refused. Every variant is `Transient`, so a
 /// setup mistake cannot drop a message.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum HoldError {
+pub enum BatchAccessError {
     /// The handler call that owns the context already returned.
     #[error(
         "the handler call of this context already returned. Await all work that uses a batch \
@@ -117,10 +117,10 @@ pub enum HoldError {
 
 /// A failed [`send`](crate::consumer::event_context::EventContext::send).
 #[derive(Debug, Error)]
-pub enum HoldSendError<E> {
+pub enum SendError<E> {
     /// Prosody refused the send.
     #[error(transparent)]
-    Hold(#[from] HoldError),
+    Hold(#[from] BatchAccessError),
 
     /// The payload did not serialize. It is `Permanent`.
     #[error("the payload of the send did not serialize: {0}")]
@@ -130,10 +130,10 @@ pub enum HoldSendError<E> {
 /// A failed [`batch_async`](crate::consumer::event_context::EventContext::batch_async)
 /// access.
 #[derive(Debug, Error)]
-pub enum OpenError<E> {
+pub enum BatchOpenError<E> {
     /// Prosody refused the access.
     #[error(transparent)]
-    Hold(#[from] HoldError),
+    Hold(#[from] BatchAccessError),
 
     /// The factory failed to open the object. It keeps the factory error's
     /// category.
@@ -145,9 +145,9 @@ pub enum OpenError<E> {
 /// first. It wrote no keyed state, but some held work can already be written.
 /// The attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum ApplyError {
+pub enum FlushError {
     /// A guard of the batch is alive, so its object cannot flush. This is
-    /// the commit's form of [`HoldError::Busy`]. It names the batch, because
+    /// the commit's form of [`BatchAccessError::Busy`]. It names the batch, because
     /// a commit flushes all the objects of the attempt.
     #[error("a guard of batch {batch} is still alive, so the commit cannot flush it")]
     Busy {
@@ -194,7 +194,7 @@ pub enum PhaseFailure<F> {
     /// A flush of the held sends or the held timers failed. It keeps the
     /// failure's category.
     #[error("the held work of {batch} failed to flush")]
-    Effect {
+    HeldWork {
         /// The name of Prosody's batch.
         batch: &'static str,
 
@@ -205,7 +205,7 @@ pub enum PhaseFailure<F> {
     /// A guard of the batch was alive at a checkpoint (`commit()`) or when
     /// the handler returned.
     #[error("a guard of batch {batch} was alive at a commit or when the handler returned")]
-    Lent {
+    GuardAlive {
         /// The batch type.
         batch: &'static str,
     },
@@ -260,13 +260,13 @@ pub enum Cause<H, T> {
     Tail(T),
 }
 
-impl ClassifyError for HoldError {
+impl ClassifyError for BatchAccessError {
     fn classify_error(&self) -> ErrorCategory {
         ErrorCategory::Transient
     }
 }
 
-impl<E> ClassifyError for HoldSendError<E> {
+impl<E> ClassifyError for SendError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Hold(error) => error.classify_error(),
@@ -275,7 +275,7 @@ impl<E> ClassifyError for HoldSendError<E> {
     }
 }
 
-impl<E: ClassifyError> ClassifyError for OpenError<E> {
+impl<E: ClassifyError> ClassifyError for BatchOpenError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Hold(error) => error.classify_error(),
@@ -284,7 +284,7 @@ impl<E: ClassifyError> ClassifyError for OpenError<E> {
     }
 }
 
-impl ClassifyError for ApplyError {
+impl ClassifyError for FlushError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Busy { .. } => ErrorCategory::Transient,
@@ -325,10 +325,10 @@ impl<F> ClassifyError for PhaseFailure<F> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Batch(failure) => failure.category,
-            Self::Effect { category, .. } => *category,
+            Self::HeldWork { category, .. } => *category,
             Self::StageRejected => ErrorCategory::Permanent,
             Self::StageAbandoned => ErrorCategory::Terminal,
-            Self::Lent { .. } => ErrorCategory::Transient,
+            Self::GuardAlive { .. } => ErrorCategory::Transient,
         }
     }
 }
@@ -337,14 +337,14 @@ impl<F> PhaseFailure<F> {
     /// The failure of a checkpoint, which names the failed batch. A
     /// checkpoint's stage votes `Ready`, so only a flush or a live guard fails
     /// it.
-    pub(crate) fn applied(&self) -> ApplyError {
+    pub(crate) fn applied(&self) -> FlushError {
         let category = self.classify_error();
         let batch = match self {
-            Self::Lent { batch } => return ApplyError::Busy { batch },
-            Self::Batch(BatchFailure { batch, .. }) | Self::Effect { batch, .. } => *batch,
+            Self::GuardAlive { batch } => return FlushError::Busy { batch },
+            Self::Batch(BatchFailure { batch, .. }) | Self::HeldWork { batch, .. } => *batch,
             Self::StageRejected | Self::StageAbandoned => "keyed state",
         };
-        ApplyError::Batch { batch, category }
+        FlushError::Batch { batch, category }
     }
 }
 

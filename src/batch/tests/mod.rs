@@ -1,12 +1,12 @@
 //! Tests of batch objects at one key and one attempt: the phases against a
-//! one-attempt model, the lifecycle of each object, the hold gate, the row
+//! one-attempt model, the lifecycle of each object, the attempt gate, the row
 //! pool, the held sends and timer calls, the producer outbox, the phase
 //! clock, and the batch of a language client.
 
-mod effects;
-mod foreign;
-mod hold;
-mod lanes;
+mod erased;
+mod gate;
+mod held;
+mod merge;
 mod phases;
 mod pool;
 pub(crate) mod probe;
@@ -17,8 +17,8 @@ mod subject;
 mod timers;
 
 use super::{
-    AsyncHandle, AttemptError, BatchConfigurationError, Definition, Flushed, Handle, Holding,
-    Layout, Now, Opens, batch, batch_async, register, run,
+    AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, Definition, Flushed, Handle,
+    HoldingContext, Made, Opened, batch, batch_async, register,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -64,10 +64,10 @@ const SCRIPTS: [Script; OBJECTS] = [
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
 /// The definitions of a probe subscription. The last one opens its object.
-type Definitions = (Def, Def, Definition<Opens<Open>>);
+type Definitions = (Def, Def, Definition<Opened<Open>>);
 
 /// One probe definition whose factory makes its object at once.
-type Def = Definition<Now<Make>>;
+type Def = Definition<Made<Make>>;
 
 /// The tables of a probe subscription.
 type Tables = <Definitions as super::set::Register>::Tables;
@@ -87,7 +87,7 @@ fn subscribe(
         limited(b, batch(Make::new(1, b, log))),
         limited(c, batch_async(Open(Make::new(2, c, log)))),
     );
-    let (handles, tables, _lanes) = register(definitions, Layout::alone(1))?;
+    let (handles, tables, _mergers) = register(definitions, BatchSettings::without_places(1))?;
     Ok((handles, tables))
 }
 
@@ -101,9 +101,9 @@ where
     T: super::Tables,
     C: EventContext,
     F: Future<Output = Result<Out, E>>,
-    K: FnOnce(Holding<C, ()>) -> F,
+    K: FnOnce(HoldingContext<C, ()>) -> F,
 {
-    run(tables, &(), Duration::ZERO, false, context, call).await
+    super::attempt(tables, &(), Duration::ZERO, false, context, call).await
 }
 
 /// Runs `work` as the phases of the attempt of `context` run: after its
@@ -119,8 +119,8 @@ pub(crate) async fn in_phases<C: EventContext, F: Future>(
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         bail!("the context has no session");
     };
-    let holds = session.holds();
-    holds.arm(&()).await;
+    let holds = session.attempt_view();
+    holds.start_attempt(&()).await;
     drop(holds.gate().close());
     Ok(work.await)
 }
@@ -164,7 +164,7 @@ where
 {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let permit = session.gate().read().await;
-    session.holds().flush(&permit).await.map(drop)
+    session.attempt_view().flush(&permit).await.map(drop)
 }
 
 /// A context whose seals vote `vote`.

@@ -53,7 +53,7 @@ pub struct TimerManagerConfig<T> {
     /// Consumer group ID used as the `source` field in telemetry events.
     pub source: Arc<str>,
     /// The lowest segment layout. The bootstrap raises a lower stored one.
-    pub layout: SegmentVersion,
+    pub segment_version: SegmentVersion,
 }
 
 /// Manages timer scheduling, storage, and delivery for a specific segment.
@@ -115,7 +115,7 @@ where
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
         // Ensure the segment exists in persistent storage.
-        let segment = get_or_create_segment(&config.store, config.layout).await?;
+        let segment = get_or_create_segment(&config.store, config.segment_version).await?;
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.

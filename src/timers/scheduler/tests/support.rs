@@ -67,7 +67,7 @@ impl Actor {
             store: store.clone(),
             telemetry: telemetry.partition_sender(Topic::from("actor"), 0),
             source: Arc::from("actor"),
-            layout: SegmentVersion::V4,
+            segment_version: SegmentVersion::V4,
         };
         TimerManager::assemble(config, self.scheduler())
     }

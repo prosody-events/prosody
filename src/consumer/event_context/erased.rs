@@ -1,6 +1,8 @@
 //! The event context adapter used by language clients.
 
-use crate::batch::{Foreign, ForeignError, ForeignGuard, ForeignHandle, HoldError, OpenError};
+use crate::batch::{
+    BatchAccessError, BatchOpenError, ErasedBatch, ErasedBatchError, ErasedGuard, ErasedHandle,
+};
 use crate::state::erased::Erased;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -83,24 +85,24 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch`] for a language client.
     /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread. The object ends by the rule of [`Foreign::abort`].
+    /// caller's thread. The object ends by the rule of [`ErasedBatch::abort`].
     ///
     /// # Errors
     ///
-    /// Returns [`OpenError::Hold`] for the reasons of [`EventContext::batch`],
-    /// and [`OpenError::Open`] when `make` fails or its object lacks a method
+    /// Returns [`BatchOpenError::Hold`] for the reasons of [`EventContext::batch`],
+    /// and [`BatchOpenError::Open`] when `make` fails or its object lacks a method
     /// that the definition needs.
     fn batch(
         &self,
-        handle: &ForeignHandle,
-        make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
-    ) -> Result<ForeignGuard<'_>, OpenError<ForeignError>>;
+        handle: &ErasedHandle,
+        make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
+    ) -> Result<ErasedGuard<'_>, BatchOpenError<ErasedBatchError>>;
 
     /// The erased form of [`EventContext::batch_async`] for a language
     /// client. The definition's factory opens the object at the first access
     /// in the attempt. Concurrent first accesses can each open an object.
     /// Each access then gets the same object, and each other object ends by
-    /// the rule of [`Foreign::abort`]. An access waits while a guard of
+    /// the rule of [`ErasedBatch::abort`]. An access waits while a guard of
     /// another access lives, so concurrent accesses do not fail `Busy`.
     ///
     /// # Errors
@@ -108,8 +110,8 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// See [`batch`](Self::batch).
     async fn batch_async<'a>(
         &'a self,
-        handle: &ForeignHandle,
-    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>>;
+        handle: &ErasedHandle,
+    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>>;
 
     /// See [`EventContext::commit`].
     async fn commit(&self) -> Result<(), ErasedStateError>;
@@ -262,23 +264,23 @@ where
 
     fn batch(
         &self,
-        handle: &ForeignHandle,
-        make: &mut dyn FnMut() -> Result<Box<dyn Foreign>, ForeignError>,
-    ) -> Result<ForeignGuard<'_>, OpenError<ForeignError>> {
+        handle: &ErasedHandle,
+        make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
+    ) -> Result<ErasedGuard<'_>, BatchOpenError<ErasedBatchError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
-            .map_err(|_| HoldError::Terminated)?;
-        handle.get(&session.holds(), make)
+            .map_err(|_| BatchAccessError::Terminated)?;
+        handle.get(&session.attempt_view(), make)
     }
 
     async fn batch_async<'a>(
         &'a self,
-        handle: &ForeignHandle,
-    ) -> Result<ForeignGuard<'a>, OpenError<ForeignError>> {
+        handle: &ErasedHandle,
+    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
-            .map_err(|_| HoldError::Terminated)?;
-        handle.open(&session.holds()).await
+            .map_err(|_| BatchAccessError::Terminated)?;
+        handle.open(&session.attempt_view()).await
     }
 
     async fn commit(&self) -> Result<(), ErasedStateError> {

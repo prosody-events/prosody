@@ -1,4 +1,4 @@
-//! The size limit of a batch definition, and the size of a lane member.
+//! The size limit of a batch definition, and the size of a merger member.
 
 use super::Batch;
 use std::num::NonZeroUsize;
@@ -9,9 +9,9 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Limit(pub(super) Option<NonZeroUsize>);
 
-/// The size of an object that joins a lane, which is below the limit of its
+/// The size of an object that joins a merger, which is below the limit of its
 /// definition. Only [`Limit::member`] makes it from an object, so a member at
-/// its limit never joins a lane.
+/// its limit never joins a merger.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MemberSize(usize);
 
@@ -22,7 +22,7 @@ impl Limit {
         self.0.map_or(0, |_| batch.size().unwrap_or(messages))
     }
 
-    /// The size of `batch` as a lane member, by [`size`](Self::size).
+    /// The size of `batch` as a merger member, by [`size`](Self::size).
     /// `None` for an object at its limit, which flushes alone.
     pub(crate) fn member<B: Batch>(self, batch: &B, messages: usize) -> Option<MemberSize> {
         let size = self.size(batch, messages);

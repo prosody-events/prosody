@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::process_run;
 use crate::Key;
 use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
-use crate::batch::{Layout, batch, register};
+use crate::batch::{BatchSettings, batch, register};
 use crate::codec::JsonCodec;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, UncommittedMessage};
@@ -111,7 +111,7 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// inside runs. A split after a checkpoint processes the messages that it
 /// did not complete again, on the committed writes, so those can count
 /// twice. The store can fail the first promotes of the count collection with
-/// any error category, and each promote repeats until it lands. A batch
+/// any error category, and each promote repeats until it succeeds. A batch
 /// object at its size limit cuts a run, and the rest of the run settles as a
 /// new attempt.
 #[test]
@@ -142,7 +142,7 @@ fn split_run_lands_its_timer() -> Result<()> {
 }
 
 /// Runs `script` through the harness, checks it against the model, and gives
-/// each dedup id that landed, in the order of its record.
+/// each dedup id that succeeded, in the order of its record.
 async fn run(script: Script) -> Result<Vec<Uuid>> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
@@ -240,14 +240,14 @@ fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
 fn adapt(leaf: Leaf) -> Result<Adapted> {
     let script = leaf.script.batch.unwrap_or(PLAIN);
     let definition = limited(script, batch(Make::new(0, script, &Log::default())));
-    let layout = Layout::alone(1);
-    let (handle, tables, _lanes) = register(definition, layout)?;
+    let settings = BatchSettings::without_places(1);
+    let (handle, tables, _mergers) = register(definition, settings)?;
     let leaf = leaf.holding(handle);
     Ok(LeafHandler::with_tables(
         leaf,
         tables,
         (),
-        layout.lane_limit,
+        settings.flush_budget,
     ))
 }
 
@@ -362,14 +362,20 @@ async fn drain<T, M>(
 /// `Singles` and a run limit below 2 keep the V4 layout. Runs raise it to V5.
 #[test]
 fn layout_follows_the_run_limit() {
-    assert_eq!(Strategy::<Stack>::layout(Singles), SegmentVersion::V4);
+    assert_eq!(
+        Strategy::<Stack>::segment_version(Singles),
+        SegmentVersion::V4
+    );
     for limit in 0..=128 {
         let expected = if limit > 1 {
             SegmentVersion::V5
         } else {
             SegmentVersion::V4
         };
-        assert_eq!(Strategy::<Stack>::layout(Runs::new(limit)), expected);
+        assert_eq!(
+            Strategy::<Stack>::segment_version(Runs::new(limit)),
+            expected
+        );
     }
 }
 

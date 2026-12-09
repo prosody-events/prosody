@@ -1,8 +1,11 @@
 //! The object tables of one subscription, and the rows that attempts claim.
 
-use super::hold::Holds;
-use super::lane::Lane;
-use super::{AsyncFactory, Batch, Entry, Factory, Guard, HoldError, Limit, Now, OpenError, Opens};
+use super::gate::AttemptView;
+use super::merge::Merger;
+use super::{
+    AsyncFactory, Batch, BatchAccessError, BatchOpenError, Entry, Factory, Guard, Limit, Made,
+    Opened,
+};
 use crate::error::{RetryAlert, log_at};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex as SyncMutex;
@@ -26,14 +29,14 @@ type Slot<B> = Mutex<Option<B>>;
 /// of each timer type. A claim waits only when that count is wrong. The wait
 /// ends when another attempt of the subscription ends, which needs no permit.
 ///
-/// The subscription also counts the free member places of its lanes. The
-/// members of all its lanes, flights included, never pass the place count.
-pub struct Subscription {
+/// The subscription also counts the free member places of its mergers. The
+/// members of all its mergers, groups included, never pass the place count.
+pub struct BatchRegistration {
     rows: usize,
     free: SyncMutex<Vec<usize>>,
     freed: Notify,
     busy: RetryAlert,
-    /// The member places of the subscription's lanes.
+    /// The member places of the subscription's mergers.
     places: usize,
     /// The member places that no member holds.
     unplaced: AtomicUsize,
@@ -41,7 +44,7 @@ pub struct Subscription {
 
 /// One claimed row. Its drop returns the row to the subscription.
 pub struct Row {
-    subscription: Arc<Subscription>,
+    subscription: Arc<BatchRegistration>,
     /// The row's position in each table of its subscription.
     pub(super) index: usize,
 }
@@ -53,15 +56,15 @@ pub struct Row {
 /// attempt. `K` is the definition's kind, which holds its factory.
 pub struct Table<K, B> {
     kind: K,
-    subscription: Arc<Subscription>,
+    subscription: Arc<BatchRegistration>,
     bit: u8,
     slots: Box<[ArcSwap<Slot<B>>]>,
     limit: Limit,
-    /// The lane of a definition whose objects share flushes.
-    lane: Option<Arc<Lane<B>>>,
+    /// The merger of a definition whose objects share flushes.
+    merger: Option<Arc<Merger<B>>>,
 }
 
-impl Subscription {
+impl BatchRegistration {
     /// A subscription with `rows` free rows and `places` free member places.
     pub(crate) fn new(rows: usize, places: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -74,19 +77,19 @@ impl Subscription {
         })
     }
 
-    /// The member places of the subscription's lanes.
+    /// The member places of the subscription's mergers.
     pub(crate) fn places(&self) -> usize {
         self.places
     }
 
     /// The member places that no member holds.
-    pub(crate) fn unplaced(&self) -> usize {
+    pub(crate) fn free_places(&self) -> usize {
         self.unplaced.load(Ordering::Relaxed)
     }
 
     /// Takes a free member place. Returns `false` when none is free. The
-    /// count publishes no data: each seat write is under the seat mutex.
-    pub(crate) fn place(&self) -> bool {
+    /// count publishes no data: each member write is under the member mutex.
+    pub(crate) fn take_place(&self) -> bool {
         self.unplaced
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                 free.checked_sub(1)
@@ -95,7 +98,7 @@ impl Subscription {
     }
 
     /// Gives a member place back.
-    pub(crate) fn unplace(&self) {
+    pub(crate) fn free_place(&self) {
         self.unplaced.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -129,7 +132,7 @@ impl Subscription {
 
 impl Row {
     /// Whether this row belongs to `subscription`.
-    pub(crate) fn is_of(&self, subscription: &Arc<Subscription>) -> bool {
+    pub(crate) fn is_of(&self, subscription: &Arc<BatchRegistration>) -> bool {
         Arc::ptr_eq(&self.subscription, subscription)
     }
 }
@@ -143,13 +146,13 @@ impl Drop for Row {
 
 impl<K, B: Batch> Table<K, B> {
     /// An empty table of `kind` at position `bit` of its subscription's
-    /// definitions, with its size `limit`, and its `lane` if it has one.
+    /// definitions, with its size `limit`, and its `merger` if it has one.
     pub(crate) fn new(
         kind: K,
-        subscription: &Arc<Subscription>,
+        subscription: &Arc<BatchRegistration>,
         bit: u8,
         limit: Limit,
-        lane: Option<Arc<Lane<B>>>,
+        merger: Option<Arc<Merger<B>>>,
     ) -> Self {
         Self {
             kind,
@@ -157,7 +160,7 @@ impl<K, B: Batch> Table<K, B> {
             bit,
             slots: (0..subscription.rows).map(|_| ArcSwap::default()).collect(),
             limit,
-            lane,
+            merger,
         }
     }
 
@@ -172,7 +175,7 @@ impl<K, B: Batch> Table<K, B> {
     }
 
     /// The subscription of the table.
-    pub(crate) fn subscription(&self) -> &Arc<Subscription> {
+    pub(crate) fn subscription(&self) -> &Arc<BatchRegistration> {
         &self.subscription
     }
 
@@ -182,11 +185,14 @@ impl<K, B: Batch> Table<K, B> {
     }
 
     /// Locks the attempt's slot under the gate mutex.
-    pub(super) fn hold(&self, holds: &Holds<'_>) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
+    pub(super) fn hold(
+        &self,
+        holds: &AttemptView<'_>,
+    ) -> Result<OwnedMutexGuard<Option<B>>, BatchAccessError> {
         let locked = holds.lock(&self.subscription, self.bit, |row| {
             self.slot(row).try_lock_owned()
         });
-        if matches!(locked, Err(HoldError::Busy)) {
+        if matches!(locked, Err(BatchAccessError::Busy)) {
             self.subscription.busy(type_name::<B>());
         }
         locked
@@ -199,8 +205,8 @@ impl<K, B: Batch> Table<K, B> {
     /// itself.
     pub(super) async fn wait(
         &self,
-        holds: &Holds<'_>,
-    ) -> Result<OwnedMutexGuard<Option<B>>, HoldError> {
+        holds: &AttemptView<'_>,
+    ) -> Result<OwnedMutexGuard<Option<B>>, BatchAccessError> {
         let slot = holds.lock(&self.subscription, self.bit, |row| {
             Ok::<_, Infallible>(self.slot(row))
         })?;
@@ -216,7 +222,7 @@ impl<K, B: Batch> Table<K, B> {
             .slot(row)
             .try_lock_owned()
             .map_err(|_| type_name::<B>())?;
-        Ok((slot.is_some()).then(|| Entry::new(slot, self.lane.clone(), self.limit)))
+        Ok((slot.is_some()).then(|| Entry::new(slot, self.merger.clone(), self.limit)))
     }
 
     /// Empties the slot in `row`, and drops its object. A slot that a leaked
@@ -236,9 +242,9 @@ impl<K, B: Batch> Table<K, B> {
     }
 }
 
-impl<F: Factory> Table<Now<F>, F::Batch> {
+impl<F: Factory> Table<Made<F>, F::Batch> {
     /// The attempt's object, made by the factory at its first access.
-    pub(crate) fn get(&self, holds: &Holds<'_>) -> Result<Guard<F::Batch>, HoldError> {
+    pub(crate) fn get(&self, holds: &AttemptView<'_>) -> Result<Guard<F::Batch>, BatchAccessError> {
         let slot = self.hold(holds)?;
         Ok(OwnedMutexGuard::map(slot, |object| {
             object.get_or_insert_with(|| self.kind.0.make())
@@ -246,17 +252,17 @@ impl<F: Factory> Table<Now<F>, F::Batch> {
     }
 }
 
-impl<F: AsyncFactory> Table<Opens<F>, F::Batch> {
+impl<F: AsyncFactory> Table<Opened<F>, F::Batch> {
     /// The attempt's object, opened by the factory at its first access. The
     /// factory runs outside the gate mutex, under the slot's lock.
     pub(crate) async fn open(
         &self,
-        holds: &Holds<'_>,
-    ) -> Result<Guard<F::Batch>, OpenError<<F::Batch as Batch>::Error>> {
+        holds: &AttemptView<'_>,
+    ) -> Result<Guard<F::Batch>, BatchOpenError<<F::Batch as Batch>::Error>> {
         let mut slot = self.hold(holds)?;
         let object = match slot.take() {
             Some(object) => object,
-            None => self.kind.0.open().await.map_err(OpenError::Open)?,
+            None => self.kind.0.open().await.map_err(BatchOpenError::Open)?,
         };
         Ok(OwnedMutexGuard::map(slot, |slot| slot.insert(object)))
     }

@@ -6,7 +6,7 @@ use super::{Fixture, Session, message, promote_staged, seal};
 use crate::consumer::middleware::RepinProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell_key::{CellKey, Section};
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::{StateName, StateType};
@@ -224,7 +224,7 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
                 }
                 MultiOutcome::Abort => drop(seal(&session).await?),
                 MultiOutcome::Retry => {
-                    let _ = session.seal(RunList::default()).await;
+                    let _ = session.stage_attempt(LaterIds::default()).await;
                     session.reset(RepinProof::for_test()).await;
                     let next = session.repin(RepinProof::for_test());
                     apply_concrete(&next, &name, &concrete).await;

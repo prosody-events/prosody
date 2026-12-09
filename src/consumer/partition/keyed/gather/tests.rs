@@ -16,7 +16,7 @@ use quickcheck::{Arbitrary, Gen, QuickCheck};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::{Gather, Member, Rest, Runs, Singles, Unit};
+use super::{Gather, QueueEntry, Rest, Runs, Singles, Unit};
 use crate::consumer::Keyed;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::KeyManager;
@@ -84,7 +84,7 @@ impl From<Message> for Entry {
     }
 }
 
-impl Member for Entry {
+impl QueueEntry for Entry {
     type Message = Message;
 
     fn into_message(self) -> Result<Message, Self> {

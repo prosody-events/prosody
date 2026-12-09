@@ -30,7 +30,7 @@ use crate::consumer::middleware::run::SplitCause;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::retry::{Step, retry_step, retry_until_done};
 use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Persisted, StateLifecycle, restore,
@@ -39,7 +39,7 @@ use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageVote, r
 
 mod sources;
 
-pub(crate) use sources::{Landed, Many, One};
+pub(crate) use sources::{Many, One, RecordedAll};
 use sources::{Recorded, Sources, record_all, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
@@ -170,9 +170,12 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         };
         let alert = RetryAlert::default();
         let shutdown = || context.is_shutdown();
-        let landed = record_all(&steps, markers, count, persisted, &alert, shutdown).await;
-        let landed = landed.ok_or(StateAccessError::Terminated)?;
-        steps.holds().run_gate().recorded(returned, landed);
+        let recorded_all = record_all(&steps, markers, count, persisted, &alert, shutdown).await;
+        let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
+        steps
+            .attempt_view()
+            .run_view()
+            .recorded(returned, recorded_all);
         Ok(())
     })
     .await
@@ -182,9 +185,9 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
 /// boundary and returns the vote of keyed state. `run` lists the dedup ids of
 /// a run's later messages, and a single event passes an empty list. Only the
 /// leaf calls it. An invalidated context has no state, so it votes `Ready`.
-pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: RunList) -> StageVote {
+pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> StageVote {
     match settle_lifecycle(context) {
-        Ok(lifecycle) => lifecycle.seal(run).await,
+        Ok(lifecycle) => lifecycle.stage_attempt(run).await,
         Err(_) => StageVote::Ready,
     }
 }
@@ -399,7 +402,7 @@ pub(crate) async fn abort<G: Uncommitted, R>(guards: impl IntoIterator<Item = G>
 }
 
 /// Records `marker` for a final success. It repeats every failure until the
-/// record lands, and returns `false` when shutdown stops it.
+/// record succeeds, and returns `false` when shutdown stops it.
 fn record_required<L: StateLifecycle>(
     lifecycle: &L,
     marker: MessageMarker,

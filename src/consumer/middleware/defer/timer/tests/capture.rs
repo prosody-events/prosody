@@ -137,7 +137,7 @@ impl TerminationSignals for KeyedMockContext {
 impl EventContext for KeyedMockContext {
     type Error = TimerError;
     type Payload = serde_json::Value;
-    type SendError = HoldError;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(

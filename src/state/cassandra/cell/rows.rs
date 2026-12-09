@@ -2,7 +2,7 @@ use super::{
     BatchUnit, Bytes, CellKey, CellKind, CollectionId, EncodedBlob, Encoding, EventRef,
     INITIAL_VERSION, PER_STATEMENT_OVERHEAD, PreparedStatement, StateType, smallvec,
 };
-use crate::state::marker::{MarkerRow, RunList};
+use crate::state::marker::{LaterIds, MarkerRow};
 
 /// The four partition-key column values of a collection's Cassandra partition.
 #[derive(Clone, Copy)]
@@ -168,7 +168,7 @@ pub(super) struct MarkerWriteRow<'a> {
     pub(super) payload: &'a [u8],
     pub(super) encoding: Encoding,
     pub(super) event: EventRef,
-    pub(super) run: &'a RunList,
+    pub(super) run: &'a LaterIds,
     pub(super) addr: CellAddr<'a>,
 }
 

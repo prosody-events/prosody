@@ -31,7 +31,7 @@ pub(crate) struct Runs {
 
 /// A queue entry that can join a run: a message of a key, as opposed to an
 /// excise or a timer.
-pub(crate) trait Member: Keyed<Key: PartialEq> + From<Self::Message> + Sized {
+pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Message> + Sized {
     /// The message of an entry that can join a run.
     type Message: Keyed<Key = Self::Key>;
 
@@ -45,7 +45,7 @@ pub(crate) trait Member: Keyed<Key: PartialEq> + From<Self::Message> + Sized {
 /// The unit of work of a key under [`Runs`].
 #[derive(Educe)]
 #[educe(Debug(bound(M: Debug, M::Key: Debug)))]
-pub(crate) enum Unit<M: Member> {
+pub(crate) enum Unit<M: QueueEntry> {
     /// One entry, processed alone.
     One(M),
     /// Two or more messages of one key.
@@ -89,7 +89,7 @@ impl Runs {
     }
 }
 
-impl<M: Member> Gather<M> for Runs {
+impl<M: QueueEntry> Gather<M> for Runs {
     type Unit = Unit<M>;
 
     fn gather(self, head: M, queue: &mut VecDeque<M>) -> Unit<M> {
@@ -113,7 +113,7 @@ impl<M: Member> Gather<M> for Runs {
     }
 }
 
-impl<M: Member> From<M> for Unit<M> {
+impl<M: QueueEntry> From<M> for Unit<M> {
     fn from(message: M) -> Self {
         Self::One(message)
     }
@@ -166,7 +166,7 @@ impl<T: Keyed<Key: Debug>> Debug for Run<T> {
 
 /// Takes the queue front when it is a message with the exact key of `head`.
 /// Any other entry stays at the front.
-fn next<M: Member>(queue: &mut VecDeque<M>, head: &M::Message) -> Option<M::Message> {
+fn next<M: QueueEntry>(queue: &mut VecDeque<M>, head: &M::Message) -> Option<M::Message> {
     let entry = match queue.pop_front()?.into_message() {
         Ok(message) if message.key() == head.key() => return Some(message),
         Ok(message) => message.into(),

@@ -203,7 +203,7 @@ impl Harness {
                 .map(|outcome| matches!(outcome, StoreOutcome::Applied))
                 .map_err(|error| error.classify_error())
         } else {
-            let _ = join!(session.seal(RunList::default()), stop_later);
+            let _ = join!(session.stage_attempt(LaterIds::default()), stop_later);
             let stage = {
                 let permit = session.close_gate().await;
                 session.take_stage(&permit)

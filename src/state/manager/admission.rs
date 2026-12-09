@@ -7,7 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, MarkerState, MarkerVersion, RunList};
+use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -56,7 +56,7 @@ pub(super) struct AdmissionScope<'a> {
 
 /// The sources that one marker names: its event, its dedup id, and its run
 /// list.
-type Origin<'a> = (EventRef, Option<Uuid>, &'a RunList);
+type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {

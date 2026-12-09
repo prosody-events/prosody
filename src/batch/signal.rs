@@ -1,5 +1,5 @@
 //! The cancel signal of a phase step, and the clock that fires it at the end
-//! of an attempt or of a lane flight.
+//! of an attempt or of a merger group.
 
 use crate::consumer::event_context::EventContext;
 use std::pin::Pin;
@@ -14,12 +14,12 @@ use tokio::time::sleep;
 /// error that a step returns after the signal fired classifies `Transient`,
 /// because its result is unknown.
 #[derive(Clone, Copy)]
-pub struct Signal<'a>(&'a Clock);
+pub struct Signal<'a>(&'a Canceller);
 
-/// The clock of one pass of the phases, or of one flight of a lane. It lives
+/// The clock of one pass of the phases, or of one group of a merger. It lives
 /// on the future that it watches, so it allocates nothing.
 #[derive(Default)]
-pub(crate) struct Clock(Latch);
+pub(crate) struct Canceller(Latch);
 
 /// A flag that a task can await. It only goes from unset to set.
 #[derive(Default)]
@@ -41,7 +41,7 @@ impl Signal<'_> {
     }
 }
 
-impl Clock {
+impl Canceller {
     /// The signal that this clock fires.
     pub(crate) fn signal(&self) -> Signal<'_> {
         Signal(self)

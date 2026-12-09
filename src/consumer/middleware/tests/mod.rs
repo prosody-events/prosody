@@ -38,7 +38,7 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::error::ErrorCategory;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::Trigger;

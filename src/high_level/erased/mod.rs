@@ -1,6 +1,6 @@
 //! Optional type erasure for foreign-language client wrappers.
 
-use crate::batch::{ForeignDefinition, ForeignHandle};
+use crate::batch::{ErasedDefinition, ErasedHandle};
 use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::MockConfigurationError;
@@ -101,8 +101,8 @@ where
     ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>>;
     async fn subscribe_with(
         &self,
-        definitions: Vec<ForeignDefinition>,
-        build: Box<dyn FnOnce(Vec<ForeignHandle>) -> T + Send>,
+        definitions: Vec<ErasedDefinition>,
+        build: Box<dyn FnOnce(Vec<ErasedHandle>) -> T + Send>,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn shutdown(self: Box<Self>) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
@@ -284,9 +284,9 @@ where
     ///
     /// Returns an error if the client is shut down, a definition is invalid,
     /// or the client cannot subscribe.
-    pub async fn subscribe_with<F: FnOnce(Vec<ForeignHandle>) -> T + Send + 'static>(
+    pub async fn subscribe_with<F: FnOnce(Vec<ErasedHandle>) -> T + Send + 'static>(
         &self,
-        definitions: Vec<ForeignDefinition>,
+        definitions: Vec<ErasedDefinition>,
         build: F,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
         let guard = self.client.read().await;

@@ -244,7 +244,7 @@ async fn run_and_observe<M: Classify>(
     result: Result<u64, TestError>,
 ) -> Result<HookObservation> {
     if result.is_ok() {
-        let _ = end_attempt(&context, RunList::default()).await;
+        let _ = end_attempt(&context, LaterIds::default()).await;
     }
     settle(probe, context, One(g, result)).await;
     probe.observation().ok_or_else(|| eyre!("a hook must fire"))
@@ -418,7 +418,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
 
     let (g, committed, aborted) = guard();
     let probe = ViewProbe::<AsFinal>::new();
-    let _ = end_attempt(&context, RunList::default()).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
     settle(&probe, context, One(g, Ok(0))).await;
 
     let obs = probe.observation().ok_or_else(|| eyre!("hook fires"))?;

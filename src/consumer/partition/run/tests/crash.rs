@@ -4,7 +4,7 @@
 //! run's future drops, as at a crash. A drain can cut the run first. A clean
 //! run records its ids in offset order, so it stops at the stalled id and
 //! leaves a prefix. A run that promoted records its ids concurrently, so
-//! every other id of its calls lands. The next owner admits the key, or its
+//! every other id of its calls succeeds. The next owner admits the key, or its
 //! first run admits it. After a promote, the Committed row lists the ids of
 //! the calls, so admission records each of them, and the run's writes stay
 //! committed. A clean run has no Committed row, so its prefix stays. The next

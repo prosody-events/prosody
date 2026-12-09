@@ -3,20 +3,20 @@
 //! applies their work once.
 
 use super::Flushed;
-use super::attempt::{Lease, finish, serve};
-use super::context::Holding;
-use super::effects::Outbox;
+use super::attempt::{AttemptCleanup, finish, serve};
+use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
+use super::held::Outbox;
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use std::pin::pin;
 use std::time::Duration;
 
-/// One call of a run. The first call arms the hold gate, and every call
+/// One call of a run. The first call arms the attempt gate, and every call
 /// leaves it open, so the call's batch work, sends, and timer changes wait
 /// for the end of the run. A failed call leaves its objects for the run's
 /// abort. A guard that is still alive when the call returns fails the call.
@@ -25,7 +25,7 @@ use std::time::Duration;
 ///
 /// After each call, a used object at its limit or above cuts the run. So a
 /// run passes the limit by the work of one call at most.
-pub(crate) async fn call<T, O, C, Out, E, F, K>(
+pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     context: C,
@@ -36,18 +36,18 @@ where
     O: Outbox<C::Payload>,
     C: EventContext,
     F: Future<Output = Result<Out, E>>,
-    K: FnOnce(Holding<C, O>) -> F,
+    K: FnOnce(HoldingContext<C, O>) -> F,
 {
-    let holding = Holding::new(context.clone(), outbox.clone());
+    let holding = HoldingContext::new(context.clone(), outbox.clone());
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return call(holding)
             .await
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
-    let holds = session.holds();
+    let holds = session.attempt_view();
     if !holds.is_open() {
-        holds.arm(tables).await;
+        holds.start_attempt(tables).await;
     }
     let (result, failed) = serve(holds.gate(), tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
@@ -56,10 +56,10 @@ where
     }
 
     // The slots lock under the gate mutex, and the objects answer outside it.
-    let gate = holds.run_gate();
-    let ((held, lent), calls) = gate.end_call(tables);
-    if let Some(batch) = lent {
-        let failure = PhaseFailure::Lent { batch };
+    let gate = holds.run_view();
+    let ((held, guard_alive), calls) = gate.end_call(tables);
+    if let Some(batch) = guard_alive {
+        let failure = PhaseFailure::GuardAlive { batch };
         return Err(AttemptError::Phase { output, failure });
     }
     if T::at_limit(&held, calls) {
@@ -70,14 +70,14 @@ where
 
 /// Ends a run whose first call returned `output`: applies the held work of
 /// every call once, and stages keyed state with `list`. The end never arms
-/// the gate. `join` is whether its objects may join lanes.
-pub(crate) async fn end<T, O, C, Out, E>(
+/// the gate. `join` is whether its objects may join mergers.
+pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
     floor: Duration,
     join: bool,
     context: C,
-    list: RunList,
+    list: LaterIds,
     output: Out,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -88,23 +88,23 @@ where
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return Ok(Flushed::new(output, T::Objects::default()));
     };
-    let lease = Lease::new(session.holds().gate(), tables);
+    let lease = AttemptCleanup::new(session.attempt_view().gate(), tables);
     finish(lease, output, join, &context, outbox, floor, list).await
 }
 
 /// Aborts each object of a run that splits before its end, and empties its
 /// slots.
-pub(crate) async fn abort<T: Tables, C: EventContext>(tables: &T, context: &C) {
+pub(crate) async fn abort_run<T: Tables, C: EventContext>(tables: &T, context: &C) {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return;
     };
-    let (held, ..) = Lease::new(session.holds().gate(), tables).close();
+    let (held, ..) = AttemptCleanup::new(session.attempt_view().gate(), tables).close();
     T::abort(held).await;
 }
 
 /// Closes the gate of a run whose future dropped, and empties its slots.
-pub(crate) fn clear<T: Tables, C: EventContext>(tables: &T, context: &C) {
+pub(crate) fn clear_run<T: Tables, C: EventContext>(tables: &T, context: &C) {
     if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
-        drop(Lease::new(session.holds().gate(), tables));
+        drop(AttemptCleanup::new(session.attempt_view().gate(), tables));
     }
 }

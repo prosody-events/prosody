@@ -159,7 +159,7 @@ impl SettlementHandler for MockHandler {
     }
 }
 
-impl RunCall for MockHandler {
+impl CallHandler for MockHandler {
     async fn call<C>(&self, context: C, _message: ConsumerMessage<Value>) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
@@ -198,8 +198,8 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     let context = MockEventContext::new();
     context
         .state(Registered::new(LifecycleAccess))?
-        .holds()
-        .run_gate()
+        .attempt_view()
+        .run_view()
         .open_run(&RunIds::for_test());
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
@@ -248,7 +248,7 @@ fn prop_timeout_cancels_only_an_overrun() {
         delay: Option<u8>,
         timeout: Option<u8>,
         failing: bool,
-        // The hold gate: whether the delay runs in the phases, and whether
+        // The attempt gate: whether the delay runs in the phases, and whether
         // an earlier attempt of the session closed the gate.
         (phases, stale): (bool, bool),
         timer: bool,
@@ -272,7 +272,7 @@ fn prop_timeout_cancels_only_an_overrun() {
             timeout,
         };
         let (events, _captured) = capture_events(Level::WARN);
-        // The subject shares the hold gate of `earlier`, an earlier attempt
+        // The subject shares the attempt gate of `earlier`, an earlier attempt
         // of its session.
         let earlier = MockEventContext::<Value>::new();
         let session = earlier.state(Registered::new(LifecycleAccess))?;

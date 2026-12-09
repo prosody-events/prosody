@@ -1,14 +1,14 @@
 use super::*;
 use crate::cassandra::TABLE_KEYED_STATE_CELL;
 use crate::state::cell::Values;
-use crate::state::marker::{MarkerRow, RunList};
+use crate::state::marker::{LaterIds, MarkerRow};
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{StageInspection, evidence};
 
-/// The run list of a single event. A `&'static RunList` needs the const,
+/// The run list of a single event. A `&'static LaterIds` needs the const,
 /// because `Default` is not const.
-static EMPTY_RUN: RunList = RunList::EMPTY;
+static EMPTY_RUN: LaterIds = LaterIds::EMPTY;
 
 async fn read_cell_blob(fx: &Fixture, id: &CollectionId) -> Result<(Vec<u8>, i16)> {
     let cql = format!(

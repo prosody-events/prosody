@@ -12,7 +12,7 @@
 //! - `DynEventContext`: Object-safe wrapper around any `EventContext`.
 
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, BatchGuard, Factory, Handle, HoldError, OpenError,
+    AsyncFactory, AsyncHandle, Batch, BatchAccessError, BatchGuard, BatchOpenError, Factory, Handle,
 };
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
@@ -28,7 +28,7 @@ use crate::state::descriptor::{
 use crate::state::order_codec::Utf8KeyCodec;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, LifecycleAccess};
-use crate::timers::change::replay;
+use crate::timers::change::apply_by_calls;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::store::TriggerStore;
@@ -92,7 +92,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     type Error: EventContextError;
 
     /// The error of a held [`send`](Self::send).
-    type SendError: EventContextError + From<HoldError>;
+    type SendError: EventContextError + From<BatchAccessError>;
 
     /// Returns `true` if this message processing has been cancelled.
     ///
@@ -207,7 +207,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         &self,
         change: &TimerChange,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        replay(self, change)
+        apply_by_calls(self, change)
     }
 
     /// Holds a record for `topic` and `key` until the next mid-handler
@@ -219,8 +219,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::Unregistered`] without a producer, as in direct
-    /// mode and the low-level consumers, and [`HoldError::Terminated`] when a
+    /// Returns [`BatchAccessError::Unregistered`] without a producer, as in direct
+    /// mode and the low-level consumers, and [`BatchAccessError::Terminated`] when a
     /// record would join an attempt whose handler call returned. A payload
     /// that does not serialize fails `Permanent`.
     fn send(
@@ -229,7 +229,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         _key: &str,
         _payload: Self::Payload,
     ) -> Result<(), Self::SendError> {
-        Err(HoldError::Unregistered.into())
+        Err(BatchAccessError::Unregistered.into())
     }
 
     /// Holds an excise record for `topic` and `key`, as [`send`](Self::send)
@@ -238,8 +238,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// See [`send`](Self::send).
-    fn excise(&self, _topic: Topic, _key: &str) -> Result<(), HoldError> {
-        Err(HoldError::Unregistered)
+    fn excise(&self, _topic: Topic, _key: &str) -> Result<(), BatchAccessError> {
+        Err(BatchAccessError::Unregistered)
     }
 
     /// The per-event keyed-state session descriptor binds operate over.
@@ -287,18 +287,18 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::Terminated`] after the handler call returned,
-    /// [`HoldError::Unregistered`] when this context's subscription did not
-    /// register the handle, and [`HoldError::Busy`] while another guard of the
+    /// Returns [`BatchAccessError::Terminated`] after the handler call returned,
+    /// [`BatchAccessError::Unregistered`] when this context's subscription did not
+    /// register the handle, and [`BatchAccessError::Busy`] while another guard of the
     /// batch is alive.
     fn batch<'a, F: Factory>(
         &'a self,
         handle: &Handle<F>,
-    ) -> Result<BatchGuard<'a, F::Batch>, HoldError> {
+    ) -> Result<BatchGuard<'a, F::Batch>, BatchAccessError> {
         let session = self
             .state(Registered::new(LifecycleAccess))
-            .map_err(|_| HoldError::Terminated)?;
-        handle.get(&session.holds())
+            .map_err(|_| BatchAccessError::Terminated)?;
+        handle.get(&session.attempt_view())
     }
 
     /// Returns the current attempt's object of a registered batch whose
@@ -308,18 +308,18 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`OpenError::Hold`] for the reasons of [`Self::batch`], and
-    /// [`OpenError::Open`] when the factory fails.
+    /// Returns [`BatchOpenError::Hold`] for the reasons of [`Self::batch`], and
+    /// [`BatchOpenError::Open`] when the factory fails.
     fn batch_async<'a, F: AsyncFactory>(
         &'a self,
         handle: &'a AsyncHandle<F>,
-    ) -> impl Future<Output = Result<BatchGuard<'a, F::Batch>, OpenError<BatchError<F>>>> + Send + 'a
+    ) -> impl Future<Output = Result<BatchGuard<'a, F::Batch>, BatchOpenError<BatchError<F>>>> + Send + 'a
     {
         async move {
             let session = self
                 .state(Registered::new(LifecycleAccess))
-                .map_err(|_| HoldError::Terminated)?;
-            handle.open(&session.holds()).await
+                .map_err(|_| BatchAccessError::Terminated)?;
+            handle.open(&session.attempt_view()).await
         }
     }
 
@@ -338,7 +338,7 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// Returns the error of [`state`](Self::state) when the context has no
     /// keyed-state session, `Terminated` after the handler call returned or
-    /// when shutdown stops a step, [`StateAccessError::Apply`] when a flush
+    /// when shutdown stops a step, [`StateAccessError::Flush`] when a flush
     /// failed, and the store's error
     /// when it rejected the stage.
     fn commit(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send {

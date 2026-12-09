@@ -3,7 +3,7 @@
 use super::checkpoint::{Extent, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{AttemptEpoch, SessionInner, SessionParts};
-use crate::batch::{HoldGate, Latch};
+use crate::batch::{AttemptGate, Latch};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -101,7 +101,7 @@ where
                 reload_marker: SyncMutex::new(None),
                 ended: Latch::default(),
                 gate: SessionGate::new(),
-                hold: HoldGate::default(),
+                hold: AttemptGate::default(),
                 epoch: RwLock::new(AttemptEpoch::INITIAL),
             }),
             // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.
@@ -369,7 +369,7 @@ where
     /// never opens a run, so it writes only the base.
     fn writes(&self) -> &Layer {
         let dirty = self.inner.overlay.dirty();
-        if self.inner.hold.run().layered() {
+        if self.inner.hold.run_view().writes_call_layer() {
             dirty.call()
         } else {
             dirty.base()
@@ -392,7 +392,7 @@ where
     /// # Errors
     ///
     /// Returns the admission error. Returns `Terminated` or
-    /// [`StateAccessError::Apply`] when the batch work did not flush, and then
+    /// [`StateAccessError::Flush`] when the batch work did not flush, and then
     /// it writes nothing. Returns the store's rejection of the stage after a
     /// restore, and the buffer stays whole. Returns `Terminated` when shutdown
     /// or the end of the event stops a step.
@@ -409,7 +409,11 @@ where
         run_to_end(self, async move {
             let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
-            let emptied = inner.hold.holds(session.pinned).flush(&permit).await?;
+            let emptied = inner
+                .hold
+                .attempt_view(session.pinned)
+                .flush(&permit)
+                .await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }

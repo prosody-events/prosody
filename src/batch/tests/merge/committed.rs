@@ -1,0 +1,267 @@
+//! Example tests of merger members whose group committed.
+
+use super::examples::access;
+use super::{Context, FAILED, GUARD, LINGER, shared};
+use crate::batch::tests::probe::ProbeError;
+use crate::batch::{Batch, BatchAccessError, Factory, Merge, Signal, attempt, batch, register};
+use crate::consumer::event_context::EventContext;
+use crate::state::session::StageVote;
+use crate::state::tests::support::UnavailableState;
+use crate::test_util::{GlobalMetrics, labels};
+use color_eyre::eyre::{Result, bail, ensure};
+use futures::future::{join, join3, ready};
+use futures::poll;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::{Instant, advance, sleep, timeout};
+
+/// A batch that counts the aborts of its member objects. A group flush waits
+/// until the test opens `gate`.
+struct Gated {
+    group: bool,
+    prepare: Prepare,
+    gate: Arc<Notify>,
+    aborts: Arc<AtomicUsize>,
+}
+
+/// The prepare of a [`Gated`] object.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prepare {
+    /// The object has no prepare.
+    Without,
+    /// Each prepare passes.
+    Passes,
+    /// The prepare of a member object fails. A group prepare passes.
+    Fails,
+}
+
+/// The close stops a merge task whose group flush ignores its signal after
+/// the commit. At the exit of the task, the objects of the members that left
+/// the group end with `abort`, and the member that stayed gets its object
+/// back and runs it alone.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_merger_answers_each_member() -> Result<()> {
+    stopped_merger(Prepare::Passes).await
+}
+
+/// [`a_stopped_merger_answers_each_member`] for a group without a prepare. Its
+/// flush is the phase-1 step, so the task stops before the members vote.
+#[tokio::test(start_paused = true)]
+async fn a_merger_stopped_before_its_vote_answers_each_member() -> Result<()> {
+    stopped_merger(Prepare::Without).await
+}
+
+/// Runs three members of one merger whose group flush ignores its signal. Two
+/// members leave the group, and the close then stops the merge task.
+async fn stopped_merger(prepare: Prepare) -> Result<()> {
+    let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let definition = batch(gated(&gate, &aborts, prepare)).linger(LINGER);
+    let (handle, tables, mergers) = register(definition, shared(3))?;
+    let attempt = || Box::pin(access(&tables, &handle));
+    let (mut first, mut second, mut stayed) = (attempt(), attempt(), attempt());
+    let flying = timeout(LINGER * 2, join3(&mut first, &mut second, &mut stayed)).await;
+    ensure!(flying.is_err(), "the members did not wait for the group");
+    drop((first, second));
+    let Ok((stayed, ())) = timeout(GUARD, join(stayed, mergers.close())).await else {
+        bail!("the member that stayed did not end");
+    };
+    ensure!(stayed, "the member that stayed failed");
+    sleep(LINGER).await;
+
+    let aborts = aborts.load(Ordering::Relaxed);
+    ensure!(
+        aborts == 2,
+        "{aborts} objects of the left members aborted, not 2"
+    );
+    Ok(())
+}
+
+/// An attempt whose own prepare fails after a merger committed its other
+/// object waits for that group flush. The flush then succeeds, and the object
+/// gets no `abort`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
+    let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let definitions = (
+        batch(gated(&gate, &aborts, Prepare::Passes)).linger(LINGER),
+        batch(gated(&gate, &Arc::default(), Prepare::Fails)).linger(LINGER),
+    );
+    let ((a, b), tables, mergers) = register(definitions, shared(3))?;
+    let (a, b) = (&a, &b);
+    let attempt = |uses: [bool; 2], stage, vote| {
+        let session = UnavailableState::new().with_stage(stage).with_vote(vote);
+        attempt(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            Context::new().with_session(session),
+            move |holding| async move {
+                if uses[0] {
+                    holding.batch(a)?;
+                }
+                if uses[1] {
+                    holding.batch(b)?;
+                }
+                Ok::<_, BatchAccessError>(())
+            },
+        )
+    };
+    // The first attempt shares merger `a` with the second, and merger `b` with
+    // the third. The third leaves merger `b` after the first voted, so the
+    // first prepares its object of `b` alone, and that prepare fails.
+    let mut failed = Box::pin(attempt([true, true], Duration::ZERO, StageVote::Ready));
+    let mut covered = Box::pin(attempt([true, false], Duration::ZERO, StageVote::Ready));
+    let rejected = attempt([false, true], LINGER * 3, StageVote::Rejected);
+    let early = timeout(LINGER * 5, &mut failed);
+    let (early, ..) = join3(early, timeout(LINGER * 5, &mut covered), rejected).await;
+    ensure!(
+        early.is_err(),
+        "the attempt returned before the group flush of its other object"
+    );
+    gate.notify_one();
+    let ended = timeout(GUARD, join(failed, covered)).await;
+    mergers.close().await;
+
+    let Ok((failed, covered)) = ended else {
+        bail!("the attempts did not end after the group flush");
+    };
+    ensure!(
+        failed.is_err() && covered.is_ok(),
+        "an attempt had a wrong outcome"
+    );
+    let aborts = aborts.load(Ordering::Relaxed);
+    ensure!(
+        aborts == 0,
+        "{aborts} objects aborted after their group flush"
+    );
+    Ok(())
+}
+
+/// A member that reported `ready` and did not see the commit before its merger
+/// task stopped runs its object alone in its phase 2. So the other object of
+/// its attempt flushes, and does not abort in the decide step. The duration
+/// metric counts the member's own steps in the `alone` scope.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_commit_runs_its_member_in_phase_two() -> Result<()> {
+    let metrics = GlobalMetrics::install_global();
+    let (gate, kept) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let definitions = (
+        batch(gated(&gate, &Arc::default(), Prepare::Fails)).linger(LINGER),
+        batch(gated(&gate, &kept, Prepare::Passes)),
+    );
+    let settings = shared(3);
+    let ((merger, own), tables, mergers) = register(definitions, settings)?;
+    let (merger, own) = (&merger, &own);
+    let attempt = |owns: bool, stage| {
+        let session = UnavailableState::new().with_stage(stage);
+        attempt(
+            &tables,
+            &(),
+            Duration::ZERO,
+            true,
+            Context::new().with_session(session),
+            move |holding| async move {
+                holding.batch(merger)?;
+                if owns {
+                    holding.batch(own)?;
+                }
+                Ok::<_, BatchAccessError>(())
+            },
+        )
+    };
+    // The group prepares at the linger, and the other members report
+    // `ready`. The stage of the member holds back its `ready` report.
+    let mut first = Box::pin(attempt(false, Duration::ZERO));
+    let mut second = Box::pin(attempt(false, Duration::ZERO));
+    let mut member = Box::pin(attempt(true, LINGER * 2));
+    let voted = timeout(LINGER * 3 / 2, join3(&mut first, &mut second, &mut member)).await;
+    ensure!(voted.is_err(), "an attempt ended before its vote");
+    advance(LINGER).await;
+    ensure!(
+        poll!(member.as_mut()).is_pending(),
+        "the member did not wait for the decision"
+    );
+
+    // The member stays unpolled. Its `ready` report lets the group commit,
+    // and the close stops the task in the group flush.
+    let begun = Instant::now();
+    mergers.close().await;
+    ensure!(
+        begun.elapsed() >= settings.flush_budget.get(),
+        "the group did not commit"
+    );
+    let others = timeout(GUARD, join(first, second)).await;
+    ensure!(others.is_ok(), "the other members did not end");
+    let Ok(ended) = timeout(GUARD, member).await else {
+        bail!("the member did not end");
+    };
+    ensure!(
+        ended.is_err(),
+        "the member's refused prepare did not fail it"
+    );
+    let kept = kept.load(Ordering::Relaxed);
+    ensure!(kept == 0, "{kept} objects aborted before phase 2");
+    let alone = labels([
+        ("category", "transient"),
+        ("method", "pre_flush"),
+        ("scope", "fallback"),
+    ]);
+    let points = metrics.points("prosody.batch.duration")?;
+    ensure!(
+        points.iter().any(|(labels, _)| *labels == alone),
+        "no refused prepare counted in the alone scope: {points:?}"
+    );
+    Ok(())
+}
+
+impl Batch for Gated {
+    type Error = ProbeError;
+
+    async fn flush(&mut self, _signal: Signal<'_>) -> Result<(), ProbeError> {
+        if self.group {
+            self.gate.notified().await;
+        }
+        Ok(())
+    }
+
+    fn pre_flush(
+        &mut self,
+        _signal: Signal<'_>,
+    ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
+        let refused = self.prepare == Prepare::Fails && !self.group;
+        (self.prepare != Prepare::Without)
+            .then(|| ready(if refused { Err(FAILED) } else { Ok(()) }))
+    }
+
+    fn abort(self) -> impl Future<Output = Result<(), ProbeError>> {
+        if !self.group {
+            self.aborts.fetch_add(1, Ordering::Relaxed);
+        }
+        ready(Ok(()))
+    }
+}
+
+impl Merge for Gated {
+    fn merge(&mut self, _other: &Self) {
+        self.group = true;
+    }
+}
+
+/// A factory of [`Gated`] objects with `prepare` that share `gate` and count
+/// their aborts in `aborts`.
+fn gated(
+    gate: &Arc<Notify>,
+    aborts: &Arc<AtomicUsize>,
+    prepare: Prepare,
+) -> impl Factory<Batch = Gated> {
+    let (gate, aborts) = (Arc::clone(gate), Arc::clone(aborts));
+    move || Gated {
+        group: false,
+        prepare,
+        gate: Arc::clone(&gate),
+        aborts: Arc::clone(&aborts),
+    }
+}

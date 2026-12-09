@@ -299,11 +299,11 @@ where
         };
 
         let prepared = async {
-            let layout = config.batch_layout()?;
+            let settings = config.batch_settings()?;
             let shared = self.reader().await?.deps();
-            Ok::<_, HighLevelClientError<_>>((shared, layout, register(definitions, layout)?))
+            Ok::<_, HighLevelClientError<_>>((shared, settings, register(definitions, settings)?))
         };
-        let (shared, layout, (registered, tables, lanes)) = match prepared.await {
+        let (shared, settings, (registered, tables, mergers)) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 *guard = ConsumerState::Configured { config };
@@ -311,7 +311,7 @@ where
             }
         };
         let handler = make(registered);
-        let limit = layout.lane_limit;
+        let limit = settings.flush_budget;
         let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), limit);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
             build_consumer::<T, B, _, _>(
@@ -349,7 +349,7 @@ where
             consumer,
             config,
             handler,
-            lanes,
+            mergers,
         };
 
         Ok(())
@@ -362,7 +362,7 @@ where
     /// Returns a `HighLevelClientError` if the consumer is not currently
     /// subscribed.
     pub async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        let (consumer, lanes) = {
+        let (consumer, mergers) = {
             let mut guard = self.consumer.lock().await;
             match take(&mut *guard) {
                 state @ (ConsumerState::Unconfigured
@@ -374,18 +374,18 @@ where
                 ConsumerState::Running {
                     consumer,
                     config,
-                    lanes,
+                    mergers,
                     ..
                 } => {
                     *guard = ConsumerState::Configured { config };
-                    (consumer, lanes)
+                    (consumer, mergers)
                 }
             }
         };
 
         info!("shutting down consumer");
         consumer.shutdown().await;
-        lanes.close().await;
+        mergers.close().await;
         Ok(())
     }
 
@@ -398,12 +398,12 @@ where
     /// Returns a `HighLevelClientError` if a client service cannot stop.
     pub async fn shutdown(self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
         if let ConsumerState::Running {
-            consumer, lanes, ..
+            consumer, mergers, ..
         } = self.consumer.into_inner()
         {
             info!("shutting down consumer");
             consumer.shutdown().await;
-            lanes.close().await;
+            mergers.close().await;
         }
 
         self.router.shutdown().await?;

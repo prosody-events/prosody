@@ -1,0 +1,105 @@
+//! The size rule: when a gathering closes and flushes.
+
+use super::{FAILED, LINGER, joined, shared};
+use crate::batch::tests::paused;
+use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, ProbeError, Script};
+use crate::batch::{batch, register};
+use crate::consumer::event_context::EventContext;
+use color_eyre::eyre::{Result, ensure};
+use futures::future::join_all;
+use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use std::num::NonZeroUsize;
+use tokio::time::Instant;
+
+/// One merger with a size limit, and the sizes of the members that join it at
+/// once, in join order. Each size is below the limit, so each member joins.
+#[derive(Clone, Debug)]
+struct Case {
+    limit: NonZeroUsize,
+    sizes: Vec<usize>,
+}
+
+/// A gathering closes at once when the size rule refuses its next member, or
+/// when its sum reaches the limit. So each member of a closed gathering ends
+/// before the linger, also a member that a closed gathering of one gives
+/// back. Each member of the last gathering ends at the linger, unless its
+/// sum reaches the limit.
+#[test]
+fn prop_full_gathering_flies_at_once() {
+    QuickCheck::new().quickcheck((|case| paused(closes(case))) as fn(Case) -> TestResult);
+}
+
+/// Checks [`prop_full_gathering_flies_at_once`] for one case.
+async fn closes(case: Case) -> Result<()> {
+    let script = Script {
+        limit: Some(case.limit),
+        sized: true,
+        ..PLAIN
+    };
+    let definition = batch(Make::new(0, script, &Log::default())).limit(case.limit);
+    let (handle, tables, mergers) = register(definition.linger(LINGER), shared(case.sizes.len()))?;
+    let (handle, tables) = (&handle, &tables);
+
+    // The size of an object is the sum of the weights of its records, so
+    // record `4 × index + size` has the weight `size`.
+    let start = Instant::now();
+    let members = case.sizes.iter().enumerate().map(|(index, size)| {
+        let record = 4 * index + size;
+        async move {
+            let attempt = joined(tables, |holding| async move {
+                let mut object = holding.batch(handle).map_err(|_| FAILED)?;
+                object.hold(record, Fault::default());
+                Ok::<_, ProbeError>(())
+            });
+            (attempt.await.is_ok(), start.elapsed() < LINGER)
+        }
+    });
+    let ended = join_all(members).await;
+    mergers.close().await;
+
+    ensure!(ended.iter().all(|&(ok, _)| ok), "a member failed");
+    let early: Vec<_> = ended.into_iter().map(|(_, early)| early).collect();
+    let expected = model(&case);
+    ensure!(
+        early == expected,
+        "the members ended before the linger: {early:?}, model {expected:?}"
+    );
+    Ok(())
+}
+
+/// Whether each member of `case` ends before the linger. The members join in
+/// order. A gathering takes the next member while its sum is below the limit
+/// and stays within it with that member.
+fn model(case: &Case) -> Vec<bool> {
+    let limit = case.limit.get();
+    let mut early = vec![false; case.sizes.len()];
+    let (mut first, mut sum) = (0, 0);
+    for (index, &size) in case.sizes.iter().enumerate() {
+        if index > first && (sum >= limit || sum + size > limit) {
+            early[first..index].fill(true);
+            (first, sum) = (index, 0);
+        }
+        sum += size;
+    }
+    early[first..].fill(sum >= limit);
+    early
+}
+
+impl Arbitrary for Case {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let limit = usize::from(u8::arbitrary(g) % 8) + 1;
+        let count = usize::from(u8::arbitrary(g) % 10) + 1;
+        let size = |g: &mut Gen| usize::from(u8::arbitrary(g)) % limit.min(4);
+        Self {
+            limit: NonZeroUsize::MIN.saturating_add(limit - 1),
+            sizes: (0..count).map(|_| size(g)).collect(),
+        }
+    }
+
+    /// Drops members, and makes sizes smaller.
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        let limit = self.limit;
+        let shrunk = self.sizes.shrink().filter(|sizes| !sizes.is_empty());
+        Box::new(shrunk.map(move |sizes| Self { limit, sizes }))
+    }
+}

@@ -58,7 +58,7 @@ pub(super) struct State {
 
 impl Entry {
     /// Whether the entry is a flush that returned `Ok`.
-    pub(crate) fn landed(&self) -> bool {
+    pub(crate) fn ok_flush(&self) -> bool {
         self.call == Call::Flush && self.ok == Some(true)
     }
 }

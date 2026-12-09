@@ -1,12 +1,12 @@
 //! The events of a partition as queue entries of a run.
 
-use super::Member;
+use super::QueueEntry;
 use crate::consumer::message::{UncommittedEvent, UncommittedMessage};
 use crate::timers::store::TriggerStore;
 
 /// Only a message can join a run. An excise or a timer ends the run before
 /// it, so their order with the run's messages holds.
-impl<T, P> Member for UncommittedEvent<T, P>
+impl<T, P> QueueEntry for UncommittedEvent<T, P>
 where
     T: TriggerStore,
 {

@@ -33,15 +33,16 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::batch::{
-    AttemptError, Flushed, Holding, Outbox, Tables, abort, call, clear, end, run, shares,
+    AttemptError, Flushed, HoldingContext, Outbox, Tables, abort_run, attempt, clear_run, end_run,
+    may_share, run_call,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::startup::LaneLimit;
+use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
-use super::run::{RunCall, RunMessages};
+use super::run::{CallHandler, RunMessages};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The chain terminator that [`into_provider`] mints around the user's
@@ -95,9 +96,9 @@ impl<H> LeafHandler<H> {
 
 impl<H, T, O> LeafHandler<H, T, O> {
     /// Wraps the user's leaf handler with the batch tables of its
-    /// subscription and the outbox of its sends. The lane limit is the phase
-    /// floor of an attempt that joins no lane.
-    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, limit: LaneLimit) -> Self {
+    /// subscription and the outbox of its sends. The flush budget is the phase
+    /// floor of an attempt that joins no merger.
+    pub(crate) fn with_tables(handler: H, tables: T, outbox: O, limit: FlushBudget) -> Self {
         Self {
             handler,
             tables,
@@ -134,11 +135,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(
+        attempt(
             &self.tables,
             &self.outbox,
             self.floor,
-            shares(demand_type, message.response_requested()),
+            may_share(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_message(context, message, demand_type),
         )
@@ -154,11 +155,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(
+        attempt(
             &self.tables,
             &self.outbox,
             self.floor,
-            shares(demand_type, message.response_requested()),
+            may_share(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_excise(context, message, demand_type),
         )
@@ -174,11 +175,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run(
+        attempt(
             &self.tables,
             &self.outbox,
             self.floor,
-            shares(demand_type, false),
+            may_share(demand_type, false),
             context,
             |context| self.handler.on_timer(context, trigger, demand_type),
         )
@@ -189,7 +190,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let context = Holding::new(context, self.outbox.clone());
+        let context = HoldingContext::new(context, self.outbox.clone());
         match result {
             Ok(flushed) => {
                 let (output, objects) = flushed.into_parts();
@@ -214,7 +215,7 @@ where
             Err(AttemptError::Phase { output, .. }) => Ok(output),
             Err(AttemptError::Handler(error)) => Err(error),
         };
-        let context = Holding::new(context, self.outbox.clone());
+        let context = HoldingContext::new(context, self.outbox.clone());
         self.handler.after_abort(context, result).await;
     }
 
@@ -224,9 +225,9 @@ where
 }
 
 /// The end returns the run's objects, so `post_flush` runs before the first
-/// `after_commit` of the run. The end joins lanes unless a message that ran
+/// `after_commit` of the run. The end joins mergers unless a message that ran
 /// requests a result.
-impl<H, T, O> RunCall for LeafHandler<H, T, O>
+impl<H, T, O> CallHandler for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
     T: Tables,
@@ -240,7 +241,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        call(&self.tables, &self.outbox, context, |context| {
+        run_call(&self.tables, &self.outbox, context, |context| {
             self.handler
                 .on_message(context, message, DemandType::Normal)
         })
@@ -261,11 +262,11 @@ where
         let list = run.ids().list(ran);
         let requested =
             (run.messages().iter().take(ran)).any(|message| message.message().response_requested());
-        end(
+        end_run(
             &self.tables,
             &self.outbox,
             self.floor,
-            shares(DemandType::Normal, requested),
+            may_share(DemandType::Normal, requested),
             context,
             list,
             output,
@@ -277,11 +278,11 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        abort(&self.tables, &context).await;
+        abort_run(&self.tables, &context).await;
     }
 
     fn clear<C: EventContext>(&self, context: &C) {
-        clear(&self.tables, context);
+        clear_run(&self.tables, context);
     }
 }
 

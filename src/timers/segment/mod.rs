@@ -18,7 +18,7 @@ use tracing::info;
 /// stays at V5, and a release that does not know V5 refuses it.
 pub(super) async fn get_or_create_segment<T>(
     store: &T,
-    layout: SegmentVersion,
+    segment_version: SegmentVersion,
 ) -> Result<StoredSegment, TimerManagerError<T::Error>>
 where
     T: TriggerStore,
@@ -41,20 +41,20 @@ where
     // `Segment::for_partition` is a frozen identity constructor with several
     // callers.
     let (mut segment, watermark) = stored.into_parts();
-    if segment.version < layout {
+    if segment.version < segment_version {
         store
-            .update_segment_version(layout)
+            .update_segment_version(segment_version)
             .await
             .map_err(TimerManagerError::Store)?;
         info!(
             segment = %segment.id,
             from = ?segment.version,
-            to = ?layout,
+            to = ?segment_version,
             "Prosody raised the storage layout of the partition, because its consumer processes \
              runs of messages. A release that does not know this layout cannot process the \
              partition."
         );
-        segment.version = layout;
+        segment.version = segment_version;
     }
     Ok(StoredSegment::new(segment, watermark))
 }

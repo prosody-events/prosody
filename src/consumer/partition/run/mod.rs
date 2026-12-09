@@ -23,7 +23,7 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    Ran, RunHandler, RunIds, RunMessages, SplitCause, abandons,
+    RunHandler, RunIds, RunMessages, RunOutcome, SplitCause, abandons,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -69,7 +69,7 @@ pub(crate) async fn process_run<T, S, M, P>(
 {
     let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
     let replays = loop {
-        match run_once(run, handler, services, identity, alert).await {
+        match process_run_attempt(run, handler, services, identity, alert).await {
             None => return,
             Some(_) if draining() => return,
             Some(Next::Rest(Rest::Run(rest))) => run = rest,
@@ -110,7 +110,7 @@ async fn replay<T, S, M, P>(
 }
 
 /// Processes one run attempt, and returns what the dispatch does next.
-async fn run_once<T, S, M, P>(
+async fn process_run_attempt<T, S, M, P>(
     run: Run<UncommittedMessage<P>>,
     handler: &T,
     services: Services<'_, S, M>,
@@ -126,9 +126,9 @@ where
     let calls = RunMessages::new(run, identity, services.shutdown_rx.clone());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
-        let end = <&str>::from(SplitCause::Repeated);
+        let end = <&str>::from(SplitCause::RepeatedId);
         LENGTH.record(calls.messages().len() as u64, &[KeyValue::new("end", end)]);
-        log_split(SplitCause::Repeated, calls.head().message());
+        log_split(SplitCause::RepeatedId, calls.head().message());
         return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services
@@ -169,16 +169,16 @@ where
                 match ran {
                     // A run that ended settles one source for each call. The
                     // messages after the calls start a new attempt.
-                    Ran::Ended(sources, rest) => {
+                    RunOutcome::Ended(sources, rest) => {
                         let ended = sources.rest.len() + 1;
                         let settled = settle(handler, context, sources).await;
                         (settled, ended, rest)
                     }
-                    Ran::Split(cause, sources, results) => {
+                    RunOutcome::Split(cause, sources, results) => {
                         let settled = split(handler, context, cause, sources, results).await;
                         (settled, 0, None)
                     }
-                    Ran::Abandoned(sources, results) => {
+                    RunOutcome::Abandoned(sources, results) => {
                         abandon(handler, context, abort(sources, results)).await;
                         (Settled::Abandoned, 0, None)
                     }
@@ -189,7 +189,7 @@ where
         .await;
 
     let (settled, end) = match (&outcome, &rest) {
-        (Settled::Committed, None) => (ended, "settled"),
+        (Settled::Committed, None) => (ended, "complete"),
         (Settled::Committed, Some((cut, _))) => (ended, <&str>::from(cut)),
         (Settled::Split((cause, _)), _) => (0, <&str>::from(cause)),
         (Settled::Abandoned, _) => (length, "abandoned"),
@@ -243,9 +243,9 @@ fn repeats(ids: &RunIds) -> bool {
 fn log_abandoned<P, O, E: ClassifyError + Error>(
     fallback: &RetryAlert,
     aborts: Option<&RetryAlert>,
-    ran: &Ran<P, O, E>,
+    ran: &RunOutcome<P, O, E>,
 ) {
-    let Ran::Abandoned(sources, results) = ran else {
+    let RunOutcome::Abandoned(sources, results) = ran else {
         return;
     };
     let Some((message, Err(error))) = sources

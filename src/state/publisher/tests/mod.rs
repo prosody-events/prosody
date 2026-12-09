@@ -16,7 +16,7 @@ use crate::state::descriptor::value_state;
 use crate::state::manager::{
     PartitionStateManager, PartitionStateProvider, StateAcquireError, StateManagerProvider,
 };
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::memory::{MemoryCellStore, MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::registry::{CollectionDef, CommitMode, StateVisibility};
 use crate::state::session::sealed::StateLifecycle;

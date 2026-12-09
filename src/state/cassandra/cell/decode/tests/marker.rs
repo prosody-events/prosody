@@ -129,7 +129,7 @@ fn rejects_run(result: &Result<(), CassandraCellStoreError>) -> bool {
     matches!(
         result,
         Err(CassandraCellStoreError::CorruptCell(
-            CellCorruptReason::RunList(_)
+            CellCorruptReason::LaterIds(_)
         ))
     )
 }

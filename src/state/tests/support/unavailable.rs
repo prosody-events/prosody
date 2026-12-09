@@ -1,6 +1,6 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
-use crate::batch::{self, HoldGate};
+use crate::batch::{self, AttemptGate};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -8,7 +8,7 @@ use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::collection::{MutationJournal, StateSession, WritableStateSession, sealed};
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
@@ -37,7 +37,7 @@ pub struct UnavailableState<P> {
     /// The session gate. Clones share it.
     gate: Arc<SessionGate>,
     /// The hold gate that a test leaf with batch tables arms.
-    hold: Arc<HoldGate>,
+    hold: Arc<AttemptGate>,
     /// The attempt epoch of this stub's view of the hold gate.
     pinned: AttemptEpoch,
     /// The live epoch, which a next call of a run moves. Clones share it.
@@ -60,7 +60,7 @@ where
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
-            hold: Arc::new(HoldGate::default()),
+            hold: Arc::new(AttemptGate::default()),
             pinned: AttemptEpoch::INITIAL,
             epoch: Arc::new(Mutex::new(AttemptEpoch::INITIAL)),
             vote: StageVote::Ready,
@@ -302,7 +302,7 @@ where
         self.gate.close(|_waited_s| {}).await
     }
 
-    async fn seal(&self, _run: RunList) -> StageVote {
+    async fn stage_attempt(&self, _run: LaterIds) -> StageVote {
         if !self.stage.is_zero() {
             sleep(self.stage).await;
         }
@@ -310,14 +310,14 @@ where
         self.vote
     }
 
-    fn holds(&self) -> batch::Holds<'_> {
-        self.hold.holds(self.pinned)
+    fn attempt_view(&self) -> batch::AttemptView<'_> {
+        self.hold.attempt_view(self.pinned)
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let permit = MutatePermit::witness(self.gate.read().await);
-        drop(self.holds().flush(&permit).await?);
+        drop(self.attempt_view().flush(&permit).await?);
         Ok(Checkpoint {
             _permit: permit,
             completed: None,
@@ -354,7 +354,7 @@ where
             *epoch = epoch.next();
             *epoch
         };
-        self.hold.holds(next).next_call(&permit);
+        self.hold.attempt_view(next).next_call(&permit);
     }
 
     fn repin(&self, _proof: RepinProof) -> Self {

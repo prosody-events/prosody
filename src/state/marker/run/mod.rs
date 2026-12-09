@@ -16,9 +16,9 @@ const ID: usize = size_of::<Uuid>();
 /// through [`TryFrom<Bytes>`], and the write binds it through its
 /// `SerializeValue` impl.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RunList(Bytes);
+pub struct LaterIds(Bytes);
 
-impl RunList {
+impl LaterIds {
     /// The list of a single event.
     #[cfg(test)]
     pub(crate) const EMPTY: Self = Self(Bytes::new());
@@ -54,13 +54,13 @@ impl RunList {
         Self(self.0.slice(..(ID * count).min(self.0.len())))
     }
 
-    /// The bytes that the `run_dedup` column stores.
+    /// The bytes that the `run_dedup_ids` column stores.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 }
 
-impl TryFrom<Bytes> for RunList {
+impl TryFrom<Bytes> for LaterIds {
     type Error = RunListError;
 
     fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {

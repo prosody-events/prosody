@@ -1,13 +1,13 @@
 //! The sets of batch definitions that one subscription registers.
 
 use super::error::BatchConfigurationError;
-use super::lane::Lanes;
-use super::table::{Subscription, Table};
+use super::merge::Mergers;
+use super::table::{BatchRegistration, Table};
 use super::{
-    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Lingers, Merge, Now, Opens,
+    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Made, Merge, Opened, Shared,
     Tables,
 };
-use crate::consumer::startup::LaneLimit;
+use crate::consumer::startup::FlushBudget;
 use std::any::type_name;
 use std::future::ready;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use tracing::info;
 /// definitions that it used in eight bits.
 pub(super) const MAX_DEFINITIONS: usize = 8;
 
-/// The most member places of a subscription's lanes. The bound keeps the
+/// The most member places of a subscription's mergers. The bound keeps the
 /// span links of a group in the default OpenTelemetry link limit.
 pub(crate) const MAX_PLACES: usize = 128;
 
@@ -33,22 +33,22 @@ impl<S: Register> DefinitionSet for S {}
 
 /// The layout of one subscription's batches, from the consumer settings.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Layout {
+pub(crate) struct BatchSettings {
     /// The rows: one for each attempt that can hold a dispatch permit.
     pub(crate) rows: usize,
-    /// The lane limit of the consumer.
-    pub(crate) lane_limit: LaneLimit,
-    /// The member places of the subscription's lanes.
+    /// The flush budget of the consumer.
+    pub(crate) flush_budget: FlushBudget,
+    /// The member places of the subscription's mergers.
     pub(crate) places: usize,
-    /// Whether each lane runs the group failure path on each flight.
+    /// Whether each merger runs the group failure path on each group.
     pub(crate) mock: bool,
 }
 
 /// The registration of one subscription's definitions.
 pub struct Setup {
-    subscription: Arc<Subscription>,
-    layout: Layout,
-    lanes: Lanes,
+    subscription: Arc<BatchRegistration>,
+    settings: BatchSettings,
+    mergers: Mergers,
 }
 
 /// The crate-only half of [`DefinitionSet`].
@@ -106,7 +106,7 @@ pub(crate) mod sealed {
         /// The handle of `table`.
         fn handle(table: &Arc<Table<Self, Self::Batch>>) -> Self::Handle;
 
-        /// Makes an object for a lane's group.
+        /// Makes an object for a merger's group.
         fn make(
             &self,
         ) -> impl Future<Output = Result<Self::Batch, <Self::Batch as Batch>::Error>> + Send;
@@ -116,13 +116,13 @@ pub(crate) mod sealed {
 pub(crate) use sealed::{Kind, Register, Single};
 
 #[cfg(test)]
-impl Layout {
+impl BatchSettings {
     /// A layout of `rows` rows with no member places. A definition with a
     /// linger fails to register on it.
-    pub(crate) const fn alone(rows: usize) -> Self {
+    pub(crate) const fn without_places(rows: usize) -> Self {
         Self {
             rows,
-            lane_limit: LaneLimit::DEFAULT,
+            flush_budget: FlushBudget::DEFAULT,
             places: 0,
             mock: false,
         }
@@ -130,27 +130,27 @@ impl Layout {
 }
 
 impl Setup {
-    /// The member places of the subscription's lanes.
+    /// The member places of the subscription's mergers.
     pub(super) fn places(&self) -> usize {
         self.subscription.places()
     }
 
-    /// Checks that a definition with `linger` can form a lane: the linger is
-    /// at most the lane limit, and the subscription has at least two member
+    /// Checks that a definition with `linger` can form a merger: the linger is
+    /// at most the flush budget, and the subscription has at least two member
     /// places.
-    fn check_lane<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
-        let limit = self.layout.lane_limit.get();
+    fn check_merger<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
+        let limit = self.settings.flush_budget.get();
         if linger > limit {
-            return Err(BatchConfigurationError::Linger { linger, limit });
+            return Err(BatchConfigurationError::LingerTooLong { linger, limit });
         }
         let places = self.places();
         if places < 2 {
-            return Err(BatchConfigurationError::Places { places });
+            return Err(BatchConfigurationError::TooFewPlaces { places });
         }
         info!(
             batch = type_name::<B>(),
             ?linger,
-            lane_limit = ?limit,
+            flush_budget = ?limit,
             places = i64::try_from(places).unwrap_or(i64::MAX),
             "A batch whose objects can share flushes registered."
         );
@@ -158,7 +158,7 @@ impl Setup {
     }
 }
 
-impl<F: Factory> Kind for Now<F> {
+impl<F: Factory> Kind for Made<F> {
     type Batch = F::Batch;
     type Handle = Handle<F>;
 
@@ -171,7 +171,7 @@ impl<F: Factory> Kind for Now<F> {
     }
 }
 
-impl<F: AsyncFactory> Kind for Opens<F> {
+impl<F: AsyncFactory> Kind for Opened<F> {
     type Batch = F::Batch;
     type Handle = AsyncHandle<F>;
 
@@ -199,7 +199,7 @@ impl<K: Kind> Single for Definition<K> {
     }
 }
 
-impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
+impl<K: Kind<Batch: Merge>> Single for Definition<Shared<K>> {
     type Handle = K::Handle;
     type Table = Arc<Table<K, K::Batch>>;
 
@@ -209,17 +209,17 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Lingers<K>> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self {
-            kind: Lingers { kind, linger },
+            kind: Shared { kind, linger },
             limit,
         } = self;
-        setup.check_lane::<K::Batch>(linger)?;
+        setup.check_merger::<K::Batch>(linger)?;
         let Setup {
             subscription,
-            layout,
-            lanes,
+            settings,
+            mergers,
         } = setup;
-        let table = lanes.open(linger, layout.mock, subscription, |lane| {
-            Arc::new(Table::new(kind, subscription, bit, limit, Some(lane)))
+        let table = mergers.open(linger, settings.mock, subscription, |merger| {
+            Arc::new(Table::new(kind, subscription, bit, limit, Some(merger)))
         });
         Ok((K::handle(&table), table))
     }
@@ -291,23 +291,23 @@ tuples! {
     (A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7)
 }
 
-/// Builds the tables, handles, and lanes of `definitions` for one
-/// subscription with `layout`. Each lane task starts on the current runtime.
+/// Builds the tables, handles, and mergers of `definitions` for one
+/// subscription with `layout`. Each merge task starts on the current runtime.
 ///
 /// # Errors
 ///
-/// [`BatchConfigurationError::Linger`] for a linger above the lane limit, and
-/// [`BatchConfigurationError::Places`] for a linger in a subscription with
+/// [`BatchConfigurationError::LingerTooLong`] for a linger above the flush budget, and
+/// [`BatchConfigurationError::TooFewPlaces`] for a linger in a subscription with
 /// fewer than two member places.
 pub(crate) fn register<S: DefinitionSet>(
     definitions: S,
-    layout: Layout,
-) -> Result<(S::Handles, S::Tables, Lanes), BatchConfigurationError> {
+    settings: BatchSettings,
+) -> Result<(S::Handles, S::Tables, Mergers), BatchConfigurationError> {
     let mut setup = Setup {
-        subscription: Subscription::new(layout.rows, layout.places),
-        layout,
-        lanes: Lanes::new(layout.lane_limit),
+        subscription: BatchRegistration::new(settings.rows, settings.places),
+        settings,
+        mergers: Mergers::new(settings.flush_budget),
     };
     let (handles, tables) = definitions.register(&mut setup)?;
-    Ok((handles, tables, setup.lanes))
+    Ok((handles, tables, setup.mergers))
 }

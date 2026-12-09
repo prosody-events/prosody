@@ -201,7 +201,7 @@ where
 {
     type Error = MockTimerError;
     type Payload = P;
-    type SendError = HoldError;
+    type SendError = BatchAccessError;
     type State = S;
 
     fn state<DESC>(&self, registered: Registered<DESC>) -> Result<DESC::Handle<S>, StateAccessError>

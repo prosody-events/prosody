@@ -1,8 +1,8 @@
 //! The producer outbox against the in-process mock cluster.
 
 use crate::batch::Outbox;
-use crate::batch::effects::Sends;
-use crate::batch::signal::Clock;
+use crate::batch::held::Sends;
+use crate::batch::signal::Canceller;
 use crate::codec::JsonCodec;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
@@ -41,7 +41,7 @@ async fn a_flushed_send_joins_the_duplicate_cache() -> Result<()> {
 
     let mut sends = Sends::default();
     sends.push(record);
-    let clock = Clock::default();
+    let clock = Canceller::default();
     sends.flush(&outbox, clock.signal()).await?;
     ensure!(
         outbox.sent(id),

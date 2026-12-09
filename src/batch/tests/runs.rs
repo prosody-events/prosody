@@ -12,18 +12,18 @@
 //! A dropped run aborts a client object only when an access came after the
 //! last checkpoint that flushed it.
 
-use super::foreign::Erased;
+use super::erased::Erased;
 use super::probe::{Script as Def, weight};
 use super::subject::{Subject, Typed};
 use super::{Call, Fault, Log, OBJECTS, PLAIN, ProbeError, commit, context, drain, paused};
 use crate::batch::tables::Tables;
-use crate::batch::{HoldError, abort, call, clear, end};
+use crate::batch::{BatchAccessError, abort_run, clear_run, end_run, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
 use crate::consumer::middleware::run::RunIds;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
-use crate::state::marker::RunList;
+use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::StageVote;
 use crate::state::session::sealed::StateLifecycle;
@@ -93,7 +93,7 @@ fn prop_run_ends_each_object_once() {
 /// with `abort` that an access touched after its last checkpoint, and no
 /// other object.
 #[test]
-fn prop_foreign_run_ends_each_object_once() {
+fn prop_erased_run_ends_each_object_once() {
     QuickCheck::new()
         .quickcheck((|script| paused(run::<Erased>(script))) as fn(Script) -> TestResult);
 }
@@ -111,8 +111,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
     let mut context = context(StageVote::Ready);
     context
         .state(Registered::new(LifecycleAccess))?
-        .holds()
-        .run_gate()
+        .attempt_view()
+        .run_view()
         .open_run(&RunIds::for_test());
 
     let mut leaked = None;
@@ -123,13 +123,13 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         if let Some(earlier) = leaked.take() {
             let access = S::refusal(&earlier, &handles, 0);
             ensure!(
-                access == Some(HoldError::Terminated),
+                access == Some(BatchAccessError::Terminated),
                 "a handle of call {} gave {access:?} in call {index}",
                 index - 1
             );
         }
         let (handles, kept) = (&handles, &mut leaked);
-        let called = call(&tables, &(), context.clone(), |holding| async move {
+        let called = run_call(&tables, &(), context.clone(), |holding| async move {
             *kept = Some(holding.clone());
             for id in (0..OBJECTS).filter(|&id| used[id]) {
                 S::hold(&holding, handles, id, index, Fault::default()).await?;
@@ -146,15 +146,15 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         if let Some(kept) = &leaked {
             let access = S::refusal(kept, handles, 0);
             ensure!(
-                access == Some(HoldError::Terminated),
+                access == Some(BatchAccessError::Terminated),
                 "a handle of call {index} gave {access:?} after it returned"
             );
         }
 
         let full = context
             .state(Registered::new(LifecycleAccess))?
-            .holds()
-            .run_gate()
+            .attempt_view()
+            .run_view()
             .at_limit();
         let model = reached(script, index + 1);
         ensure!(
@@ -165,13 +165,13 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
 
     match script.close {
         Close::End => {
-            let flushed = end::<_, _, _, (), ProbeError>(
+            let flushed = end_run::<_, _, _, (), ProbeError>(
                 &tables,
                 &(),
                 Duration::ZERO,
                 false,
                 context,
-                RunList::default(),
+                LaterIds::default(),
                 (),
             )
             .await;
@@ -180,8 +180,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
             };
             S::Tables::post_flush(flushed.into_parts().1).await;
         }
-        Close::Abort => abort(&tables, &context).await,
-        Close::Drop => clear(&tables, &context),
+        Close::Abort => abort_run(&tables, &context).await,
+        Close::Drop => clear_run(&tables, &context),
     }
     drain(&log).await;
 
