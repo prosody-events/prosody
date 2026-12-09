@@ -8,8 +8,9 @@
 //! The attempt stage ends each successful attempt. It takes the gate, closes
 //! the state, and stages each `ReadCommitted` collection under a stage id of
 //! that attempt. `ReadUncommitted` collections write resolved values during
-//! the attempt stage. The session holds the stage result until settle takes it. Settle promotes a
-//! successful stage, then records dedup evidence and commits the source.
+//! the attempt stage. The session holds the stage result until settle takes
+//! it. Settle promotes a successful stage, then records dedup evidence and
+//! commits the source.
 //! Settle restores every other stage first.
 //!
 //! `EventSession` bundles the writable session with sealed lifecycle and marker

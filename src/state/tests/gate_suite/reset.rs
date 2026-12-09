@@ -71,8 +71,9 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 // A handle, stream, or session clone keeps the scope it got when it was made.
 // Every cell op fails `Terminated` once a reset started a later attempt.
 // These tests drive `reset` and `in_middleware` directly through
-// `DispatchProof::for_test()` at the typed layer, so each rule is isolated. The property
-// `prop_handles_work_only_in_their_scope` covers a plain op of a stale handle.
+// `DispatchProof::for_test()` at the typed layer, so each rule is isolated.
+// The property `prop_handles_work_only_in_their_scope` covers a plain op of
+// a stale handle.
 
 /// Whether a fenced cell op returned the `Terminated` access error.
 pub(super) fn is_terminated(err: &CellStateError<JsonCodecError>) -> bool {

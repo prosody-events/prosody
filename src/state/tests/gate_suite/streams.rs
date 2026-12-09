@@ -12,15 +12,15 @@ pub(super) fn map_item_terminated(item: &MapStateError<JsonCodecError>) -> bool 
 }
 
 /// Scan-shell fence, RANGE source: the map degrade arm streams through the
-/// gate-free range source, and an emission after an observed reset
-/// errors `Terminated` — the managed stream's per-emission fence catches it,
-/// not the source (which keeps producing). The first item crosses before the reset;
-/// the range source holds no admission, so the `reset` between pulls runs
+/// gate-free range source, and an emission after an observed reset errors
+/// `Terminated`. The managed stream's per-emission fence catches it, not the
+/// source, which keeps producing. The first item crosses before the reset.
+/// The range source holds no admission, so the `reset` between pulls runs
 /// immediately. Red proven by dropping the `fenced(...)` wrapper in
 /// `Plan::projected` (return the raw source): the pull after the reset then
 /// yields a second `Ok` item.
 #[test]
-pub(super) fn range_scan_stream_fences_after_bump() -> Result<()> {
+pub(super) fn range_scan_stream_fences_after_reset() -> Result<()> {
     runtime()?.block_on(async {
         let fx = GateFixture::new("fence_range_scan")?;
         let cref = CollectionRef::new(fx.id("ks")?, None);
@@ -63,11 +63,11 @@ pub(super) fn range_scan_stream_fences_after_bump() -> Result<()> {
 /// collects it into a bounded buffer, and releases the permit before the first
 /// yield; a buffered entry never crosses the fence after an observed reset. Both
 /// keys land in one chunk (`CELL_BATCH >= 2`), so the first entry's fence
-/// check passes before the reset and the second's runs after the reset. Red proven by
-/// dropping the `fenced(...)` wrapper in `Plan::projected`: the
+/// check passes before the reset and the second's runs after the reset. Red
+/// proven by dropping the `fenced(...)` wrapper in `Plan::projected`: the
 /// buffered second entry then crosses as an `Ok`.
 #[test]
-pub(super) fn coordinate_stream_fences_buffered_entries_after_bump() -> Result<()> {
+pub(super) fn coordinate_stream_fences_buffered_entries_after_reset() -> Result<()> {
     runtime()?.block_on(async {
         let fx = GateFixture::new("fence_coord_scan")?;
         let cref = CollectionRef::new(fx.id("m")?, None);
@@ -121,9 +121,9 @@ pub(super) fn coordinate_stream_fences_buffered_entries_after_bump() -> Result<(
 /// checks the close, so an op of an ended attempt fails the same way whether
 /// or not the state closed. This test isolates the order of admission.
 /// `ensure_live` never runs when the permit fails `SessionClosed` first, so
-/// only this test can observe a swapped order. Red-proven by mapping `Access::Refused` to
-/// `SessionClosed` in `check_write_admission`: the stale `set` then returns
-/// `SessionClosed`.
+/// only this test can observe a swapped order. Red-proven by mapping
+/// `Access::Refused` to `SessionClosed` in `check_write_admission`: the stale
+/// `set` then returns `SessionClosed`.
 #[test]
 pub(super) fn stale_mutator_on_closed_session_is_terminated_not_closed() -> Result<()> {
     runtime()?.block_on(async {
@@ -133,7 +133,7 @@ pub(super) fn stale_mutator_on_closed_session_is_terminated_not_closed() -> Resu
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Open a later attempt, then close the gate as the settle boundary would.
+        // Open a later attempt, then close the state as the settle boundary would.
         session.reset(DispatchProof::for_test()).await;
         drop(session.close_state().await);
 

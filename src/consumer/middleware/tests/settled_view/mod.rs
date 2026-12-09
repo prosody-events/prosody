@@ -429,10 +429,10 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     Ok(())
 }
 
-/// Teardown fence plus graceful hook-window read. A middleware handle
-/// captured before settle reads committed data in the hook window, because a
-/// closed state still allows its reads. It then errors `Terminated` once the
-/// session is torn down (`terminate`, the sync half the scope's `Drop` runs).
-/// Falsify by dropping the `is_terminated()` term
-/// in `ensure_live`: the post-teardown read returns `Ok` instead.
+/// A hook read works before teardown, and the same read fails after it. A
+/// middleware handle captured before settle reads committed data in the hook
+/// window, because a closed state still allows its reads. It then errors
+/// `Terminated` once the session is torn down (`terminate`, the sync half the
+/// scope's `Drop` runs). Falsify by dropping the `is_terminated()` term in
+/// `ensure_live`: the post-teardown read returns `Ok` instead.
 mod teardown;

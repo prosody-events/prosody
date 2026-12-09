@@ -127,9 +127,9 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     //
     // Vending runs the access-time `verify_state_registration` check (an
     // unregistered or identity-mismatched name is a Permanent error), then
-    // returns the bind-once handle. The scope fence is inherited from
-    // the typed cell interface the handle wraps — the erased seam adds no
-    // fencing of its own. Errors carry a two-way `{Permanent, Transient}`
+    // returns the bind-once handle. The scope check comes from the typed
+    // cell interface that the handle wraps. The erased layer adds no check
+    // of its own. Errors carry a two-way `{Permanent, Transient}`
     // category and never `Terminal` (see [`ErasedStateError`]).
 
     /// Vends the erased handle for the named single-value collection.

@@ -7,7 +7,7 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::{AttemptView, CallScope};
+use crate::batch::{AttemptView, CallScope, HandleScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
@@ -170,7 +170,7 @@ where
 
     fn in_call(self, call: CallScope) -> Self {
         Self {
-            scope: call.into(),
+            scope: HandleScope::Call(call),
             ..self
         }
     }

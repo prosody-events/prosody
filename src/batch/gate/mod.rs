@@ -207,7 +207,7 @@ impl AttemptGate {
     }
 
     /// Starts the next attempt. Each handle of an earlier attempt then fails.
-    /// The permit shows that the reset is one hold of the session gate.
+    /// The permit shows that the caller holds the session gate for the whole reset.
     pub(crate) fn reset(&self, _permit: &OpPermit<'_>) {
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {

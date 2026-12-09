@@ -193,9 +193,10 @@ impl<T> RetryHandler<T> {
         AFut: Future<Output = ()>,
     {
         // `run` owns the current dispatch view and drives it across attempt
-        // boundaries. The returned view is the FINAL attempt's context (a fresh
-        // redispatched Arc for any retried event), which the outer settles on —
-        // never the original the framework may invalidate.
+        // boundaries. It returns the context of the final attempt. For a
+        // retried event, that context is a new redispatched `Arc`. The outer
+        // layer settles on it, not on the original context, which the
+        // framework may invalidate.
         let mut current = context;
         let mut attempt: u32 = 0;
         loop {

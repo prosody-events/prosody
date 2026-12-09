@@ -6,7 +6,8 @@
 //! attempt stage drains the overlay and stores one frozen stage.
 //!
 //! Focused tests cover collection isolation, stage retry, and the durable
-//! marker. The `scopes` property covers the lifetime of each handle. Middleware tests exercise the settlement boundary.
+//! marker. The `scopes` property covers the lifetime of each handle.
+//! Middleware tests exercise the settlement boundary.
 
 use super::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::codec::JsonCodec;

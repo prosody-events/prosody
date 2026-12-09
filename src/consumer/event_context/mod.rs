@@ -358,9 +358,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// itself.
     ///
     /// The leaf copies into a new inner cell, so a leaked clone of the prior
-    /// context keeps its stale scope and stays fenced. An invalidated
-    /// context stays invalidated. Wrapper contexts forward to their inner
-    /// context, so the fence reaches the whole stack.
+    /// context keeps its stale scope, so its scope check fails. An
+    /// invalidated context stays invalidated. Wrapper contexts forward to
+    /// their inner context, so the scope check reaches the whole stack.
     #[must_use]
     fn redispatch(&self, proof: DispatchProof) -> Self;
 

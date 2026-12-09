@@ -357,7 +357,7 @@ where
 
     fn in_call(self, call: CallScope) -> Self {
         Self {
-            scope: call.into(),
+            scope: HandleScope::Call(call),
             ..self
         }
     }

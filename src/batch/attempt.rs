@@ -193,7 +193,7 @@ where
     O: Outbox<C::Payload>,
     F: Future,
 {
-    let gate = live.gate();
+    let gate = live.gate;
     loop {
         let ((mut held, guard_alive), unflushed, ticket) = select! {
             biased;

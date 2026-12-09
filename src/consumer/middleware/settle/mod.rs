@@ -341,8 +341,9 @@ where
 /// result for each call.
 ///
 /// The session-gate permit of the close protects the discard of the dirty
-/// overlay. Admission resolves durable residue before the next dispatch. Hook reads see the committed
-/// values, including the values of any successful checkpoint.
+/// overlay. Admission resolves durable residue before the next dispatch.
+/// Hook reads see the committed values, including the values of any
+/// successful checkpoint.
 pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
 where
     T: FallibleHandler,

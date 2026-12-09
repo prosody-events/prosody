@@ -80,7 +80,7 @@ pub(super) struct Tickets {
 /// The guard of one handler call. Its drop ends the call on every exit: a
 /// return, an error, a dropped future, or a panic.
 pub(crate) struct LiveCall<'a> {
-    pub(super) gate: &'a AttemptGate,
+    pub(in crate::batch) gate: &'a AttemptGate,
     pub(super) call: Epoch,
 }
 
@@ -89,12 +89,6 @@ impl Epoch {
     /// 2^64 steps.
     pub(super) fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
-    }
-}
-
-impl From<CallScope> for HandleScope {
-    fn from(call: CallScope) -> Self {
-        Self::Call(call)
     }
 }
 
@@ -124,15 +118,10 @@ impl State {
     }
 }
 
-impl<'a> LiveCall<'a> {
+impl LiveCall<'_> {
     /// The scope of the handles of this call.
     pub(crate) fn scope(&self) -> CallScope {
         CallScope(self.call)
-    }
-
-    /// The gate of this call.
-    pub(in crate::batch) fn gate(&self) -> &'a AttemptGate {
-        self.gate
     }
 }
 
