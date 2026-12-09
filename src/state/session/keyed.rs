@@ -274,12 +274,9 @@ where
         _permit: &OpPermit<'_>,
     ) -> Result<(), StateAccessError> {
         match self.access() {
-            Access::Refused => Err(StateAccessError::Terminated),
+            Access::Write if !self.inner.termination.is_terminated() => Ok(()),
             Access::Read => Err(StateAccessError::SessionClosed),
-            Access::Write if self.inner.termination.is_terminated() => {
-                Err(StateAccessError::Terminated)
-            }
-            Access::Write => Ok(()),
+            Access::Write | Access::Refused => Err(StateAccessError::Terminated),
         }
     }
 

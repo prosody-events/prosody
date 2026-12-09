@@ -273,9 +273,8 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
 /// The leaf of a single attempt ends the call before it stages, so a
 /// property over attempt points cannot reach this case. The other such case
 /// is `a_return_during_a_serve_ends_the_call_at_once` in the batch gate
-/// tests. Red-proven by an empty `Drop` of `LiveCall` together with no call
-/// end in `take_attempt`. Either one alone ends the call before the stage.
-/// With both, the `set` joins the attempt, and the stage is `Staged`.
+/// tests. Red-proven by an empty `Drop` of `LiveCall`: the `set` then joins
+/// the attempt, and the stage is `Staged`.
 #[test]
 pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()> {
     runtime()?.block_on(async {

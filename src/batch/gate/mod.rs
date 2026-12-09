@@ -239,16 +239,13 @@ impl AttemptGate {
     }
 
     /// Takes the open attempt out of the gate, and records the start of its
-    /// phases. Ends a live call first. Returns the row, the work that no serve
-    /// moved out, and the [`Sharing`] of the phases. A gate without an open
-    /// attempt stays as it is. Only the leaf handler calls it. A commit that
-    /// still waits gets `Terminated`.
+    /// phases. Returns the row, the work that no serve moved out, and the
+    /// [`Sharing`] of the phases. A gate without an open attempt stays as it
+    /// is. Only the leaf handler calls it, after its [`LiveCall`] drops. A
+    /// commit that still waits gets `Terminated`.
     pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
         let closed = {
             let mut state = self.state.lock();
-            if let Lifecycle::InCall(_) = state.lifecycle {
-                state.lifecycle = Lifecycle::Idle;
-            }
             let unflushed = take(&mut state.held).take_unflushed();
             match take(&mut state.status) {
                 AttemptStatus::Open(open) => {

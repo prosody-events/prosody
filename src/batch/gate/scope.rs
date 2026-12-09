@@ -19,7 +19,7 @@ use super::{AttemptGate, State};
 /// finish after the return.
 ///
 /// `InCall` occurs only while the batch status is `Open`. A call start sets
-/// both, and [`AttemptGate::take_attempt`] ends a live call first.
+/// both, and the leaf drops each [`LiveCall`] before it takes the attempt.
 #[derive(Default)]
 pub(super) enum Lifecycle {
     /// A handler call runs. It holds the tickets of its commits.
