@@ -12,7 +12,7 @@ async fn test_partition_truncated_mid_flight() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         // NOW request the deleted offset 40
         let offset_40 = offsets[40];
@@ -53,7 +53,7 @@ async fn test_seek_failure_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 30)]).await?;
 
-        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         // Load valid offset after LSO
         let result = timeout(
@@ -84,7 +84,7 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
             discard_threshold: 5, // Small threshold for testing
             ..loader_config()
         };
-        let loader = KafkaLoader::<JsonCodec>::new(config, &HeartbeatRegistry::test())?;
+        let loader = test_loader(config, &HeartbeatRegistry::test())?;
 
         // Load offset 50 (position will be at 51)
         let msg1 = timeout(
@@ -137,7 +137,7 @@ async fn test_multi_partition_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         // Try to load deleted offset (should trigger seek failure and recovery)
         let result = timeout(
@@ -193,7 +193,7 @@ async fn test_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         // Try to load the malformed message
         let result = timeout(
@@ -228,7 +228,7 @@ async fn null_payload_loads_as_excise() -> color_eyre::Result<()> {
             Telemetry::new().sender(),
         )?;
         producer.excise([], topic, "test-key").await?;
-        let loader = KafkaLoader::<JsonCodec>::new(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         let message = timeout(Duration::from_mins(1), loader.load_message(topic, 0, 0)).await??;
 
@@ -268,10 +268,7 @@ async fn test_concurrent_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
-            loader_config(),
-            &HeartbeatRegistry::test(),
-        )?);
+        let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
 
         // Launch 3 concurrent requests for same bad offset
         let mut handles = Vec::new();
@@ -326,10 +323,7 @@ async fn test_cache_permit_exhaustion() -> color_eyre::Result<()> {
             cache_size: 2,   // But only 2 cache permits
             ..loader_config()
         };
-        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
-            config,
-            &HeartbeatRegistry::test(),
-        )?);
+        let loader = Arc::new(test_loader(config, &HeartbeatRegistry::test())?);
 
         // Launch 10 concurrent loads for DIFFERENT offsets
         // This will cause 8+ cache evictions since cache_size=2
@@ -392,10 +386,7 @@ async fn test_cross_partition_lso_contamination() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(1_i32, offsets_p1[19])]).await?;
 
-        let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
-            loader_config(),
-            &HeartbeatRegistry::test(),
-        )?);
+        let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
 
         // Fire requests concurrently across both partitions.
         // Partition 1 requests include deleted offsets (indices 0–18) and the

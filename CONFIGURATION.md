@@ -112,13 +112,17 @@ Retry backoff applies in pipeline and low-latency modes. `PROSODY_MAX_RETRIES` c
 ## Kafka Message Loader (All Modes)
 
 The Kafka message loader is consumer-wide: it serves both deferred-message
-reloads and keyed-state message resolution.
+reloads and keyed-state message resolution. It reads a message from an
+in-memory cache first, then from a Cassandra cache that all consumers of the
+group share, and then from Kafka. A deferral or a message-cell write puts the
+message in both caches.
 
-| Environment Variable              | Description                                            | Default |
-|-----------------------------------|--------------------------------------------------------|---------|
-| `PROSODY_LOADER_CACHE_SIZE`       | Decoded Kafka messages cached by the loader            | 1024    |
-| `PROSODY_LOADER_SEEK_TIMEOUT`     | Timeout for Kafka seek operations when loading         | 30s     |
-| `PROSODY_LOADER_DISCARD_THRESHOLD`| Sequential reads before seeking (rarely needs changing)| 100     |
+| Environment Variable               | Description                                                         | Default |
+|------------------------------------|---------------------------------------------------------------------|---------|
+| `PROSODY_LOADER_CACHE_SIZE`        | Decoded Kafka messages in the in-memory cache                       | 1024    |
+| `PROSODY_LOADER_CASSANDRA_TTL`     | How long the Cassandra cache keeps a message. At least 1 minute.    | 7d      |
+| `PROSODY_LOADER_SEEK_TIMEOUT`      | Timeout for Kafka seek operations when loading                      | 30s     |
+| `PROSODY_LOADER_DISCARD_THRESHOLD` | Sequential reads before seeking (rarely needs changing)             | 100     |
 
 ## Keyed State
 
@@ -146,7 +150,7 @@ stale routing information, so readers may continue to discover the collection.
 |----------------------------------|-----------------------------------------------------|---------|
 | `PROSODY_IDEMPOTENCE_CACHE_SIZE` | Global shared cache capacity (must be at least 1)   | 8192    |
 | `PROSODY_IDEMPOTENCE_VERSION`    | Version string for cache-busting dedup hashes       | 1       |
-| `PROSODY_IDEMPOTENCE_TTL`        | TTL for dedup records in Cassandra                  | 7d      |
+| `PROSODY_IDEMPOTENCE_TTL`        | TTL for dedup records in Cassandra. At least 1 minute. | 7d |
 
 ## Cassandra
 
@@ -160,7 +164,7 @@ Persistent storage for timers, deferral, deduplication, and keyed state. It is n
 | `PROSODY_CASSANDRA_PASSWORD`   | Password                           | -       |
 | `PROSODY_CASSANDRA_DATACENTER` | Prefer this datacenter for queries | -       |
 | `PROSODY_CASSANDRA_RACK`       | Prefer this rack for queries (see [Rack affinity](#rack-affinity)) | - |
-| `PROSODY_CASSANDRA_RETENTION`  | Delete data older than this        | 1y      |
+| `PROSODY_CASSANDRA_RETENTION`  | Delete data older than this. At least 1 minute. | 1y |
 
 ## Rack affinity
 

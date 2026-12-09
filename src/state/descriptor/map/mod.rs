@@ -227,7 +227,7 @@ where
         fields(collection = self.cells.name().as_str(), map.key = %key),
         err(level = "warn")
     )]
-    #[write(op)]
+    #[write(op, retain(value: V))]
     pub async fn set(
         &self,
         key: &KC::Borrowed,

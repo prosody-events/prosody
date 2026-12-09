@@ -58,7 +58,7 @@ const INTERLEAVED_PARTITION_COUNT: u16 = 16;
 
 /// Topics shared by all generated interleaving cases in this process.
 static INTERLEAVED_TOPICS: OnceLock<Vec<String>> = OnceLock::new();
-static INTERLEAVED_LOADER: OnceLock<Arc<KafkaLoader<JsonCodec>>> = OnceLock::new();
+static INTERLEAVED_LOADER: OnceLock<Arc<TestLoader>> = OnceLock::new();
 static INTERLEAVED_PRODUCER: OnceLock<FutureProducer> = OnceLock::new();
 
 /// Replay `ops`, tracking unmatched Requests. Returns the pending map.
@@ -452,10 +452,7 @@ fn prop_interleaved_requests() -> color_eyre::Result<()> {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving topics were already ready");
     }
-    let loader = Arc::new(KafkaLoader::<JsonCodec>::new(
-        loader_config(),
-        &HeartbeatRegistry::test(),
-    )?);
+    let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
     if INTERLEAVED_LOADER.set(loader).is_err() {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving loader was already ready");

@@ -111,6 +111,10 @@ pub fn collection_layout(input: TokenStream) -> TokenStream {
 /// name `ResolvedOf` in the written return type; when that type is aliased or
 /// constructed elsewhere, name it explicitly with `#[read(op, resolve(T))]`.
 ///
+/// `#[write(op, retain(value: T))]` hands the argument `value` to the
+/// resolver of cell type `T`, concurrently with the write scope. A message
+/// cell uses this step to cache its message.
+///
 /// A marked body may not name `self`: recursive acquisition of the admission
 /// the body already holds is made unexpressible rather than checked at
 /// runtime. Stateful helpers take `&mut impl CollectionRead` or

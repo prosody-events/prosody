@@ -23,7 +23,6 @@ mod pipeline;
 
 use crate::Codec;
 use crate::batch::Flushed;
-use crate::consumer::decode::{IgnoreRequests, ResultRequestReader};
 use crate::consumer::middleware::providers::FallibleCloneProvider;
 use crate::consumer::middleware::respond::{RespondHandler, Responder};
 use crate::consumer::middleware::run::CallHandler;
@@ -43,17 +42,16 @@ pub(crate) struct Responding<'a, C, R> {
     codec: PhantomData<fn() -> C>,
 }
 
-/// Builds one consumer's response-specific provider and result-request reader
-/// around the leaf `L`.
+/// Builds one consumer's response-specific provider around the leaf `L`, and
+/// names the subsystem it answers result requests for.
 pub(crate) trait ResponsePolicy<L>
 where
     L: FallibleHandler + Clone,
 {
     type Provider: FallibleHandlerProvider<Handler: CallHandler<Payload = L::Payload>>;
-    type Requests: ResultRequestReader + 'static;
 
     fn request_subsystem(&self) -> Option<&SubsystemName>;
-    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests);
+    fn into_provider(self, leaf: L) -> Self::Provider;
 }
 
 impl<L> ResponsePolicy<L> for NoResponses
@@ -61,14 +59,13 @@ where
     L: CallHandler + Clone,
 {
     type Provider = FallibleCloneProvider<L>;
-    type Requests = IgnoreRequests;
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         None
     }
 
-    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests) {
-        (FallibleCloneProvider::new(leaf), IgnoreRequests)
+    fn into_provider(self, leaf: L) -> Self::Provider {
+        FallibleCloneProvider::new(leaf)
     }
 }
 
@@ -92,20 +89,13 @@ where
     P: Send,
 {
     type Provider = FallibleCloneProvider<RespondHandler<L, C, R::Response>>;
-    type Requests = SubsystemName;
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         Some(&self.subsystem)
     }
 
-    fn into_parts(self, leaf: L) -> (Self::Provider, Self::Requests) {
-        let responder = Arc::new(Responder::new(
-            self.router.response(),
-            self.subsystem.clone(),
-        ));
-        (
-            FallibleCloneProvider::new(RespondHandler::new(leaf, responder)),
-            self.subsystem,
-        )
+    fn into_provider(self, leaf: L) -> Self::Provider {
+        let responder = Arc::new(Responder::new(self.router.response(), self.subsystem));
+        FallibleCloneProvider::new(RespondHandler::new(leaf, responder))
     }
 }

@@ -26,7 +26,8 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 
 | Area | Home |
 | --- | --- |
-| Crate-wide (`integration_test_count`, `test_cassandra_config`; span capture: `captured_spans{,_filtered}`, `GlobalSpans`, `assert_span_relation`, `named`, `sampled_remote_context`) | `src/tests/test_util/mod.rs` |
+| Crate-wide (`integration_test_count`; span capture: `captured_spans{,_filtered}`, `GlobalSpans`, `assert_span_relation`, `named`, `sampled_remote_context`) | `src/tests/test_util/mod.rs` |
+| Cassandra (`TEST_KEYSPACE`, `test_cassandra_config`, `test_cassandra_store`: one store per test process) | `src/tests/test_util/cassandra.rs` |
 | Metric capture (`GlobalMetrics`, `label`, `assert_distinct_labels`) | `src/tests/test_util/metrics.rs` |
 | Consumer middleware (mock contexts, handlers, fixtures) | `src/consumer/middleware/tests/test_support/mod.rs` |
 | Monopolization windows (`WindowedCase`, its seeded handler and model) | `src/consumer/middleware/monopolization/tests/case.rs` |

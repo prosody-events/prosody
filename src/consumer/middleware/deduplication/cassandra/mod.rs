@@ -2,8 +2,8 @@
 
 use super::queries::DeduplicationQueries;
 use super::store::{DeduplicationStore, DeduplicationStoreProvider};
-use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::cassandra::{CassandraStore, Ttl};
 use crate::{Partition, Topic};
 use quick_cache::sync::Cache;
 use std::num::NonZeroUsize;
@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub struct CassandraDeduplicationStore {
     store: CassandraStore,
     queries: Arc<DeduplicationQueries>,
-    ttl: i32,
+    ttl: Ttl,
     cache: Arc<Cache<Uuid, ()>>,
 }
 
@@ -51,7 +51,7 @@ impl DeduplicationStore for CassandraDeduplicationStore {
     async fn insert(&self, id: Uuid) -> Result<(), Self::Error> {
         self.store
             .session()
-            .execute_unpaged(&self.queries.insert_with_ttl, (id, self.ttl))
+            .execute_unpaged(&self.queries.insert_with_ttl, (id, self.ttl.seconds()))
             .await?;
         self.cache.insert(id, ());
         Ok(())
@@ -68,7 +68,7 @@ impl DeduplicationStore for CassandraDeduplicationStore {
 pub struct CassandraDeduplicationStoreProvider {
     store: CassandraStore,
     queries: Arc<DeduplicationQueries>,
-    ttl: i32,
+    ttl: Ttl,
     cache: Arc<Cache<Uuid, ()>>,
 }
 
@@ -79,7 +79,7 @@ impl CassandraDeduplicationStoreProvider {
     pub fn new(
         store: CassandraStore,
         queries: Arc<DeduplicationQueries>,
-        ttl: i32,
+        ttl: Ttl,
         cache_capacity: NonZeroUsize,
     ) -> Self {
         Self {

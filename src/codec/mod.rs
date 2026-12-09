@@ -27,6 +27,10 @@ pub(crate) use serialize_buf::SerializeBufGuard;
 ///
 /// Implement this trait to plug in a custom serialization format. The codec
 /// is stateful to allow implementations to reuse internal buffers across calls.
+///
+/// A codec is lossless: decoding the encoding of a payload gives back an equal
+/// payload. The message loader's Cassandra cache relies on this law, because
+/// it stores the re-encoded payload instead of the record's Kafka bytes.
 pub trait Codec: Default + Send + Sync + 'static {
     /// Stable token naming the durable byte format this codec speaks,
     /// persisted in keyed-state identity rows. Three laws govern it:

@@ -1,8 +1,10 @@
+mod cassandra;
 pub(crate) mod kafka;
 mod metrics;
 
+pub use self::cassandra::TEST_KEYSPACE;
+pub(crate) use self::cassandra::{test_cassandra_config, test_cassandra_store};
 pub(crate) use self::metrics::{GlobalMetrics, assert_distinct_labels, label, labels};
-use crate::cassandra::CassandraConfiguration;
 use crate::otel::SpanRelation;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
@@ -20,7 +22,6 @@ use std::env;
 use std::fmt::{Debug, Write as _};
 use std::future::ready;
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tracing::field::{Field, Visit};
 use tracing::subscriber::{DefaultGuard, set_default, set_global_default, with_default};
@@ -35,14 +36,6 @@ static SPAN_INIT: Mutex<()> = Mutex::new(());
 static GLOBAL_SPANS: LazyLock<Arc<Mutex<Option<Vec<SpanData>>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
 static GLOBAL_SPAN_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
-
-/// The shared, pre-migrated keyspace every Cassandra-backed test runs against.
-///
-/// Tests never create per-test keyspaces — minting one per test leaks schema
-/// (orphaned keyspaces bloat the cluster and eventually time out migration
-/// tests). Isolation comes from fresh per-test identifiers (segment ids,
-/// group ids, topics) instead.
-pub const TEST_KEYSPACE: &str = "prosody_test";
 
 /// The trace id [`sampled_remote_context`] carries.
 const SAMPLED_REMOTE_TRACE: TraceId =
@@ -90,7 +83,7 @@ impl<A: Arbitrary + Debug> Testable for ModelProperty<A> {
 ///
 /// Floats are deliberately excluded: JSON has no NaN and float identity
 /// is not the invariant under test — structural round-tripping is.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArbJson(pub Value);
 
 impl Arbitrary for ArbJson {
@@ -106,20 +99,6 @@ pub(crate) fn integration_test_count(default: u64) -> u64 {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(default)
-}
-
-/// Configuration for the local test cluster (`localhost:9042`) over the
-/// shared, pre-migrated [`TEST_KEYSPACE`].
-pub(crate) fn test_cassandra_config() -> CassandraConfiguration {
-    CassandraConfiguration {
-        datacenter: None,
-        rack: None,
-        nodes: vec!["localhost:9042".to_owned()],
-        keyspace: TEST_KEYSPACE.to_owned(),
-        user: None,
-        password: None,
-        retention: Duration::from_mins(10),
-    }
 }
 
 /// `SpanExporter` that accumulates every exported span into a shared buffer so

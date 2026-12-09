@@ -63,18 +63,14 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             source: Arc::from("test"),
         };
 
-        let ran = handler
-            .on_run(MockEventContext::new(), run_messages(2).await?)
-            .await;
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_messages(2).await?)).await;
         ensure!(
             !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
         store.defer_first_timer(&trigger).await?;
-        let ran = handler
-            .on_run(MockEventContext::new(), run_messages(2).await?)
-            .await;
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_messages(2).await?)).await;
         ensure!(
             matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
             "a run of a key with a deferred timer did not split before its calls"

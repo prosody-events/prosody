@@ -276,7 +276,7 @@ where
     /// Returns a codec error (`Permanent`) when `value` does not encode, a
     /// `Permanent` meta error on index-space exhaustion, or an access error.
     #[instrument(name = "deque.push_back", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
-    #[write(op)]
+    #[write(op, retain(value: T))]
     pub async fn push_back(
         &self,
         value: WriteOf<'_, T>,
@@ -310,7 +310,7 @@ where
     ///
     /// See [`Self::push_back`].
     #[instrument(name = "deque.push_front", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
-    #[write(op)]
+    #[write(op, retain(value: T))]
     pub async fn push_front(
         &self,
         value: WriteOf<'_, T>,

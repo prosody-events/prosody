@@ -2,11 +2,10 @@
 //! middleware. The durability boundary never runs, so keyed-state
 //! registrations are rejected.
 
-use crate::cassandra::CassandraStore;
+use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::config::startup::MaxUncommitted;
-use crate::consumer::decode::IgnoreRequests;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
@@ -29,7 +28,6 @@ use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
 use std::sync::Arc;
-use std::time::Duration;
 use validator::Validate;
 
 impl<C: Codec> ProsodyConsumer<C>
@@ -90,7 +88,8 @@ where
             keyed_state_config,
             consumer_config,
             DEFAULT_IDEMPOTENCE_VERSION,
-            Duration::ZERO,
+            // No collection is registered, so no evidence row uses this TTL.
+            Ttl::MIN,
         )?;
 
         let managers = Arc::default();
@@ -157,7 +156,7 @@ where
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    initialize_consumer::<_, _, _, C, _, _>(
+    initialize_consumer::<_, _, _, C, _>(
         consumer,
         handler,
         PartitionProviders {
@@ -166,7 +165,7 @@ where
             strategy: Singles,
         },
         services,
-        IgnoreRequests,
+        None,
     )
     .await
 }

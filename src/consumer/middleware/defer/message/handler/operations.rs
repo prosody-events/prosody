@@ -1,6 +1,8 @@
+use tokio::join;
 use tracing::{Instrument, debug, error, info, warn};
 
 use super::{MessageDeferHandler, MessageDeferOutput};
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
@@ -105,13 +107,14 @@ where
     pub(super) async fn append_to_deferred_queue<C>(
         &self,
         context: &C,
-        message_key: &Key,
-        offset: Offset,
+        record: DecodedRecord<T::Payload>,
         retry_count: u32,
     ) -> DeferResult<MessageDeferOutput<T::Output, T::Error>, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let meta = record.meta();
+        let (message_key, offset) = (meta.key.clone(), meta.offset);
         let scheduled = context
             .scheduled(TimerType::DeferredMessage)
             .await
@@ -129,10 +132,11 @@ where
             );
         }
 
-        self.store
-            .defer_additional_message(message_key, offset)
-            .await
-            .map_err(DeferError::Store)?;
+        let (appended, ()) = join!(
+            self.store.defer_additional_message(&message_key, offset),
+            self.loader.cache_record(record),
+        );
+        appended.map_err(DeferError::Store)?;
 
         debug!(
             key = %message_key,
@@ -372,22 +376,27 @@ where
     pub(super) async fn defer_message<C>(
         &self,
         context: C,
-        message_key: &Key,
-        offset: Offset,
+        record: DecodedRecord<T::Payload>,
         inner_error: T::Error,
     ) -> DeferResult<MessageDeferOutput<T::Output, T::Error>, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(&context, 0).await?;
+        let meta = record.meta();
+        let (key, offset) = (meta.key.clone(), meta.offset);
+        join!(
+            self.schedule_retry_timer(&context, 0),
+            self.loader.cache_record(record),
+        )
+        .0?;
 
         self.store
-            .defer_first_message(message_key, offset)
+            .defer_first_message(&key, offset)
             .await
             .map_err(DeferError::Store)?;
 
         info!(
-            key = %message_key,
+            key = %key,
             offset = offset,
             topic = %self.topic,
             partition = self.partition,

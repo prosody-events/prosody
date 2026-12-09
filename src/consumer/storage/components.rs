@@ -1,6 +1,6 @@
 //! Concrete operational components for one monomorphized consumer backend.
 
-use super::{ConsumerStorageInputs, StoreCreationError, dedup_ttl_seconds};
+use super::{ConsumerStorageInputs, StoreCreationError};
 use crate::Codec;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
@@ -101,7 +101,6 @@ where
     C: Codec,
     C::Payload: crate::EventIdentity + crate::EventType + Clone + Send + Sync + 'static,
 {
-    dedup_ttl_seconds(inputs.dedup_ttl)?;
     let dedup = MemoryDeduplicationStoreProvider::new();
     let routes = keyed_state.memory_routes(publications)?;
     let state = memory_state_provider::<C>(
@@ -144,8 +143,10 @@ where
     C: Codec,
     C::Payload: crate::EventIdentity + crate::EventType + Clone + Send + Sync + 'static,
 {
-    let ttl = dedup_ttl_seconds(inputs.dedup_ttl)?;
-    debug!(ttl_secs = ttl, "deduplication store TTL");
+    debug!(
+        ttl_secs = inputs.dedup_ttl.seconds(),
+        "deduplication store TTL"
+    );
 
     let store = cells.session.clone();
     let keyspace = store.keyspace();
@@ -174,7 +175,7 @@ where
     let dedup = CassandraDeduplicationStoreProvider::new(
         store,
         Arc::new(dedup_queries),
-        ttl,
+        inputs.dedup_ttl,
         inputs.dedup_cache_capacity,
     );
     let state = cassandra_state_provider::<C>(

@@ -5,10 +5,10 @@
 //!
 //! # Implementations
 //!
-//! - **[`KafkaLoader`]**: Production loader that loads messages from Kafka
-//!   using a dedicated consumer with manual partition assignment
-//! - **[`MemoryLoader`]**: Test loader that loads messages from an in-memory
-//!   map, enabling property-based tests without Kafka infrastructure
+//! - **[`KafkaLoader`]**: Production loader. It reads a record through a
+//!   memory tier, a Cassandra tier, and then Kafka, which is the source of
+//!   truth.
+//! - **[`MemoryLoader`]**: Loads messages from an in-memory map.
 //!
 //! # Architecture
 //!
@@ -19,14 +19,21 @@
 //! Error types implement [`ClassifyError`] so each caller can apply its retry
 //! policy.
 
+use crate::consumer::decode::{DecodedRecord, RecordMeta};
 use crate::consumer::message::ConsumerRecord;
 use crate::error::ClassifyError;
-use crate::{Offset, Partition, Topic};
+use crate::otel::SpanRelation;
+use crate::{Offset, Partition, Topic, related_span};
 use std::error::Error as StdError;
 use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tracing::Span;
 
+mod cassandra;
 mod kafka;
 mod memory;
+mod tiered;
 
 pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
@@ -40,11 +47,30 @@ enum PermitMode {
     Available,
 }
 
+impl PermitMode {
+    /// Takes a permit of `semaphore`: waits for one, or fails when none is
+    /// free.
+    async fn acquire(
+        self,
+        semaphore: &Arc<Semaphore>,
+    ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        let semaphore = Arc::clone(semaphore);
+        match self {
+            // A loader's semaphore never closes.
+            Self::Wait => semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| TryAcquireError::Closed),
+            Self::Available => semaphore.try_acquire_owned(),
+        }
+    }
+}
+
 /// Loads messages by their exact offset coordinates.
 ///
 /// This trait abstracts message loading to enable different implementations:
-/// - [`KafkaLoader`] for production (loads from Kafka)
-/// - [`MemoryLoader`] for testing (loads from in-memory map)
+/// - [`KafkaLoader`] for production (loads through its cache tiers from Kafka)
+/// - [`MemoryLoader`] (loads from an in-memory map)
 ///
 /// Deferral and keyed state share this interface.
 pub trait MessageLoader: Send + Sync + Clone {
@@ -81,4 +107,30 @@ pub trait MessageLoader: Send + Sync + Clone {
         partition: Partition,
         offset: Offset,
     ) -> impl Future<Output = Result<ConsumerRecord<Self::Payload>, Self::Error>> + Send;
+
+    /// Writes a record through every cache tier, so that a later load of its
+    /// coordinates does not need the source of truth.
+    ///
+    /// The write never fails the caller. A tier that fails the write logs it,
+    /// and a later load then reads the next tier.
+    fn cache_record(&self, record: DecodedRecord<Self::Payload>)
+    -> impl Future<Output = ()> + Send;
+}
+
+/// Starts the "load" span of a loaded record and relates it to the producer's
+/// trace context. `tier` names the tier that answered the load.
+///
+/// Each load builds its own span, so a span never outlives its load.
+fn load_span(meta: RecordMeta<'_>, tier: &'static str, relation: SpanRelation) -> Span {
+    related_span!(
+        relation,
+        meta.parent_context.clone(),
+        "load",
+        messaging.system = "kafka",
+        partition = meta.partition,
+        offset = meta.offset,
+        topic = %meta.topic,
+        key = %meta.key,
+        tier = tier,
+    )
 }

@@ -3,7 +3,6 @@
 
 use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::config::startup::{self, MaxUncommitted};
-use crate::consumer::decode::ResultRequestReader;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
@@ -20,6 +19,7 @@ use crate::loader::MessageLoader;
 use crate::state::fjall::OwnedPartitions;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
+use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
 use crate::timers::store::TriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
@@ -65,18 +65,18 @@ pub(in crate::consumer) struct StartupServices<'a> {
 /// partition machinery to a Kafka consumer and starting its background poll
 /// loop. The provider creates per-partition stores with independent caches.
 ///
-/// `requests` selects result-request reading by type.
+/// `responder` is the subsystem the consumer answers result requests for.
 ///
 /// Fails if the configuration is invalid, the probe server can't be started
 /// (if enabled), the consumer context can't be created, the hostname can't be
 /// retrieved for the client ID, the Kafka consumer can't be created with the
 /// provided configuration, or topic subscription fails.
-pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, R, D>(
+pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
     providers: PartitionProviders<P, SP, D>,
     services: StartupServices<'_>,
-    requests: R,
+    responder: Option<SubsystemName>,
 ) -> Result<ProsodyConsumer<C>, ConsumerError>
 where
     T: HandlerProvider,
@@ -88,7 +88,6 @@ where
         EventSession<Loader: MessageLoader<Payload = C::Payload>>,
     C: Codec,
     C::Payload: EventType + Clone + EventIdentity,
-    R: ResultRequestReader + 'static,
 {
     consumer_config.validate()?;
     let StartupServices {
@@ -123,7 +122,7 @@ where
         .transpose()?;
 
     let max_uncommitted = max_uncommitted.get();
-    let reader = Reader::<C, _>::new(max_uncommitted, requests, consumer_config.message_spans);
+    let reader = Reader::<C>::new(max_uncommitted, responder, consumer_config.message_spans);
     let started = start_client(
         consumer_config,
         handler_provider,
@@ -196,15 +195,15 @@ where
 ///
 /// Returns [`ConsumerError`] when the context, the client, or the subscription
 /// fails, or when the blocking task does not join.
-async fn start_client<T, P, SP, C, R, D>(
+async fn start_client<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
     providers: PartitionProviders<P, SP, D>,
-    reader: Reader<C, R>,
+    reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
     handles: ContextHandles,
     version: Arc<str>,
-) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, R, D>>>, ConsumerError>
+) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, D>>>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
@@ -215,7 +214,6 @@ where
         EventSession<Loader: MessageLoader<Payload = C::Payload>>,
     C: Codec,
     C::Payload: EventType + Clone + EventIdentity,
-    R: ResultRequestReader + 'static,
 {
     let consumer_config = consumer_config.clone();
     spawn_blocking(move || {

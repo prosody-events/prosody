@@ -5,7 +5,6 @@
 mod batch;
 mod cell_store;
 mod decode;
-mod encoding;
 mod helpers;
 mod projection;
 mod queries;
@@ -27,11 +26,11 @@ use write::write_provisional;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::state::cassandra) use encoding::Encoding;
-pub use encoding::EncodingError;
+pub use crate::cassandra::encoding::EncodingError;
 
 use crate::cassandra::CassandraStore as CassandraSession;
 use crate::cassandra::TABLE_KEYED_STATE_CELL;
+use crate::cassandra::encoding::{EncodedBlob, Encoding, encode, encode_payload, select_encoding};
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{BatchRow, BatchUnit, bind_ttl};
 use crate::cassandra_queries;
@@ -48,7 +47,6 @@ use crate::state::{CollectionId, CollectionRef, SHARD_FANOUT_CONCURRENCY, StateT
 use crate::timers::duration::CompactDuration;
 use async_stream::try_stream;
 use bytes::Bytes;
-use encoding::{EncodedBlob, encode, encode_payload, select_encoding};
 use futures::{Stream, TryStreamExt, pin_mut};
 use scylla::serialize::SerializationError;
 use scylla::serialize::row::{RowSerializationContext, SerializeRow};

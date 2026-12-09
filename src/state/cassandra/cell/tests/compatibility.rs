@@ -84,7 +84,7 @@ async fn legacy_null_null_residue_reads_committed_none() -> Result<()> {
 /// A raw CQL read proves that the store wrote the selected durable form.
 #[tokio::test]
 async fn cassandra_data_column_is_zstd_compressed() -> Result<()> {
-    use super::encoding::{Encoding, decode_payload};
+    use crate::cassandra::encoding::{Encoding, decode_payload};
 
     init_test_logging();
     let fx = fixture().await?;

@@ -5,6 +5,7 @@ use thiserror::Error;
 use validator::Validate;
 
 use super::loader_capacity;
+use crate::cassandra::validate_ttl;
 use crate::consumer::ConsumerConfiguration;
 use crate::consumer::startup::MaxUncommitted;
 use crate::otel::SpanRelation;
@@ -35,15 +36,13 @@ pub struct LoaderConfiguration {
     /// Controls the semaphore and request-channel capacity.
     pub max_permits: usize,
 
-    /// Maximum number of messages to cache.
-    ///
-    /// The cache uses S3-FIFO eviction policy which quickly evicts "one-hit
-    /// wonders" while keeping frequently accessed items. Cache capacity is
-    /// managed purely by `quick_cache`'s internal mechanisms.
+    /// Maximum number of records in the memory tier. See
+    /// [`KafkaLoaderConfiguration::cache_size`].
     pub cache_size: usize,
 
-    /// Interval between poll operations when no messages are available.
-    pub poll_interval: Duration,
+    /// How long the Cassandra tier keeps a record. See
+    /// [`KafkaLoaderConfiguration::cassandra_ttl`].
+    pub cassandra_ttl: Duration,
 
     /// Timeout for seek operations.
     ///
@@ -75,8 +74,7 @@ impl LoaderConfiguration {
     /// settings.
     ///
     /// The connection and concurrency fields come from
-    /// [`ConsumerConfiguration`]; the loader-specific tuning
-    /// (`cache_size`, `seek_timeout`, `discard_threshold`) comes from its
+    /// [`ConsumerConfiguration`]; the loader-specific tuning comes from its
     /// [`KafkaLoaderConfiguration`]. Its permits follow `max_uncommitted`.
     #[must_use]
     pub(crate) fn for_consumer(
@@ -91,7 +89,7 @@ impl LoaderConfiguration {
             connections_max_idle: consumer_config.connections_max_idle,
             max_permits: loader_capacity(max_uncommitted.get()),
             cache_size: consumer_config.loader.cache_size,
-            poll_interval: consumer_config.poll_interval,
+            cassandra_ttl: consumer_config.loader.cassandra_ttl,
             seek_timeout: consumer_config.loader.seek_timeout,
             discard_threshold: consumer_config.loader.discard_threshold,
             message_spans: consumer_config.message_spans,
@@ -111,9 +109,9 @@ impl LoaderConfiguration {
 #[derive(Builder, Clone, Debug, Validate)]
 #[builder(build_fn(private, name = "build_internal"))]
 pub struct KafkaLoaderConfiguration {
-    /// Maximum number of decoded messages to cache.
+    /// Maximum number of decoded records in the memory tier.
     ///
-    /// The cache uses S3-FIFO eviction, which quickly evicts "one-hit wonders"
+    /// The tier uses S3-FIFO eviction, which quickly evicts "one-hit wonders"
     /// while keeping frequently accessed items.
     ///
     /// Environment variable: `PROSODY_LOADER_CACHE_SIZE`
@@ -124,6 +122,21 @@ pub struct KafkaLoaderConfiguration {
     )]
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
+
+    /// How long the Cassandra tier keeps a record. A row that expires while
+    /// its message stays deferred costs one Kafka load, which writes the row
+    /// again. Must be at least 1 minute and must not exceed Cassandra's
+    /// maximum TTL.
+    ///
+    /// Environment variable: `PROSODY_LOADER_CASSANDRA_TTL`
+    /// Default: 7 days
+    #[builder(
+        default = "from_duration_env_with_fallback(\"PROSODY_LOADER_CASSANDRA_TTL\", \
+                   Duration::from_hours(7 * 24))?",
+        setter(into)
+    )]
+    #[validate(custom(function = "validate_ttl"))]
+    pub cassandra_ttl: Duration,
 
     /// Timeout for Kafka seek operations.
     ///

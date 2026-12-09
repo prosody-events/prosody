@@ -35,7 +35,7 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    committed_json_value, create_test_message_from, paused,
+    committed_json_value, create_answering_message, paused,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
@@ -45,7 +45,7 @@ use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::peer::response::RequestId;
-use crate::peer::response::headers::{RequestDeadline, ResultRequest};
+use crate::peer::response::headers::{Awaited, RequestDeadline, RequestHeaders, ResultRequest};
 use crate::peer::router::PeerId;
 use crate::state::descriptor::value_state;
 use crate::state::manager::{PartitionStateManager, test_manager};
@@ -54,6 +54,7 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::EventSession;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::{StateKey, StateName};
+use crate::subsystem::SubsystemName;
 use crate::timers::TimerType;
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;
@@ -280,6 +281,7 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
     let mut queues = Queues::default();
     let mut ids = Vec::with_capacity(script.messages.len());
     let mut roots = [None; KEYS as usize];
+    let responder = SubsystemName::try_new("reader")?;
     for (offset, &(key, step)) in script.messages.iter().enumerate() {
         let root = &mut roots[usize::from(key)];
         let id = match (step, *root) {
@@ -288,16 +290,24 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
         };
         *root = Some(id);
         let offset = i64::try_from(offset)?;
-        let message = create_test_message_from(ConsumerMessageValue {
-            key: Arc::from(format!("k{key}")),
-            offset,
-            payload: json!({ "id": format!("e{id}") }),
-            request: (step == Step::Request).then(|| {
-                let (id, peer) = (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
-                ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0))
-            }),
-            ..Default::default()
-        })?;
+        let message = create_answering_message(
+            ConsumerMessageValue {
+                key: Arc::from(format!("k{key}")),
+                offset,
+                payload: json!({ "id": format!("e{id}") }),
+                request: (step == Step::Request)
+                    .then(|| {
+                        let (id, peer) =
+                            (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
+                        let request =
+                            ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0));
+                        RequestHeaders::new(request, Awaited::from_iter([responder.clone()]))
+                    })
+                    .flatten(),
+                ..Default::default()
+            },
+            Some(&responder),
+        )?;
         ids.push(dedup_uuid_for_message(IDENTITY, &message));
         let message = message.into_uncommitted(tracker.take(offset).await?);
         queues[usize::from(key)].push_back(UncommittedEvent::Message(message));

@@ -1,8 +1,10 @@
 use super::*;
+use crate::subsystem::SubsystemName;
 use quanta::Mock;
 use std::future::ready;
 use std::marker::PhantomData;
 use std::time::Duration;
+use tokio::sync::TryAcquireError;
 
 /// Test error carrying its classification. Display matches the per-file
 /// originals (`test error (Transient)`) so no assertion text changes.
@@ -13,6 +15,12 @@ pub struct TestError(pub ErrorCategory);
 impl ClassifyError for TestError {
     fn classify_error(&self) -> ErrorCategory {
         self.0
+    }
+}
+
+impl From<TryAcquireError> for TestError {
+    fn from(_: TryAcquireError) -> Self {
+        Self(ErrorCategory::Transient)
     }
 }
 
@@ -327,9 +335,24 @@ impl<O: Default + Send + 'static> SettlementHandler for BypassedHandler<O> {
 pub fn create_test_message_from<P>(
     value: ConsumerMessageValue<P>,
 ) -> color_eyre::Result<ConsumerMessage<P>> {
+    create_answering_message(value, None)
+}
+
+/// [`create_test_message_from`] as the reader for `responder` builds it. The
+/// message answers a request in `value` only when the request awaits
+/// `responder`.
+pub fn create_answering_message<P>(
+    value: ConsumerMessageValue<P>,
+    responder: Option<&SubsystemName>,
+) -> color_eyre::Result<ConsumerMessage<P>> {
     let semaphore = Arc::new(Semaphore::new(10));
     let permit = semaphore.try_acquire_owned()?;
-    Ok(ConsumerMessage::new(value, Span::current(), permit))
+    Ok(ConsumerMessage::from_decoded(
+        Arc::new(value),
+        responder,
+        Span::current(),
+        permit,
+    ))
 }
 
 /// [`create_test_message_from`] over the default value (topic `test-topic`,

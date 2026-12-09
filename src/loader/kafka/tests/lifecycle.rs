@@ -46,7 +46,7 @@ enum Step {
 /// next prune, and the end returns every permit.
 struct Harness {
     runtime: Runtime,
-    handles: Vec<KafkaLoader<JsonCodec>>,
+    handles: Vec<TestLoader>,
     pending: Vec<JoinHandle<Result<ConsumerRecord<Value>, KafkaLoaderError>>>,
     /// Holds the heartbeat of each poll thread while it holds a consumer.
     heartbeats: HeartbeatRegistry,
@@ -86,7 +86,7 @@ impl Harness {
         };
         // A prune that waits for a heartbeat interval misses the deadline.
         let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
-        let loader = KafkaLoader::<JsonCodec>::new(config, &heartbeats)?;
+        let loader = test_loader(config, &heartbeats)?;
         Ok(Self {
             runtime: runtime()?,
             semaphore: loader.semaphore.clone(),
@@ -273,9 +273,9 @@ fn a_failed_start_lets_the_next_load_start_again() -> Result<()> {
         max_permits: 1,
         ..loader_config()
     };
-    let loader = KafkaLoader::<JsonCodec>::new(config, &heartbeats)?;
+    let loader = test_loader(config, &heartbeats)?;
     // A consumer requires `fetch.max.bytes` >= `message.max.bytes`.
-    let mut lifecycle = loader.lifecycle.lock();
+    let mut lifecycle = loader.backstop.lifecycle.lock();
     lifecycle.client.set("fetch.max.bytes", "1000");
     drop(lifecycle);
 
@@ -301,7 +301,13 @@ fn an_idle_poll_loop_beats_before_a_stall(threshold_millis: u32, busy: bool) -> 
     let threshold = Duration::from_millis(u64::from(threshold_millis) + 1);
     let mut active = ActiveRequests::<()>::default();
     if busy {
-        active.insert((*TOPIC, 0_i32), PartitionState::default());
+        active.insert(
+            (*TOPIC, 0_i32),
+            PartitionState {
+                offsets: BTreeMap::new(),
+                pending_seek: None,
+            },
+        );
     }
     let wait = request_wait(&active, &Heartbeat::new("kafka loader", threshold));
     wait.is_zero() == busy && wait < threshold

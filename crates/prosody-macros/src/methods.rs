@@ -101,39 +101,57 @@ enum Scope {
     Write,
 }
 
-/// A parsed operation marker: the binding the body sees plus any explicit
-/// resolver types.
+/// A parsed operation marker: the binding the body sees, any explicit
+/// resolver types, and the written argument to retain.
 struct Marker {
     scope: Scope,
     op: Ident,
     resolve: Vec<Type>,
+    retain: Option<(Ident, Type)>,
     span: Span,
 }
 
-/// The marker's arguments: `op` plus optional `resolve(T)` entries.
+/// The marker's arguments: `op` plus optional `resolve(T)` entries and one
+/// optional `retain(value: T)` entry.
 struct MarkerArgs {
     op: Ident,
     resolve: Vec<Type>,
+    retain: Option<(Ident, Type)>,
 }
 
 impl Parse for MarkerArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let op: Ident = input.parse()?;
         let mut resolve = Vec::new();
+        let mut retain = None;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
                 break;
             }
             let key: Ident = input.parse()?;
-            if key != "resolve" {
-                return Err(Error::new(key.span(), "expected `resolve(<type>)`"));
+            let retains = key == "retain" && retain.is_none();
+            if key != "resolve" && !retains {
+                return Err(Error::new(
+                    key.span(),
+                    "expected `resolve(<type>)` or one `retain(<argument>: <type>)`",
+                ));
             }
             let inner;
             parenthesized!(inner in input);
-            resolve.push(inner.parse()?);
+            if retains {
+                let value = inner.parse()?;
+                inner.parse::<Token![:]>()?;
+                retain = Some((value, inner.parse()?));
+            } else {
+                resolve.push(inner.parse()?);
+            }
         }
-        Ok(Self { op, resolve })
+        Ok(Self {
+            op,
+            resolve,
+            retain,
+        })
     }
 }
 
@@ -257,7 +275,11 @@ fn take_marker(function: &mut ImplItemFn) -> Result<Option<Marker>, Error> {
         };
         let span = attr.path().span();
         match attr.parse_args::<MarkerArgs>() {
-            Ok(MarkerArgs { op, resolve }) => {
+            Ok(MarkerArgs {
+                op,
+                resolve,
+                retain,
+            }) => {
                 if let Some(previous) = &found {
                     combine(
                         &mut errors,
@@ -275,6 +297,7 @@ fn take_marker(function: &mut ImplItemFn) -> Result<Option<Marker>, Error> {
                     scope,
                     op,
                     resolve,
+                    retain,
                     span,
                 });
             }
@@ -306,7 +329,13 @@ fn lower(
         Scope::Read => quote_spanned!(at => self.#field.read(async move |#op| #body)),
         Scope::Write => quote_spanned!(at => self.#field.write(async move |#op| #body)),
     };
-    function.block = syn::parse2(quote_spanned!(at => { #call.await }))?;
+    // A retain takes no session gate, so it runs concurrently with the write.
+    let block = if let Some((value, retained)) = &marker.retain {
+        quote_spanned!(at => { ::tokio::join!(self.#field.retain::<#retained>(&#value), #call).1 })
+    } else {
+        quote_spanned!(at => { #call.await })
+    };
+    function.block = syn::parse2(block)?;
 
     // Bounds are the macro's own tokens, not the author's: emitting them at
     // the attribute (rather than at the authored block) keeps a bound-level
@@ -391,6 +420,16 @@ fn validate(function: &ImplItemFn, marker: &Marker) -> Result<(), Error> {
         }
     }
 
+    if let (Scope::Read, Some((value, _))) = (marker.scope, &marker.retain) {
+        combine(
+            &mut errors,
+            Error::new(
+                value.span(),
+                "only a `#[write]` method retains a written value",
+            ),
+        );
+    }
+
     if function.sig.asyncness.is_none() {
         combine(
             &mut errors,
@@ -435,8 +474,9 @@ fn validate(function: &ImplItemFn, marker: &Marker) -> Result<(), Error> {
     }
 }
 
-/// The types this method resolves: the marker's explicit `resolve(T)`
-/// overrides, or every `ResolvedOf<T>` appearing in the written return type.
+/// The types whose resolver context this method needs: the marker's explicit
+/// `resolve(T)` overrides, or every `ResolvedOf<T>` appearing in the written
+/// return type, plus the cell type of a `retain` entry.
 fn resolver_types(marker: &Marker, output: &ReturnType) -> Vec<Type> {
     let mut finder = ResolvedFinder { found: Vec::new() };
     if marker.resolve.is_empty() {
@@ -447,6 +487,9 @@ fn resolver_types(marker: &Marker, output: &ReturnType) -> Vec<Type> {
         for resolved in &marker.resolve {
             finder.push(resolved);
         }
+    }
+    if let Some((_, cell)) = &marker.retain {
+        finder.push(cell);
     }
     finder.found
 }

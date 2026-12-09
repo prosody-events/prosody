@@ -1,7 +1,7 @@
 use super::CassandraCellStoreError;
 use super::decode::decode_blob;
-use super::encoding::Encoding;
 use super::queries::{CellQueries, ReadStatements};
+use crate::cassandra::encoding::Encoding;
 use crate::state::cell::{Presence, Projection, Values};
 use bytes::Bytes;
 use scylla::deserialize::value::DeserializeValue;

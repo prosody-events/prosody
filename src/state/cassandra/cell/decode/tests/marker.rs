@@ -1,8 +1,8 @@
 //! Marker rows decode by coordinate and keep valid later ids.
 
-use super::super::super::encoding::Encoding;
 use super::super::{CellCorruptReason, decode_marker_row};
 use super::{message_event, raw_event};
+use crate::cassandra::encoding::Encoding;
 use crate::state::cassandra::error::CassandraCellStoreError;
 use crate::state::marker::{EventMarker, MarkerState, encode_marker_payload};
 use crate::state::tests::support::evidence;

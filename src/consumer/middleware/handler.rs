@@ -1,7 +1,9 @@
 use std::error::Error as StdError;
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::consumer::DemandType;
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::run::CallHandler;
@@ -400,6 +402,10 @@ where
     ) -> impl Future<Output = Result<H::Output, H::Error>> + Send
     where
         C: EventContext<Payload = H::Payload>;
+
+    /// Shares the decoded record of `message` as the record kind this method
+    /// handles.
+    fn decoded(message: &ConsumerMessage<Self::MessagePayload>) -> DecodedRecord<H::Payload>;
 }
 
 pub(crate) struct OnMessage;
@@ -421,6 +427,10 @@ where
     {
         handler.on_message(context, message, demand_type)
     }
+
+    fn decoded(message: &ConsumerMessage<H::Payload>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Message(Arc::clone(message.value()))
+    }
 }
 
 pub(crate) struct OnExcise;
@@ -441,6 +451,10 @@ where
         C: EventContext<Payload = H::Payload>,
     {
         handler.on_excise(context, message, demand_type)
+    }
+
+    fn decoded(message: &ConsumerMessage<()>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Excise(Arc::clone(message.value()))
     }
 }
 
@@ -464,5 +478,9 @@ where
         C: EventContext<Payload = H::Payload>,
     {
         handler.call(context, message)
+    }
+
+    fn decoded(message: &ConsumerMessage<H::Payload>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Message(Arc::clone(message.value()))
     }
 }
