@@ -55,8 +55,6 @@ pub(crate) struct Merger<B> {
     limit: FlushBudget,
     /// Whether the mock mode runs the group failure path on each group.
     mock: bool,
-    /// The subscription, which counts the free member places.
-    subscription: Arc<BatchRegistration>,
     /// Fires when the subscription closes its mergers.
     close: CancellationToken,
     members: Mutex<Members<B>>,
@@ -76,6 +74,8 @@ pub(crate) struct Merger<B> {
 /// because a method of a language client's object can wait for the client's
 /// runtime. The mutex never nests with the mutex of an attempt gate.
 struct Members<B> {
+    /// The subscription, which counts the free member places.
+    subscription: Arc<BatchRegistration>,
     records: Box<[Member<B>]>,
     /// The indexes of the free records.
     free: Vec<usize>,
@@ -120,9 +120,9 @@ struct Member<B> {
 
 /// The merger's answer to one member.
 ///
-/// An answer moves from `Waiting` to `Prepared`, `Covered`, or `Returned`.
-/// `Prepared` moves to `Approved` or `Returned`, and `Approved` moves to
-/// `Covered` or `Returned`. Only [`Reply`] makes these moves.
+/// An answer moves from `Waiting` to `Prepared` or `Exit`. `Prepared` moves
+/// to `Approved` or `Exit`, and `Approved` moves to `Exit`. Only [`Reply`]
+/// makes these moves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Waiting,
@@ -130,23 +130,8 @@ enum Answer {
     Prepared,
     /// Every member reported `ready`, and the group flushes.
     Approved,
-    /// A group flush that returned `Ok` covered the member's work.
-    Covered,
-    /// The merger gives the object back with no flush.
-    Returned(ReturnReason),
-}
-
-/// Why a merger gives an object back with no flush.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReturnReason {
-    /// The merger ended the wait with no group. The member runs its object as
-    /// its own.
-    NoGroup,
-    /// The group failed before approval. The member runs its object alone.
-    NotApproved,
-    /// No group flush succeeded after the approval. The member prepares and
-    /// flushes its object alone in phase 2.
-    NotFlushed,
+    /// The merger gives the object back. The answer is final.
+    Exit(Exit),
 }
 
 /// The mergers of one subscription. Close them after the consumer stops. A
@@ -164,15 +149,10 @@ impl<B> Members<B> {
     /// leaves the merger. `None` while the answer is not final.
     fn out(&mut self, index: usize) -> Option<(B, Exit)> {
         let member = &mut self.records[index];
-        let out = match member.answer.get() {
-            Answer::Waiting | Answer::Prepared | Answer::Approved => return None,
-            Answer::Covered => Exit::Covered,
-            Answer::Returned(ReturnReason::NoGroup) => Exit::Returned,
-            Answer::Returned(ReturnReason::NotApproved | ReturnReason::NotFlushed) => {
-                Exit::Fallback
-            }
+        let Answer::Exit(exit) = member.answer.get() else {
+            return None;
         };
-        member.object.take().map(|object| (object, out))
+        member.object.take().map(|object| (object, exit))
     }
 
     /// Takes out the object of the first queued member for a merge, with its
@@ -200,50 +180,39 @@ impl<B: Batch> Members<B> {
     /// the record. Returns the place to the subscription. Aborts the object
     /// that the record still held when no flush covered its work. A covered
     /// object drops.
-    fn free(&mut self, index: usize, subscription: &BatchRegistration) {
+    fn free(&mut self, index: usize) {
         let mut waiting = self.queue.iter().chain(&self.grouped);
         let held = waiting.any(|&(member, _)| member == index) || self.flushing.contains(&index);
         let member = &mut self.records[index];
         if held || !member.report.left() {
             return;
         }
-        let covered = member.answer.get() == Answer::Covered;
+        let covered = member.answer.get() == Answer::Exit(Exit::Covered);
         abort(member.object.take().filter(|_| !covered), Scope::Own);
         *member = Member::new(member.joined);
         self.free.push(index);
-        subscription.free_place();
+        self.subscription.free_place();
     }
 
     /// Ungroups the members, and ends the answer of each queued member with
     /// `end`. Returns the number of members. Aborts the object of each member
     /// that left.
-    fn answer(
-        &mut self,
-        wake_members: &[Notify],
-        end: fn(&mut Reply) -> bool,
-        subscription: &BatchRegistration,
-    ) -> usize {
+    fn answer(&mut self, wake_members: &[Notify], end: fn(&mut Reply) -> bool) -> usize {
         self.ungroup();
         let members = self.queue.len();
         while let Some((index, _)) = self.queue.pop_back() {
-            self.give_back(index, wake_members, end, subscription);
+            self.give_back(index, wake_members, end);
         }
         members
     }
 
     /// Ends the answer of the member at `index`, which no list holds, with
     /// `end`. Wakes the member when the answer changed.
-    fn give_back(
-        &mut self,
-        index: usize,
-        wake_members: &[Notify],
-        end: fn(&mut Reply) -> bool,
-        subscription: &BatchRegistration,
-    ) {
+    fn give_back(&mut self, index: usize, wake_members: &[Notify], end: fn(&mut Reply) -> bool) {
         if end(&mut self.records[index].answer) {
             wake_members[index].notify_one();
         }
-        self.free(index, subscription);
+        self.free(index);
     }
 }
 
@@ -290,9 +259,9 @@ impl Mergers {
             linger,
             limit: self.limit,
             mock,
-            subscription: Arc::clone(subscription),
             close: self.close.clone(),
             members: Mutex::new(Members {
+                subscription: Arc::clone(subscription),
                 records: (0..places).map(|_| Member::new(now)).collect(),
                 free: (0..places).collect(),
                 queue: VecDeque::with_capacity(places),

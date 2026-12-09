@@ -158,7 +158,7 @@ impl<B: Batch> Entry<B> {
                 self.tally()
             }
             Exit::Returned => self.own_step(signal).await,
-            Exit::Fallback => {
+            Exit::NotApproved | Exit::NotFlushed => {
                 self.scope = Scope::Fallback;
                 self.own_step(signal).await
             }

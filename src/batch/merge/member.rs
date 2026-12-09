@@ -3,7 +3,7 @@
 //! `ready` only with [`PhaseOneOk`], and waits for the group flush only after
 //! the merger approves the group.
 
-use super::{Answer, Member, Members, Merger, ReturnReason};
+use super::{Answer, Member, Members, Merger};
 use crate::batch::tables::PhaseOneOk;
 use crate::batch::{Batch, MemberSize, Signal};
 use opentelemetry::global::meter;
@@ -45,8 +45,11 @@ pub(crate) enum Exit {
     /// The merger gave the object back with no group. The member runs the
     /// object as its own.
     Returned,
-    /// A failed group gave the object back. The member runs it alone.
-    Fallback,
+    /// The group failed before approval. The member runs its object alone.
+    NotApproved,
+    /// No group flush succeeded after the approval. The member prepares and
+    /// flushes its object alone in phase 2.
+    NotFlushed,
 }
 
 /// What a member reported to its merger. Its fields are private to this
@@ -99,7 +102,7 @@ impl<B: Batch> Merger<B> {
             let Some(&index) = members
                 .free
                 .last()
-                .filter(|_| !members.closed && self.subscription.take_place())
+                .filter(|_| !members.closed && members.subscription.take_place())
             else {
                 return Err(object);
             };
@@ -178,7 +181,7 @@ impl<B: Batch> Queued<B> {
                 let object = members.records[*member].object.take();
                 object.map(|object| Err((object, Exit::Returned)))
             }
-            _ => members.out(*member).map(Err),
+            Answer::Exit(_) => members.out(*member).map(Err),
         }
     }
 }
@@ -194,9 +197,7 @@ impl<B: Batch> PreparedMember<B> {
         self.0.merger.wake_task.notify_one();
         let decided = self.0.until(
             |members, member| match members.records[member].answer.get() {
-                Answer::Approved | Answer::Covered | Answer::Returned(ReturnReason::NotFlushed) => {
-                    Some(Ok(()))
-                }
+                Answer::Approved | Answer::Exit(Exit::Covered | Exit::NotFlushed) => Some(Ok(())),
                 _ => members.out(member).map(Err),
             },
         );
@@ -230,7 +231,7 @@ impl<B: Batch> Drop for Token<B> {
     fn drop(&mut self) {
         let mut members = self.merger.members.lock();
         members.records[self.member].report.left = true;
-        members.free(self.member, &self.merger.subscription);
+        members.free(self.member);
         drop(members);
         self.merger.wake_task.notify_one();
     }

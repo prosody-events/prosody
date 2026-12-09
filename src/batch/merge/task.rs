@@ -104,7 +104,7 @@ impl<B: Merge> Merger<B> {
         while let Some(&(index, _)) = members.queue.get(position) {
             if members.records[index].gone() {
                 members.queue.remove(position);
-                members.free(index, &self.subscription);
+                members.free(index);
             } else {
                 position += 1;
             }
@@ -145,7 +145,7 @@ impl<B: Merge> Merger<B> {
                 _ => true,
             };
 
-            let due = full || self.subscription.free_places() == 0 || Instant::now() >= lingered;
+            let due = full || members.subscription.free_places() == 0 || Instant::now() >= lingered;
             if !due {
                 return Next::Wait(Some(lingered));
             }
@@ -160,12 +160,7 @@ impl<B: Merge> Merger<B> {
             // A due member that no group holds flushes alone. The next
             // member starts a new group.
             if let Some((index, _)) = members.queue.pop_front() {
-                members.give_back(
-                    index,
-                    &self.wake_members,
-                    Reply::returned,
-                    &self.subscription,
-                );
+                members.give_back(index, &self.wake_members, Reply::returned);
             }
         }
     }
@@ -174,10 +169,7 @@ impl<B: Merge> Merger<B> {
     /// then runs alone. A factory that failed with `error`, or ran past the
     /// deadline, ends the wait this way.
     fn give_all_back(&self, error: Option<&B::Error>) {
-        let keys = self
-            .members
-            .lock()
-            .answer(&self.wake_members, Reply::stop, &self.subscription);
+        let keys = self.members.lock().answer(&self.wake_members, Reply::stop);
         self.log_failure("factory", keys, error);
     }
 
@@ -235,12 +227,7 @@ impl<B: Batch> Drop for ActiveGroup<'_, B> {
         let merger = self.0;
         let mut members = merger.members.lock();
         while let Some(index) = members.flushing.pop() {
-            members.give_back(
-                index,
-                &merger.wake_members,
-                Reply::stop,
-                &merger.subscription,
-            );
+            members.give_back(index, &merger.wake_members, Reply::stop);
         }
     }
 }
@@ -250,7 +237,7 @@ impl<B: Batch> Drop for Closing<'_, B> {
         let merger = self.0;
         let mut members = merger.members.lock();
         members.closed = true;
-        members.answer(&merger.wake_members, Reply::returned, &merger.subscription);
+        members.answer(&merger.wake_members, Reply::returned);
         drop(members);
         if !merger.close.is_cancelled() {
             error!(
