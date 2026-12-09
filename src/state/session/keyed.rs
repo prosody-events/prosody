@@ -2,8 +2,8 @@
 
 use super::checkpoint::{Extent, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
-use super::{AttemptEpoch, SessionInner, SessionParts};
-use crate::batch::{AttemptGate, Latch};
+use super::{SessionInner, SessionParts};
+use crate::batch::{Access, AttemptGate, HandleScope};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -17,7 +17,7 @@ use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
 use async_stream::try_stream;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
-use parking_lot::{Mutex as SyncMutex, RwLock};
+use parking_lot::Mutex as SyncMutex;
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,12 +32,10 @@ where
     B: StateBackend,
 {
     pub(super) inner: Arc<SessionInner<B, L>>,
-    /// This clone's pinned attempt epoch, copied verbatim by [`Clone`] and
-    /// living OUTSIDE the shared `inner` so a leaked clone (or a clone of a
-    /// clone) keeps its stale pin and can never re-pin itself. Only the
-    /// crate-internal [`StateLifecycle::repin`]
-    /// mints a clone re-pinned to the live epoch.
-    pub(super) pinned: AttemptEpoch,
+    /// The scope of this clone. [`Clone`] copies it. Only
+    /// [`StateLifecycle::repin`] and [`StateLifecycle::in_call`] make a clone
+    /// with another scope.
+    pub(super) scope: HandleScope,
 }
 
 impl<B, L> Clone for KeyedStateSession<B, L>
@@ -47,7 +45,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            pinned: self.pinned,
+            scope: self.scope,
         }
     }
 }
@@ -85,28 +83,24 @@ where
             routes,
             termination,
         } = parts;
-        Self {
-            inner: Arc::new(SessionInner {
-                stage: SyncMutex::new(None),
-                overlay: Overlay::new(dirty, cell),
-                dedup,
-                loader,
-                registry,
-                state_key,
-                event,
-                dedup_ttl,
-                checks,
-                routes,
-                termination,
-                reload_marker: SyncMutex::new(None),
-                ended: Latch::default(),
-                gate: SessionGate::new(),
-                attempt_gate: AttemptGate::default(),
-                epoch: RwLock::new(AttemptEpoch::INITIAL),
-            }),
-            // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.
-            pinned: AttemptEpoch::INITIAL,
-        }
+        let inner = Arc::new(SessionInner {
+            stage: SyncMutex::new(None),
+            overlay: Overlay::new(dirty, cell),
+            dedup,
+            loader,
+            registry,
+            state_key,
+            event,
+            dedup_ttl,
+            checks,
+            routes,
+            termination,
+            reload_marker: SyncMutex::new(None),
+            gate: SessionGate::new(),
+            attempt_gate: AttemptGate::default(),
+        });
+        let scope = inner.attempt_gate.dispatch_scope();
+        Self { inner, scope }
     }
 
     /// The collection id for `(state_type, name)` under this session's key.
@@ -120,36 +114,15 @@ where
         &self.inner.loader
     }
 
-    /// The session's live attempt epoch. A one-line copy-out: the leaf
-    /// `RwLock` read guard is dropped before returning, so it is never held
-    /// across an `.await`.
-    pub(super) fn current_epoch(&self) -> AttemptEpoch {
-        *self.inner.epoch.read()
-    }
-
-    /// Bumps the live attempt epoch to the next value. It is the only epoch
-    /// writer. [`StateLifecycle::reset`] and [`StateLifecycle::next_call`]
-    /// call it, each under the held gate permit. The lock order is always
-    /// the gate, then the epoch, so no lock-order cycle exists. The write
-    /// guard drops before the function returns, so it never crosses an
-    /// `.await`.
-    pub(super) fn bump_epoch(&self) {
-        let mut epoch = self.inner.epoch.write();
-        *epoch = epoch.next();
-    }
-
     /// Acquires the session operation gate for one command — the owner
     /// engine's read state. See [`SessionGate`].
     pub(in crate::state) async fn permit(&self) -> OpPermit<'_> {
         self.inner.gate.read().await
     }
 
-    /// Whether the epoch of this clone still equals the live session epoch. It
-    /// returns `false` after the epoch moves (see [`Self::bump_epoch`]). The
-    /// live guard of the owner engine, the order of mutator admission, and the
-    /// `NoOp` check of [`Self::rollback`] use it.
-    pub(in crate::state) fn attempt_current(&self) -> bool {
-        self.pinned == self.current_epoch()
+    /// What this clone's handles may do now, per its scope.
+    fn access(&self) -> Access {
+        self.inner.attempt_gate.access(self.scope)
     }
 
     /// The registry's operational settings for the name, defaults included. A
@@ -163,10 +136,11 @@ where
         self.inner.registry.def_for(state_type, name)
     }
 
-    /// Returns `true` once the partition is shutting down or the event has been
-    /// cancelled. The owner engine guards every command on this.
+    /// Returns `true` once the partition is shutting down, the event has been
+    /// cancelled, or this clone's scope ended. The owner engine guards every
+    /// command on this.
     pub(in crate::state) fn is_terminated(&self) -> bool {
-        self.inner.termination.is_terminated() || self.inner.ended.is_set()
+        self.inner.termination.is_terminated() || self.access() == Access::Refused
     }
 
     /// Validates that the keyed-state collection named `(state_type, name)` is
@@ -271,27 +245,22 @@ where
     /// Acquires the operation gate for a mutator, then applies the one total
     /// admission order under the held permit before returning the witness:
     ///
-    /// 1. **pin** — a stale attempt (this handle outlived its dispatch and the
-    ///    epoch was bumped) errors [`StateAccessError::Terminated`].
-    /// 2. **closed** — the settle boundary already closed the session, so an
-    ///    own-event mutation past the settle window errors
-    ///    [`StateAccessError::SessionClosed`].
-    /// 3. **termination** — shutdown or cancellation errors
+    /// 1. **scope**: a handle whose scope ended errors
+    ///    [`StateAccessError::Terminated`].
+    /// 2. **closed**: the state closed, so a mutation of the current attempt
+    ///    errors [`StateAccessError::SessionClosed`].
+    /// 3. **termination**: shutdown or cancellation errors
     ///    [`StateAccessError::Terminated`].
     ///
-    /// The pin check runs first. So a mutation under a still-current pin
-    /// classifies `SessionClosed` rather than `Terminated`, even under
-    /// shutdown or cancellation.
-    ///
-    /// The permit is held across all three checks. The epoch bump needs the
-    /// gate exclusively, so the pin stays stable between the check and the
-    /// return.
+    /// The closed check runs before the termination check. So a mutation of
+    /// the current attempt after the close classifies `SessionClosed`, even
+    /// under shutdown or cancellation.
     ///
     /// # Errors
     ///
-    /// [`StateAccessError::Terminated`] on a stale attempt or a
+    /// [`StateAccessError::Terminated`] for an ended scope or a
     /// shutting-down/cancelled session, or [`StateAccessError::SessionClosed`]
-    /// once the settle boundary has closed the session.
+    /// once the state has closed.
     pub(in crate::state) async fn mutate_permit(
         &self,
     ) -> Result<MutatePermit<'_>, StateAccessError> {
@@ -310,18 +279,16 @@ where
     /// As [`Self::mutate_permit`].
     pub(in crate::state) fn check_write_admission(
         &self,
-        permit: &OpPermit<'_>,
+        _permit: &OpPermit<'_>,
     ) -> Result<(), StateAccessError> {
-        if !self.attempt_current() {
-            return Err(StateAccessError::Terminated);
+        match self.access() {
+            Access::Refused => Err(StateAccessError::Terminated),
+            Access::Read => Err(StateAccessError::SessionClosed),
+            Access::Write if self.inner.termination.is_terminated() => {
+                Err(StateAccessError::Terminated)
+            }
+            Access::Write => Ok(()),
         }
-        if permit.is_closed() {
-            return Err(StateAccessError::SessionClosed);
-        }
-        if self.is_terminated() {
-            return Err(StateAccessError::Terminated);
-        }
-        Ok(())
     }
 
     /// Stages one already-encoded mutation into this event's dirty overlay —
@@ -410,7 +377,7 @@ where
             let inner = &*session.inner;
             let emptied = inner
                 .attempt_gate
-                .attempt_view(session.pinned)
+                .attempt_view(session.scope)
                 .flush(&permit)
                 .await?;
             if !inner.overlay.dirty().collection_dirty(&id) {

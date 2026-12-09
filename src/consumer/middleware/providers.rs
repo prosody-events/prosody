@@ -191,7 +191,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let context = HoldingContext::new(context, self.outbox.clone());
+        let context = HoldingContext::new(context, self.outbox.clone(), None);
         match result {
             Ok(flushed) => {
                 let (output, objects) = flushed.into_parts();
@@ -216,7 +216,7 @@ where
             Err(AttemptError::Phase { output, .. }) => Ok(output),
             Err(AttemptError::Handler(error)) => Err(error),
         };
-        let context = HoldingContext::new(context, self.outbox.clone());
+        let context = HoldingContext::new(context, self.outbox.clone(), None);
         self.handler.after_abort(context, result).await;
     }
 

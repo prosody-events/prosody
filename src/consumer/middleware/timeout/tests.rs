@@ -275,22 +275,21 @@ fn prop_timeout_cancels_only_an_overrun() {
         };
         let (events, _captured) = capture_events(Level::WARN);
         // The subject shares the attempt gate of `earlier`, an earlier attempt
-        // of its session.
+        // of its session, which ran its phases before the reset.
         let earlier = MockEventContext::<Value>::new();
         let session = earlier.state(Registered::new(LifecycleAccess))?;
-        let context = MockEventContext::new().with_session(if stale {
-            session.next_attempt()
-        } else {
-            session
-        });
-        let (result, elapsed) = paused(async {
-            if stale {
+        let (result, elapsed, context) = paused(async {
+            let session = if stale {
                 in_phases(&earlier, ready(())).await?;
                 ensure!(
                     phase_start(&earlier).is_some(),
                     "the earlier attempt left no phase start on the gate"
                 );
-            }
+                session.next_attempt()
+            } else {
+                session
+            };
+            let context = MockEventContext::new().with_session(session);
             let start = Instant::now();
             let result = if timer {
                 let trigger = create_test_trigger();
@@ -303,7 +302,7 @@ fn prop_timeout_cancels_only_an_overrun() {
                     .on_message(context.clone(), message, DemandType::Normal)
                     .await
             };
-            Ok((result.map_err(|error| error.0), start.elapsed()))
+            Ok((result.map_err(|error| error.0), start.elapsed(), context))
         })?;
 
         let overrun = delay.is_some_and(|delay| delay > timeout);

@@ -187,8 +187,8 @@ impl DeduplicationStore for FlushTripDedup {
     }
 }
 
-/// A dedup failure after promote aborts the source. A later call advanced
-/// the epoch, so the context of the settle has an old epoch. The abort hook
+/// A dedup failure after promote aborts the source. A reset opened a later
+/// attempt, so the context of the settle has an old scope. The abort hook
 /// still reads the promoted value.
 #[tokio::test(start_paused = true)]
 async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
@@ -233,6 +233,7 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
             routes: TopicRoutes::Unpublished,
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
+    session.reset(RepinProof::for_test()).await;
     session
         .seed(
             StateType::Application,
@@ -242,7 +243,6 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
         )
         .await;
     let context = base.with_session(session.clone());
-    session.next_call(RepinProof::for_test()).await;
 
     let handler = HookProbe::new(vec![cart]);
     let (guard, committed, aborted) = RecordingGuard::new();
@@ -326,6 +326,7 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
             routes: TopicRoutes::Unpublished,
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
+    session.reset(RepinProof::for_test()).await;
     session
         .seed(StateType::Application, &cart, &value_cell(), Some(b"A1"))
         .await;

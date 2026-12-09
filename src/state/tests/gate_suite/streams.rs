@@ -116,13 +116,14 @@ pub(super) fn coordinate_stream_fences_buffered_entries_after_bump() -> Result<(
     })
 }
 
-/// A stale-pinned mutation on an already-closed session classifies
-/// `Terminated`, never `SessionClosed` — `mutate_permit` checks the pin before
-/// the closed flag, so a dead-attempt op is fenced uniformly regardless of the
-/// close. Isolates the admission ORDER: `ensure_live` never runs when the
-/// permit errors `SessionClosed` first, so the order flip is observable only
-/// here. Red-proven by swapping the pin and closed checks in `mutate_permit`:
-/// the stale `set` then returns `SessionClosed`.
+/// A stale-scope mutation on an already-closed session classifies
+/// `Terminated`, never `SessionClosed` — `mutate_permit` refuses an ended
+/// scope before it checks the close, so a dead-attempt op is fenced uniformly
+/// regardless of the close. Isolates the admission ORDER: `ensure_live` never
+/// runs when the permit errors `SessionClosed` first, so the order flip is
+/// observable only here. Red-proven by mapping `Access::Refused` to
+/// `SessionClosed` in `check_write_admission`: the stale `set` then returns
+/// `SessionClosed`.
 #[test]
 pub(super) fn stale_mutator_on_closed_session_is_terminated_not_closed() -> Result<()> {
     runtime()?.block_on(async {

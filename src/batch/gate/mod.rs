@@ -9,10 +9,11 @@ use crate::consumer::event_context::EventContext;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{AttemptEpoch, LifecycleAccess, OpPermit};
+use crate::state::session::{LifecycleAccess, OpPermit};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
+use scope::{Epoch, Lifecycle, Tickets};
 use std::marker::PhantomData;
 use std::mem::take;
 use std::pin::pin;
@@ -23,12 +24,12 @@ use tokio::time::Instant;
 /// The attempt gate of one session.
 ///
 /// The leaf handler opens the gate at the start of each attempt, and closes it
-/// when the handler call returns. Between the two, the gate is open for the
-/// attempt's epoch. It holds the attempt's sends and timer calls.
+/// when the attempt ends. It holds the attempt's sends and timer calls, and
+/// the [`Lifecycle`] that every state handle and batch use checks.
 ///
-/// Every access checks the gate under its mutex. A use from an ended call, a
-/// hook, or a leaked task fails `Terminated`. A guard starts only under the
-/// gate mutex while the gate is open. An access that waits for a slot lock
+/// Every access checks the gate under its mutex. A use outside the live call
+/// fails `Terminated`. A guard starts only under the gate mutex while the
+/// gate is open. An access that waits for a slot lock
 /// checks the gate again after the wait. After the close, no new guard can
 /// appear, and the leaf handler sees each live guard.
 ///
@@ -52,7 +53,8 @@ use tokio::time::Instant;
 pub struct AttemptGate {
     state: Mutex<State>,
     asked: Notify,
-    served: Notify,
+    /// Wakes the waiters of a serve and of a lifecycle change.
+    changed: Notify,
 }
 
 /// Whether the objects of the phases of one attempt may join a merger, and the
@@ -64,9 +66,9 @@ pub struct AttemptGate {
 /// another key. Do not exclude a key with a backlog. Under load most keys
 /// have one, and their attempts gain most from a shared flush.
 ///
-/// The default never joins. Only [`AttemptGate::close`] makes a `Sharing`
-/// that may join. A merger wait then occurs only in the phases at the end of
-/// an attempt, and never counts as handler time.
+/// The default never joins. Only [`AttemptGate::take_attempt`] makes a
+/// `Sharing` that may join. A merger wait then occurs only in the phases at the
+/// end of an attempt, and never counts as handler time.
 #[derive(Clone, Copy, Default)]
 pub struct Sharing {
     /// The messages of the attempt: one for a single event, and the calls of
@@ -75,10 +77,10 @@ pub struct Sharing {
 }
 
 /// The view of a session's attempt gate from one context clone: the gate and
-/// the attempt epoch of the clone.
+/// the scope of the clone.
 pub struct AttemptView<'a> {
     gate: &'a AttemptGate,
-    pinned: AttemptEpoch,
+    scope: HandleScope,
 }
 
 /// Shows that the held work of the running call flushed under the exclusive
@@ -99,38 +101,31 @@ pub(crate) struct Emptied<'p> {
 /// serve therefore answers only the ticket that it took, and only once.
 pub(super) struct Ticket(u32);
 
-/// The open attempt: its row, the definitions that it used, and the tickets
-/// of its running call. Only an attempt of a subscription with definitions
-/// has a row.
+/// The open attempt: its row and the definitions that it used. Only an
+/// attempt of a subscription with definitions has a row.
 pub(super) struct OpenAttempt {
     pub(super) row: Option<Row>,
-    /// The epoch of the run's latest call.
-    epoch: AttemptEpoch,
     pub(super) used: u8,
     /// The error of the first serve that failed. It never changes.
     failed: Option<FlushError>,
-    /// The tickets of the call that runs. `None` from the return of a call to
-    /// the start of the next call, so a use in that time fails `Terminated`.
-    tickets: Option<Tickets>,
-}
-
-/// The tickets of one call.
-#[derive(Default)]
-struct Tickets {
-    /// The last ticket that a commit took.
-    asked: u32,
-    /// The last ticket that a serve answered. It only grows.
-    done: u32,
 }
 
 #[derive(Default)]
 struct State {
+    /// The lifecycle of the event's state. See [`Lifecycle`].
+    lifecycle: Lifecycle,
+    /// The one counter of the gate. See [`Epoch`].
+    epoch: Epoch,
+    /// The value of `epoch` when the current attempt opened.
+    opened: Epoch,
+    /// The batch attempt. Its row has its own end, so it stays apart from
+    /// `lifecycle`.
     status: AttemptStatus,
     /// The run of the session, from its first call to its end.
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
-    /// changes it. A serve moves its unflushed work out, and `close` empties
-    /// it. It sits beside the status, not inside `OpenAttempt`, so that the
+    /// changes it. A serve moves its unflushed work out, and `take_attempt`
+    /// empties it. It sits beside the status, not inside `OpenAttempt`, so that the
     /// status stays small and needs no box.
     held: HeldWork,
 }
@@ -140,16 +135,16 @@ enum AttemptStatus {
     /// No attempt ran on this session.
     #[default]
     NotStarted,
-    /// The attempt's handler call runs.
+    /// The attempt's calls run.
     Open(OpenAttempt),
-    /// The handler call of the attempt at `epoch` returned at `start`.
-    Closed { epoch: AttemptEpoch, start: Instant },
+    /// The phases of the attempt started at `start`.
+    Phases { start: Instant },
 }
 
 impl AttemptGate {
-    /// The view from a context clone at the epoch `pinned`.
-    pub(crate) fn attempt_view(&self, pinned: AttemptEpoch) -> AttemptView<'_> {
-        AttemptView { gate: self, pinned }
+    /// The view from a context clone of `scope`.
+    pub(crate) fn attempt_view(&self, scope: HandleScope) -> AttemptView<'_> {
+        AttemptView { gate: self, scope }
     }
 
     /// The run view of the gate.
@@ -157,19 +152,104 @@ impl AttemptGate {
         RunView(self)
     }
 
-    /// Closes the gate of the open attempt. Records the start of its phases.
-    /// Returns the row, the work that no serve moved out, and the
-    /// [`Sharing`] of the phases. A gate without an open attempt stays as it
-    /// is. Only the leaf handler calls it. A commit that still waits gets
-    /// `Terminated`.
-    pub(super) fn close(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
+    /// What a handle of `scope` may do now. See [`Lifecycle`].
+    pub(crate) fn access(&self, scope: HandleScope) -> Access {
+        self.state.lock().access(scope)
+    }
+
+    /// The middleware scope of the current attempt.
+    pub(crate) fn dispatch_scope(&self) -> HandleScope {
+        HandleScope::Dispatch(self.state.lock().opened)
+    }
+
+    /// Starts a handler call. Claims a row of the subscription of `tables`
+    /// and opens the batch attempt, unless an earlier call of the run opened
+    /// it. Only the leaf calls it. Something takes the session gate between
+    /// two calls, so no commit of an earlier call still waits on a ticket.
+    pub(in crate::batch) async fn start_call<T: Tables>(&self, tables: &T) -> LiveCall<'_> {
+        let open = matches!(self.state.lock().status, AttemptStatus::Open(_));
+        if !open {
+            let claim = tables.subscription().map(BatchRegistration::claim);
+            let row = OptionFuture::from(claim).await;
+            self.state.lock().status = AttemptStatus::Open(OpenAttempt {
+                row,
+                used: 0,
+                failed: None,
+            });
+        }
+        let mut state = self.state.lock();
+        state.epoch = state.epoch.next();
+        if let Lifecycle::Idle = state.lifecycle {
+            state.lifecycle = Lifecycle::CallLive(Tickets::default());
+        }
+        LiveCall {
+            gate: self,
+            call: state.epoch,
+        }
+    }
+
+    /// Closes the state: a write then fails, and a read of the current
+    /// attempt still works. `StateLifecycle::close_gate` calls it under the
+    /// session gate.
+    pub(crate) fn close_state(&self) {
+        let mut state = self.state.lock();
+        if !matches!(state.lifecycle, Lifecycle::Ended) {
+            state.lifecycle = Lifecycle::Closed;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    /// Opens the state for the next attempt. Each handle of an earlier
+    /// attempt then fails. `StateLifecycle::reset` calls it under the session
+    /// gate.
+    pub(crate) fn reopen(&self) {
+        let mut state = self.state.lock();
+        if !matches!(state.lifecycle, Lifecycle::Ended) {
+            state.lifecycle = Lifecycle::Idle;
+        }
+        state.epoch = state.epoch.next();
+        state.opened = state.epoch;
+        if let AttemptStatus::Phases { .. } = state.status {
+            state.status = AttemptStatus::NotStarted;
+        }
+    }
+
+    /// Ends the event. Every handle then fails.
+    pub(crate) fn end(&self) {
+        self.state.lock().lifecycle = Lifecycle::Ended;
+        self.changed.notify_waiters();
+    }
+
+    /// Completes after [`Self::end`] ran.
+    pub(crate) async fn ended(&self) {
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if let Lifecycle::Ended = self.state.lock().lifecycle {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Takes the open attempt out of the gate, and records the start of its
+    /// phases. Ends a live call first. Returns the row, the work that no serve
+    /// moved out, and the [`Sharing`] of the phases. A gate without an open
+    /// attempt stays as it is. Only the leaf handler calls it. A commit that
+    /// still waits gets `Terminated`.
+    pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
         let closed = {
             let mut state = self.state.lock();
+            if let Lifecycle::CallLive(_) = state.lifecycle {
+                state.lifecycle = Lifecycle::Idle;
+            }
             let unflushed = take(&mut state.held).take_unflushed();
             match take(&mut state.status) {
                 AttemptStatus::Open(open) => {
-                    let (epoch, start) = (open.epoch, Instant::now());
-                    state.status = AttemptStatus::Closed { epoch, start };
+                    state.status = AttemptStatus::Phases {
+                        start: Instant::now(),
+                    };
                     let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
                     Some((open, unflushed, Sharing { messages }))
                 }
@@ -179,7 +259,7 @@ impl AttemptGate {
                 }
             }
         };
-        self.served.notify_waiters();
+        self.changed.notify_waiters();
         closed
     }
 
@@ -195,7 +275,7 @@ impl AttemptGate {
                 let state = &mut *guard;
                 if let AttemptStatus::Open(open) = &state.status
                     && open.failed.is_none()
-                    && let Some(tickets) = &open.tickets
+                    && let Lifecycle::CallLive(tickets) = &state.lifecycle
                     && tickets.done < tickets.asked
                 {
                     let ticket = Ticket(tickets.asked);
@@ -210,23 +290,19 @@ impl AttemptGate {
     /// `failed`. Wakes the commits that wait. The leaf handler ends each serve
     /// before it closes the gate, so the attempt is still open.
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
-        if let AttemptStatus::Open(open) = &mut self.state.lock().status {
+        let mut state = self.state.lock();
+        if let AttemptStatus::Open(open) = &mut state.status {
             open.failed = open.failed.or(failed);
-            if let Some(tickets) = &mut open.tickets {
-                tickets.done = tickets.done.max(ticket);
-            }
         }
-        self.served.notify_waiters();
+        if let Lifecycle::CallLive(tickets) = &mut state.lifecycle {
+            tickets.done = tickets.done.max(ticket);
+        }
+        drop(state);
+        self.changed.notify_waiters();
     }
 }
 
 impl OpenAttempt {
-    /// Whether a use from a context at the epoch `pinned` is a use of this
-    /// attempt's running call.
-    fn is_current_call(&self, pinned: AttemptEpoch) -> bool {
-        self.epoch == pinned && self.tickets.is_some()
-    }
-
     /// Locks the used slots of the attempt's row in `tables`. An attempt
     /// without a row locks nothing.
     pub(super) fn lock<T: Tables>(&self, tables: &T) -> Locked<T> {
@@ -243,21 +319,6 @@ impl<'a> AttemptView<'a> {
     /// The gate itself, for the cleanup of an attempt or a run.
     pub(in crate::batch) fn gate(&self) -> &'a AttemptGate {
         self.gate
-    }
-
-    /// Whether the gate is open: an earlier call of the run opened it, and the
-    /// end has not closed it.
-    pub(in crate::batch) fn is_open(&self) -> bool {
-        matches!(self.gate.state.lock().status, AttemptStatus::Open(_))
-    }
-
-    /// Moves the open attempt to this view's epoch, the epoch of the run's
-    /// next call. The permit witnesses the held session gate.
-    pub(crate) fn next_call(&self, _permit: &OpPermit<'_>) {
-        if let AttemptStatus::Open(open) = &mut self.gate.state.lock().status {
-            open.epoch = self.pinned;
-            open.tickets = Some(Tickets::default());
-        }
     }
 
     /// Locks one slot of the open attempt's row with `lock`, under the gate
@@ -278,15 +339,19 @@ impl<'a> AttemptView<'a> {
         L: FnOnce(&Row) -> Result<R, E>,
     {
         let mut state = self.gate.state.lock();
+        if state.access(self.scope) == Access::Refused {
+            return Err(BatchAccessError::Terminated);
+        }
+        let live = state.live_tickets(self.scope).is_some();
         let open = match &mut state.status {
             AttemptStatus::NotStarted => return Err(BatchAccessError::Unregistered),
-            AttemptStatus::Closed { .. } => return Err(BatchAccessError::Terminated),
+            AttemptStatus::Phases { .. } => return Err(BatchAccessError::Terminated),
             AttemptStatus::Open(open) => open,
         };
         let Some(row) = open.row.as_ref().filter(|row| row.is_of(subscription)) else {
             return Err(BatchAccessError::Unregistered);
         };
-        if !open.is_current_call(self.pinned) {
+        if !live {
             return Err(BatchAccessError::Terminated);
         }
         let held = lock(row).map_err(|_| BatchAccessError::Busy)?;
@@ -304,13 +369,11 @@ impl<'a> AttemptView<'a> {
     where
         F: FnOnce(&mut HeldWork) -> R,
     {
-        let mut guard = self.gate.state.lock();
-        let state = &mut *guard;
-        match &state.status {
-            AttemptStatus::Open(open) if open.is_current_call(self.pinned) => {
-                Ok(change(&mut state.held))
-            }
-            AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Closed { .. } => {
+        let mut state = self.gate.state.lock();
+        let live = state.live_tickets(self.scope).is_some();
+        match state.status {
+            AttemptStatus::Open(_) if live => Ok(change(&mut state.held)),
+            AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Phases { .. } => {
                 Err(BatchAccessError::Terminated)
             }
         }
@@ -338,10 +401,11 @@ impl<'a> AttemptView<'a> {
         let gate = self.gate;
         let mut ticket = None;
         loop {
-            let mut served = pin!(gate.served.notified());
+            let mut served = pin!(gate.changed.notified());
             served.as_mut().enable();
             {
                 let mut guard = gate.state.lock();
+                let write = guard.access(self.scope) == Access::Write;
                 let state = &mut *guard;
                 let emptied = || Emptied {
                     returned: state.run.as_ref().and_then(RunState::returned),
@@ -350,10 +414,9 @@ impl<'a> AttemptView<'a> {
                 let open = match &mut state.status {
                     AttemptStatus::NotStarted => return Ok(emptied()),
                     AttemptStatus::Open(open) => open,
-                    AttemptStatus::Closed { .. } => return Err(StateAccessError::Terminated),
+                    AttemptStatus::Phases { .. } => return Err(StateAccessError::Terminated),
                 };
-                let Some(tickets) = open.tickets.as_mut().filter(|_| open.epoch == self.pinned)
-                else {
+                let (true, Lifecycle::CallLive(tickets)) = (write, &mut state.lifecycle) else {
                     return Err(StateAccessError::Terminated);
                 };
                 if let Some(error) = open.failed {
@@ -372,23 +435,6 @@ impl<'a> AttemptView<'a> {
             gate.asked.notify_waiters();
             served.await;
         }
-    }
-
-    /// Claims a row of the subscription of `tables`, and opens the gate for
-    /// this view's attempt with it. Only the leaf handler calls it: at the
-    /// start of a single attempt, and at the first call of a run. The end of
-    /// the attempt, the end of the run, `abort`, or `clear` closes the gate, so
-    /// no earlier attempt is open.
-    pub(super) async fn start_attempt<T: Tables>(&self, tables: &T) {
-        let row = OptionFuture::from(tables.subscription().map(BatchRegistration::claim)).await;
-        let mut state = self.gate.state.lock();
-        state.status = AttemptStatus::Open(OpenAttempt {
-            row,
-            epoch: self.pinned,
-            used: 0,
-            failed: None,
-            tickets: Some(Tickets::default()),
-        });
     }
 }
 
@@ -412,19 +458,20 @@ impl Sharing {
 ///
 /// The phases at the end of the attempt are phase time. The handler timeout
 /// does not cut them. Telemetry does not count them as handler time. Both
-/// read this start. The epoch check stops the phase start of an earlier
-/// attempt from applying to the next attempt.
+/// read this start. A reset clears it, so it never applies to the next
+/// attempt.
 pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return None;
     };
-    let view = session.attempt_view();
-    match view.gate.state.lock().status {
-        AttemptStatus::Closed { epoch, start } if epoch == view.pinned => Some(start),
-        AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Closed { .. } => None,
+    match session.attempt_view().gate.state.lock().status {
+        AttemptStatus::Phases { start } => Some(start),
+        AttemptStatus::NotStarted | AttemptStatus::Open(_) => None,
     }
 }
 
 mod run;
+mod scope;
 
 pub(crate) use run::{EarlierCalls, RunView, with_run_view};
+pub(crate) use scope::{Access, CallScope, HandleScope, LiveCall};

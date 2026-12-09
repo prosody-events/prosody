@@ -429,7 +429,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     Ok(())
 }
 
-/// Teardown fence plus graceful hook-window read: a current-pin handle
+/// Teardown fence plus graceful hook-window read: a current-scope handle
 /// captured before settle reads committed data during the hook window (the
 /// gate is Closed, reads allowed — graceful completion), then errors
 /// `Terminated` once the session is torn down (`terminate`, the sync half

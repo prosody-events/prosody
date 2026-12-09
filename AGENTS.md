@@ -560,12 +560,13 @@ Promote and the dedup record of a success retry every failure. Shutdown can stop
 
 Two residual order facts govern middleware placement:
   - `retry` stays OUTERMOST so each attempt is a fresh dispatch, isolated by
-    the `next_attempt` verb between attempts. Its `reset` transition does four
+    the `next_attempt` verb between attempts. Its `reset` transition does three
     things under one gate hold. It restores the failed attempt's stage,
-    discards its dirty overlay, bumps the attempt epoch, and reopens the
-    gate. A handle leaked past its
-    attempt is fenced (`Terminated`) instead of joining the next attempt's
-    transaction. `ReadUncommitted` writes of a failed attempt stay.
+    discards its dirty overlay, and opens the state for a new attempt. A
+    handle of an earlier attempt fails `Terminated` instead of joining the
+    next attempt's transaction. A handle from the handler's context fails
+    once its call returns. A handle from a middleware's context works until
+    the state closes. `ReadUncommitted` writes of a failed attempt stay.
   - The dedup filter sits INSIDE message-defer so a deferred reload's
     duplicate check sees the reload identity override. `dedup` is a stateless
     duplicate **filter** over the boundary-readable message marker; the settle

@@ -89,7 +89,7 @@ impl SettlementHandler for SkipReadProbe {
 }
 
 /// The rejected-stage arm fires `after_commit` through `fire_apply_hooks`. A
-/// nested retry advances the epoch and leaves the settle context stale. The
+/// nested retry resets the session and leaves the settle context stale. The
 /// stamp makes it current before the hook reads. Without the stamp, the
 /// read of the hook fails `Terminated`. The read must also return the committed base, not the
 /// rejected write.
@@ -138,8 +138,8 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
 
-    // A nested retry advances the epoch. `reset` discards the empty dirty
-    // overlay and advances the shared epoch, so this clone is stale. Buffer
+    // A nested retry resets the session. `reset` discards the empty dirty
+    // overlay and opens the next attempt, so this clone is stale. Buffer
     // the poisoned write through a current clone, which shares the dirty
     // overlay. The attempt stage then stages the write and hits the poison. The settle
     // still receives the stale clone.

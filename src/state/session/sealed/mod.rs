@@ -1,7 +1,7 @@
 use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::{AttemptView, EarlierCalls};
+use crate::batch::{AttemptView, CallScope, EarlierCalls};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
@@ -283,9 +283,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The admission proof store.
     type Checks: AdmissionChecks;
 
-    /// Closes the session's gate with one acquire and returns the permit. The
-    /// gate phase becomes `Closed`. The wait warnings name this session's
-    /// event and key. See [`SessionGate::close`].
+    /// Acquires the session's gate once, closes the state, and returns the
+    /// permit. A write then fails, and a read of the current attempt still
+    /// works. The wait warnings name this session's event and key. See
+    /// [`SessionGate::acquire`].
     fn close_gate(&self) -> impl Future<Output = OpPermit<'_>> + Send + use<'_, Self>;
 
     /// Ends a successful attempt. Closes the session gate and stages the
@@ -306,7 +307,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = StageStatus> + Send + use<'_, Self>;
 
     /// The attempt gate of the attempts' batch objects, seen from this clone's
-    /// attempt epoch.
+    /// scope.
     fn attempt_view(&self) -> AttemptView<'_>;
 
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
@@ -346,42 +347,41 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// stays.
     fn discard_dirty(&self, permit: &OpPermit<'_>);
 
-    /// Marks this session terminated. It is sync and idempotent. After it,
-    /// every op on any clone fails. A read and a `commit()` fail `Terminated`.
-    /// A mutation of a current clone past the closed gate fails
-    /// `SessionClosed`. It writes no epoch, so a stale clone stays blocked by
-    /// its old epoch.
+    /// Ends the event. It is sync and idempotent. After it, every op on every
+    /// clone fails `Terminated`. The `Drop` of
+    /// [`EventStateScope`](crate::state::manager::EventStateScope) calls it on
+    /// every exit of the dispatch.
     fn terminate(&self);
 
     /// Completes after [`Self::terminate`] has run. A detached checkpoint stops
     /// when it completes, so no step of the checkpoint outlives its event.
     fn ended(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// The attempt-boundary transition. Under **one** gate hold it reopens
-    /// the gate, restores this attempt's stage result, discards the dirty
-    /// store, and bumps the epoch. A stale queued write therefore cannot
-    /// arrive between the clear and the bump, and so it cannot survive into
-    /// the next attempt.
+    /// The attempt-boundary transition. Under **one** gate hold it restores
+    /// this attempt's stage result, discards the dirty store, and opens the
+    /// state for the next attempt. A stale queued write therefore cannot
+    /// arrive between the clear and the reopen, and so it cannot survive into
+    /// the next attempt. Each handle of an earlier attempt then fails
+    /// `Terminated`.
     ///
     /// The next attempt stage creates a new stage id, so each attempt stages
-    /// under its own id. This and [`next_call`](Self::next_call) are the
-    /// only places that bump the epoch, and this is the only place that
-    /// reopens the gate. A [`RepinProof`] value gates this method. So a bump
-    /// with no matching reset cannot happen outside the places that create the
-    /// value.
+    /// under its own id. A [`RepinProof`] value gates this method.
     fn reset(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// Advances a run to its next call. Under one gate hold, it merges the
-    /// call layer into the base, bumps the epoch, and moves the open attempt
-    /// gate to the new epoch. Unlike [`reset`](Self::reset), it keeps the
-    /// dirty store and the held work. So call k reads what calls 1 to k - 1
-    /// wrote. A rollback in call k discards only the writes of call k. A
-    /// handle of an earlier call fails `Terminated`.
-    fn next_call(&self, proof: RepinProof) -> impl Future<Output = ()> + Send + use<'_, Self>;
+    /// Merges the call layer of a run into the base, under one gate hold.
+    /// Unlike [`reset`](Self::reset), it keeps the dirty store and the held
+    /// work. So call k reads what calls 1 to k - 1 wrote. A rollback in call
+    /// k discards only the writes of call k.
+    fn next_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
-    /// A clone of this session at the live epoch. A [`RepinProof`] value gates
-    /// it.
+    /// A clone of this session with the middleware scope of the current
+    /// attempt. A [`RepinProof`] value gates it.
     fn repin(&self, proof: RepinProof) -> Self;
+
+    /// A clone of this session whose handles work only during the handler
+    /// call `call`. Only the leaf calls it, with the scope of the call that
+    /// it started.
+    fn in_call(&self, call: CallScope) -> Self;
 }
 
 /// The message dedup id of a session. It is not on [`StateLifecycle`], so

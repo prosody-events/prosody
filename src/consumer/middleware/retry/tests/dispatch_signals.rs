@@ -481,9 +481,9 @@ async fn shutdown_during_sleep_does_not_double_fire_apply_hook() -> Result<()> {
 //
 // The retry loop runs `next_attempt` at each attempt boundary. Its `reset`
 // transition discards the buffered dirty ops of the failed attempt under the
-// session gate. It also advances the attempt epoch before the next attempt
-// runs. Two things follow. The tests check both over a real keyed-state
-// session, through the leaf stage and `settle`. Other retry tests use the
+// session gate. It also opens the next attempt before that attempt runs. Two
+// things follow. The tests check both over a real keyed-state session, through
+// the leaf stage and `settle`. Other retry tests use the
 // inert `UnavailableState` session, whose stage result is always `Clean`.
 //
 //  * A later successful attempt stages only its own writes. The boundary

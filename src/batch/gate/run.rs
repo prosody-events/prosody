@@ -1,9 +1,8 @@
 //! The run state of an attempt gate: the call count, the handler timeout, and
 //! the dedup ids of a run.
 //!
-//! A run keeps its gate open from its first call to its end. Between two
-//! calls, [`super::AttemptView::next_call`] moves the open attempt to the epoch
-//! of the next call, so a handle of an earlier call fails `Terminated`.
+//! A run keeps its gate open from its first call to its end. Each call starts
+//! with its own epoch, so a handle of an earlier call fails `Terminated`.
 
 use super::{AttemptGate, AttemptStatus};
 use crate::batch::tables::{Locked, Tables};
@@ -91,25 +90,16 @@ impl RunView<'_> {
     /// Counts one call of the run that returned, and locks the used slots of
     /// the open attempt in `tables`. Returns the calls of the run so far, or
     /// zero outside a run.
-    ///
-    /// The end of the call drops its tickets, so a commit that still waits
-    /// wakes and gets `Terminated`. No serve answers a ticket of the call
-    /// after it returns.
     pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
         let mut state = self.0.state.lock();
         let calls = state.run.as_mut().map_or(0, |run| {
             run.calls += 1;
             run.calls
         });
-        let locked = match &mut state.status {
-            AttemptStatus::Open(open) => {
-                open.tickets = None;
-                open.lock(tables)
-            }
-            AttemptStatus::NotStarted | AttemptStatus::Closed { .. } => Default::default(),
+        let locked = match &state.status {
+            AttemptStatus::Open(open) => open.lock(tables),
+            AttemptStatus::NotStarted | AttemptStatus::Phases { .. } => Default::default(),
         };
-        drop(state);
-        self.0.served.notify_waiters();
         (locked, calls)
     }
 

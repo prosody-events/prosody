@@ -1,6 +1,7 @@
 //! The context that the leaf gives to the handler.
 
 use super::BatchAccessError;
+use super::gate::CallScope;
 use super::held::{Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
@@ -25,12 +26,31 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub struct HoldingContext<C, O> {
     inner: C,
     outbox: O,
+    /// `Some` during a handler call: the state handles of this context work
+    /// only during that call. `None` in a hook: the handles keep the scope of
+    /// the inner context.
+    call: Option<CallScope>,
 }
 
 impl<C: EventContext, O> HoldingContext<C, O> {
-    /// The context of a handler call over `inner`, whose sends go to `outbox`.
-    pub(crate) fn new(inner: C, outbox: O) -> Self {
-        Self { inner, outbox }
+    /// The context over `inner`, whose sends go to `outbox`. The leaf gives
+    /// each handler call its `call` scope. Hooks and contexts without a
+    /// session pass `None`.
+    pub(crate) fn new(inner: C, outbox: O, call: Option<CallScope>) -> Self {
+        Self {
+            inner,
+            outbox,
+            call,
+        }
+    }
+
+    /// The session of this context, with the scope of its call.
+    fn session(&self) -> Result<C::State, StateAccessError> {
+        let session = self.inner.state(Registered::new(LifecycleAccess))?;
+        Ok(match self.call {
+            Some(call) => session.in_call(call),
+            None => session,
+        })
     }
 
     /// Holds an application timer call: `change` applies it to the held
@@ -41,21 +61,17 @@ impl<C: EventContext, O> HoldingContext<C, O> {
     {
         timer_type.is_application()
             && !self.inner.should_cancel()
-            && self
-                .inner
-                .state(Registered::new(LifecycleAccess))
-                .is_ok_and(|session| {
-                    session
-                        .attempt_view()
-                        .held_work(|held| held.hold_timer(change))
-                        .is_ok()
-                })
+            && self.session().is_ok_and(|session| {
+                session
+                    .attempt_view()
+                    .held_work(|held| held.hold_timer(change))
+                    .is_ok()
+            })
     }
 
     /// Holds `record` in the attempt of this context.
     fn push(&self, record: Record) -> Result<(), BatchAccessError> {
-        self.inner
-            .state(Registered::new(LifecycleAccess))
+        self.session()
             .map_err(|_| BatchAccessError::Terminated)?
             .attempt_view()
             .held_work(|held| held.push(record))
@@ -150,9 +166,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, C::Error>> + Send + 'static {
         let read = self.inner.scheduled(timer_type);
-        let session = timer_type
-            .is_application()
-            .then(|| self.inner.state(Registered::new(LifecycleAccess)));
+        let session = timer_type.is_application().then(|| self.session());
         async move {
             let mut times = read.await?;
             if let Some(Ok(session)) = session {
@@ -189,10 +203,17 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     where
         DESC: StateDescriptor,
     {
-        self.inner.state(registered)
+        match self.call {
+            Some(_) => registered.descriptor().bind(&self.session()?),
+            None => self.inner.state(registered),
+        }
     }
 
     fn redispatch(&self, proof: RepinProof) -> Self {
-        Self::new(self.inner.redispatch(proof), self.outbox.clone())
+        Self {
+            inner: self.inner.redispatch(proof),
+            outbox: self.outbox.clone(),
+            call: self.call,
+        }
     }
 }

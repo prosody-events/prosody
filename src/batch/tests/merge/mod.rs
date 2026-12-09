@@ -323,7 +323,7 @@ impl<S: Subject> Harness<'_, S> {
     async fn run_calls<F, K>(
         &self,
         calls: usize,
-        mut context: Context,
+        context: Context,
         handler: impl Fn(usize) -> K,
         join: bool,
     ) -> Outcome<S::Tables>
@@ -336,7 +336,7 @@ impl<S: Subject> Harness<'_, S> {
         });
         for index in 0..calls {
             if index > 0 {
-                context = next_call(context).await;
+                next_call(&context).await;
             }
             let limit = with_run_view(&context, |gate| gate.call_allowance(TIMEOUT));
             let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());

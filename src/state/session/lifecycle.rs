@@ -7,7 +7,7 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::AttemptView;
+use crate::batch::{AttemptView, CallScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::error::RetryAlert;
@@ -38,9 +38,10 @@ where
     async fn close_gate(&self) -> OpPermit<'_> {
         let event = self.inner.event;
         let key = &self.inner.state_key.key;
-        self.inner
+        let permit = self
+            .inner
             .gate
-            .close(|waited_s| {
+            .acquire(|waited_s| {
                 warn!(
                     event = ?event,
                     key = %key,
@@ -50,7 +51,9 @@ where
                      the handler await every state call."
                 );
             })
-            .await
+            .await;
+        self.inner.attempt_gate.close_state();
+        permit
     }
 
     async fn stage_attempt(&self, run: LaterIds) -> StageStatus {
@@ -92,7 +95,7 @@ where
     }
 
     fn attempt_view(&self) -> AttemptView<'_> {
-        self.inner.attempt_gate.attempt_view(self.pinned)
+        self.inner.attempt_gate.attempt_view(self.scope)
     }
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
@@ -129,21 +132,21 @@ where
     }
 
     fn terminate(&self) {
-        self.inner.ended.set();
+        self.inner.attempt_gate.end();
     }
 
     async fn ended(&self) {
-        self.inner.ended.wait().await;
+        self.inner.attempt_gate.ended().await;
     }
 
-    async fn reset(&self, proof: RepinProof) {
-        // One gate hold spans the restore, the discard, and the epoch bump.
+    async fn reset(&self, _proof: RepinProof) {
+        // One gate hold spans the restore, the discard, and the reopen.
         // Separate steps would let a stale queued write take the gate after
-        // the clear. That write would buffer under the old epoch and survive
-        // into the next attempt. The hold also waits for each running session
-        // op, so the discard sees no concurrent write. A handler must not hold
-        // a session op without polling it.
-        let permit = self.inner.gate.open(&proof).await;
+        // the clear. That write would then survive into the next attempt. The
+        // hold also waits for each running session op, so the discard sees no
+        // concurrent write. A handler must not hold a session op without
+        // polling it.
+        let permit = self.inner.gate.read().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
         let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
@@ -151,26 +154,28 @@ where
         })
         .await;
         self.discard_dirty(&permit);
-        self.bump_epoch();
+        self.inner.attempt_gate.reopen();
     }
 
-    async fn next_call(&self, _proof: RepinProof) {
-        let permit = self.permit().await;
+    async fn next_call(&self) {
+        let _permit = self.permit().await;
         let (dirty, state_key) = (self.inner.overlay.dirty(), &self.inner.state_key);
         for (state_type, name) in dirty.call().touched_collections(&state_key.key) {
             dirty.merge_call_layer(&CollectionId::new(state_key.clone(), state_type, name));
         }
-        self.bump_epoch();
-        self.inner
-            .attempt_gate
-            .attempt_view(self.current_epoch())
-            .next_call(&permit);
     }
 
     fn repin(&self, _proof: RepinProof) -> Self {
         Self {
             inner: self.inner.clone(),
-            pinned: self.current_epoch(),
+            scope: self.inner.attempt_gate.dispatch_scope(),
+        }
+    }
+
+    fn in_call(&self, call: CallScope) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scope: call.into(),
         }
     }
 }

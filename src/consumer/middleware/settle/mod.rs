@@ -15,8 +15,8 @@
 //! shapes in [`sources`]. A rejected stage records no dedup id. The sources
 //! commit only after state resolution.
 //!
-//! Apply hooks run after the permit drops. The boundary re-pins their context
-//! so reads observe the settled state.
+//! Apply hooks run after the permit drops. The boundary gives their context the
+//! current middleware scope, so reads observe the settled state.
 //!
 //! A whole checkpoint in a run also records the dedup ids of the messages
 //! that it completed, through [`checkpoint`].
@@ -104,10 +104,10 @@ pub(crate) trait SettlementHandler: FallibleHandler {
 /// capability. The sealed lifecycle carries it in its write signature.
 pub struct MarkerWrite(());
 
-/// The privilege to move a session epoch and to re-pin a context to it.
-/// Only this module can construct it, in `next_attempt`, `next_call`, and
-/// `fire_apply_hooks`. No other code can advance an epoch without a re-pin,
-/// and a leaked stale context clone cannot re-pin itself.
+/// The privilege to open a session for the next attempt, and to give a
+/// context the middleware scope of the current attempt. Only this module can
+/// construct it, in `next_attempt` and `fire_apply_hooks`. A leaked clone of
+/// an earlier scope cannot give itself the current scope.
 ///
 /// It is `pub` because the public [`EventContext::redispatch`] names it.
 pub struct RepinProof(());
@@ -121,10 +121,10 @@ impl RepinProof {
 }
 
 /// The step between two attempts. Consumes the context of attempt N, runs
-/// the session reset, and returns the context of attempt N + 1, re-pinned
-/// after the reset. It keeps the cancel flag, because the outer layers that
-/// cancel own it. An invalidated context has no session, so it only
-/// rebuilds.
+/// the session reset, and returns the context of attempt N + 1, with the
+/// middleware scope of that attempt. It keeps the cancel flag, because the
+/// outer layers that cancel own it. An invalidated context has no session, so
+/// it only rebuilds.
 pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     if let Ok(session) = settle_lifecycle(&context) {
         session.reset(RepinProof(())).await;
@@ -132,14 +132,14 @@ pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     context.redispatch(RepinProof(()))
 }
 
-/// The step between two calls of a run. Consumes the context of call k. Moves
-/// the session to the next epoch and keeps its dirty overlay. Returns the
-/// context of call k + 1. A handle of call k then fails `Terminated`.
-pub(crate) async fn next_call<C: EventContext>(context: C) -> C {
-    if let Ok(session) = settle_lifecycle(&context) {
-        session.next_call(RepinProof(())).await;
+/// The step between two calls of a run. Merges the writes of call k into the
+/// base of the buffer, and keeps the dirty overlay. The context keeps its
+/// scope. The leaf gives each call a new call scope, so a handle of call k
+/// fails in call k + 1.
+pub(crate) async fn next_call<C: EventContext>(context: &C) {
+    if let Ok(session) = settle_lifecycle(context) {
+        session.next_call().await;
     }
-    context.redispatch(RepinProof(()))
 }
 
 /// Checkpoints the whole attempt of `context`. Then records the dedup ids of
@@ -413,11 +413,10 @@ fn record_required<L: StateLifecycle>(
 /// Commit hooks fire in offset order, and abort hooks fire newest first. This
 /// is the only site that fires an apply hook.
 ///
-/// Each hook gets the context re-pinned to the current epoch, through a
-/// [`RepinProof`]. Inner retry resets advance the shared epoch, so the final
-/// context can have an old epoch, and each hook read would fail `Terminated`.
-/// The re-pin writes no epoch, because the closed gate lets no further
-/// attempt begin. A leaked clone keeps its old pin.
+/// Each hook gets the context with the middleware scope of the current
+/// attempt, through a [`RepinProof`]. Inner retry resets open new attempts, so
+/// the final context can have an old scope, and each hook read would fail
+/// `Terminated`. A leaked clone keeps its old scope.
 async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,

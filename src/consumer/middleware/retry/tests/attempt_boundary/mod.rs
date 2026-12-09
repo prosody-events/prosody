@@ -150,8 +150,8 @@ impl FallibleHandler for AttemptAwareHandler {
 }
 
 /// Retry over a real session. Attempt 1 buffers `cart` and fails `Transient`.
-/// `next_attempt` calls `reset`, which discards the write and advances the
-/// epoch.
+/// `next_attempt` calls `reset`, which discards the write and opens the next
+/// attempt.
 ///
 /// Attempt 2 stages `wishlist` and succeeds. The leaf stages only the
 /// work of attempt 2. `settle` promotes it and records the marker of the final
@@ -365,18 +365,18 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
     Ok(())
 }
 
-/// The final hook reads the settled state. A nested inner retry advances the
-/// epoch during the outer attempt, so the final context of the outer attempt
-/// is stale. The settle step gives the hook a current context, so the read of
-/// `after_commit` still sees the settled `wishlist`. Without the `redispatch`
-/// stamp in `fire_apply_hooks`, the read fails `Terminated`.
+/// The final hook reads the settled state. A nested inner retry opens new
+/// attempts during the outer attempt, so the final context of the outer
+/// attempt is stale. The settle step gives the hook a current context, so the
+/// read of `after_commit` still sees the settled `wishlist`. Without the
+/// `redispatch` stamp in `fire_apply_hooks`, the read fails `Terminated`.
 #[tokio::test]
 async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
     let handler = FinalHookReadHandler { read: read.clone() };
-    // Inner retry (FallibleHandler) drives the attempts and bumps the
-    // shared epoch; the outer retry (EventHandler) settles on its own
-    // attempt-1 context, now stale relative to the inner's bumps.
+    // Inner retry (FallibleHandler) drives the attempts and resets the
+    // session; the outer retry (EventHandler) settles on its own
+    // attempt-1 context, now stale relative to the inner's resets.
     let nested = create_retry_handler(create_retry_handler(LeafHandler::new(handler), 10), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;
@@ -388,8 +388,8 @@ async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     assert_eq!(
         read.lock().clone(),
         Some(ReadObs::Value(Some(json!({ "attempt": 2_i32 })))),
-        "the stamp re-pins the final hook current, so its read sees the settled wishlist despite \
-         the inner retry's epoch bump",
+        "the stamp gives the final hook the current scope, so its read sees the settled wishlist \
+         despite the inner retry's resets",
     );
     assert_eq!(
         committed_json_value(&cell_store, state_key, "wishlist").await?,

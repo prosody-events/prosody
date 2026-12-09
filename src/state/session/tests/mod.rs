@@ -46,6 +46,7 @@ mod counts;
 mod lifecycle;
 mod multi;
 mod retry;
+mod scopes;
 mod stage;
 
 const VALUE_NAME: &str = "cart";

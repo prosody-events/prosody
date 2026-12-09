@@ -91,8 +91,8 @@ impl FallibleHandler for IntermediateHookHandler {
 }
 
 /// The intermediate hook is state-dead: the between-attempts `after_abort`
-/// holds the EXPIRED pre-verb context (pinned at the failed attempt, the
-/// epoch already bumped), so both its `get()` and its `commit()` error
+/// holds the EXPIRED pre-verb context (the scope of the failed attempt, after
+/// the reset opened the next one), so both its `get()` and its `commit()` error
 /// `Terminated` and its `commit()` has zero durable effect — a mid-loop
 /// commit of the failed attempt's overlay is impossible. With
 /// `succeed_on = 3`, attempts 1 and 2 fail so two intermediate hooks fire,

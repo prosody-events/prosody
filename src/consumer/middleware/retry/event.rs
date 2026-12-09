@@ -46,7 +46,7 @@ async fn finish<T, C, G>(
     G: Uncommitted + Send,
     T: SettlementHandler,
 {
-    // Settle on the FINAL dispatch context (a fresh re-pinned Arc for a
+    // Settle on the FINAL dispatch context (a fresh redispatched Arc for a
     // retried event), not the original `context`: a leaked attempt-1 clone
     // could have invalidated the original's shared Arc, which would strand
     // the real attempt's dirty overlay at settle.

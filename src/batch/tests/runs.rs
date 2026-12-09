@@ -111,7 +111,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         ..PLAIN
     });
     let (handles, tables) = S::subscribe(defs, &log)?;
-    let mut context = context(StageStatus::Ready);
+    let context = context(StageStatus::Ready);
     context
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
@@ -121,7 +121,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
     let mut leaked = None;
     for (index, &(used, checkpoint)) in script.calls.iter().enumerate() {
         if index > 0 {
-            context = next_call(context).await;
+            next_call(&context).await;
         }
         if let Some(earlier) = leaked.take() {
             let access = S::refusal(&earlier, &handles, 0);

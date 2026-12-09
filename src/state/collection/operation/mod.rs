@@ -173,8 +173,8 @@ impl<'a, S: WritableStateSession, L> WriteOperation<'a, S, L> {
     ///
     /// # Errors
     ///
-    /// The final fence's refusal: a stale attempt, a closed session, or
-    /// termination. Nothing is replayed in that case.
+    /// The final fence's refusal: a handle whose scope ended, a closed session,
+    /// or termination. Nothing is replayed in that case.
     pub(super) fn merge(self) -> Result<(), StateAccessError> {
         let session = self.collection.session();
         let (state_type, name) = (self.collection.state_type(), self.collection.name());

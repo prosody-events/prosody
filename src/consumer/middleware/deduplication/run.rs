@@ -6,9 +6,9 @@
 //! returns the error.
 //!
 //! The fold calls the inner handler once for each message, in offset order,
-//! on one session. Between two calls, the session moves to the next call's
-//! epoch and keeps its dirty overlay. After each call, the fold stops the run
-//! on these rules, in this order:
+//! on one session. Between two calls, the session merges the writes of the
+//! earlier call and keeps its dirty overlay. After each call, the fold stops
+//! the run on these rules, in this order:
 //!
 //! - A terminal error abandons the run.
 //! - A failed call, or an output that does not settle the event, splits the
@@ -93,15 +93,14 @@ where
             context: &context,
         };
 
-        let mut call_context = context.clone();
         let call = |context: &C, message: &Source<T::Payload>| {
             let call = self.inner.call(context.clone(), message.message().clone());
             call.instrument(message.span())
         };
-        let first = match step::<T>(call(&call_context, run.head()).await) {
+        let first = match step::<T>(call(&context, run.head()).await) {
             AfterCall::Next(output) => output,
             AfterCall::Stop(stop, result) => {
-                return stopped(&self.inner, call_context, stop, run, vec![result]).await;
+                return stopped(&self.inner, context.clone(), stop, run, vec![result]).await;
             }
         };
         let mut rest = Vec::with_capacity(len - 1);
@@ -111,21 +110,21 @@ where
             if cut.is_some() {
                 break;
             }
-            call_context = next_call(call_context).await;
-            match step::<T>(call(&call_context, &run.messages()[index]).await) {
+            next_call(&context).await;
+            match step::<T>(call(&context, &run.messages()[index]).await) {
                 AfterCall::Next(output) => rest.push(output),
                 AfterCall::Stop(stop, result) => {
                     let calls = once(Ok(first))
                         .chain(rest.into_iter().map(Ok))
                         .chain(once(result))
                         .collect();
-                    return stopped(&self.inner, call_context, stop, run, calls).await;
+                    return stopped(&self.inner, context.clone(), stop, run, calls).await;
                 }
             }
         }
 
         let ran = rest.len() + 1;
-        match self.inner.end(call_context.clone(), &run, ran, first).await {
+        match self.inner.end(context.clone(), &run, ran, first).await {
             Ok(first) => {
                 RunOutcome::map(run.ended(first, rest, cut), Some, DeduplicationError::Inner)
             }
@@ -136,7 +135,7 @@ where
                     Stop::Split(SplitCause::EndFailed)
                 };
                 let calls = once(ended).chain(rest.into_iter().map(Ok)).collect();
-                stopped(&self.inner, call_context, stop, run, calls).await
+                stopped(&self.inner, context.clone(), stop, run, calls).await
             }
         }
     }

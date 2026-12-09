@@ -276,6 +276,8 @@ count.set(json!(current + 1)).await?;
 # Ok(()) } }
 ```
 
+A state handle works only during the handler call that got it. Await all state work before the handler returns. A task that keeps a handle after the handler returns gets `Terminated`.
+
 Keyed-state cache settings are listed in [CONFIGURATION.md](CONFIGURATION.md#keyed-state).
 
 ### Query collection state

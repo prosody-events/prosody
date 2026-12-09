@@ -1,6 +1,6 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
-use crate::batch::{self, AttemptGate};
+use crate::batch::{self, AttemptGate, CallScope, HandleScope};
 use crate::consumer::middleware::{MarkerWrite, RepinProof};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -13,13 +13,12 @@ use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
 use crate::state::session::{
-    AttemptEpoch, MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageStatus,
+    MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageStatus,
 };
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
-use parking_lot::Mutex;
 use std::fmt;
 use std::future::{Future, pending, ready};
 use std::ops::{Deref, DerefMut};
@@ -38,10 +37,8 @@ pub struct UnavailableState<P> {
     gate: Arc<SessionGate>,
     /// The attempt gate that a test leaf with batch tables arms.
     attempt_gate: Arc<AttemptGate>,
-    /// The attempt epoch of this stub's view of the attempt gate.
-    pinned: AttemptEpoch,
-    /// The live epoch, which a next call of a run moves. Clones share it.
-    epoch: Arc<Mutex<AttemptEpoch>>,
+    /// The scope of this stub's view of the attempt gate.
+    scope: HandleScope,
     /// The status that every attempt stage returns.
     status: StageStatus,
     /// How long each attempt stage takes.
@@ -57,25 +54,24 @@ where
     /// Creates the stateless stub.
     #[must_use]
     pub fn new() -> Self {
+        let attempt_gate = Arc::new(AttemptGate::default());
         Self {
             loader: MemoryLoader::new(),
             gate: Arc::new(SessionGate::new()),
-            attempt_gate: Arc::new(AttemptGate::default()),
-            pinned: AttemptEpoch::INITIAL,
-            epoch: Arc::new(Mutex::new(AttemptEpoch::INITIAL)),
+            scope: attempt_gate.dispatch_scope(),
+            attempt_gate,
             status: StageStatus::Ready,
             stage: Duration::ZERO,
             staged: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// A stub of the next attempt epoch on the same attempt gate.
+    /// Opens the next attempt on the same attempt gate, and returns its stub.
     #[must_use]
     pub fn next_attempt(&self) -> Self {
-        let pinned = self.pinned.next();
+        self.attempt_gate.reopen();
         Self {
-            pinned,
-            epoch: Arc::new(Mutex::new(pinned)),
+            scope: self.attempt_gate.dispatch_scope(),
             ..self.clone()
         }
     }
@@ -299,7 +295,9 @@ where
 
     async fn close_gate(&self) -> OpPermit<'_> {
         // Inert session: nothing contends, so no wait tags are needed.
-        self.gate.close(|_waited_s| {}).await
+        let permit = self.gate.acquire(|_waited_s| {}).await;
+        self.attempt_gate.close_state();
+        permit
     }
 
     async fn stage_attempt(&self, _run: LaterIds) -> StageStatus {
@@ -311,7 +309,7 @@ where
     }
 
     fn attempt_view(&self) -> batch::AttemptView<'_> {
-        self.attempt_gate.attempt_view(self.pinned)
+        self.attempt_gate.attempt_view(self.scope)
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
@@ -345,21 +343,23 @@ where
         pending()
     }
 
-    async fn reset(&self, _proof: RepinProof) {}
-
-    async fn next_call(&self, _proof: RepinProof) {
-        let permit = self.gate.read().await;
-        let next = {
-            let mut epoch = self.epoch.lock();
-            *epoch = epoch.next();
-            *epoch
-        };
-        self.attempt_gate.attempt_view(next).next_call(&permit);
+    async fn reset(&self, _proof: RepinProof) {
+        let _permit = self.gate.read().await;
+        self.attempt_gate.reopen();
     }
+
+    async fn next_call(&self) {}
 
     fn repin(&self, _proof: RepinProof) -> Self {
         Self {
-            pinned: *self.epoch.lock(),
+            scope: self.attempt_gate.dispatch_scope(),
+            ..self.clone()
+        }
+    }
+
+    fn in_call(&self, call: CallScope) -> Self {
+        Self {
+            scope: call.into(),
             ..self.clone()
         }
     }

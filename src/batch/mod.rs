@@ -97,14 +97,14 @@ pub use error::{
     FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
 pub(crate) use gate::{
-    AttemptGate, AttemptView, EarlierCalls, Emptied, RunView, phase_start, with_run_view,
+    Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
+    phase_start, with_run_view,
 };
 pub(crate) use held::{EnqueueError, Outbox, Record};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
 pub(crate) use set::{BatchSettings, MAX_PLACES, register};
-pub(crate) use signal::Latch;
 pub use signal::Signal;
 use table::Table;
 pub(crate) use tables::Tables;

@@ -122,9 +122,9 @@ pub(crate) async fn in_phases<C: EventContext, F: Future>(
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         bail!("the context has no session");
     };
-    let holds = session.attempt_view();
-    holds.start_attempt(&()).await;
-    drop(holds.gate().close());
+    let gate = session.attempt_view().gate();
+    drop(gate.start_call(&()).await);
+    drop(gate.take_attempt());
     Ok(work.await)
 }
 

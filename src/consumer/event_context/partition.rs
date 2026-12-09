@@ -175,7 +175,7 @@ where
     /// *signal* is shared event-wide but resettable via
     /// [`uncancel`](EventContext::uncancel), so it is not an enduring fence.
     /// Cross-attempt / post-event fencing for keyed-state ops is owned by the
-    /// session (epoch pin, gate, termination), not by this method.
+    /// session (its lifecycle and termination), not by this method.
     ///
     /// Crate-internal: the partition loop is the sole caller, once per event
     /// after dispatch returns. Keeping it off the public [`EventContext`] trait
@@ -223,9 +223,9 @@ where
             return self.clone();
         };
         // A FRESH outer `Arc<ArcSwapOption<Inner>>`: leaked clones of the prior
-        // context share the OLD Arc (old session, old pin) and stay fenced,
-        // while the re-pinned session shares the SAME `SessionInner`
-        // (dirty/gate/oracle/epoch) — only its `pinned` epoch differs.
+        // context share the OLD Arc (old session, old scope) and stay fenced,
+        // while the new session shares the SAME `SessionInner`. Only its scope
+        // differs.
         let repinned = Inner {
             key: inner.key.clone(),
             shutdown_rx: inner.shutdown_rx.clone(),

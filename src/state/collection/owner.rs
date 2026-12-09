@@ -237,9 +237,9 @@ where
 }
 
 /// Guards every owner command: a session whose partition is shutting down,
-/// whose event is cancelled, or whose pinned attempt epoch no longer matches
-/// the live one (a handle or stream leaked past its dispatch attempt) refuses
-/// with [`StateAccessError::Terminated`]. The published reader has no such
+/// whose event is cancelled, or whose scope no longer allows a read (a handle
+/// or stream leaked past its scope) refuses with
+/// [`StateAccessError::Terminated`]. The published reader has no such
 /// state, so its engine needs no counterpart.
 ///
 /// # Errors
@@ -249,7 +249,7 @@ fn ensure_live<B, L>(session: &KeyedStateSession<B, L>) -> Result<(), StateAcces
 where
     B: StateBackend,
 {
-    if session.is_terminated() || !session.attempt_current() {
+    if session.is_terminated() {
         return Err(StateAccessError::Terminated);
     }
     Ok(())

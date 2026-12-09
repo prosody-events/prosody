@@ -39,18 +39,16 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(HoldingContext<C, O>) -> F,
 {
-    let holding = HoldingContext::new(context.clone(), outbox.clone());
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
-        return call(holding)
+        return call(HoldingContext::new(context.clone(), outbox.clone(), None))
             .await
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    if !view.is_open() {
-        view.start_attempt(tables).await;
-    }
-    let (result, failed) = serve(view.gate(), tables, &context, outbox, pin!(call(holding))).await;
+    let live = view.gate().start_call(tables).await;
+    let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
+    let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
     if let Some(failure) = failed {
         return Err(AttemptError::Phase { output, failure });
@@ -100,7 +98,7 @@ pub(crate) async fn abort_run<T: Tables, C: EventContext>(tables: &T, context: &
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return;
     };
-    let (held, ..) = AttemptCleanup::new(session.attempt_view().gate(), tables).close();
+    let (held, ..) = AttemptCleanup::new(session.attempt_view().gate(), tables).take_attempt();
     T::abort(held).await;
 }
 

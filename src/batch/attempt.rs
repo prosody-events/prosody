@@ -4,7 +4,7 @@
 use super::Flushed;
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
-use super::gate::{AttemptGate, OpenAttempt, Sharing};
+use super::gate::{AttemptGate, LiveCall, OpenAttempt, Sharing};
 use super::held::{Outbox, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
@@ -41,10 +41,13 @@ impl<'a, T: Tables> AttemptCleanup<'a, T> {
         }
     }
 
-    /// Closes the attempt gate and locks the used slots for the phases. Takes
-    /// the work that no serve moved out, and the [`Sharing`] of the phases.
-    pub(super) fn close(&mut self) -> (T::Entries, Option<&'static str>, Unflushed, Sharing) {
-        let Some((open, unflushed, share)) = self.gate.close() else {
+    /// Takes the open attempt out of the gate and locks the used slots for
+    /// the phases. Takes the work that no serve moved out, and the
+    /// [`Sharing`] of the phases.
+    pub(super) fn take_attempt(
+        &mut self,
+    ) -> (T::Entries, Option<&'static str>, Unflushed, Sharing) {
+        let Some((open, unflushed, share)) = self.gate.take_attempt() else {
             return Default::default();
         };
         let (held, guard_alive) = self.open.insert(open).lock(self.tables);
@@ -61,7 +64,7 @@ impl<T: Tables> Drop for AttemptCleanup<'_, T> {
         }) = self
             .open
             .take()
-            .or_else(|| self.gate.close().map(|(open, ..)| open))
+            .or_else(|| self.gate.take_attempt().map(|(open, ..)| open))
         {
             self.tables.clear(&row, used);
         }
@@ -102,19 +105,19 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(HoldingContext<C, O>) -> F,
 {
-    let holding = HoldingContext::new(context.clone(), outbox.clone());
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         // An invalidated context has no session, so it holds and stages
         // nothing.
-        return call(holding)
+        return call(HoldingContext::new(context.clone(), outbox.clone(), None))
             .await
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    view.start_attempt(tables).await;
+    let live = view.gate().start_call(tables).await;
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
-    let (result, failed) = serve(view.gate(), tables, &context, outbox, pin!(call(holding))).await;
+    let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
+    let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
@@ -124,7 +127,7 @@ where
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
     };
-    let (held, ..) = cleanup.close();
+    let (held, ..) = cleanup.take_attempt();
     T::abort(held).await;
     Err(error)
 }
@@ -148,7 +151,7 @@ where
     C: EventContext,
 {
     let started = Instant::now();
-    let (mut held, guard_alive, unflushed, share) = cleanup.close();
+    let (mut held, guard_alive, unflushed, share) = cleanup.take_attempt();
     let failure = if let Some(batch) = guard_alive {
         Some(PhaseFailure::GuardAlive { batch })
     } else {
@@ -174,9 +177,10 @@ where
 ///
 /// The leaf handler serves the commits, because only the leaf handler knows
 /// the batch types. The caller pins the call, so the attempt's future holds it
-/// once.
+/// once. The call returns when `serve` returns or drops, because `serve` owns
+/// its [`LiveCall`].
 pub(super) async fn serve<T, C, O, F>(
-    gate: &AttemptGate,
+    live: LiveCall<'_>,
     tables: &T,
     context: &C,
     outbox: &O,
@@ -188,6 +192,7 @@ where
     O: Outbox<C::Payload>,
     F: Future,
 {
+    let gate = live.gate();
     loop {
         let ((mut held, guard_alive), unflushed, ticket) = select! {
             biased;

@@ -1,11 +1,13 @@
 use super::*;
+use crate::state::descriptor::tests::session_parts;
+use crate::state::session::KeyedStateSession;
 
 #[tokio::test]
 async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Result<()> {
     let (context, _cell_store, _floor_id, _pending_id) = two_collections().await?;
     let (g, committed, _aborted) = guard();
-    // A current-pin handle leaked past the hook: settle never bumps the
-    // epoch, so this clone stays current through settlement.
+    // A current handle leaked past the hook: settle never resets the
+    // session, so this clone stays current through settlement.
     let leaked: Handle = handle(&context, FLOOR)?;
     let session = context.test_lifecycle().map_err(|e| eyre!("bind: {e}"))?;
 
@@ -21,11 +23,11 @@ async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Resul
         "the hook-window read returns committed data (graceful completion)",
     );
 
-    // Before teardown the leaked current-pin handle still reads committed.
+    // Before teardown the leaked current-scope handle still reads committed.
     assert_eq!(
         leaked.get().await.map_err(|e| e.to_string()),
         Ok(Some(json!("floor"))),
-        "a current-pin read is admitted before teardown",
+        "a current-scope read is admitted before teardown",
     );
 
     // Teardown: the scope's Drop flips termination synchronously.
@@ -37,30 +39,32 @@ async fn leaked_handle_reads_in_window_then_terminated_after_teardown() -> Resul
     }
 }
 
-/// Current-pin precedence under shutdown: after settle closes the gate,
-/// a current-pin mutation errors `SessionClosed` even when the session is
-/// also terminated, because `mutate_permit` checks the closed gate before
-/// the termination watch. The stale-pin `Terminated`-not-`SessionClosed`
-/// half is pinned in
+/// A mutation of the current attempt after settle closes the state errors
+/// `SessionClosed`, even when the event is also cancelled, because
+/// `mutate_permit` checks the close before the termination watch. After the
+/// end of the event, the same mutation errors `Terminated`. The stale-scope
+/// half is in
 /// `gate_suite::stale_mutator_on_closed_session_is_terminated_not_closed`.
-/// Falsify by swapping the closed/termination order in `mutate_permit`: the
-/// current-pin mutation then hits the termination check first and errors
-/// `Terminated`. (Swapping pin/closed is inert here — the handle is
-/// current-pin, so the pin check never fires; that ordering is the
-/// stale-pin sibling's to pin, above.)
+/// Falsify by checking the termination watch before the close in
+/// `check_write_admission`: the first mutation then errors `Terminated`.
 #[tokio::test]
-async fn current_pin_hook_mutation_is_closed_even_under_shutdown() -> Result<()> {
-    let (context, _cell_store, _floor_id, _pending_id) = two_collections().await?;
+async fn current_hook_mutation_is_closed_even_when_cancelled() -> Result<()> {
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
+    let state_key = StateKey::new(Uuid::from_u128(0x5D), Arc::from("user-1"));
+    let (parts, _cells) = session_parts(MemoryLoader::new(), registry, state_key, true);
+    let session = KeyedStateSession::new(parts);
+    let context: Ctx = MockEventContext::new().with_session(session.clone());
     let leaked: Handle = handle(&context, PENDING)?;
-    let session = context.test_lifecycle().map_err(|e| eyre!("bind: {e}"))?;
-    // Close the gate the way settle does (acquire, mark Closed, drop the
-    // permit before the mutation), then flip termination: the gate stays
-    // Closed AND is_terminated() is true, current pin.
-    let permit = session.close_gate().await;
-    drop(permit);
+
+    drop(session.close_gate().await);
+    match leaked.set(json!("x")).await {
+        Err(CellStateError::Access(StateAccessError::SessionClosed)) => {}
+        other => bail!("closed-before-cancelled precedence broke: {other:?}"),
+    }
     session.terminate();
     match leaked.set(json!("x")).await {
-        Err(CellStateError::Access(StateAccessError::SessionClosed)) => Ok(()),
-        other => bail!("closed-before-terminated precedence broke: {other:?}"),
+        Err(CellStateError::Access(StateAccessError::Terminated)) => Ok(()),
+        other => bail!("a mutation after the end of the event must be Terminated: {other:?}"),
     }
 }
