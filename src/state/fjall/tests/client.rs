@@ -6,12 +6,12 @@ use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::OwnedPartitions;
 use crate::state::fjall::client::{database_builder, keyspace_options};
 use crate::state::fjall::lifecycle::{create, delete, memtable_share};
+use crate::state::fjall::test_db::TestDir;
 use fjall::Keyspace;
 use quickcheck::{Arbitrary, Gen};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use tempfile::TempDir;
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::unbounded_channel;
@@ -22,7 +22,7 @@ const MAX_TRACE_OPS: usize = 8;
 
 /// One database shared by every lifecycle iteration. Each iteration ends with
 /// no live slot and an empty database, so iterations do not interact.
-static DATABASE: OnceCell<(Database, TempDir)> = OnceCell::const_new();
+static DATABASE: OnceCell<(Database, TestDir)> = OnceCell::const_new();
 
 /// One step of a lifecycle trace.
 #[derive(Clone, Debug)]
@@ -73,7 +73,7 @@ fn prop_keyspaces_track_live_slots() {
     async fn check(trace: Trace) -> Result<bool> {
         let (database, _) = DATABASE
             .get_or_try_init(|| async {
-                let dir = tempfile::tempdir()?;
+                let dir = TestDir::new()?;
                 let database = database_builder(&config(dir.path(), None)?).open()?;
                 Ok::<_, Report>((database, dir))
             })
