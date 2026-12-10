@@ -1,27 +1,22 @@
 //! The events of a partition as queue entries of a run.
 
 use super::QueueEntry;
-use crate::consumer::message::{UncommittedEvent, UncommittedMessage};
+use crate::consumer::message::{UncommittedEvent, UncommittedRecord};
 use crate::timers::store::TriggerStore;
 
-/// Only a message can join a run. An excise or a timer ends the run before
-/// it, so their order with the run's messages holds.
+/// A message or an excise can join a run. A timer ends the run before it, so
+/// its order with the run's records holds.
 impl<T, P> QueueEntry for UncommittedEvent<T, P>
 where
     T: TriggerStore,
 {
-    type Message = UncommittedMessage<P>;
+    type Member = UncommittedRecord<P>;
 
-    fn into_message(self) -> Result<UncommittedMessage<P>, Self> {
+    fn into_member(self) -> Result<UncommittedRecord<P>, Self> {
         match self {
-            Self::Message(message) => Ok(message),
-            other @ (Self::Excise(_) | Self::Timer(_)) => Err(other),
+            Self::Message(message) => Ok(UncommittedRecord::message(message)),
+            Self::Excise(excise) => Ok(UncommittedRecord::excise(excise)),
+            timer @ Self::Timer(_) => Err(timer),
         }
-    }
-}
-
-impl<T: TriggerStore, P> From<UncommittedMessage<P>> for UncommittedEvent<T, P> {
-    fn from(message: UncommittedMessage<P>) -> Self {
-        Self::Message(message)
     }
 }

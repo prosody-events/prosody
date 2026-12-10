@@ -1,11 +1,11 @@
 //! The dedup filter on the run path, and the fold of the run's calls.
 //!
 //! The filter reads every id of the run. A seen id splits the run, so each
-//! message meets the single-event filter alone. A store read error also
-//! splits the run, and each message then meets the single-event filter, which
+//! record meets the single-event filter alone. A store read error also
+//! splits the run, and each record then meets the single-event filter, which
 //! returns the error.
 //!
-//! The fold calls the inner handler once for each message, in offset order,
+//! The fold calls the inner handler once for each record, in offset order,
 //! on one session. Between two calls, the session merges the writes of the
 //! earlier call into its dirty overlay. After each call, the fold stops
 //! the run on these rules, in this order:
@@ -23,7 +23,7 @@
 //! without an end aborts its batch objects.
 //!
 //! A call can checkpoint. A whole checkpoint records the ids of the earlier
-//! calls, so a later split filters those messages at their replay.
+//! calls, so a later split filters those records at their replay.
 
 use std::future::ready;
 use std::iter::once;
@@ -36,7 +36,7 @@ use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
 use crate::batch::RunView;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::{
-    CallHandler, Cut, RunHandler, RunMessages, RunOutcome, Source, SplitCause, abandons,
+    CallHandler, Cut, RunHandler, RunOutcome, RunRecords, Source, SplitCause, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
 use crate::error::RetryAlert;
@@ -77,12 +77,12 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunMessages<T::Payload>,
+        run: RunRecords<T::Payload>,
     ) -> RunOutcome<T::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let len = run.messages().len();
+        let len = run.records().len();
         let seen = stream::iter(run.ids().iter())
             .map(|id| cooperative(self.store.exists(id)))
             .buffer_unordered(len)
@@ -101,9 +101,10 @@ where
             context: &context,
         };
 
-        let call = |message: &Source<T::Payload>| {
-            let call = self.inner.call(context.clone(), message.message().clone());
-            call.instrument(message.span())
+        let call = |source: &Source<T::Payload>| {
+            let record = source.record();
+            let call = self.inner.call(context.clone(), record.clone());
+            call.instrument(record.span())
         };
         let first = match step::<T>(call(run.head()).await) {
             AfterCall::Next(output) => output,
@@ -119,7 +120,7 @@ where
                 break;
             }
             next_call(&context).await;
-            match step::<T>(call(&run.messages()[index]).await) {
+            match step::<T>(call(&run.records()[index]).await) {
                 AfterCall::Next(output) => rest.push(output),
                 AfterCall::Stop(stop, result) => {
                     let calls = once(Ok(first))
@@ -166,7 +167,7 @@ async fn stopped<T, C>(
     inner: &T,
     context: C,
     stop: Stop,
-    run: RunMessages<T::Payload>,
+    run: RunRecords<T::Payload>,
     calls: Calls<T>,
 ) -> RunOutcome<T::Payload, Option<T::Output>, DeduplicationError<T::Error>>
 where
@@ -183,7 +184,7 @@ where
 }
 
 /// The cut before the next call of `run`, if any.
-fn cut_before<P>(run: &RunMessages<P>, gate: RunView<'_>) -> Option<Cut> {
+fn cut_before<P>(run: &RunRecords<P>, gate: RunView<'_>) -> Option<Cut> {
     if run.draining() {
         Some(Cut::Draining)
     } else if gate.at_limit() {

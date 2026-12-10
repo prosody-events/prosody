@@ -15,11 +15,12 @@ use quickcheck::QuickCheck;
 use tokio::runtime::Builder;
 use tokio::time::{Instant, timeout};
 
-use super::{Adapted, IndexCodec, Leaf, Script, Step, adapt, reader, run_messages, script_run};
+use super::{Adapted, IndexCodec, Leaf, Script, Step, adapt, reader, run_records, script_run};
 use crate::Partition;
 use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
 use crate::batch::{BatchSettings, batch, register};
 use crate::consumer::DemandType;
+use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
@@ -66,14 +67,14 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             source: Arc::from("test"),
         };
 
-        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_messages(2).await?)).await;
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
         ensure!(
             !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
         store.defer_first_timer(&trigger).await?;
-        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_messages(2).await?)).await;
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
         ensure!(
             matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
             "a run of a key with a deferred timer did not split before its calls"
@@ -106,7 +107,7 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
                 let inner = fold(Script::one_key(&[Step::Count; 2], 2))?;
                 let handler = case.handler(inner, reference);
                 let ran = handler
-                    .on_run(MockEventContext::new(), run_messages(2).await?)
+                    .on_run(MockEventContext::new(), run_records(2).await?)
                     .await;
                 match ran {
                     RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
@@ -115,7 +116,9 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
                             "the gate split a run of a key under the threshold, or after a call"
                         );
                         for source in sources {
-                            let message = source.message().clone();
+                            let ConsumerRecord::Message(message) = source.record().clone() else {
+                                bail!("a run of counting messages holds an excise");
+                            };
                             let single = handler
                                 .on_message(MockEventContext::new(), message, DemandType::Normal)
                                 .await;
@@ -151,7 +154,7 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_session(UnavailableState::new())
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
-            let stopped = match handler.on_run(context, run_messages(2).await?).await {
+            let stopped = match handler.on_run(context, run_records(2).await?).await {
                 RunOutcome::Split(SplitCause::EndFailed, _, calls) => !terminal && calls.len() == 2,
                 RunOutcome::Abandoned(_, calls) => terminal && calls.len() == 2,
                 _ => false,
@@ -197,7 +200,7 @@ async fn check_cut(
     };
     let context = MockEventContext::new().with_session(UnavailableState::new());
     let ran = fold(script)?
-        .on_run(context, run_messages(messages).await?)
+        .on_run(context, run_records(messages).await?)
         .await;
     let RunOutcome::Ended(many, cut) = ran else {
         bail!("a run of {messages} did not end");

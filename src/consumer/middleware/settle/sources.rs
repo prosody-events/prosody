@@ -79,7 +79,7 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 /// offset order. The head holds the output of the end, which carries the
 /// run's flushed objects. `later` holds the dedup ids of the other sources.
 ///
-/// Only [`RunMessages::ended`](crate::consumer::middleware::run::RunMessages::ended)
+/// Only [`RunRecords::ended`](crate::consumer::middleware::run::RunRecords::ended)
 /// makes it, in the fold that ran the calls, and only
 /// [`RunOutcome::map`](crate::consumer::middleware::run::RunOutcome::map)
 /// changes it.

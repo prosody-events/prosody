@@ -49,7 +49,7 @@ mod strategy;
 mod util;
 
 #[cfg(test)]
-pub(crate) use run::tests::run_messages;
+pub(crate) use run::tests::run_records;
 use runtime::handle_messages;
 
 pub(crate) use keyed::{Rest, Run, RunBuf, Runs, Singles};

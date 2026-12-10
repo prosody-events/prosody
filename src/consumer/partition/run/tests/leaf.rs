@@ -61,6 +61,8 @@ pub(super) enum Step {
     /// Takes the event id of the key's previous message, and increments the
     /// count when that id has no record.
     Repeat,
+    /// An excise record. Its `on_excise` call increments the count.
+    Excise,
 }
 
 /// The messages of the partition in offset order, as (key, step), the run
@@ -108,6 +110,9 @@ pub(super) struct Leaf {
     /// The messages whose checkpoint returned `Ok`, each with the count of
     /// dedup records then.
     pub(super) committed: Arc<Mutex<Vec<(usize, usize)>>>,
+    /// The indices whose call took the handler method of the other record
+    /// kind: `on_message` for an excise, or `on_excise` for a message.
+    pub(super) mismatched: Arc<Mutex<Vec<usize>>>,
     /// The dedup store of the harness that checks the leaf.
     pub(super) dedup: RecordingDedup,
     signal: Option<Signal>,
@@ -142,6 +147,7 @@ impl Leaf {
             commits: Arc::default(),
             aborts: Arc::default(),
             committed: Arc::default(),
+            mismatched: Arc::default(),
             dedup: RecordingDedup::new(),
             signal,
             handle: None,
@@ -153,6 +159,21 @@ impl Leaf {
     pub(super) fn holding(self, handle: Handle<Make>) -> Self {
         let handle = self.script.batch.map(|_| handle);
         Self { handle, ..self }
+    }
+
+    /// Runs the step of the record at `offset`, which an excise call reaches
+    /// when `excise` holds.
+    async fn record<C: EventContext<Payload = Value>>(
+        &self,
+        context: C,
+        offset: i64,
+        excise: bool,
+    ) -> Result<usize, TestError> {
+        let index = usize::try_from(offset).map_err(|_| TestError(ErrorCategory::Terminal))?;
+        if (self.script.messages[index].1 == Step::Excise) != excise {
+            self.mismatched.lock().push(index);
+        }
+        self.run(context, index).await.map(|()| index)
     }
 
     async fn run<C: EventContext<Payload = Value>>(
@@ -256,8 +277,8 @@ impl Leaf {
                 count.rollback().await;
                 Ok(())
             }
-            // Steps that count, heal, or repeat share this arm. Steps that
-            // pass, poison, or set a timer returned above.
+            // Steps that count, heal, repeat, or excise share this arm. Steps
+            // that pass, poison, or set a timer returned above.
             _ => Ok(()),
         }
     }
@@ -277,25 +298,22 @@ impl FallibleHandler for Leaf {
     where
         C: EventContext<Payload = Value>,
     {
-        let index =
-            usize::try_from(message.offset()).map_err(|_| TestError(ErrorCategory::Terminal))?;
-        self.run(context, index).await.map(|()| index)
+        self.record(context, message.offset(), false).await
     }
 
-    /// The harness sends only messages.
-    fn on_excise<C>(
+    async fn on_excise<C>(
         &self,
-        _context: C,
-        _message: ConsumerMessage<()>,
+        context: C,
+        message: ConsumerMessage<()>,
         _demand_type: DemandType,
-    ) -> impl Future<Output = Result<usize, TestError>> + Send
+    ) -> Result<usize, TestError>
     where
         C: EventContext<Payload = Value>,
     {
-        ready(Err(TestError(ErrorCategory::Terminal)))
+        self.record(context, message.offset(), true).await
     }
 
-    /// The harness sends only messages.
+    /// The harness sends only records.
     fn on_timer<C>(
         &self,
         _context: C,
@@ -355,6 +373,7 @@ impl Arbitrary for Step {
             7 => Self::Repeat,
             8 => Self::Checkpoint,
             9 => Self::Request,
+            10 => Self::Excise,
             _ => Self::Count,
         }
     }

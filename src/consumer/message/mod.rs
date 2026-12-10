@@ -10,6 +10,7 @@
 //! - `ConsumerMessage` – A clonable, offset-agnostic container for message
 //!   data.
 //! - `ConsumerMessageValue` – The raw data behind `ConsumerMessage`.
+//! - `ConsumerRecord` and `UncommittedRecord` – A message or an excise record.
 
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Utc};
@@ -26,6 +27,11 @@ use crate::subsystem::SubsystemName;
 use crate::timers::PendingTimer;
 use crate::timers::store::TriggerStore;
 use crate::{EventIdentity, Key, Offset, Partition, ProcessScope, SourceSystem, Topic};
+
+mod record;
+
+pub use record::ConsumerRecord;
+pub(crate) use record::UncommittedRecord;
 
 /// A unified event that must be explicitly committed or aborted.
 ///
@@ -64,50 +70,6 @@ where
             Self::Message(message) => message.key(),
             Self::Excise(message) => message.key(),
             Self::Timer(timer) => timer.key(),
-        }
-    }
-}
-
-/// A message or excise record from the poll loop.
-#[derive(Educe)]
-#[educe(Debug(bound = ""))]
-pub enum ConsumerRecord<P> {
-    /// A record with a payload.
-    Message(ConsumerMessage<P>),
-    /// A record with no payload.
-    Excise(ConsumerMessage<()>),
-}
-
-impl<P> Keyed for ConsumerRecord<P> {
-    type Key = Key;
-
-    fn key(&self) -> &Self::Key {
-        match self {
-            Self::Message(message) => message.key(),
-            Self::Excise(message) => message.key(),
-        }
-    }
-}
-
-impl<P> ConsumerRecord<P> {
-    pub(crate) fn partition(&self) -> Partition {
-        match self {
-            Self::Message(message) => message.partition(),
-            Self::Excise(message) => message.partition(),
-        }
-    }
-
-    pub(crate) fn offset(&self) -> Offset {
-        match self {
-            Self::Message(message) => message.offset(),
-            Self::Excise(message) => message.offset(),
-        }
-    }
-
-    pub(crate) fn span(&self) -> Span {
-        match self {
-            Self::Message(message) => message.span(),
-            Self::Excise(message) => message.span(),
         }
     }
 }

@@ -1,7 +1,7 @@
-//! The run path: how the middleware stack processes several messages of one
+//! The run path: how the middleware stack processes several records of one
 //! key in one attempt.
 //!
-//! A run gets one handler call for each message, in offset order, on one
+//! A run gets one handler call for each record, in offset order, on one
 //! keyed-state session. Each call reads what the calls before it wrote. The
 //! run ends its attempt once, so its batch objects flush once and its stage
 //! settles once. The single-event path does not use these traits.
@@ -18,29 +18,29 @@ use strum::IntoStaticStr;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use super::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use super::{Many, SettlementHandler};
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
+use crate::consumer::message::{ConsumerRecord, UncommittedRecord};
 use crate::consumer::partition::{Rest, Run, RunBuf, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::LaterIds;
 use crate::{EventIdentity, Key};
 
-/// The messages of one [`Run`] and their dedup ids, in offset order.
+/// The records of one [`Run`] and their dedup ids, in offset order.
 ///
 /// Only a run makes it, so it holds the run's rules: it is never empty, and
-/// every message has the head's key. The ids match the messages one to one.
-/// The stack takes it by value, so the fold can pair each message with the
+/// every record has the head's key. The ids match the records one to one.
+/// The stack takes it by value, so the fold can pair each record with the
 /// output of its own call.
-pub(crate) struct RunMessages<P> {
-    run: Run<UncommittedMessage<P>>,
+pub(crate) struct RunRecords<P> {
+    run: Run<UncommittedRecord<P>>,
     ids: RunIds,
     shutdown: watch::Receiver<ShutdownPhase>,
 }
 
-/// The dedup ids of a run: the head's id, and the ids of messages 2 to N.
+/// The dedup ids of a run: the head's id, and the ids of records 2 to N.
 #[derive(Clone, Debug)]
 pub(crate) struct RunIds {
     head: Uuid,
@@ -59,18 +59,18 @@ pub(crate) struct RunIds {
 pub(crate) enum RunOutcome<P, O, E> {
     /// Every call that ran returned an output that settles its event, and
     /// the calls ended their attempt. Each source holds the output of its own
-    /// call. A cut leaves the messages after the calls for a new attempt.
+    /// call. A cut leaves the records after the calls for a new attempt.
     Ended(Many<Source<P>, O>, Option<(Cut, Rest<Source<P>>)>),
-    /// Every message of the run processes again, alone.
+    /// Every record of the run processes again, alone.
     Split(SplitCause, RunBuf<Source<P>>, Vec<Result<O, E>>),
     /// A terminal error or shutdown stopped the run. Every source aborts.
     Abandoned(RunBuf<Source<P>>, Vec<Result<O, E>>),
 }
 
-/// The source of a message of a run: its offset guard.
-pub(crate) type Source<P> = UncommittedMessage<P>;
+/// The source of a record of a run: the record and its offset guard.
+pub(crate) type Source<P> = UncommittedRecord<P>;
 
-/// Why a run stopped before its last message. The calls that ran settle.
+/// Why a run stopped before its last record. The calls that ran settle.
 /// The variant name in snake case is the `end` attribute of the run length
 /// metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
@@ -84,7 +84,7 @@ pub(crate) enum Cut {
     Draining,
 }
 
-/// Why a run processes each of its messages again, alone. The variant name
+/// Why a run processes each of its records again, alone. The variant name
 /// in snake case is the `end` attribute of the run length metric.
 ///
 /// A cause only labels the split: every split settles its sources and the
@@ -111,7 +111,7 @@ pub(crate) enum SplitCause {
     StageRejected,
     /// The key was over the monopolization threshold when the run started.
     Monopolized,
-    /// Two messages of the run have the same dedup id.
+    /// Two records of the run have the same dedup id.
     RepeatedId,
 }
 
@@ -124,7 +124,7 @@ pub(crate) trait RunHandler: SettlementHandler {
     fn on_run<C>(
         &self,
         context: C,
-        run: RunMessages<Self::Payload>,
+        run: RunRecords<Self::Payload>,
     ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>;
@@ -142,23 +142,24 @@ pub(crate) trait RunHandler: SettlementHandler {
 /// into `on_message`. The leaf, timeout, and telemetry layers would then read
 /// session state, and the single-event path would contain run code.
 pub(crate) trait CallHandler: SettlementHandler {
-    /// One call of a run.
+    /// One call of a run. The leaf calls the handler method of the record's
+    /// kind.
     fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>;
 
-    /// Ends the attempt for the first `ran` messages of `run`. Runs both
-    /// phases once. Stages keyed state with the dedup ids of those messages.
+    /// Ends the attempt for the first `ran` records of `run`. Runs both
+    /// phases once. Stages keyed state with the dedup ids of those records.
     /// `first` is call 1's output. On success, the returned output carries
     /// the run's flushed objects.
     fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
@@ -174,36 +175,36 @@ pub(crate) trait CallHandler: SettlementHandler {
     fn clear<C: EventContext>(&self, context: &C);
 }
 
-impl<P: EventIdentity> RunMessages<P> {
-    /// The messages of `run`, with the ids that `identity` derives.
+impl<P: EventIdentity> RunRecords<P> {
+    /// The records of `run`, with the ids that `identity` derives.
     pub(crate) fn new(
-        run: Run<UncommittedMessage<P>>,
+        run: Run<UncommittedRecord<P>>,
         identity: DedupIdentity<'_>,
         shutdown: watch::Receiver<ShutdownPhase>,
     ) -> Self {
-        let messages = run.messages();
-        let id = |message: &Source<P>| dedup_uuid_for_message(identity, message.message());
+        let records = run.messages();
+        let id = |source: &Source<P>| dedup_uuid_for_record(identity, source.record());
         let ids = RunIds {
-            head: id(&messages[0]),
-            list: LaterIds::new(messages[1..].iter().map(id)),
+            head: id(&records[0]),
+            list: LaterIds::new(records[1..].iter().map(id)),
         };
         Self { run, ids, shutdown }
     }
 }
 
-impl<P> RunMessages<P> {
+impl<P> RunRecords<P> {
     /// The key of the run.
     pub(crate) fn key(&self) -> &Key {
         self.head().key()
     }
 
-    /// The first message.
+    /// The first record.
     pub(crate) fn head(&self) -> &Source<P> {
-        &self.messages()[0]
+        &self.records()[0]
     }
 
-    /// The messages, in offset order.
-    pub(crate) fn messages(&self) -> &[Source<P>] {
+    /// The records, in offset order.
+    pub(crate) fn records(&self) -> &[Source<P>] {
         self.run.messages()
     }
 
@@ -223,10 +224,10 @@ impl<P> RunMessages<P> {
     }
 
     /// The run that ended after its calls. Pairs the head with `first`, and
-    /// each output of `rest` with the next message. Each output is the output
-    /// of its own message's call. A `cut` leaves the messages after the calls
+    /// each output of `rest` with the next record. Each output is the output
+    /// of its own record's call. A `cut` leaves the records after the calls
     /// for a new attempt. `cut` is `Some` exactly when the calls stopped
-    /// before the last message.
+    /// before the last record.
     pub(crate) fn ended<O, E>(
         self,
         first: O,
@@ -244,8 +245,8 @@ impl<P> RunMessages<P> {
 }
 
 impl RunIds {
-    /// The ids of a run of one message, for tests that open a run without
-    /// its messages.
+    /// The ids of a run of one record, for tests that open a run without
+    /// its records.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
@@ -264,7 +265,7 @@ impl RunIds {
         once(self.head).chain(self.list.ids())
     }
 
-    /// The ids of messages 2 to `calls`.
+    /// The ids of records 2 to `calls`.
     pub(crate) fn list(&self, calls: usize) -> LaterIds {
         self.list.prefix(calls.saturating_sub(1))
     }
@@ -272,7 +273,7 @@ impl RunIds {
 
 impl<P, O, E> RunOutcome<P, O, E> {
     /// A run that splits before any call ran.
-    pub(crate) fn split(cause: SplitCause, run: RunMessages<P>) -> Self {
+    pub(crate) fn split(cause: SplitCause, run: RunRecords<P>) -> Self {
         Self::Split(cause, run.into_sources(), Vec::new())
     }
 

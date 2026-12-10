@@ -31,8 +31,8 @@
 //!   layer (work-level outcome; not a commit/abort signal)
 //! - **Handler Failed**: When the handler invocation returns `Err` at this
 //!   layer, with error category (work-level outcome; not a commit/abort signal)
-//! - **Execution Time**: Duration of the handler call. The batch phases at
-//!   the end of the attempt do not count.
+//! - **Execution Time**: Duration of the handler call. The batch phases at the
+//!   end of the attempt do not count.
 //! - **Partition Context**: Which topic-partition was processed
 //!
 //! # Usage
@@ -47,9 +47,9 @@ use crate::batch::phase_start;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -196,7 +196,7 @@ where
 }
 
 /// Each call of a run reports its handler events. The end reports its own
-/// handler events, and then the outcome of each message of the run. The end
+/// handler events, and then the outcome of each record of the run. The end
 /// runs only the phases, so its handler interval ends where it starts.
 impl<T> CallHandler for TelemetryHandler<T>
 where
@@ -205,21 +205,21 @@ where
     async fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let key = message.key().clone();
+        let key = record.key().clone();
         let demand_type = DemandType::Normal;
         self.sender.handler_invoked(key.clone(), demand_type);
         self.sender.message_dispatched(
             key.clone(),
-            message.offset(),
+            record.offset(),
             demand_type,
             self.source.clone(),
         );
-        let result = self.handler.call(context.clone(), message).await;
+        let result = self.handler.call(context.clone(), record).await;
         self.handler_ended(key, demand_type, &context, &result);
         result
     }
@@ -227,7 +227,7 @@ where
     async fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
@@ -238,10 +238,10 @@ where
         let key = run.key().clone();
         self.sender.handler_invoked(key.clone(), demand_type);
         let result = self.handler.end(context.clone(), run, ran, first).await;
-        for message in &run.messages()[..ran] {
+        for source in &run.records()[..ran] {
             self.message_ended(
-                message.key().clone(),
-                message.offset(),
+                source.key().clone(),
+                source.record().offset(),
                 demand_type,
                 &result,
             );

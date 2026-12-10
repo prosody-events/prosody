@@ -7,7 +7,7 @@ use quanta::Instant;
 use super::{MonopolizationError, MonopolizationHandler};
 use crate::TopicPartitionKey;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::error::RetryAlert;
 
 /// Checks a run once, at its start. A run of a key over the threshold splits
@@ -21,7 +21,7 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunMessages<Self::Payload>,
+        run: RunRecords<Self::Payload>,
     ) -> RunOutcome<Self::Payload, T::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,

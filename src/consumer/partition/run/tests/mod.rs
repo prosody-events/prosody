@@ -10,15 +10,11 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
-use crossbeam_utils::CachePadded;
 use quickcheck::QuickCheck;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::process_run;
@@ -27,31 +23,25 @@ use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
 use crate::batch::{BatchSettings, batch, register};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::EventHandler;
-use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, UncommittedMessage};
+use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
     DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
-    dedup_uuid_for_message,
 };
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::retry::RetryHandler;
-use crate::consumer::middleware::run::{RunHandler, RunMessages};
+use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
-use crate::consumer::middleware::tests::test_support::{
-    committed_json_value, create_answering_message, paused,
-};
+use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Gather, Run, Runs, Singles, Unit};
-use crate::consumer::partition::offsets::OffsetTracker;
+use crate::consumer::partition::keyed::{Gather, Runs, Singles, Unit};
 use crate::consumer::partition::{ShutdownPhase, Strategy};
 use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
-use crate::peer::response::RequestId;
 use crate::peer::response::frame::FrameResult;
 use crate::peer::response::frame::tests::decode_frame;
-use crate::peer::response::headers::{Awaited, RequestDeadline, RequestHeaders, ResultRequest};
-use crate::peer::router::loopback::{Delivery, TestRouter, collect_deliveries, peer};
+use crate::peer::router::loopback::{Delivery, TestRouter, collect_deliveries};
 use crate::state::descriptor::value_state;
 use crate::state::manager::{PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -67,6 +57,8 @@ use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
 use leaf::{Leaf, Script, Step};
 use model::{check_answers, check_count, check_leaf, model};
+pub(crate) use queue::run_records;
+use queue::{events, one_run, script_run, tracker};
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
@@ -173,6 +165,21 @@ fn a_checkpoint_answers_the_calls_that_it_completes() -> Result<()> {
         Step::Checkpoint,
         Step::Permanent,
     ];
+    paused(run(Script::one_key(&steps, 3))).map(drop)
+}
+
+/// An excise joins a run. The queue of a message, an excise, and a message
+/// forms one run of three. Through the harness, the head settles alone, and
+/// the other three records run as one. The excise is the second call of that
+/// run, and the fold calls `on_excise` for it.
+#[test]
+fn an_excise_joins_a_run() -> Result<()> {
+    let steps = [Step::Count, Step::Excise, Step::Count];
+    let records = paused(script_run(&Script::one_key(&steps, 3)))?
+        .records()
+        .len();
+    ensure!(records == 3, "the run took {records} records");
+    let steps = [Step::Count, Step::Count, Step::Excise, Step::Count];
     paused(run(Script::one_key(&steps, 3))).map(drop)
 }
 
@@ -291,87 +298,6 @@ fn adapt(leaf: Leaf) -> Result<Adapted> {
     ))
 }
 
-/// An offset tracker for `total` messages.
-fn tracker(total: usize) -> OffsetTracker {
-    let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    OffsetTracker::new(
-        "test-topic".into(),
-        0,
-        total + 1,
-        Duration::from_secs(5),
-        version,
-    )
-}
-
-/// One uncommitted message for each message of `script` in its key's queue,
-/// and the dedup ids in offset order. A message's event id names its own
-/// offset, and a repeat takes the event id of its key's previous message.
-async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec<Uuid>)> {
-    let mut queues = Queues::default();
-    let mut ids = Vec::with_capacity(script.messages.len());
-    let mut roots = [None; KEYS as usize];
-    let responder = reader()?;
-    for (offset, &(key, step)) in script.messages.iter().enumerate() {
-        let root = &mut roots[usize::from(key)];
-        let id = match (step, *root) {
-            (Step::Repeat, Some(previous)) => previous,
-            _ => offset,
-        };
-        *root = Some(id);
-        let offset = i64::try_from(offset)?;
-        let message = create_answering_message(
-            ConsumerMessageValue {
-                key: Arc::from(format!("k{key}")),
-                offset,
-                payload: json!({ "id": format!("e{id}") }),
-                request: (step == Step::Request)
-                    .then(|| {
-                        let id = RequestId::from_bytes([u8::try_from(offset).ok()?; 16]);
-                        let deadline = RequestDeadline::from_unix_micros(4_102_444_800_000_000);
-                        let request = ResultRequest::new(id, peer(1), deadline);
-                        RequestHeaders::new(request, Awaited::from_iter([responder.clone()]))
-                    })
-                    .flatten(),
-                ..Default::default()
-            },
-            Some(&responder),
-        )?;
-        ids.push(dedup_uuid_for_message(IDENTITY, &message));
-        let message = message.into_uncommitted(tracker.take(offset).await?);
-        queues[usize::from(key)].push_back(UncommittedEvent::Message(message));
-    }
-    Ok((queues, ids))
-}
-
-/// The run that a limit of `limit` gathers from the head of `queue`.
-fn one_run(mut queue: VecDeque<Event>, limit: usize) -> Result<Run<UncommittedMessage<Value>>> {
-    let (Some(runs), Some(head)) = (Runs::new(limit), queue.pop_front()) else {
-        bail!("a limit of {limit} forms no run");
-    };
-    let Unit::Run(run) = runs.gather(head, &mut queue) else {
-        bail!("the queue formed no run");
-    };
-    Ok(run)
-}
-
-/// The messages of one run of `count` counting messages of one key.
-///
-/// # Errors
-///
-/// Returns an error when the messages form no run.
-pub(crate) async fn run_messages(count: usize) -> Result<RunMessages<Value>> {
-    script_run(&Script::one_key(&vec![Step::Count; count], count)).await
-}
-
-/// The messages of the run that the messages of `script` form.
-async fn script_run(script: &Script) -> Result<RunMessages<Value>> {
-    let count = script.messages.len();
-    let ([queue, ..], _ids) = events(script, &tracker(count)).await?;
-    let run = one_run(queue, script.limit)?;
-    let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
-    Ok(RunMessages::new(run, IDENTITY, shutdown))
-}
-
 /// Processes one key's queue: each unit that `runs` takes from the queue, or
 /// each event alone without `runs`.
 async fn drain<T, M>(
@@ -476,4 +402,5 @@ mod crash;
 mod gates;
 mod leaf;
 mod model;
+mod queue;
 mod shutdown;

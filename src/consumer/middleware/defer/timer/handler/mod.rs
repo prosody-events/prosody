@@ -39,7 +39,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::RetryAlert;
@@ -245,7 +245,7 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunMessages<Self::Payload>,
+        run: RunRecords<Self::Payload>,
     ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,

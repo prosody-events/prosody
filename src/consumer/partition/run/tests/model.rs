@@ -66,7 +66,12 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
             model.recorded.insert(ids[index], index);
         }
         match step {
-            Step::Count | Step::Heals(_) | Step::Commit | Step::Checkpoint | Step::Repeat => {
+            Step::Count
+            | Step::Heals(_)
+            | Step::Commit
+            | Step::Checkpoint
+            | Step::Repeat
+            | Step::Excise => {
                 model.lists[key].insert(index);
             }
             Step::Timer => model.scheduled[key].push(fire_time(index)),
@@ -134,6 +139,7 @@ pub(super) fn check_answers(
 /// Checks what each call of `leaf` read against the model, and what each
 /// first call read against the `visible` timers. It also checks these facts:
 ///
+/// - Each call took the handler method of its record's kind.
 /// - Each call got one apply hook.
 /// - Each commit and checkpoint step committed.
 /// - Each whole checkpoint followed the records of the key's earlier messages.
@@ -164,6 +170,11 @@ pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<
             model.visible[*index]
         );
     }
+    let mismatched = leaf.mismatched.lock();
+    ensure!(
+        mismatched.is_empty(),
+        "the records {mismatched:?} took the handler method of the other kind"
+    );
     let (calls, hooks) = (
         leaf.calls.load(Ordering::SeqCst),
         leaf.hooks.load(Ordering::SeqCst),

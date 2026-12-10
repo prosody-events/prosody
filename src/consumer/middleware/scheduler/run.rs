@@ -5,10 +5,10 @@ use std::future::Future;
 use super::{SchedulerError, SchedulerHandler};
 use crate::TopicPartitionKey;
 use crate::consumer::DemandType;
+use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::handler::OnCall;
-use crate::consumer::middleware::run::{CallHandler, RunMessages};
+use crate::consumer::message::ConsumerRecord;
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 
 /// Each call of a run takes a permit. The end takes its own permit, because
 /// it runs the run's phases, and a permit failure fails the end. That failure
@@ -20,19 +20,23 @@ where
     async fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.handle::<OnCall, _>(context, message, DemandType::Normal)
+        let key = TopicPartitionKey::new(self.topic, self.partition, record.key().clone());
+        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
+        self.handler
+            .call(context, record)
             .await
+            .map_err(SchedulerError::Handler)
     }
 
     async fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>

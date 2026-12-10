@@ -36,9 +36,9 @@ use validator::{Validate, ValidationErrors};
 use crate::batch::{phase_start, with_run_view};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunMessages};
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -274,16 +274,20 @@ where
     async fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let allowance = with_run_view(&context, |gate| gate.call_allowance(self.timeout))
             .unwrap_or(self.timeout);
+        let kind = match record {
+            ConsumerRecord::Message(_) => "message",
+            ConsumerRecord::Excise(_) => "excise",
+        };
         let start = Instant::now();
-        let call = self.handler.call(context.clone(), message);
-        let result = run_with_timeout(allowance, context.clone(), call, "message").await;
+        let call = self.handler.call(context.clone(), record);
+        let result = run_with_timeout(allowance, context.clone(), call, kind).await;
         with_run_view(&context, |gate| gate.record_call(start.elapsed()));
         result
     }
@@ -291,7 +295,7 @@ where
     async fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>

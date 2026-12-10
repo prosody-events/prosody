@@ -52,9 +52,9 @@ use tracing::debug;
 
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunMessages};
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
+use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
@@ -106,16 +106,22 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        if context.is_shutdown() {
-            return Err(CancellationError::Shutdown);
-        }
-        if context.is_message_cancelled() {
-            return Err(CancellationError::MessageCancelled);
-        }
+        check(&context)?;
         H::call(&self.handler, context.clone(), message, demand_type)
             .await
             .map_err(|error| wrap(&context, error))
     }
+}
+
+/// Refuses a call when the partition shuts down or the event is cancelled.
+fn check<C: EventContext, E>(context: &C) -> Result<(), CancellationError<E>> {
+    if context.is_shutdown() {
+        return Err(CancellationError::Shutdown);
+    }
+    if context.is_message_cancelled() {
+        return Err(CancellationError::MessageCancelled);
+    }
+    Ok(())
 }
 
 /// Wraps an inner error. A transient failure during shutdown becomes
@@ -202,13 +208,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        if context.is_shutdown() {
-            return Err(CancellationError::Shutdown);
-        }
-        if context.is_message_cancelled() {
-            return Err(CancellationError::MessageCancelled);
-        }
-
+        check(&context)?;
         self.handler
             .on_timer(context.clone(), timer, demand_type)
             .await
@@ -267,19 +267,22 @@ where
     async fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.handle::<OnCall, _>(context, message, DemandType::Normal)
+        check(&context)?;
+        self.handler
+            .call(context.clone(), record)
             .await
+            .map_err(|error| wrap(&context, error))
     }
 
     async fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>

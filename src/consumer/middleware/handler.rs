@@ -6,7 +6,6 @@ use crate::consumer::DemandType;
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::run::CallHandler;
 use crate::error::ClassifyError;
 use crate::timers::Trigger;
 
@@ -381,9 +380,9 @@ pub trait FallibleHandler: Send + Sync + 'static {
 
 /// Selects a record-dispatch method of a [`FallibleHandler`].
 ///
-/// [`OnMessage`] selects `on_message`, [`OnExcise`] selects `on_excise`, and
-/// [`OnCall`] selects [`CallHandler::call`]. A pass-through middleware writes one
-/// `handle::<H, _>` body for each of them instead of duplicated arms.
+/// [`OnMessage`] selects `on_message`, and [`OnExcise`] selects `on_excise`.
+/// A pass-through middleware writes one `handle::<H, _>` body for both of
+/// them instead of duplicated arms.
 ///
 /// Ruling: the folded helpers add one monomorphized future layer per
 /// middleware. The layer allocates nothing and costs a few poll matches;
@@ -455,32 +454,5 @@ where
 
     fn decoded(message: &ConsumerMessage<()>) -> DecodedRecord<H::Payload> {
         DecodedRecord::Excise(Arc::clone(message.value()))
-    }
-}
-
-/// Selects [`CallHandler::call`]: one call of a run, below the dedup filter. A
-/// run call always has `Normal` demand.
-pub(crate) struct OnCall;
-
-impl<H> HandlerMethod<H> for OnCall
-where
-    H: CallHandler,
-{
-    type MessagePayload = H::Payload;
-
-    fn call<C>(
-        handler: &H,
-        context: C,
-        message: ConsumerMessage<Self::MessagePayload>,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<H::Output, H::Error>> + Send
-    where
-        C: EventContext<Payload = H::Payload>,
-    {
-        handler.call(context, message)
-    }
-
-    fn decoded(message: &ConsumerMessage<H::Payload>) -> DecodedRecord<H::Payload> {
-        DecodedRecord::Message(Arc::clone(message.value()))
     }
 }

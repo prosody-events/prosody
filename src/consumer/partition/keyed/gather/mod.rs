@@ -30,14 +30,14 @@ pub(crate) struct Runs {
     limit: usize,
 }
 
-/// A queue entry that can join a run: a message of a key, as opposed to an
-/// excise or a timer.
-pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Message> + Sized {
-    /// The message of an entry that can join a run.
-    type Message: Keyed<Key = Self::Key>;
+/// A queue entry that can join a run: a message of a key, as opposed to a
+/// timer.
+pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Member> + Sized {
+    /// The run member of an entry that can join a run.
+    type Member: Keyed<Key = Self::Key>;
 
-    /// The message of this entry, or the entry when it cannot join a run.
-    fn into_message(self) -> Result<Self::Message, Self>;
+    /// The run member of this entry, or the entry when it cannot join a run.
+    fn into_member(self) -> Result<Self::Member, Self>;
 }
 
 /// The unit of work of a key under [`Runs`].
@@ -47,7 +47,7 @@ pub(crate) enum Unit<M: QueueEntry> {
     /// One entry, processed alone.
     One(M),
     /// Two or more messages of one key.
-    Run(Run<M::Message>),
+    Run(Run<M::Member>),
 }
 
 /// Two or more messages of one key, in offset order.
@@ -94,7 +94,7 @@ impl<M: QueueEntry> Gather<M> for Runs {
     type Unit = Unit<M>;
 
     fn gather(self, head: M, queue: &mut VecDeque<M>) -> Unit<M> {
-        let head = match head.into_message() {
+        let head = match head.into_member() {
             Ok(head) => head,
             Err(head) => return Unit::One(head),
         };
@@ -165,8 +165,8 @@ impl<T: Keyed<Key: Debug>> Debug for Run<T> {
 
 /// Takes the queue front when it is a message with the exact key of `head`.
 /// Any other entry stays at the front.
-fn next<M: QueueEntry>(queue: &mut VecDeque<M>, head: &M::Message) -> Option<M::Message> {
-    let entry = match queue.pop_front()?.into_message() {
+fn next<M: QueueEntry>(queue: &mut VecDeque<M>, head: &M::Member) -> Option<M::Member> {
+    let entry = match queue.pop_front()?.into_member() {
         Ok(message) if message.key() == head.key() => return Some(message),
         Ok(message) => message.into(),
         Err(entry) => entry,

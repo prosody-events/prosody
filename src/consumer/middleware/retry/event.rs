@@ -5,7 +5,7 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::run::{RunHandler, RunMessages, RunOutcome};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
 
@@ -74,7 +74,7 @@ where
     fn on_run<C>(
         &self,
         context: C,
-        run: RunMessages<Self::Payload>,
+        run: RunRecords<Self::Payload>,
     ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,

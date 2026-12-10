@@ -28,7 +28,7 @@ use crate::test_util::TEST_RUNTIME;
 /// The count of keys in a queue.
 const KEYS: u8 = 3;
 
-/// A queue entry: a message that can join a run, or an excise or a timer.
+/// A queue entry: a message that can join a run, or a timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Message(Message),
@@ -84,9 +84,9 @@ impl From<Message> for Entry {
 }
 
 impl QueueEntry for Entry {
-    type Message = Message;
+    type Member = Message;
 
-    fn into_message(self) -> Result<Message, Self> {
+    fn into_member(self) -> Result<Message, Self> {
         match self {
             Self::Message(message) => Ok(message),
             other @ Self::Other { .. } => Err(other),
@@ -178,7 +178,7 @@ fn prop_gather_takes_a_valid_prefix() {
         ensure!(members.len() <= limit.0, "the run is longer than its limit");
         ensure!(
             taken == 0 || members.iter().all(|m| matches!(m, Entry::Message(_))),
-            "an excise or a timer joined a run"
+            "a timer joined a run"
         );
         ensure!(
             members.iter().all(|m| m.key() == head.key()),

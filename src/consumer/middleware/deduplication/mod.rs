@@ -49,7 +49,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
@@ -273,13 +273,13 @@ pub struct DedupIdentity<'a> {
 /// arguments (key, `event_id`, offset) from `message` and the fixed
 /// coordinates from `identity` in one place.
 ///
-/// This is the single source of truth for the message → dedup-id mapping,
-/// with exactly two callers: the partition loop (minting each message's
+/// This is the single source of truth for the message → dedup-id mapping.
+/// The single-event path calls it to mint each message's
 /// `EventRef::Message { dedup_id }`, which the settle boundary records and
-/// this middleware's filter checks) and the message-defer reload (setting
-/// the session's identity override for the reloaded message). Both must use
-/// the same [`DedupIdentity`] so derivations cannot drift apart on the
-/// `event_id`/offset branch selection inside [`dedup_uuid`].
+/// this middleware's filter checks. Runs and the message-defer reload call it
+/// through `dedup_uuid_for_record`. All callers must use the same
+/// [`DedupIdentity`], so the `event_id`/offset branch inside [`dedup_uuid`]
+/// cannot drift apart.
 #[must_use]
 pub fn dedup_uuid_for_message<P>(identity: DedupIdentity<'_>, message: &ConsumerMessage<P>) -> Uuid
 where
@@ -295,6 +295,22 @@ where
         event_id.map(str::as_bytes),
         message.offset(),
     )
+}
+
+/// Computes the dedup UUID for a message or an excise record through
+/// [`dedup_uuid_for_message`]. An excise has no event id, so its id hashes
+/// its offset.
+pub(crate) fn dedup_uuid_for_record<P>(
+    identity: DedupIdentity<'_>,
+    record: &ConsumerRecord<P>,
+) -> Uuid
+where
+    P: EventIdentity,
+{
+    match record {
+        ConsumerRecord::Message(message) => dedup_uuid_for_message(identity, message),
+        ConsumerRecord::Excise(excise) => dedup_uuid_for_message(identity, excise),
+    }
 }
 
 impl<T, S> FallibleHandler for DeduplicationHandler<T, S>

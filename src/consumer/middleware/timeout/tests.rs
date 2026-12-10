@@ -1,12 +1,12 @@
 use super::*;
 use crate::batch::tests::in_phases;
 use crate::batch::tests::signal::spin;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger, paused,
 };
-use crate::consumer::partition::run_messages;
+use crate::consumer::partition::run_records;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -160,7 +160,7 @@ impl SettlementHandler for MockHandler {
 }
 
 impl CallHandler for MockHandler {
-    async fn call<C>(&self, context: C, _message: ConsumerMessage<Value>) -> Result<(), TestError>
+    async fn call<C>(&self, context: C, _record: ConsumerRecord<Value>) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
     {
@@ -170,7 +170,7 @@ impl CallHandler for MockHandler {
     async fn end<C>(
         &self,
         context: C,
-        _run: &RunMessages<Value>,
+        _run: &RunRecords<Value>,
         _ran: usize,
         _first: (),
     ) -> Result<(), TestError>
@@ -205,7 +205,11 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         handler: MockHandler::with_delay(spent),
         timeout,
     };
-    call.call(context.clone(), create_test_message()?).await?;
+    call.call(
+        context.clone(),
+        ConsumerRecord::Message(create_test_message()?),
+    )
+    .await?;
 
     let handler = MockHandler::with_delay(timeout * 100);
     let end = TimeoutHandler {
@@ -213,7 +217,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         timeout,
     };
     let start = Instant::now();
-    let result = end.end(context, &run_messages(2).await?, 1, ()).await;
+    let result = end.end(context, &run_records(2).await?, 1, ()).await;
 
     assert!(result.is_err(), "the end ended in {result:?}");
     assert!(handler.observed_cancellation());

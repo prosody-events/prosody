@@ -37,12 +37,12 @@ use crate::batch::{
     may_join, run_call,
 };
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
-use super::run::{CallHandler, RunMessages};
+use super::run::{CallHandler, RunRecords};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The last layer of the chain. [`into_provider`] creates it around the user's
@@ -251,14 +251,21 @@ where
     async fn call<C>(
         &self,
         context: C,
-        message: ConsumerMessage<Self::Payload>,
+        record: ConsumerRecord<Self::Payload>,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run_call(&self.tables, &self.outbox, context, |context| {
-            self.handler
-                .on_message(context, message, DemandType::Normal)
+        let demand_type = DemandType::Normal;
+        run_call(&self.tables, &self.outbox, context, |context| async move {
+            match record {
+                ConsumerRecord::Message(message) => {
+                    self.handler.on_message(context, message, demand_type).await
+                }
+                ConsumerRecord::Excise(excise) => {
+                    self.handler.on_excise(context, excise, demand_type).await
+                }
+            }
         })
         .await
     }
@@ -266,7 +273,7 @@ where
     async fn end<C>(
         &self,
         context: C,
-        run: &RunMessages<Self::Payload>,
+        run: &RunRecords<Self::Payload>,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
