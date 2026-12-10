@@ -114,15 +114,26 @@ Tiger style and data-oriented design agree: minimize allocation, and never
   ever seen") on the hot path. If a reusable scratch buffer is truly
   unavoidable, allocate it once at construction with a fixed bound and reuse it
   — never amortize-grow it per call.
-- **The caller controls boxing.** Never box a future inside the library to
-  make it smaller. A caller can compose other futures first and then box the
-  whole composition once. Tokio keeps every spawned task on the heap, so a
-  large future does not overflow a worker stack. When `clippy::large_futures`
-  fires at a call site, box at that call site: a test, an example, or a client
-  binding. Production library code uses `Box::pin` only to move a polled
-  future or stream, never to make a future smaller. Sole authorized
-  exception: `cassandra_queries!` boxes its concurrent statement preparation,
-  which runs only at store construction. Do not cite it to justify another.
+- **The caller controls boxing, except for a future that many layers move.**
+  A caller can compose other futures first and then box the whole composition
+  once. When `clippy::large_futures` fires at a call site, box at that call
+  site: a test, an example, or a client binding. A future is not boxed just
+  because it is large.
+- **Box a large future that many layers hold.** Each async layer that awaits
+  a future contains it, and can copy it on the stack when it moves or polls
+  it. A large leaf future under dozens of layers then costs dozens of
+  memcpys of its size. A stack overflow at Tokio's default worker stack is
+  the usual sign. Do not raise the stack size. Box the leaf future once, at
+  the innermost place that creates it. The layers above then move a pointer.
+  The held flush in `flush_all` (`src/batch/attempt.rs`) is the exemplar.
+  Measure the future sizes with `-Zprint-type-sizes` before you box.
+- A release build runs on Tokio's default worker stack of 2 MiB. A debug
+  build copies more, so `.cargo/config.toml` gives it 8 MiB. Raise that
+  value only after you box each large future that many layers hold.
+- Production library code uses `Box::pin` for no other reason than these two:
+  to move a polled future or stream, or to box a future that many layers
+  hold. The `cassandra_queries!` macro boxes its concurrent statement
+  preparation, which runs only at store construction.
 - **Simplicity is not sacrificed for this.** The design principles above still
   win: prefer the reading that's clearest. Zero-alloc and simple are usually
   *not* in conflict — the fn-item fix above removed an allocation *and* a line.
