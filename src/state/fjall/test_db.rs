@@ -21,26 +21,27 @@
 //! # Removal
 //!
 //! A static is never dropped, so a test database directory stays after its
-//! process ends. Each such directory is a [`TestDir`] in one shared parent
-//! directory. Its process holds a file lock on its `owner` file until the
-//! process ends, also after a crash. Each new [`TestDir`] removes the sibling
-//! directories whose `owner` lock it can get. Thus only the directories of
-//! live processes and of the last processes stay on disk.
+//! process ends. Each such directory is a [`TestDir`] in the
+//! `target/prosody-fjall-test` directory of the checkout. Its process holds a
+//! lock on its `owner` file until the process ends, also after a crash. Each
+//! new [`TestDir`] removes the directories whose lock it can get. Thus the
+//! directory of an ended process stays only until the next test process
+//! starts.
 
 use super::client::keyspace_options;
 use super::{CacheSlot, Clock, FjallCellCache, MarkerCheckSet};
 use color_eyre::eyre::{Result, eyre};
 use fjall::{Database, Keyspace};
-use std::env;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use tracing::warn;
 use uuid::Uuid;
 
-/// Name of the parent directory, in the system temp directory, that holds
-/// every [`TestDir`].
-const PARENT: &str = "prosody-fjall-test";
+/// The directory that holds every [`TestDir`]. It is in the checkout, so each
+/// user has a different one.
+const PARENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/prosody-fjall-test");
 
 /// Name of the file in a [`TestDir`] that its process keeps locked.
 const OWNER: &str = "owner";
@@ -59,36 +60,39 @@ static SHARED_DB: LazyLock<Result<(Database, TestDir), String>> = LazyLock::new(
 /// A later [`TestDir::new`] in any process removes it after its process ends
 /// (see the module docs).
 pub struct TestDir {
-    /// The `db` subdirectory, which is empty at creation.
+    /// The `db` subdirectory. fjall creates it when it opens the database.
     path: PathBuf,
     /// The locked `owner` file. The lock marks the directory as live.
     _owner: File,
 }
 
 impl TestDir {
-    /// Removes the stale sibling directories, then creates a new locked
-    /// directory.
+    /// Creates a new directory, then removes the directories of ended
+    /// processes.
     ///
-    /// One lock on the parent directory serializes these steps across
-    /// processes. Thus no process sees a directory before its `owner` file is
-    /// locked.
+    /// The `owner` file gets its name only after it is locked, so no process
+    /// removes a directory that is not yet ready. A failed removal logs a
+    /// warning and does not fail this call. The file IO blocks, which is
+    /// acceptable in test code.
     pub fn new() -> io::Result<Self> {
-        let parent = env::temp_dir().join(PARENT);
-        fs::create_dir_all(&parent)?;
-        let parent_lock = File::create(parent.join(".lock"))?;
-        parent_lock.lock()?;
+        let dir = Path::new(PARENT).join(Uuid::new_v4().simple().to_string());
+        fs::create_dir_all(&dir)?;
+        let unnamed = dir.join("owner.new");
+        let owner = File::create(&unnamed)?;
+        owner.lock()?;
+        fs::rename(unnamed, dir.join(OWNER))?;
 
-        for entry in fs::read_dir(&parent)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && is_stale(&entry.path())? {
-                fs::remove_dir_all(entry.path())?;
+        for entry in fs::read_dir(PARENT)? {
+            let removed = entry.and_then(|entry| remove_if_ended(&entry.path()));
+            // `NotFound`: the `owner` file is not yet named, or another
+            // process removed the directory first.
+            if let Err(error) = removed
+                && error.kind() != ErrorKind::NotFound
+            {
+                warn!(%error, "Cannot remove an old fjall test directory. The next test process tries again.");
             }
         }
 
-        let dir = parent.join(Uuid::new_v4().simple().to_string());
-        fs::create_dir_all(&dir)?;
-        let owner = File::create(dir.join(OWNER))?;
-        owner.lock()?;
         Ok(Self {
             path: dir.join("db"),
             _owner: owner,
@@ -153,19 +157,12 @@ pub fn cold_cache(name: &str) -> Result<FjallCellCache> {
     Ok(FjallCellCache::new(database, keyspace, Clock::Wall))
 }
 
-/// Whether no live process owns the [`TestDir`] at `dir`.
-///
-/// A directory without an `owner` file is stale: its process ended before it
-/// created the file.
-fn is_stale(dir: &Path) -> io::Result<bool> {
-    let owner = match File::open(dir.join(OWNER)) {
-        Ok(owner) => owner,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
-    };
+/// Removes the [`TestDir`] at `dir` if its process has ended.
+fn remove_if_ended(dir: &Path) -> io::Result<()> {
+    let owner = File::open(dir.join(OWNER))?;
     match owner.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(e)) => Err(e),
+        Ok(()) => fs::remove_dir_all(dir),
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
