@@ -1,6 +1,6 @@
 //! Process-shared fjall database for the keyed-state test suites.
 //!
-//! Creating a fjall [`Database`] (a tempdir open) and each keyspace (a
+//! Creating a fjall [`Database`] (a directory open) and each keyspace (a
 //! directory `fsync`, ~128 ms on APFS) is the dominant cost in the fjall-backed
 //! suites; fjall has no in-memory mode, so the only lever is to stop
 //! *creating*. This module hands every test **one** process-wide database whose
@@ -18,26 +18,88 @@
 //!   test uses — `clear` wipes the whole keyspace. Quickcheck runs a property's
 //!   iterations sequentially, so a single clearing test never races itself.
 //!
-//! The `TempDir` is held for the process lifetime (a process-scoped fixture,
-//! not a leak); nextest's short-lived test processes leave it to the OS
-//! reclaimer.
+//! # Removal
+//!
+//! A static is never dropped, so a test database directory stays after its
+//! process ends. Each such directory is a [`TestDir`] in one shared parent
+//! directory. Its process holds a file lock on its `owner` file until the
+//! process ends, also after a crash. Each new [`TestDir`] removes the sibling
+//! directories whose `owner` lock it can get. Thus only the directories of
+//! live processes and of the last processes stay on disk.
 
 use super::client::keyspace_options;
 use super::{CacheSlot, Clock, FjallCellCache, MarkerCheckSet};
 use color_eyre::eyre::{Result, eyre};
 use fjall::{Database, Keyspace};
+use std::env;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use tempfile::TempDir;
 use uuid::Uuid;
 
+/// Name of the parent directory, in the system temp directory, that holds
+/// every [`TestDir`].
+const PARENT: &str = "prosody-fjall-test";
+
+/// Name of the file in a [`TestDir`] that its process keeps locked.
+const OWNER: &str = "owner";
+
 /// One fjall database shared by every test in the process, created once.
-static SHARED_DB: LazyLock<Result<(Database, TempDir), String>> = LazyLock::new(|| {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+static SHARED_DB: LazyLock<Result<(Database, TestDir), String>> = LazyLock::new(|| {
+    let dir = TestDir::new().map_err(|e| e.to_string())?;
     let database = Database::builder(dir.path())
         .open()
         .map_err(|e| e.to_string())?;
     Ok((database, dir))
 });
+
+/// A directory for a database that lives as long as its process.
+///
+/// A later [`TestDir::new`] in any process removes it after its process ends
+/// (see the module docs).
+pub struct TestDir {
+    /// The `db` subdirectory, which is empty at creation.
+    path: PathBuf,
+    /// The locked `owner` file. The lock marks the directory as live.
+    _owner: File,
+}
+
+impl TestDir {
+    /// Removes the stale sibling directories, then creates a new locked
+    /// directory.
+    ///
+    /// One lock on the parent directory serializes these steps across
+    /// processes. Thus no process sees a directory before its `owner` file is
+    /// locked.
+    pub fn new() -> io::Result<Self> {
+        let parent = env::temp_dir().join(PARENT);
+        fs::create_dir_all(&parent)?;
+        let parent_lock = File::create(parent.join(".lock"))?;
+        parent_lock.lock()?;
+
+        for entry in fs::read_dir(&parent)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && is_stale(&entry.path())? {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+
+        let dir = parent.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir_all(&dir)?;
+        let owner = File::create(dir.join(OWNER))?;
+        owner.lock()?;
+        Ok(Self {
+            path: dir.join("db"),
+            _owner: owner,
+        })
+    }
+
+    /// The directory for the database.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 /// The process-shared [`Database`] (see the module docs).
 fn shared_database() -> Result<Database> {
@@ -89,4 +151,21 @@ pub fn cold_cache(name: &str) -> Result<FjallCellCache> {
     let (database, keyspace) = keyspace(name)?;
     keyspace.clear()?;
     Ok(FjallCellCache::new(database, keyspace, Clock::Wall))
+}
+
+/// Whether no live process owns the [`TestDir`] at `dir`.
+///
+/// A directory without an `owner` file is stale: its process ended before it
+/// created the file.
+fn is_stale(dir: &Path) -> io::Result<bool> {
+    let owner = match File::open(dir.join(OWNER)) {
+        Ok(owner) => owner,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    match owner.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
 }
