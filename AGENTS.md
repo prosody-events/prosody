@@ -476,9 +476,9 @@ terminates the chain with the leaf handler as the **INNERMOST** component.
   The leaf handler (`LeafHandler`) calls the handler and ends each attempt,
   inside retry. The handler's context holds its sends and its application
   timer calls. After a successful call, phase 1 runs these steps together:
-  it stages keyed state, prepares or flushes each batch object, and flushes
-  the held work. Phase 2 flushes the prepared objects only when every step of
-  phase 1 succeeded. `crate::batch` owns these rules.
+  it stages keyed state, runs the pre-flush or the flush of each batch
+  object, and flushes the held work. Phase 2 flushes the pre-flushed objects
+  only when every step of phase 1 succeeded. `crate::batch` owns these rules.
 
 **Only the stage of the keyed-state durability sequence runs in the stack.**
 The rest runs once after the stack returns, owned by the `settle` boundary in
@@ -495,7 +495,7 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
-A rejected stage fails the attempt as `Permanent` only after a batch object prepared. A stage that shutdown stops fails it as `Terminal`.
+A rejected stage fails the attempt as `Permanent` only after a batch object ran its pre-flush. A stage that shutdown stops fails it as `Terminal`.
 Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 **Checkpoints.** "Checkpoint" is the internal name of one `commit()` call. User text says "commit". The call is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
@@ -504,15 +504,15 @@ The leaf moves the held work out, flushes it, and runs both batch phases on the 
 
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
 Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
-A failed flush, or a guard that the handler still holds, fails the checkpoint and the attempt.
+A failed flush fails the checkpoint and the attempt. A checkpoint waits for each running batch access, and the flushed objects retire.
 
-**Shared flushes.** A definition whose batch implements `Merge` can linger. Its objects from different keys join one merger.
+**Group flushes.** A definition whose batch implements `Merge` can have a `max_wait`. Its objects from different keys join one group, which a merger forms.
 The merger merges each object into one group object at its join, and flushes the group once.
-A merger never merges a group past the size limit of the definition, and an object at its limit flushes alone.
+A merger never merges a group past the `max_size` or the `max_messages` of the definition, and an object at a limit flushes alone.
 
 One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared mergers answered. Failure demand and a checkpoint never join a merger.
+A member starts phase 2 only after each of its pre-flushed mergers answered. Failure demand and a checkpoint never join a merger.
 
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
 Telemetry, the scheduler, and monopolization detection count only handler time.
@@ -521,8 +521,11 @@ Telemetry, the scheduler, and monopolization detection count only handler time.
 In a high-level subscription, the floor is the flush budget. It also includes the longest merger wait when the objects can join a merger.
 A leaf without batches has a floor of zero. Mergers close after the consumer stops.
 
-**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, through `ErasedGuard`.
+**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, inside an access closure.
 The erased batch, the erased context, and the erased client are the only places that use `dyn` for batches.
+Every call into client code returns a future. A group merges its members through the client in its first step, and reads sizes asynchronously.
+Core runs each client factory on a task of its own, so a dropped access never leaks the object that the factory returns.
+Each erased definition has a name, which errors, logs, and spans use in place of `ClientBatch`.
 Core fails an attempt as `Transient` when its client object lacks a method, and logs the first such object of a definition at error.
 A client object that Rust drops while it holds work that no successful flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
 

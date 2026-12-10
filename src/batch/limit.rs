@@ -1,12 +1,23 @@
 //! The limits of a batch definition, and the load of a group member.
 
 use super::Measure;
+use super::erased::ErasedBatchError;
+use futures::future::BoxFuture;
 use std::iter::Sum;
 use std::num::NonZeroUsize;
 use std::ops::Add;
+use tracing::warn;
 
-/// The [`Measure::size`] of a batch type.
-type SizeOf<B> = fn(&B) -> usize;
+/// The size reader of a batch type: [`Measure::size`], or the `size` method of
+/// a language client's object.
+type SizeOf<B> = fn(&B) -> SizeRead;
+
+/// The size of one object: known now, or a read through a language client.
+/// The read keeps its own reference to the object, so no lock waits for it.
+pub(crate) enum SizeRead {
+    Now(usize),
+    Client(BoxFuture<'static, Result<usize, ErasedBatchError>>),
+}
 
 /// The limits of a definition: a size, which
 /// [`Definition::max_size`](super::Definition::max_size) sets, and a message
@@ -42,24 +53,54 @@ impl<B> Limit<B> {
         }
     }
 
+    /// These limits with a size limit of `size`, which `read` reads.
+    pub(crate) fn with_size_read(self, size: NonZeroUsize, read: SizeOf<B>) -> Self {
+        Self {
+            size: Some((size, read)),
+            ..self
+        }
+    }
+
     /// Whether the limits include a size limit.
     pub(crate) fn sized(self) -> bool {
         self.size.is_some()
     }
 
-    /// The load of `batch`, which holds the work of `messages` messages.
-    pub(crate) fn load(self, batch: &B, messages: usize) -> Load {
-        Load {
-            size: self.size.map_or(0, |(_, size)| size(batch)),
-            messages,
+    /// The load of `batch`, which holds the work of `messages` messages. The
+    /// future does not borrow `batch`. A failed client read gives the largest
+    /// size, so the object counts as full.
+    pub(crate) fn load(self, batch: &B, messages: usize) -> impl Future<Output = Load> + use<B> {
+        let read = self.size.map(|(_, size)| size(batch));
+        async move {
+            let size = match read {
+                None => 0,
+                Some(SizeRead::Now(size)) => size,
+                Some(SizeRead::Client(read)) => read.await.unwrap_or_else(|error| {
+                    warn!(
+                        %error,
+                        "The size method of a batch object of a language client failed, so \
+                         Prosody treats the object as full. The object flushes alone and ends \
+                         its run. Find why the size method failed."
+                    );
+                    usize::MAX
+                }),
+            };
+            Load { size, messages }
         }
     }
 
     /// The load of `batch` as a group member, by [`load`](Self::load).
     /// `None` for an object at a limit, which flushes alone.
-    pub(crate) fn member(self, batch: &B, messages: usize) -> Option<MemberSize> {
+    pub(crate) fn member(
+        self,
+        batch: &B,
+        messages: usize,
+    ) -> impl Future<Output = Option<MemberSize>> + use<B> {
         let load = self.load(batch, messages);
-        (!self.reached(load)).then_some(MemberSize(load))
+        async move {
+            let load = load.await;
+            (!self.reached(load)).then_some(MemberSize(load))
+        }
     }
 
     /// Whether `load` is at a limit or above. Never true without a limit.
@@ -85,12 +126,10 @@ impl<B> Limit<B> {
 }
 
 impl<B: Measure> Limit<B> {
-    /// These limits with a size limit of `size`.
+    /// These limits with a size limit of `size`, in the unit of
+    /// [`Measure::size`].
     pub(crate) fn with_size(self, size: NonZeroUsize) -> Self {
-        Self {
-            size: Some((size, B::size)),
-            ..self
-        }
+        self.with_size_read(size, |batch| SizeRead::Now(batch.size()))
     }
 }
 

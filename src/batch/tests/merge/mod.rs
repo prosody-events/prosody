@@ -302,7 +302,7 @@ impl<S: Subject> Harness<'_, S> {
             };
             match ended {
                 Ok(flushed) => {
-                    S::Tables::post_flush(flushed.into_parts().1).await;
+                    self.tables.post_flush(flushed.into_parts().1).await;
                     true
                 }
                 Err(_) => false,

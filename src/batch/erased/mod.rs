@@ -1,10 +1,15 @@
 //! The batch objects of the language clients.
 //!
-//! A language client puts each of its batch objects behind [`ErasedBatch`].
-//! Prosody wraps each object in one batch type, [`ClientBatch`], so a client
-//! object gets the same phases, groups, and runs as a Rust batch object. This
-//! module and the erased context are the only places where batches use
-//! runtime dispatch.
+//! A language client puts each of its batch objects behind [`DynBatch`], and
+//! each factory behind [`DynFactory`]. An [`ErasedDefinition`] gives the
+//! factory, a name, and the limits. The client's `subscribe_with` registers
+//! the definitions and gives one [`ErasedHandle`] for each. The handler gives
+//! a handle to `DynEventContext::batch` or `DynEventContext::batch_async`.
+//!
+//! Prosody wraps each client object in one batch type, [`ClientBatch`], so a
+//! client object gets the same phases, groups, and runs as a Rust batch
+//! object. Every call into client code returns a future. This module and the
+//! erased context are the only places where batches use runtime dispatch.
 
 mod definition;
 
@@ -14,8 +19,9 @@ pub use definition::{ErasedDefinition, ErasedHandle};
 pub(crate) use definition::{handles, set};
 
 use super::error::MissingMethod;
+use super::limit::SizeRead;
 use super::method::{Scope, end_object};
-use super::{Batch, CancelSignal, Measure, Merge};
+use super::{Batch, BatchAccessError, CancelSignal, Merge};
 use crate::consumer::event_context::ErasedCategory;
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::FutureExt;
@@ -27,43 +33,47 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::runtime::Handle;
+use tokio::task::JoinError;
 
 /// One batch object of a language client. The object stays in its own
 /// runtime, and Rust holds only a reference to it.
 ///
-/// Prosody calls a method only when [`ErasedBatch::methods`] says that the
+/// Prosody calls a method only when [`DynBatch::methods`] says that the
 /// object has it. Each method returns the client's error with its category.
-pub trait ErasedBatch: Any + Send + Sync {
+pub trait DynBatch: Any + Send + Sync {
     /// The methods that the object has. Prosody reads them once, when the
-    /// factory returns the object.
+    /// factory returns the object, on any thread. Return the set that the
+    /// binding recorded, and run no client code.
     fn methods(&self) -> BatchMethods;
 
-    /// Applies the work durably.
-    fn flush<'a>(&'a self, signal: CancelSignal<'a>)
+    /// Makes the work durable, as [`Batch::flush`] does.
+    fn flush<'a>(&'a self, cancel: CancelSignal<'a>)
     -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// Makes the work ready for phase 2. An error rejects the pre-flush.
+    /// Makes the work ready for phase 2, as [`Batch::pre_flush`] does. An
+    /// error rejects the pre-flush.
     fn pre_flush<'a>(
         &'a self,
-        signal: CancelSignal<'a>,
+        cancel: CancelSignal<'a>,
     ) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// The object's own size, as [`Measure::size`] gives it. Prosody calls it
-    /// only for an object with `size`, of a definition with a `max_size`. The
-    /// binding reads it on the client's thread before each handler call
-    /// returns, and stores the value. Run no client code here.
-    fn size(&self) -> usize;
+    /// The size of the object's work, in the unit of the definition's
+    /// `max_size`. Prosody reads it after each handler call of a run, and
+    /// once when the object joins a group. The future keeps its own
+    /// reference to the object. A failed read counts the object as full.
+    fn size(&self) -> BoxFuture<'static, Result<usize, ErasedBatchError>>;
 
-    /// Adds the work of `other`, an object of the same definition. Upcast
-    /// `other` to `&dyn Any` to downcast it. The merge task waits for the
-    /// merge on a Tokio worker, so keep it short.
+    /// Adds the work of `other` to this group object, as [`Merge::merge`]
+    /// does. `other` is always an object of the same definition, so its
+    /// downcast through `&dyn Any` succeeds. The first step of the group
+    /// merges each member, one after another.
     ///
     /// # Errors
     ///
     /// A failed merge fails the group, and each member then runs alone.
-    fn merge(&self, other: &dyn ErasedBatch) -> Result<(), ErasedBatchError>;
+    fn merge<'a>(&'a self, other: &'a dyn DynBatch) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// Runs after the source commits.
+    /// Runs after the source commits, as [`Batch::post_flush`] does.
     fn post_flush(&self) -> BoxFuture<'static, Result<(), ErasedBatchError>>;
 
     /// Releases the work that no successful flush covers. The future keeps its
@@ -85,11 +95,12 @@ pub trait ErasedBatch: Any + Send + Sync {
 }
 
 /// The factory of a client batch definition.
-pub trait ErasedFactory: Send + Sync + 'static {
+pub trait DynFactory: Send + Sync + 'static {
     /// Makes one object: the group object of a group flush, or the object of
-    /// an async access. Prosody can drop this future before it returns. The
-    /// binding then ends the object that the client factory still returns.
-    fn make(&self) -> BoxFuture<'static, Result<Box<dyn ErasedBatch>, ErasedBatchError>>;
+    /// an async access. Prosody runs the future to its end on its own task.
+    /// When no access waits for the object any more, Prosody ends it by the
+    /// rule of [`DynBatch::abort`].
+    fn make(&self) -> BoxFuture<'static, Result<Box<dyn DynBatch>, ErasedBatchError>>;
 }
 
 /// The set of methods that a client object has. Join methods with `|`.
@@ -102,24 +113,27 @@ pub trait ErasedFactory: Send + Sync + 'static {
 pub struct BatchMethods(u8);
 
 /// A client batch object, as a Rust batch. It calls the client's `abort` by
-/// the rule of [`ErasedBatch::abort`]. Only a group merges it. It stays
-/// `pub`, because the sealed definition traits name it in an associated type.
+/// the rule of [`DynBatch::abort`]. Only a group merges it. It stays `pub`,
+/// because the sealed definition traits name it in an associated type.
 pub struct ClientBatch {
     held: Arc<ClientObject>,
     /// The members that merged into this group object. A group holds each
     /// member until the group ends, because the group flush can still cover
     /// the member's work.
     merged: Vec<Arc<ClientObject>>,
-    /// The error of a failed merge. The group's first step fails with it.
-    merge_error: Option<ErasedBatchError>,
+    /// The members, from the start of `merged`, whose work the client object
+    /// holds. The group's first step merges the rest through the client.
+    applied: usize,
 }
 
 /// One client object, and whether its drop must run an abort, by the rule of
-/// [`ErasedBatch::abort`]. The drop spawns the abort on `runtime`, so it also
+/// [`DynBatch::abort`]. The drop spawns the abort on `runtime`, so it also
 /// runs when the object drops on a thread of the client.
 struct ClientObject {
-    object: Box<dyn ErasedBatch>,
+    object: Box<dyn DynBatch>,
     methods: BatchMethods,
+    /// The name of the object's definition.
+    name: Arc<str>,
     scope: Scope,
     needs_abort: AtomicBool,
     runtime: Handle,
@@ -170,26 +184,50 @@ impl BitOr for BatchMethods {
 }
 
 impl ClientBatch {
-    /// Wraps `object` in `scope`, with its aborts on `runtime`. A group
-    /// object has room for the `capacity` members of a group.
-    fn new(object: Box<dyn ErasedBatch>, scope: Scope, capacity: usize, runtime: Handle) -> Self {
+    /// Wraps `object` of the definition `name` in `scope`, with its aborts
+    /// on `runtime`. A group object has room for the `capacity` members of a
+    /// group.
+    fn new(
+        object: Box<dyn DynBatch>,
+        name: Arc<str>,
+        scope: Scope,
+        capacity: usize,
+        runtime: Handle,
+    ) -> Self {
         let methods = object.methods();
         Self {
             held: Arc::new(ClientObject {
                 object,
                 methods,
+                name,
                 scope,
                 needs_abort: AtomicBool::new(true),
                 runtime,
             }),
             merged: Vec::with_capacity(if scope == Scope::Group { capacity } else { 0 }),
-            merge_error: None,
+            applied: 0,
         }
     }
 
     /// Whether the client object has `method`.
     fn has(&self, method: BatchMethods) -> bool {
         self.held.methods.has(method)
+    }
+
+    /// Merges the work of each member that the client object does not hold
+    /// yet. A failed merge fails the group's step.
+    async fn merge_members(&mut self) -> Result<(), ErasedBatchError> {
+        while let Some(member) = self.merged.get(self.applied) {
+            self.held.object.merge(&*member.object).await?;
+            self.applied += 1;
+        }
+        Ok(())
+    }
+
+    /// The size reader of a definition with a `max_size`, whose objects all
+    /// have `size`.
+    pub(super) fn size(&self) -> SizeRead {
+        SizeRead::Client(self.held.object.size())
     }
 }
 
@@ -207,8 +245,9 @@ impl ClientObject {
 impl Batch for ClientBatch {
     type Error = ErasedBatchError;
 
-    async fn flush(&mut self, signal: CancelSignal<'_>) -> Result<(), ErasedBatchError> {
-        self.held.object.flush(signal).await?;
+    async fn flush(&mut self, cancel: CancelSignal<'_>) -> Result<(), ErasedBatchError> {
+        self.merge_members().await?;
+        self.held.object.flush(cancel).await?;
         self.held.mark_flushed();
         self.merged.iter().for_each(|held| held.mark_flushed());
         Ok(())
@@ -216,17 +255,13 @@ impl Batch for ClientBatch {
 
     fn pre_flush(
         &mut self,
-        signal: CancelSignal<'_>,
+        cancel: CancelSignal<'_>,
     ) -> Option<impl Future<Output = Result<(), ErasedBatchError>> + Send> {
-        let merge_error = self.merge_error.take();
-        (merge_error.is_some() || self.has(BatchMethods::PRE_FLUSH)).then(|| {
+        self.has(BatchMethods::PRE_FLUSH).then(|| {
             self.held.mark_unflushed();
-            let object = &self.held.object;
             async move {
-                match merge_error {
-                    Some(error) => Err(error),
-                    None => object.pre_flush(signal).await,
-                }
+                self.merge_members().await?;
+                self.held.object.pre_flush(cancel).await
             }
         })
     }
@@ -244,72 +279,88 @@ impl Batch for ClientBatch {
             .has(BatchMethods::ABORT)
             .then(|| self.held.runtime.spawn(self.held.object.abort()));
         OptionFuture::from(task).map(|joined| {
-            joined.unwrap_or(Ok(Ok(()))).unwrap_or_else(|error| {
-                Err(ErasedBatchError::Method {
-                    category: ErasedCategory::Transient,
-                    source: Box::new(error),
-                })
-            })
+            joined
+                .unwrap_or(Ok(Ok(())))
+                .unwrap_or_else(|error| Err(ErasedBatchError::stopped(error)))
         })
     }
 }
 
-impl Measure for ClientBatch {
-    /// The client's size. Prosody reads it only for a definition with a
-    /// `max_size`, and every object of such a definition has `size`.
-    fn size(&self) -> usize {
-        self.held.object.size()
-    }
-}
-
 impl Merge for ClientBatch {
-    /// Merges `other` through the client. A merger forms only for a definition
-    /// with a `max_wait`, and every object of such a definition has `merge`.
+    /// Adds `other` to the members of this group object. The group's first
+    /// step merges it through the client. A merger forms only for a
+    /// definition with a `max_wait`, and every object of such a definition
+    /// has `merge`.
     fn merge(&mut self, other: &Self) {
-        if self.merge_error.is_none() {
-            match self.held.object.merge(&*other.held.object) {
-                Ok(()) => self.merged.push(Arc::clone(&other.held)),
-                Err(error) => self.merge_error = Some(error),
-            }
-        }
+        self.merged.push(Arc::clone(&other.held));
     }
 }
 
 impl Drop for ClientObject {
     fn drop(&mut self) {
         if self.methods.has(BatchMethods::ABORT) && *self.needs_abort.get_mut() {
-            let abort = self.object.abort();
-            self.runtime
-                .spawn(end_object::<ClientBatch, _>("abort", self.scope, abort));
+            let (abort, name, scope) = (self.object.abort(), Arc::clone(&self.name), self.scope);
+            self.runtime.spawn(async move {
+                end_object::<ClientBatch, _>(&name, "abort", scope, abort).await;
+            });
         }
     }
 }
 
-/// A failed method of a client batch object, or an object that lacks a
-/// method.
+/// The error of a client batch: a failed method of a client object, an
+/// object that lacks a method, or a refused access. A binding reads its
+/// [`category`](Self::category) and [`message`](Self::message), as for
+/// [`ErasedStateError`](crate::consumer::event_context::ErasedStateError).
 #[derive(Debug, Error)]
 pub enum ErasedBatchError {
-    /// A method of the client object failed.
+    /// A method of the client object failed. `source` is the error that the
+    /// binding gave, so the binding can raise it again.
     #[error("a batch method of a language client failed: {source}")]
     Method {
-        /// The category that the client gave. A client error is never
-        /// `Terminal`.
+        /// The category that the client gave.
         category: ErasedCategory,
         /// The client's error.
         source: Box<dyn Error + Send + Sync>,
     },
 
-    /// The object lacks a method that its definition needs. It classifies
+    /// The object lacks a method that its definition needs. It is
     /// `Transient`, so the event retries and a fixed deploy can process it.
     #[error(transparent)]
-    Shape(MissingMethod),
+    MissingMethod(MissingMethod),
+
+    /// Prosody refused the access. It is `Transient`.
+    #[error(transparent)]
+    Access(#[from] BatchAccessError),
+}
+
+impl ErasedBatchError {
+    /// The error's category. A client batch error is never `Terminal`.
+    #[must_use]
+    pub fn category(&self) -> ErasedCategory {
+        match self {
+            Self::Method { category, .. } => *category,
+            Self::MissingMethod(_) | Self::Access(_) => ErasedCategory::Transient,
+        }
+    }
+
+    /// The rendered error message.
+    #[must_use]
+    pub fn message(&self) -> String {
+        self.to_string()
+    }
+
+    /// The `Transient` error of a client step whose task stopped before its
+    /// end, as at shutdown.
+    fn stopped(error: JoinError) -> Self {
+        Self::Method {
+            category: ErasedCategory::Transient,
+            source: Box::new(error),
+        }
+    }
 }
 
 impl ClassifyError for ErasedBatchError {
     fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Method { category, .. } => (*category).into(),
-            Self::Shape(_) => ErrorCategory::Transient,
-        }
+        self.category().into()
     }
 }

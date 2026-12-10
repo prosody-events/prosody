@@ -11,7 +11,6 @@ use crate::batch::signal::Canceller;
 use crate::batch::table::Table;
 use crate::batch::{Batch, Limit, Merge};
 use crate::error::log_at;
-use std::any::type_name;
 use std::mem::replace;
 use std::pin::pin;
 use std::sync::Arc;
@@ -74,9 +73,9 @@ struct Merging<'a, B: Batch> {
 
 impl<B: Batch> NextGroup<B> {
     /// Drops the next group. Aborts its group object on a detached task.
-    fn discard(&mut self) {
+    fn discard(&mut self, name: &Arc<str>) {
         if let Self::Formed { group } = replace(self, Self::Empty) {
-            abort([group], Scope::Group);
+            abort(name, [group], Scope::Group);
         }
     }
 }
@@ -97,7 +96,7 @@ impl<B: Merge> Merger<B> {
             .iter()
             .any(|&(index, _)| members.records[index].gone());
         if left {
-            next_group.discard();
+            next_group.discard(&members.name);
             members.ungroup();
         }
         let mut position = 0;
@@ -110,7 +109,7 @@ impl<B: Merge> Merger<B> {
             }
         }
         if closing {
-            next_group.discard();
+            next_group.discard(&members.name);
             return Next::Exit;
         }
 
@@ -184,9 +183,10 @@ impl<B: Merge> Merger<B> {
         } else {
             Level::WARN
         };
+        let batch = Arc::clone(&self.members.lock().name);
         log_at!(
             level,
-            batch = type_name::<B>(),
+            batch = &*batch,
             step,
             keys = i64::try_from(keys).unwrap_or(i64::MAX),
             error = error.map(display),
@@ -237,10 +237,11 @@ impl<B: Batch> Drop for Closing<'_, B> {
         let mut members = merger.members.lock();
         members.closed = true;
         members.answer(&merger.wake_members, Reply::returned);
+        let batch = Arc::clone(&members.name);
         drop(members);
         if !merger.close.is_cancelled() {
             error!(
-                batch = type_name::<B>(),
+                batch = &*batch,
                 "The task that forms the groups of a batch stopped before its subscription closed \
                  it, so each member flushes alone from now on. Find the batch method that \
                  panicked."
@@ -334,8 +335,9 @@ async fn start_group<B: Merge>(merger: &Merger<B>, mut group: B) -> NextGroup<B>
     for _ in 0_u8..2 {
         let taken = merger.members.lock().take_for_merge();
         let Some((index, object)) = taken else {
-            abort([group], Scope::Group);
-            merger.members.lock().ungroup();
+            let mut members = merger.members.lock();
+            abort(&members.name, [group], Scope::Group);
+            members.ungroup();
             return NextGroup::Empty;
         };
         Merging {

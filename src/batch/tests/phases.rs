@@ -352,7 +352,7 @@ async fn attempt<S: Subject>(
     let classified = result.as_ref().err().map(ClassifyError::classify_error);
     let outcome = match result {
         Ok(flushed) => {
-            S::Tables::post_flush(flushed.into_parts().1).await;
+            tables.post_flush(flushed.into_parts().1).await;
             Outcome::Ok
         }
         Err(AttemptError::Handler(error)) => Outcome::Handler(error.0),

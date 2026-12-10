@@ -74,6 +74,8 @@ pub(crate) struct Merger<B> {
 /// under it, because a method of a language client's object can wait for the
 /// client's runtime. The mutex never nests with the mutex of an attempt gate.
 struct Members<B> {
+    /// The name of the batch in logs and spans.
+    name: Arc<str>,
     /// The subscription, which counts the unused group capacity.
     subscription: Arc<BatchRegistration>,
     records: Box<[Member<B>]>,
@@ -188,7 +190,11 @@ impl<B: Batch> Members<B> {
             return;
         }
         let covered = member.answer.get() == Answer::Exit(Exit::Covered);
-        abort(member.object.take().filter(|_| !covered), Scope::Own);
+        abort(
+            &self.name,
+            member.object.take().filter(|_| !covered),
+            Scope::Own,
+        );
         *member = Member::new(member.joined);
         self.free.push(index);
         self.subscription.release();
@@ -243,12 +249,13 @@ impl Mergers {
         }
     }
 
-    /// Builds a merger for the objects of `kind`, with one record for each
+    /// Builds a merger for the objects of the batch `name`, with one record for each
     /// unit of the group capacity of `subscription`. Gives the merger to
     /// `table`, and starts its task. No merger exists without the task that
     /// serves it.
     pub(super) fn open<K: Source<Batch: Merge>>(
         &mut self,
+        name: Arc<str>,
         max_wait: Duration,
         mock: bool,
         subscription: &Arc<BatchRegistration>,
@@ -262,6 +269,7 @@ impl Mergers {
             mock,
             close: self.close.clone(),
             members: Mutex::new(Members {
+                name,
                 subscription: Arc::clone(subscription),
                 records: (0..capacity).map(|_| Member::new(now)).collect(),
                 free: (0..capacity).collect(),
@@ -309,8 +317,11 @@ impl Drop for Mergers {
 
 /// Aborts each of `objects`, which no flush finished, on a detached task.
 /// The task calls `abort`, so a caller can hold the member mutex.
-fn abort<B: Batch>(objects: impl IntoIterator<Item = B>, scope: Scope) {
+fn abort<B: Batch>(name: &Arc<str>, objects: impl IntoIterator<Item = B>, scope: Scope) {
     for object in objects {
-        tokio::spawn(async move { end_object::<B, _>("abort", scope, object.abort()).await });
+        let name = Arc::clone(name);
+        tokio::spawn(
+            async move { end_object::<B, _>(&name, "abort", scope, object.abort()).await },
+        );
     }
 }

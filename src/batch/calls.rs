@@ -57,7 +57,9 @@ where
     // The gate mutex ends before the slots lock.
     let gate = view.run_view();
     let (used, calls) = gate.end_call();
-    if used.is_some_and(|used| tables.at_limit(used, calls)) {
+    if let Some(used) = used
+        && tables.at_limit(used, calls).await
+    {
         gate.reach_limit();
     }
     Ok(Flushed::new(output, T::Objects::default()))

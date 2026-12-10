@@ -10,9 +10,8 @@ use futures::FutureExt;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
-use std::any::type_name;
 use std::fmt::Display;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tracing::{Instrument, Span, info_span, warn};
 
@@ -76,7 +75,7 @@ where
 
 /// Runs one phase step of an attempt's object in a child of the current span.
 pub(super) fn call<S, E>(
-    batch: &'static str,
+    batch: &str,
     method: Method,
     scope: Scope,
     signal: CancelSignal<'_>,
@@ -95,7 +94,7 @@ where
 /// Do not write this as an `async fn`. An `async fn` stores the step twice.
 pub(super) fn timed<S, E>(
     span: Span,
-    batch: &'static str,
+    batch: &str,
     method: Method,
     scope: Scope,
     signal: CancelSignal<'_>,
@@ -110,7 +109,7 @@ where
         let result = result.map_err(|cause| {
             mark_failed(&span, &cause);
             BatchFailure {
-                batch,
+                batch: Arc::from(batch),
                 method,
                 category: if signal.should_cancel() {
                     ErrorCategory::Transient
@@ -126,9 +125,9 @@ where
     })
 }
 
-/// Ends one object of batch `B` with `abort` or `post_flush`. A failure logs
-/// at warn and changes nothing else.
-pub(super) async fn end_object<B, S>(method: &'static str, scope: Scope, step: S)
+/// Ends one object of the batch named `batch` with `abort` or `post_flush`.
+/// A failure logs at warn and changes nothing else.
+pub(super) async fn end_object<B, S>(batch: &str, method: &'static str, scope: Scope, step: S)
 where
     B: Batch,
     S: Future<Output = Result<(), B::Error>>,
@@ -143,7 +142,7 @@ where
     );
     if let Err(error) = result {
         warn!(
-            batch = type_name::<B>(),
+            batch,
             method,
             scope = scope.label(),
             %error,
@@ -166,7 +165,7 @@ pub(super) fn phases_ended(started: Instant, category: Option<ErrorCategory>) {
 }
 
 /// The span of one call of an attempt's object: a child of the current span.
-fn span(batch: &'static str, method: Method) -> Span {
+fn span(batch: &str, method: Method) -> Span {
     match method {
         Method::PreFlush => info_span!("batch.pre_flush", batch),
         Method::Flush => info_span!("batch.flush", batch),

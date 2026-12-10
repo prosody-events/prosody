@@ -11,7 +11,6 @@
 use super::gate::AttemptView;
 use super::table::{Objects, Slot, Table};
 use super::{AsyncFactory, AsyncHandle, Batch, BatchAccessError, BatchAsyncError, Factory, Handle};
-use std::any::type_name;
 
 tokio::task_local! {
     /// The definitions whose objects the current task holds in an access
@@ -157,7 +156,7 @@ fn enter<K, B: Batch>(table: &Table<K, B>) -> Result<u8, BatchAccessError> {
     let bit = 1 << table.bit();
     let held = HELD.try_with(|held| *held).unwrap_or(0);
     if held & bit != 0 {
-        table.subscription().reentered(type_name::<B>());
+        table.subscription().reentered(table.name());
         return Err(BatchAccessError::Reentered);
     }
     Ok(held | bit)

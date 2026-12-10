@@ -54,7 +54,7 @@ pub struct Setup {
 
 /// The crate-only half of [`DefinitionSet`].
 pub(crate) mod sealed {
-    use super::{Arc, Batch, BatchConfigurationError, Setup, Table, Tables};
+    use super::{Arc, Batch, BatchConfigurationError, Setup, Table, Tables, type_name};
 
     /// Builds the tables and handles of a definition set.
     pub trait Register {
@@ -99,6 +99,12 @@ pub(crate) mod sealed {
     pub trait Kind: Send + Sync + Sized + 'static {
         /// The batch type.
         type Batch: Batch;
+
+        /// The name of the batch in errors, logs, and spans. The default is
+        /// the name of the batch type.
+        fn name(&self) -> Arc<str> {
+            Arc::from(type_name::<Self::Batch>())
+        }
     }
 
     /// The kind of a definition that a table holds: how its factory makes an
@@ -141,7 +147,7 @@ impl Setup {
 
     /// Checks that a definition with `max_wait` can flush in groups. The wait
     /// is at most the flush budget, and the group capacity is at least two.
-    fn check_group<B: Merge>(&self, max_wait: Duration) -> Result<(), BatchConfigurationError> {
+    fn check_group(&self, batch: &str, max_wait: Duration) -> Result<(), BatchConfigurationError> {
         let budget = self.settings.flush_budget.get();
         if max_wait > budget {
             return Err(BatchConfigurationError::MaxWaitTooLong { max_wait, budget });
@@ -151,7 +157,7 @@ impl Setup {
             return Err(BatchConfigurationError::GroupCapacityTooSmall { capacity });
         }
         info!(
-            batch = type_name::<B>(),
+            batch,
             ?max_wait,
             flush_budget = ?budget,
             group_capacity = i64::try_from(capacity).unwrap_or(i64::MAX),
@@ -207,7 +213,15 @@ impl<K: Source> Single for Definition<K> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self { kind, limit } = self;
-        let table = Arc::new(Table::new(kind, &setup.subscription, bit, limit, None));
+        let name = kind.name();
+        let table = Arc::new(Table::new(
+            kind,
+            name,
+            &setup.subscription,
+            bit,
+            limit,
+            None,
+        ));
         Ok((K::handle(&table), table))
     }
 }
@@ -225,15 +239,29 @@ impl<K: Source<Batch: Merge>> Single for Definition<Grouped<K>> {
             kind: Grouped { kind, max_wait },
             limit,
         } = self;
-        setup.check_group::<K::Batch>(max_wait)?;
+        let name = kind.name();
+        setup.check_group(&name, max_wait)?;
         let Setup {
             subscription,
             settings,
             mergers,
         } = setup;
-        let table = mergers.open(max_wait, settings.mock, subscription, |merger| {
-            Arc::new(Table::new(kind, subscription, bit, limit, Some(merger)))
-        });
+        let table = mergers.open(
+            Arc::clone(&name),
+            max_wait,
+            settings.mock,
+            subscription,
+            |merger| {
+                Arc::new(Table::new(
+                    kind,
+                    name,
+                    subscription,
+                    bit,
+                    limit,
+                    Some(merger),
+                ))
+            },
+        );
         Ok((K::handle(&table), table))
     }
 }

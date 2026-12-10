@@ -1,6 +1,6 @@
 //! Optional type erasure for foreign-language client wrappers.
 
-use crate::batch::{ErasedDefinition, ErasedHandle};
+use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::MockConfigurationError;

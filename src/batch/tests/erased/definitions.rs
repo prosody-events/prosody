@@ -1,13 +1,13 @@
 //! The rules of client definitions: their option keys, the methods of
 //! their classes and objects, and the order of their handles.
 
-use super::{Fake, NO_KEYS, boxed, opener};
+use super::{Fake, NO_KEYS, boxed, definition, opener};
+use crate::batch::erased::{BatchMethods, ErasedBatchError, ErasedDefinition};
 use crate::batch::set::MAX_DEFINITIONS;
 use crate::batch::tests::{Call, Log, Make, PLAIN, attempt, context, drain};
 use crate::batch::{
-    AttemptError, BatchAccessError, BatchAsyncError, BatchConfigurationError, BatchMethods,
-    BatchSettings, ErasedBatchError, ErasedDefinition, Factory, MissingMethod, erased_handles,
-    erased_set, register,
+    AttemptError, BatchAccessError, BatchConfigurationError, BatchSettings, Factory, MissingMethod,
+    erased_handles, erased_set, register,
 };
 use crate::consumer::event_context::DynEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
@@ -95,9 +95,16 @@ fn prop_erased_definitions() {
             };
             let max_wait = grouped.then_some(Duration::ZERO);
             let opener = opener(&Arc::default(), 0);
-            let made =
-                ErasedDefinition::new(opener, methods, &keys, max_wait, max_size, max_messages)
-                    .map(drop);
+            let made = ErasedDefinition::new(
+                "rows",
+                opener,
+                methods,
+                &keys,
+                max_wait,
+                max_size,
+                max_messages,
+            )
+            .map(drop);
             ensure!(
                 made == expected,
                 "class {class:?}, max_wait {grouped}, limits {max_size:?} {max_messages:?}: \
@@ -118,7 +125,7 @@ async fn erased_handles_keep_the_order_of_their_definitions() -> Result<()> {
     for count in 0..=MAX_DEFINITIONS + 1 {
         let order = Arc::new(SyncMutex::new(Vec::with_capacity(count)));
         let definitions = (0..count)
-            .map(|id| ErasedDefinition::new(opener(&order, id), None, NO_KEYS, None, None, None))
+            .map(|id| definition(opener(&order, id)))
             .collect::<Result<_, _>>()?;
         let set = erased_set(definitions);
         if count > MAX_DEFINITIONS {
@@ -133,7 +140,7 @@ async fn erased_handles_keep_the_order_of_their_definitions() -> Result<()> {
             for handle in handles.iter().flat_map(|handle| [handle, handle]) {
                 DynEventContext::batch_async(&context, handle, &mut |_| ()).await?;
             }
-            Ok::<_, BatchAsyncError<ErasedBatchError>>(())
+            Ok::<_, ErasedBatchError>(())
         })
         .await;
         ensure!(accessed.is_ok(), "an access failed");
@@ -160,7 +167,8 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
         let log = Log::default();
         let make = Make::new(0, PLAIN, &log);
         let opener = opener(&Arc::default(), 0);
-        let definition = ErasedDefinition::new(opener, None, NO_KEYS, max_wait, max_size, None)?;
+        let definition =
+            ErasedDefinition::new("rows", opener, None, NO_KEYS, max_wait, max_size, None)?;
         let settings = BatchSettings {
             capacity: 2,
             ..BatchSettings::without_groups(1)
@@ -177,7 +185,7 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
             .await;
             let misshaped = matches!(
                 &result,
-                Err(error @ AttemptError::Handler(BatchAsyncError::Make(ErasedBatchError::Shape(found))))
+                Err(error @ AttemptError::Handler(ErasedBatchError::MissingMethod(found)))
                     if *found == missing && error.classify_error() == ErrorCategory::Transient
             );
             ensure!(
@@ -206,7 +214,7 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
     let opener = opener(&Arc::default(), 0);
-    let definition = ErasedDefinition::new(opener, None, NO_KEYS, None, None, None)?;
+    let definition = definition(opener)?;
     let (handles, tables, _mergers) = register(
         erased_set(vec![definition])?,
         BatchSettings::without_groups(1),
@@ -216,7 +224,7 @@ async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
         let mut misshaped = || Ok(boxed(Fake::new(make.make(), BatchMethods::ABORT)));
         let access = || DynEventContext::batch(&context, &handles[0], &mut misshaped, &mut |_| ());
         let accessed = scope(|scope| scope.spawn(access).join());
-        accessed.unwrap_or(Err(BatchAsyncError::Access(BatchAccessError::Terminated)))
+        accessed.unwrap_or(Err(ErasedBatchError::Access(BatchAccessError::Terminated)))
     })
     .await;
     ensure!(result.is_err(), "a misshaped object served its attempt");

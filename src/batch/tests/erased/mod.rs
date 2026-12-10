@@ -3,16 +3,19 @@
 //! rules of client accesses and object shapes.
 
 mod definitions;
+mod steps;
 
 use super::probe::Probe;
-use super::subject::{Subject, made};
+use super::subject::Subject;
 use super::{Call, Context, Fault, Log, Make, OBJECTS, PLAIN, Script, attempt, context, drain};
 use crate::batch::erased::ErasedSet;
+use crate::batch::erased::{
+    BatchMethods, DynBatch, DynFactory, ErasedBatchError, ErasedDefinition, ErasedHandle,
+};
 use crate::batch::set::Register;
 use crate::batch::{
-    BatchAccessError, BatchAsyncError, BatchConfigurationError, BatchMethods, BatchSettings,
-    CancelSignal, ErasedBatch, ErasedBatchError, ErasedDefinition, ErasedFactory, ErasedHandle,
-    Factory, HoldingContext, Measure, Merge, erased_handles, erased_set, register,
+    BatchAccessError, BatchConfigurationError, BatchSettings, CancelSignal, Factory,
+    HoldingContext, Measure, Merge, erased_handles, erased_set, register,
 };
 use crate::consumer::event_context::{DynEventContext, ErasedCategory};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -38,12 +41,14 @@ const NO_KEYS: [&str; 0] = [];
 pub(super) const LIMIT_KEYS: [&str; 2] = ["max_size", "max_messages"];
 
 /// A client object over a Rust batch. Each method locks the batch, and
-/// `post_flush` and `abort` take it. Those two yield once first, as a call
-/// into another runtime does. A merge of an object that refuses fails.
+/// `post_flush` and `abort` take it. Those two, `size`, and `merge` yield
+/// once first, as a call into another runtime does. A merge of an object that
+/// refuses fails, and so does a size read of an object whose size fails.
 pub(super) struct Fake<T> {
     batch: Arc<Mutex<Option<T>>>,
     methods: BatchMethods,
     refuses: AtomicBool,
+    size_fails: Arc<AtomicBool>,
 }
 
 /// A factory that calls its closure.
@@ -65,7 +70,13 @@ impl<T> Fake<T> {
             batch: Arc::new(Mutex::new(Some(batch))),
             methods,
             refuses: AtomicBool::new(false),
+            size_fails: Arc::default(),
         }
+    }
+
+    /// Makes each later size read of this object fail.
+    pub(super) fn fail_size(&self) {
+        self.size_fails.store(true, Ordering::Relaxed);
     }
 
     /// Makes each later merge of this object fail.
@@ -82,49 +93,64 @@ impl<T> Fake<T> {
     }
 }
 
-impl<T: Merge + Measure> ErasedBatch for Fake<T> {
+impl<T: Merge + Measure> DynBatch for Fake<T> {
     fn methods(&self) -> BatchMethods {
         self.methods
     }
 
     fn flush<'a>(
         &'a self,
-        signal: CancelSignal<'a>,
+        cancel: CancelSignal<'a>,
     ) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
         async move {
             let mut batch = self.batch.lock().await;
             let batch = batch.as_mut().ok_or_else(gone)?;
-            batch.flush(signal).await.map_err(method)
+            batch.flush(cancel).await.map_err(method)
         }
         .boxed()
     }
 
     fn pre_flush<'a>(
         &'a self,
-        signal: CancelSignal<'a>,
+        cancel: CancelSignal<'a>,
     ) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
         async move {
             let mut batch = self.batch.lock().await;
-            let pre_flush = batch.as_mut().and_then(|batch| batch.pre_flush(signal));
+            let pre_flush = batch.as_mut().and_then(|batch| batch.pre_flush(cancel));
             pre_flush.ok_or_else(gone)?.await.map_err(method)
         }
         .boxed()
     }
 
-    fn size(&self) -> usize {
-        self.with(|batch| batch.size()).unwrap_or_default()
+    fn size(&self) -> BoxFuture<'static, Result<usize, ErasedBatchError>> {
+        let (batch, fails) = (Arc::clone(&self.batch), Arc::clone(&self.size_fails));
+        async move {
+            yield_now().await;
+            let batch = batch.lock().await;
+            let size = batch.as_ref().filter(|_| !fails.load(Ordering::Relaxed));
+            size.map(Measure::size).ok_or_else(gone)
+        }
+        .boxed()
     }
 
-    fn merge(&self, other: &dyn ErasedBatch) -> Result<(), ErasedBatchError> {
-        let other = (other as &dyn Any)
-            .downcast_ref::<Self>()
-            .filter(|other| !other.refuses.load(Ordering::Relaxed))
-            .ok_or_else(gone)?;
-        let Ok(other) = other.batch.try_lock() else {
-            return Err(gone());
-        };
-        let other = other.as_ref().ok_or_else(gone)?;
-        self.with(|batch| batch.merge(other)).ok_or_else(gone)
+    fn merge<'a>(&'a self, other: &'a dyn DynBatch) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
+        async move {
+            yield_now().await;
+            let other = (other as &dyn Any)
+                .downcast_ref::<Self>()
+                .filter(|other| !other.refuses.load(Ordering::Relaxed))
+                .ok_or_else(gone)?;
+            let mut batch = self.batch.lock().await;
+            let Ok(other) = other.batch.try_lock() else {
+                return Err(gone());
+            };
+            let other = other.as_ref().ok_or_else(gone)?;
+            batch
+                .as_mut()
+                .map(|batch| batch.merge(other))
+                .ok_or_else(gone)
+        }
+        .boxed()
     }
 
     fn post_flush(&self) -> BoxFuture<'static, Result<(), ErasedBatchError>> {
@@ -148,14 +174,14 @@ impl<T: Merge + Measure> ErasedBatch for Fake<T> {
     }
 }
 
-impl<F> ErasedFactory for Maker<F>
+impl<F> DynFactory for Maker<F>
 where
-    F: Fn() -> BoxFuture<'static, Result<Box<dyn ErasedBatch>, ErasedBatchError>>
+    F: Fn() -> BoxFuture<'static, Result<Box<dyn DynBatch>, ErasedBatchError>>
         + Send
         + Sync
         + 'static,
 {
-    fn make(&self) -> BoxFuture<'static, Result<Box<dyn ErasedBatch>, ErasedBatchError>> {
+    fn make(&self) -> BoxFuture<'static, Result<Box<dyn DynBatch>, ErasedBatchError>> {
         (self.0)()
     }
 }
@@ -176,10 +202,19 @@ impl Subject for Erased {
             .iter()
             .map(|make| {
                 let (max_size, max_messages) = limits(make.script);
+                let name = format!("probe {}", make.def);
                 let make = make.clone();
                 let factory = Maker(move || ready(Ok(fake(&make))).boxed());
                 let factory = Box::new(factory);
-                ErasedDefinition::new(factory, None, LIMIT_KEYS, None, max_size, max_messages)
+                ErasedDefinition::new(
+                    &name,
+                    factory,
+                    None,
+                    LIMIT_KEYS,
+                    None,
+                    max_size,
+                    max_messages,
+                )
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, _mergers) =
@@ -195,14 +230,18 @@ impl Subject for Erased {
         fault: Fault,
     ) -> Result<(), Option<BatchAccessError>> {
         let mut output = None;
-        let mut hold = |object: &dyn ErasedBatch| {
+        let mut hold = |object: &dyn DynBatch| {
             let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
             output = fake.and_then(|fake| fake.with(|probe| probe.hold(record, fault)));
         };
         let mut factory = || Ok(fake(&makes[id]));
-        made(match id {
+        match id {
             2 => DynEventContext::batch_async(context, &handles[id], &mut hold).await,
             _ => DynEventContext::batch(context, &handles[id], &mut factory, &mut hold),
+        }
+        .map_err(|error| match error {
+            ErasedBatchError::Access(error) => Some(error),
+            ErasedBatchError::Method { .. } | ErasedBatchError::MissingMethod(_) => None,
         })?;
         output.ok_or(None)
     }
@@ -239,7 +278,7 @@ async fn concurrent_makes_share_one_object() -> Result<()> {
             .boxed()
         }
     });
-    let definition = ErasedDefinition::new(Box::new(factory), None, NO_KEYS, None, None, None)?;
+    let definition = definition(Box::new(factory))?;
     let (handles, tables, _mergers) = register(
         erased_set(vec![definition])?,
         BatchSettings::without_groups(1),
@@ -271,7 +310,8 @@ async fn concurrent_makes_share_one_object() -> Result<()> {
 
 /// An async access whose factory returns after the end of its attempt never
 /// runs its closure. The handler returns while the factory waits. The access
-/// then fails `Terminated`, and the made object ends by its abort.
+/// then fails `Terminated`, which is `Transient`, and the made object ends by
+/// its abort.
 #[tokio::test]
 async fn a_make_past_the_attempt_fails() -> Result<()> {
     let log = Log::default();
@@ -290,7 +330,7 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
             .boxed()
         }
     });
-    let definition = ErasedDefinition::new(Box::new(factory), None, NO_KEYS, None, None, None)?;
+    let definition = definition(Box::new(factory))?;
     let (handles, tables, _mergers) = register(
         erased_set(vec![definition])?,
         BatchSettings::without_groups(1),
@@ -307,7 +347,7 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
         });
         let early = (&mut waiting).now_or_never();
         *keep = Some((waiting, early.is_none()));
-        Ok::<_, BatchAsyncError<ErasedBatchError>>(())
+        Ok::<_, ErasedBatchError>(())
     })
     .await;
     ensure!(ended.is_ok(), "the attempt failed: {:?}", ended.err());
@@ -320,9 +360,14 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
     let (late, ran) = waiting.await;
     let terminated = matches!(
         late,
-        Err(BatchAsyncError::Access(BatchAccessError::Terminated))
+        Err(ErasedBatchError::Access(BatchAccessError::Terminated))
     );
     ensure!(terminated && !ran, "a late access gave {late:?}, ran {ran}");
+    let category = late.err().map(|error| error.category());
+    ensure!(
+        category == Some(ErasedCategory::Transient),
+        "a refusal is {category:?}"
+    );
     drain(&log).await;
     let lost = [Call::Made, Call::Abort, Call::Dropped];
     ensure!(log.calls(0) == lost, "the object: {:?}", log.calls(0));
@@ -331,7 +376,7 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
 
 /// A factory that records `id` in `order`, and opens a fake over a plain
 /// probe.
-fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn ErasedFactory> {
+fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn DynFactory> {
     let order = Arc::clone(order);
     let make = Make::new(id, PLAIN, &Log::default());
     Box::new(Maker(move || {
@@ -342,7 +387,7 @@ fn opener(order: &Arc<SyncMutex<Vec<usize>>>, id: usize) -> Box<dyn ErasedFactor
 
 /// A fake over a probe of `make`, with the methods of its definition in
 /// [`Erased`].
-fn fake(make: &Make) -> Box<dyn ErasedBatch> {
+fn fake(make: &Make) -> Box<dyn DynBatch> {
     // Do not derive the methods from `Erased::has`. The model reads `has`,
     // so the fake must not share it.
     let ends = match make.def {
@@ -378,8 +423,13 @@ pub(super) fn limits(script: Script) -> (Option<usize>, Option<usize>) {
 }
 
 /// The fake as a client object.
-fn boxed<T: Merge + Measure>(fake: Fake<T>) -> Box<dyn ErasedBatch> {
+fn boxed<T: Merge + Measure>(fake: Fake<T>) -> Box<dyn DynBatch> {
     Box::new(fake)
+}
+
+/// A definition named `rows`, with no option, over `factory`.
+fn definition(factory: Box<dyn DynFactory>) -> Result<ErasedDefinition, BatchConfigurationError> {
+    ErasedDefinition::new("rows", factory, None, NO_KEYS, None, None, None)
 }
 
 fn gone() -> ErasedBatchError {

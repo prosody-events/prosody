@@ -1,40 +1,75 @@
-//! Batch objects: the user's own work of one key for one attempt.
+//! Batch objects: work that a handler collects for another system, and that
+//! Prosody flushes once for many events.
 //!
-//! A batch object holds work that a handler gives to another system: rows to
-//! insert, request lines, or an open database transaction. A [`Definition`]
-//! tells Prosody how to make the object. The subscription registers each
-//! definition with `subscribe_with`, which builds the handler from one
-//! [`Handle`] or [`AsyncHandle`] for each. In the handler,
-//! [`EventContext::batch`](crate::consumer::event_context::EventContext::batch)
-//! runs a closure on the object of the current attempt. Prosody makes the
-//! object at the first access in the attempt. Later accesses get the same
-//! object, until a `commit()` flushes it.
+//! Use a batch object when each event needs a write to another system, and
+//! that system takes many writes in one request. Examples are a bulk index
+//! request, a multi-row insert, and one database transaction for many rows.
+//! The object holds the work of one key for one attempt. Prosody flushes it
+//! once, before it commits the source.
 //!
-//! A `commit()` flushes each object that the attempt used, and the object
-//! retires. It waits for [`Batch::post_flush`] after the source commits. The
-//! next access in the attempt makes a fresh object. In an attempt that
-//! succeeds, Prosody flushes each object once.
+//! # Use
+//!
+//! 1. Write a type that implements [`Batch`]. Its [`flush`](Batch::flush)
+//!    makes the work durable. A retry can flush the same work again, so make
+//!    the flush idempotent. Take the ids of the work from the messages, in
+//!    the handler.
+//! 2. Make a [`Definition`] with [`batch`] for a [`Factory`] that makes an
+//!    object without I/O, or with [`batch_async`] for an [`AsyncFactory`].
+//!    Give it to `subscribe_with`, which builds the handler from one
+//!    [`Handle`] or [`AsyncHandle`] for each definition.
+//! 3. In the handler, call
+//!    [`EventContext::batch`](crate::consumer::event_context::EventContext::batch)
+//!    with a closure, or
+//!    [`EventContext::batch_async`](crate::consumer::event_context::EventContext::batch_async)
+//!    with an async closure. The closure gets the object of the current
+//!    attempt, and the object never leaves it. The first access in an
+//!    attempt makes the object. Later accesses get the same object.
+//!
+//! The example below is a bulk indexer. [`AsyncFactory`] shows a database
+//! transaction for each attempt, and [`Batch::pre_flush`] shows a
+//! transaction that stays open between the two phases.
+#![doc = include_str!("doc/bulk.md")]
+//! # Limits and group flushes
+//!
+//! Give a definition a [`max_size`](Definition::max_size) in the unit of
+//! [`Measure::size`], a [`max_messages`](Definition::max_messages), or both.
+//! The first limit that an object reaches ends its key run. No group flush
+//! goes past either limit.
 //!
 //! A batch that implements [`Merge`] can flush in a group with the attempts
 //! of other keys. Give its definition a [`max_wait`](Definition::max_wait):
 //! an attempt then waits up to that time for other keys to join its group.
 //! For two or more members, Prosody makes a group object from the factory.
-//! It merges each member's object into it and runs the same phases on it. A
-//! group with one member calls no factory, and the object of that member
-//! flushes alone.
+//! It merges the object of each member into it, and flushes the group object
+//! once. A group with one member calls no factory, and the object of that
+//! member flushes alone.
 //!
-//! When the group fails, each member runs its own object alone. The failure
-//! of one key never fails another key. An attempt with failure demand never
-//! joins a group. The wait for a group is part of the phases at the end of an
-//! attempt, so it never counts as handler time.
+//! When the group fails, each member flushes its own object alone. The
+//! failure of one key never fails another key. An attempt with failure
+//! demand never joins a group. The wait for a group is part of the phases at
+//! the end of an attempt, so it never counts as handler time.
 //!
-//! Give a definition a [`max_size`](Definition::max_size), a
-//! [`max_messages`](Definition::max_messages), or both. The first limit that
-//! an object reaches ends its run, and no group flush goes past either limit.
+//! # Commits and key runs
 //!
-//! The leaf handler also holds the handler's sends, application timer calls,
-//! and answers in Prosody's own batches. It flushes them at each `commit()`
-//! and at the end of the attempt.
+//! A `commit()` flushes the current object of each definition, and the
+//! object retires. It waits for [`Batch::post_flush`] after the source
+//! commits. The next access makes a fresh object. In an attempt that
+//! succeeds, Prosody flushes each object once.
+//!
+//! A key run holds the queued messages and excise records of one key. A
+//! timer is never part of a run. In a run, one object collects the work of
+//! each call, and the flush covers the whole run. See
+//! [Key runs](https://github.com/prosody-events/prosody/blob/main/CONFIGURATION.md#key-runs).
+//! Both commits flush the current state, with the work of each earlier call
+//! of the run. A `context.commit()` at message k also completes messages 1
+//! to k − 1, so a later failure of the run does not process them again. A
+//! `commit()` of a keyed-state collection completes no message.
+//!
+//! Prosody holds the handler's sends, excises, and application timer calls in
+//! its own batches, and flushes them at each commit and at the end of the
+//! attempt. It holds the answer to a request in the same way. A message that
+//! requests an answer can be at any position in a run. Prosody sends its
+//! answer concurrently with the held sends of the flush, at least once.
 //!
 //! # The end of an attempt
 //!
@@ -44,11 +79,11 @@
 //!    - It stages the keyed state.
 //!    - It calls [`Batch::pre_flush`] of each object that has a pre-flush.
 //!    - It calls [`Batch::flush`] of each other object.
-//!    - It flushes the held sends, timer calls, and answers.
+//!    - It flushes the held sends, excises, timer calls, and answers.
 //! 2. Phase 2 runs only when every step of phase 1 succeeds. It calls `flush`
 //!    of each object that ran its pre-flush, concurrently.
 //!
-//! Settle then makes the keyed state durable and commits the message. After
+//! Settle then makes the keyed state durable and commits the source. After
 //! the commit, Prosody calls [`Batch::post_flush`] of each object that
 //! flushed. When the handler or a step fails, Prosody calls [`Batch::abort`]
 //! of each object whose flush did not return `Ok`, and the attempt fails. The
@@ -57,6 +92,8 @@
 //! An object with a pre-flush flushes only after Prosody stages the keyed
 //! state and every other pre-flush succeeds. This is not an atomic commit: a
 //! flush in phase 2 can fail after another flush succeeded.
+//!
+//! Language clients use the [`erased`] module.
 
 use std::any::type_name;
 use std::error::Error;
@@ -73,7 +110,7 @@ mod attempt;
 mod calls;
 mod context;
 mod entry;
-mod erased;
+pub mod erased;
 mod error;
 mod gate;
 mod held;
@@ -93,9 +130,6 @@ pub(crate) use attempt::{attempt, may_join};
 pub(crate) use calls::{abort_run, clear_run, end_run, run_call};
 pub(crate) use context::HoldingContext;
 use entry::Entry;
-pub use erased::{
-    BatchMethods, ErasedBatch, ErasedBatchError, ErasedDefinition, ErasedFactory, ErasedHandle,
-};
 pub(crate) use erased::{handles as erased_handles, set as erased_set};
 pub use error::{
     AttemptError, BatchAccessError, BatchAsyncError, BatchConfigurationError, BatchFailure, Cause,
@@ -132,10 +166,25 @@ pub trait Batch: Send + 'static {
     /// `None` has nothing to do before the flush, so `flush` runs in phase 1.
     /// The default is `None`.
     ///
+    /// Use a pre-flush only when two facts are true. A flush is expensive,
+    /// or other systems see it before you can undo it. And a first step
+    /// exists that expires by itself. Otherwise use `flush` alone. Other
+    /// shapes that fit:
+    ///
+    /// - A payment authorization, then its capture.
+    /// - An inventory or seat hold with a time limit, then its confirmation.
+    /// - A draft, then its publication.
+    /// - An object that you stage under an expiry rule, then publish, when
+    ///   the publication starts work in other systems.
+    ///
+    /// Postgres `PREPARE TRANSACTION` does not expire by itself, so it is not
+    /// a pre-flush.
+    ///
     /// A repeat must change nothing and succeed, as for `flush`. Key a
     /// pre-flush by its work. It then replaces an earlier pre-flush of the
     /// same work that did not flush. A pre-flush must expire by itself,
     /// because a crash can leave it.
+    #[doc = include_str!("doc/pre_flush.md")]
     fn pre_flush(
         &mut self,
         _cancel: CancelSignal<'_>,
@@ -198,6 +247,7 @@ pub trait Factory: Send + Sync + 'static {
 
 /// Makes one batch object with I/O, for example a database transaction. Each
 /// closure `Fn() -> impl Future<Output = Result<B, B::Error>>` is a factory.
+#[doc = include_str!("doc/transaction.md")]
 pub trait AsyncFactory: Send + Sync + 'static {
     /// The batch type.
     type Batch: Batch;

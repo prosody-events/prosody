@@ -185,7 +185,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
             let Ok(flushed) = flushed else {
                 bail!("the end failed");
             };
-            S::Tables::post_flush(flushed.into_parts().1).await;
+            tables.post_flush(flushed.into_parts().1).await;
         }
         Close::Abort => abort_run(&tables, &context).await,
         Close::Drop => clear_run(&tables, &context),

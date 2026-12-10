@@ -1,16 +1,17 @@
 //! The definitions and handles of client batches, and the erased definition
 //! set of one subscription.
 
-use super::{BatchMethods, ClientBatch, ErasedBatch, ErasedBatchError, ErasedFactory};
+use super::{BatchMethods, ClientBatch, DynBatch, DynFactory, ErasedBatchError};
 use crate::batch::access::{held, with_objects};
 use crate::batch::error::BatchConfigurationError;
 use crate::batch::gate::AttemptView;
 use crate::batch::method::Scope;
 use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single, Source};
 use crate::batch::table::Table;
-use crate::batch::{BatchAccessError, BatchAsyncError, Definition, Limit};
+use crate::batch::{BatchAccessError, Definition, Limit};
 use crate::error::{RetryAlert, log_at};
 use std::array::from_fn;
+use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,13 +30,14 @@ pub(crate) type ErasedSet = (
     Option<ErasedDefinition>,
 );
 
-/// The factory of a client batch, as [`ErasedFactory::make`] gives it.
-type Make<'a> = &'a mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>;
+/// The factory of a client batch, as [`DynFactory::make`] gives it.
+type Make<'a> = &'a mut dyn FnMut() -> Result<Box<dyn DynBatch>, ErasedBatchError>;
 
-/// A batch definition of a language client: its factory, its `max_wait`, and
-/// its limits. See [`Definition`] for the registration rule.
+/// A batch definition of a language client: its name, its factory, its
+/// `max_wait`, and its limits. See [`Definition`] for the registration rule.
 pub struct ErasedDefinition {
-    factory: Box<dyn ErasedFactory>,
+    name: Arc<str>,
+    factory: Box<dyn DynFactory>,
     max_wait: Option<Duration>,
     limit: Limit<ClientBatch>,
 }
@@ -44,15 +46,16 @@ pub struct ErasedDefinition {
 /// definition, and checks each one. It stays `pub`, because the sealed
 /// definition traits name it in an associated type.
 pub struct FromDynFactory {
-    factory: Box<dyn ErasedFactory>,
+    name: Arc<str>,
+    factory: Box<dyn DynFactory>,
     grouped: bool,
     sized: bool,
     /// The group capacity of the subscription: the most members of a group.
     capacity: usize,
     alert: RetryAlert,
-    /// The runtime that registered the definition. It runs the abort of
-    /// each object. Registration therefore runs on this runtime, as for a
-    /// merger.
+    /// The runtime that registered the definition. It runs the factory and
+    /// the abort of each object. Registration therefore runs on this
+    /// runtime, as for a merger.
     runtime: Handle,
 }
 
@@ -63,9 +66,10 @@ pub struct ErasedHandle(Arc<Table<FromDynFactory, ClientBatch>>);
 
 impl ErasedDefinition {
     /// A definition whose `factory` makes the group objects of its group
-    /// flushes and the objects of its async accesses. `keys` are the option
-    /// keys that the user gave, and `max_wait`, `max_size`, and
-    /// `max_messages` are the values of those keys.
+    /// flushes and the objects of its async accesses. Errors, logs, and spans
+    /// call the batch `name`, such as the class name of the client's object.
+    /// `keys` are the option keys that the user gave, and `max_wait`,
+    /// `max_size`, and `max_messages` are the values of those keys.
     ///
     /// `class` is the method set of a class factory, and Prosody checks it
     /// here. A function factory passes `None`, and Prosody checks each object
@@ -79,7 +83,8 @@ impl ErasedDefinition {
     /// [`BatchConfigurationError::MissingMethod`] for a class that lacks a
     /// method that the definition needs.
     pub fn new<I>(
-        factory: Box<dyn ErasedFactory>,
+        name: &str,
+        factory: Box<dyn DynFactory>,
         class: Option<BatchMethods>,
         keys: I,
         max_wait: Option<Duration>,
@@ -106,43 +111,69 @@ impl ErasedDefinition {
         }
         let mut limit = Limit::default();
         if let Some(size) = max_size {
-            limit = limit.with_size(size);
+            limit = limit.with_size_read(size, ClientBatch::size);
         }
         if let Some(messages) = max_messages {
             limit = limit.with_messages(messages);
         }
         Ok(Self {
+            name: Arc::from(name),
             factory,
             max_wait,
             limit,
         })
     }
+
+    /// The name of the batch.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl FromDynFactory {
-    /// Wraps an object that the definition made in `scope`. An object that
-    /// lacks a method that the definition needs fails `Transient`. It then
-    /// ends by the rule of [`ErasedBatch::abort`]. The first such object that
-    /// an attempt makes logs at error, and each later one at warn. The merger
-    /// logs the error of a group object.
-    fn wrap(
-        &self,
-        made: Result<Box<dyn ErasedBatch>, ErasedBatchError>,
-        scope: Scope,
-    ) -> Result<ClientBatch, ErasedBatchError> {
-        let batch = ClientBatch::new(made?, scope, self.capacity, self.runtime.clone());
+    /// Wraps an object that the definition made in `scope`.
+    fn wrap(&self, object: Box<dyn DynBatch>, scope: Scope) -> ClientBatch {
+        let name = Arc::clone(&self.name);
+        ClientBatch::new(object, name, scope, self.capacity, self.runtime.clone())
+    }
+
+    /// Makes an object in `scope` with the client factory, on a task of its
+    /// own. The task runs to its end, so an object that no access waits for
+    /// drops in the task and ends by the rule of [`DynBatch::abort`].
+    async fn spawn_make(&self, scope: Scope) -> Result<ClientBatch, ErasedBatchError> {
+        let made = self.factory.make();
+        let (name, capacity, runtime) =
+            (Arc::clone(&self.name), self.capacity, self.runtime.clone());
+        let task = self.runtime.spawn(async move {
+            let object = made.await?;
+            Ok(ClientBatch::new(object, name, scope, capacity, runtime))
+        });
+        let batch = task
+            .await
+            .unwrap_or_else(|error| Err(ErasedBatchError::stopped(error)))?;
+        self.check(batch, scope)
+    }
+
+    /// Checks that `batch` has each method that the definition needs. An
+    /// object that lacks one fails `Transient`. It then ends by the rule of
+    /// [`DynBatch::abort`]. The first such object that an attempt makes logs
+    /// at error, and each later one at warn. The group logs the error of a
+    /// group object.
+    fn check(&self, batch: ClientBatch, scope: Scope) -> Result<ClientBatch, ErasedBatchError> {
         let methods = batch.held.methods;
         methods.check(self.grouped, self.sized).map_err(|error| {
             if scope == Scope::Own {
                 log_at!(
                     self.alert.once(),
+                    batch = &*self.name,
                     %error,
                     "A batch object of a language client lacks a method that its definition \
                      needs, so its event fails and Prosody retries it. Add the method to each \
                      object that the factory returns."
                 );
             }
-            ErasedBatchError::Shape(error)
+            ErasedBatchError::MissingMethod(error)
         })?;
         Ok(batch)
     }
@@ -150,6 +181,10 @@ impl FromDynFactory {
 
 impl Kind for FromDynFactory {
     type Batch = ClientBatch;
+
+    fn name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
+    }
 }
 
 impl Source for FromDynFactory {
@@ -160,7 +195,7 @@ impl Source for FromDynFactory {
     }
 
     async fn make(&self) -> Result<ClientBatch, ErasedBatchError> {
-        self.wrap(self.factory.make().await, Scope::Group)
+        self.spawn_make(Scope::Group).await
     }
 }
 
@@ -171,15 +206,12 @@ impl ErasedHandle {
         &self,
         view: &AttemptView<'_>,
         make: Make<'_>,
-        access: &mut dyn FnMut(&dyn ErasedBatch),
-    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
+        access: &mut dyn FnMut(&dyn DynBatch),
+    ) -> Result<(), ErasedBatchError> {
         let kind = self.0.kind();
         let mut fresh = None;
         while !self.visit(view, &mut fresh, access)? {
-            fresh = Some(
-                kind.wrap(make(), Scope::Own)
-                    .map_err(BatchAsyncError::Make)?,
-            );
+            fresh = Some(kind.check(kind.wrap(make()?, Scope::Own), Scope::Own)?);
         }
         Ok(())
     }
@@ -189,13 +221,12 @@ impl ErasedHandle {
     pub(crate) async fn access_async(
         &self,
         view: &AttemptView<'_>,
-        access: &mut (dyn FnMut(&dyn ErasedBatch) + Send),
-    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
+        access: &mut (dyn FnMut(&dyn DynBatch) + Send),
+    ) -> Result<(), ErasedBatchError> {
         let kind = self.0.kind();
         let mut fresh = None;
         while !self.visit(view, &mut fresh, access)? {
-            let object = kind.wrap(kind.factory.make().await, Scope::Own);
-            fresh = Some(object.map_err(BatchAsyncError::Make)?);
+            fresh = Some(kind.spawn_make(Scope::Own).await?);
         }
         Ok(())
     }
@@ -212,7 +243,7 @@ impl ErasedHandle {
         &self,
         view: &AttemptView<'_>,
         fresh: &mut Option<ClientBatch>,
-        access: &mut dyn FnMut(&dyn ErasedBatch),
+        access: &mut dyn FnMut(&dyn DynBatch),
     ) -> Result<bool, BatchAccessError> {
         with_objects(&self.0, view, |objects, calls, mask| {
             if objects.current.is_none()
@@ -231,6 +262,18 @@ impl ErasedHandle {
     }
 }
 
+impl Debug for ErasedDefinition {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ErasedDefinition").field(&self.name).finish()
+    }
+}
+
+impl Debug for ErasedHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ErasedHandle").field(self.0.name()).finish()
+    }
+}
+
 impl Single for Option<ErasedDefinition> {
     type Handle = Option<ErasedHandle>;
     type Table = Option<Arc<Table<FromDynFactory, ClientBatch>>>;
@@ -241,6 +284,7 @@ impl Single for Option<ErasedDefinition> {
         bit: u8,
     ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError> {
         let Some(ErasedDefinition {
+            name,
             factory,
             max_wait,
             limit,
@@ -249,6 +293,7 @@ impl Single for Option<ErasedDefinition> {
             return Ok((None, None));
         };
         let kind = FromDynFactory {
+            name,
             factory,
             grouped: max_wait.is_some(),
             sized: limit.sized(),

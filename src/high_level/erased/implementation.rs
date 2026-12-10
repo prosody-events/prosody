@@ -11,7 +11,8 @@ use super::{
     RequestError, SharedDequeReader, SharedMapReader, SharedSetReader, SharedValueReader,
     SubsystemName, SubsystemOutcomes, Topic, deque, erased_config, map, set, value,
 };
-use crate::batch::{ErasedDefinition, ErasedHandle, erased_handles, erased_set};
+use crate::batch::erased::{ErasedDefinition, ErasedHandle};
+use crate::batch::{erased_handles, erased_set};
 use crate::high_level::{ClientBackend, ClientHandler};
 
 pub(super) struct ErasedClient<T, B>(pub(super) HighLevelClient<T, B>)

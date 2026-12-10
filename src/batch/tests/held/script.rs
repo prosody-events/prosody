@@ -3,7 +3,8 @@
 //! that the store must hold, and the first failed commit.
 
 use super::model::{Answer, Model, answer};
-use super::{Held, TOPIC, send};
+use super::{Held, KEY, TOPIC, payload, send};
+use crate::Topic;
 use crate::batch::tests::probe::CATEGORIES;
 use crate::batch::{FlushError, Outbox, hold_answer};
 use crate::consumer::event_context::EventContext;
@@ -13,6 +14,7 @@ use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use quickcheck::{Arbitrary, Gen};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
 /// The number of distinct event ids that the records use.
@@ -115,21 +117,32 @@ impl Ledger {
 
     /// Sends the next tag with `id` through `context`. The record is expected
     /// when it has no id. It is also expected when its id is new in the attempt
-    /// and the producer did not send it yet.
+    /// and the producer did not send it yet. An odd tag goes through the
+    /// erased context of a language client.
     pub(super) fn send(&mut self, context: &Held, model: &Model, id: Option<u8>) -> Result<()> {
         if id.is_none_or(|id| !model.sent(id.into()) && self.ids.insert(id)) {
             self.expected.push(self.tag);
         }
-        send(context, self.tag, id)?;
+        if self.tag % 2 == 1 {
+            erased_send(context, TOPIC.into(), KEY, payload(self.tag, id))?;
+        } else {
+            send(context, self.tag, id)?;
+        }
         self.tag += 1;
         Ok(())
     }
 
     /// Excises the key whose text is the next tag through `context`. An
-    /// excise has no event id, so the record is always expected.
+    /// excise has no event id, so the record is always expected. An odd tag
+    /// goes through the erased context of a language client.
     pub(super) fn excise(&mut self, context: &Held) -> Result<()> {
         self.expected.push(self.tag);
-        context.excise(TOPIC.into(), &self.tag.to_string())?;
+        let key = self.tag.to_string();
+        if self.tag % 2 == 1 {
+            erased_excise(context, TOPIC.into(), &key)?;
+        } else {
+            context.excise(TOPIC.into(), &key)?;
+        }
         self.tag += 1;
         Ok(())
     }
@@ -178,7 +191,7 @@ impl Ledger {
         committed: Result<(), StateAccessError>,
         clean: bool,
     ) -> Result<()> {
-        match (committed, self.failed) {
+        match (committed, self.failed.clone()) {
             (Ok(()), None) => {}
             (Ok(()), Some(first)) => bail!("a commit succeeded after {first}"),
             (Err(StateAccessError::Flush(error)), None) => {
@@ -281,4 +294,18 @@ impl Arbitrary for Script {
             ..script.clone()
         }))
     }
+}
+
+/// Holds a record through the erased context of a language client. The
+/// import stays local, because the erased trait repeats the timer methods of
+/// [`EventContext`].
+fn erased_send(context: &Held, topic: Topic, key: &str, payload: Value) -> Result<()> {
+    use crate::consumer::event_context::DynEventContext;
+    Ok(DynEventContext::send(context, topic, key, payload)?)
+}
+
+/// Holds an excise through the erased context of a language client.
+fn erased_excise(context: &Held, topic: Topic, key: &str) -> Result<()> {
+    use crate::consumer::event_context::DynEventContext;
+    Ok(DynEventContext::excise(context, topic, key)?)
 }

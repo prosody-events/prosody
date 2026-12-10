@@ -210,7 +210,7 @@ where
         match result {
             Ok(flushed) => {
                 let (output, objects) = flushed.into_parts();
-                T::post_flush(objects).await;
+                self.tables.post_flush(objects).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Err(AttemptError::Handler(error)) => {

@@ -8,7 +8,6 @@ use super::table::{Retired, Slot};
 use super::tables::{AllDecided, PhaseOneOk};
 use super::{Batch, CancelSignal, Limit};
 use futures::future::Either;
-use std::any::type_name;
 use std::mem::replace;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +21,8 @@ use std::time::Duration;
 pub struct Entry<B: Batch> {
     /// The slot that the object came from. A commit retires the object there.
     slot: Arc<Slot<B>>,
+    /// The name of the batch in errors, logs, and spans.
+    name: Arc<str>,
     object: Option<B>,
     /// The calls of the run that had returned when the factory made the
     /// object.
@@ -82,9 +83,10 @@ impl<B: Batch> Progress<B> {
 
 impl<B: Batch> Entry<B> {
     /// The entry of `object` from `slot`, made after `made_at` calls of the
-    /// run, of a definition with `merger` and `limit`.
+    /// run, of the definition `name` with `merger` and `limit`.
     pub(crate) fn new(
         slot: Arc<Slot<B>>,
+        name: Arc<str>,
         object: B,
         made_at: usize,
         merger: Option<Arc<Merger<B>>>,
@@ -92,6 +94,7 @@ impl<B: Batch> Entry<B> {
     ) -> Self {
         Self {
             slot,
+            name,
             object: Some(object),
             made_at,
             step: Progress::Fresh,
@@ -105,10 +108,15 @@ impl<B: Batch> Entry<B> {
     /// group pre-flush. An object at a limit does not join, and runs its own
     /// step. When the merger gives the object back, `exit` decides its step.
     pub(super) async fn phase_one(&mut self, facts: JoinFacts, signal: CancelSignal<'_>) -> Tally {
-        if let Some(messages) = facts.messages()
+        let member = match (facts.messages(), &self.merger, &self.object) {
+            (Some(messages), Some(_), Some(batch)) => {
+                let messages = messages.saturating_sub(self.made_at);
+                self.limit.member(batch, messages).await
+            }
+            _ => None,
+        };
+        if let Some(size) = member
             && let Some(merger) = self.merger.as_ref()
-            && let Some(size) = (self.object.as_ref())
-                .and_then(|batch| (self.limit).member(batch, messages.saturating_sub(self.made_at)))
             && let Some(batch) = self.object.take()
         {
             let turn = match merger.join(batch, size) {
@@ -151,7 +159,7 @@ impl<B: Batch> Entry<B> {
         }
         if let (Progress::PreFlushed, Some(batch)) = (&self.step, self.object.as_mut()) {
             let flush = batch.flush(signal);
-            let result = call(type_name::<B>(), Method::Flush, self.scope, signal, flush).await;
+            let result = call(&self.name, Method::Flush, self.scope, signal, flush).await;
             self.step = Progress::after(Method::Flush, result);
         }
     }
@@ -182,7 +190,7 @@ impl<B: Batch> Entry<B> {
             } else {
                 (Method::Flush, Either::Right(batch.flush(signal)))
             };
-            let result = call(type_name::<B>(), method, self.scope, signal, step).await;
+            let result = call(&self.name, method, self.scope, signal, step).await;
             self.step = Progress::after(method, result);
         }
         self.tally()
@@ -267,7 +275,7 @@ impl<B: Batch> Entry<B> {
         if let Some(batch) = self.object.take()
             && !flushed
         {
-            end_object::<B, _>("abort", self.scope, batch.abort()).await;
+            end_object::<B, _>(&self.name, "abort", self.scope, batch.abort()).await;
         }
     }
 }

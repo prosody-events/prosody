@@ -438,7 +438,7 @@ impl Harness<'_> {
         ensure!(once.is_ok(), "{once:?}");
         match result {
             Ok(_) => {
-                if let Some(error) = ledger.failed {
+                if let Some(error) = &ledger.failed {
                     bail!("an attempt succeeded after a failed commit: {error}");
                 }
                 let (confirmed, expected) = (self.model.confirmed(), &ledger.expected);
@@ -467,10 +467,10 @@ impl Harness<'_> {
                     !self.clean || ledger.failed.is_some(),
                     "a clean attempt failed: {failure}"
                 );
-                let aborted: &[Call] = if let Some(error) = ledger.failed {
+                let aborted: &[Call] = if let Some(error) = &ledger.failed {
                     let applied = failure.applied();
                     ensure!(
-                        applied == error,
+                        applied == *error,
                         "the attempt failed with {applied}, not {error}"
                     );
                     &[Call::Abort, Call::Dropped]
@@ -505,9 +505,13 @@ fn send<C>(context: &C, tag: u8, id: Option<u8>) -> Result<(), C::SendError>
 where
     C: EventContext<Payload = Value>,
 {
-    let payload = match id {
+    context.send(TOPIC.into(), KEY, payload(tag, id))
+}
+
+/// The payload of the record with `tag` and an optional event id.
+fn payload(tag: u8, id: Option<u8>) -> Value {
+    match id {
         Some(id) => json!({ "tag": tag, "id": id }),
         None => json!({ "tag": tag }),
-    };
-    context.send(TOPIC.into(), KEY, payload)
+    }
 }

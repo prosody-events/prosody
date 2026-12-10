@@ -45,7 +45,7 @@ pub trait Tables: Clone + Send + Sync + 'static {
 
     /// Whether a current object of `used` is at a limit after `calls` calls
     /// of a run.
-    fn at_limit(&self, used: Used, calls: usize) -> bool;
+    fn at_limit(&self, used: Used, calls: usize) -> impl Future<Output = bool> + Send;
 
     /// Empties each used slot of `used`.
     fn clear(&self, used: Used);
@@ -98,7 +98,7 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// Calls `post_flush` of each object, after the source committed. The
     /// objects of one definition end one after another. A definition has more
     /// than one only after a commit.
-    fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
+    fn post_flush(&self, objects: Self::Objects) -> impl Future<Output = ()> + Send;
 }
 
 /// The table at the head of a list. A typed list always has its table. The
@@ -161,8 +161,8 @@ impl Tables for () {
 
     fn retired(&self, _used: Used) {}
 
-    fn at_limit(&self, _used: Used, _calls: usize) -> bool {
-        false
+    fn at_limit(&self, _used: Used, _calls: usize) -> impl Future<Output = bool> + Send {
+        ready(false)
     }
 
     fn clear(&self, _used: Used) {}
@@ -191,7 +191,7 @@ impl Tables for () {
 
     async fn abort((): ()) {}
 
-    async fn post_flush((): ()) {}
+    async fn post_flush(&self, (): ()) {}
 }
 
 impl<H: Head, T: Tables> Tables for (H, T) {
@@ -214,9 +214,10 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         (head.unwrap_or_default(), self.1.retired(used))
     }
 
-    fn at_limit(&self, used: Used, calls: usize) -> bool {
-        (self.0.used(used)).is_some_and(|table| table.at_limit(used, calls))
-            || self.1.at_limit(used, calls)
+    async fn at_limit(&self, used: Used, calls: usize) -> bool {
+        let head = OptionFuture::from(self.0.used(used).map(|table| table.at_limit(used, calls)));
+        let (head, tail) = join(head, self.1.at_limit(used, calls)).await;
+        head.unwrap_or(false) || tail
     }
 
     fn clear(&self, used: Used) {
@@ -288,13 +289,17 @@ impl<H: Head, T: Tables> Tables for (H, T) {
         join(head, T::abort(tail)).await;
     }
 
-    async fn post_flush((head, tail): Self::Objects) {
+    async fn post_flush(&self, (head, tail): Self::Objects) {
         let head = async {
+            let Some(table) = self.0.table() else {
+                return;
+            };
             for batch in head.0 {
-                end_object::<H::Batch, _>("post_flush", Scope::Own, batch.post_flush()).await;
+                let post_flush = batch.post_flush();
+                end_object::<H::Batch, _>(table.name(), "post_flush", Scope::Own, post_flush).await;
             }
         };
-        join(head, T::post_flush(tail)).await;
+        join(head, self.1.post_flush(tail)).await;
     }
 }
 

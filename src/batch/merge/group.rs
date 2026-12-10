@@ -11,9 +11,8 @@ use crate::batch::{Batch, CancelSignal, Merge};
 use futures::FutureExt;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
-use std::any::type_name;
 use std::pin::pin;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tokio::select;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -122,7 +121,10 @@ pub(super) async fn flush_group<B: Merge>(
             Err(step) => merger.log_failure(step, keys, None),
         }
     }
-    let abort = tokio::spawn(end_object::<B, _>("abort", Scope::Group, group.abort()));
+    let name = Arc::clone(&merger.members.lock().name);
+    let abort = tokio::spawn(async move {
+        end_object::<B, _>(&name, "abort", Scope::Group, group.abort()).await;
+    });
     select! {
         _ = abort => {}
         () = signal.on_cancel() => {}
@@ -136,8 +138,9 @@ async fn steps<B: Merge>(
     signal: CancelSignal<'_>,
     group: &mut B,
 ) -> Result<(), &'static str> {
+    let name = Arc::clone(&merger.members.lock().name);
     if let Some(pre_flush) = group.pre_flush(signal) {
-        if !step(Method::PreFlush, merger, signal, pre_flush).await {
+        if !step(&name, Method::PreFlush, merger, signal, pre_flush).await {
             return Err("pre_flush");
         }
         merger.give(Answer::PreFlushed);
@@ -146,7 +149,7 @@ async fn steps<B: Merge>(
         }
         merger.give(Answer::Approved);
     }
-    if !step(Method::Flush, merger, signal, group.flush(signal)).await {
+    if !step(&name, Method::Flush, merger, signal, group.flush(signal)).await {
         return Err("flush");
     }
     merger.give(Answer::Exit(Exit::Covered));
@@ -156,6 +159,7 @@ async fn steps<B: Merge>(
 /// Runs one step of the group in a root span, with a link to the span of
 /// each member's attempt. Returns `true` when the step returned `Ok`.
 fn step<B: Batch, S>(
+    batch: &str,
     method: Method,
     merger: &Merger<B>,
     signal: CancelSignal<'_>,
@@ -164,7 +168,6 @@ fn step<B: Batch, S>(
 where
     S: Future<Output = Result<(), B::Error>>,
 {
-    let batch = type_name::<B>();
     let members = merger.members.lock();
     let keys = i64::try_from(members.flushing.len()).unwrap_or(i64::MAX);
     let span = match method {

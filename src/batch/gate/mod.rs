@@ -296,7 +296,7 @@ impl AttemptGate {
     pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
         let mut state = self.state.lock();
         if let AttemptStatus::Open(open) = &mut state.status {
-            open.failed = open.failed.or(failed);
+            open.failed = open.failed.take().or(failed);
         }
         if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
             tickets.done = tickets.done.max(ticket);
@@ -439,8 +439,8 @@ impl<'a> AttemptView<'a> {
                 let (true, Lifecycle::InCall(tickets)) = (write, &mut state.lifecycle) else {
                     return Err(StateAccessError::Terminated);
                 };
-                if let Some(error) = open.failed {
-                    return Err(error.into());
+                if let Some(error) = &open.failed {
+                    return Err(error.clone().into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
                     if open.used != 0 || !state.held.is_empty() {

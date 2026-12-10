@@ -62,6 +62,8 @@ pub struct Used {
 /// its factory.
 pub struct Table<K, B> {
     kind: K,
+    /// The name of the batch in errors, logs, and spans.
+    name: Arc<str>,
     subscription: Arc<BatchRegistration>,
     bit: u8,
     slots: Box<[ArcSwap<Slot<B>>]>,
@@ -158,7 +160,7 @@ impl BatchRegistration {
 
     /// Logs a refused access of `batch` inside an access of the same batch.
     /// The first one logs at error, and each later one at warn.
-    pub(super) fn reentered(&self, batch: &'static str) {
+    pub(super) fn reentered(&self, batch: &str) {
         log_at!(
             self.reentered.once(),
             batch,
@@ -199,10 +201,12 @@ impl Used {
 }
 
 impl<K, B: Batch> Table<K, B> {
-    /// An empty table of `kind` at position `bit` of its subscription's
-    /// definitions, with its `limit`, and its `merger` if it has one.
+    /// An empty table of `kind`, named `name`, at position `bit` of its
+    /// subscription's definitions, with its `limit`, and its `merger` if it
+    /// has one.
     pub(crate) fn new(
         kind: K,
+        name: Arc<str>,
         subscription: &Arc<BatchRegistration>,
         bit: u8,
         limit: Limit<B>,
@@ -210,6 +214,7 @@ impl<K, B: Batch> Table<K, B> {
     ) -> Self {
         Self {
             kind,
+            name,
             subscription: Arc::clone(subscription),
             bit,
             slots: (0..subscription.rows).map(|_| ArcSwap::default()).collect(),
@@ -221,6 +226,11 @@ impl<K, B: Batch> Table<K, B> {
     /// The kind of the definition, which holds its factory.
     pub(crate) fn kind(&self) -> &K {
         &self.kind
+    }
+
+    /// The name of the batch in errors, logs, and spans.
+    pub(crate) fn name(&self) -> &Arc<str> {
+        &self.name
     }
 
     /// The limits of the definition.
@@ -255,6 +265,7 @@ impl<K, B: Batch> Table<K, B> {
         let (merger, limit) = (self.merger.clone(), self.limit);
         Some(Entry::new(
             Arc::clone(&slot),
+            Arc::clone(&self.name),
             object,
             made_at,
             merger,
@@ -269,13 +280,18 @@ impl<K, B: Batch> Table<K, B> {
 
     /// Whether the current object of `used` is at a limit after `calls` calls
     /// of a run.
-    pub(crate) fn at_limit(&self, used: Used, calls: usize) -> bool {
-        let slot = self.slots[used.row].load_full();
-        let objects = slot.objects.lock();
-        objects.current.as_ref().is_some_and(|batch| {
+    pub(crate) async fn at_limit(&self, used: Used, calls: usize) -> bool {
+        let load = {
+            let slot = self.slots[used.row].load();
+            let objects = slot.objects.lock();
             let messages = calls.saturating_sub(objects.made_at);
-            self.limit.reached(self.limit.load(batch, messages))
-        })
+            let load = objects.current.as_ref();
+            load.map(|batch| self.limit.load(batch, messages))
+        };
+        match load {
+            Some(load) => self.limit.reached(load.await),
+            None => false,
+        }
     }
 
     /// Empties the slot of `used`, and drops its objects. A slot whose object

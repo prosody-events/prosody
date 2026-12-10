@@ -3,8 +3,7 @@
 
 use super::probe::Entry;
 use super::{
-    Call, Context, Fault, Handles, Log, Probe, SCRIPTS, Tables, attempt, context, output, paused,
-    subscribe,
+    Call, Context, Fault, Handles, Log, Probe, SCRIPTS, attempt, context, output, paused, subscribe,
 };
 use crate::batch::tables::Tables as _;
 use crate::batch::{BatchAccessError, BatchAsyncError, FlushError, HoldingContext};
@@ -192,7 +191,7 @@ async fn run(script: Script) -> Result<()> {
         Ok(flushed) => flushed,
         Err(error) => bail!("the attempt failed: {error:?}"),
     };
-    Tables::post_flush(flushed.into_parts().1).await;
+    tables.post_flush(flushed.into_parts().1).await;
 
     for def in 0..SCRIPTS.len() {
         let once = log.flushes_once(def, true);

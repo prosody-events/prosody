@@ -6,6 +6,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -151,7 +152,7 @@ pub enum BatchAsyncError<E> {
 /// A `commit()` that could not flush the attempt's batch work first. It wrote
 /// no keyed state. Prosody can already have written some held work. The
 /// attempt fails with it.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum FlushError {
     /// The commit runs inside an access closure. It fails immediately,
     /// because it would wait for that closure. This is the commit's form of
@@ -162,8 +163,8 @@ pub enum FlushError {
     /// A phase of the batch failed. It keeps the failure's category.
     #[error("batch {batch} failed to flush before the commit")]
     Batch {
-        /// The batch type.
-        batch: &'static str,
+        /// The name of the batch.
+        batch: Arc<str>,
 
         /// The category of the failure.
         category: ErrorCategory,
@@ -212,8 +213,9 @@ pub enum PhaseFailure<F> {
 #[derive(Debug, Error)]
 #[error("{method} of batch {batch} failed: {cause}")]
 pub struct BatchFailure<F> {
-    /// The batch type.
-    pub batch: &'static str,
+    /// The name of the batch: the batch type, or the name of a language
+    /// client's definition.
+    pub batch: Arc<str>,
 
     /// The method that failed.
     pub method: Method,
@@ -335,8 +337,9 @@ impl<F> PhaseFailure<F> {
     pub(crate) fn applied(&self) -> FlushError {
         let category = self.classify_error();
         let batch = match self {
-            Self::Batch(BatchFailure { batch, .. }) | Self::HeldWork { batch, .. } => *batch,
-            Self::StageRejected | Self::StageAbandoned => "keyed state",
+            Self::Batch(BatchFailure { batch, .. }) => Arc::clone(batch),
+            Self::HeldWork { batch, .. } => Arc::from(*batch),
+            Self::StageRejected | Self::StageAbandoned => Arc::from("keyed state"),
         };
         FlushError::Batch { batch, category }
     }
