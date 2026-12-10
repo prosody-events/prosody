@@ -8,7 +8,7 @@ use super::{
     guarded, output, subscribe,
 };
 use crate::batch::{
-    AttemptError, AttemptGate, BatchAccessError, BatchOpenError, BatchSettings, Factory,
+    AttemptError, AttemptGate, BatchAccessError, BatchAsyncError, BatchSettings, Factory,
     FlushError, HoldingContext, PhaseFailure, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
@@ -35,41 +35,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-/// A keyed-state `commit()` that finds a live guard fails `Busy`, writes
-/// nothing, and fails the attempt.
-#[tokio::test(start_paused = true)]
-async fn busy_commit_writes_nothing() -> Result<()> {
-    let log = Log::default();
-    let ((a, ..), tables) = subscribe(SCRIPTS, &log)?;
-    let (context, cells, key) = cart_context()?;
-    let result = guarded(attempt(&tables, context, |context| async move {
-        let guard = context.batch(&a)?;
-        let cart = context.state(Registered::new(cart()))?;
-        cart.set(json!(1_u8)).await?;
-        let committed = cart.commit().await.map(drop);
-        drop(guard);
-        Ok::<_, Report>(committed)
-    }))
-    .await?;
-
-    let Err(AttemptError::Phase {
-        output,
-        failure: PhaseFailure::GuardAlive { .. },
-    }) = result
-    else {
-        bail!("the attempt did not fail at the commit");
-    };
-    ensure!(matches!(
-        output,
-        Err(CellStateError::Access(StateAccessError::Flush(
-            FlushError::Busy { .. }
-        )))
-    ));
-    let stored = committed_json_value(&cells, key, "cart").await?;
-    ensure!(stored.is_none(), "a failed commit wrote {stored:?}");
-    Ok(())
-}
-
 /// A keyed-state `commit()` flushes its batch work before its write, and
 /// holds the session gate from its flush to its write. A change that waits
 /// for the gate during the flush gets it only after the write. The commit
@@ -89,7 +54,7 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
             Ok::<_, Report>(early)
         };
         let first = async {
-            drop(context.batch(&a)?);
+            context.batch(&a, |_| ())?;
             cart.set(json!(1_u8)).await?;
             cart.commit().await?;
             Ok::<_, Report>(())
@@ -106,40 +71,6 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
         "the commit wrote {early:?} before its flush"
     );
     ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
-    Ok(())
-}
-
-/// A guard that is alive when the handler returns fails the attempt
-/// `Transient`. The object that the guard locks ends when the guard drops. The
-/// other objects abort.
-#[tokio::test(start_paused = true)]
-async fn guard_alive_at_return_fails_the_attempt() -> Result<()> {
-    let log = Log::default();
-    let ((a, b, _), tables) = subscribe(SCRIPTS, &log)?;
-    let outer = context(StageStatus::Ready);
-    let mut kept = None;
-    let (slot, view) = (&mut kept, &outer);
-    let result = guarded(attempt(&tables, outer.clone(), |context| async move {
-        drop(context.batch(&b)?);
-        *slot = Some(view.batch(&a)?);
-        Ok::<_, BatchAccessError>(())
-    }))
-    .await?;
-    drop(kept);
-
-    let Err(error) = result else {
-        bail!("the attempt succeeded");
-    };
-    ensure!(error.classify_error() == ErrorCategory::Transient);
-    ensure!(matches!(
-        error,
-        AttemptError::Phase {
-            failure: PhaseFailure::GuardAlive { .. },
-            ..
-        }
-    ));
-    ensure!(log.calls(1) == [Call::Made, Call::Abort, Call::Dropped]);
-    ensure!(log.calls(0) == [Call::Made, Call::Dropped]);
     Ok(())
 }
 
@@ -164,9 +95,9 @@ async fn erased_accesses_outside_the_attempt_fail() -> Result<()> {
 /// fails `Terminated`. A batch use and a keyed-state write through the
 /// handles of the call also fail `Terminated`.
 ///
-/// Red-proven by two changes. Without the `drop(live)` in `serve`, the commit waits for the
-/// held flush, and the hang guard fires. Without the wake in the drop of
-/// `LiveCall`, the commit never wakes, and the hang guard fires.
+/// Red-proven by two changes. Without the `drop(live)` in `serve`, the commit
+/// waits for the held flush, and the hang guard fires. Without the wake in the
+/// drop of `LiveCall`, the commit never wakes, and the hang guard fires.
 #[tokio::test(start_paused = true)]
 async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
     let log = Log::default();
@@ -179,7 +110,7 @@ async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
         ..Fault::default()
     };
     let handler = attempt(&tables, context, |holding| async move {
-        holding.batch(a)?.hold(0, late);
+        holding.batch(a, |probe| probe.hold(0, late))?;
         let cart = holding.state(Registered::new(cart()))?;
         cart.set(json!(1_u8)).await?;
         let kept = (holding, cart);
@@ -197,7 +128,7 @@ async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
             ),
             "the commit gave {committed:?}"
         );
-        let used = kept.batch(a).map(drop);
+        let used = kept.batch(a, |_| ());
         ensure!(
             used == Err(BatchAccessError::Terminated),
             "the batch use gave {used:?}"
@@ -231,7 +162,7 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
             flush: Some(ErrorCategory::Permanent),
             ..Fault::default()
         };
-        context.batch(&a)?.hold(0, fault);
+        context.batch(&a, |probe| probe.hold(0, fault))?;
         let cart = context.state(Registered::new(cart()))?;
         cart.set(json!(1_u8)).await?;
         Ok::<_, Report>(cart.commit().await.map(drop))
@@ -258,40 +189,40 @@ async fn failed_commit_keeps_the_category() -> Result<()> {
     Ok(())
 }
 
-/// An async factory opens the object at the first access that succeeds. A
-/// failed open keeps its category, and a later access returns the same
-/// object.
+/// An async factory makes the object at the first access that succeeds. A
+/// failed make keeps its category, and a later access gets the same object.
 #[tokio::test(start_paused = true)]
-async fn async_factory_opens_once() -> Result<()> {
+async fn async_factory_makes_once() -> Result<()> {
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
     let failed = AtomicBool::new(false);
-    let open = move || {
+    let factory = move || {
         ready(if failed.swap(true, Ordering::Relaxed) {
             Ok(make.make())
         } else {
             Err(ProbeError(ErrorCategory::Transient))
         })
     };
-    let (handle, tables, _mergers) = register(batch_async(open), BatchSettings::without_places(1))?;
+    let (handle, tables, _mergers) =
+        register(batch_async(factory), BatchSettings::without_groups(1))?;
     let result = guarded(attempt(
         &tables,
         context(StageStatus::Ready),
         |context| async move {
-            let first = context.batch_async(&handle).await.map(drop);
-            let second = context.batch_async(&handle).await.map(drop);
-            let third = context.batch_async(&handle).await.map(drop);
+            let first = context.batch_async(&handle, async |_| ()).await;
+            let second = context.batch_async(&handle, async |_| ()).await;
+            let third = context.batch_async(&handle, async |_| ()).await;
             Ok::<_, BatchAccessError>((first, second.is_ok() && third.is_ok()))
         },
     ))
     .await?;
 
-    let (first, opened) = output(result)?;
-    let Err(error @ BatchOpenError::Open(_)) = first else {
-        bail!("the first open did not fail in the factory");
+    let (first, later) = output(result)?;
+    let Err(error @ BatchAsyncError::Make(_)) = first else {
+        bail!("the first make did not fail in the factory");
     };
     ensure!(error.classify_error() == ErrorCategory::Transient);
-    ensure!(opened, "a later access failed");
+    ensure!(later, "a later access failed");
     ensure!(log.calls(0) == [Call::Made, Call::Flush, Call::Dropped]);
     Ok(())
 }

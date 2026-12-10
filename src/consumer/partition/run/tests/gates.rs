@@ -163,24 +163,29 @@ fn failed_end_stops_the_run() -> Result<()> {
 }
 
 /// The dedup fold cuts a run after the first call that leaves its object at
-/// the limit, and names the cut. A run in which no call reaches the limit
-/// runs every call. An object without its own size counts the calls of the
-/// run.
+/// a limit, and names the cut. A run in which no call reaches a limit runs
+/// every call. A `max_messages` counts the calls of the run. With both
+/// limits, the first limit that a call reaches cuts the run.
 #[test]
 fn prop_run_cuts_at_the_limit() -> Result<()> {
-    let limits = (1..7).filter_map(NonZeroUsize::new);
-    for (messages, limit, sized) in iproduct!(2..7, limits, [false, true]) {
-        TEST_RUNTIME.block_on(check_cut(messages, limit, sized))?;
+    let limits = || (0..7).map(NonZeroUsize::new);
+    for (messages, max_size, max_messages) in iproduct!(2..7, limits(), limits()) {
+        TEST_RUNTIME.block_on(check_cut(messages, max_size, max_messages))?;
     }
     Ok(())
 }
 
 /// Runs `messages` messages of one key that each hold their index in an
-/// object with `limit`, and checks where the fold cut the run.
-async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<()> {
+/// object with `max_size` and `max_messages`, and checks where the fold cut
+/// the run.
+async fn check_cut(
+    messages: usize,
+    max_size: Option<NonZeroUsize>,
+    max_messages: Option<NonZeroUsize>,
+) -> Result<()> {
     let batch = probe::Script {
-        limit: Some(limit),
-        sized,
+        max_size,
+        max_messages,
         ..PLAIN
     };
     let script = Script {
@@ -195,14 +200,9 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
         bail!("a run of {messages} did not end");
     };
 
-    let size = |ran: usize| {
-        if sized {
-            (0..ran).map(weight).sum()
-        } else {
-            ran
-        }
-    };
-    let first = (1..=messages).find(|&ran| size(ran) >= limit.get());
+    let at = |limit: Option<NonZeroUsize>, load: usize| limit.is_some_and(|l| load >= l.get());
+    let reached = |ran: usize| at(max_size, (0..ran).map(weight).sum()) || at(max_messages, ran);
+    let first = (1..=messages).find(|&ran| reached(ran));
     let (calls, model) = (many.calls(), first.unwrap_or(messages));
     ensure!(calls == model, "the run ran {calls} calls, model {model}");
     let cut = cut.map(|(cut, _)| cut);
@@ -212,21 +212,21 @@ async fn check_cut(messages: usize, limit: NonZeroUsize, sized: bool) -> Result<
 }
 
 /// The end of a run waits for the merger of its object, so a run with no other
-/// key waits the linger. A run whose last message requests a result never
+/// key waits the `max_wait`. A run whose last message requests a result never
 /// waits for a merger, so it waits for no other key.
 #[test]
 fn run_end_joins_unless_it_requests() -> Result<()> {
-    const LINGER: Duration = Duration::from_millis(100);
+    const MAX_WAIT: Duration = Duration::from_millis(100);
     paused(async {
         for last in [Step::Pass, Step::Request] {
             let script = Script {
                 batch: Some(PLAIN),
                 ..Script::one_key(&[Step::Pass, last], 2)
             };
-            let definition = batch(Make::new(0, PLAIN, &Log::default())).linger(LINGER);
+            let definition = batch(Make::new(0, PLAIN, &Log::default())).max_wait(MAX_WAIT);
             let settings = BatchSettings {
-                places: 2,
-                ..BatchSettings::without_places(1)
+                capacity: 2,
+                ..BatchSettings::without_groups(1)
             };
             let (handle, tables, mergers) = register(definition, settings)?;
             let leaf = Leaf::new(Arc::new(script.clone()), None).holding(handle);
@@ -245,7 +245,7 @@ fn run_end_joins_unless_it_requests() -> Result<()> {
             );
             let joined = last == Step::Pass;
             ensure!(
-                (took >= LINGER) == joined,
+                (took >= MAX_WAIT) == joined,
                 "the run of {last:?} took {took:?}, and joins a merger: {joined}"
             );
         }

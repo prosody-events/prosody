@@ -1,13 +1,13 @@
 //! Example tests of narrow merger rules that the merger property cannot reach.
 
-use super::{Context, FAILED, GUARD, LINGER, joined, shared};
+use super::{Context, FAILED, GUARD, MAX_WAIT, joined, shared};
 use crate::batch::tests::commit;
 use crate::batch::tests::probe::{
     Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, Factory, Handle, Merge, Signal,
-    Tables, attempt, batch, batch_async, register,
+    AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, CancelSignal, Factory, Handle,
+    Merge, Tables, attempt, batch, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 use crate::state::session::StageStatus;
@@ -27,10 +27,10 @@ use tokio::time::{Instant, sleep, timeout};
 /// A batch whose second merge into a group waits until each member left.
 struct Slow(Arc<Merges>);
 
-/// A factory whose group open takes half a linger, and then succeeds.
+/// A factory whose group open takes half a `max_wait`, and then succeeds.
 struct Delayed(Make);
 
-/// A batch that prepares. When `waits` is set, its `abort` waits until the
+/// A batch with a pre-flush. When `waits` is set, its `abort` waits until the
 /// test frees it.
 struct Aborting {
     waits: bool,
@@ -77,11 +77,11 @@ async fn left_member(fails: Step) -> Result<()> {
         // The factory fails one step after the join. The guard ends before
         // the group ends. A merger that calls the factory again for the
         // members that stay then fails the test.
-        Step::Open => (LINGER / 4, LINGER * 2),
+        Step::Open => (MAX_WAIT / 4, MAX_WAIT * 2),
         // The late group flush fails when the group ends.
-        Step::PreFlush | Step::Flush => (LINGER * 2, LINGER * 2 + settings.flush_budget.get()),
+        Step::PreFlush | Step::Flush => (MAX_WAIT * 2, MAX_WAIT * 2 + settings.flush_budget.get()),
     };
-    let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), settings)?;
+    let (handle, tables, mergers) = register(batch_async(Open(make)).max_wait(MAX_WAIT), settings)?;
     let left = timeout(leave, hold_one(&tables, &handle, 0));
     let (first, second) = (hold_one(&tables, &handle, 1), hold_one(&tables, &handle, 2));
     let stayed = timeout(guard, Box::pin(join3(left, first, second))).await;
@@ -93,8 +93,7 @@ async fn left_member(fails: Step) -> Result<()> {
     ensure!(first && second, "a member that stayed failed");
     let subscription = Tables::subscription(&tables);
     ensure!(
-        subscription
-            .is_some_and(|subscription| subscription.free_places() == subscription.places()),
+        subscription.is_some_and(|subscription| subscription.unused() == subscription.capacity()),
         "the place of the member that left stayed taken"
     );
     let aborted = log
@@ -111,13 +110,14 @@ async fn left_member(fails: Step) -> Result<()> {
 async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     let log = Log::default();
     let make = Make::new(1, PLAIN, &log);
-    let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), shared(1))?;
+    let (handle, tables, mergers) =
+        register(batch_async(Open(make)).max_wait(MAX_WAIT), shared(1))?;
     let mut member = Box::pin(hold_one(&tables, &handle, 0));
-    let queued = timeout(LINGER / 4, &mut member).await.is_err();
+    let queued = timeout(MAX_WAIT / 4, &mut member).await.is_err();
     ensure!(queued, "the member did not wait in the queue");
     mergers.close().await;
     drop(member);
-    sleep(LINGER).await;
+    sleep(MAX_WAIT).await;
 
     let aborted =
         (log.entries().iter()).any(|entry| entry.call == Call::Abort && entry.records == [0]);
@@ -134,8 +134,9 @@ async fn a_group_needs_two_members() -> Result<()> {
     let metrics = GlobalMetrics::install_global();
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
-    let (handle, tables, mergers) = register(batch_async(Delayed(make)).linger(LINGER), shared(2))?;
-    let left = timeout(LINGER / 4, hold_one(&tables, &handle, 0));
+    let (handle, tables, mergers) =
+        register(batch_async(Delayed(make)).max_wait(MAX_WAIT), shared(2))?;
+    let left = timeout(MAX_WAIT / 4, hold_one(&tables, &handle, 0));
     let stayed = timeout(GUARD, Box::pin(join(left, hold_one(&tables, &handle, 1)))).await;
     mergers.close().await;
 
@@ -162,7 +163,7 @@ async fn a_group_needs_two_members() -> Result<()> {
 /// A member whose deadline passes behind a group takes its object back from
 /// the queue, and flushes it alone. It does not wait for the group. A later
 /// member behind it whose shutdown comes first leaves only its own place.
-/// Both free their places while the group runs.
+/// Both free their capacity while the group runs.
 #[tokio::test(start_paused = true)]
 async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
     let log = Log::default();
@@ -175,18 +176,18 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
         &log,
     );
     let settings = shared(4);
-    let (handle, tables, mergers) = register(batch_async(Open(make)).linger(LINGER), settings)?;
+    let (handle, tables, mergers) = register(batch_async(Open(make)).max_wait(MAX_WAIT), settings)?;
     let shutdown = Context::new();
     let behind = async {
-        sleep(LINGER * 3 / 2).await;
+        sleep(MAX_WAIT * 3 / 2).await;
         let begun = Instant::now();
         let later = hold_in(&tables, &handle, 3, shutdown.clone());
         let (ok, _) = join(hold_one(&tables, &handle, 2), later).await;
-        let free = Tables::subscription(&tables).map(|subscription| subscription.free_places());
+        let free = Tables::subscription(&tables).map(|subscription| subscription.unused());
         (ok, begun.elapsed(), free)
     };
     let leaves = async {
-        sleep(LINGER * 7 / 4).await;
+        sleep(MAX_WAIT * 7 / 4).await;
         shutdown.request_shutdown();
     };
     let group = join(hold_one(&tables, &handle, 0), hold_one(&tables, &handle, 1));
@@ -201,8 +202,8 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
         "the member behind the group gave {ok} after {took:?}"
     );
     ensure!(
-        free == Some(settings.places - 2),
-        "{free:?} places were free while the group of two ran"
+        free == Some(settings.capacity - 2),
+        "{free:?} capacity were free while the group of two ran"
     );
     let entries = log.entries();
     let grouped =
@@ -228,7 +229,7 @@ async fn a_merge_blocks_no_member() -> Result<()> {
         aborted: Notify::new(),
     });
     let made = Arc::clone(&merges);
-    let definition = batch(move || Slow(Arc::clone(&made))).linger(LINGER);
+    let definition = batch(move || Slow(Arc::clone(&made))).max_wait(MAX_WAIT);
     let (handle, tables, registered) = register(definition, shared(2))?;
     let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second) = (attempt(), attempt());
@@ -279,7 +280,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
         freed: Arc::clone(&made),
     });
     let settings = shared(2);
-    let (handle, tables, mergers) = register(definition.linger(LINGER), settings)?;
+    let (handle, tables, mergers) = register(definition.max_wait(MAX_WAIT), settings)?;
     let handle = &handle;
     let attempt = |status, waits| {
         let context = Context::new().with_session(UnavailableState::new().with_status(status));
@@ -290,7 +291,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
             true,
             context,
             move |holding| {
-                let object = holding.batch(handle).map(|mut object| object.waits = waits);
+                let object = holding.batch(handle, |object| object.waits = waits);
                 ready(object.map_err(|_| FAILED))
             },
         )
@@ -310,22 +311,21 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     };
     ensure!(ok, "the member whose stage returned Ready failed");
     ensure!(
-        took < LINGER + settings.flush_budget.get(),
+        took < MAX_WAIT + settings.flush_budget.get(),
         "the member waited {took:?} for the abort of the rejected member"
     );
     Ok(())
 }
 
-/// A commit never joins a merger, so it never waits a linger.
+/// A commit never joins a merger, so it never waits a `max_wait`.
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_merger() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());
-    let (handle, tables, mergers) = register(batch(make).linger(LINGER), shared(1))?;
+    let (handle, tables, mergers) = register(batch(make).max_wait(MAX_WAIT), shared(1))?;
     let result = joined(&tables, |holding| async move {
         holding
-            .batch(&handle)
-            .map_err(|_| FAILED)?
-            .hold(0, Fault::default());
+            .batch(&handle, |probe| probe.hold(0, Fault::default()))
+            .map_err(|_| FAILED)?;
         let begun = Instant::now();
         commit(&holding).await.map_err(|_| FAILED)?;
         Ok::<_, ProbeError>(begun.elapsed())
@@ -341,20 +341,20 @@ async fn commit_never_joins_a_merger() -> Result<()> {
     Ok(())
 }
 
-/// A linger above the flush budget fails the registration, and one at the
+/// A `max_wait` above the flush budget fails the registration, and one at the
 /// budget passes.
 #[tokio::test]
-async fn linger_past_flush_budget_rejects() -> Result<()> {
+async fn max_wait_past_flush_budget_rejects() -> Result<()> {
     let settings = shared(1);
     let budget = settings.flush_budget.get();
-    let definition = |linger| batch(Make::new(0, PLAIN, &Log::default())).linger(linger);
+    let definition = |max_wait| batch(Make::new(0, PLAIN, &Log::default())).max_wait(max_wait);
 
-    let linger = budget + Duration::from_millis(1);
-    let past = register(definition(linger), settings).map(drop);
-    let expected = Err(BatchConfigurationError::LingerTooLong { linger, budget });
+    let max_wait = budget + Duration::from_millis(1);
+    let past = register(definition(max_wait), settings).map(drop);
+    let expected = Err(BatchConfigurationError::MaxWaitTooLong { max_wait, budget });
     ensure!(
         past == expected,
-        "a linger past the flush budget gave {past:?}"
+        "a max_wait past the flush budget gave {past:?}"
     );
     let (_, _, mergers) = register(definition(budget), settings)?;
     mergers.close().await;
@@ -364,7 +364,7 @@ async fn linger_past_flush_budget_rejects() -> Result<()> {
 impl Batch for Slow {
     type Error = ProbeError;
 
-    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
+    fn flush(&mut self, _signal: CancelSignal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
         ready(Ok(()))
     }
 
@@ -378,13 +378,13 @@ impl Batch for Slow {
 impl Batch for Aborting {
     type Error = ProbeError;
 
-    fn flush(&mut self, _signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
+    fn flush(&mut self, _signal: CancelSignal<'_>) -> impl Future<Output = Result<(), ProbeError>> {
         ready(Ok(()))
     }
 
     fn pre_flush(
         &mut self,
-        _signal: Signal<'_>,
+        _signal: CancelSignal<'_>,
     ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
         Some(ready(Ok(())))
     }
@@ -415,9 +415,9 @@ impl Merge for Slow {
 impl AsyncFactory for Delayed {
     type Batch = Probe;
 
-    async fn open(&self) -> Result<Probe, ProbeError> {
+    async fn make(&self) -> Result<Probe, ProbeError> {
         if HANDLER.try_with(|()| ()).is_err() {
-            sleep(LINGER / 2).await;
+            sleep(MAX_WAIT / 2).await;
         }
         Ok(self.0.make())
     }
@@ -441,9 +441,8 @@ where
 {
     let attempt = attempt(tables, &(), Duration::ZERO, true, context, |holding| {
         HANDLER.scope((), async move {
-            let mut object = holding.batch_async(handle).await.map_err(|_| FAILED)?;
-            object.hold(id, Fault::default());
-            Ok::<_, ProbeError>(())
+            let hold = async |probe: &mut Probe| probe.hold(id, Fault::default());
+            holding.batch_async(handle, hold).await.map_err(|_| FAILED)
         })
     });
     attempt.await.is_ok()
@@ -454,7 +453,7 @@ where
 pub(super) async fn access<F: Factory, T: Tables>(tables: &T, handle: &Handle<F>) -> bool {
     let attempt = joined(
         tables,
-        |holding| async move { holding.batch(handle).map(drop) },
+        |holding| async move { holding.batch(handle, |_| ()) },
     );
     attempt.await.is_ok()
 }

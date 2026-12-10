@@ -251,7 +251,7 @@ fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
 fn adapt(leaf: Leaf) -> Result<Adapted> {
     let script = leaf.script.batch.unwrap_or(PLAIN);
     let definition = limited(script, batch(Make::new(0, script, &Log::default())));
-    let settings = BatchSettings::without_places(1);
+    let settings = BatchSettings::without_groups(1);
     let (handle, tables, _mergers) = register(definition, settings)?;
     let leaf = leaf.holding(handle);
     Ok(LeafHandler::with_tables(
@@ -382,7 +382,8 @@ async fn drain<T, M>(
     }
 }
 
-/// `Singles` and a run limit below 2 keep timer segment version V4. Runs raise it to V5.
+/// `Singles` and a run limit below 2 keep timer segment version V4. Runs raise
+/// it to V5.
 #[test]
 fn version_follows_the_run_limit() {
     assert_eq!(

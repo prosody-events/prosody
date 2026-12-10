@@ -61,7 +61,7 @@ struct Scripted {
     calls: Arc<AtomicUsize>,
     partition: MockEventContext,
     session: Arc<watch::Sender<ShutdownPhase>>,
-    /// The handles of a definition without a prepare, and of one with it.
+    /// The handles of a definition without a pre-flush, and of one with it.
     handles: (Handle<Make>, Handle<Make>),
     hooks: Arc<Mutex<Vec<Hook>>>,
 }
@@ -76,15 +76,14 @@ impl Scripted {
         context.uncancel();
         let step = self.script.step(attempt);
         if let Some(work) = step.work {
-            let handle = if work.prepares {
+            let handle = if work.pre_flushes {
                 &self.handles.1
             } else {
                 &self.handles.0
             };
             context
-                .batch(handle)
-                .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?
-                .hold(attempt, work.fault);
+                .batch(handle, |probe| probe.hold(attempt, work.fault))
+                .map_err(|_| TestError(ErrorCategory::Terminal, "batch"))?;
             if work.fault.late {
                 context.cancel();
             }
@@ -109,7 +108,7 @@ impl Scripted {
     }
 
     fn hook<C: EventContext>(&self, context: &C, commit: bool, ok: bool) {
-        let access = context.batch(&self.handles.0).map(drop);
+        let access = context.batch(&self.handles.0, |_| ());
         let attempt = self.calls.load(Ordering::SeqCst);
         self.hooks.lock().push((attempt, commit, ok, access));
     }
@@ -179,9 +178,9 @@ impl FallibleHandler for Scripted {
 /// residue.
 ///
 /// A failed step of a batch phase fails the attempt with its category, and a
-/// rejected stage fails an attempt whose object prepares `Permanent`. Each
-/// object of a failed attempt aborts unless it flushed. A step that returns
-/// after the cancel signal fires fails `Transient`.
+/// rejected stage fails `Permanent` an attempt whose object has a pre-flush.
+/// Each object of a failed attempt aborts unless it flushed. A step that
+/// returns after the cancel signal fires fails `Transient`.
 ///
 /// Only the object of the settled success reaches `post_flush`. A hook of an
 /// attempt whose phases failed gets the handler's success in `after_abort`,
@@ -295,9 +294,18 @@ fn stack(
     hooks: &Arc<Mutex<Vec<Hook>>>,
 ) -> Result<RetryHandler<AfterLeaf<impl Tables>>> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let make = |def, prepares| batch(Make::new(def, probe::Script { prepares, ..PLAIN }, log));
+    let make = |def, pre_flushes| {
+        batch(Make::new(
+            def,
+            probe::Script {
+                pre_flushes,
+                ..PLAIN
+            },
+            log,
+        ))
+    };
     let definitions = (make(0, false), make(1, true));
-    let settings = BatchSettings::without_places(1);
+    let settings = BatchSettings::without_groups(1);
     let (handles, tables, _mergers) = register(definitions, settings)?;
     let leaf = Scripted {
         script: script.clone(),

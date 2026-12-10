@@ -3,10 +3,10 @@
 
 use super::entry::{Entry, Tally};
 use super::error::{BatchFailure, Cause, PhaseFailure};
-use super::gate::Sharing;
+use super::gate::JoinFacts;
 use super::method::{Scope, end_object};
-use super::table::{BatchRegistration, Row, Table};
-use super::{Batch, Signal};
+use super::table::{BatchRegistration, Retired, Table, Used};
+use super::{Batch, CancelSignal};
 use crate::error::ClassifyError;
 use crate::state::session::StageStatus;
 use futures::future::{OptionFuture, join, join3};
@@ -22,10 +22,12 @@ use std::time::Duration;
 /// that the attempt used. It joins the steps of all objects, so they run
 /// concurrently. The list is static, so the joins allocate nothing.
 pub trait Tables: Clone + Send + Sync + 'static {
-    /// The locked objects of one attempt: one entry for each definition.
+    /// The current objects of one attempt, out of their slots: one entry for
+    /// each definition.
     type Entries: Default + Send;
 
-    /// The flushed objects of one successful attempt.
+    /// Flushed objects: those that the commits of an attempt retired, or all
+    /// flushed objects of one successful attempt.
     type Objects: Default + Send;
 
     /// The error of any batch in the list.
@@ -34,57 +36,68 @@ pub trait Tables: Clone + Send + Sync + 'static {
     /// The subscription of the list. A list with no table has none.
     fn subscription(&self) -> Option<&Arc<BatchRegistration>>;
 
-    /// Locks each used slot in `row`. The object of a slot that a live guard
-    /// locks ends when its guard drops, without `abort`.
-    fn lock(&self, row: &Row, used: u8) -> Locked<Self>;
+    /// Takes the current object out of each used slot of `used`. Waits for
+    /// each async access of those objects to end.
+    fn take(&self, used: Used) -> impl Future<Output = Self::Entries> + Send;
 
-    /// Empties each used slot in `row`.
-    fn clear(&self, row: &Row, used: u8);
+    /// Takes the objects that the commits of the attempt of `used` retired.
+    fn retired(&self, used: Used) -> Self::Objects;
 
-    /// Phase 1: prepares each object that has a prepare, and flushes each
-    /// other object. An object of a merger joins the merger when `share` lets
-    /// it. Returns the result of phase 1.
+    /// Whether a current object of `used` is at a limit after `calls` calls
+    /// of a run.
+    fn at_limit(&self, used: Used, calls: usize) -> bool;
+
+    /// Empties each used slot of `used`.
+    fn clear(&self, used: Used);
+
+    /// Phase 1: runs the pre-flush of each object that has one, and flushes
+    /// each other object. An object of a merger joins its group when `facts`
+    /// let it. Returns the result of phase 1.
     fn phase_one<'a>(
         held: &'a mut Self::Entries,
-        share: Sharing,
-        signal: Signal<'a>,
+        facts: JoinFacts,
+        signal: CancelSignal<'a>,
     ) -> impl Future<Output = Tally> + Send + 'a;
 
-    /// Reports `ready` to the merger of each object that a group prepared, and
-    /// waits for each approval. Returns the result of all objects after the
-    /// approvals.
+    /// Reports `ready` to the merger of each object whose group ran its
+    /// pre-flush, and waits for each approval. Returns the result of all
+    /// objects after the approvals.
     fn decide<'a>(
         held: &'a mut Self::Entries,
         joined: &'a PhaseOneOk,
-        signal: Signal<'a>,
+        signal: CancelSignal<'a>,
     ) -> impl Future<Output = Tally> + Send + 'a;
 
-    /// Phase 2: flushes each prepared object.
+    /// Phase 2: flushes each pre-flushed object.
     fn phase_two<'a>(
         held: &'a mut Self::Entries,
         ready: &'a AllDecided,
-        signal: Signal<'a>,
+        signal: CancelSignal<'a>,
     ) -> impl Future<Output = ()> + Send + 'a;
 
     /// Takes the most severe failure.
     fn worst(held: &mut Self::Entries) -> Option<BatchFailure<Self::Error>>;
 
-    /// Whether an object of `held` has reached its limit after `calls` calls
-    /// of a run.
-    fn at_limit(held: &Self::Entries, calls: usize) -> bool;
-
     /// The longest merger wait of the objects of `held`, or zero when none has
     /// a merger.
     fn group_wait(held: &Self::Entries) -> Duration;
 
-    /// Takes the objects of an attempt whose phases all succeeded.
-    fn objects(held: Self::Entries) -> Self::Objects;
+    /// Ends the entries of a commit: retires each flushed object in its slot,
+    /// and aborts each other object.
+    fn retire(held: Self::Entries) -> impl Future<Output = ()> + Send;
+
+    /// The flushed objects of an attempt whose phases all succeeded: the
+    /// `retired` objects, then each current object.
+    fn objects(held: Self::Entries, retired: Self::Objects) -> Self::Objects;
 
     /// Ends a failed attempt: aborts each object whose flush at the end of the
-    /// attempt did not return `Ok`, and drops each flushed object.
+    /// attempt did not return `Ok`, and drops each flushed object. The caller
+    /// drops the retired objects, which get neither method.
     fn abort(held: Self::Entries) -> impl Future<Output = ()> + Send;
 
-    /// Calls `post_flush` of each object, after the source committed.
+    /// Calls `post_flush` of each object, after the source committed. The
+    /// objects of one definition end one after another. A definition has more
+    /// than one only after a commit.
     fn post_flush(objects: Self::Objects) -> impl Future<Output = ()> + Send;
 }
 
@@ -101,24 +114,20 @@ pub trait Head: Clone + Send + Sync + 'static {
     /// The table, when the list has it.
     fn table(&self) -> Option<&Table<Self::Kind, Self::Batch>>;
 
-    /// The table, when the list has it and the attempt `used` it.
-    fn used(&self, used: u8) -> Option<&Table<Self::Kind, Self::Batch>> {
-        self.table().filter(|table| used & (1 << table.bit()) != 0)
+    /// The table, when the list has it and the attempt of `used` used it.
+    fn used(&self, used: Used) -> Option<&Table<Self::Kind, Self::Batch>> {
+        self.table().and_then(|table| table.used(used))
     }
 }
-
-/// The locked objects of one attempt, and the batch of a slot that a live
-/// guard locks.
-pub(crate) type Locked<T> = (<T as Tables>::Entries, Option<&'static str>);
 
 /// Proof that every phase-1 step of the attempt returned `Ok`. Only `phases`
 /// makes it. An object reports `ready` to its merger only with it.
 pub struct PhaseOneOk(());
 
 /// Proof that every phase-1 step of the attempt succeeded, and that each
-/// merger that prepared the work of the attempt approved its group. Phase 2
-/// takes it. Only `phases` makes it, from the results of phase 1 and the
-/// approvals of the same attempt.
+/// merger that ran the pre-flush of the work of the attempt approved its group.
+/// Phase 2 takes it. Only `phases` makes it, from the results of phase 1 and
+/// the approvals of the same attempt.
 pub struct AllDecided(());
 
 impl<K: Send + Sync + 'static, B: Batch> Head for Arc<Table<K, B>> {
@@ -148,35 +157,37 @@ impl Tables for () {
         None
     }
 
-    fn lock(&self, _row: &Row, _used: u8) -> Locked<Self> {
-        ((), None)
+    async fn take(&self, _used: Used) {}
+
+    fn retired(&self, _used: Used) {}
+
+    fn at_limit(&self, _used: Used, _calls: usize) -> bool {
+        false
     }
 
-    fn clear(&self, _row: &Row, _used: u8) {}
+    fn clear(&self, _used: Used) {}
 
-    fn phase_one((): &mut (), _: Sharing, _: Signal<'_>) -> impl Future<Output = Tally> {
+    fn phase_one((): &mut (), _: JoinFacts, _: CancelSignal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    fn decide((): &mut (), _: &PhaseOneOk, _: Signal<'_>) -> impl Future<Output = Tally> {
+    fn decide((): &mut (), _: &PhaseOneOk, _: CancelSignal<'_>) -> impl Future<Output = Tally> {
         ready(Tally::default())
     }
 
-    async fn phase_two((): &mut (), _: &AllDecided, _: Signal<'_>) {}
+    async fn phase_two((): &mut (), _: &AllDecided, _: CancelSignal<'_>) {}
 
     fn worst((): &mut ()) -> Option<BatchFailure<Infallible>> {
         None
-    }
-
-    fn at_limit((): &(), _: usize) -> bool {
-        false
     }
 
     fn group_wait((): &()) -> Duration {
         Duration::ZERO
     }
 
-    fn objects((): ()) {}
+    async fn retire((): ()) {}
+
+    fn objects((): (), (): ()) {}
 
     async fn abort((): ()) {}
 
@@ -186,44 +197,49 @@ impl Tables for () {
 impl<H: Head, T: Tables> Tables for (H, T) {
     type Entries = (Option<Entry<H::Batch>>, T::Entries);
     type Error = Cause<<H::Batch as Batch>::Error, T::Error>;
-    type Objects = (Option<H::Batch>, T::Objects);
+    type Objects = (Retired<H::Batch>, T::Objects);
 
     fn subscription(&self) -> Option<&Arc<BatchRegistration>> {
         (self.0.table().map(Table::subscription)).or_else(|| self.1.subscription())
     }
 
-    fn lock(&self, row: &Row, used: u8) -> Locked<Self> {
-        let (tail, guard_alive) = self.1.lock(row, used);
-        let Some(table) = self.0.used(used) else {
-            return ((None, tail), guard_alive);
-        };
-        match table.entry(row) {
-            Ok(entry) => ((entry, tail), guard_alive),
-            Err(batch) => ((None, tail), Some(batch)),
-        }
+    async fn take(&self, used: Used) -> Self::Entries {
+        let head = OptionFuture::from(self.0.used(used).map(|table| table.take(used)));
+        let (head, tail) = join(head, self.1.take(used)).await;
+        (head.flatten(), tail)
     }
 
-    fn clear(&self, row: &Row, used: u8) {
+    fn retired(&self, used: Used) -> Self::Objects {
+        let head = self.0.used(used).map(|table| table.retired(used));
+        (head.unwrap_or_default(), self.1.retired(used))
+    }
+
+    fn at_limit(&self, used: Used, calls: usize) -> bool {
+        (self.0.used(used)).is_some_and(|table| table.at_limit(used, calls))
+            || self.1.at_limit(used, calls)
+    }
+
+    fn clear(&self, used: Used) {
         if let Some(table) = self.0.used(used) {
-            table.clear(row);
+            table.clear(used);
         }
-        self.1.clear(row, used);
+        self.1.clear(used);
     }
 
     async fn phase_one<'a>(
         (head, tail): &'a mut Self::Entries,
-        share: Sharing,
-        signal: Signal<'a>,
+        facts: JoinFacts,
+        signal: CancelSignal<'a>,
     ) -> Tally {
-        let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_one(share, signal)));
-        let (head, tail) = join(head, T::phase_one(tail, share, signal)).await;
+        let head = OptionFuture::from(head.as_mut().map(|entry| entry.phase_one(facts, signal)));
+        let (head, tail) = join(head, T::phase_one(tail, facts, signal)).await;
         head.unwrap_or_default().with(tail)
     }
 
     async fn decide<'a>(
         (head, tail): &'a mut Self::Entries,
         joined: &'a PhaseOneOk,
-        signal: Signal<'a>,
+        signal: CancelSignal<'a>,
     ) -> Tally {
         let head = head.as_mut().map(|entry| entry.decide(joined, signal));
         let tail = T::decide(tail, joined, signal);
@@ -234,7 +250,7 @@ impl<H: Head, T: Tables> Tables for (H, T) {
     async fn phase_two<'a>(
         (head, tail): &'a mut Self::Entries,
         ready: &'a AllDecided,
-        signal: Signal<'a>,
+        signal: CancelSignal<'a>,
     ) {
         let head = head.as_mut().map(|entry| entry.phase_two(ready, signal));
         join(OptionFuture::from(head), T::phase_two(tail, ready, signal)).await;
@@ -250,17 +266,21 @@ impl<H: Head, T: Tables> Tables for (H, T) {
             .max_by_key(|failure| failure.category.severity())
     }
 
-    fn at_limit((head, tail): &Self::Entries, calls: usize) -> bool {
-        head.as_ref().is_some_and(|entry| entry.at_limit(calls)) || T::at_limit(tail, calls)
-    }
-
     fn group_wait((head, tail): &Self::Entries) -> Duration {
         let head = head.as_ref().map_or(Duration::ZERO, Entry::group_wait);
         head.max(T::group_wait(tail))
     }
 
-    fn objects((head, tail): Self::Entries) -> Self::Objects {
-        (head.and_then(Entry::object), T::objects(tail))
+    async fn retire((head, tail): Self::Entries) {
+        join(OptionFuture::from(head.map(Entry::retire)), T::retire(tail)).await;
+    }
+
+    fn objects((head, tail): Self::Entries, (retired, rest): Self::Objects) -> Self::Objects {
+        let head = match head {
+            Some(entry) => entry.flushed(retired),
+            None => retired,
+        };
+        (head, T::objects(tail, rest))
     }
 
     async fn abort((head, tail): Self::Entries) {
@@ -269,26 +289,29 @@ impl<H: Head, T: Tables> Tables for (H, T) {
     }
 
     async fn post_flush((head, tail): Self::Objects) {
-        let head = head
-            .map(|batch| end_object::<H::Batch, _>("post_flush", Scope::Own, batch.post_flush()));
-        join(OptionFuture::from(head), T::post_flush(tail)).await;
+        let head = async {
+            for batch in head.0 {
+                end_object::<H::Batch, _>("post_flush", Scope::Own, batch.post_flush()).await;
+            }
+        };
+        join(head, T::post_flush(tail)).await;
     }
 }
 
 /// Runs phase 1 on `held` concurrently with the stage that `stage` starts
 /// and the flush of the held work. When every step of phase 1 succeeded and
-/// the stage returned `Ready`, each object that a merger's group prepared
+/// the stage returned `Ready`, each object whose group ran its pre-flush
 /// reports `ready`. Phase 2 runs once each such merger approved its group. An
-/// object that a merger returned prepares alone again first.
+/// object that a merger returned runs its pre-flush alone again first.
 ///
 /// Returns the most severe failure. A rejected stage is a failure only when
-/// an object of the attempt prepares. The stage starts inside this function.
-/// The caller pins the flush of the held work. Each future then takes space
-/// in the attempt's future once.
+/// an object of the attempt has a pre-flush. The stage starts inside this
+/// function. The caller pins the flush of the held work. Each future then takes
+/// space in the attempt's future once.
 pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Entries,
-    share: Sharing,
-    signal: Signal<'_>,
+    facts: JoinFacts,
+    signal: CancelSignal<'_>,
     stage: S,
     held_flush: Pin<&mut X>,
 ) -> Option<PhaseFailure<T::Error>>
@@ -299,7 +322,7 @@ where
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
     let (status, tally, held_failure) =
-        join3(stage(), T::phase_one(held, share, signal), held_flush).await;
+        join3(stage(), T::phase_one(held, facts, signal), held_flush).await;
     // The result of `decide` repeats the phase-1 check. This check comes first
     // so that an attempt with a failed step reports `ready` to no merger.
     if status == StageStatus::Ready
@@ -311,7 +334,7 @@ where
     }
     let stage = match status {
         StageStatus::Ready => None,
-        StageStatus::Rejected => tally.prepared.then_some(PhaseFailure::StageRejected),
+        StageStatus::Rejected => tally.pre_flushed.then_some(PhaseFailure::StageRejected),
         StageStatus::Abandoned => Some(PhaseFailure::StageAbandoned),
     };
 

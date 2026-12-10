@@ -4,18 +4,18 @@
 use super::script::Case;
 use super::{Context, FAILED, fault};
 use crate::batch::set::Register;
-use crate::batch::tests::probe::{Log, Make, Open, ProbeError, limited};
+use crate::batch::tests::probe::{Log, Make, Open, Probe, ProbeError, limited};
 use crate::batch::{
-    BatchConfigurationError, BatchSettings, Definition, HoldingContext, Made, Mergers, Opened,
-    Shared, Tables, batch, batch_async, register,
+    BatchConfigurationError, BatchSettings, Definition, FromAsyncFactory, FromFactory, Grouped,
+    HoldingContext, Mergers, Tables, batch, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 
 /// The definitions of the property: one that makes its objects, and one that
 /// opens them.
 type Definitions = (
-    Definition<Shared<Made<Make>>>,
-    Definition<Shared<Opened<Open>>>,
+    Definition<Grouped<FromFactory<Make>>>,
+    Definition<Grouped<FromAsyncFactory<Open>>>,
 );
 /// The path from a handler to the merger probes: a Rust batch, or the batch of
 /// a language client over a fake client object.
@@ -63,8 +63,8 @@ impl Subject for Typed {
     ) -> Result<(Self::Handles, Self::Tables, Mergers), BatchConfigurationError> {
         let make = |def| Make::new(def, case.defs[def], log);
         let definitions = (
-            limited(case.defs[0], batch(make(0))).linger(case.lingers[0]),
-            limited(case.defs[1], batch_async(Open(make(1)))).linger(case.lingers[1]),
+            limited(case.defs[0], batch(make(0))).max_wait(case.max_waits[0]),
+            limited(case.defs[1], batch_async(Open(make(1)))).max_wait(case.max_waits[1]),
         );
         register(definitions, settings)
     }
@@ -76,15 +76,12 @@ impl Subject for Typed {
         id: usize,
         poison: bool,
     ) -> Result<(), ProbeError> {
+        let hold = |probe: &mut Probe| probe.hold(id, fault(poison));
         if def == 0 {
-            holding
-                .batch(a)
-                .map_err(|_| FAILED)?
-                .hold(id, fault(poison));
+            holding.batch(a, hold).map_err(|_| FAILED)
         } else {
-            let mut object = holding.batch_async(b).await.map_err(|_| FAILED)?;
-            object.hold(id, fault(poison));
+            let output = holding.batch_async(b, async |probe| hold(probe)).await;
+            output.map_err(|_| FAILED)
         }
-        Ok(())
     }
 }

@@ -20,17 +20,17 @@ use tokio::time::{Instant, sleep};
 const NEVER: Duration = Duration::from_secs(10);
 
 /// One attempt whose objects wait for the cancel signal. Times are in
-/// milliseconds. The work and each linger keep a 10 ms grid. The cancel and
+/// milliseconds. The work and each `max_wait` keep a 10 ms grid. The cancel and
 /// the shutdown are 5 ms off it, so no two events tie.
 #[derive(Clone, Debug)]
 struct Case {
     /// The time of the handler call.
     work: u64,
-    /// The linger of each of the two definitions.
-    lingers: [u64; 2],
+    /// The `max_wait` of each of the two definitions.
+    max_waits: [u64; 2],
     /// The definitions that the attempt uses: at least one.
     uses: [bool; 2],
-    /// Whether each definition lingers, so it forms a merger.
+    /// Whether each definition `max_waits`, so it forms a merger.
     merger: bool,
     /// Whether the attempt may join a merger.
     join: bool,
@@ -44,7 +44,7 @@ struct Case {
 /// plus the floor. Without a shutdown and a cancel, the signal never fires.
 ///
 /// The floor is the flush budget. Suppose the attempt can join the mergers of
-/// its definitions. Then the floor adds the longest linger of the used
+/// its definitions. Then the floor adds the longest `max_wait` of the used
 /// definitions, plus the flush budget of the merger.
 #[test]
 fn prop_phase_floor() {
@@ -55,7 +55,7 @@ fn prop_phase_floor() {
 async fn floor(case: Case) -> Result<()> {
     let Case {
         work,
-        lingers,
+        max_waits,
         uses,
         merger,
         join,
@@ -66,14 +66,14 @@ async fn floor(case: Case) -> Result<()> {
     let settings = BatchSettings {
         rows: 1,
         flush_budget: FlushBudget::of(TIMEOUT, STALL)?,
-        places: PLACES,
+        capacity: PLACES,
         mock: false,
     };
     let limit = settings.flush_budget.get();
     let definition = |def| batch(Make::new(def, PLAIN, &log));
     let ((first, second), tables, mergers) = if merger {
-        let linger = |def| definition(def).linger(ms(lingers[def]));
-        register((linger(0), linger(1)), settings)?
+        let max_wait = |def| definition(def).max_wait(ms(max_waits[def]));
+        register((max_wait(0), max_wait(1)), settings)?
     } else {
         register((definition(0), definition(1)), settings)?
     };
@@ -96,7 +96,9 @@ async fn floor(case: Case) -> Result<()> {
             };
             for (handle, used) in [&first, &second].into_iter().zip(uses) {
                 if used {
-                    holding.batch(handle).map_err(|_| FAILED)?.hold(0, late);
+                    holding
+                        .batch(handle, |probe| probe.hold(0, late))
+                        .map_err(|_| FAILED)?;
                 }
             }
             sleep(ms(work)).await;
@@ -126,7 +128,7 @@ async fn floor(case: Case) -> Result<()> {
     let limit = u64::try_from(limit.as_millis())?;
     let waits = (0..2)
         .filter(|&def| uses[def])
-        .map(|def| lingers[def] + limit);
+        .map(|def| max_waits[def] + limit);
     let floor = limit
         + if join && merger {
             waits.max().unwrap_or(0)
@@ -157,7 +159,7 @@ impl Arbitrary for Case {
         let first = bool::arbitrary(g);
         Self {
             work: grid(g, 600),
-            lingers: [grid(g, 250), grid(g, 250)],
+            max_waits: [grid(g, 250), grid(g, 250)],
             uses: [first, !first || bool::arbitrary(g)],
             merger: bool::arbitrary(g),
             join: bool::arbitrary(g),

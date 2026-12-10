@@ -4,8 +4,8 @@ use super::error::BatchConfigurationError;
 use super::merge::Mergers;
 use super::table::{BatchRegistration, Table};
 use super::{
-    AsyncFactory, AsyncHandle, Batch, Definition, Factory, Handle, Made, Merge, Opened, Shared,
-    Tables,
+    AsyncFactory, AsyncHandle, Batch, Definition, Factory, FromAsyncFactory, FromFactory, Grouped,
+    Handle, Merge, Tables,
 };
 use crate::consumer::startup::FlushBudget;
 use std::any::type_name;
@@ -18,9 +18,9 @@ use tracing::info;
 /// definitions that it used in eight bits.
 pub(super) const MAX_DEFINITIONS: usize = 8;
 
-/// The most member places of a subscription's mergers. The bound keeps the
-/// span links of a group in the default OpenTelemetry link limit.
-pub(crate) const MAX_PLACES: usize = 128;
+/// The largest group capacity of a subscription. The bound keeps the span
+/// links of a group in the default OpenTelemetry link limit.
+pub(crate) const MAX_GROUP_CAPACITY: usize = 128;
 
 /// A set of batch definitions for `subscribe_with`: `()`, one [`Definition`],
 /// or a flat tuple of up to eight definitions. `subscribe_with` builds the
@@ -38,8 +38,9 @@ pub(crate) struct BatchSettings {
     pub(crate) rows: usize,
     /// The flush budget of the consumer.
     pub(crate) flush_budget: FlushBudget,
-    /// The member places of the subscription's mergers.
-    pub(crate) places: usize,
+    /// The group capacity of the subscription: the most members of its
+    /// groups together.
+    pub(crate) capacity: usize,
     /// Whether each merger runs the group failure path on each group.
     pub(crate) mock: bool,
 }
@@ -94,72 +95,85 @@ pub(crate) mod sealed {
         ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError>;
     }
 
-    /// The kind of a definition: how its factory makes an object, and the
-    /// handle that it gives.
+    /// The kind of a definition, which names the batch type of its objects.
     pub trait Kind: Send + Sync + Sized + 'static {
         /// The batch type.
         type Batch: Batch;
+    }
 
+    /// The kind of a definition that a table holds: how its factory makes an
+    /// object, and the handle that it gives.
+    pub trait Source: Kind {
         /// The handle of a definition of this kind.
         type Handle;
 
         /// The handle of `table`.
         fn handle(table: &Arc<Table<Self, Self::Batch>>) -> Self::Handle;
 
-        /// Makes an object for a merger's group.
+        /// Makes an object for a group.
         fn make(
             &self,
         ) -> impl Future<Output = Result<Self::Batch, <Self::Batch as Batch>::Error>> + Send;
     }
 }
 
-pub(crate) use sealed::{Kind, Register, Single};
+pub(crate) use sealed::{Kind, Register, Single, Source};
 
 #[cfg(test)]
 impl BatchSettings {
-    /// Settings of `rows` rows with no member places. A definition with a
-    /// linger fails to register with them.
-    pub(crate) const fn without_places(rows: usize) -> Self {
+    /// Settings of `rows` rows with no group capacity. A definition with a
+    /// `max_wait` fails to register with them.
+    pub(crate) const fn without_groups(rows: usize) -> Self {
         Self {
             rows,
             flush_budget: FlushBudget::DEFAULT,
-            places: 0,
+            capacity: 0,
             mock: false,
         }
     }
 }
 
 impl Setup {
-    /// The member places of the subscription's mergers.
-    pub(super) fn places(&self) -> usize {
-        self.subscription.places()
+    /// The group capacity of the subscription.
+    pub(super) fn capacity(&self) -> usize {
+        self.subscription.capacity()
     }
 
-    /// Checks that a definition with `linger` can form a merger. The linger is
-    /// at most the flush budget, and the subscription has at least two member
-    /// places.
-    fn check_merger<B: Merge>(&self, linger: Duration) -> Result<(), BatchConfigurationError> {
+    /// Checks that a definition with `max_wait` can flush in groups. The wait
+    /// is at most the flush budget, and the group capacity is at least two.
+    fn check_group<B: Merge>(&self, max_wait: Duration) -> Result<(), BatchConfigurationError> {
         let budget = self.settings.flush_budget.get();
-        if linger > budget {
-            return Err(BatchConfigurationError::LingerTooLong { linger, budget });
+        if max_wait > budget {
+            return Err(BatchConfigurationError::MaxWaitTooLong { max_wait, budget });
         }
-        let places = self.places();
-        if places < 2 {
-            return Err(BatchConfigurationError::TooFewPlaces { places });
+        let capacity = self.capacity();
+        if capacity < 2 {
+            return Err(BatchConfigurationError::GroupCapacityTooSmall { capacity });
         }
         info!(
             batch = type_name::<B>(),
-            ?linger,
+            ?max_wait,
             flush_budget = ?budget,
-            places = i64::try_from(places).unwrap_or(i64::MAX),
-            "Prosody registered a batch whose objects can share flushes."
+            group_capacity = i64::try_from(capacity).unwrap_or(i64::MAX),
+            "Prosody registered a batch whose objects can flush in a group."
         );
         Ok(())
     }
 }
 
-impl<F: Factory> Kind for Made<F> {
+impl<F: Factory> Kind for FromFactory<F> {
     type Batch = F::Batch;
+}
+
+impl<F: AsyncFactory> Kind for FromAsyncFactory<F> {
+    type Batch = F::Batch;
+}
+
+impl<K: Source> Kind for Grouped<K> {
+    type Batch = K::Batch;
+}
+
+impl<F: Factory> Source for FromFactory<F> {
     type Handle = Handle<F>;
 
     fn handle(table: &Arc<Table<Self, F::Batch>>) -> Handle<F> {
@@ -171,8 +185,7 @@ impl<F: Factory> Kind for Made<F> {
     }
 }
 
-impl<F: AsyncFactory> Kind for Opened<F> {
-    type Batch = F::Batch;
+impl<F: AsyncFactory> Source for FromAsyncFactory<F> {
     type Handle = AsyncHandle<F>;
 
     fn handle(table: &Arc<Table<Self, F::Batch>>) -> AsyncHandle<F> {
@@ -180,11 +193,11 @@ impl<F: AsyncFactory> Kind for Opened<F> {
     }
 
     fn make(&self) -> impl Future<Output = Result<F::Batch, <F::Batch as Batch>::Error>> + Send {
-        self.0.open()
+        self.0.make()
     }
 }
 
-impl<K: Kind> Single for Definition<K> {
+impl<K: Source> Single for Definition<K> {
     type Handle = K::Handle;
     type Table = Arc<Table<K, K::Batch>>;
 
@@ -199,7 +212,7 @@ impl<K: Kind> Single for Definition<K> {
     }
 }
 
-impl<K: Kind<Batch: Merge>> Single for Definition<Shared<K>> {
+impl<K: Source<Batch: Merge>> Single for Definition<Grouped<K>> {
     type Handle = K::Handle;
     type Table = Arc<Table<K, K::Batch>>;
 
@@ -209,16 +222,16 @@ impl<K: Kind<Batch: Merge>> Single for Definition<Shared<K>> {
         bit: u8,
     ) -> Result<(K::Handle, Self::Table), BatchConfigurationError> {
         let Self {
-            kind: Shared { kind, linger },
+            kind: Grouped { kind, max_wait },
             limit,
         } = self;
-        setup.check_merger::<K::Batch>(linger)?;
+        setup.check_group::<K::Batch>(max_wait)?;
         let Setup {
             subscription,
             settings,
             mergers,
         } = setup;
-        let table = mergers.open(linger, settings.mock, subscription, |merger| {
+        let table = mergers.open(max_wait, settings.mock, subscription, |merger| {
             Arc::new(Table::new(kind, subscription, bit, limit, Some(merger)))
         });
         Ok((K::handle(&table), table))
@@ -234,7 +247,7 @@ impl Register for () {
     }
 }
 
-impl<K> Register for Definition<K>
+impl<K: Kind> Register for Definition<K>
 where
     Self: Single,
     (<Self as Single>::Table, ()): Tables,
@@ -296,15 +309,15 @@ tuples! {
 ///
 /// # Errors
 ///
-/// [`BatchConfigurationError::LingerTooLong`] for a linger above the flush
-/// budget, and [`BatchConfigurationError::TooFewPlaces`] for a linger in a
-/// subscription with fewer than two member places.
+/// [`BatchConfigurationError::MaxWaitTooLong`] for a `max_wait` above the
+/// flush budget, and [`BatchConfigurationError::GroupCapacityTooSmall`] for a
+/// `max_wait` in a subscription whose group capacity is below two.
 pub(crate) fn register<S: DefinitionSet>(
     definitions: S,
     settings: BatchSettings,
 ) -> Result<(S::Handles, S::Tables, Mergers), BatchConfigurationError> {
     let mut setup = Setup {
-        subscription: BatchRegistration::new(settings.rows, settings.places),
+        subscription: BatchRegistration::new(settings.rows, settings.capacity),
         settings,
         mergers: Mergers::new(settings.flush_budget),
     };

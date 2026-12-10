@@ -3,7 +3,7 @@
 //! phases of each attempt.
 
 use super::error::{BatchFailure, Method, PhaseFailure};
-use super::{Batch, Signal};
+use super::{Batch, CancelSignal};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::mark_failed;
 use futures::FutureExt;
@@ -59,7 +59,7 @@ impl Scope {
 /// Flushes one of Prosody's own batches as [`call`] flushes a user object.
 pub(super) fn flush_held<S, E, F>(
     batch: &'static str,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Option<PhaseFailure<F>>>
 where
@@ -79,7 +79,7 @@ pub(super) fn call<S, E>(
     batch: &'static str,
     method: Method,
     scope: Scope,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Result<(), BatchFailure<E>>>
 where
@@ -90,7 +90,7 @@ where
 }
 
 /// Runs one phase step of `batch` in `span`, and records its duration. See
-/// [`Signal`] for the category of a late error.
+/// [`CancelSignal`] for the category of a late error.
 ///
 /// Do not write this as an `async fn`. An `async fn` stores the step twice.
 pub(super) fn timed<S, E>(
@@ -98,7 +98,7 @@ pub(super) fn timed<S, E>(
     batch: &'static str,
     method: Method,
     scope: Scope,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Result<(), BatchFailure<E>>>
 where

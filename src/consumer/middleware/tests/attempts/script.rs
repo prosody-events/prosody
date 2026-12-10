@@ -36,11 +36,11 @@ pub(super) struct Step {
     pub(super) after: After,
 }
 
-/// The batch work of one attempt: whether its object prepares, and the
+/// The batch work of one attempt: whether its object has a pre-flush, and the
 /// fault of the attempt's record. The handler of a late attempt cancels it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Work {
-    pub(super) prepares: bool,
+    pub(super) pre_flushes: bool,
     pub(super) fault: probe::Fault,
 }
 
@@ -102,7 +102,7 @@ impl Arbitrary for Script {
             .map(|_| Step {
                 writes: u8::arbitrary(g) % 4 != 0,
                 work: bool::arbitrary(g).then(|| Work {
-                    prepares: bool::arbitrary(g),
+                    pre_flushes: bool::arbitrary(g),
                     fault: probe::Fault::arbitrary(g),
                 }),
                 leaf: bool::arbitrary(g).then(|| category(g)),
@@ -120,8 +120,8 @@ impl Arbitrary for Script {
             _ => None,
         };
         let stop = (u8::arbitrary(g) % 4 == 0).then(|| 1 + usize::arbitrary(g) % steps.len());
-        // The attempt that starts shutdown uses no batch, so its attempt stage alone
-        // decides its outcome.
+        // The attempt that starts shutdown uses no batch, so its attempt stage
+        // alone decides its outcome.
         if let Some(step) = stop.and_then(|stop| steps.get_mut(stop - 1)) {
             step.work = None;
         }
@@ -245,11 +245,11 @@ impl Script {
 impl Work {
     /// The end of a successful handler call. It returns the result of the
     /// phases and whether the flush returned `Ok`. `rejected` tells whether
-    /// the keyed-state stage failed. A rejected stage fails the attempt `Permanent` only
-    /// when the object prepares, and then no flush runs. A late step fails
-    /// `Transient`.
+    /// the keyed-state stage failed. A rejected stage fails the attempt
+    /// `Permanent` only when the object has a pre-flush, and then no flush
+    /// runs. A late step fails `Transient`.
     fn end(self, rejected: bool) -> (Result<(), ErrorCategory>, bool) {
-        let Self { prepares, fault } = self;
+        let Self { pre_flushes, fault } = self;
         let late = |failure: Option<ErrorCategory>| {
             failure.map(|category| {
                 if fault.late {
@@ -259,12 +259,17 @@ impl Work {
                 }
             })
         };
-        let first = late(if prepares { fault.prepare } else { fault.flush });
-        let stage = (rejected && prepares).then_some(ErrorCategory::Permanent);
-        let second = (prepares && first.is_none() && stage.is_none()).then_some(late(fault.flush));
+        let first = late(if pre_flushes {
+            fault.pre_flush
+        } else {
+            fault.flush
+        });
+        let stage = (rejected && pre_flushes).then_some(ErrorCategory::Permanent);
+        let second =
+            (pre_flushes && first.is_none() && stage.is_none()).then_some(late(fault.flush));
         let flushed = match second {
             Some(flush) => flush.is_none(),
-            None => !prepares && first.is_none(),
+            None => !pre_flushes && first.is_none(),
         };
         let failure = [first, second.flatten(), stage]
             .into_iter()

@@ -2,9 +2,9 @@
 //! batch, or the batch of a language client. Each property runs one generic
 //! body for both paths.
 
-use super::{Call, Context, Fault, Handles, Log, OBJECTS, ProbeError, Script, subscribe};
+use super::{Call, Context, Fault, Handles, Log, OBJECTS, Probe, ProbeError, Script, subscribe};
 use crate::batch::tables::Tables;
-use crate::batch::{BatchAccessError, BatchConfigurationError, BatchOpenError, HoldingContext};
+use crate::batch::{BatchAccessError, BatchAsyncError, BatchConfigurationError, HoldingContext};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;
 use futures::FutureExt;
@@ -33,9 +33,9 @@ pub(super) trait Subject {
         log: &Log,
     ) -> Result<(Self::Handles, Self::Tables), BatchConfigurationError>;
 
-    /// Adds record `record` with `fault` to the object of definition `id`,
-    /// and drops the guard. Fails with the access error of a refused access,
-    /// and with `None` for any other failure.
+    /// Adds record `record` with `fault` to the object of definition `id`.
+    /// Fails with the access error of a refused access, and with `None` for
+    /// any other failure.
     async fn hold(
         context: &HoldingContext<Context, ()>,
         handles: &Self::Handles,
@@ -84,12 +84,12 @@ impl Subject for Typed {
         record: usize,
         fault: Fault,
     ) -> Result<(), Option<BatchAccessError>> {
+        let hold = |probe: &mut Probe| probe.hold(record, fault);
         match id {
-            0 => context.batch(a)?.hold(record, fault),
-            1 => context.batch(b)?.hold(record, fault),
-            _ => opened(context.batch_async(c).await)?.hold(record, fault),
+            0 => Ok(context.batch(a, hold)?),
+            1 => Ok(context.batch(b, hold)?),
+            _ => made(context.batch_async(c, async |probe| hold(probe)).await),
         }
-        Ok(())
     }
 
     fn has(_id: usize, _call: Call) -> bool {
@@ -104,13 +104,13 @@ impl From<Option<BatchAccessError>> for ProbeError {
     }
 }
 
-/// The guard of an access that can fail to open its object. Fails with the
-/// access error of a refused access, and with `None` for a failed open.
-pub(super) fn opened<G, E>(
-    opened: Result<G, BatchOpenError<E>>,
-) -> Result<G, Option<BatchAccessError>> {
-    opened.map_err(|error| match error {
-        BatchOpenError::Access(error) => Some(error),
-        BatchOpenError::Open(_) => None,
+/// The output of an access that can fail to make its object. Fails with the
+/// access error of a refused access, and with `None` for a failed make.
+pub(super) fn made<R, E>(
+    output: Result<R, BatchAsyncError<E>>,
+) -> Result<R, Option<BatchAccessError>> {
+    output.map_err(|error| match error {
+        BatchAsyncError::Access(error) => Some(error),
+        BatchAsyncError::Make(_) => None,
     })
 }

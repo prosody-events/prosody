@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use crate::batch::{
     AttemptError, Flushed, HoldingContext, Outbox, Tables, abort_run, attempt, clear_run, end_run,
-    may_share, run_call,
+    may_join, run_call,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -140,7 +140,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_share(demand_type, message.response_requested()),
+            may_join(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_message(context, message, demand_type),
         )
@@ -160,7 +160,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_share(demand_type, message.response_requested()),
+            may_join(demand_type, message.response_requested()),
             context,
             |context| self.handler.on_excise(context, message, demand_type),
         )
@@ -180,7 +180,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_share(demand_type, false),
+            may_join(demand_type, false),
             context,
             |context| self.handler.on_timer(context, trigger, demand_type),
         )
@@ -226,8 +226,8 @@ where
 }
 
 /// The end returns the run's objects, so `post_flush` runs before the first
-/// `after_commit` of the run. The end waits for the mergers unless a message that ran
-/// requests a result.
+/// `after_commit` of the run. The end waits for the mergers unless a message
+/// that ran requests a result.
 impl<H, T, O> CallHandler for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
@@ -267,7 +267,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_share(DemandType::Normal, requested),
+            may_join(DemandType::Normal, requested),
             context,
             list,
             output,

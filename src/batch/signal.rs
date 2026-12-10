@@ -1,5 +1,5 @@
 //! The cancel signal of a phase step, and the canceller that fires it at the
-//! end of an attempt or of a merger group.
+//! end of an attempt or of a group.
 
 use crate::consumer::event_context::EventContext;
 use std::pin::Pin;
@@ -14,9 +14,9 @@ use tokio::time::sleep;
 /// soon as it can. An error that a step returns after the signal has fired
 /// classifies `Transient`, because its result is unknown.
 #[derive(Clone, Copy)]
-pub struct Signal<'a>(&'a Canceller);
+pub struct CancelSignal<'a>(&'a Canceller);
 
-/// The canceller of the phases of one attempt, or of one group of a merger. It
+/// The canceller of the phases of one attempt, or of one group. It
 /// lives on the future that it watches, so it allocates nothing.
 #[derive(Default)]
 pub(crate) struct Canceller(Latch);
@@ -28,7 +28,7 @@ pub(crate) struct Latch {
     notify: Notify,
 }
 
-impl Signal<'_> {
+impl CancelSignal<'_> {
     /// Returns `true` once the signal has fired.
     #[must_use]
     pub fn should_cancel(&self) -> bool {
@@ -43,8 +43,8 @@ impl Signal<'_> {
 
 impl Canceller {
     /// The signal that this canceller fires.
-    pub(crate) fn signal(&self) -> Signal<'_> {
-        Signal(self)
+    pub(crate) fn signal(&self) -> CancelSignal<'_> {
+        CancelSignal(self)
     }
 
     /// Runs `work` to its end and fires the signal at the phase floor, or at

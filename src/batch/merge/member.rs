@@ -1,11 +1,11 @@
 //! The member side of a merger: the join, and tokens whose types give the
-//! order of the protocol. A member waits for the group prepare, reports
+//! order of the protocol. A member waits for the group pre-flush, reports
 //! `ready` only with [`PhaseOneOk`], and waits for the group flush only after
 //! the merger approves the group.
 
 use super::{Answer, Member, Members, Merger};
 use crate::batch::tables::PhaseOneOk;
-use crate::batch::{Batch, MemberSize, Signal};
+use crate::batch::{Batch, CancelSignal, MemberSize};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::trace::TraceContextExt;
@@ -17,21 +17,21 @@ use tokio::time::{Instant, sleep_until};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-/// The time from a member's join to the group prepare, or to the return of
+/// The time from a member's join to the group pre-flush, or to the return of
 /// its object.
 static WAIT: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     meter("prosody")
         .f64_histogram("prosody.batch.group.wait")
-        .with_description("Time from a member's join to the group prepare of its merger")
+        .with_description("Time from a member's join to the pre-flush of its group")
         .with_unit("s")
         .build()
 });
 
-/// A member that waits for the group prepare of its merger.
+/// A member that waits for the group pre-flush of its merger.
 pub(crate) struct Queued<B: Batch>(Token<B>);
 
-/// A member whose group prepared. It reports `ready` or leaves.
-pub(crate) struct PreparedMember<B: Batch>(Token<B>);
+/// A member whose group ran its pre-flush. It reports `ready` or leaves.
+pub(crate) struct PreFlushedMember<B: Batch>(Token<B>);
 
 /// A member whose merger approved the group. It waits for the group flush.
 pub(crate) struct Approved<B: Batch>(Token<B>);
@@ -47,8 +47,8 @@ pub(crate) enum Exit {
     Returned,
     /// The group failed before approval. The member runs its object alone.
     NotApproved,
-    /// No group flush succeeded after the approval. The member prepares and
-    /// flushes its object alone in phase 2.
+    /// No group flush succeeded after the approval. The member runs its
+    /// pre-flush and flushes its object alone in phase 2.
     NotFlushed,
 }
 
@@ -59,7 +59,7 @@ pub(super) struct Report {
     /// The member reported `ready`. The report stands after the member leaves.
     ready: bool,
     /// The member's token dropped. A member that leaves before `ready`
-    /// rejects the group prepare.
+    /// rejects the group pre-flush.
     left: bool,
 }
 
@@ -86,15 +86,15 @@ impl Report {
 }
 
 impl<B: Batch> Merger<B> {
-    /// The longest wait of a member in this merger: its linger, then the time
-    /// that a group has beyond it. Both are at most the flush budget, so the
-    /// sum cannot overflow.
+    /// The longest wait of a member in this merger: its `max_wait`, then the
+    /// time that a group has beyond it. Both are at most the flush budget, so
+    /// the sum cannot overflow.
     pub(crate) fn longest_wait(&self) -> Duration {
-        self.linger + self.budget.get()
+        self.max_wait + self.budget.get()
     }
 
     /// Puts `object` with its `size` in the queue. Returns the object when the
-    /// merger has closed, or when the subscription has no free member place.
+    /// merger has closed, or when the subscription has no free group capacity.
     pub(crate) fn join(self: &Arc<Self>, object: B, size: MemberSize) -> Result<Queued<B>, B> {
         let link = Span::current().context().span().span_context().clone();
         let member = {
@@ -102,7 +102,7 @@ impl<B: Batch> Merger<B> {
             let Some(&index) = members
                 .free
                 .last()
-                .filter(|_| !members.closed && members.subscription.take_place())
+                .filter(|_| !members.closed && members.subscription.reserve())
             else {
                 return Err(object);
             };
@@ -124,23 +124,24 @@ impl<B: Batch> Merger<B> {
 }
 
 impl<B: Batch> Queued<B> {
-    /// Waits for the group prepare of the merger. Returns a [`PreparedMember`] when the
-    /// group prepared, and the object otherwise.
+    /// Waits for the group pre-flush of the merger. Returns a
+    /// [`PreFlushedMember`] when the group ran its pre-flush, and the object
+    /// otherwise.
     ///
     /// The member takes its object back and runs it as its own when `signal`
-    /// has fired, or when its linger ends while a group runs. Once a group
+    /// has fired, or when its `max_wait` ends while a group runs. Once a group
     /// holds the object, the member waits for the group.
-    pub(crate) async fn wait_prepared(
+    pub(crate) async fn wait_pre_flushed(
         self,
-        signal: Signal<'_>,
-    ) -> Result<PreparedMember<B>, (B, Exit)> {
+        signal: CancelSignal<'_>,
+    ) -> Result<PreFlushedMember<B>, (B, Exit)> {
         let Token { merger, member } = &self.0;
         let joined = merger.members.lock().records[*member].joined;
-        let deadline = joined + merger.linger;
+        let deadline = joined + merger.max_wait;
         let turn = loop {
             let mut woken = pin!(merger.wake_members[*member].notified());
             woken.as_mut().enable();
-            if let Some(turn) = self.poll_prepared(signal.should_cancel(), deadline) {
+            if let Some(turn) = self.poll_pre_flushed(signal.should_cancel(), deadline) {
                 break turn;
             }
             select! {
@@ -150,18 +151,22 @@ impl<B: Batch> Queued<B> {
             }
         };
         WAIT.record(joined.elapsed().as_secs_f64(), &[]);
-        turn.map(|()| PreparedMember(self.0))
+        turn.map(|()| PreFlushedMember(self.0))
     }
 
-    /// Returns `Ok` when the group prepared. Takes the object with the answer
-    /// of the merger, or takes it back before a group holds it. `None` while
-    /// the member must wait.
-    fn poll_prepared(&self, cancelled: bool, deadline: Instant) -> Option<Result<(), (B, Exit)>> {
+    /// Returns `Ok` when the group ran its pre-flush. Takes the object with the
+    /// answer of the merger, or takes it back before a group holds it. `None`
+    /// while the member must wait.
+    fn poll_pre_flushed(
+        &self,
+        cancelled: bool,
+        deadline: Instant,
+    ) -> Option<Result<(), (B, Exit)>> {
         let Token { merger, member } = &self.0;
         let mut guard = merger.members.lock();
         let members = &mut *guard;
         match members.records[*member].answer.get() {
-            Answer::Prepared | Answer::Approved => Some(Ok(())),
+            Answer::PreFlushed | Answer::Approved => Some(Ok(())),
             Answer::Waiting => {
                 // An object out of its record is in a merge. The merge task
                 // wakes the member when the object is back.
@@ -186,7 +191,7 @@ impl<B: Batch> Queued<B> {
     }
 }
 
-impl<B: Batch> PreparedMember<B> {
+impl<B: Batch> PreFlushedMember<B> {
     /// Reports `ready` with the proof of [`PhaseOneOk`], and waits for the
     /// approval. Returns an [`Approved`] when the merger approves the group,
     /// and the object when the group failed before approval.

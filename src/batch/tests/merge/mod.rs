@@ -1,4 +1,4 @@
-//! Tests of mergers: shared flushes across the attempts of several keys.
+//! Tests of mergers: group flushes across the attempts of several keys.
 //!
 //! The property runs keys over partitions on a paused clock. Each key runs
 //! its attempts one after another, and the attempts of different keys share
@@ -18,7 +18,7 @@ mod time;
 
 use super::super::{
     AttemptError, BatchConfigurationError, BatchSettings, Flushed, HoldingContext, RunView, Tables,
-    abort_run, attempt, clear_run, end_run, may_share, run_call, with_run_view,
+    abort_run, attempt, clear_run, end_run, may_join, run_call, with_run_view,
 };
 use super::probe::{Fault, HANDLER, Log, ProbeError};
 use super::{no_failed_end, paused};
@@ -55,10 +55,10 @@ const SLACK: Duration = Duration::from_millis(10);
 /// The hang guard of one case. Only the bound check can fail a case.
 const GUARD: Duration = Duration::from_secs(120);
 
-/// The linger of each definition of an example.
-const LINGER: Duration = Duration::from_millis(100);
+/// The `max_wait` of each definition of an example.
+const MAX_WAIT: Duration = Duration::from_millis(100);
 
-/// The member places of a subscription whose mergers have room for every
+/// The member capacity of a subscription whose mergers have room for every
 /// member.
 const PLACES: usize = 128;
 
@@ -106,8 +106,8 @@ struct Harness<'a, S: Subject> {
 /// - Each record of a successful attempt is in exactly one successful flush.
 ///
 /// The object rules:
-/// - A prepared object flushes only after the stage of each attempt whose work
-///   it holds returned `Ready`.
+/// - A pre-flushed object flushes only after the stage of each attempt whose
+///   work it holds returned `Ready`.
 /// - Each object ends once.
 /// - Each object of a finished attempt that no successful flush covered ends by
 ///   `abort`.
@@ -115,11 +115,11 @@ struct Harness<'a, S: Subject> {
 /// - No `abort` or `post_flush` fails, and a group object gets no `post_flush`.
 ///
 /// The group rules:
-/// - A merger with one member never makes a group object. A group of one
-///   member never runs.
+/// - A merger with one member never makes a group object. A group of one member
+///   never runs.
 /// - No group passes its limit, and no member at its limit joins one.
 /// - An attempt that may not join a merger never reaches a group.
-/// - A member that leaves a group without a prepare before its flush ends the
+/// - A member that leaves a group without a pre-flush before its flush ends the
 ///   group.
 /// - A clean run shares at least one flush.
 ///
@@ -129,8 +129,8 @@ struct Harness<'a, S: Subject> {
 /// - No merge task stops before its close.
 ///
 /// The configuration rules:
-/// - A subscription with fewer than two member places refuses each definition
-///   with a linger.
+/// - A subscription with fewer than two member capacity refuses each definition
+///   with a `max_wait`.
 /// - A run joins as one member, and an object without its own size counts the
 ///   calls of the run.
 #[test]
@@ -180,16 +180,16 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     let settings = BatchSettings {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
         flush_budget: FlushBudget::of(TIMEOUT, STALL)?,
-        places: case.places,
+        capacity: case.capacity,
         mock: false,
     };
     let registered = S::register(case, log, settings);
-    if case.places < 2 {
-        let places = case.places;
-        let refused = Err(BatchConfigurationError::TooFewPlaces { places });
+    if case.capacity < 2 {
+        let capacity = case.capacity;
+        let refused = Err(BatchConfigurationError::GroupCapacityTooSmall { capacity });
         ensure!(
             registered.map(drop) == refused,
-            "a linger with {places} member places registered"
+            "a max_wait with {capacity} member capacity registered"
         );
         return Ok(());
     }
@@ -240,8 +240,7 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
     ensure!(violations.is_empty(), "{violations:?}");
     let subscription = Tables::subscription(&tables);
     ensure!(
-        subscription
-            .is_some_and(|subscription| subscription.free_places() == subscription.places()),
+        subscription.is_some_and(|subscription| subscription.unused() == subscription.capacity()),
         "a member place stayed taken after the mergers closed"
     );
     Ok(())
@@ -278,7 +277,7 @@ impl<S: Subject> Harness<'_, S> {
     /// middleware clears it.
     async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
-        let join = may_share(attempt.demand(), attempt.route == Route::Response);
+        let join = may_join(attempt.demand(), attempt.route == Route::Response);
         let handler = |index: usize| {
             move |holding: HoldingContext<Context, ()>| {
                 HANDLER.scope((), async move {
@@ -379,8 +378,8 @@ where
 /// Batch settings of `rows` rows whose mergers have room for every member.
 fn shared(rows: usize) -> BatchSettings {
     BatchSettings {
-        places: PLACES,
-        ..BatchSettings::without_places(rows)
+        capacity: PLACES,
+        ..BatchSettings::without_groups(rows)
     }
 }
 
@@ -389,7 +388,7 @@ fn shared(rows: usize) -> BatchSettings {
 fn fault(poison: bool) -> Fault {
     let failure = poison.then_some(ErrorCategory::Transient);
     Fault {
-        prepare: failure,
+        pre_flush: failure,
         flush: failure,
         late: false,
     }

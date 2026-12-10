@@ -1,20 +1,20 @@
 //! The definitions and handles of client batches, and the erased definition
 //! set of one subscription.
 
-use super::{BatchMethods, ClientBatch, ErasedBatch, ErasedBatchError, ErasedFactory, ErasedGuard};
+use super::{BatchMethods, ClientBatch, ErasedBatch, ErasedBatchError, ErasedFactory};
+use crate::batch::access::{held, with_objects};
 use crate::batch::error::BatchConfigurationError;
 use crate::batch::gate::AttemptView;
 use crate::batch::method::Scope;
-use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single};
+use crate::batch::set::{Kind, MAX_DEFINITIONS, Register, Setup, Single, Source};
 use crate::batch::table::Table;
-use crate::batch::{BatchGuard, BatchOpenError, Definition, Limit};
+use crate::batch::{BatchAccessError, BatchAsyncError, Definition, Limit};
 use crate::error::{RetryAlert, log_at};
 use std::array::from_fn;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::OwnedMutexGuard;
 
 /// The erased definitions of one subscription: the client's definitions in
 /// order, then `None`.
@@ -29,22 +29,26 @@ pub(crate) type ErasedSet = (
     Option<ErasedDefinition>,
 );
 
-/// A batch definition of a language client: its factory, its linger, and its
-/// size limit. See [`Definition`] for the registration rule.
+/// The factory of a client batch, as [`ErasedFactory::make`] gives it.
+type Make<'a> = &'a mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>;
+
+/// A batch definition of a language client: its factory, its `max_wait`, and
+/// its limits. See [`Definition`] for the registration rule.
 pub struct ErasedDefinition {
     factory: Box<dyn ErasedFactory>,
-    linger: Option<Duration>,
-    limit: Limit,
+    max_wait: Option<Duration>,
+    limit: Limit<ClientBatch>,
 }
 
-/// How a client definition makes its objects, and checks each one. It stays
-/// `pub`, because the sealed definition traits name it in an associated type.
-pub struct ErasedKind {
+/// The definition kind of a client factory. It makes the objects of a
+/// definition, and checks each one. It stays `pub`, because the sealed
+/// definition traits name it in an associated type.
+pub struct FromDynFactory {
     factory: Box<dyn ErasedFactory>,
-    lingers: bool,
-    /// The member places of the subscription: the largest number of members in
-    /// a group.
-    places: usize,
+    grouped: bool,
+    sized: bool,
+    /// The group capacity of the subscription: the most members of a group.
+    capacity: usize,
     alert: RetryAlert,
     /// The runtime that registered the definition. It runs the abort of
     /// each object. Registration therefore runs on this runtime, as for a
@@ -55,12 +59,13 @@ pub struct ErasedKind {
 /// Proof that a subscription registered a client definition. Only the
 /// erased client's `subscribe_with` makes it.
 #[derive(Clone)]
-pub struct ErasedHandle(Arc<Table<ErasedKind, ClientBatch>>);
+pub struct ErasedHandle(Arc<Table<FromDynFactory, ClientBatch>>);
 
 impl ErasedDefinition {
-    /// A definition whose `factory` makes the group objects of its merger and
-    /// the objects of its async accesses. `keys` are the option keys that
-    /// the user gave, and `linger` and `limit` are the values of those keys.
+    /// A definition whose `factory` makes the group objects of its group
+    /// flushes and the objects of its async accesses. `keys` are the option
+    /// keys that the user gave, and `max_wait`, `max_size`, and
+    /// `max_messages` are the values of those keys.
     ///
     /// `class` is the method set of a class factory, and Prosody checks it
     /// here. A function factory passes `None`, and Prosody checks each object
@@ -69,39 +74,52 @@ impl ErasedDefinition {
     /// # Errors
     ///
     /// [`BatchConfigurationError::UnknownOption`] for a key other than
-    /// `linger` and `limit`. [`BatchConfigurationError::ZeroLimit`] for a limit
-    /// of zero. [`BatchConfigurationError::MissingMethod`] for a class that
-    /// lacks a method that the definition needs.
+    /// `max_wait`, `max_size`, and `max_messages`.
+    /// [`BatchConfigurationError::ZeroLimit`] for a limit of zero.
+    /// [`BatchConfigurationError::MissingMethod`] for a class that lacks a
+    /// method that the definition needs.
     pub fn new<I>(
         factory: Box<dyn ErasedFactory>,
         class: Option<BatchMethods>,
         keys: I,
-        linger: Option<Duration>,
-        limit: Option<usize>,
+        max_wait: Option<Duration>,
+        max_size: Option<usize>,
+        max_messages: Option<usize>,
     ) -> Result<Self, BatchConfigurationError>
     where
         I: IntoIterator<Item: AsRef<str>>,
     {
-        let known = |key: &I::Item| matches!(key.as_ref(), "linger" | "limit");
+        let known =
+            |key: &I::Item| matches!(key.as_ref(), "max_wait" | "max_size" | "max_messages");
         if let Some(key) = keys.into_iter().find(|key| !known(key)) {
             let key = key.as_ref().to_owned();
             return Err(BatchConfigurationError::UnknownOption { key });
         }
-        let limit = limit
-            .map(|limit| NonZeroUsize::new(limit).ok_or(BatchConfigurationError::ZeroLimit))
-            .transpose()?;
+        let positive =
+            |limit: usize| NonZeroUsize::new(limit).ok_or(BatchConfigurationError::ZeroLimit);
+        let (max_size, max_messages) = (
+            max_size.map(positive).transpose()?,
+            max_messages.map(positive).transpose()?,
+        );
         if let Some(class) = class {
-            class.check(linger.is_some())?;
+            class.check(max_wait.is_some(), max_size.is_some())?;
+        }
+        let mut limit = Limit::default();
+        if let Some(size) = max_size {
+            limit = limit.with_size(size);
+        }
+        if let Some(messages) = max_messages {
+            limit = limit.with_messages(messages);
         }
         Ok(Self {
             factory,
-            linger,
-            limit: Limit(limit),
+            max_wait,
+            limit,
         })
     }
 }
 
-impl ErasedKind {
+impl FromDynFactory {
     /// Wraps an object that the definition made in `scope`. An object that
     /// lacks a method that the definition needs fails `Transient`. It then
     /// ends by the rule of [`ErasedBatch::abort`]. The first such object that
@@ -112,8 +130,9 @@ impl ErasedKind {
         made: Result<Box<dyn ErasedBatch>, ErasedBatchError>,
         scope: Scope,
     ) -> Result<ClientBatch, ErasedBatchError> {
-        let batch = ClientBatch::new(made?, scope, self.places, self.runtime.clone());
-        batch.held.methods.check(self.lingers).map_err(|error| {
+        let batch = ClientBatch::new(made?, scope, self.capacity, self.runtime.clone());
+        let methods = batch.held.methods;
+        methods.check(self.grouped, self.sized).map_err(|error| {
             if scope == Scope::Own {
                 log_at!(
                     self.alert.once(),
@@ -129,8 +148,11 @@ impl ErasedKind {
     }
 }
 
-impl Kind for ErasedKind {
+impl Kind for FromDynFactory {
     type Batch = ClientBatch;
+}
+
+impl Source for FromDynFactory {
     type Handle = ErasedHandle;
 
     fn handle(table: &Arc<Table<Self, ClientBatch>>) -> ErasedHandle {
@@ -143,48 +165,75 @@ impl Kind for ErasedKind {
 }
 
 impl ErasedHandle {
-    /// The attempt's object. `make` makes it at the first access.
-    pub(crate) fn get<'a>(
+    /// Runs `access` on the attempt's object. `make` makes the object at the
+    /// first access, outside the slot mutex.
+    pub(crate) fn access(
         &self,
         view: &AttemptView<'_>,
-        make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
-    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
-        let mut slot = self.0.hold(view)?;
-        let object = match slot.take() {
-            Some(object) => object,
-            None => (self.0.kind())
-                .wrap(make(), Scope::Own)
-                .map_err(BatchOpenError::Open)?,
-        };
-        Ok(guard(slot, object))
+        make: Make<'_>,
+        access: &mut dyn FnMut(&dyn ErasedBatch),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
+        let kind = self.0.kind();
+        let mut fresh = None;
+        while !self.visit(view, &mut fresh, access)? {
+            fresh = Some(
+                kind.wrap(make(), Scope::Own)
+                    .map_err(BatchAsyncError::Make)?,
+            );
+        }
+        Ok(())
     }
 
-    /// The attempt's object. The definition's factory opens it at the first
-    /// access, outside the gate mutex and outside the slot's lock. Concurrent
-    /// first accesses can therefore each open an object. The first one in the
-    /// slot wins, and each other one drops. An access waits while another
-    /// task of the attempt holds the slot.
-    pub(crate) async fn open<'a>(
+    /// Runs `access` on the attempt's object. The definition's factory makes
+    /// the object at the first access, outside the slot mutex.
+    pub(crate) async fn access_async(
         &self,
         view: &AttemptView<'_>,
-    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
+        access: &mut (dyn FnMut(&dyn ErasedBatch) + Send),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
         let kind = self.0.kind();
-        let mut made = None;
-        loop {
-            let mut slot = self.0.wait(view).await?;
-            if let Some(object) = slot.take().or_else(|| made.take()) {
-                return Ok(guard(slot, object));
-            }
-            drop(slot);
-            let opened = kind.wrap(kind.factory.make().await, Scope::Own);
-            made = Some(opened.map_err(BatchOpenError::Open)?);
+        let mut fresh = None;
+        while !self.visit(view, &mut fresh, access)? {
+            let object = kind.wrap(kind.factory.make().await, Scope::Own);
+            fresh = Some(object.map_err(BatchAsyncError::Make)?);
         }
+        Ok(())
+    }
+
+    /// Runs `access` on the current object under the slot mutex. An empty
+    /// slot takes the object in `fresh`. Returns `false` when the slot is
+    /// empty and `fresh` holds no object. Concurrent first accesses can each
+    /// make an object. The first one in the slot wins, and each other one
+    /// drops.
+    ///
+    /// An access can add work that no flush covers yet, so the object needs
+    /// its abort again.
+    fn visit(
+        &self,
+        view: &AttemptView<'_>,
+        fresh: &mut Option<ClientBatch>,
+        access: &mut dyn FnMut(&dyn ErasedBatch),
+    ) -> Result<bool, BatchAccessError> {
+        with_objects(&self.0, view, |objects, calls, mask| {
+            if objects.current.is_none()
+                && let Some(fresh) = fresh.take()
+            {
+                objects.made_at = calls;
+                objects.current = Some(fresh);
+            }
+            let Some(object) = objects.current.as_ref() else {
+                return false;
+            };
+            object.held.mark_unflushed();
+            held(mask, || access(&*object.held.object));
+            true
+        })
     }
 }
 
 impl Single for Option<ErasedDefinition> {
     type Handle = Option<ErasedHandle>;
-    type Table = Option<Arc<Table<ErasedKind, ClientBatch>>>;
+    type Table = Option<Arc<Table<FromDynFactory, ClientBatch>>>;
 
     fn register(
         self,
@@ -193,23 +242,24 @@ impl Single for Option<ErasedDefinition> {
     ) -> Result<(Self::Handle, Self::Table), BatchConfigurationError> {
         let Some(ErasedDefinition {
             factory,
-            linger,
+            max_wait,
             limit,
         }) = self
         else {
             return Ok((None, None));
         };
-        let kind = ErasedKind {
+        let kind = FromDynFactory {
             factory,
-            lingers: linger.is_some(),
-            places: setup.places(),
+            grouped: max_wait.is_some(),
+            sized: limit.sized(),
+            capacity: setup.capacity(),
             alert: RetryAlert::default(),
             runtime: Handle::current(),
         };
         let definition = Definition { kind, limit };
-        let (handle, table) = match linger {
+        let (handle, table) = match max_wait {
             None => Single::register(definition, setup, bit)?,
-            Some(linger) => Single::register(definition.linger(linger), setup, bit)?,
+            Some(max_wait) => Single::register(definition.max_wait(max_wait), setup, bit)?,
         };
         Ok((Some(handle), Some(table)))
     }
@@ -241,13 +291,4 @@ pub(crate) fn handles(handles: <ErasedSet as Register>::Handles) -> Vec<ErasedHa
         .into_iter()
         .flatten()
         .collect()
-}
-
-/// The guard of an accessed object. An access can add work that no flush
-/// covers yet, so the object needs its abort again.
-fn guard<'a>(slot: OwnedMutexGuard<Option<ClientBatch>>, object: ClientBatch) -> ErasedGuard<'a> {
-    object.held.mark_unflushed();
-    ErasedGuard(BatchGuard::new(OwnedMutexGuard::map(slot, |slot| {
-        slot.insert(object)
-    })))
 }

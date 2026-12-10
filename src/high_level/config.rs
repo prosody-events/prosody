@@ -7,7 +7,7 @@
 
 use crate::PeerConfiguration;
 use crate::Topic;
-use crate::batch::{BatchSettings, MAX_PLACES};
+use crate::batch::{BatchSettings, MAX_GROUP_CAPACITY};
 use crate::cassandra::{CassandraConfiguration, config::CassandraConfigurationBuilderError};
 use crate::consumer::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
@@ -266,11 +266,11 @@ impl ModeConfiguration {
     /// resolved `max_uncommitted` messages, and the same count of timers of
     /// each type.
     ///
-    /// `places` is the number of member places of the mergers: the smallest of
-    /// [`MAX_PLACES`], half the concurrency, and half of `max_uncommitted`. So
-    /// half of the concurrency stays for other work. A run member keeps one
-    /// `max_uncommitted` permit for each message. So half of `max_uncommitted`
-    /// stays free only when no member is a run.
+    /// `capacity` is the group capacity: the smallest of
+    /// [`MAX_GROUP_CAPACITY`], half the concurrency, and half of
+    /// `max_uncommitted`. So half of the concurrency stays for other work. A
+    /// run member keeps one `max_uncommitted` permit for each message. So half
+    /// of `max_uncommitted` stays free only when no member is a run.
     ///
     /// # Errors
     ///
@@ -288,9 +288,9 @@ impl ModeConfiguration {
         Ok(BatchSettings {
             rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
             flush_budget,
-            places: (max_uncommitted / 2)
+            capacity: (max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
-                .min(MAX_PLACES),
+                .min(MAX_GROUP_CAPACITY),
             mock: consumer.mock,
         })
     }

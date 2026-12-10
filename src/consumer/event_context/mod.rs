@@ -12,7 +12,8 @@
 //! - `DynEventContext`: Object-safe wrapper around any `EventContext`.
 
 use crate::batch::{
-    AsyncFactory, AsyncHandle, Batch, BatchAccessError, BatchGuard, BatchOpenError, Factory, Handle,
+    AsyncAccess, AsyncFactory, AsyncHandle, Batch, BatchAccessError, BatchAsyncError, Factory,
+    Handle,
 };
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
@@ -75,8 +76,7 @@ impl<T> EventContextError for T where T: StdError + ClassifyError + Send + Sync 
 /// - Unschedule one or all existing timers for the key.
 /// - Clear any scheduled timers and reschedule a fresh one.
 /// - Inspect all scheduled timer execution times for the key.
-/// - Hold records to send at a `commit()` or at the end of the
-///   attempt.
+/// - Hold records to send at a `commit()` or at the end of the attempt.
 /// - Check synchronously if cancellation has been requested.
 pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// The message payload type events on this context carry.
@@ -214,8 +214,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// commit or the end of the attempt. The payload serializes now. The
     /// producer can keep a duplicate cache. Then Prosody drops a record for
     /// the same topic and key when the producer already sent its event id, or
-    /// the attempt already holds it. The flush sends the held records in call order, and a
-    /// failed delivery fails the attempt.
+    /// the attempt already holds it. The flush sends the held records in call
+    /// order, and a failed delivery fails the attempt.
     ///
     /// # Errors
     ///
@@ -287,53 +287,62 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     where
         DESC: StateDescriptor;
 
-    /// Returns the current attempt's object of a registered batch. The first
-    /// access in an attempt makes the object. Later accesses in the same
-    /// attempt return it again. See [`BatchGuard`] for when to drop the guard.
+    /// Runs `access` on the current attempt's object of a registered batch,
+    /// and returns its output. The first access in an attempt makes the
+    /// object. Later accesses get the same object until a commit retires it.
+    /// The object is available only inside the closure.
     ///
     /// # Errors
     ///
     /// Returns [`BatchAccessError::Terminated`] after the handler call
     /// returned. Returns [`BatchAccessError::Unregistered`] when the
     /// subscription did not register the handle. Returns
-    /// [`BatchAccessError::Busy`] while another guard of the batch lives.
-    fn batch<'a, F: Factory>(
-        &'a self,
+    /// [`BatchAccessError::Reentered`] inside an access of the same batch.
+    fn batch<F: Factory, R>(
+        &self,
         handle: &Handle<F>,
-    ) -> Result<BatchGuard<'a, F::Batch>, BatchAccessError> {
+        access: impl FnOnce(&mut F::Batch) -> R,
+    ) -> Result<R, BatchAccessError> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| BatchAccessError::Terminated)?;
-        handle.get(&session.attempt_view())
+        handle.access(&session.attempt_view(), access)
     }
 
-    /// Returns the current attempt's object of a registered batch whose
-    /// factory opens it. The first access in an attempt opens the object.
-    /// Later accesses in the same attempt return it again. See [`BatchGuard`]
-    /// for when to drop the guard.
+    /// Runs the async closure `access` on the current attempt's object of a
+    /// registered batch whose factory makes it with I/O, and returns its
+    /// output. The first access in an attempt makes the object. Later accesses
+    /// get the same object until a commit retires it. An access waits while
+    /// another access of the same batch runs, and a commit waits for the
+    /// access.
     ///
     /// # Errors
     ///
-    /// Returns [`BatchOpenError::Access`] for the reasons of [`Self::batch`], and
-    /// [`BatchOpenError::Open`] when the factory fails.
-    fn batch_async<'a, F: AsyncFactory>(
+    /// Returns [`BatchAsyncError::Access`] for the reasons of [`Self::batch`],
+    /// and [`BatchAsyncError::Make`] when the factory fails.
+    fn batch_async<'a, F, A, R>(
         &'a self,
         handle: &'a AsyncHandle<F>,
-    ) -> impl Future<Output = Result<BatchGuard<'a, F::Batch>, BatchOpenError<BatchError<F>>>> + Send + 'a
+        access: A,
+    ) -> impl Future<Output = Result<R, BatchAsyncError<BatchError<F>>>> + Send + 'a
+    where
+        F: AsyncFactory,
+        A: AsyncFnOnce(&mut F::Batch) -> R + for<'b> AsyncAccess<'b, F::Batch, Output = R> + 'a,
     {
         async move {
             let session = self
                 .state(Registered::new(LifecycleAccess))
                 .map_err(|_| BatchAccessError::Terminated)?;
-            handle.open(&session.attempt_view()).await
+            handle.access(&session.attempt_view(), access).await
         }
     }
 
     /// Makes the work of the attempt durable inside the handler call. It
     /// flushes the held sends, timer calls, and batch objects through the two
-    /// phases of [`crate::batch`]. Then it stages and promotes every keyed-state collection that
-    /// the attempt changed. A later failure of the attempt does not undo it,
-    /// so the handler must give the same result when it runs again.
+    /// phases of [`crate::batch`]. Then it stages and promotes every
+    /// keyed-state collection that the attempt changed. A later failure of the
+    /// attempt does not undo it, so the handler must give the same result when
+    /// it runs again.
     ///
     /// In a run, a commit at message k also makes messages 1 to k − 1 durable.
     /// A later failure of the run does not process them again. Their offsets

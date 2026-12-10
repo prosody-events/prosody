@@ -57,18 +57,14 @@ pub(super) enum Step {
 }
 
 /// A commit step. The `during` operations and a `twin` commit come while the
-/// commit's flush runs. A `guarded` commit runs while a guard of the probe
-/// object is alive, in the first attempt only. The handler drops a `dropped`
-/// commit after that many yields.
-///
-/// Only a commit with a `twin` drops. The `twin` waits for the flush of the
-/// dropped commit, and an access before that flush ends fails `Busy`. For the
-/// same reason, no `during` operation uses the probe object.
+/// commit's flush runs. A `during` use of the probe object then gets a fresh
+/// object, because the flush took the object out. The handler drops a
+/// `dropped` commit after that many yields. Only a commit with a `twin` drops,
+/// so the twin still flushes the work of the dropped commit.
 #[derive(Clone, Debug)]
 pub(super) struct Commit {
     pub(super) during: Vec<Op>,
     pub(super) twin: bool,
-    pub(super) guarded: bool,
     pub(super) dropped: Option<u8>,
 }
 
@@ -88,8 +84,8 @@ pub(super) struct Script {
 
 /// The model of one attempt. It tracks the next tag, the event ids that the
 /// attempt holds, and the tags that the broker must confirm. It also tracks the
-/// held timers after each call, the use of the probe object, and the first
-/// failed commit.
+/// held timers after each call, the use of the probe object since the latest
+/// commit started, and the first failed commit.
 #[derive(Default)]
 pub(super) struct Ledger {
     tag: u8,
@@ -164,23 +160,17 @@ impl Ledger {
     }
 
     /// Checks the result of a commit that the handler awaited. The first
-    /// failure is a guard's `Busy` or a fault of the script, and each later
-    /// commit fails with it.
+    /// failure is a fault of the script, and each later commit fails with it.
     pub(super) fn observe(
         &mut self,
         committed: Result<(), StateAccessError>,
-        guarded: bool,
         clean: bool,
     ) -> Result<()> {
         match (committed, self.failed) {
-            (Ok(()), None) => ensure!(!guarded, "a guarded commit succeeded"),
+            (Ok(()), None) => {}
             (Ok(()), Some(first)) => bail!("a commit succeeded after {first}"),
             (Err(StateAccessError::Flush(error)), None) => {
-                ensure!(!clean || guarded, "a clean commit failed: {error}");
-                ensure!(
-                    !guarded || matches!(error, FlushError::Busy { .. }),
-                    "a guarded commit failed with {error}"
-                );
+                ensure!(!clean, "a clean commit failed: {error}");
                 self.failed = Some(error);
             }
             (Err(StateAccessError::Flush(error)), Some(first)) => {
@@ -221,10 +211,9 @@ impl Timer {
 }
 
 impl Op {
-    /// A random operation. An operation that runs during a commit never uses
-    /// the probe object.
-    fn pick(g: &mut Gen, during: bool) -> Self {
-        match u8::arbitrary(g) % if during { 4 } else { 9 } {
+    /// A random operation.
+    fn pick(g: &mut Gen) -> Self {
+        match u8::arbitrary(g) % 9 {
             0 | 4 | 5 => Self::Send(bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS)),
             1 | 6 | 7 => Self::Timer(Timer::arbitrary(g)),
             2 => Self::Read,
@@ -237,13 +226,12 @@ impl Op {
 impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
         if u8::arbitrary(g) % 4 != 0 {
-            return Self::Op(Op::pick(g, false));
+            return Self::Op(Op::pick(g));
         }
         let (during, twin) = (usize::arbitrary(g) % 3, bool::arbitrary(g));
         Self::Commit(Commit {
-            during: (0..during).map(|_| Op::pick(g, true)).collect(),
+            during: (0..during).map(|_| Op::pick(g)).collect(),
             twin,
-            guarded: u8::arbitrary(g) % 4 == 0,
             dropped: (twin && bool::arbitrary(g)).then(|| u8::arbitrary(g) % 3),
         })
     }

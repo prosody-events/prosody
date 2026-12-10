@@ -3,10 +3,10 @@
 
 use super::script::Case;
 use super::subject::Subject;
-use super::{Context, FAILED, LINGER, PLACES, fault, joined, shared};
+use super::{Context, FAILED, MAX_WAIT, PLACES, fault, joined, shared};
 use crate::batch::erased::ErasedSet;
 use crate::batch::set::Register;
-use crate::batch::tests::erased::{Fake, Maker, method, scripted};
+use crate::batch::tests::erased::{Fake, Maker, limits, method, scripted};
 use crate::batch::tests::probe::{Call, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError};
 use crate::batch::{
     AsyncFactory, BatchConfigurationError, BatchMethods, BatchSettings, ErasedBatch,
@@ -18,13 +18,12 @@ use color_eyre::eyre::{Result, ensure};
 use futures::FutureExt;
 use futures::future::{join, ready};
 use std::any::Any;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// The merger subject through the batch of a language client. Definition 0
-/// makes its objects without waiting, and definition 1 opens them. A poisoned object
-/// also fails its merge into a group, because a merge is a step of a client
-/// object.
+/// makes its objects without waiting, and definition 1 opens them. A poisoned
+/// object also fails its merge into a group, because a merge is a step of a
+/// client object.
 pub(super) struct Erased;
 
 impl Subject for Erased {
@@ -44,14 +43,15 @@ impl Subject for Erased {
         let open = Arc::new(Open(make(1)));
         let opens = Maker(move || {
             let open = Arc::clone(&open);
-            async move { Ok(fake(open.open().await.map_err(method)?, &open.0)) }.boxed()
+            async move { Ok(fake(open.make().await.map_err(method)?, &open.0)) }.boxed()
         });
         let definitions = [Box::new(at_once) as Box<dyn ErasedFactory>, Box::new(opens)]
             .into_iter()
-            .zip(case.defs.iter().zip(case.lingers))
-            .map(|(factory, (script, linger))| {
-                let limit = script.limit.map(NonZeroUsize::get);
-                ErasedDefinition::new(factory, None, ["linger", "limit"], Some(linger), limit)
+            .zip(case.defs.iter().zip(case.max_waits))
+            .map(|(factory, (script, max_wait))| {
+                let (max_size, max_messages) = limits(*script);
+                let keys = ["max_wait", "max_size", "max_messages"];
+                ErasedDefinition::new(factory, None, keys, Some(max_wait), max_size, max_messages)
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, mergers) = register(erased_set(definitions)?, settings)?;
@@ -65,19 +65,21 @@ impl Subject for Erased {
         id: usize,
         poison: bool,
     ) -> Result<(), ProbeError> {
-        let guard = match def {
-            0 => DynEventContext::batch(holding, &handles[0], &mut || Ok(fake(make.make(), make))),
-            _ => DynEventContext::batch_async(holding, &handles[1]).await,
+        let mut output = None;
+        let mut hold = |object: &dyn ErasedBatch| {
+            let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
+            if poison && let Some(fake) = fake {
+                fake.refuse();
+            }
+            output = fake.and_then(|fake| fake.with(|probe| probe.hold(id, fault(poison))));
         };
-        let guard = guard.map_err(|_| FAILED)?;
-        let fake = (&*guard as &dyn Any)
-            .downcast_ref::<Fake<Probe>>()
-            .ok_or(FAILED)?;
-        if poison {
-            fake.refuse();
+        let mut factory = || Ok(fake(make.make(), make));
+        match def {
+            0 => DynEventContext::batch(holding, &handles[0], &mut factory, &mut hold),
+            _ => DynEventContext::batch_async(holding, &handles[1], &mut hold).await,
         }
-        fake.with(|probe| probe.hold(id, fault(poison)))
-            .ok_or(FAILED)
+        .map_err(|_| FAILED)?;
+        output.ok_or(FAILED)
     }
 }
 
@@ -88,8 +90,8 @@ impl Subject for Erased {
 async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let case = Case {
         defs: [PLAIN; 2],
-        lingers: [LINGER; 2],
-        places: PLACES,
+        max_waits: [MAX_WAIT; 2],
+        capacity: PLACES,
         keys: Vec::new(),
         close: None,
         revoke: None,

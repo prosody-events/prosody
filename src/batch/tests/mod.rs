@@ -1,9 +1,10 @@
 //! Tests of batch objects at one key and one attempt. The submodules cover the
 //! phases, the lifecycle of each object, and the attempt gate. They also cover
 //! the row pool and the held sends and timer calls. The last submodules cover
-//! the producer outbox, the canceller of the phases, and the batch of a language
-//! client.
+//! the producer outbox, the canceller of the phases, and the batch of a
+//! language client.
 
+mod access;
 mod erased;
 mod gate;
 mod held;
@@ -18,8 +19,8 @@ mod subject;
 mod timers;
 
 use super::{
-    AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, Definition, Flushed, Handle,
-    HoldingContext, Made, Opened, batch, batch_async, register,
+    AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, Definition, Flushed,
+    FromAsyncFactory, FromFactory, Handle, HoldingContext, batch, batch_async, register,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -29,7 +30,7 @@ use crate::state::session::{LifecycleAccess, StageStatus};
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::CapturedEvents;
 use color_eyre::eyre::{Report, bail, ensure};
-use probe::{Call, Fault, Log, Make, Open, PLAIN, ProbeError, Script, limited};
+use probe::{Call, Fault, Log, Make, Open, PLAIN, Probe, ProbeError, Script, limited};
 use quickcheck::{Gen, TestResult};
 use serde_json::Value;
 use std::time::Duration;
@@ -52,11 +53,12 @@ const HANG: Duration = Duration::from_secs(3600);
 /// is a call to an object without that method.
 const FAILED_END: &str = "failed when Prosody ended it";
 
-/// The scripts of the three probe objects. Only the second object prepares.
+/// The scripts of the three probe objects. Only the second object has a
+/// pre-flush.
 const SCRIPTS: [Script; OBJECTS] = [
     PLAIN,
     Script {
-        prepares: true,
+        pre_flushes: true,
         ..PLAIN
     },
     PLAIN,
@@ -66,10 +68,10 @@ const SCRIPTS: [Script; OBJECTS] = [
 type Context = MockEventContext<Value, UnavailableState<Value>>;
 
 /// The definitions of a probe subscription. The last one opens its object.
-type Definitions = (Def, Def, Definition<Opened<Open>>);
+type Definitions = (Def, Def, Definition<FromAsyncFactory<Open>>);
 
 /// One probe definition whose factory makes its object without waiting.
-type Def = Definition<Made<Make>>;
+type Def = Definition<FromFactory<Make>>;
 
 /// The tables of a probe subscription.
 type Tables = <Definitions as super::set::Register>::Tables;
@@ -89,7 +91,7 @@ fn subscribe(
         limited(b, batch(Make::new(1, b, log))),
         limited(c, batch_async(Open(Make::new(2, c, log)))),
     );
-    let (handles, tables, _mergers) = register(definitions, BatchSettings::without_places(1))?;
+    let (handles, tables, _mergers) = register(definitions, BatchSettings::without_groups(1))?;
     Ok((handles, tables))
 }
 

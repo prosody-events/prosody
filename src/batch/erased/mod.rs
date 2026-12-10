@@ -2,7 +2,7 @@
 //!
 //! A language client puts each of its batch objects behind [`ErasedBatch`].
 //! Prosody wraps each object in one batch type, [`ClientBatch`], so a client
-//! object gets the same phases, mergers, and runs as a Rust batch object. This
+//! object gets the same phases, groups, and runs as a Rust batch object. This
 //! module and the erased context are the only places where batches use
 //! runtime dispatch.
 
@@ -15,14 +15,14 @@ pub(crate) use definition::{handles, set};
 
 use super::error::MissingMethod;
 use super::method::{Scope, end_object};
-use super::{Batch, BatchGuard, Merge, Signal};
+use super::{Batch, CancelSignal, Measure, Merge};
 use crate::consumer::event_context::ErasedCategory;
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::FutureExt;
 use futures::future::{BoxFuture, OptionFuture};
 use std::any::Any;
 use std::error::Error;
-use std::ops::{BitOr, Deref};
+use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
@@ -39,16 +39,20 @@ pub trait ErasedBatch: Any + Send + Sync {
     fn methods(&self) -> BatchMethods;
 
     /// Applies the work durably.
-    fn flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
+    fn flush<'a>(&'a self, signal: CancelSignal<'a>)
+    -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// Prepares the work for phase 2. An error rejects the prepare.
-    fn pre_flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
+    /// Makes the work ready for phase 2. An error rejects the pre-flush.
+    fn pre_flush<'a>(
+        &'a self,
+        signal: CancelSignal<'a>,
+    ) -> BoxFuture<'a, Result<(), ErasedBatchError>>;
 
-    /// The object's own size. The binding reads it on the client's thread
-    /// before each handler call returns, and stores the value. `None` when the
-    /// object has no `size` method, so Prosody counts messages. Run no client
-    /// code here.
-    fn size(&self) -> Option<usize>;
+    /// The object's own size, as [`Measure::size`] gives it. Prosody calls it
+    /// only for an object with `size`, of a definition with a `max_size`. The
+    /// binding reads it on the client's thread before each handler call
+    /// returns, and stores the value. Run no client code here.
+    fn size(&self) -> usize;
 
     /// Adds the work of `other`, an object of the same definition. Upcast
     /// `other` to `&dyn Any` to downcast it. The merge task waits for the
@@ -70,42 +74,35 @@ pub trait ErasedBatch: Any + Send + Sync {
     /// flush that covers the object's work returned `Ok`. A failed attempt
     /// calls it.
     ///
-    /// A new object, each access, and each prepare mark the object as holding
-    /// work that no such flush covers. A successful flush and an abort clear
-    /// the mark. When the last holder drops a marked object, Prosody calls its
-    /// abort on a detached task, best-effort.
+    /// A new object, each access, and each pre-flush mark the object as
+    /// holding work that no such flush covers. A successful flush and an
+    /// abort clear the mark. When the last holder drops a marked object,
+    /// Prosody calls its abort on a detached task, best-effort.
     ///
-    /// The client can keep a reference and add work after a `commit()`. That
-    /// work gets an abort only when an access follows the `commit()`.
+    /// A commit retires the object. After a commit, call the accessor again.
+    /// Prosody does not flush work that you add to an earlier object.
     fn abort(&self) -> BoxFuture<'static, Result<(), ErasedBatchError>>;
 }
 
 /// The factory of a client batch definition.
 pub trait ErasedFactory: Send + Sync + 'static {
-    /// Makes one object: the group object of a merger, or the object of an
-    /// async access. Prosody can drop this future before it returns. The
+    /// Makes one object: the group object of a group flush, or the object of
+    /// an async access. Prosody can drop this future before it returns. The
     /// binding then ends the object that the client factory still returns.
     fn make(&self) -> BoxFuture<'static, Result<Box<dyn ErasedBatch>, ErasedBatchError>>;
 }
 
 /// The set of methods that a client object has. Join methods with `|`.
 ///
-/// An object serves a definition only when it has `flush`, and also `merge`
-/// when the definition has a linger. Without `pre_flush`, the object flushes
-/// in phase 1. Without `abort` or `post_flush`, that step does nothing.
+/// An object serves a definition only when it has `flush`. It also needs
+/// `merge` when the definition has a `max_wait`, and `size` when the
+/// definition has a `max_size`. Without `pre_flush`, the object flushes in
+/// phase 1. Without `abort` or `post_flush`, that step does nothing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BatchMethods(u8);
 
-/// Access to the client object of one attempt. It dereferences to the
-/// object, which a binding downcasts to its own type. Drop it immediately.
-/// Never keep it across an await. While it lives, a sync access of the same
-/// definition fails `Busy`, and an async access waits for its drop. A guard
-/// that is alive when the handler returns fails the attempt.
-#[derive(Debug)]
-pub struct ErasedGuard<'a>(BatchGuard<'a, ClientBatch>);
-
 /// A client batch object, as a Rust batch. It calls the client's `abort` by
-/// the rule of [`ErasedBatch::abort`]. Only the merger merges it. It stays
+/// the rule of [`ErasedBatch::abort`]. Only a group merges it. It stays
 /// `pub`, because the sealed definition traits name it in an associated type.
 pub struct ClientBatch {
     held: Arc<ClientObject>,
@@ -139,6 +136,8 @@ impl BatchMethods {
     pub const POST_FLUSH: Self = Self(1 << 3);
     /// The object has `pre_flush`.
     pub const PRE_FLUSH: Self = Self(1 << 2);
+    /// The object has `size`.
+    pub const SIZE: Self = Self(1 << 5);
 
     /// Whether the set has every method of `methods`.
     #[must_use]
@@ -147,12 +146,15 @@ impl BatchMethods {
     }
 
     /// Checks that an object with these methods can serve a definition.
-    /// `lingers` says whether the definition has a linger.
-    pub(crate) fn check(self, lingers: bool) -> Result<(), MissingMethod> {
+    /// `grouped` says whether the definition has a `max_wait`, and `sized`
+    /// whether it has a `max_size`.
+    pub(crate) fn check(self, grouped: bool, sized: bool) -> Result<(), MissingMethod> {
         if !self.has(Self::FLUSH) {
             Err(MissingMethod::Flush)
-        } else if lingers && !self.has(Self::MERGE) {
+        } else if grouped && !self.has(Self::MERGE) {
             Err(MissingMethod::Merge)
+        } else if sized && !self.has(Self::SIZE) {
+            Err(MissingMethod::Size)
         } else {
             Ok(())
         }
@@ -169,8 +171,8 @@ impl BitOr for BatchMethods {
 
 impl ClientBatch {
     /// Wraps `object` in `scope`, with its aborts on `runtime`. A group
-    /// object has room for the `places` members of its merger.
-    fn new(object: Box<dyn ErasedBatch>, scope: Scope, places: usize, runtime: Handle) -> Self {
+    /// object has room for the `capacity` members of a group.
+    fn new(object: Box<dyn ErasedBatch>, scope: Scope, capacity: usize, runtime: Handle) -> Self {
         let methods = object.methods();
         Self {
             held: Arc::new(ClientObject {
@@ -180,7 +182,7 @@ impl ClientBatch {
                 needs_abort: AtomicBool::new(true),
                 runtime,
             }),
-            merged: Vec::with_capacity(if scope == Scope::Group { places } else { 0 }),
+            merged: Vec::with_capacity(if scope == Scope::Group { capacity } else { 0 }),
             merge_error: None,
         }
     }
@@ -205,20 +207,16 @@ impl ClientObject {
 impl Batch for ClientBatch {
     type Error = ErasedBatchError;
 
-    async fn flush(&mut self, signal: Signal<'_>) -> Result<(), ErasedBatchError> {
+    async fn flush(&mut self, signal: CancelSignal<'_>) -> Result<(), ErasedBatchError> {
         self.held.object.flush(signal).await?;
         self.held.mark_flushed();
         self.merged.iter().for_each(|held| held.mark_flushed());
         Ok(())
     }
 
-    fn size(&self) -> Option<usize> {
-        self.held.object.size()
-    }
-
     fn pre_flush(
         &mut self,
-        signal: Signal<'_>,
+        signal: CancelSignal<'_>,
     ) -> Option<impl Future<Output = Result<(), ErasedBatchError>> + Send> {
         let merge_error = self.merge_error.take();
         (merge_error.is_some() || self.has(BatchMethods::PRE_FLUSH)).then(|| {
@@ -256,9 +254,17 @@ impl Batch for ClientBatch {
     }
 }
 
+impl Measure for ClientBatch {
+    /// The client's size. Prosody reads it only for a definition with a
+    /// `max_size`, and every object of such a definition has `size`.
+    fn size(&self) -> usize {
+        self.held.object.size()
+    }
+}
+
 impl Merge for ClientBatch {
     /// Merges `other` through the client. A merger forms only for a definition
-    /// with a linger, and every object of such a definition has `merge`.
+    /// with a `max_wait`, and every object of such a definition has `merge`.
     fn merge(&mut self, other: &Self) {
         if self.merge_error.is_none() {
             match self.held.object.merge(&*other.held.object) {
@@ -266,14 +272,6 @@ impl Merge for ClientBatch {
                 Err(error) => self.merge_error = Some(error),
             }
         }
-    }
-}
-
-impl Deref for ErasedGuard<'_> {
-    type Target = dyn ErasedBatch;
-
-    fn deref(&self) -> &dyn ErasedBatch {
-        &*self.0.held.object
     }
 }
 

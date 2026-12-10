@@ -14,7 +14,7 @@ use strum::VariantArray;
 use super::shutdown::Signal;
 use super::{COUNT, KEYS, POISON};
 use crate::batch::Handle;
-use crate::batch::tests::probe::{self, Fault, Make, PLAIN};
+use crate::batch::tests::probe::{self, Fault, Make, PLAIN, Probe};
 use crate::codec::JsonCodec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -168,9 +168,10 @@ impl Leaf {
         }
         let attempt = self.attempts[index].fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(handle) = &self.handle {
-            let mut object =
-                (context.batch(handle)).map_err(|_| TestError(ErrorCategory::Terminal))?;
-            object.hold(index, Fault::default());
+            let hold = |probe: &mut Probe| probe.hold(index, Fault::default());
+            context
+                .batch(handle, hold)
+                .map_err(|_| TestError(ErrorCategory::Terminal))?;
         }
         let step = self.script.messages[index].1;
         if matches!(step, Step::Pass | Step::Request) {
@@ -375,8 +376,8 @@ impl Arbitrary for Script {
                 .collect(),
             limit: usize::arbitrary(g) % 6 + 1,
             batch: bool::arbitrary(g).then(|| probe::Script {
-                limit: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
-                sized: bool::arbitrary(g),
+                max_size: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
+                max_messages: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
                 ..PLAIN
             }),
             promotes: (u8::arbitrary(g) % 4 == 0).then(|| {

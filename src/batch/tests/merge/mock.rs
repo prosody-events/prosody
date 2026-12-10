@@ -1,8 +1,8 @@
 //! The mock check: in mock mode, each merger runs the group failure path, so a
 //! `merge` that breaks its contract shows in a test.
 
-use super::{LINGER, joined, shared};
-use crate::batch::{Batch, BatchAccessError, BatchSettings, Merge, Signal, batch, register};
+use super::{MAX_WAIT, joined, shared};
+use crate::batch::{Batch, BatchSettings, CancelSignal, Merge, batch, register};
 use crate::consumer::event_context::EventContext;
 use color_eyre::eyre::{Result, ensure};
 use futures::future::join_all;
@@ -25,7 +25,7 @@ impl Batch for Drain {
 
     fn flush(
         &mut self,
-        _signal: Signal<'_>,
+        _signal: CancelSignal<'_>,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
         let records = self.records.get_mut().drain(..);
         self.store.lock().extend(records);
@@ -73,14 +73,12 @@ async fn flushed_records(drains: bool) -> Result<usize> {
         mock: true,
         ..shared(2)
     };
-    let definition = batch(factory).linger(LINGER);
+    let definition = batch(factory).max_wait(MAX_WAIT);
     let (handle, tables, mergers) = register(definition, settings)?;
     let handle = &handle;
     let attempts = (0..2).map(|id| {
         joined(&tables, move |context| async move {
-            let mut object = context.batch(handle)?;
-            object.records.get_mut().push(id);
-            Ok::<_, BatchAccessError>(())
+            context.batch(handle, |object| object.records.get_mut().push(id))
         })
     });
     let ended = join_all(attempts).await;

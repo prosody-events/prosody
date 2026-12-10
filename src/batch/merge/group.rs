@@ -7,7 +7,7 @@
 use super::{Answer, Exit, Members, Merger, Report};
 use crate::batch::error::Method;
 use crate::batch::method::{Scope, end_object, timed};
-use crate::batch::{Batch, Merge, Signal};
+use crate::batch::{Batch, CancelSignal, Merge};
 use futures::FutureExt;
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
@@ -22,7 +22,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_histogram("prosody.batch.group.keys")
-        .with_description("Members of each shared flush")
+        .with_description("Members of each group flush")
         .build()
 });
 
@@ -30,7 +30,7 @@ static KEYS: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 /// Other writers can only give the object back, through [`Self::returned`]
 /// or [`Self::stop`], or reset the answer of a new member with
 /// [`Self::WAITING`]. No other writer can tell a member that its group
-/// prepared, was approved, or flushed.
+/// ran its pre-flush, was approved, or flushed.
 pub(super) struct Reply(Answer);
 
 impl Reply {
@@ -52,11 +52,11 @@ impl Reply {
 
     /// Ends the answer of a member whose group did not flush. Before the
     /// approval, the member runs its object alone. After the approval, it
-    /// prepares and flushes alone in phase 2. A final answer does not change.
-    /// Returns whether the answer changed.
+    /// runs its pre-flush and flushes alone in phase 2. A final answer does not
+    /// change. Returns whether the answer changed.
     pub(super) fn stop(&mut self) -> bool {
         let exit = match self.0 {
-            Answer::Waiting | Answer::Prepared => Exit::NotApproved,
+            Answer::Waiting | Answer::PreFlushed => Exit::NotApproved,
             Answer::Approved => Exit::NotFlushed,
             Answer::Exit(_) => return false,
         };
@@ -67,7 +67,7 @@ impl Reply {
 
 impl<B> Merger<B> {
     /// Gives `answer` to each member of the group. A group gives only
-    /// `Prepared`, `Approved`, and `Covered`.
+    /// `PreFlushed`, `Approved`, and `Covered`.
     fn give(&self, answer: Answer) {
         let mut guard = self.members.lock();
         let Members {
@@ -82,7 +82,7 @@ impl<B> Merger<B> {
     /// Waits until each member of the group reports `ready`. Returns `true`
     /// when every member reported `ready`. Returns `false` when a member
     /// leaves first, or when the signal cancels.
-    async fn all_ready(&self, signal: Signal<'_>) -> bool {
+    async fn all_ready(&self, signal: CancelSignal<'_>) -> bool {
         loop {
             let mut woken = pin!(self.wake_task.notified());
             woken.as_mut().enable();
@@ -109,7 +109,11 @@ impl<B> Merger<B> {
 /// each answer that moves forward. A group that did not flush aborts on a
 /// detached task, and waits for the abort until the signal cancels. The
 /// `ActiveGroup` guard of the merge task then ends each other answer.
-pub(super) async fn flush_group<B: Merge>(merger: &Merger<B>, signal: Signal<'_>, mut group: B) {
+pub(super) async fn flush_group<B: Merge>(
+    merger: &Merger<B>,
+    signal: CancelSignal<'_>,
+    mut group: B,
+) {
     let keys = merger.members.lock().flushing.len();
     KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);
     if !merger.mock {
@@ -129,14 +133,14 @@ pub(super) async fn flush_group<B: Merge>(merger: &Merger<B>, signal: Signal<'_>
 /// Returns the name of the step that failed.
 async fn steps<B: Merge>(
     merger: &Merger<B>,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
     group: &mut B,
 ) -> Result<(), &'static str> {
-    if let Some(prepare) = group.pre_flush(signal) {
-        if !step(Method::PreFlush, merger, signal, prepare).await {
+    if let Some(pre_flush) = group.pre_flush(signal) {
+        if !step(Method::PreFlush, merger, signal, pre_flush).await {
             return Err("pre_flush");
         }
-        merger.give(Answer::Prepared);
+        merger.give(Answer::PreFlushed);
         if !merger.all_ready(signal).await {
             return Err("ready");
         }
@@ -154,7 +158,7 @@ async fn steps<B: Merge>(
 fn step<B: Batch, S>(
     method: Method,
     merger: &Merger<B>,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = bool>
 where

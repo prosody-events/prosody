@@ -16,14 +16,15 @@ const MIN_DERIVED_UNCOMMITTED: usize = 64;
 
 /// The flush budget of a consumer: a quarter of the smaller of two values. The
 /// values are the handler timeout, and the stall threshold less the timeout.
-/// A group has this long beyond its linger. A merger close waits this long.
+/// A group has this long beyond its `max_wait`. A close of the groups waits
+/// this long.
 /// The phases of an attempt of a high-level subscription get at least this
 /// long after they start.
 ///
 /// The budget is never zero. Outside tests, only [`check`] makes one, and it
 /// refuses a timeout and a stall threshold that give zero. So no later code
 /// tests the budget for zero. When each batch step obeys its signal, an
-/// attempt that uses mergers ends within the timeout plus three flush budgets.
+/// attempt that uses groups ends within the timeout plus three flush budgets.
 /// That bound is below the stall threshold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlushBudget(Duration);

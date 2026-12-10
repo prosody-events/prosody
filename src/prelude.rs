@@ -29,7 +29,9 @@ pub use crate::timers::datetime::CompactDateTime;
 
 /// Batch objects: the traits, the definitions, and the handles that
 /// `subscribe_with` gives.
-pub use crate::batch::{AsyncHandle, Batch, Handle, Merge, Signal, batch, batch_async};
+pub use crate::batch::{
+    AsyncHandle, Batch, CancelSignal, Handle, Measure, Merge, batch, batch_async,
+};
 
 // ── Error classification ─────────────────────────────────────────────────────
 

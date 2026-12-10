@@ -119,8 +119,8 @@ macro_rules! impl_subscribe {
             ///
             /// Returns an error when the consumer is unconfigured, already
             /// subscribed, or cannot be initialized. Returns
-            /// [`HighLevelClientError::Batch`] for a linger above the merger
-            /// limit or a linger without two member places. Returns
+            /// [`HighLevelClientError::Batch`] for a `max_wait` above the flush
+            /// budget, or a `max_wait` with a group capacity below two. Returns
             /// [`HighLevelClientError::Consumer`] with
             /// [`ConsumerError::Startup`](crate::consumer::ConsumerError::Startup)
             /// in two cases. The timeout and the stall threshold give a flush

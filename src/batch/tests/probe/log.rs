@@ -92,6 +92,29 @@ impl Log {
         calls.map(|entry| entry.call).collect()
     }
 
+    /// The calls on each object of definition `def`, in the order of their
+    /// make.
+    pub(crate) fn objects(&self, def: usize) -> Vec<Vec<Call>> {
+        let state = self.state.lock();
+        let calls = state.entries.iter().filter(|entry| entry.def == def);
+        let mut ids: Vec<usize> = calls.clone().map(|entry| entry.object).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let of = |id| calls.clone().filter(move |entry| entry.object == id);
+        ids.into_iter()
+            .map(|id| of(id).map(|entry| entry.call).collect())
+            .collect()
+    }
+
+    /// The calls on the latest object of definition `def`.
+    pub(crate) fn latest(&self, def: usize) -> Vec<Call> {
+        let state = self.state.lock();
+        let calls = state.entries.iter().filter(|entry| entry.def == def);
+        let latest = calls.clone().map(|entry| entry.object).max();
+        let calls = calls.filter(|entry| Some(entry.object) == latest);
+        calls.map(|entry| entry.call).collect()
+    }
+
     /// The number of logged calls of `call`.
     pub(crate) fn count(&self, call: Call) -> usize {
         let state = self.state.lock();
@@ -100,6 +123,26 @@ impl Log {
             .iter()
             .filter(|entry| entry.call == call)
             .count()
+    }
+
+    /// Checks that each object of definition `def` flushes at most once, and
+    /// that an object whose flush returned `Ok` never aborts. With `all`, each
+    /// object also flushed with `Ok`. Returns the first object that breaks a
+    /// rule.
+    pub(crate) fn flushes_once(&self, def: usize, all: bool) -> Result<(), String> {
+        let state = self.state.lock();
+        let calls = state.entries.iter().filter(|entry| entry.def == def);
+        for object in calls.clone().map(|entry| entry.object) {
+            let of = || calls.clone().filter(|entry| entry.object == object);
+            let flushes = of().filter(|entry| entry.call == Call::Flush).count();
+            let ok = of().any(Entry::ok_flush);
+            let aborted = of().any(|entry| entry.call == Call::Abort);
+            if flushes > 1 || (ok && aborted) || (all && !ok) {
+                let calls: Vec<Call> = of().map(|entry| entry.call).collect();
+                return Err(format!("object {object} ran {calls:?}"));
+            }
+        }
+        Ok(())
     }
 
     /// Every broken rule that a probe saw.

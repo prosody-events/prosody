@@ -5,7 +5,7 @@
 use super::Flushed;
 use super::attempt::{AttemptCleanup, finish, serve};
 use super::context::HoldingContext;
-use super::error::{AttemptError, PhaseFailure};
+use super::error::AttemptError;
 use super::held::Outbox;
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
@@ -19,13 +19,13 @@ use std::time::Duration;
 /// One call of a run. The first call opens the attempt gate. Every call leaves
 /// it open. The batch work, sends, and timer changes of each call then wait
 /// for the end of the run. A failed call leaves its objects for the run's
-/// abort. A guard that is still alive when the call returns fails the call.
+/// abort.
 ///
-/// A commit in the call flushes as in a single attempt. A failed flush fails
-/// the call.
+/// A commit in the call flushes as in a single attempt, and retires the
+/// objects that it flushed. A failed flush fails the call.
 ///
-/// After each call, an object with work at its limit or above cuts the run.
-/// A run passes the limit by the work of one call at most.
+/// After each call, a current object at a limit or above cuts the run. A run
+/// passes a limit by the work of one call at most.
 pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -54,15 +54,10 @@ where
         return Err(AttemptError::Phase { output, failure });
     }
 
-    // The slots lock under the gate mutex. The size of each object is read
-    // after the lock ends.
+    // The gate mutex ends before the slots lock.
     let gate = view.run_view();
-    let ((held, guard_alive), calls) = gate.end_call(tables);
-    if let Some(batch) = guard_alive {
-        let failure = PhaseFailure::GuardAlive { batch };
-        return Err(AttemptError::Phase { output, failure });
-    }
-    if T::at_limit(&held, calls) {
+    let (used, calls) = gate.end_call();
+    if used.is_some_and(|used| tables.at_limit(used, calls)) {
         gate.reach_limit();
     }
     Ok(Flushed::new(output, T::Objects::default()))
@@ -70,7 +65,7 @@ where
 
 /// Ends a run whose first call returned `output`: flushes the held work of
 /// every call once, and stages keyed state with `list`. The end never opens
-/// the gate. `join` is whether its objects may join mergers.
+/// the gate. `join` is whether its objects may join groups.
 pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
@@ -92,13 +87,14 @@ where
     finish(cleanup, output, join, &context, outbox, floor, list).await
 }
 
-/// Aborts each object of a run that splits before its end, and empties its
-/// slots.
+/// Aborts each current object of a run that splits before its end, drops
+/// the objects that its commits retired, and empties its slots.
 pub(crate) async fn abort_run<T: Tables, C: EventContext>(tables: &T, context: &C) {
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return;
     };
-    let (held, ..) = AttemptCleanup::new(session.attempt_view().gate(), tables).take_attempt();
+    let mut cleanup = AttemptCleanup::new(session.attempt_view().gate(), tables);
+    let (held, ..) = cleanup.take_attempt().await;
     T::abort(held).await;
 }
 

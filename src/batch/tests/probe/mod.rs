@@ -1,11 +1,14 @@
-//! The scripted batch object that the batch, merger, and middleware tests share.
+//! The scripted batch object that the batch, merger, and middleware tests
+//! share.
 //!
 //! A probe holds the records of the attempts whose work it took, and logs each
 //! call with them. A step fails when a record that the object holds fails that
 //! step. A group object also fails or waits as its definition says.
 
-use crate::batch::set::Register;
-use crate::batch::{AsyncFactory, Batch, Definition, Factory, Made, Merge, Signal};
+use crate::batch::set::{Kind, Register};
+use crate::batch::{
+    AsyncFactory, Batch, CancelSignal, Definition, Factory, FromFactory, Measure, Merge,
+};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageStatus;
 use quickcheck::{Arbitrary, Gen};
@@ -20,12 +23,12 @@ mod log;
 
 pub(crate) use log::{Call, Entry, Log};
 
-/// A definition whose objects never prepare, have no limit, and never fail
+/// A definition whose objects have no pre-flush, have no limit, and never fail
 /// as a group.
 pub(crate) const PLAIN: Script = Script {
-    prepares: false,
-    limit: None,
-    sized: false,
+    pre_flushes: false,
+    max_size: None,
+    max_messages: None,
     fails: None,
     late: false,
 };
@@ -49,18 +52,18 @@ tokio::task_local! {
 
 /// The tables of a subscription of one probe definition whose factory makes
 /// its objects without waiting.
-pub(crate) type ProbeTables = <Definition<Made<Make>> as Register>::Tables;
+pub(crate) type ProbeTables = <Definition<FromFactory<Make>> as Register>::Tables;
 
 /// The script of one definition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Script {
-    /// Whether each object prepares.
-    pub(crate) prepares: bool,
-    /// The size limit of the definition.
-    pub(crate) limit: Option<NonZeroUsize>,
-    /// Whether each object gives its own size: the sum of [`weight`] over
-    /// its records. Otherwise Prosody counts messages.
-    pub(crate) sized: bool,
+    /// Whether each object has a pre-flush.
+    pub(crate) pre_flushes: bool,
+    /// The `max_size` of the definition. The size of an object is the sum
+    /// of [`weight`] over its records.
+    pub(crate) max_size: Option<NonZeroUsize>,
+    /// The `max_messages` of the definition.
+    pub(crate) max_messages: Option<NonZeroUsize>,
     /// The step at which each group object fails.
     pub(crate) fails: Option<Step>,
     /// Whether each group step returns only after its signal fires, and each
@@ -69,16 +72,16 @@ pub(crate) struct Script {
 }
 
 /// What a record does to each object that holds it. It sets the failure of the
-/// prepare and of the flush. It also sets whether those steps return only after
-/// the cancel signal fires. `None` is success.
+/// pre-flush and of the flush. It also sets whether those steps return only
+/// after the cancel signal fires. `None` is success.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Fault {
-    pub(crate) prepare: Option<ErrorCategory>,
+    pub(crate) pre_flush: Option<ErrorCategory>,
     pub(crate) flush: Option<ErrorCategory>,
     pub(crate) late: bool,
 }
 
-/// A step of an object. Only an async factory runs `Open`.
+/// A step of an object. Only an async factory runs `Open`, its make.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
     Open,
@@ -96,7 +99,7 @@ pub(crate) struct Probe {
     members: Vec<usize>,
     /// The faults of every held record together.
     fault: Fault,
-    prepared: bool,
+    pre_flushed: bool,
 }
 
 /// The factory of a definition whose objects it makes without waiting.
@@ -121,7 +124,7 @@ impl Fault {
     /// Each step fails with the more severe category.
     fn with(self, other: Self) -> Self {
         Self {
-            prepare: worst(self.prepare, other.prepare),
+            pre_flush: worst(self.pre_flush, other.pre_flush),
             flush: worst(self.flush, other.flush),
             late: self.late || other.late,
         }
@@ -131,7 +134,7 @@ impl Fault {
 impl Arbitrary for Fault {
     fn arbitrary(g: &mut Gen) -> Self {
         Self {
-            prepare: outcome(g),
+            pre_flush: outcome(g),
             flush: outcome(g),
             late: u8::arbitrary(g) % 4 == 0,
         }
@@ -166,9 +169,9 @@ impl Probe {
         !self.members.is_empty()
     }
 
-    /// The object's own size, when its script gives one.
-    fn own_size(&self) -> Option<usize> {
-        (self.script.sized).then(|| self.records.iter().copied().map(weight).sum())
+    /// The sum of [`weight`] over the records of the object.
+    fn weight(&self) -> usize {
+        self.records.iter().copied().map(weight).sum()
     }
 
     /// Logs `step`, and returns its future: it yields once, waits for the
@@ -177,10 +180,10 @@ impl Probe {
     fn step<'a>(
         &self,
         step: Step,
-        signal: Signal<'a>,
+        signal: CancelSignal<'a>,
     ) -> impl Future<Output = Result<(), ProbeError>> + Send + 'a {
         let (call, held) = if step == Step::PreFlush {
-            (Call::PreFlush, self.fault.prepare)
+            (Call::PreFlush, self.fault.pre_flush)
         } else {
             (Call::Flush, self.fault.flush)
         };
@@ -198,7 +201,7 @@ impl Probe {
         }
     }
 
-    /// Checks that the stage of each attempt whose work a prepared object
+    /// Checks that the stage of each attempt whose work a pre-flushed object
     /// holds returned `Ready` before the object flushes. A stage that the log
     /// does not know breaks the rule.
     fn check_order(&self) {
@@ -244,31 +247,25 @@ impl ClassifyError for ProbeError {
 impl Batch for Probe {
     type Error = ProbeError;
 
-    fn flush(&mut self, signal: Signal<'_>) -> impl Future<Output = Result<(), ProbeError>> + Send {
-        if self.prepared {
+    fn flush(
+        &mut self,
+        signal: CancelSignal<'_>,
+    ) -> impl Future<Output = Result<(), ProbeError>> + Send {
+        if self.pre_flushed {
             self.check_order();
-        } else if self.script.prepares {
-            let violation = format!("object {} flushed without its prepare", self.id);
+        } else if self.script.pre_flushes {
+            let violation = format!("object {} flushed without its pre-flush", self.id);
             self.log.violate(violation);
         }
         self.step(Step::Flush, signal)
     }
 
-    /// Checks that no merger asks a group object for its size.
-    fn size(&self) -> Option<usize> {
-        if self.group() {
-            self.log
-                .violate(format!("group object {} gave its size", self.id));
-        }
-        self.own_size()
-    }
-
     fn pre_flush(
         &mut self,
-        signal: Signal<'_>,
+        signal: CancelSignal<'_>,
     ) -> Option<impl Future<Output = Result<(), ProbeError>> + Send> {
-        self.prepared = self.script.prepares;
-        self.prepared.then(|| self.step(Step::PreFlush, signal))
+        self.pre_flushed = self.script.pre_flushes;
+        self.pre_flushed.then(|| self.step(Step::PreFlush, signal))
     }
 
     fn post_flush(self) -> impl Future<Output = Result<(), ProbeError>> + Send {
@@ -289,14 +286,32 @@ impl Batch for Probe {
     }
 }
 
+impl Measure for Probe {
+    /// Checks that no merger asks a group object for its size.
+    fn size(&self) -> usize {
+        if self.group() {
+            self.log
+                .violate(format!("group object {} gave its size", self.id));
+        }
+        self.weight()
+    }
+}
+
 impl Merge for Probe {
-    /// Checks that the merger merges no member at its limit, and no member
-    /// that takes the group past the limit. An object without its own size
-    /// counts one message for each record, because each call holds one.
+    /// Checks that the merger merges no member at a limit, and no member that
+    /// takes the group past a limit. For `max_messages`, each record counts as
+    /// one message. A call holds at most one record of each object, so an
+    /// object holds at most as many records as messages.
     fn merge(&mut self, other: &Self) {
-        if let Some(limit) = self.script.limit.map(NonZeroUsize::get) {
-            let group = self.own_size().unwrap_or(self.records.len());
-            let member = other.own_size().unwrap_or(other.records.len());
+        let (size, messages) = (self.script.max_size, self.script.max_messages);
+        let loads = [
+            (size, self.weight(), other.weight()),
+            (messages, self.records.len(), other.records.len()),
+        ];
+        for (limit, group, member) in loads {
+            let Some(limit) = limit.map(NonZeroUsize::get) else {
+                continue;
+            };
             if member >= limit {
                 let violation = format!("object {} merged {} at its limit", self.id, other.id);
                 self.log.violate(violation);
@@ -335,7 +350,7 @@ impl Factory for Make {
             records: Vec::new(),
             members: Vec::new(),
             fault: Fault::default(),
-            prepared: false,
+            pre_flushed: false,
         };
         probe.log(Call::Made);
         probe
@@ -345,8 +360,8 @@ impl Factory for Make {
 impl AsyncFactory for Open {
     type Batch = Probe;
 
-    /// Fails the open of a group after one step when the script says so.
-    async fn open(&self) -> Result<Probe, ProbeError> {
+    /// Fails the make of a group after one step when the script says so.
+    async fn make(&self) -> Result<Probe, ProbeError> {
         let group = HANDLER.try_with(|()| ()).is_err();
         if group && self.0.script.fails == Some(Step::Open) {
             sleep(Duration::from_millis(50)).await;
@@ -364,12 +379,18 @@ pub(crate) fn weight(record: usize) -> usize {
     record % 4
 }
 
-/// `definition` with the limit of `script`, when it has one.
-pub(crate) fn limited<K>(script: Script, definition: Definition<K>) -> Definition<K> {
-    match script.limit {
-        Some(limit) => definition.limit(limit),
-        None => definition,
+/// `definition` with the limits of `script`.
+pub(crate) fn limited<K: Kind<Batch = Probe>>(
+    script: Script,
+    mut definition: Definition<K>,
+) -> Definition<K> {
+    if let Some(size) = script.max_size {
+        definition = definition.max_size(size);
     }
+    if let Some(messages) = script.max_messages {
+        definition = definition.max_messages(messages);
+    }
+    definition
 }
 
 /// A scripted result: success most of the time, else a failure of any

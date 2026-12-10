@@ -7,7 +7,7 @@ mod send;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::Signal;
+use super::CancelSignal;
 use super::error::PhaseFailure;
 use super::method::flush_held;
 use crate::consumer::event_context::EventContext;
@@ -82,7 +82,7 @@ impl Unflushed {
         self,
         context: &C,
         outbox: &O,
-        signal: Signal<'_>,
+        signal: CancelSignal<'_>,
     ) -> Option<PhaseFailure<F>>
     where
         C: EventContext,

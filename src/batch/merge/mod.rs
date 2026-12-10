@@ -1,12 +1,12 @@
-//! Mergers: one flush for the objects of several keys.
+//! Mergers: one group flush for the objects of several keys.
 //!
-//! Each definition whose batch implements [`Merge`] and has a linger gets one
-//! merger and one merge task. In phase 1, the object of an attempt joins the
-//! merger instead of running its own steps.
+//! Each definition whose batch implements [`Merge`] and has a `max_wait` gets
+//! one merger and one merge task. In phase 1, the object of an attempt joins
+//! the merger instead of running its own steps.
 //!
 //! The merge task collects the objects of attempts on other keys. It merges
-//! them into one group object while the sum of their sizes stays within the
-//! limit of the definition. It then runs the phases of the group, as [`group`]
+//! them into one group object while the sum of their loads stays within the
+//! limits of the definition. It then runs the phases of the group, as [`group`]
 //! describes. Each member follows the protocol of [`member`], and gets its
 //! object back with the result of the group.
 //!
@@ -18,13 +18,13 @@ mod group;
 mod member;
 mod task;
 
-pub(crate) use member::{Approved, Exit, PreparedMember};
+pub(crate) use member::{Approved, Exit, PreFlushedMember};
 
 use group::Reply;
 use member::Report;
 
 use super::method::{Scope, end_object};
-use super::set::Kind;
+use super::set::Source;
 use super::table::{BatchRegistration, Table};
 use super::{Batch, MemberSize, Merge};
 use crate::consumer::startup::FlushBudget;
@@ -50,8 +50,8 @@ use tracing::error;
 /// object back to its member.
 pub(crate) struct Merger<B> {
     /// The longest wait of a member for other members.
-    linger: Duration,
-    /// The time that a group has beyond the linger.
+    max_wait: Duration,
+    /// The time that a group has beyond the `max_wait`.
     budget: FlushBudget,
     /// Whether the mock mode runs the group failure path on each group.
     mock: bool,
@@ -69,12 +69,12 @@ pub(crate) struct Merger<B> {
 /// The member records of a merger, and the queue of members that wait for the
 /// next group.
 ///
-/// A merger has one record for each member place. The mutex never crosses an
-/// await, and only Prosody's own tasks take it. No batch method runs under it,
-/// because a method of a language client's object can wait for the client's
-/// runtime. The mutex never nests with the mutex of an attempt gate.
+/// A merger has one record for each unit of group capacity. The mutex never
+/// crosses an await, and only Prosody's own tasks take it. No batch method runs
+/// under it, because a method of a language client's object can wait for the
+/// client's runtime. The mutex never nests with the mutex of an attempt gate.
 struct Members<B> {
-    /// The subscription, which counts the free member places.
+    /// The subscription, which counts the unused group capacity.
     subscription: Arc<BatchRegistration>,
     records: Box<[Member<B>]>,
     /// The indexes of the free records.
@@ -120,14 +120,14 @@ struct Member<B> {
 
 /// The merger's answer to one member.
 ///
-/// An answer moves from `Waiting` to `Prepared` or `Exit`. `Prepared` moves
+/// An answer moves from `Waiting` to `PreFlushed` or `Exit`. `PreFlushed` moves
 /// to `Approved` or `Exit`, and `Approved` moves to `Exit`. Only [`Reply`]
 /// makes these moves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Waiting,
-    /// The group prepared. The member now reports `ready` or leaves.
-    Prepared,
+    /// The group ran its pre-flush. The member now reports `ready` or leaves.
+    PreFlushed,
     /// Every member reported `ready`, and the group flushes.
     Approved,
     /// The merger gives the object back. The answer is final.
@@ -139,8 +139,8 @@ enum Answer {
 pub struct Mergers {
     close: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
-    /// The flush budget: the time that a group has beyond its linger, and the
-    /// longest wait of a close for the merge tasks.
+    /// The flush budget: the time that a group has beyond its `max_wait`, and
+    /// the longest wait of a close for the merge tasks.
     budget: FlushBudget,
 }
 
@@ -177,9 +177,9 @@ impl<B> Members<B> {
 
 impl<B: Batch> Members<B> {
     /// Frees the record at `index` when its member has left and no list holds
-    /// the record. Returns the place to the subscription. Aborts the object
-    /// that the record still held when no flush covered its work. A covered
-    /// object drops.
+    /// the record. Gives its unit of group capacity back to the subscription.
+    /// Aborts the object that the record still held when no flush covered its
+    /// work. A covered object drops.
     fn free(&mut self, index: usize) {
         let mut waiting = self.queue.iter().chain(&self.grouped);
         let held = waiting.any(|&(member, _)| member == index) || self.flushing.contains(&index);
@@ -191,7 +191,7 @@ impl<B: Batch> Members<B> {
         abort(member.object.take().filter(|_| !covered), Scope::Own);
         *member = Member::new(member.joined);
         self.free.push(index);
-        self.subscription.free_place();
+        self.subscription.release();
     }
 
     /// Ungroups the members, and ends the answer of each queued member with
@@ -244,33 +244,34 @@ impl Mergers {
     }
 
     /// Builds a merger for the objects of `kind`, with one record for each
-    /// member place of `subscription`. Gives the merger to `table`, and starts
-    /// its task. No merger exists without the task that serves it.
-    pub(super) fn open<K: Kind<Batch: Merge>>(
+    /// unit of the group capacity of `subscription`. Gives the merger to
+    /// `table`, and starts its task. No merger exists without the task that
+    /// serves it.
+    pub(super) fn open<K: Source<Batch: Merge>>(
         &mut self,
-        linger: Duration,
+        max_wait: Duration,
         mock: bool,
         subscription: &Arc<BatchRegistration>,
         table: impl FnOnce(Arc<Merger<K::Batch>>) -> Arc<Table<K, K::Batch>>,
     ) -> Arc<Table<K, K::Batch>> {
-        let places = subscription.places();
+        let capacity = subscription.capacity();
         let now = Instant::now();
         let merger = Arc::new(Merger {
-            linger,
+            max_wait,
             budget: self.budget,
             mock,
             close: self.close.clone(),
             members: Mutex::new(Members {
                 subscription: Arc::clone(subscription),
-                records: (0..places).map(|_| Member::new(now)).collect(),
-                free: (0..places).collect(),
-                queue: VecDeque::with_capacity(places),
-                grouped: Vec::with_capacity(places),
-                flushing: Vec::with_capacity(places),
+                records: (0..capacity).map(|_| Member::new(now)).collect(),
+                free: (0..capacity).collect(),
+                queue: VecDeque::with_capacity(capacity),
+                grouped: Vec::with_capacity(capacity),
+                flushing: Vec::with_capacity(capacity),
                 closed: false,
             }),
             wake_task: Notify::new(),
-            wake_members: (0..places).map(|_| Notify::new()).collect(),
+            wake_members: (0..capacity).map(|_| Notify::new()).collect(),
             failed_before: AtomicBool::new(false),
         });
         let table = table(Arc::clone(&merger));
@@ -292,9 +293,9 @@ impl Mergers {
             tasks.iter().for_each(JoinHandle::abort);
             error!(
                 flush_budget = ?self.budget.get(),
-                "The merge task of a shared batch did not stop within the flush budget, so Prosody \
-                 stopped it. Its members flush alone. Find the batch method that ignores its \
-                 cancel signal."
+                "The task that forms the groups of a batch did not stop within the flush budget, so \
+                 Prosody stopped it. Its members flush alone. Find the batch method that ignores \
+                 its cancel signal."
             );
         }
     }

@@ -4,7 +4,7 @@
 //! A run keeps its gate open from its first call to its end.
 
 use super::{AttemptGate, AttemptStatus};
-use crate::batch::tables::{Locked, Tables};
+use crate::batch::table::Used;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::RecordedAll;
 use crate::consumer::middleware::run::RunIds;
@@ -86,20 +86,19 @@ impl RunView<'_> {
         self.with_run(|run| run.recorded = calls);
     }
 
-    /// Counts one call of the run that returned, and locks the used slots of
-    /// the open attempt in `tables`. Returns the calls of the run so far, or
-    /// zero outside a run.
-    pub(in crate::batch) fn end_call<T: Tables>(self, tables: &T) -> (Locked<T>, usize) {
+    /// Counts one call of the run that returned. Returns the used slots of the
+    /// open attempt, and the calls of the run so far, or zero outside a run.
+    pub(in crate::batch) fn end_call(self) -> (Option<Used>, usize) {
         let mut state = self.0.state.lock();
         let calls = state.run.as_mut().map_or(0, |run| {
             run.calls += 1;
             run.calls
         });
-        let locked = match &state.status {
-            AttemptStatus::Open(open) => open.lock(tables),
-            AttemptStatus::NotStarted | AttemptStatus::Phases { .. } => Default::default(),
+        let used = match &state.status {
+            AttemptStatus::Open(open) => open.used(),
+            AttemptStatus::NotStarted | AttemptStatus::Phases { .. } => None,
         };
-        (locked, calls)
+        (used, calls)
     }
 
     /// Marks that an object with work has reached its limit.

@@ -4,7 +4,7 @@
 use super::SessionInner;
 use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
 use super::stage::{new_evidence, stage};
-use crate::batch::{EarlierCalls, Emptied};
+use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
@@ -108,19 +108,26 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
 /// or until the event of `session` ends. The steps hold the session gate, so
 /// every later operation of the session, and the end of the attempt, waits
 /// for them. A terminated event drops the steps at their next await, so only
-/// a statement that the store already received can finish after the event. A panic of the
-/// steps resumes here.
+/// a statement that the store already received can finish after the event. A
+/// panic of the steps resumes here.
+///
+/// A checkpoint inside a batch access closure fails at once. Its flush would
+/// wait for that closure. The check runs on the caller's task, before the
+/// steps wait for the session gate.
 ///
 /// # Errors
 ///
 /// The error of the steps, or `Terminated` when the event or the runtime
-/// ends first.
+/// ends first. [`FlushError::Reentered`] inside a batch access closure.
 pub(crate) async fn run_to_end<S, T, F>(session: &S, steps: F) -> Result<T, StateAccessError>
 where
     S: StateLifecycle,
     T: Send + 'static,
     F: Future<Output = Result<T, StateAccessError>> + Send + 'static,
 {
+    if holds_object() {
+        return Err(FlushError::Reentered.into());
+    }
     let session = session.clone();
     let steps = async move {
         select! {

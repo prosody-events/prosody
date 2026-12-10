@@ -2,8 +2,8 @@
 //! and hold work. A `commit()` asks that attempt to flush through tickets.
 
 use super::held::{HeldWork, Unflushed};
-use super::table::{BatchRegistration, Row};
-use super::tables::{Locked, Tables};
+use super::table::{BatchRegistration, Row, Used};
+use super::tables::Tables;
 use super::{BatchAccessError, FlushError};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
@@ -28,17 +28,16 @@ use tokio::time::Instant;
 /// when the attempt ends. It holds the attempt's sends and timer calls, and
 /// the [`Lifecycle`] that every state handle and batch use checks.
 ///
-/// Every access checks the gate under its mutex. A guard starts only under
-/// the gate mutex while the attempt is open. An access that waits for a slot
-/// lock checks the gate again after the wait. After `take_attempt`, no new
-/// guard can appear, and the leaf handler sees each live guard.
+/// Every access checks the gate under its mutex, then again under the slot
+/// mutex. After `take_attempt`, no access can make or change an object, and
+/// the leaf handler takes each object.
 ///
 /// A `commit()` takes a ticket. The leaf handler serves the tickets in order,
 /// while each call of a single attempt or a run runs. Each serve moves the
-/// held work out and flushes it with the used objects. A `commit()` returns
-/// `Ok` only after the serves up to its ticket succeed. The first failed
-/// serve fails the attempt. Each later `commit()` of the attempt then fails
-/// with the same error.
+/// held work and the current objects out, and flushes them. A `commit()`
+/// returns `Ok` only after the serves up to its ticket succeed. The first
+/// failed serve fails the attempt. Each later `commit()` of the attempt then
+/// fails with the same error.
 ///
 /// Two commits of one session never run together, because each holds the
 /// exclusive session-gate permit. The steps of a commit run on their own
@@ -57,20 +56,20 @@ pub struct AttemptGate {
     changed: Notify,
 }
 
-/// Whether the objects of the phases of one attempt may join a merger, and the
-/// count of messages that gave them work.
+/// Whether the objects of the phases of one attempt may join a group, and the
+/// count of messages of the attempt.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand never
 /// joins, and neither does an attempt that requests a result, or a commit. A
 /// failing key then does not fail each group, and an answer never waits for
 /// another key. Do not exclude a key with a backlog. Under load most keys
-/// have one, and their attempts gain most from a shared flush.
+/// have one, and their attempts gain most from a group flush.
 ///
 /// The default never joins. Only [`AttemptGate::take_attempt`] makes a
-/// `Sharing` that may join. A merger wait then occurs only in the phases at the
-/// end of an attempt, and never counts as handler time.
+/// `JoinFacts` that may join. A wait for a group then occurs only in the
+/// phases at the end of an attempt, and never counts as handler time.
 #[derive(Clone, Copy, Default)]
-pub struct Sharing {
+pub struct JoinFacts {
     /// The messages of the attempt: one for a single event, and the calls of
     /// a run.
     messages: Option<usize>,
@@ -207,7 +206,8 @@ impl AttemptGate {
     }
 
     /// Starts the next attempt. Each handle of an earlier attempt then fails.
-    /// The permit shows that the caller holds the session gate for the whole reset.
+    /// The permit shows that the caller holds the session gate for the whole
+    /// reset.
     pub(crate) fn reset(&self, _permit: &OpPermit<'_>) {
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {
@@ -240,10 +240,10 @@ impl AttemptGate {
 
     /// Takes the open attempt out of the gate, and records the start of its
     /// phases. Returns the row, the work that no serve moved out, and the
-    /// [`Sharing`] of the phases. A gate without an open attempt stays as it
+    /// [`JoinFacts`] of the phases. A gate without an open attempt stays as it
     /// is. Only the leaf handler calls it, after its [`LiveCall`] drops. A
     /// commit that still waits gets `Terminated`.
-    pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, Sharing)> {
+    pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, JoinFacts)> {
         let closed = {
             let mut state = self.state.lock();
             let unflushed = take(&mut state.held).take_unflushed();
@@ -253,7 +253,7 @@ impl AttemptGate {
                         start: Instant::now(),
                     };
                     let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
-                    Some((open, unflushed, Sharing { messages }))
+                    Some((open, unflushed, JoinFacts { messages }))
                 }
                 hold => {
                     state.status = hold;
@@ -266,9 +266,10 @@ impl AttemptGate {
     }
 
     /// Waits for a ticket that no serve answered. Then, under the gate
-    /// mutex, locks the used slots of the open row in `tables`, and moves the
-    /// held work out. Returns the last ticket, which the serve answers.
-    pub(super) async fn asked<T: Tables>(&self, tables: &T) -> (Locked<T>, Unflushed, Ticket) {
+    /// mutex, reads the used slots of the open row, and moves the held work
+    /// out. Returns the last ticket, which the serve answers. The serve takes
+    /// the objects after the gate mutex ends.
+    pub(super) async fn asked(&self) -> (Option<Used>, Unflushed, Ticket) {
         loop {
             let mut asked = pin!(self.asked.notified());
             asked.as_mut().enable();
@@ -281,7 +282,7 @@ impl AttemptGate {
                     && tickets.done < tickets.asked
                 {
                     let ticket = Ticket(tickets.asked);
-                    return (open.lock(tables), state.held.take_unflushed(), ticket);
+                    return (open.used(), state.held.take_unflushed(), ticket);
                 }
             }
             asked.await;
@@ -305,10 +306,10 @@ impl AttemptGate {
 }
 
 impl OpenAttempt {
-    /// Locks the used slots of the attempt's row in `tables`. An attempt
-    /// without a row locks nothing.
-    pub(super) fn lock<T: Tables>(&self, tables: &T) -> Locked<T> {
-        (self.row.as_ref()).map_or_else(Default::default, |row| tables.lock(row, self.used))
+    /// The row of the attempt and the definitions that it used. `None` for an
+    /// attempt without a row.
+    pub(super) fn used(&self) -> Option<Used> {
+        (self.row.as_ref()).map(|row| row.used(self.used))
     }
 }
 
@@ -323,28 +324,27 @@ impl<'a> AttemptView<'a> {
         self.gate
     }
 
-    /// Locks one slot of the open attempt's row with `lock`, under the gate
-    /// mutex, and marks the definition `bit` used.
+    /// Reads one slot of the open attempt's row with `slot`, under the gate
+    /// mutex, and marks the definition `bit` used. Also returns the calls of
+    /// the run that have returned, or zero outside a run. The access then
+    /// locks the slot, and calls [`check`](Self::check) under that lock.
     ///
     /// # Errors
     ///
     /// `Unregistered` when no attempt of `subscription` opened the gate.
-    /// `Terminated` for a use outside the open attempt. `Busy` when `lock`
-    /// fails because the slot is locked.
-    pub(super) fn lock<R, E, L>(
+    /// `Terminated` for a use outside the open attempt.
+    pub(super) fn claim<R>(
         &self,
         subscription: &Arc<BatchRegistration>,
         bit: u8,
-        lock: L,
-    ) -> Result<R, BatchAccessError>
-    where
-        L: FnOnce(&Row) -> Result<R, E>,
-    {
+        slot: impl FnOnce(&Row) -> R,
+    ) -> Result<(R, usize), BatchAccessError> {
         let mut state = self.gate.state.lock();
         if state.access(self.scope) == Access::Refused {
             return Err(BatchAccessError::Terminated);
         }
         let live = state.writes_in_call(self.scope);
+        let calls = state.run.as_ref().map_or(0, |run| run.calls);
         let open = match &mut state.status {
             AttemptStatus::NotStarted => return Err(BatchAccessError::Unregistered),
             AttemptStatus::Phases { .. } => return Err(BatchAccessError::Terminated),
@@ -356,9 +356,26 @@ impl<'a> AttemptView<'a> {
         if !live {
             return Err(BatchAccessError::Terminated);
         }
-        let held = lock(row).map_err(|_| BatchAccessError::Busy)?;
+        let slot = slot(row);
         open.used |= 1 << bit;
-        Ok(held)
+        Ok((slot, calls))
+    }
+
+    /// Checks again that the attempt of a [`claim`](Self::claim) is open. An
+    /// access calls it under the slot mutex, so the end of the attempt takes
+    /// each object that an access made.
+    ///
+    /// # Errors
+    ///
+    /// `Terminated` for a use outside the open attempt.
+    pub(super) fn check(&self) -> Result<(), BatchAccessError> {
+        let state = self.gate.state.lock();
+        let open = matches!(state.status, AttemptStatus::Open(_));
+        if open && state.writes_in_call(self.scope) {
+            Ok(())
+        } else {
+            Err(BatchAccessError::Terminated)
+        }
     }
 
     /// Changes the held work of the open attempt with `change`, under the
@@ -395,7 +412,7 @@ impl<'a> AttemptView<'a> {
     /// `Terminated` for a commit outside the running call. It also fails this
     /// way when the call returns before the commit sees the serve of its
     /// ticket. [`StateAccessError::Flush`] when that serve or an earlier one
-    /// failed or found a live guard.
+    /// failed.
     pub(crate) async fn flush<'p>(
         &self,
         _permit: &'p OpPermit<'_>,
@@ -440,15 +457,15 @@ impl<'a> AttemptView<'a> {
     }
 }
 
-impl Sharing {
-    /// This `Sharing`, which joins only when `join` also lets it.
+impl JoinFacts {
+    /// These facts, which join only when `join` also lets them.
     pub(super) fn only_if(self, join: bool) -> Self {
         Self {
             messages: self.messages.filter(|_| join),
         }
     }
 
-    /// The count of messages of a `Sharing` that may join a merger, or `None`.
+    /// The count of messages of facts that may join a group, or `None`.
     pub(super) fn messages(self) -> Option<usize> {
         self.messages
     }

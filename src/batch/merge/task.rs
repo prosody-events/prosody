@@ -6,7 +6,7 @@
 use super::group::{Reply, flush_group};
 use super::{Merger, abort};
 use crate::batch::method::Scope;
-use crate::batch::set::Kind;
+use crate::batch::set::Source;
 use crate::batch::signal::Canceller;
 use crate::batch::table::Table;
 use crate::batch::{Batch, Limit, Merge};
@@ -87,7 +87,7 @@ impl<B: Merge> Merger<B> {
     /// ungroups the members when a grouped member left. Picks the next merge or
     /// make by the size `limit`. Starts the flush of `next_group` when it is
     /// due. A due member that no group holds gets its object back.
-    fn next(&self, next_group: &mut NextGroup<B>, limit: Limit) -> Next<'_, B> {
+    fn next(&self, next_group: &mut NextGroup<B>, limit: Limit<B>) -> Next<'_, B> {
         let closing = self.close.is_cancelled();
         let mut guard = self.members.lock();
         let members = &mut *guard;
@@ -118,7 +118,7 @@ impl<B: Merge> Merger<B> {
             let Some(&(first, _)) = members.grouped.first().or(members.queue.front()) else {
                 return Next::Wait(None);
             };
-            let lingered = members.records[first].joined + self.linger;
+            let waited = members.records[first].joined + self.max_wait;
             let deadline = members.records[first].joined + self.longest_wait();
 
             let sum = members.grouped.iter().map(|(_, size)| size.get()).sum();
@@ -144,9 +144,9 @@ impl<B: Merge> Merger<B> {
                 _ => true,
             };
 
-            let due = full || members.subscription.free_places() == 0 || Instant::now() >= lingered;
+            let due = full || members.subscription.unused() == 0 || Instant::now() >= waited;
             if !due {
-                return Next::Wait(Some(lingered));
+                return Next::Wait(Some(waited));
             }
             if let NextGroup::Formed { group } = replace(next_group, NextGroup::Empty) {
                 let grouped = members.grouped.drain(..).map(|(index, _)| index);
@@ -190,7 +190,7 @@ impl<B: Merge> Merger<B> {
             step,
             keys = i64::try_from(keys).unwrap_or(i64::MAX),
             error = error.map(display),
-            "A shared flush of a batch failed, so each member flushes its own object alone. No \
+            "A group flush of a batch failed, so each member flushes its own object alone. No \
              event fails because of it. If it repeats, find why that step of the group failed."
         );
     }
@@ -241,8 +241,9 @@ impl<B: Batch> Drop for Closing<'_, B> {
         if !merger.close.is_cancelled() {
             error!(
                 batch = type_name::<B>(),
-                "The merge task of a shared batch stopped before its subscription closed it, so \
-                 each member flushes alone from now on. Find the batch method that panicked."
+                "The task that forms the groups of a batch stopped before its subscription closed \
+                 it, so each member flushes alone from now on. Find the batch method that \
+                 panicked."
             );
         }
     }
@@ -261,7 +262,7 @@ impl<B: Batch> Drop for Closing<'_, B> {
 /// wait.
 pub(crate) async fn serve<K>(merger: Arc<Merger<K::Batch>>, table: Arc<Table<K, K::Batch>>)
 where
-    K: Kind<Batch: Merge>,
+    K: Source<Batch: Merge>,
 {
     let merger = &*merger;
     let _closing = Closing(merger);
@@ -287,7 +288,7 @@ async fn next_group<'a, K>(
     table: &Table<K, K::Batch>,
 ) -> Option<(ActiveGroup<'a, K::Batch>, K::Batch, Instant)>
 where
-    K: Kind<Batch: Merge>,
+    K: Source<Batch: Merge>,
 {
     let mut next_group = NextGroup::Empty;
     loop {

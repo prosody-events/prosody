@@ -19,13 +19,13 @@ use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use tracing::Level;
 
-/// One scripted attempt. It names which objects prepare and the fault of each
-/// object. It also names the definitions that the handler uses, the handler
-/// result, and the stage result of keyed state. When a used fault is late, the
-/// handler cancels the attempt before it returns.
+/// One scripted attempt. It names which objects have a pre-flush and the fault
+/// of each object. It also names the definitions that the handler uses, the
+/// handler result, and the stage result of keyed state. When a used fault is
+/// late, the handler cancels the attempt before it returns.
 #[derive(Clone, Copy, Debug)]
 struct Attempt {
-    prepares: [bool; OBJECTS],
+    pre_flushes: [bool; OBJECTS],
     faults: [Fault; OBJECTS],
     used: [bool; OBJECTS],
     handler: Option<ErrorCategory>,
@@ -40,7 +40,6 @@ enum Outcome {
     Batch(ErrorCategory),
     StageRejected,
     StageAbandoned,
-    GuardAlive,
 }
 
 /// A sequence of attempts on one subscription with one row. Each attempt
@@ -51,7 +50,10 @@ struct Attempts(Vec<(Attempt, Option<u8>)>);
 impl Attempt {
     /// The scripts of the definitions.
     fn scripts(&self) -> [Script; OBJECTS] {
-        self.prepares.map(|prepares| Script { prepares, ..PLAIN })
+        self.pre_flushes.map(|pre_flushes| Script {
+            pre_flushes,
+            ..PLAIN
+        })
     }
 
     /// Whether the steps of a used object return only after the cancel
@@ -88,24 +90,24 @@ impl Attempt {
         let mut failures = Vec::new();
         let mut flushed = [false; OBJECTS];
         for id in used() {
-            let (prepares, fault) = (self.prepares[id], self.faults[id]);
-            let (call, result) = if prepares {
-                (Call::PreFlush, fault.prepare)
+            let (pre_flushes, fault) = (self.pre_flushes[id], self.faults[id]);
+            let (call, result) = if pre_flushes {
+                (Call::PreFlush, fault.pre_flush)
             } else {
                 (Call::Flush, fault.flush)
             };
             calls[id].push(call);
             failures.extend(self.failure::<S>(result));
-            flushed[id] = !prepares && result.is_none();
+            flushed[id] = !pre_flushes && result.is_none();
         }
-        let prepared = used().any(|id| self.prepares[id]);
+        let pre_flushed = used().any(|id| self.pre_flushes[id]);
         let stage = match self.status {
             StageStatus::Ready => None,
-            StageStatus::Rejected => prepared.then_some(Outcome::StageRejected),
+            StageStatus::Rejected => pre_flushed.then_some(Outcome::StageRejected),
             StageStatus::Abandoned => Some(Outcome::StageAbandoned),
         };
         if stage.is_none() && failures.is_empty() {
-            for id in used().filter(|&id| self.prepares[id]) {
+            for id in used().filter(|&id| self.pre_flushes[id]) {
                 calls[id].push(Call::Flush);
                 failures.extend(self.failure::<S>(self.faults[id].flush));
                 flushed[id] = self.faults[id].flush.is_none();
@@ -140,7 +142,7 @@ impl Attempt {
 impl Arbitrary for Attempt {
     fn arbitrary(g: &mut Gen) -> Self {
         Self {
-            prepares: [(); OBJECTS].map(|()| bool::arbitrary(g)),
+            pre_flushes: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             faults: [(); OBJECTS].map(|()| Fault::arbitrary(g)),
             used: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             handler: outcome(g),
@@ -173,7 +175,7 @@ impl Arbitrary for Attempts {
 }
 
 /// The attempt's outcome matches the model, and each object gets the calls
-/// that the model gives it. A prepared object flushes only after every step
+/// that the model gives it. A pre-flushed object flushes only after every step
 /// of phase 1 returns. The most severe failure decides the category, and the
 /// error of the attempt classifies as the category of the model. An error
 /// after the cancel signal has fired classifies `Transient`. No `abort` or
@@ -195,9 +197,10 @@ fn prop_erased_batch_attempt_equivalence() {
 }
 
 /// In every attempt, including one whose future drops, Prosody makes each
-/// object once and drops it once. The first step of an object is its prepare
-/// exactly when its definition prepares. No object both aborts and reaches
-/// `post_flush`, and an object reaches `post_flush` only after its flush.
+/// object once and drops it once. The first step of an object is its pre-flush
+/// exactly when its definition has a pre-flush. No object both aborts and
+/// reaches `post_flush`, and an object reaches `post_flush` only after its
+/// flush.
 ///
 /// In an attempt that ends, an object whose flush returned `Ok` never aborts,
 /// and every other object that has `abort` aborts once. No `abort` or
@@ -244,16 +247,16 @@ fn equivalence<S: Subject>(script: Attempt) -> TestResult {
             );
         }
         let entries = log.entries();
-        let last_prepare = entries
+        let last_pre_flush = entries
             .iter()
             .rposition(|entry| entry.call == Call::PreFlush);
         let first_second = entries
             .iter()
-            .position(|entry| entry.call == Call::Flush && script.prepares[entry.def]);
-        if let (Some(prepare), Some(flush)) = (last_prepare, first_second) {
+            .position(|entry| entry.call == Call::Flush && script.pre_flushes[entry.def]);
+        if let (Some(pre_flush), Some(flush)) = (last_pre_flush, first_second) {
             ensure!(
-                prepare < flush,
-                "a prepared object flushed before phase 1 ended"
+                pre_flush < flush,
+                "a pre-flushed object flushed before phase 1 ended"
             );
         }
         Ok(())
@@ -268,9 +271,9 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
         let first = attempts.0.first().ok_or_eyre("no attempt")?.0;
         let (handles, tables) = S::subscribe(first.scripts(), &log)?;
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
-            // The definitions prepare as the first attempt says.
+            // The definitions have a pre-flush as the first attempt says.
             let script = Attempt {
-                prepares: first.prepares,
+                pre_flushes: first.pre_flushes,
                 ..script
             };
             log.clear();
@@ -293,8 +296,8 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
                     .iter()
                     .find(|call| matches!(call, Call::PreFlush | Call::Flush));
                 ensure!(
-                    step.is_none_or(|step| (*step == Call::PreFlush) == script.prepares[id]),
-                    "attempt {index}, object {id} broke the prepare of its definition: {calls:?}"
+                    step.is_none_or(|step| (*step == Call::PreFlush) == script.pre_flushes[id]),
+                    "attempt {index}, object {id} broke the pre-flush of its definition: {calls:?}"
                 );
                 let flushed_ok = calls.contains(&Call::Flush) && fault.flush.is_none();
                 ensure!(
@@ -358,7 +361,6 @@ async fn attempt<S: Subject>(
             | PhaseFailure::HeldWork { category, .. } => Outcome::Batch(category),
             PhaseFailure::StageRejected => Outcome::StageRejected,
             PhaseFailure::StageAbandoned => Outcome::StageAbandoned,
-            PhaseFailure::GuardAlive { .. } => Outcome::GuardAlive,
         },
     };
     (outcome, classified)
@@ -380,6 +382,5 @@ fn category(outcome: Outcome) -> Option<ErrorCategory> {
         Outcome::Handler(category) | Outcome::Batch(category) => Some(category),
         Outcome::StageRejected => Some(ErrorCategory::Permanent),
         Outcome::StageAbandoned => Some(ErrorCategory::Terminal),
-        Outcome::GuardAlive => Some(ErrorCategory::Transient),
     }
 }

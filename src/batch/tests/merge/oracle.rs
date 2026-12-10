@@ -87,7 +87,7 @@ pub(super) fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log)
             let shared = entries.iter().filter(mine).find(|entry| group(entry));
             ensure!(shared.is_none(), "ineligible attempt {id} reached a group");
         }
-        let after = |entry: &&Entry| !case.defs[entry.def].prepares && entry.at > end.at;
+        let after = |entry: &&Entry| !case.defs[entry.def].pre_flushes && entry.at > end.at;
         let late = entries.iter().filter(ok_flush).filter(mine).find(after);
         ensure!(
             end.ok.is_some() || late.is_none(),
@@ -96,11 +96,11 @@ pub(super) fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log)
         let attempt = end.attempt;
         let poisoned = (0..2).any(|def| attempt.uses[def] && attempt.poison[def]);
         if attempt.status != StageStatus::Ready || poisoned {
-            let prepared = |entry: &&Entry| case.defs[entry.def].prepares;
-            let flushed = entries.iter().filter(ok_flush).filter(mine).find(prepared);
+            let pre = |entry: &&Entry| case.defs[entry.def].pre_flushes;
+            let flushed = entries.iter().filter(ok_flush).filter(mine).find(pre);
             ensure!(
                 flushed.is_none(),
-                "attempt {id} failed phase 1, and its prepared work flushed: {flushed:?}"
+                "attempt {id} failed phase 1, and its pre-flushed work flushed: {flushed:?}"
             );
         }
         if end.ok == Some(true) {

@@ -1,8 +1,9 @@
 //! The size rule: when a group closes and flushes.
 
-use super::{FAILED, LINGER, joined, shared};
+use super::{FAILED, MAX_WAIT, joined, shared};
 use crate::batch::tests::paused;
-use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, ProbeError, Script};
+use crate::batch::tests::probe::Probe;
+use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, Script};
 use crate::batch::{batch, register};
 use crate::consumer::event_context::EventContext;
 use color_eyre::eyre::{Result, ensure};
@@ -22,23 +23,23 @@ struct Case {
 
 /// A forming group closes immediately when the size rule refuses its next
 /// member, or when its sum reaches the limit. Each member of a closed group
-/// then ends before the linger. So does a member that a closed group of one
-/// gives back. Each member of the last group ends at the linger, unless its sum
-/// reaches the limit.
+/// then ends before the `max_wait`. So does a member that a closed group of one
+/// gives back. Each member of the last group ends at the `max_wait`, unless its
+/// sum reaches the limit.
 #[test]
-fn prop_full_group_closes_before_the_linger() {
+fn prop_full_group_closes_before_the_max_wait() {
     QuickCheck::new().quickcheck((|case| paused(closes(case))) as fn(Case) -> TestResult);
 }
 
-/// Checks [`prop_full_group_closes_before_the_linger`] for one case.
+/// Checks [`prop_full_group_closes_before_the_max_wait`] for one case.
 async fn closes(case: Case) -> Result<()> {
     let script = Script {
-        limit: Some(case.limit),
-        sized: true,
+        max_size: Some(case.limit),
         ..PLAIN
     };
-    let definition = batch(Make::new(0, script, &Log::default())).limit(case.limit);
-    let (handle, tables, mergers) = register(definition.linger(LINGER), shared(case.sizes.len()))?;
+    let definition = batch(Make::new(0, script, &Log::default())).max_size(case.limit);
+    let (handle, tables, mergers) =
+        register(definition.max_wait(MAX_WAIT), shared(case.sizes.len()))?;
     let (handle, tables) = (&handle, &tables);
 
     // The size of an object is the sum of the weights of its records, so
@@ -48,11 +49,10 @@ async fn closes(case: Case) -> Result<()> {
         let record = 4 * index + size;
         async move {
             let attempt = joined(tables, |holding| async move {
-                let mut object = holding.batch(handle).map_err(|_| FAILED)?;
-                object.hold(record, Fault::default());
-                Ok::<_, ProbeError>(())
+                let hold = |probe: &mut Probe| probe.hold(record, Fault::default());
+                holding.batch(handle, hold).map_err(|_| FAILED)
             });
-            (attempt.await.is_ok(), start.elapsed() < LINGER)
+            (attempt.await.is_ok(), start.elapsed() < MAX_WAIT)
         }
     });
     let ended = join_all(members).await;
@@ -63,13 +63,13 @@ async fn closes(case: Case) -> Result<()> {
     let expected = model(&case);
     ensure!(
         early == expected,
-        "the members ended before the linger: {early:?}, model {expected:?}"
+        "the members ended before the max_wait: {early:?}, model {expected:?}"
     );
     Ok(())
 }
 
-/// Whether each member of `case` ends before the linger. The members join in
-/// order. A forming group takes the next member while its sum is below the
+/// Whether each member of `case` ends before the `max_wait`. The members join
+/// in order. A forming group takes the next member while its sum is below the
 /// limit and stays within it with that member.
 fn model(case: &Case) -> Vec<bool> {
     let limit = case.limit.get();

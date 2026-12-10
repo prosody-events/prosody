@@ -21,8 +21,9 @@
 //! One live path answers a record whose keyed-state writes did not last. A
 //! permanently rejected stage still commits and still fires this hook, so the
 //! answer carries the handler's own result. It never reports the durability of
-//! the writes behind it. When an object of the attempt prepares, a rejected
-//! stage fails the attempt `Permanent`, so the answer carries that failure.
+//! the writes behind it. When an object of the attempt has a pre-flush, a
+//! rejected stage fails the attempt `Permanent`, so the answer carries that
+//! failure.
 use super::handler::{HandlerMethod, OnCall, OnExcise, OnMessage};
 use super::run::{CallHandler, RunMessages};
 use super::{FallibleHandler, Settlement, SettlementHandler};
@@ -143,7 +144,8 @@ impl<H, C: Codec, R: ResponseRoute> RespondHandler<H, C, R> {
             request,
             trace: message.span().context(),
         });
-        // Match the result because `map` and `map_err` would move the carrier twice.
+        // Match the result because `map` and `map_err` would move the carrier
+        // twice.
         match M::call(&self.handler, context, message, demand_type).await {
             Ok(inner) => Ok(Responded { inner, meta }),
             Err(inner) => Err(Responded { inner, meta }),

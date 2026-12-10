@@ -32,6 +32,7 @@ use script::{Commit, Ledger, Op, Script, Step};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fmt::Display;
+use std::mem::replace;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -67,23 +68,26 @@ struct Harness<'a> {
 /// can fail.
 ///
 /// The checks:
-/// - When a commit returns `Ok`, the broker has confirmed each earlier
-///   record. The store then holds the timers of each call since the commit
-///   started. If the attempt used the probe object, the object flushes
-///   again.
+/// - When a commit returns `Ok`, the broker has confirmed each earlier record.
+///   The store then holds the timers of each call since the commit started. If
+///   the attempt used the probe object since the commit before, a probe object
+///   flushed.
 /// - A read gives the held timers.
 /// - Each flush enqueues in call order, and no id is confirmed twice.
 /// - After a failed commit, each later commit and the attempt fail with its
-///   error, and the probe object aborts.
+///   error, and the current probe object aborts.
 /// - A successful attempt confirms each expected record. Its store holds the
-///   held timers. The probe object flushes at its end.
+///   held timers. The current probe object flushes at its end.
 /// - An attempt that fails at its end names the send or the timer flush. It
-///   aborts the probe object after its prepare, without a flush.
+///   aborts the current probe object after its pre-flush, without a flush.
+/// - Each probe object flushes at most once, and an object whose flush returned
+///   `Ok` never aborts. In a successful attempt, each probe object flushes
+///   exactly once.
 /// - After the call and in the next attempt, a send, a commit, and an access
 ///   through the attempt's context fail `Terminated`. In the next attempt, an
 ///   access through the middleware context of the earlier attempt fails too.
-/// - Without a fault or a guard, each commit and the first attempt succeed,
-///   and the producer accepts exactly the expected records.
+/// - Without a fault, each commit and the first attempt succeed, and the
+///   producer accepts exactly the expected records.
 /// - No attempt hangs.
 #[test]
 fn prop_commits_follow_the_model() {
@@ -240,21 +244,21 @@ async fn run_script(script: Script) -> Result<()> {
                 harness.late(&late).await?;
             }
             if let Some(former) = former {
-                let access = former.batch(harness.probe).map(drop);
+                let access = former.batch(harness.probe, |_| ());
                 ensure!(
                     access == Err(BatchAccessError::Terminated),
                     "a middleware handle of the earlier attempt gave {access:?}"
                 );
             }
             *kept = Some(context.clone());
-            harness.steps(&context, &script.steps, attempt == 0).await?;
-            drop(context.batch(harness.probe)?);
+            harness.steps(&context, &script.steps).await?;
+            context.batch(harness.probe, |_| ())?;
             // After a failed commit, the commit that starts as the handler
             // returns fails immediately.
             if let Some(served) = script.tail {
                 if let Poll::Ready(answer) = poll!(pending.as_mut()) {
                     *waiting = false;
-                    harness.ledger.borrow_mut().observe(answer, false, clean)?;
+                    harness.ledger.borrow_mut().observe(answer, clean)?;
                 } else if served {
                     yield_now().await;
                 }
@@ -298,16 +302,16 @@ impl Harness<'_> {
             matches!(answer, Err(StateAccessError::Terminated)),
             "a late commit gave {answer:?}"
         );
-        ensure!(late.batch(self.probe).map(drop) == Err(BatchAccessError::Terminated));
+        ensure!(late.batch(self.probe, |_| ()) == Err(BatchAccessError::Terminated));
         Ok(())
     }
 
-    /// Runs `steps` through `context`. `first` marks the first attempt.
-    async fn steps(&self, context: &Held, steps: &[Step], first: bool) -> Result<()> {
+    /// Runs `steps` through `context`.
+    async fn steps(&self, context: &Held, steps: &[Step]) -> Result<()> {
         for step in steps {
             match step {
                 Step::Op(op) => self.act(context, *op).await?,
-                Step::Commit(step) => self.commits(context, step, first).await?,
+                Step::Commit(step) => self.commits(context, step).await?,
             }
         }
         Ok(())
@@ -331,7 +335,7 @@ impl Harness<'_> {
                 ensure!(read == held, "read {read:?}, held {held:?}");
             }
             Op::Use => {
-                drop(context.batch(self.probe)?);
+                context.batch(self.probe, |_| ())?;
                 self.ledger.borrow_mut().used = true;
             }
         }
@@ -340,19 +344,8 @@ impl Harness<'_> {
 
     /// Runs a commit `step` through `context`. The `during` operations and the
     /// `twin` commit wait one yield, so they run while the flush of the first
-    /// commit runs. A `dropped` first commit has no result to check. A guard
-    /// is taken only in the `first` attempt.
-    async fn commits(&self, context: &Held, step: &Commit, first: bool) -> Result<()> {
-        let guarded = step.guarded && first;
-        let guard = guarded.then(|| context.batch(self.probe)).transpose()?;
-        if guard.is_some() {
-            self.ledger.borrow_mut().used = true;
-            let second = context.batch(self.probe).map(drop);
-            ensure!(
-                second == Err(BatchAccessError::Busy),
-                "a second access gave {second:?}"
-            );
-        }
+    /// commit runs. A `dropped` first commit has no result to check.
+    async fn commits(&self, context: &Held, step: &Commit) -> Result<()> {
         let first = within(self.commit(context), step.dropped);
         let ops = async {
             yield_now().await;
@@ -366,27 +359,22 @@ impl Harness<'_> {
             OptionFuture::from(step.twin.then(|| self.commit(context))).await
         };
         let (first, ops, second) = join3(first, ops, second).await;
-        drop(guard);
         ops?;
         for committed in [first, second].into_iter().flatten() {
-            self.ledger
-                .borrow_mut()
-                .observe(committed?, guarded, self.clean)?;
+            self.ledger.borrow_mut().observe(committed?, self.clean)?;
         }
         Ok(())
     }
 
     /// Runs a commit. When it returns `Ok`, three facts hold. The broker has
     /// confirmed each tag expected before it. The store holds the timers of
-    /// each call since the start. A used probe object flushes again.
+    /// each call since the start. When a use of the probe object came after
+    /// the start of the commit before, a probe object flushed.
     async fn commit(&self, context: &Held) -> Result<Result<(), StateAccessError>> {
         let (before, from, used) = {
-            let ledger = self.ledger.borrow();
-            (
-                ledger.expected.clone(),
-                ledger.states.len() - 1,
-                ledger.used,
-            )
+            let mut ledger = self.ledger.borrow_mut();
+            let used = replace(&mut ledger.used, false);
+            (ledger.expected.clone(), ledger.states.len() - 1, used)
         };
         let flushed = self.log.count(Call::Flush);
         let committed = commit(context).await;
@@ -422,7 +410,11 @@ impl Harness<'_> {
             );
         }
         ensure!(!self.model.twice(), "the broker confirmed an id twice");
-        let calls = self.log.calls(1);
+        // The latest object is the current one at the end. The commits
+        // retired each earlier one.
+        let calls = self.log.latest(1);
+        let once = self.log.flushes_once(1, result.is_ok());
+        ensure!(once.is_ok(), "{once:?}");
         match result {
             Ok(_) => {
                 if let Some(error) = ledger.failed {

@@ -23,8 +23,8 @@ const CALLS: usize = 3;
 #[derive(Clone, Debug)]
 pub(super) struct Case {
     pub(super) defs: [Script; 2],
-    pub(super) lingers: [Duration; 2],
-    pub(super) places: usize,
+    pub(super) max_waits: [Duration; 2],
+    pub(super) capacity: usize,
     pub(super) keys: Vec<Key>,
     /// When the subscription closes its mergers. `None` closes them after the
     /// last attempt.
@@ -89,7 +89,7 @@ impl Attempt {
         }
         match self.status {
             StageStatus::Ready => true,
-            StageStatus::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].prepares),
+            StageStatus::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].pre_flushes),
             StageStatus::Abandoned => false,
         }
     }
@@ -155,11 +155,12 @@ impl Arbitrary for Case {
     /// A fifth of the cases are clean. Three tenths are clean except for one
     /// event of these three:
     ///
-    /// - The first attempt poisons one definition, and the other definition
-    ///   prepares. That attempt fails its prepare step while its prepared
-    ///   object waits in a merger with the work of other keys.
-    /// - The group of one definition prepares and then fails its flush. Then
-    ///   each member prepares and flushes alone in phase 2.
+    /// - The first attempt poisons one definition, and the other definition has
+    ///   a pre-flush. That attempt fails its pre-flush step while its
+    ///   pre-flushed object waits in a merger with the work of other keys.
+    /// - The group of one definition runs its pre-flush and then fails its
+    ///   flush. Then each member runs its pre-flush and flushes alone in phase
+    ///   2.
     /// - The first attempt drops while its object is in a group.
     fn arbitrary(g: &mut Gen) -> Self {
         let kind = u8::arbitrary(g) % 10;
@@ -168,24 +169,24 @@ impl Arbitrary for Case {
             .map(|_| Key::arbitrary(g, clean))
             .collect();
         let mut defs = [script(g, clean), script(g, clean)];
-        let lingers = [linger(g, clean), linger(g, clean)];
+        let max_waits = [max_wait(g, clean), max_wait(g, clean)];
         let def = usize::from(bool::arbitrary(g));
         if kind == 2 {
             keys[0].attempts[0].poison[def] = true;
-            defs[1 - def].prepares = true;
+            defs[1 - def].pre_flushes = true;
         }
         if kind == 3 {
-            defs[def].prepares = true;
+            defs[def].pre_flushes = true;
             defs[def].fails = Some(Step::Flush);
         }
         if kind == 4 {
-            keys[0].attempts[0].drop = Some(lingers[0].min(lingers[1]) / 2);
+            keys[0].attempts[0].drop = Some(max_waits[0].min(max_waits[1]) / 2);
         }
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 5 == 0;
         Self {
             defs,
-            lingers,
-            places: if clean {
+            max_waits,
+            capacity: if clean {
                 PLACES
             } else {
                 *g.choose(&[0, 1, 2, 3, 3, PLACES, PLACES, PLACES])
@@ -244,22 +245,24 @@ impl Key {
     }
 }
 
-/// The script of one definition. A clean script has no limit, or a limit
-/// that any two members fit. A member holds at most [`CALLS`] records, and a
-/// record weighs at most 3.
+/// The script of one definition. Each limit of a clean script fits any two
+/// members. A member holds at most [`CALLS`] records, and a record weighs at
+/// most 3.
 fn script(g: &mut Gen, clean: bool) -> Script {
     let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 4 == 0;
-    let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 7));
-    let sized = bool::arbitrary(g);
-    let fits = 2 * CALLS * if sized { 3 } else { 1 };
-    Script {
-        prepares: bool::arbitrary(g),
-        limit: if clean {
+    let mut limit = |fits: usize| {
+        let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 7));
+        if clean {
             limit.and(NonZeroUsize::new(fits))
         } else {
             limit
-        },
-        sized,
+        }
+    };
+    let (max_size, max_messages) = (limit(2 * CALLS * 3), limit(2 * CALLS));
+    Script {
+        pre_flushes: bool::arbitrary(g),
+        max_size,
+        max_messages,
         fails: rare(g).then(|| {
             *g.choose(&[Step::Open, Step::PreFlush, Step::Flush])
                 .unwrap_or(&Step::Flush)
@@ -268,8 +271,8 @@ fn script(g: &mut Gen, clean: bool) -> Script {
     }
 }
 
-/// The linger of one definition.
-fn linger(g: &mut Gen, clean: bool) -> Duration {
+/// The `max_wait` of one definition.
+fn max_wait(g: &mut Gen, clean: bool) -> Duration {
     if clean {
         Duration::from_millis(50) + millis(g, 200)
     } else {
@@ -284,12 +287,12 @@ fn millis(g: &mut Gen, max: u64) -> Duration {
 
 /// The share rule holds only for a case that the generator built to share.
 /// A case built apart can have no failure and still share no flush. Here the
-/// first definition has no linger, and the two keys join at different times.
+/// first definition has no `max_wait`, and the two keys join at different
+/// times.
 #[test]
 fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
-    let def = |prepares| Script {
-        prepares,
-        sized: true,
+    let def = |pre_flushes| Script {
+        pre_flushes,
         ..PLAIN
     };
     let key = |uses, work| Key {
@@ -308,8 +311,8 @@ fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
     };
     let case = Case {
         defs: [def(true), def(false)],
-        lingers: [Duration::ZERO, Duration::from_millis(250)],
-        places: PLACES,
+        max_waits: [Duration::ZERO, Duration::from_millis(250)],
+        capacity: PLACES,
         keys: vec![key([true, false], 350), key([true, true], 150)],
         close: None,
         revoke: None,

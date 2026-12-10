@@ -1,18 +1,20 @@
 //! The lifecycle of batch objects across the calls of a run.
 //!
-//! The calls of a run share one slot for each object. The end of the run
-//! flushes each used object once. A split aborts each one once. A dropped run
-//! drops each one.
+//! The calls of a run share one slot for each definition. A `commit()` in a
+//! call flushes the current object of each definition, and retires it. The
+//! next access makes a fresh object. The end of the run flushes each current
+//! object, and each object gets its `post_flush` once. A split aborts each
+//! current object and drops each retired one. A dropped run drops each
+//! object.
 //!
-//! A call that leaves an object with work at its limit cuts the run before its
-//! next call. An object without its own size counts the calls of the run.
+//! A call that leaves a current object at its limit cuts the run before its
+//! next call. A `max_messages` counts the calls since the make of the object.
 //!
-//! A `commit()` in a call flushes each object that the run used so far. A
-//! handle of one call fails `Terminated` once the call returns.
+//! A handle of one call fails `Terminated` once the call returns.
 //!
 //! Each check runs for a Rust batch and for the batch of a language client.
-//! A dropped run aborts a client object only when an access came after the
-//! last `commit()` that flushed it.
+//! A dropped run aborts the current client object, because the access that
+//! made it came after the last `commit()`.
 
 use super::erased::Erased;
 use super::probe::{Script as Def, weight};
@@ -32,7 +34,6 @@ use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::array::from_fn;
-use std::iter::repeat_n;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -47,13 +48,13 @@ enum Close {
     Drop,
 }
 
-/// A script of one run. Each call names the objects that it uses and whether it
-/// commits. Each definition has a limit and a flag for its own size. The
-/// script names how the run closes.
+/// A script of one run. Each call names the definitions that it uses and
+/// whether it commits. Each definition has a `max_size` and a
+/// `max_messages`. The script names how the run closes.
 #[derive(Clone, Debug)]
 struct Script {
     calls: Vec<([bool; OBJECTS], bool)>,
-    limits: [(Option<NonZeroUsize>, bool); OBJECTS],
+    limits: [(Option<NonZeroUsize>, Option<NonZeroUsize>); OBJECTS],
     close: Close,
 }
 
@@ -62,8 +63,8 @@ impl Arbitrary for Script {
         let len = usize::arbitrary(g) % 6 + 1;
         Self {
             limits: from_fn(|_| {
-                let limit = NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
-                (limit, bool::arbitrary(g))
+                let mut limit = || NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6));
+                (limit(), limit())
             }),
             calls: (0..len)
                 .map(|_| (from_fn(|_| bool::arbitrary(g)), bool::arbitrary(g)))
@@ -75,9 +76,12 @@ impl Arbitrary for Script {
     }
 }
 
-/// Each object that a run used ends exactly once. Each `commit()` flushes it
-/// once more after its first use. The end flushes it once and aborts nothing.
-/// A split aborts it once. A dropped run only drops it.
+/// Each object of a run ends exactly once, as the model says. A `commit()`
+/// flushes the current object once and retires it. An object never flushes
+/// twice, and a flushed object never aborts. In a run that ends, each object
+/// flushes exactly once and then gets its `post_flush`. A split aborts only
+/// the current objects, and drops the retired ones. A dropped run drops each
+/// object.
 ///
 /// After each call, the run is at its limit exactly when the model says so. A
 /// handle that a call keeps fails `Terminated` after the call returns and in
@@ -92,9 +96,8 @@ fn prop_run_ends_each_object_once() {
 }
 
 /// [`prop_run_ends_each_object_once`] through the batch of a language
-/// client. An absent method gets no call. A dropped run aborts each object
-/// with `abort` that an access touched after its last `commit()`, and no
-/// other object.
+/// client. An absent method gets no call. A dropped run aborts the current
+/// object of each definition with `abort`, and no retired object.
 #[test]
 fn prop_erased_run_ends_each_object_once() {
     QuickCheck::new()
@@ -105,9 +108,9 @@ fn prop_erased_run_ends_each_object_once() {
 async fn run<S: Subject>(script: Script) -> Result<()> {
     let script = &script;
     let log = Log::default();
-    let defs = script.limits.map(|(limit, sized)| Def {
-        limit,
-        sized,
+    let defs = script.limits.map(|(max_size, max_messages)| Def {
+        max_size,
+        max_messages,
         ..PLAIN
     });
     let (handles, tables) = S::subscribe(defs, &log)?;
@@ -190,57 +193,77 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
     drain(&log).await;
 
     for id in 0..OBJECTS {
-        let (calls, expected) = (log.calls(id), expected::<S>(script, id));
+        let (calls, expected) = (log.objects(id), expected::<S>(script, id));
         ensure!(
             calls == expected,
-            "object {id}: {calls:?}, model {expected:?}"
+            "definition {id}: {calls:?}, model {expected:?}"
         );
     }
     Ok(())
 }
 
-/// Returns the calls that the log of object `id` must show after `script`. An
-/// unused object shows none. A used object is made, flushes once for each
-/// `commit()` from its first use on, and then closes. A dropped run of a
-/// subject whose drop aborts also aborts an object that an access touched
-/// after its last `commit()`. The result omits calls that subject `S` lacks.
-fn expected<S: Subject>(script: &Script, id: usize) -> Vec<Call> {
-    // An access marks a client object as needing an abort. A commit flush
-    // clears the mark. The accesses of a call come before its commit.
-    let unflushed = (script.calls.iter().rev())
-        .take_while(|(_, checkpoint)| !checkpoint)
-        .any(|(uses, _)| uses[id]);
-    let close: &[Call] = match script.close {
-        Close::End => &[Call::Flush, Call::PostFlush, Call::Dropped],
-        Close::Abort => &[Call::Abort, Call::Dropped],
-        Close::Drop if S::DROP_ABORTS && unflushed => &[Call::Abort, Call::Dropped],
-        Close::Drop => &[Call::Dropped],
-    };
-    let Some(first) = script.calls.iter().position(|(uses, _)| uses[id]) else {
-        return Vec::new();
-    };
-    let checkpoints = script.calls[first..]
-        .iter()
-        .filter(|(_, checkpoint)| *checkpoint);
-    let made = [Call::Made].into_iter();
-    let flushes = repeat_n(Call::Flush, checkpoints.count());
-    let calls = made.chain(flushes).chain(close.iter().copied());
-    calls.filter(|&call| S::has(id, call)).collect()
+/// The objects of definition `id` in `script`, in the order of their make.
+/// Each holds the index of the call that made it, and whether a `commit()`
+/// retired it. An access makes an object when the slot has none. A commit
+/// retires the current object. The accesses of a call come before its commit.
+fn objects(script: &Script, id: usize, ran: usize) -> Vec<(usize, bool)> {
+    let mut objects: Vec<(usize, bool)> = Vec::new();
+    for (index, (uses, checkpoint)) in script.calls[..ran].iter().enumerate() {
+        let current = objects.last_mut().filter(|(_, retired)| !retired);
+        match current {
+            Some(object) if *checkpoint => object.1 = true,
+            None if uses[id] => objects.push((index, *checkpoint)),
+            _ => {}
+        }
+    }
+    objects
 }
 
-/// Whether an object that the first `ran` calls of `script` used is at its
-/// limit. An object with its own size adds the [`weight`] of each record,
-/// and each call holds the record of its index. An object without its own
-/// size counts the calls of the run.
+/// Returns the calls on each object of definition `id` after `script`, in the
+/// order of their make. A retired object flushed at its commit. At the close,
+/// it gets its `post_flush` after an end, and drops after a split or a drop.
+/// The current object flushes and gets its `post_flush` after an end, and
+/// aborts after a split. A dropped run drops it, and also aborts it in a
+/// subject whose drop aborts. The result omits calls that subject `S` lacks.
+fn expected<S: Subject>(script: &Script, id: usize) -> Vec<Vec<Call>> {
+    let objects = objects(script, id, script.calls.len());
+    let calls = |retired| -> &[Call] {
+        match (script.close, retired) {
+            (Close::End, _) => &[Call::Made, Call::Flush, Call::PostFlush, Call::Dropped],
+            (Close::Abort | Close::Drop, true) => &[Call::Made, Call::Flush, Call::Dropped],
+            (Close::Abort, false) => &[Call::Made, Call::Abort, Call::Dropped],
+            (Close::Drop, false) if S::DROP_ABORTS => &[Call::Made, Call::Abort, Call::Dropped],
+            (Close::Drop, false) => &[Call::Made, Call::Dropped],
+        }
+    };
+    let only = |calls: &[Call]| {
+        calls
+            .iter()
+            .copied()
+            .filter(|&call| S::has(id, call))
+            .collect()
+    };
+    objects
+        .into_iter()
+        .map(|(_, retired)| only(calls(retired)))
+        .collect()
+}
+
+/// Whether the run of `script` is at a limit after its first `ran` calls.
+/// The run reaches it when a call leaves a current object at a limit, and
+/// stays there. A `max_size` adds the [`weight`] of each record, and each call
+/// holds the record of its index. A `max_messages` counts the calls since the
+/// object's make.
 fn reached(script: &Script, ran: usize) -> bool {
-    (0..OBJECTS).any(|id| {
-        let (limit, sized) = script.limits[id];
-        let mut used = (0..ran).filter(|&call| script.calls[call].0[id]).peekable();
-        let size = match (used.peek(), sized) {
-            (None, _) => return false,
-            (Some(_), true) => used.map(weight).sum(),
-            (Some(_), false) => ran,
-        };
-        limit.is_some_and(|limit| size >= limit.get())
+    let at = |limit: Option<NonZeroUsize>, load: usize| limit.is_some_and(|l| load >= l.get());
+    (1..=ran).any(|ran| {
+        (0..OBJECTS).any(|id| {
+            let (max_size, max_messages) = script.limits[id];
+            let Some(&(made, false)) = objects(script, id, ran).last() else {
+                return false;
+            };
+            let used = (made..ran).filter(|&call| script.calls[call].0[id]);
+            at(max_size, used.map(weight).sum()) || at(max_messages, ran - made)
+        })
     })
 }

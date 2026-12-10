@@ -1,6 +1,6 @@
 //! The send batch: the records that a handler sends through its context.
 
-use super::super::{BatchAccessError, Signal};
+use super::super::{BatchAccessError, CancelSignal};
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
@@ -181,7 +181,11 @@ impl Sends {
     /// # Errors
     ///
     /// Returns the most severe failure.
-    pub(crate) async fn flush<P, O>(self, outbox: &O, signal: Signal<'_>) -> Result<(), O::Error>
+    pub(crate) async fn flush<P, O>(
+        self,
+        outbox: &O,
+        signal: CancelSignal<'_>,
+    ) -> Result<(), O::Error>
     where
         O: Outbox<P>,
     {
@@ -276,7 +280,7 @@ async fn enqueue<'a, P, O: Outbox<P>>(
     record: &'a Record,
     span: &Span,
     deadline: Option<Instant>,
-    signal: Signal<'_>,
+    signal: CancelSignal<'_>,
 ) -> Result<impl Future<Output = Result<(), O::Error>> + Send + 'a, O::Error> {
     loop {
         match outbox.enqueue(record, span) {

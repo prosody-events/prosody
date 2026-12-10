@@ -5,14 +5,14 @@
 mod definitions;
 
 use super::probe::Probe;
-use super::subject::{Subject, opened};
+use super::subject::{Subject, made};
 use super::{Call, Context, Fault, Log, Make, OBJECTS, PLAIN, Script, attempt, context, drain};
 use crate::batch::erased::ErasedSet;
 use crate::batch::set::Register;
 use crate::batch::{
-    BatchAccessError, BatchConfigurationError, BatchMethods, BatchOpenError, BatchSettings,
-    ErasedBatch, ErasedBatchError, ErasedDefinition, ErasedFactory, ErasedHandle, Factory,
-    HoldingContext, Merge, Signal, erased_handles, erased_set, register,
+    BatchAccessError, BatchAsyncError, BatchConfigurationError, BatchMethods, BatchSettings,
+    CancelSignal, ErasedBatch, ErasedBatchError, ErasedDefinition, ErasedFactory, ErasedHandle,
+    Factory, HoldingContext, Measure, Merge, erased_handles, erased_set, register,
 };
 use crate::consumer::event_context::{DynEventContext, ErasedCategory};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -33,6 +33,9 @@ use tokio::task::yield_now;
 
 /// No option keys.
 const NO_KEYS: [&str; 0] = [];
+
+/// The option keys of the limits.
+pub(super) const LIMIT_KEYS: [&str; 2] = ["max_size", "max_messages"];
 
 /// A client object over a Rust batch. Each method locks the batch, and
 /// `post_flush` and `abort` take it. Those two yield once first, as a call
@@ -79,12 +82,15 @@ impl<T> Fake<T> {
     }
 }
 
-impl<T: Merge> ErasedBatch for Fake<T> {
+impl<T: Merge + Measure> ErasedBatch for Fake<T> {
     fn methods(&self) -> BatchMethods {
         self.methods
     }
 
-    fn flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
+    fn flush<'a>(
+        &'a self,
+        signal: CancelSignal<'a>,
+    ) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
         async move {
             let mut batch = self.batch.lock().await;
             let batch = batch.as_mut().ok_or_else(gone)?;
@@ -93,17 +99,20 @@ impl<T: Merge> ErasedBatch for Fake<T> {
         .boxed()
     }
 
-    fn pre_flush<'a>(&'a self, signal: Signal<'a>) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
+    fn pre_flush<'a>(
+        &'a self,
+        signal: CancelSignal<'a>,
+    ) -> BoxFuture<'a, Result<(), ErasedBatchError>> {
         async move {
             let mut batch = self.batch.lock().await;
-            let prepare = batch.as_mut().and_then(|batch| batch.pre_flush(signal));
-            prepare.ok_or_else(gone)?.await.map_err(method)
+            let pre_flush = batch.as_mut().and_then(|batch| batch.pre_flush(signal));
+            pre_flush.ok_or_else(gone)?.await.map_err(method)
         }
         .boxed()
     }
 
-    fn size(&self) -> Option<usize> {
-        self.with(|batch| batch.size()).flatten()
+    fn size(&self) -> usize {
+        self.with(|batch| batch.size()).unwrap_or_default()
     }
 
     fn merge(&self, other: &dyn ErasedBatch) -> Result<(), ErasedBatchError> {
@@ -166,14 +175,15 @@ impl Subject for Erased {
         let definitions = makes
             .iter()
             .map(|make| {
-                let limit = make.script.limit.map(NonZeroUsize::get);
+                let (max_size, max_messages) = limits(make.script);
                 let make = make.clone();
                 let factory = Maker(move || ready(Ok(fake(&make))).boxed());
-                ErasedDefinition::new(Box::new(factory), None, ["limit"], None, limit)
+                let factory = Box::new(factory);
+                ErasedDefinition::new(factory, None, LIMIT_KEYS, None, max_size, max_messages)
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, _mergers) =
-            register(erased_set(definitions)?, BatchSettings::without_places(1))?;
+            register(erased_set(definitions)?, BatchSettings::without_groups(1))?;
         Ok(((erased_handles(handles), makes), tables))
     }
 
@@ -184,15 +194,17 @@ impl Subject for Erased {
         record: usize,
         fault: Fault,
     ) -> Result<(), Option<BatchAccessError>> {
-        let guard = match id {
-            2 => DynEventContext::batch_async(context, &handles[id]).await,
-            _ => DynEventContext::batch(context, &handles[id], &mut || Ok(fake(&makes[id]))),
+        let mut output = None;
+        let mut hold = |object: &dyn ErasedBatch| {
+            let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
+            output = fake.and_then(|fake| fake.with(|probe| probe.hold(record, fault)));
         };
-        let guard = opened(guard)?;
-        let fake = (&*guard as &dyn Any).downcast_ref::<Fake<Probe>>();
-        fake.ok_or(None)?
-            .with(|probe| probe.hold(record, fault))
-            .ok_or(None)
+        let mut factory = || Ok(fake(&makes[id]));
+        made(match id {
+            2 => DynEventContext::batch_async(context, &handles[id], &mut hold).await,
+            _ => DynEventContext::batch(context, &handles[id], &mut factory, &mut hold),
+        })?;
+        output.ok_or(None)
     }
 
     fn has(id: usize, call: Call) -> bool {
@@ -200,12 +212,12 @@ impl Subject for Erased {
     }
 }
 
-/// Two first opens in one attempt each make an object, and both get the
-/// first one in the slot. The waiter's object comes second. It finds the
-/// slot locked by the holder's guard and waits for the guard to drop. That
-/// object ends by abort. The attempt flushes only the holder's object.
+/// Two first accesses in one attempt each make an object, and both get the
+/// first one in the slot. The factory of the first access waits until the
+/// second access ends, so the second object reaches the slot first. The first
+/// object ends by abort. The attempt flushes only the second object.
 #[tokio::test]
-async fn concurrent_opens_share_one_object() -> Result<()> {
+async fn concurrent_makes_share_one_object() -> Result<()> {
     let log = Log::default();
     let opened = AtomicUsize::new(0);
     let released = Arc::new(Notify::new());
@@ -227,23 +239,22 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
             .boxed()
         }
     });
-    let definition = ErasedDefinition::new(Box::new(factory), None, NO_KEYS, None, None)?;
+    let definition = ErasedDefinition::new(Box::new(factory), None, NO_KEYS, None, None, None)?;
     let (handles, tables, _mergers) = register(
         erased_set(vec![definition])?,
-        BatchSettings::without_places(1),
+        BatchSettings::without_groups(1),
     )?;
     let (handles, released) = (&erased_handles(handles), &released);
     let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let open = || DynEventContext::batch_async(&context, &handles[0]);
-        let waiter = async { open().await.map(drop) };
-        let holder = async {
-            let guard = open().await?;
+        let access =
+            || async { DynEventContext::batch_async(&context, &handles[0], &mut |_| ()).await };
+        let waiter = access();
+        let first = async {
+            let accessed = access().await;
             released.notify_one();
-            yield_now().await;
-            drop(guard);
-            Ok(())
+            accessed
         };
-        let (second, first) = join(waiter, holder).await;
+        let (second, first) = join(waiter, first).await;
         second.and(first)
     })
     .await
@@ -258,45 +269,63 @@ async fn concurrent_opens_share_one_object() -> Result<()> {
     Ok(())
 }
 
-/// An async access that waits for the slot past the end of its attempt
-/// gets no guard. The handler drops its guard while the access waits, and
-/// returns before the access runs again. The access then fails
-/// `Terminated`, and the object ends by its abort.
+/// An async access whose factory returns after the end of its attempt never
+/// runs its closure. The handler returns while the factory waits. The access
+/// then fails `Terminated`, and the made object ends by its abort.
 #[tokio::test]
-async fn a_wait_past_the_attempt_fails() -> Result<()> {
+async fn a_make_past_the_attempt_fails() -> Result<()> {
     let log = Log::default();
-    let ((handles, _), tables) = Erased::subscribe([PLAIN; OBJECTS], &log)?;
-    let mut kept = None;
-    let (handle, keep) = (&handles[2], &mut kept);
+    let released = Arc::new(Notify::new());
+    let factory = Maker({
+        let (make, released) = (Make::new(0, PLAIN, &log), Arc::clone(&released));
+        move || {
+            let (make, released) = (make.clone(), Arc::clone(&released));
+            async move {
+                released.notified().await;
+                Ok(boxed(Fake::new(
+                    make.make(),
+                    BatchMethods::FLUSH | BatchMethods::ABORT,
+                )))
+            }
+            .boxed()
+        }
+    });
+    let definition = ErasedDefinition::new(Box::new(factory), None, NO_KEYS, None, None, None)?;
+    let (handles, tables, _mergers) = register(
+        erased_set(vec![definition])?,
+        BatchSettings::without_groups(1),
+    )?;
+    let (handles, mut kept) = (erased_handles(handles), None);
+    let (handle, keep) = (&handles[0], &mut kept);
     let ended = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let guard = DynEventContext::batch_async(&context, handle).await?;
         let (context, handle) = (context.clone(), handle.clone());
         let mut waiting = Box::pin(async move {
-            DynEventContext::batch_async(&context, &handle)
-                .await
-                .map(drop)
+            let mut ran = false;
+            let accessed =
+                DynEventContext::batch_async(&context, &handle, &mut |_| ran = true).await;
+            (accessed, ran)
         });
         let early = (&mut waiting).now_or_never();
-        drop(guard);
         *keep = Some((waiting, early.is_none()));
-        Ok::<_, BatchOpenError<ErasedBatchError>>(())
+        Ok::<_, BatchAsyncError<ErasedBatchError>>(())
     })
     .await;
-    ensure!(ended.is_err(), "the attempt ended with a waiting access");
+    ensure!(ended.is_ok(), "the attempt failed: {:?}", ended.err());
 
     let Some((waiting, waited)) = kept else {
         bail!("the handler kept no access");
     };
-    ensure!(waited, "the access did not wait for the guard");
-    let late = waiting.await;
+    ensure!(waited, "the access did not wait for its factory");
+    released.notify_one();
+    let (late, ran) = waiting.await;
     let terminated = matches!(
         late,
-        Err(BatchOpenError::Access(BatchAccessError::Terminated))
+        Err(BatchAsyncError::Access(BatchAccessError::Terminated))
     );
-    ensure!(terminated, "a late access gave {late:?}");
+    ensure!(terminated && !ran, "a late access gave {late:?}, ran {ran}");
     drain(&log).await;
     let lost = [Call::Made, Call::Abort, Call::Dropped];
-    ensure!(log.calls(2) == lost, "the object: {:?}", log.calls(2));
+    ensure!(log.calls(0) == lost, "the object: {:?}", log.calls(0));
     Ok(())
 }
 
@@ -328,17 +357,28 @@ fn fake(make: &Make) -> Box<dyn ErasedBatch> {
 }
 
 /// The methods that `script` gives a fake object: `pre_flush` when its
-/// objects prepare.
+/// objects have a pre-flush, and `size` when its limit is a `max_size`.
 pub(super) fn scripted(script: Script) -> BatchMethods {
-    if script.prepares {
+    let pre_flush = if script.pre_flushes {
         BatchMethods::PRE_FLUSH
     } else {
         BatchMethods::default()
+    };
+    if script.max_size.is_some() {
+        pre_flush | BatchMethods::SIZE
+    } else {
+        pre_flush
     }
 }
 
+/// The `max_size` and the `max_messages` of a definition of `script`.
+pub(super) fn limits(script: Script) -> (Option<usize>, Option<usize>) {
+    let get = |limit: Option<NonZeroUsize>| limit.map(NonZeroUsize::get);
+    (get(script.max_size), get(script.max_messages))
+}
+
 /// The fake as a client object.
-fn boxed<T: Merge>(fake: Fake<T>) -> Box<dyn ErasedBatch> {
+fn boxed<T: Merge + Measure>(fake: Fake<T>) -> Box<dyn ErasedBatch> {
     Box::new(fake)
 }
 

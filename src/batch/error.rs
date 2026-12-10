@@ -1,7 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
-use super::set::{MAX_DEFINITIONS, MAX_PLACES};
+use super::set::{MAX_DEFINITIONS, MAX_GROUP_CAPACITY};
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
 use std::error::Error;
@@ -12,32 +12,33 @@ use thiserror::Error;
 /// A batch definition that Prosody refused.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum BatchConfigurationError {
-    /// The linger is above the flush budget.
+    /// The `max_wait` is above the flush budget.
     #[error(
-        "the linger {} of a batch is above its flush budget {}. The flush budget is a quarter of the \
-         smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less PROSODY_TIMEOUT. \
-         Use a shorter linger, or increase those two settings.",
-        format_duration(*linger),
+        "the max_wait {} of a batch is above its flush budget {}. The flush budget is a quarter of \
+         the smaller of two values: PROSODY_TIMEOUT, and PROSODY_STALL_THRESHOLD less \
+         PROSODY_TIMEOUT. Use a shorter max_wait, or increase those two settings.",
+        format_duration(*max_wait),
         format_duration(*budget)
     )]
-    LingerTooLong {
-        /// The linger of the definition.
-        linger: Duration,
+    MaxWaitTooLong {
+        /// The `max_wait` of the definition.
+        max_wait: Duration,
         /// The flush budget.
         budget: Duration,
     },
 
-    /// A definition has a linger, and its subscription has fewer than two
-    /// member places.
+    /// A definition has a `max_wait`, and the group capacity of its
+    /// subscription is below two.
     #[error(
-        "a batch has a linger, and the number of member places of its subscription is {places}. A \
-         shared flush needs at least 2 places. The member places are the smallest of \
-         {MAX_PLACES}, half of PROSODY_MAX_CONCURRENCY, and half of PROSODY_MAX_UNCOMMITTED. Set \
-         PROSODY_MAX_CONCURRENCY and PROSODY_MAX_UNCOMMITTED to at least 4, or remove the linger."
+        "a batch has a max_wait, and the group capacity of its subscription is {capacity}. A \
+         group flush needs a capacity of at least 2. The group capacity is the smallest of \
+         {MAX_GROUP_CAPACITY}, half of PROSODY_MAX_CONCURRENCY, and half of \
+         PROSODY_MAX_UNCOMMITTED. Set PROSODY_MAX_CONCURRENCY and PROSODY_MAX_UNCOMMITTED to at \
+         least 4, or remove the max_wait."
     )]
-    TooFewPlaces {
-        /// The member places of the subscription.
-        places: usize,
+    GroupCapacityTooSmall {
+        /// The group capacity of the subscription.
+        capacity: usize,
     },
 
     /// A batch class or object of a language client lacks a method that its
@@ -46,12 +47,13 @@ pub enum BatchConfigurationError {
     MissingMethod(#[from] MissingMethod),
 
     /// A language client gave a batch limit of zero.
-    #[error("the limit of a batch is 0. Give a limit of at least 1, or remove the limit.")]
+    #[error("a limit of a batch is 0. Give a limit of at least 1, or remove the limit.")]
     ZeroLimit,
 
     /// A language client gave an option that no batch has.
     #[error(
-        "Prosody does not know the batch option {key}. The batch options are linger and limit."
+        "Prosody does not know the batch option {key}. The batch options are max_wait, max_size, \
+         and max_messages."
     )]
     UnknownOption {
         /// The option key.
@@ -73,12 +75,21 @@ pub enum MissingMethod {
     #[error("a batch of a language client has no flush method. Add a flush method.")]
     Flush,
 
-    /// The definition has a linger, and the class or object has no `merge`.
+    /// The definition has a `max_wait`, and the class or object has no
+    /// `merge`.
     #[error(
-        "a batch of a language client has a linger and no merge method. Add a merge method, or \
-         remove the linger."
+        "a batch of a language client has a max_wait and no merge method. Add a merge method, or \
+         remove the max_wait."
     )]
     Merge,
+
+    /// The definition has a `max_size`, and the class or object has no
+    /// `size`.
+    #[error(
+        "a batch of a language client has a max_size and no size method. Add a size method, or \
+         remove the max_size."
+    )]
+    Size,
 }
 
 /// A batch access that Prosody refused. Every variant is `Transient`, so a
@@ -102,21 +113,13 @@ pub enum BatchAccessError {
     )]
     Unregistered,
 
-    /// A guard of the attempt is alive. The call fails immediately, because
-    /// the task would wait for itself.
-    ///
-    /// During a `commit()`, a call to a batch that the commit flushes also
-    /// fails with it. This includes a call from another task of the handler.
-    ///
-    /// A commit that the handler dropped still flushes to its end, and an
-    /// access to its objects fails until then. A guard that the handler takes
-    /// after that drop can fail the attempt, because the flush can start
-    /// later.
+    /// The access runs inside an access closure of the same batch. It fails
+    /// immediately, because the task would wait for itself.
     #[error(
-        "a guard of the batch is still alive in this attempt. Drop the guard before the next \
-         access."
+        "a batch access ran inside an access of the same batch. End each access before the next \
+         access of the same batch."
     )]
-    Busy,
+    Reentered,
 }
 
 /// A failed [`send`](crate::consumer::event_context::EventContext::send).
@@ -134,15 +137,15 @@ pub enum SendError<E> {
 /// A failed [`batch_async`](crate::consumer::event_context::EventContext::batch_async)
 /// access.
 #[derive(Debug, Error)]
-pub enum BatchOpenError<E> {
+pub enum BatchAsyncError<E> {
     /// Prosody refused the access.
     #[error(transparent)]
     Access(#[from] BatchAccessError),
 
-    /// The factory failed to open the object. It keeps the factory error's
+    /// The factory failed to make the object. It keeps the factory error's
     /// category.
     #[error(transparent)]
-    Open(E),
+    Make(E),
 }
 
 /// A `commit()` that could not flush the attempt's batch work first. It wrote
@@ -150,14 +153,11 @@ pub enum BatchOpenError<E> {
 /// attempt fails with it.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FlushError {
-    /// A guard of the batch is alive, so its object cannot flush. This is
-    /// the commit's form of [`BatchAccessError::Busy`]. It names the batch,
-    /// because a commit flushes all the objects of the attempt.
-    #[error("a guard of batch {batch} is still alive, so the commit cannot flush it")]
-    Busy {
-        /// The batch type.
-        batch: &'static str,
-    },
+    /// The commit runs inside an access closure. It fails immediately,
+    /// because it would wait for that closure. This is the commit's form of
+    /// [`BatchAccessError::Reentered`].
+    #[error("a commit ran inside a batch access. End the access before the commit.")]
+    Reentered,
 
     /// A phase of the batch failed. It keeps the failure's category.
     #[error("batch {batch} failed to flush before the commit")]
@@ -173,7 +173,7 @@ pub enum FlushError {
 /// The batch method of a failed step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Method {
-    /// The prepare in phase 1.
+    /// The pre-flush in phase 1.
     PreFlush,
     /// The flush in phase 1 or phase 2.
     Flush,
@@ -187,9 +187,9 @@ pub enum PhaseFailure<F> {
     Batch(BatchFailure<F>),
 
     /// The store rejected the stage of keyed state, and an object of the
-    /// attempt prepares. Keyed state cannot commit, so no prepared batch
-    /// flushes.
-    #[error("the store rejected the keyed-state changes, so no prepared batch flushed")]
+    /// attempt has a pre-flush. Keyed state cannot commit, so no object with
+    /// a pre-flush flushes.
+    #[error("the store rejected the keyed-state changes, so no batch flushed after its pre-flush")]
     StageRejected,
 
     /// Shutdown stopped the stage of keyed state.
@@ -206,14 +206,6 @@ pub enum PhaseFailure<F> {
         /// The category of the failure.
         category: ErrorCategory,
     },
-
-    /// A guard of the batch was alive at a `commit()` or when the handler
-    /// returned.
-    #[error("a guard of batch {batch} was alive at a commit or when the handler returned")]
-    GuardAlive {
-        /// The batch type.
-        batch: &'static str,
-    },
 }
 
 /// A failed batch method.
@@ -226,7 +218,7 @@ pub struct BatchFailure<F> {
     /// The method that failed.
     pub method: Method,
 
-    /// The error's category. See [`Signal`](super::Signal) for an error
+    /// The error's category. See [`CancelSignal`](super::CancelSignal) for an error
     /// after the cancel signal fired.
     pub category: ErrorCategory,
 
@@ -280,11 +272,11 @@ impl<E> ClassifyError for SendError<E> {
     }
 }
 
-impl<E: ClassifyError> ClassifyError for BatchOpenError<E> {
+impl<E: ClassifyError> ClassifyError for BatchAsyncError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Access(error) => error.classify_error(),
-            Self::Open(error) => error.classify_error(),
+            Self::Make(error) => error.classify_error(),
         }
     }
 }
@@ -292,7 +284,7 @@ impl<E: ClassifyError> ClassifyError for BatchOpenError<E> {
 impl ClassifyError for FlushError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Busy { .. } => ErrorCategory::Transient,
+            Self::Reentered => ErrorCategory::Transient,
             Self::Batch { category, .. } => *category,
         }
     }
@@ -333,18 +325,16 @@ impl<F> ClassifyError for PhaseFailure<F> {
             Self::HeldWork { category, .. } => *category,
             Self::StageRejected => ErrorCategory::Permanent,
             Self::StageAbandoned => ErrorCategory::Terminal,
-            Self::GuardAlive { .. } => ErrorCategory::Transient,
         }
     }
 }
 
 impl<F> PhaseFailure<F> {
     /// The failure of a commit, which names the failed batch. The stage of a
-    /// commit returns `Ready`, so only a flush or a live guard fails it.
+    /// commit returns `Ready`, so only a flush fails it.
     pub(crate) fn applied(&self) -> FlushError {
         let category = self.classify_error();
         let batch = match self {
-            Self::GuardAlive { batch } => return FlushError::Busy { batch },
             Self::Batch(BatchFailure { batch, .. }) | Self::HeldWork { batch, .. } => *batch,
             Self::StageRejected | Self::StageAbandoned => "keyed state",
         };

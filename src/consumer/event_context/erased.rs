@@ -1,7 +1,7 @@
 //! The event context adapter used by language clients.
 
 use crate::batch::{
-    BatchAccessError, BatchOpenError, ErasedBatch, ErasedBatchError, ErasedGuard, ErasedHandle,
+    BatchAccessError, BatchAsyncError, ErasedBatch, ErasedBatchError, ErasedHandle,
 };
 use crate::state::erased::Erased;
 use crate::state::session::LifecycleAccess;
@@ -32,8 +32,8 @@ impl Error for BoxEventContextError {}
 /// (boxed by `#[async_trait]`), `should_cancel` is a synchronous `bool`, and
 /// the seven keyed-state vend methods are synchronous fallible `fn`s returning
 /// a boxed erased handle (`Result<Box<dyn Dyn*State>, ErasedStateError>`).
-/// `batch` takes its factory as `&mut dyn FnMut`, and `batch_async` is an
-/// `async fn` boxed by `#[async_trait]`.
+/// `batch` takes its factory and its access as `&mut dyn FnMut`, and
+/// `batch_async` is an `async fn` boxed by `#[async_trait]`.
 #[async_trait]
 pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The message payload type events on this context carry; mirrors
@@ -85,33 +85,38 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
 
     /// The erased form of [`EventContext::batch`] for a language client.
     /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread. Prosody ends the object as [`ErasedBatch::abort`] describes.
+    /// caller's thread. Prosody calls `access` once, with the object, under
+    /// the slot mutex. In `access`, downcast the object and keep a reference
+    /// to it. Run no client code there. Prosody ends the object as
+    /// [`ErasedBatch::abort`] describes.
     ///
     /// # Errors
     ///
-    /// Returns [`BatchOpenError::Access`] for the reasons of [`EventContext::batch`],
-    /// and [`BatchOpenError::Open`] when `make` fails or its object lacks a method
-    /// that the definition needs.
+    /// Returns [`BatchAsyncError::Access`] for the reasons of
+    /// [`EventContext::batch`], and [`BatchAsyncError::Make`] when `make`
+    /// fails or its object lacks a method that the definition needs.
     fn batch(
         &self,
         handle: &ErasedHandle,
         make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
-    ) -> Result<ErasedGuard<'_>, BatchOpenError<ErasedBatchError>>;
+        access: &mut dyn for<'b> FnMut(&'b dyn ErasedBatch),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>>;
 
     /// The erased form of [`EventContext::batch_async`] for a language
-    /// client. The definition's factory opens the object at the first access
-    /// in the attempt. Concurrent first accesses can each open an object.
+    /// client. The definition's factory makes the object at the first access
+    /// in the attempt. Concurrent first accesses can each make an object.
     /// Each access then gets the same object. Prosody ends every other object
-    /// as [`ErasedBatch::abort`] describes. An access waits while a guard of
-    /// another access lives, so concurrent accesses do not fail `Busy`.
+    /// as [`ErasedBatch::abort`] describes. Prosody calls `access` as
+    /// [`batch`](Self::batch) does.
     ///
     /// # Errors
     ///
     /// See [`batch`](Self::batch).
-    async fn batch_async<'a>(
-        &'a self,
+    async fn batch_async(
+        &self,
         handle: &ErasedHandle,
-    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>>;
+        access: &mut (dyn for<'b> FnMut(&'b dyn ErasedBatch) + Send),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>>;
 
     /// See [`EventContext::commit`].
     async fn commit(&self) -> Result<(), ErasedStateError>;
@@ -266,21 +271,23 @@ where
         &self,
         handle: &ErasedHandle,
         make: &mut dyn FnMut() -> Result<Box<dyn ErasedBatch>, ErasedBatchError>,
-    ) -> Result<ErasedGuard<'_>, BatchOpenError<ErasedBatchError>> {
+        access: &mut dyn for<'b> FnMut(&'b dyn ErasedBatch),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| BatchAccessError::Terminated)?;
-        handle.get(&session.attempt_view(), make)
+        handle.access(&session.attempt_view(), make, access)
     }
 
-    async fn batch_async<'a>(
-        &'a self,
+    async fn batch_async(
+        &self,
         handle: &ErasedHandle,
-    ) -> Result<ErasedGuard<'a>, BatchOpenError<ErasedBatchError>> {
+        access: &mut (dyn for<'b> FnMut(&'b dyn ErasedBatch) + Send),
+    ) -> Result<(), BatchAsyncError<ErasedBatchError>> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| BatchAccessError::Terminated)?;
-        handle.open(&session.attempt_view()).await
+        handle.access_async(&session.attempt_view(), access).await
     }
 
     async fn commit(&self) -> Result<(), ErasedStateError> {
