@@ -2,10 +2,10 @@
 //! tracks the records that the broker must confirm, the application timers
 //! that the store must hold, and the first failed commit.
 
-use super::model::{Answer, Model};
+use super::model::{Answer, Model, answer};
 use super::{Held, TOPIC, send};
 use crate::batch::tests::probe::CATEGORIES;
-use crate::batch::{FlushError, Outbox};
+use crate::batch::{FlushError, Outbox, hold_answer};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;
 use crate::state::access::StateAccessError;
@@ -47,6 +47,8 @@ pub(super) enum Op {
     Read,
     /// An access of the probe object.
     Use,
+    /// The hold of an answer.
+    Answer,
 }
 
 /// One step of a handler: an operation, or a commit.
@@ -96,6 +98,8 @@ pub(super) struct Ledger {
     pub(super) states: Vec<Vec<CompactDateTime>>,
     pub(super) used: bool,
     pub(super) failed: Option<FlushError>,
+    /// The tags of the answers that the attempt held, in hold order.
+    pub(super) answers: Vec<u8>,
 }
 
 impl Ledger {
@@ -127,6 +131,14 @@ impl Ledger {
         self.expected.push(self.tag);
         context.excise(TOPIC.into(), &self.tag.to_string())?;
         self.tag += 1;
+        Ok(())
+    }
+
+    /// Holds an answer whose tag is its index in the attempt through `context`.
+    pub(super) fn answer(&mut self, context: &Held) -> Result<()> {
+        let tag = u8::try_from(self.answers.len())?;
+        hold_answer(context, answer(tag)?)?;
+        self.answers.push(tag);
         Ok(())
     }
 
@@ -213,11 +225,12 @@ impl Timer {
 impl Op {
     /// A random operation.
     fn pick(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 9 {
+        match u8::arbitrary(g) % 10 {
             0 | 4 | 5 => Self::Send(bool::arbitrary(g).then(|| u8::arbitrary(g) % IDS)),
             1 | 6 | 7 => Self::Timer(Timer::arbitrary(g)),
             2 => Self::Read,
             3 => Self::Excise,
+            8 => Self::Answer,
             _ => Self::Use,
         }
     }

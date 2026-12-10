@@ -18,10 +18,6 @@ where
             other @ (Self::Excise(_) | Self::Timer(_)) => Err(other),
         }
     }
-
-    fn requests_result(message: &UncommittedMessage<P>) -> bool {
-        message.message().response_requested()
-    }
 }
 
 impl<T: TriggerStore, P> From<UncommittedMessage<P>> for UncommittedEvent<T, P> {

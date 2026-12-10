@@ -25,17 +25,16 @@
 //!
 //! When the group fails, each member runs its own object alone. The failure
 //! of one key never fails another key. An attempt with failure demand never
-//! joins a group, and neither does an attempt that requests a result. The
-//! wait for a group is part of the phases at the end of an attempt, so it
-//! never counts as handler time.
+//! joins a group. The wait for a group is part of the phases at the end of an
+//! attempt, so it never counts as handler time.
 //!
 //! Give a definition a [`max_size`](Definition::max_size), a
 //! [`max_messages`](Definition::max_messages), or both. The first limit that
 //! an object reaches ends its run, and no group flush goes past either limit.
 //!
-//! The leaf handler also holds the handler's sends and application timer
-//! calls in Prosody's own batches. It flushes them at each `commit()` and at
-//! the end of the attempt.
+//! The leaf handler also holds the handler's sends, application timer calls,
+//! and answers in Prosody's own batches. It flushes them at each `commit()`
+//! and at the end of the attempt.
 //!
 //! # The end of an attempt
 //!
@@ -45,7 +44,7 @@
 //!    - It stages the keyed state.
 //!    - It calls [`Batch::pre_flush`] of each object that has a pre-flush.
 //!    - It calls [`Batch::flush`] of each other object.
-//!    - It flushes the held sends and timer calls.
+//!    - It flushes the held sends, timer calls, and answers.
 //! 2. Phase 2 runs only when every step of phase 1 succeeds. It calls `flush`
 //!    of each object that ran its pre-flush, concurrently.
 //!
@@ -106,7 +105,7 @@ pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
     phase_start, with_run_view,
 };
-pub(crate) use held::{EnqueueError, Outbox, Record};
+pub(crate) use held::{Answer, EnqueueError, Outbox, Record, hold_answer};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
@@ -379,11 +378,6 @@ impl<F: AsyncFactory> Debug for AsyncHandle<F> {
 impl<O, P> Flushed<O, P> {
     fn new(output: O, objects: P) -> Self {
         Self { output, objects }
-    }
-
-    /// The handler's output.
-    pub(crate) fn output(&self) -> &O {
-        &self.output
     }
 
     /// The handler's output and the flushed objects.

@@ -1,20 +1,21 @@
 //! The timer defer layer splits a run of a key with deferred timers. The
 //! monopolization layer splits a run of a key over its threshold. The dedup
 //! fold stops a run whose end failed, and cuts a run at a size limit. The end
-//! of a run waits for a merger unless the run requests a result.
+//! of a run waits for a merger, and its answers never wait for the group.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
 use quickcheck::QuickCheck;
 use tokio::runtime::Builder;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
-use super::{Adapted, Leaf, Script, Step, adapt, run_messages, script_run};
+use super::{Adapted, IndexCodec, Leaf, Script, Step, adapt, reader, run_messages, script_run};
 use crate::Partition;
 use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
 use crate::batch::{BatchSettings, batch, register};
@@ -28,12 +29,14 @@ use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, Ti
 use crate::consumer::middleware::monopolization::MonopolizationError;
 use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_trigger_with, paused,
 };
 use crate::error::ErrorCategory;
 use crate::otel::SpanRelation;
+use crate::peer::router::loopback::TestRouter;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
@@ -212,16 +215,18 @@ async fn check_cut(
 }
 
 /// The end of a run waits for the merger of its object, so a run with no other
-/// key waits the `max_wait`. A run whose last message requests a result never
-/// waits for a merger, so it waits for no other key.
+/// key waits the `max_wait`. A request at any place in the run still gets its
+/// answer before the `max_wait` ends, so an answer never waits for the group.
 #[test]
-fn run_end_joins_unless_it_requests() -> Result<()> {
+fn an_answer_never_waits_for_the_group() -> Result<()> {
     const MAX_WAIT: Duration = Duration::from_millis(100);
     paused(async {
-        for last in [Step::Pass, Step::Request] {
+        for request in 0..3 {
+            let mut steps = [Step::Pass; 3];
+            steps[request] = Step::Request;
             let script = Script {
                 batch: Some(PLAIN),
-                ..Script::one_key(&[Step::Pass, last], 2)
+                ..Script::one_key(&steps, 3)
             };
             let definition = batch(Make::new(0, PLAIN, &Log::default())).max_wait(MAX_WAIT);
             let settings = BatchSettings {
@@ -230,23 +235,33 @@ fn run_end_joins_unless_it_requests() -> Result<()> {
             };
             let (handle, tables, mergers) = register(definition, settings)?;
             let leaf = Leaf::new(Arc::new(script.clone()), None).holding(handle);
+            let leaf = LeafHandler::with_tables(leaf, tables, (), settings.flush_budget);
+            let (router, mut deliveries) = TestRouter::new()?;
             let handler = DeduplicationHandler {
-                inner: LeafHandler::with_tables(leaf, tables, (), settings.flush_budget),
+                inner: respond::<IndexCodec, _, _, _, _>(leaf, router, reader()?),
                 store: MemoryDeduplicationStore::new(),
             };
             let context = MockEventContext::new().with_session(UnavailableState::new());
             let begun = Instant::now();
-            let ran = handler.on_run(context, script_run(&script).await?).await;
+            let answered = async {
+                let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await;
+                answer.ok().flatten().map(|_| begun.elapsed())
+            };
+            let run = handler.on_run(context, script_run(&script).await?);
+            let (ran, answered) = join(run, answered).await;
             let took = begun.elapsed();
             mergers.close().await;
             ensure!(
                 matches!(ran, RunOutcome::Ended(_, None)),
-                "the run of {last:?} did not end"
+                "the run with a request at {request} did not end"
             );
-            let joined = last == Step::Pass;
             ensure!(
-                (took >= MAX_WAIT) == joined,
-                "the run of {last:?} took {took:?}, and joins a merger: {joined}"
+                took >= MAX_WAIT,
+                "the run took {took:?} and joined no group"
+            );
+            ensure!(
+                answered.is_some_and(|answered| answered < MAX_WAIT),
+                "the request at {request} got its answer at {answered:?}"
             );
         }
         Ok(())

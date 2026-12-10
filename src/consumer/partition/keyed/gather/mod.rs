@@ -38,9 +38,6 @@ pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Message> + Sized
 
     /// The message of this entry, or the entry when it cannot join a run.
     fn into_message(self) -> Result<Self::Message, Self>;
-
-    /// Whether `message` requests a result.
-    fn requests_result(message: &Self::Message) -> bool;
 }
 
 /// The unit of work of a key under [`Runs`].
@@ -56,9 +53,8 @@ pub(crate) enum Unit<M: QueueEntry> {
 /// Two or more messages of one key, in offset order.
 ///
 /// A run is a prefix of its key's queue. Every message has the exact key of
-/// the head, not only its hash, and only the last message can request a
-/// result. Only [`Runs::gather`] and [`Run::cut`] make a run, so every run
-/// holds these rules.
+/// the head, not only its hash. Only [`Runs::gather`] and [`Run::cut`] make a
+/// run, so every run holds these rules.
 pub(crate) struct Run<T> {
     messages: RunBuf<T>,
 }
@@ -99,8 +95,7 @@ impl<M: QueueEntry> Gather<M> for Runs {
 
     fn gather(self, head: M, queue: &mut VecDeque<M>) -> Unit<M> {
         let head = match head.into_message() {
-            Ok(head) if !M::requests_result(&head) => head,
-            Ok(head) => return Unit::One(head.into()),
+            Ok(head) => head,
             Err(head) => return Unit::One(head),
         };
         let Some(second) = next::<M>(queue, &head) else {
@@ -108,7 +103,6 @@ impl<M: QueueEntry> Gather<M> for Runs {
         };
         let mut messages: RunBuf<_> = smallvec![head, second];
         while messages.len() < self.limit
-            && !messages.last().is_some_and(M::requests_result)
             && let Some(message) = next::<M>(queue, &messages[0])
         {
             messages.push(message);

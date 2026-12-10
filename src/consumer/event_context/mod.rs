@@ -338,13 +338,14 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     }
 
     /// Makes the work of the attempt durable inside the handler call. It
-    /// flushes the held sends, timer calls, and batch objects through the two
-    /// phases of [`crate::batch`]. Then it stages and promotes every
+    /// flushes the held sends, timer calls, answers, and batch objects through
+    /// the two phases of [`crate::batch`]. Then it stages and promotes every
     /// keyed-state collection that the attempt changed. A later failure of the
     /// attempt does not undo it, so the handler must give the same result when
     /// it runs again.
     ///
-    /// In a run, a commit at message k also makes messages 1 to k − 1 durable.
+    /// In a run, a commit at message k also makes messages 1 to k − 1 durable,
+    /// and it sends their answers.
     /// A later failure of the run does not process them again. Their offsets
     /// and hooks still wait for the end of the run. A dropped commit cancels
     /// only its wait. Its steps run to their end.

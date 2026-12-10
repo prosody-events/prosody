@@ -336,7 +336,7 @@ async fn commit_never_joins_a_merger() -> Result<()> {
     let Ok(flushed) = result else {
         bail!("the attempt failed");
     };
-    let waited = *flushed.output();
+    let (waited, _objects) = flushed.into_parts();
     ensure!(waited.is_zero(), "the commit waited {waited:?}");
     Ok(())
 }

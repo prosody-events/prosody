@@ -48,9 +48,9 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 /// The last layer of the chain. [`into_provider`] creates it around the user's
 /// handler. It contains the batch tables of the subscription and the outbox of
 /// the handler's sends. It ends each attempt in the phases that
-/// [`crate::batch`] describes. The handler's context queues its sends and
-/// application timer calls until a checkpoint (`commit()`) or the end of the
-/// attempt.
+/// [`crate::batch`] describes. The handler's context queues its sends,
+/// application timer calls, and answers until a checkpoint (`commit()`) or the
+/// end of the attempt.
 ///
 /// The leaf's settlement classification is final on both sides, because the
 /// leaf result is the event's own outcome. Each framework wrapper then
@@ -107,6 +107,21 @@ impl<H, T, O> LeafHandler<H, T, O> {
             floor: budget.get(),
         }
     }
+
+    /// This leaf with the handler that `handler` makes from its handler, and
+    /// the outbox that `outbox` makes from its outbox.
+    pub(crate) fn map<H2, O2>(
+        self,
+        handler: impl FnOnce(H) -> H2,
+        outbox: impl FnOnce(O) -> O2,
+    ) -> LeafHandler<H2, T, O2> {
+        LeafHandler {
+            handler: handler(self.handler),
+            tables: self.tables,
+            outbox: outbox(self.outbox),
+            floor: self.floor,
+        }
+    }
 }
 
 impl<H: Debug, T, O> Debug for LeafHandler<H, T, O> {
@@ -140,7 +155,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(demand_type, message.response_requested()),
+            may_join(demand_type),
             context,
             |context| self.handler.on_message(context, message, demand_type),
         )
@@ -160,7 +175,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(demand_type, message.response_requested()),
+            may_join(demand_type),
             context,
             |context| self.handler.on_excise(context, message, demand_type),
         )
@@ -180,7 +195,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(demand_type, false),
+            may_join(demand_type),
             context,
             |context| self.handler.on_timer(context, trigger, demand_type),
         )
@@ -226,8 +241,7 @@ where
 }
 
 /// The end returns the run's objects, so `post_flush` runs before the first
-/// `after_commit` of the run. The end waits for the mergers unless a message
-/// that ran requests a result.
+/// `after_commit` of the run.
 impl<H, T, O> CallHandler for LeafHandler<H, T, O>
 where
     H: FallibleHandler,
@@ -261,13 +275,11 @@ where
     {
         let (output, _objects) = first.into_parts();
         let list = run.ids().list(ran);
-        let requested =
-            (run.messages().iter().take(ran)).any(|message| message.message().response_requested());
         end_run(
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(DemandType::Normal, requested),
+            may_join(DemandType::Normal),
             context,
             list,
             output,

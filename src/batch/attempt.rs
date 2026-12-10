@@ -72,18 +72,17 @@ impl<T: Tables> Drop for AttemptCleanup<'_, T> {
 }
 
 /// Whether an attempt of `demand` may join groups, per [`JoinFacts`].
-/// `requested` is whether its message requests a result.
-pub(crate) fn may_join(demand: DemandType, requested: bool) -> bool {
-    demand == DemandType::Normal && !requested
+pub(crate) fn may_join(demand: DemandType) -> bool {
+    demand == DemandType::Normal
 }
 
 /// Runs one handler call, then ends its attempt with the two phases of
 /// [`phases`].
 ///
-/// The handler gets a context that holds its sends and application timer calls
-/// until a commit or the end of the attempt. A failed call aborts every
-/// object, discards the held work, stages nothing, and returns the handler's
-/// error.
+/// The handler gets a context that holds its sends, application timer calls,
+/// and answers until a commit or the end of the attempt. A failed call aborts
+/// every object, discards the held work, stages nothing, and returns the
+/// handler's error.
 ///
 /// A failed phase or a failed commit aborts each object whose flush did not
 /// return `Ok`. The attempt then returns the failure with the call's output.

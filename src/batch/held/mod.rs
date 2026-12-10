@@ -1,9 +1,13 @@
 //! Prosody's own batches: the sends and the application timer calls that a
-//! handler makes through its context. The leaf handler holds them while the
-//! handler runs, and flushes them in phase 1 beside the user's objects.
+//! handler makes through its context, and the answers of its calls. The leaf
+//! handler holds them while the handler runs, and flushes them in phase 1
+//! beside the user's objects.
 
+mod answer;
 mod send;
 
+pub use answer::Answer;
+pub(crate) use answer::hold_answer;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
@@ -14,7 +18,8 @@ use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
-use futures::future::{OptionFuture, join};
+use answer::{Answers, deliver};
+use futures::future::{OptionFuture, join3};
 use std::mem::take;
 
 /// The held work of one attempt.
@@ -33,8 +38,9 @@ pub(crate) struct HeldWork {
     attempt_timers: TimerChange,
 }
 
-/// The work that one flush writes: the records and the timer calls since the
-/// last commit. `timers` is `None` when the handler made no timer call.
+/// The work that one flush applies: the records, the timer calls, and the
+/// answers since the last commit. `timers` is `None` when the handler made no
+/// timer call.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -42,12 +48,18 @@ pub(crate) struct HeldWork {
 pub(crate) struct Unflushed {
     sends: Sends,
     timers: Option<TimerChange>,
+    answers: Answers,
 }
 
 impl HeldWork {
     /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
         self.unflushed.sends.push(record);
+    }
+
+    /// Holds the answer of a call after the others.
+    pub(crate) fn answer(&mut self, answer: Answer) {
+        self.unflushed.answers.push(answer);
     }
 
     /// Holds a timer call. `call` adds it to the change of the attempt and to
@@ -66,7 +78,8 @@ impl HeldWork {
 
     /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
-        self.unflushed.sends.is_empty() && self.unflushed.timers.is_none()
+        let unflushed = &self.unflushed;
+        unflushed.sends.is_empty() && unflushed.timers.is_none() && unflushed.answers.is_empty()
     }
 
     /// Moves out the work since the last commit.
@@ -76,8 +89,9 @@ impl HeldWork {
 }
 
 impl Unflushed {
-    /// Flushes the sends and the timer calls concurrently. A part with no
-    /// work does not run. Returns the more severe failure.
+    /// Flushes the sends, the timer calls, and the answers concurrently. A
+    /// part with no work does not run. Returns the more severe failure. An
+    /// answer that does not arrive is no failure of the flush.
     pub(crate) async fn flush<C, O, F>(
         self,
         context: &C,
@@ -88,13 +102,23 @@ impl Unflushed {
         C: EventContext,
         O: Outbox<C::Payload>,
     {
-        let Self { sends, timers } = self;
+        let Self {
+            sends,
+            timers,
+            answers,
+        } = self;
         let sends = (!sends.is_empty())
             .then(|| flush_held("prosody::send", signal, sends.flush(outbox, signal)));
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", signal, context.apply_timers(timers)));
-        let (sends, timers) = join(OptionFuture::from(sends), OptionFuture::from(timers)).await;
+        let answers = (!answers.is_empty()).then(|| deliver(answers, outbox, signal));
+        let (sends, timers, _answers) = join3(
+            OptionFuture::from(sends),
+            OptionFuture::from(timers),
+            OptionFuture::from(answers),
+        )
+        .await;
         sends
             .flatten()
             .into_iter()

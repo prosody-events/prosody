@@ -76,9 +76,6 @@ pub(super) enum Route {
     Normal,
     /// An attempt after a failure.
     Failure,
-    /// An attempt whose caller waits for a response. In a run, the last
-    /// message requests it.
-    Response,
 }
 
 impl Attempt {
@@ -117,7 +114,6 @@ impl Attempt {
             Route::Normal,
             Route::Normal,
             Route::Failure,
-            Route::Response,
         ];
         let eligible = clean && first;
         let route = if eligible {
@@ -127,7 +123,7 @@ impl Attempt {
         };
         let calls = match route {
             Route::Failure => 1,
-            Route::Normal | Route::Response => 1 + usize::from(u8::arbitrary(g)) % CALLS,
+            Route::Normal => 1 + usize::from(u8::arbitrary(g)) % CALLS,
         };
         Self {
             uses: if eligible {

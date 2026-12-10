@@ -44,6 +44,9 @@ pub enum DropReason {
     DeadlineExceeded,
     /// The selected endpoint did not accept the response.
     SendFailed,
+    /// The attempt ended before the delivery did: the phase signal fired, or
+    /// the handler call ended before the answer could be held.
+    Stopped,
 }
 
 impl Stage {
@@ -66,7 +69,7 @@ impl Stage {
 
 impl DropReason {
     /// Counts one response dropped for this reason.
-    pub(super) fn record(self, metrics: &PeerMetrics) {
+    pub(crate) fn record(self, metrics: &PeerMetrics) {
         metrics
             .responses_dropped
             .add(1, &[KeyValue::new("reason", self.label())]);
@@ -80,6 +83,7 @@ impl DropReason {
             Self::LookupFailed => "lookup_failed",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::SendFailed => "send_failed",
+            Self::Stopped => "stopped",
         }
     }
 }

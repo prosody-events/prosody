@@ -35,7 +35,7 @@ use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use futures::future::{join, join_all};
 use quickcheck::{QuickCheck, TestResult};
-use script::{Attempt, Case, Key, PARTITIONS, Route};
+use script::{Attempt, Case, Key, PARTITIONS};
 use serde_json::Value;
 use std::time::Duration;
 use subject::{Subject, Typed};
@@ -277,7 +277,7 @@ impl<S: Subject> Harness<'_, S> {
     /// middleware clears it.
     async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
         let objects = self.handles;
-        let join = may_join(attempt.demand(), attempt.route == Route::Response);
+        let join = may_join(attempt.demand());
         let handler = |index: usize| {
             move |holding: HoldingContext<Context, ()>| {
                 HANDLER.scope((), async move {

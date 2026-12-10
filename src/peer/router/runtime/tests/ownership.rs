@@ -26,6 +26,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use opentelemetry::Context;
 use std::convert::Infallible;
+use std::future::pending;
 use std::slice::from_ref;
 use tokio::time::Instant;
 
@@ -135,6 +136,7 @@ async fn delivered_to_itself<D: PeerDirectory, R: ResponseRoute + PeerMetricSour
         prepared,
         Context::current(),
         RequestDeadline::from_unix_micros(4_102_444_800_000_000),
+        pending(),
     )
     .await;
 

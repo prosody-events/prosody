@@ -1,8 +1,8 @@
 //! Properties of run formation.
 //!
 //! A run is a prefix of its key's queue. Every member has the head's exact
-//! key, only the last member can request a result, and the run holds at most
-//! `limit` messages. Every entry that does not join a run keeps its place.
+//! key, and the run holds at most `limit` messages. Every entry that does not
+//! join a run keeps its place.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -35,12 +35,11 @@ enum Entry {
     Other { key: u8, id: u16 },
 }
 
-/// A message with its key, a unique id, and its result request.
+/// A message with its key and a unique id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Message {
     key: u8,
     id: u16,
-    request: bool,
 }
 
 /// A run limit from 2 to 8.
@@ -53,10 +52,9 @@ struct Limit(usize);
 struct Entries(Vec<Entry>);
 
 impl Entry {
-    /// Whether a member can follow this entry: only a message that requests
-    /// no result.
+    /// Whether a member can follow this entry: only a message.
     fn open(self) -> bool {
-        matches!(self, Self::Message(Message { request: false, .. }))
+        matches!(self, Self::Message(_))
     }
 }
 
@@ -93,10 +91,6 @@ impl QueueEntry for Entry {
             Self::Message(message) => Ok(message),
             other @ Self::Other { .. } => Err(other),
         }
-    }
-
-    fn requests_result(message: &Message) -> bool {
-        message.request
     }
 }
 
@@ -191,10 +185,6 @@ fn prop_gather_takes_a_valid_prefix() {
             "a run mixes keys"
         );
         let last = members[taken];
-        ensure!(
-            members[..taken].iter().copied().all(Entry::open),
-            "a member before the last requests a result"
-        );
         let blocked = queue.front().is_none_or(|front| match front {
             Entry::Message(next) => next.key() != last.key(),
             Entry::Other { .. } => true,
@@ -291,14 +281,10 @@ fn model(head: Entry, queue: &mut VecDeque<Entry>, limit: usize) -> Vec<Entry> {
     }
 }
 
-/// An entry of `key`: mostly messages, some with a request.
+/// An entry of `key`: mostly messages.
 fn entry(g: &mut Gen, key: u8, id: u16) -> Entry {
     match u8::arbitrary(g) % 8 {
         0 => Entry::Other { key, id },
-        draw => Entry::Message(Message {
-            key,
-            id,
-            request: draw < 3,
-        }),
+        _ => Entry::Message(Message { key, id }),
     }
 }

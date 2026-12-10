@@ -4,10 +4,11 @@
 //! first message runs alone. Then each unit that `Runs` takes from the queue
 //! runs.
 //! The stack is retry, the dedup filter with its fold, and the leaf handler
-//! with one probe batch definition.
+//! with one probe batch definition and the respond layer.
 //! The model processes each message alone, in offset order.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use color_eyre::eyre::{Result, bail, ensure};
 use crossbeam_utils::CachePadded;
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -23,7 +25,7 @@ use super::process_run;
 use crate::Key;
 use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
 use crate::batch::{BatchSettings, batch, register};
-use crate::codec::JsonCodec;
+use crate::codec::{Codec, JsonCodec};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, UncommittedMessage};
 use crate::consumer::middleware::deduplication::{
@@ -31,6 +33,7 @@ use crate::consumer::middleware::deduplication::{
     dedup_uuid_for_message,
 };
 use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::{RunHandler, RunMessages};
 use crate::consumer::middleware::tests::test_support::faults::retry;
@@ -45,8 +48,10 @@ use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::peer::response::RequestId;
+use crate::peer::response::frame::FrameResult;
+use crate::peer::response::frame::tests::decode_frame;
 use crate::peer::response::headers::{Awaited, RequestDeadline, RequestHeaders, ResultRequest};
-use crate::peer::router::PeerId;
+use crate::peer::router::loopback::{Delivery, TestRouter, collect_deliveries, peer};
 use crate::state::descriptor::value_state;
 use crate::state::manager::{PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -61,7 +66,7 @@ use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
 use leaf::{Leaf, Script, Step};
-use model::{check_count, check_leaf, model};
+use model::{check_answers, check_count, check_leaf, model};
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
@@ -81,6 +86,9 @@ type Queues = [VecDeque<Event>; KEYS as usize];
 /// The count of keys in a script.
 const KEYS: u8 = 3;
 
+/// The subsystem that the harness answers for.
+const READER: &str = "reader";
+
 /// The collection that lists the indices of a key's settled messages.
 const COUNT: &str = "count";
 
@@ -98,7 +106,8 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// Each key's count and timers, the dedup records, the committed offsets,
 /// and the apply hooks equal the model of messages processed alone. The
 /// commit hooks of each key fire in offset order, and the abort hooks of a
-/// discarded run fire newest first.
+/// discarded run fire newest first. Each requesting message that the model
+/// processes gets an answer with the output of its own call.
 ///
 /// Every call reads the indices that the key's earlier messages settled, so
 /// each call of a run reads the writes of the calls before it. Every call
@@ -152,6 +161,21 @@ fn split_run_lands_its_timer() -> Result<()> {
     paused(run(Script::one_key(&steps, 2))).map(drop)
 }
 
+/// A whole checkpoint sends the answers of the calls that it completes. The
+/// head settles alone, and the other three messages run as one. The permanent
+/// failure splits the run. The checkpoint recorded the request, so its replay
+/// is a duplicate, and only the flush of the checkpoint can answer it.
+#[test]
+fn a_checkpoint_answers_the_calls_that_it_completes() -> Result<()> {
+    let steps = [
+        Step::Count,
+        Step::Request,
+        Step::Checkpoint,
+        Step::Permanent,
+    ];
+    paused(run(Script::one_key(&steps, 3))).map(drop)
+}
+
 /// Runs `script` through the harness, checks it against the model, and returns
 /// each dedup id that succeeded, in the order of its record.
 async fn run(script: Script) -> Result<Vec<Uuid>> {
@@ -186,7 +210,11 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
     };
 
     let total = script.messages.len();
-    let handler = stack(leaf.clone(), dedup.clone())?;
+    let (router, mut deliveries) = TestRouter::new()?;
+    let handler = retry(DeduplicationHandler {
+        inner: respond::<IndexCodec, _, _, _, _>(adapt(leaf.clone())?, router, reader()?),
+        store: dedup.clone(),
+    })?;
 
     let tracker = tracker(total);
     let (queues, ids) = events(&script, &tracker).await?;
@@ -226,6 +254,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
         );
     }
     check_leaf(&leaf, &script, &model)?;
+    check_answers(&script, &ids, &model, &answers(&mut deliveries).await?)?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(dedup.recorded().lock().clone())
 }
@@ -281,7 +310,7 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
     let mut queues = Queues::default();
     let mut ids = Vec::with_capacity(script.messages.len());
     let mut roots = [None; KEYS as usize];
-    let responder = SubsystemName::try_new("reader")?;
+    let responder = reader()?;
     for (offset, &(key, step)) in script.messages.iter().enumerate() {
         let root = &mut roots[usize::from(key)];
         let id = match (step, *root) {
@@ -297,10 +326,9 @@ async fn events(script: &Script, tracker: &OffsetTracker) -> Result<(Queues, Vec
                 payload: json!({ "id": format!("e{id}") }),
                 request: (step == Step::Request)
                     .then(|| {
-                        let (id, peer) =
-                            (RequestId::from_bytes([0; 16]), PeerId::from_bytes([0; 16]));
-                        let request =
-                            ResultRequest::new(id, peer, RequestDeadline::from_unix_micros(0));
+                        let id = RequestId::from_bytes([u8::try_from(offset).ok()?; 16]);
+                        let deadline = RequestDeadline::from_unix_micros(4_102_444_800_000_000);
+                        let request = ResultRequest::new(id, peer(1), deadline);
                         RequestHeaders::new(request, Awaited::from_iter([responder.clone()]))
                     })
                     .flatten(),
@@ -373,12 +401,53 @@ async fn drain<T, M>(
                 .await;
             }
             Unit::Run(run) => {
-                // Only the last message of a run can request a result.
-                let mut earlier = run.messages().iter().rev().skip(1);
-                assert!(!earlier.any(|message| message.message().response_requested()));
                 Box::pin(process_run(run, handler, services, IDENTITY, &alert)).await;
             }
         }
+    }
+}
+
+/// The subsystem that the harness answers for.
+fn reader() -> Result<SubsystemName> {
+    Ok(SubsystemName::try_new(READER)?)
+}
+
+/// Each answer that the transport recorded: the message index that its
+/// request id names, and the output that it carries.
+async fn answers(deliveries: &mut UnboundedReceiver<Delivery>) -> Result<Vec<(usize, usize)>> {
+    let mut answers = Vec::new();
+    for mut delivery in collect_deliveries(deliveries).await {
+        let frame = decode_frame(&mut delivery.bytes)?;
+        let FrameResult::Success(success) = frame.result else {
+            bail!("a requesting call answered a failure");
+        };
+        let [index, ..] = frame.header.request.into_bytes();
+        let output = IndexCodec.deserialize(&mut success.payload.to_vec())?;
+        answers.push((usize::from(index), output));
+    }
+    Ok(answers)
+}
+
+/// The codec of the output of the leaf: the message index, in eight bytes.
+#[derive(Default)]
+struct IndexCodec;
+
+impl Codec for IndexCodec {
+    type Error = Infallible;
+    type Payload = usize;
+
+    const FORMAT_ID: &'static str = "test-index";
+
+    fn deserialize(&mut self, buf: &mut [u8]) -> Result<usize, Infallible> {
+        Ok(buf
+            .iter()
+            .rev()
+            .fold(0_usize, |index, &byte| index << 8_u32 | usize::from(byte)))
+    }
+
+    fn serialize_ref(&mut self, payload: &usize, buf: &mut Vec<u8>) -> Result<(), Infallible> {
+        buf.extend_from_slice(&payload.to_le_bytes());
+        Ok(())
     }
 }
 

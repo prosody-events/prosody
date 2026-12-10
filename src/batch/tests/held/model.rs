@@ -1,12 +1,24 @@
-//! The model producer: an outbox that answers each enqueue from a script.
+//! The model producer: an outbox that answers each enqueue from a script, and
+//! records each answer that a flush delivers.
 
 use crate::Topic;
-use crate::batch::{BatchAccessError, EnqueueError, Outbox, Record, SendError};
+use crate::batch::{
+    Answer as HeldAnswer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
+};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::peer::response::RequestId;
+use crate::peer::response::frame::FrameHeader;
+use crate::peer::response::headers::RequestDeadline;
+use crate::peer::response::sender::{DropReason, PreparedResponse};
+use crate::peer::router::PeerId;
+use crate::subsystem::SubsystemName;
+use color_eyre::eyre::Result;
+use opentelemetry::Context;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -49,6 +61,8 @@ struct Broker {
     cache: HashSet<u128>,
     /// Whether the broker confirmed an id twice.
     twice: bool,
+    /// The tags of the answers that the flushes delivered.
+    answered: Vec<u8>,
 }
 
 impl Model {
@@ -73,11 +87,18 @@ impl Model {
         self.0.lock().twice
     }
 
-    /// Clears the flushes and the confirmed tags of the last attempt.
+    /// The tags of the delivered answers, in delivery order.
+    pub(super) fn answered(&self) -> Vec<u8> {
+        self.0.lock().answered.clone()
+    }
+
+    /// Clears the flushes, the confirmed tags, and the answers of the last
+    /// attempt.
     pub(super) fn clear(&self) {
         let mut broker = self.0.lock();
         broker.flushes.clear();
         broker.confirmed.clear();
+        broker.answered.clear();
     }
 }
 
@@ -162,6 +183,17 @@ impl Outbox<Value> for Model {
     fn stopped(&self) -> ModelError {
         ModelError::Stopped
     }
+
+    /// Records the tag of `answer`, the first byte of its request id.
+    fn answer(
+        &self,
+        answer: HeldAnswer,
+        _signal: CancelSignal<'_>,
+    ) -> impl Future<Output = ()> + Send {
+        let [tag, ..] = answer.response.header().request.into_bytes();
+        self.0.lock().answered.push(tag);
+        ready(())
+    }
 }
 
 impl Arbitrary for Answer {
@@ -174,6 +206,21 @@ impl Arbitrary for Answer {
             _ => Self::Delivers(delay),
         }
     }
+}
+
+/// A held answer whose request id repeats its tag.
+pub(super) fn answer(tag: u8) -> Result<HeldAnswer> {
+    let header = FrameHeader {
+        target: PeerId::from_bytes([0; 16]),
+        request: RequestId::from_bytes([tag; 16]),
+        subsystem: SubsystemName::try_new("held")?,
+        relay: None,
+    };
+    Ok(HeldAnswer {
+        response: PreparedResponse::Rejected(header, DropReason::EncodeFailed),
+        trace: Context::new(),
+        deadline: RequestDeadline::from_unix_micros(0),
+    })
 }
 
 /// A held record whose payload is its tag.

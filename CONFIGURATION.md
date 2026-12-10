@@ -264,9 +264,8 @@ Use runs when one key gets a backlog and each message costs a fixed amount of I/
 
 A run takes only the messages that already wait, up to `PROSODY_MAX_RUN_LENGTH`. For example, with a value of 16 and
 40 messages queued for one key, Prosody processes runs of 16, 16, and 8. A run ends before a timer, or before a record
-that deletes the key (an excise record). A message that requests a response is the last message of its run. A run also
-ends after a call that brings a batch object to its size limit. A run also ends when the next call could take the run
-past half of `PROSODY_TIMEOUT`.
+that deletes the key (an excise record). A run also ends after a call that brings a batch object to its size limit. A
+run also ends when the next call could take the run past half of `PROSODY_TIMEOUT`.
 
 The value 1 turns runs off. To turn runs on, use 16. A larger value lowers the cost of saving and flushing for each
 message of a key with a backlog. A failure then makes Prosody process more messages a second time. When runs are on, a

@@ -512,7 +512,7 @@ A merger never merges a group past the size limit of the definition, and an obje
 
 One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its prepared mergers answered. Failure demand, a result request, and a checkpoint never join a merger.
+A member starts phase 2 only after each of its prepared mergers answered. Failure demand and a checkpoint never join a merger.
 
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
 Telemetry, the scheduler, and monopolization detection count only handler time.

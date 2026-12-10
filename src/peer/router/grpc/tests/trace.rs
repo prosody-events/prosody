@@ -18,6 +18,7 @@ use color_eyre::eyre::{ensure, eyre};
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt};
 use opentelemetry_sdk::trace::SpanData;
 use std::convert::Infallible;
+use std::future::pending;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -65,6 +66,7 @@ fn the_return_leg_nests_under_the_call_that_asked_for_it() -> Result<()> {
             prepared,
             trace,
             RequestDeadline::from_unix_micros(4_102_444_800_000_000),
+            pending(),
         )
         .await;
         drop(caller);
@@ -128,6 +130,7 @@ fn the_return_leg_nests_under_the_call_that_asked_for_it() -> Result<()> {
             prepared,
             caller.context(),
             RequestDeadline::from_unix_micros(4_102_444_800_000_000),
+            pending(),
         )
         .await;
         drop(caller);

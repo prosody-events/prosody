@@ -103,6 +103,34 @@ pub(super) fn check_count(
     Ok(())
 }
 
+/// Checks the `answers` of the transport against the model, as pairs of a
+/// message index and an output. Each requesting message that the model
+/// processes got one or more answers. Each answer carries the output of the
+/// call of its own message.
+pub(super) fn check_answers(
+    script: &Script,
+    ids: &[Uuid],
+    model: &Model,
+    answers: &[(usize, usize)],
+) -> Result<()> {
+    for &(index, output) in answers {
+        ensure!(
+            index == output,
+            "message {index} got the answer of message {output}"
+        );
+    }
+    let requests = (script.messages.iter().enumerate()).filter(|&(index, &(_, step))| {
+        step == Step::Request && model.recorded.contains_key(&ids[index])
+    });
+    for (index, _) in requests {
+        ensure!(
+            answers.iter().any(|&(answered, _)| answered == index),
+            "message {index} got no answer"
+        );
+    }
+    Ok(())
+}
+
 /// Checks what each call of `leaf` read against the model, and what each
 /// first call read against the `visible` timers. It also checks these facts:
 ///

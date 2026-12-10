@@ -18,6 +18,7 @@ use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use opentelemetry::Context;
 use std::convert::Infallible;
+use std::future::pending;
 use std::io::Error;
 use strum::VariantArray;
 
@@ -54,7 +55,14 @@ fn a_codec_failure_records_the_encode_drop() -> Result<()> {
             harness.header.clone(),
             Ok(&payload),
         );
-        deliver_response(&harness.router, prepared, Context::current(), deadline()).await;
+        deliver_response(
+            &harness.router,
+            prepared,
+            Context::current(),
+            deadline(),
+            pending(),
+        )
+        .await;
         Ok::<_, color_eyre::Report>(())
     })?;
     ensure!(

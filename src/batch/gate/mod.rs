@@ -25,8 +25,9 @@ use tokio::time::Instant;
 /// The attempt gate of one session.
 ///
 /// The leaf starts each handler call on the gate, and takes the attempt out
-/// when the attempt ends. It holds the attempt's sends and timer calls, and
-/// the [`Lifecycle`] that every state handle and batch use checks.
+/// when the attempt ends. It holds the attempt's sends, timer calls, and
+/// answers, and the [`Lifecycle`] that every state handle and batch use
+/// checks.
 ///
 /// Every access checks the gate under its mutex, then again under the slot
 /// mutex. After `take_attempt`, no access can make or change an object, and
@@ -60,9 +61,9 @@ pub struct AttemptGate {
 /// count of messages of the attempt.
 ///
 /// Only the end of an attempt may join. An attempt with failure demand never
-/// joins, and neither does an attempt that requests a result, or a commit. A
-/// failing key then does not fail each group, and an answer never waits for
-/// another key. Do not exclude a key with a backlog. Under load most keys
+/// joins, and neither does a commit. A failing key then does not fail each
+/// group. An answer never waits for another key, because it flushes beside
+/// the group wait. Do not exclude a key with a backlog. Under load most keys
 /// have one, and their attempts gain most from a group flush.
 ///
 /// The default never joins. Only [`AttemptGate::take_attempt`] makes a

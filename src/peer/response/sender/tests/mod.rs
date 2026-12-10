@@ -17,7 +17,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use opentelemetry::Context;
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -138,7 +138,14 @@ impl Harness {
             },
             Ok(&payload),
         );
-        deliver_response(&*self.route, prepared, Context::current(), deadline()).await;
+        deliver_response(
+            &*self.route,
+            prepared,
+            Context::current(),
+            deadline(),
+            pending(),
+        )
+        .await;
         Ok(())
     }
 
@@ -152,7 +159,7 @@ impl Harness {
         let payload = PAYLOAD.to_vec();
         let prepared = stage::<CountingCodec, Infallible, _>(&*route, header, Ok(&payload));
         tokio::spawn(async move {
-            deliver_response(&*route, prepared, Context::current(), deadline()).await;
+            deliver_response(&*route, prepared, Context::current(), deadline(), pending()).await;
             Ok(())
         })
     }

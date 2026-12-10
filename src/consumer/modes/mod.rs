@@ -22,15 +22,14 @@ mod low_latency;
 mod pipeline;
 
 use crate::Codec;
-use crate::batch::Flushed;
-use crate::consumer::middleware::providers::FallibleCloneProvider;
-use crate::consumer::middleware::respond::{RespondHandler, Responder};
+use crate::batch::{Outbox, Tables};
+use crate::consumer::middleware::providers::{FallibleCloneProvider, LeafHandler};
+use crate::consumer::middleware::respond::{Answering, RespondHandler, respond};
 use crate::consumer::middleware::run::CallHandler;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider};
 use crate::peer::Router;
 use crate::subsystem::SubsystemName;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 /// Disables peer responses for one consumer.
 pub(crate) struct NoResponses;
@@ -79,23 +78,27 @@ impl<'a, C, R> Responding<'a, C, R> {
     }
 }
 
-impl<C, R, L, O, P> ResponsePolicy<L> for Responding<'_, C, R>
+/// The respond layer wraps the user's handler inside the leaf, so each answer
+/// goes out with the held work of its call.
+impl<C, R, H, T, O> ResponsePolicy<LeafHandler<H, T, O>> for Responding<'_, C, R>
 where
-    C: Codec<Payload = O>,
+    C: Codec<Payload = H::Output>,
     R: Router,
-    L: CallHandler<Output = Flushed<O, P>> + Clone,
-    L::Error: Sync + 'static,
-    O: Send + Sync + 'static,
-    P: Send,
+    H: FallibleHandler + Clone,
+    H::Output: Sync + 'static,
+    H::Error: Sync + 'static,
+    T: Tables,
+    O: Outbox<H::Payload>,
 {
-    type Provider = FallibleCloneProvider<RespondHandler<L, C, R::Response>>;
+    type Provider = FallibleCloneProvider<
+        LeafHandler<RespondHandler<H, C, R::Response>, T, Answering<O, R::Response>>,
+    >;
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         Some(&self.subsystem)
     }
 
-    fn into_provider(self, leaf: L) -> Self::Provider {
-        let responder = Arc::new(Responder::new(self.router.response(), self.subsystem));
-        FallibleCloneProvider::new(RespondHandler::new(leaf, responder))
+    fn into_provider(self, leaf: LeafHandler<H, T, O>) -> Self::Provider {
+        FallibleCloneProvider::new(respond(leaf, self.router.response(), self.subsystem))
     }
 }

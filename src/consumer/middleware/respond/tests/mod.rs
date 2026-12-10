@@ -1,12 +1,12 @@
 //! What the respond layer's suites share: a codec over handler output, a
-//! fixture that owns the fleet and the loopback transport, and the composed
-//! stack every cascade test drives.
+//! fixture that owns the fleet and the loopback transport, the responding
+//! leaf, and the composed stack every cascade test drives.
 //!
 //! The transport records the whole frame of every attempt, so an assertion
 //! reads a decoded frame rather than bytes. Every transport assertion runs
 //! after the direct router call returns.
 
-use super::{RespondHandler, Responder};
+use super::{Answering, RespondHandler, respond};
 use crate::codec::Codec;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
 use crate::consumer::middleware::log::LogMiddleware;
@@ -21,11 +21,11 @@ use crate::peer::response::headers::{Awaited, RequestDeadline, RequestHeaders, R
 use crate::peer::router::loopback::{Delivery, TestRouter, collect_deliveries, peer};
 use crate::subsystem::SubsystemName;
 use color_eyre::Result;
-use color_eyre::eyre::bail;
 use crossbeam_utils::CachePadded;
 use serde_json::Value;
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -67,12 +67,16 @@ thread_local! {
 #[derive(Default)]
 struct ResultProbeCodec;
 
-/// One fleet, one loopback transport, and one responder over them.
+/// One fleet and one loopback transport.
 struct Fixture<C: Codec<Payload = ()>> {
     router: TestRouter,
-    responder: Arc<Responder<C, TestRouter>>,
     deliveries: UnboundedReceiver<Delivery>,
+    codec: PhantomData<fn() -> C>,
 }
+
+/// The leaf around `H`, with the respond layer of codec `C` inside it.
+type Responding<H, C = ResultProbeCodec> =
+    LeafHandler<RespondHandler<H, C, TestRouter>, (), Answering<(), TestRouter>>;
 
 impl Codec for ResultProbeCodec {
     type Error = Infallible;
@@ -98,16 +102,28 @@ impl Codec for ResultProbeCodec {
 impl<C: Codec<Payload = ()>> Fixture<C> {
     fn new() -> Result<Self> {
         let (router, deliveries) = TestRouter::new()?;
-        let responder = Responder::new(router.clone(), SubsystemName::try_new(SUBSYSTEM)?);
         Ok(Self {
             router,
-            responder: Arc::new(responder),
             deliveries,
+            codec: PhantomData,
         })
     }
 
+    /// The leaf around `handler`, with the respond layer inside it.
+    fn leaf<H>(&self, handler: H) -> Result<Responding<H, C>>
+    where
+        H: FallibleHandler<Output = ()>,
+    {
+        let subsystem = SubsystemName::try_new(SUBSYSTEM)?;
+        Ok(respond(
+            LeafHandler::new(handler),
+            self.router.clone(),
+            subsystem,
+        ))
+    }
+
     /// The composed stack a cascade suite drives: log outside retry, retry
-    /// outside respond, respond directly around `leaf`.
+    /// outside the leaf, respond inside the leaf around `leaf`.
     ///
     /// Log sits outermost so retry runs mid-stack with a retry ceiling. That is
     /// the only composition in which a transient error can exhaust its retries,
@@ -132,10 +148,7 @@ impl<C: Codec<Payload = ()>> Fixture<C> {
         )?;
         let provider = retry
             .layer(LogMiddleware::new())
-            .with_provider(FallibleCloneProvider::new(RespondHandler::new(
-                LeafHandler::new(leaf),
-                Arc::clone(&self.responder),
-            )));
+            .with_provider(FallibleCloneProvider::new(self.leaf(leaf)?));
         Ok(provider.handler_for_partition(TOPIC.into(), PARTITION))
     }
 
@@ -143,15 +156,10 @@ impl<C: Codec<Payload = ()>> Fixture<C> {
     async fn drain(self) -> Result<Vec<Delivery>> {
         let Self {
             router,
-            responder,
             mut deliveries,
+            ..
         } = self;
-        let Some(responder) = Arc::into_inner(responder) else {
-            bail!("a responder handle outlived the stack");
-        };
-        drop(responder);
         drop(router);
-
         Ok(collect_deliveries(&mut deliveries).await)
     }
 }

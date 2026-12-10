@@ -1,6 +1,7 @@
 //! The send batch: the records that a handler sends through its context.
 
 use super::super::{BatchAccessError, CancelSignal};
+use super::Answer;
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
@@ -8,7 +9,7 @@ use crate::{Key, Topic};
 use futures::FutureExt;
 use opentelemetry::Context;
 use smallvec::SmallVec;
-use std::future::Ready;
+use std::future::{Ready, ready};
 use std::pin::pin;
 use std::time::Duration;
 use tokio::select;
@@ -90,6 +91,17 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
 
     /// The error of a flush that the signal stopped. Its result is unknown.
     fn stopped(&self) -> Self::Error;
+
+    /// Delivers one held answer, until `signal` fires. Only the outbox that
+    /// the respond layer builds gets answers, because only that layer holds
+    /// them. Every other outbox keeps this default, which delivers nothing.
+    fn answer(
+        &self,
+        _answer: Answer,
+        _signal: CancelSignal<'_>,
+    ) -> impl Future<Output = ()> + Send {
+        ready(())
+    }
 }
 
 /// A failed enqueue.

@@ -14,6 +14,7 @@ use opentelemetry::Context;
 use opentelemetry_semantic_conventions::attribute::ERROR_TYPE;
 use std::fmt::Display;
 use std::future::{Future, ready};
+use tokio::select;
 use tokio::time::{Instant, timeout_at};
 use tracing::field::Empty;
 use tracing::{Instrument, Span, debug_span, error, warn};
@@ -52,11 +53,15 @@ pub(crate) struct Then<A, B>(pub(crate) A, pub(crate) B);
 /// alone. It is a child of the trace the job carries, so the listener's
 /// `request.response.receive` — parented on the context this span's own
 /// injection writes — lands under the call that asked for the response.
+///
+/// When `stop` completes first, the delivery ends and the response drops as
+/// `stopped`.
 pub(crate) async fn deliver_response<R: ResponseRoute + PeerMetricSource>(
     router: &R,
     prepared: PreparedResponse,
     trace: Context,
     deadline: RequestDeadline,
+    stop: impl Future<Output = ()>,
 ) {
     let header = prepared.header();
     let span = debug_span!(
@@ -77,9 +82,13 @@ pub(crate) async fn deliver_response<R: ResponseRoute + PeerMetricSource>(
     let context = context_with_parent(&span, trace);
     let outcome = match prepared {
         PreparedResponse::Ready(frame) => {
-            deliver_route(router, frame, deadline, &context)
-                .instrument(span.clone())
-                .await
+            let delivery =
+                deliver_route(router, frame, deadline, &context).instrument(span.clone());
+            select! {
+                biased;
+                outcome = delivery => outcome,
+                () = stop => Err(DropReason::Stopped),
+            }
         }
         PreparedResponse::Rejected(_, reason) => Err(reason),
     };

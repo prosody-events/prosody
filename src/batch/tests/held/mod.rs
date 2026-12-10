@@ -58,8 +58,8 @@ struct Harness<'a> {
     clean: bool,
 }
 
-/// Commits and the end of the attempt flush each held record and timer call
-/// once, in order, and the first failed commit fails the attempt.
+/// Commits and the end of the attempt flush each held record, timer call, and
+/// answer once, and the first failed commit fails the attempt.
 ///
 /// The attempts run the script on one session until one attempt succeeds. A
 /// commit flushes the work so far. The `during` operations run while that flush
@@ -68,16 +68,18 @@ struct Harness<'a> {
 /// can fail.
 ///
 /// The checks:
-/// - When a commit returns `Ok`, the broker has confirmed each earlier record.
-///   The store then holds the timers of each call since the commit started. If
-///   the attempt used the probe object since the commit before, a probe object
-///   flushed.
+/// - When a commit returns `Ok`, the broker has confirmed each earlier record,
+///   and each earlier answer went out. The store then holds the timers of each
+///   call since the commit started. If the attempt used the probe object since
+///   the commit before, a probe object flushed.
 /// - A read gives the held timers.
-/// - Each flush enqueues in call order, and no id is confirmed twice.
+/// - Each flush enqueues in call order, no id is confirmed twice, and no answer
+///   goes out twice.
 /// - After a failed commit, each later commit and the attempt fail with its
 ///   error, and the current probe object aborts.
-/// - A successful attempt confirms each expected record. Its store holds the
-///   held timers. The current probe object flushes at its end.
+/// - A successful attempt confirms each expected record, and it delivers each
+///   held answer. Its store holds the held timers. The current probe object
+///   flushes at its end.
 /// - An attempt that fails at its end names the send or the timer flush. It
 ///   aborts the current probe object after its pre-flush, without a flush.
 /// - Each probe object flushes at most once, and an object whose flush returned
@@ -338,6 +340,7 @@ impl Harness<'_> {
                 context.batch(self.probe, |_| ())?;
                 self.ledger.borrow_mut().used = true;
             }
+            Op::Answer => self.ledger.borrow_mut().answer(context)?,
         }
         Ok(())
     }
@@ -366,15 +369,22 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// Runs a commit. When it returns `Ok`, three facts hold. The broker has
-    /// confirmed each tag expected before it. The store holds the timers of
-    /// each call since the start. When a use of the probe object came after
-    /// the start of the commit before, a probe object flushed.
+    /// Runs a commit. When it returns `Ok`, four facts hold. The broker has
+    /// confirmed each tag expected before it. Each answer held before it went
+    /// out. The store holds the timers of each call since the start. When a
+    /// use of the probe object came after the start of the commit before, a
+    /// probe object flushed.
     async fn commit(&self, context: &Held) -> Result<Result<(), StateAccessError>> {
-        let (before, from, used) = {
+        let (before, answers, from, used) = {
             let mut ledger = self.ledger.borrow_mut();
             let used = replace(&mut ledger.used, false);
-            (ledger.expected.clone(), ledger.states.len() - 1, used)
+            let answers = ledger.answers.clone();
+            (
+                ledger.expected.clone(),
+                answers,
+                ledger.states.len() - 1,
+                used,
+            )
         };
         let flushed = self.log.count(Call::Flush);
         let committed = commit(context).await;
@@ -383,6 +393,11 @@ impl Harness<'_> {
             ensure!(
                 before.iter().all(|tag| confirmed.contains(tag)),
                 "a commit returned before {before:?} were confirmed: {confirmed:?}"
+            );
+            let answered = self.model.answered();
+            ensure!(
+                answers.iter().all(|tag| answered.contains(tag)),
+                "a commit returned before the answers {answers:?} went out: {answered:?}"
             );
             let stored = stored(self.outer);
             ensure!(
@@ -410,6 +425,12 @@ impl Harness<'_> {
             );
         }
         ensure!(!self.model.twice(), "the broker confirmed an id twice");
+        let mut answered = self.model.answered();
+        answered.sort_unstable();
+        ensure!(
+            answered.windows(2).all(|pair| pair[0] != pair[1]),
+            "an answer went out twice: {answered:?}"
+        );
         // The latest object is the current one at the end. The commits
         // retired each earlier one.
         let calls = self.log.latest(1);
@@ -424,6 +445,11 @@ impl Harness<'_> {
                 ensure!(
                     expected.iter().all(|tag| confirmed.contains(tag)),
                     "confirmed {confirmed:?}, not {expected:?}"
+                );
+                ensure!(
+                    answered == ledger.answers,
+                    "answered {answered:?}, held {:?}",
+                    ledger.answers
                 );
                 let enqueued = self.model.flushes().concat();
                 ensure!(
