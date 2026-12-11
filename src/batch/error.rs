@@ -150,8 +150,9 @@ pub enum BatchAsyncError<E> {
 }
 
 /// A `commit()` that could not flush the attempt's batch work first. It wrote
-/// no keyed state. Prosody can already have written some held work. The
-/// attempt fails with it.
+/// no keyed state. Prosody can already have written some held work. A failed
+/// flush also fails the attempt. A refused commit fails the attempt only when
+/// the handler returns the error.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum FlushError {
     /// The commit runs inside an access closure. It fails immediately,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Result, bail, eyre};
 use crossbeam_utils::CachePadded;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -78,12 +78,13 @@ pub(super) async fn events(
                 payload: json!({ "id": format!("e{id}") }),
                 request: (step == Step::Request)
                     .then(|| {
-                        let id = RequestId::from_bytes([u8::try_from(offset).ok()?; 16]);
+                        let id = RequestId::from_bytes([u8::try_from(offset)?; 16]);
                         let deadline = RequestDeadline::from_unix_micros(4_102_444_800_000_000);
                         let request = ResultRequest::new(id, peer(1), deadline);
                         RequestHeaders::new(request, Awaited::from_iter([responder.clone()]))
+                            .ok_or_else(|| eyre!("the request of record {offset} has no awaited"))
                     })
-                    .flatten(),
+                    .transpose()?,
                 ..Default::default()
             },
             Some(&responder),

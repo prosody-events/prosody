@@ -1,6 +1,6 @@
 //! Example tests of narrow merger rules that the merger property cannot reach.
 
-use super::{Context, FAILED, GUARD, MAX_WAIT, joined, shared};
+use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups, joined};
 use crate::batch::tests::commit;
 use crate::batch::tests::probe::{
     Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
@@ -72,7 +72,7 @@ async fn left_member(fails: Step) -> Result<()> {
         ..PLAIN
     };
     let make = Make::new(1, script, &log);
-    let settings = shared(3);
+    let settings = in_groups(3);
     let (leave, guard) = match fails {
         // The factory fails one step after the join. The guard ends before
         // the group ends. A merger that calls the factory again for the
@@ -111,7 +111,7 @@ async fn a_member_dropped_after_the_close_aborts() -> Result<()> {
     let log = Log::default();
     let make = Make::new(1, PLAIN, &log);
     let (handle, tables, mergers) =
-        register(batch_async(Open(make)).max_wait(MAX_WAIT), shared(1))?;
+        register(batch_async(Open(make)).max_wait(MAX_WAIT), in_groups(1))?;
     let mut member = Box::pin(hold_one(&tables, &handle, 0));
     let queued = timeout(MAX_WAIT / 4, &mut member).await.is_err();
     ensure!(queued, "the member did not wait in the queue");
@@ -135,7 +135,7 @@ async fn a_group_needs_two_members() -> Result<()> {
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
     let (handle, tables, mergers) =
-        register(batch_async(Delayed(make)).max_wait(MAX_WAIT), shared(2))?;
+        register(batch_async(Delayed(make)).max_wait(MAX_WAIT), in_groups(2))?;
     let left = timeout(MAX_WAIT / 4, hold_one(&tables, &handle, 0));
     let stayed = timeout(GUARD, Box::pin(join(left, hold_one(&tables, &handle, 1)))).await;
     mergers.close().await;
@@ -175,7 +175,7 @@ async fn a_member_behind_a_group_flushes_alone() -> Result<()> {
         },
         &log,
     );
-    let settings = shared(4);
+    let settings = in_groups(4);
     let (handle, tables, mergers) = register(batch_async(Open(make)).max_wait(MAX_WAIT), settings)?;
     let shutdown = Context::new();
     let behind = async {
@@ -230,7 +230,7 @@ async fn a_merge_blocks_no_member() -> Result<()> {
     });
     let made = Arc::clone(&merges);
     let definition = batch(move || Slow(Arc::clone(&made))).max_wait(MAX_WAIT);
-    let (handle, tables, registered) = register(definition, shared(2))?;
+    let (handle, tables, registered) = register(definition, in_groups(2))?;
     let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second) = (attempt(), attempt());
     let merging = timeout(GUARD, async {
@@ -279,7 +279,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
         waits: false,
         freed: Arc::clone(&made),
     });
-    let settings = shared(2);
+    let settings = in_groups(2);
     let (handle, tables, mergers) = register(definition.max_wait(MAX_WAIT), settings)?;
     let handle = &handle;
     let attempt = |status, waits| {
@@ -321,7 +321,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn commit_never_joins_a_merger() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());
-    let (handle, tables, mergers) = register(batch(make).max_wait(MAX_WAIT), shared(1))?;
+    let (handle, tables, mergers) = register(batch(make).max_wait(MAX_WAIT), in_groups(1))?;
     let result = joined(&tables, |holding| async move {
         holding
             .batch(&handle, |probe| probe.hold(0, Fault::default()))
@@ -345,7 +345,7 @@ async fn commit_never_joins_a_merger() -> Result<()> {
 /// budget passes.
 #[tokio::test]
 async fn max_wait_past_flush_budget_rejects() -> Result<()> {
-    let settings = shared(1);
+    let settings = in_groups(1);
     let budget = settings.flush_budget.get();
     let definition = |max_wait| batch(Make::new(0, PLAIN, &Log::default())).max_wait(max_wait);
 

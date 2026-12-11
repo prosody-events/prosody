@@ -81,7 +81,7 @@ impl<B> Merger<B> {
     /// Waits until each member of the group reports `ready`. Returns `true`
     /// when every member reported `ready`. Returns `false` when a member
     /// leaves first, or when the signal cancels.
-    async fn all_ready(&self, signal: CancelSignal<'_>) -> bool {
+    async fn all_ready(&self, cancel: CancelSignal<'_>) -> bool {
         loop {
             let mut woken = pin!(self.wake_task.notified());
             woken.as_mut().enable();
@@ -98,7 +98,7 @@ impl<B> Merger<B> {
             }
             select! {
                 () = woken => {}
-                () = signal.on_cancel() => return false,
+                () = cancel.on_cancel() => return false,
             }
         }
     }
@@ -110,13 +110,13 @@ impl<B> Merger<B> {
 /// `ActiveGroup` guard of the merge task then ends each other answer.
 pub(super) async fn flush_group<B: Merge>(
     merger: &Merger<B>,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     mut group: B,
 ) {
     let keys = merger.members.lock().flushing.len();
     KEYS.record(u64::try_from(keys).unwrap_or(u64::MAX), &[]);
     if !merger.mock {
-        match steps(merger, signal, &mut group).await {
+        match steps(merger, cancel, &mut group).await {
             Ok(()) => return,
             Err(step) => merger.log_failure(step, keys, None),
         }
@@ -127,7 +127,7 @@ pub(super) async fn flush_group<B: Merge>(
     });
     select! {
         _ = abort => {}
-        () = signal.on_cancel() => {}
+        () = cancel.on_cancel() => {}
     }
 }
 
@@ -135,21 +135,21 @@ pub(super) async fn flush_group<B: Merge>(
 /// Returns the name of the step that failed.
 async fn steps<B: Merge>(
     merger: &Merger<B>,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     group: &mut B,
 ) -> Result<(), &'static str> {
     let name = Arc::clone(&merger.members.lock().name);
-    if let Some(pre_flush) = group.pre_flush(signal) {
-        if !step(&name, Method::PreFlush, merger, signal, pre_flush).await {
+    if let Some(pre_flush) = group.pre_flush(cancel) {
+        if !step(&name, Method::PreFlush, merger, cancel, pre_flush).await {
             return Err("pre_flush");
         }
         merger.give(Answer::PreFlushed);
-        if !merger.all_ready(signal).await {
+        if !merger.all_ready(cancel).await {
             return Err("ready");
         }
         merger.give(Answer::Approved);
     }
-    if !step(&name, Method::Flush, merger, signal, group.flush(signal)).await {
+    if !step(&name, Method::Flush, merger, cancel, group.flush(cancel)).await {
         return Err("flush");
     }
     merger.give(Answer::Exit(Exit::Covered));
@@ -162,7 +162,7 @@ fn step<B: Batch, S>(
     batch: &str,
     method: Method,
     merger: &Merger<B>,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = bool>
 where
@@ -180,5 +180,5 @@ where
     }
     drop(members);
 
-    timed(span, batch, method, Scope::Group, signal, step).map(|result| result.is_ok())
+    timed(span, batch, method, Scope::Group, cancel, step).map(|result| result.is_ok())
 }

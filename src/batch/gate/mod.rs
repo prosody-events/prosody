@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use run::RunState;
 use scope::{Epoch, Lifecycle, MiddlewareScope, Tickets};
 use std::marker::PhantomData;
-use std::mem::take;
+use std::mem::{replace, take};
 use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -83,24 +83,6 @@ pub struct AttemptView<'a> {
     scope: HandleScope,
 }
 
-/// Shows that the held work of the running call flushed under the exclusive
-/// session-gate permit. It borrows the permit, so the session gate stays held
-/// until the commit that takes it ends. Only [`AttemptView::flush`] makes it.
-#[must_use]
-pub(crate) struct Emptied<'p> {
-    /// The messages of the run whose calls have returned. The flush reads them
-    /// in the lock section that ends it, so they never include the running
-    /// call. `None` outside a run, in its first call, and for a gate that no
-    /// attempt opened.
-    pub(crate) returned: Option<EarlierCalls>,
-    permit: PhantomData<&'p ()>,
-}
-
-/// The ticket of the latest commit that asked for a serve. Only the gate makes
-/// one, from the count of asked tickets, and a serve answers it by value. A
-/// serve therefore answers only the ticket that it took, and only once.
-pub(super) struct Ticket(u32);
-
 /// The open attempt: its row and the definitions that it used. Only an
 /// attempt of a subscription with definitions has a row.
 pub(super) struct OpenAttempt {
@@ -121,6 +103,13 @@ struct State {
     /// The batch attempt. Its row has its own end, so it stays apart from
     /// `lifecycle`.
     status: AttemptStatus,
+    /// The access locks of the row of the open attempt.
+    locks: AccessLocks,
+    /// The held access locks of the last commit that waits for its serve, and
+    /// its ticket. The serve of that ticket releases them once it has taken
+    /// the objects. A serve that ends at or past the ticket releases them too,
+    /// and so does a failed serve, after which no serve runs.
+    access: (u32, Accesses),
     /// The run of the session, from its first call to its end.
     run: Option<RunState>,
     /// The held work of the open attempt. Only a use in the open attempt
@@ -163,6 +152,11 @@ impl AttemptGate {
         RunView(self)
     }
 
+    /// The view of this gate that the serve of commits uses.
+    pub(in crate::batch) fn serve_view(&self) -> ServeView<'_> {
+        ServeView(self)
+    }
+
     /// What a handle of `scope` may do now. See [`Lifecycle`].
     pub(crate) fn access(&self, scope: HandleScope) -> Access {
         self.state.lock().access(scope)
@@ -178,11 +172,17 @@ impl AttemptGate {
         if !open {
             let claim = tables.subscription().map(BatchRegistration::claim);
             let row = OptionFuture::from(claim).await;
-            self.state.lock().status = AttemptStatus::Open(OpenAttempt {
+            let mut locks = AccessLocks::default();
+            if let Some(row) = &row {
+                tables.locks(row, &mut locks);
+            }
+            let mut state = self.state.lock();
+            state.status = AttemptStatus::Open(OpenAttempt {
                 row,
                 used: 0,
                 failed: None,
             });
+            state.locks = locks;
         }
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
@@ -240,13 +240,14 @@ impl AttemptGate {
     }
 
     /// Takes the open attempt out of the gate, and records the start of its
-    /// phases. Returns the row, the work that no serve moved out, and the
-    /// [`JoinFacts`] of the phases. A gate without an open attempt stays as it
-    /// is. Only the leaf handler calls it, after its [`LiveCall`] drops. A
-    /// commit that still waits gets `Terminated`.
-    pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, Unflushed, JoinFacts)> {
-        let closed = {
+    /// phases. Returns the row, its access locks, the work that no serve
+    /// moved out, and the [`JoinFacts`] of the phases. A gate without an open
+    /// attempt stays as it is. Only the leaf handler calls it, after its
+    /// [`LiveCall`] drops. A commit that still waits gets `Terminated`.
+    pub(super) fn take_attempt(&self) -> Option<(OpenAttempt, AccessLocks, Unflushed, JoinFacts)> {
+        let (closed, access) = {
             let mut state = self.state.lock();
+            let access = take(&mut state.access);
             let unflushed = take(&mut state.held).take_unflushed();
             match take(&mut state.status) {
                 AttemptStatus::Open(open) => {
@@ -254,55 +255,21 @@ impl AttemptGate {
                         start: Instant::now(),
                     };
                     let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
-                    Some((open, unflushed, JoinFacts { messages }))
+                    let locks = take(&mut state.locks);
+                    (
+                        Some((open, locks, unflushed, JoinFacts { messages })),
+                        access,
+                    )
                 }
                 hold => {
                     state.status = hold;
-                    None
+                    (None, access)
                 }
             }
         };
+        drop(access);
         self.changed.notify_waiters();
         closed
-    }
-
-    /// Waits for a ticket that no serve answered. Then, under the gate
-    /// mutex, reads the used slots of the open row, and moves the held work
-    /// out. Returns the last ticket, which the serve answers. The serve takes
-    /// the objects after the gate mutex ends.
-    pub(super) async fn asked(&self) -> (Option<Used>, Unflushed, Ticket) {
-        loop {
-            let mut asked = pin!(self.asked.notified());
-            asked.as_mut().enable();
-            {
-                let mut guard = self.state.lock();
-                let state = &mut *guard;
-                if let AttemptStatus::Open(open) = &state.status
-                    && open.failed.is_none()
-                    && let Lifecycle::InCall(tickets) = &state.lifecycle
-                    && tickets.done < tickets.asked
-                {
-                    let ticket = Ticket(tickets.asked);
-                    return (open.used(), state.held.take_unflushed(), ticket);
-                }
-            }
-            asked.await;
-        }
-    }
-
-    /// Records the end of the serve of `ticket`, with its error if it
-    /// `failed`. Wakes the commits that wait. The leaf handler ends each serve
-    /// before it takes the attempt, so the attempt is still open.
-    pub(super) fn served(&self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
-        let mut state = self.state.lock();
-        if let AttemptStatus::Open(open) = &mut state.status {
-            open.failed = open.failed.take().or(failed);
-        }
-        if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
-            tickets.done = tickets.done.max(ticket);
-        }
-        drop(state);
-        self.changed.notify_waiters();
     }
 }
 
@@ -399,14 +366,32 @@ impl<'a> AttemptView<'a> {
         }
     }
 
+    /// Takes every access lock of the open attempt. A commit calls it before
+    /// it takes the session gate. Without an open attempt, it holds nothing.
+    pub(crate) async fn lock_accesses(&self) -> Accesses {
+        let locks = {
+            let state = self.gate.state.lock();
+            match state.status {
+                AttemptStatus::Open(_) => state.locks.clone(),
+                AttemptStatus::NotStarted | AttemptStatus::Phases { .. } => {
+                    return Accesses::default();
+                }
+            }
+        };
+        locks.lock().await
+    }
+
     /// Flushes the held work and each object that the open attempt used so
     /// far, and waits until the flush ends. When the attempt used no object
     /// and holds no work, it waits only for the serve that is due. When no
     /// attempt opened the gate, it returns immediately.
     ///
-    /// The permit proves that the flush runs under the exclusive session-gate
-    /// permit. Any permit serves, because write admission belongs to the
-    /// write.
+    /// `access` holds every access lock of the attempt, so each access that
+    /// started before the commit has ended. The flush gives the locks to the
+    /// serve of its ticket, which releases them once it has taken the
+    /// objects. The permit proves that the flush runs under the exclusive
+    /// session-gate permit. Any permit serves, because write admission
+    /// belongs to the write.
     ///
     /// # Errors
     ///
@@ -416,14 +401,16 @@ impl<'a> AttemptView<'a> {
     /// failed.
     pub(crate) async fn flush<'p>(
         &self,
+        access: Accesses,
         _permit: &'p OpPermit<'_>,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
+        let mut access = Some(access);
         loop {
             let mut served = pin!(gate.changed.notified());
             served.as_mut().enable();
-            {
+            let deposited = {
                 let mut guard = gate.state.lock();
                 let write = guard.access(self.scope) == Access::Write;
                 let state = &mut *guard;
@@ -451,7 +438,10 @@ impl<'a> AttemptView<'a> {
                 if tickets.done >= ticket {
                     return Ok(emptied());
                 }
-            }
+                let deposit = access.take().map(|access| (ticket, access));
+                deposit.map(|deposit| replace(&mut state.access, deposit))
+            };
+            drop(deposited);
             gate.asked.notify_waiters();
             served.await;
         }
@@ -490,8 +480,13 @@ pub(crate) fn phase_start<C: EventContext>(context: &C) -> Option<Instant> {
     }
 }
 
+mod locks;
 mod run;
 mod scope;
+mod serve;
 
+pub(crate) use locks::{AccessLocks, Accesses};
 pub(crate) use run::{EarlierCalls, RunView, with_run_view};
 pub(crate) use scope::{Access, CallScope, HandleScope, LiveCall};
+pub(crate) use serve::Emptied;
+pub(in crate::batch) use serve::ServeView;

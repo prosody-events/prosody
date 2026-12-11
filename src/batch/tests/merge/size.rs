@@ -1,6 +1,6 @@
 //! The size rule: when a group closes and flushes.
 
-use super::{FAILED, MAX_WAIT, joined, shared};
+use super::{FAILED, MAX_WAIT, in_groups, joined};
 use crate::batch::tests::paused;
 use crate::batch::tests::probe::Probe;
 use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, Script};
@@ -39,7 +39,7 @@ async fn closes(case: Case) -> Result<()> {
     };
     let definition = batch(Make::new(0, script, &Log::default())).max_size(case.limit);
     let (handle, tables, mergers) =
-        register(definition.max_wait(MAX_WAIT), shared(case.sizes.len()))?;
+        register(definition.max_wait(MAX_WAIT), in_groups(case.sizes.len()))?;
     let (handle, tables) = (&handle, &tables);
 
     // The size of an object is the sum of the weights of its records, so

@@ -231,12 +231,12 @@ where
         }
         Settled::Split((cause, mut records)) => {
             log_split(cause, head);
-            let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_messages());
+            let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_records());
             records.extend(rest);
             Some(Next::Replay(records))
         }
         Settled::Abandoned => {
-            for source in rest.into_iter().flat_map(|(_, rest)| rest.into_messages()) {
+            for source in rest.into_iter().flat_map(|(_, rest)| rest.into_records()) {
                 source.abort().await;
             }
             None

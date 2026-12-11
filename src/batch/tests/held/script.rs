@@ -2,7 +2,7 @@
 //! tracks the records that the broker must confirm, the application timers
 //! that the store must hold, and the first failed commit.
 
-use super::model::{Answer, Model, answer};
+use super::model::{Model, Reply, answer};
 use super::{Held, KEY, TOPIC, payload, send};
 use crate::Topic;
 use crate::batch::tests::probe::CATEGORIES;
@@ -72,14 +72,14 @@ pub(super) struct Commit {
     pub(super) dropped: Option<u8>,
 }
 
-/// The steps of each attempt, and the producer's answers and send timeout in
+/// The steps of each attempt, and the producer's replies and send timeout in
 /// milliseconds. `faults` timer writes fail with `category`. With a `tail`, a
 /// commit starts as the handler returns. With `Some(true)`, its flush starts
 /// before the call ends.
 #[derive(Clone, Debug)]
 pub(super) struct Script {
     pub(super) steps: Vec<Step>,
-    pub(super) answers: Vec<Answer>,
+    pub(super) replies: Vec<Reply>,
     pub(super) timeout: Option<u8>,
     pub(super) faults: u8,
     pub(super) category: ErrorCategory,
@@ -266,15 +266,15 @@ impl Arbitrary for Step {
 impl Arbitrary for Script {
     fn arbitrary(g: &mut Gen) -> Self {
         let steps = usize::arbitrary(g) % 10;
-        let (faulty, answers) = (bool::arbitrary(g), usize::arbitrary(g) % 10);
+        let (faulty, replies) = (bool::arbitrary(g), usize::arbitrary(g) % 10);
         Self {
             steps: (0..steps).map(|_| Step::arbitrary(g)).collect(),
-            answers: (0..answers)
+            replies: (0..replies)
                 .map(|_| {
                     if faulty {
-                        Answer::arbitrary(g)
+                        Reply::arbitrary(g)
                     } else {
-                        Answer::Delivers(u8::arbitrary(g) % 50)
+                        Reply::Delivers(u8::arbitrary(g) % 50)
                     }
                 })
                 .collect(),
@@ -287,18 +287,18 @@ impl Arbitrary for Script {
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let script = self.clone();
-        let parts = (self.steps.clone(), self.answers.clone());
-        Box::new(parts.shrink().map(move |(steps, answers)| Self {
+        let parts = (self.steps.clone(), self.replies.clone());
+        Box::new(parts.shrink().map(move |(steps, replies)| Self {
             steps,
-            answers,
+            replies,
             ..script.clone()
         }))
     }
 }
 
 /// Holds a record through the erased context of a language client. The
-/// import stays local, because the erased trait repeats the timer methods of
-/// [`EventContext`].
+/// erased trait repeats the timer methods of [`EventContext`], so only this
+/// function imports it.
 fn erased_send(context: &Held, topic: Topic, key: &str, payload: Value) -> Result<()> {
     use crate::consumer::event_context::DynEventContext;
     Ok(DynEventContext::send(context, topic, key, payload)?)

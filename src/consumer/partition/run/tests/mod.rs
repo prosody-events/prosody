@@ -169,9 +169,9 @@ fn a_checkpoint_answers_the_calls_that_it_completes() -> Result<()> {
 }
 
 /// An excise joins a run. The queue of a message, an excise, and a message
-/// forms one run of three. Through the harness, the head settles alone, and
-/// the other three records run as one. The excise is the second call of that
-/// run, and the fold calls `on_excise` for it.
+/// forms one run of three. Through the harness, a queue of four records runs
+/// the head alone, then the other three as one run. The excise is the second
+/// call of that run, and the fold calls `on_excise` for it.
 #[test]
 fn an_excise_joins_a_run() -> Result<()> {
     let steps = [Step::Count, Step::Excise, Step::Count];

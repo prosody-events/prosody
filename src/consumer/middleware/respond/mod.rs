@@ -3,34 +3,37 @@
 //! A Kafka record can name a request, a peer and the subsystems it awaits. When
 //! this consumer answers for one of them, the parsed request rides the message.
 //! This layer wraps the user's handler inside the leaf. When a call returns
-//! `Ok` for a requesting message, the layer frames the answer and holds it
-//! beside the sends and timer calls of the call. The flush that applies the
-//! work of the call delivers the answer: a `commit()` after the call returns,
-//! or phase 1 at the end of the attempt. The answers of one flush go out
-//! concurrently. They have no order among them, and no order relative to the
-//! save of the keyed state.
+//! `Ok` for a requesting message, the layer frames the answer. It holds the
+//! answer beside the sends and timer calls of the call.
 //!
-//! Prosody sends each requested answer at least once, so a retry, a split
-//! replay, or a failed save after a flush can send a second answer, and the
-//! requester keeps the first.
+//! The flush that applies the work of the call delivers the answer. That flush
+//! is a `commit()` after the call returns, or phase 1 at the end of the
+//! attempt. The answers of one flush go out concurrently. They have no order
+//! among them, and no order relative to the save of the keyed state.
+//!
+//! Prosody sends each requested answer at least once. A retry, a split replay,
+//! or a failed save after a flush can send a second answer. The requester
+//! keeps the first.
 //!
 //! A failed call holds no answer. A final failure answers from
 //! [`after_commit`](FallibleHandler::after_commit) with its category and
 //! display text in Prosody's protocol. The layer never reads an error category
-//! to make that decision, so a transient failure that exhausts its retries
-//! answers while the attempts before it stay silent. A phase failure after an
-//! `Ok` answer sends no failure answer.
+//! to make that decision. So a transient failure that exhausts its retries
+//! answers, and the attempts before it stay silent. A phase failure after an
+//! `Ok` answer sends no failure answer. When a commit of an `Ok` call fails,
+//! the attempt still delivers the held answer before it aborts.
 //!
 //! An answer reports the result of the handler, never the durability of the
-//! work behind it. Two live paths answer nothing. Dedup fires no inner call for
-//! a duplicate, so its requester waits out its deadline. A delivery can also
-//! drop. A requester therefore always needs a deadline.
+//! work behind it. Two live paths answer nothing. Dedup fires no inner call
+//! for a duplicate, so its requester waits out its deadline. A delivery can
+//! also drop. A requester therefore always needs a deadline. A split run drops
+//! the held answers of its calls, and its replay answers them.
 use super::FallibleHandler;
 use super::handler::{HandlerMethod, OnExcise, OnMessage};
 use super::providers::LeafHandler;
 use crate::Topic;
 use crate::batch::{
-    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, hold_answer,
+    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, Unsent, hold_answer,
 };
 use crate::codec::Codec;
 use crate::consumer::DemandType;
@@ -47,6 +50,7 @@ use std::convert::Infallible;
 use std::fmt::Display;
 use std::future::pending;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::Span;
@@ -55,7 +59,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 #[cfg(test)]
 mod tests;
 
-/// The metadata needed to answer one requesting message.
+/// The request of one requesting message, and the trace of its answer.
 ///
 /// The message supplies the request and trace. A deferred reload therefore
 /// answers the request in its record's trace.
@@ -64,20 +68,20 @@ mod tests;
 /// `message.span()` is never `Span::none()` and the response leg can never
 /// open as a root of its own trace.
 #[derive(Debug)]
-struct ResultDelivery {
+struct Requested {
     request: ResultRequest,
     trace: Context,
 }
 
-/// A failed result and its [`ResultDelivery`] carrier. The carrier rides to
+/// A failed result and its [`Requested`] carrier. The carrier rides to
 /// [`after_commit`](FallibleHandler::after_commit), which answers a final
 /// failure. Its error implementation keeps the display text and source.
 #[derive(Debug, Error)]
 #[error("{inner}")]
-pub(crate) struct Responded<T> {
+pub(crate) struct Failed<T> {
     #[source]
     inner: T,
-    meta: Option<ResultDelivery>,
+    meta: Option<Requested>,
 }
 
 /// Wraps the user's handler inside the leaf. It holds the answer of each call
@@ -96,11 +100,11 @@ pub(crate) struct RespondHandler<H, C, R> {
 }
 
 /// The outbox of a responding leaf: the leaf's own outbox for sends, and the
-/// route that delivers the held answers.
-#[derive(Clone)]
+/// route that delivers the held answers. The leaf clones its outbox for each
+/// call, so the route stays behind one `Arc`.
 pub(crate) struct Answering<O, R> {
     outbox: O,
-    route: R,
+    route: Arc<R>,
 }
 
 impl<H, C, R> RespondHandler<H, C, R>
@@ -109,17 +113,18 @@ where
     C: Codec<Payload = H::Output>,
     R: ResponseRoute + PeerMetricSource,
 {
-    /// Frames the answer to `delivery` from `result`.
-    fn frame<E>(&self, delivery: ResultDelivery, result: Result<&C::Payload, &E>) -> Answer
+    /// Frames the answer to `requested` from `result`.
+    fn frame<E>(&self, requested: Requested, result: Result<&C::Payload, &E>) -> Answer
     where
         E: ClassifyError + Display,
     {
-        let ResultDelivery { request, trace } = delivery;
+        let Requested { request, trace } = requested;
         let header = request.delivery_header(self.subsystem.clone());
         Answer {
             response: stage::<C, _, _>(&self.route, header, result),
             trace,
             deadline: request.deadline(),
+            unsent: Unsent::new(self.route.peer_metrics()),
         }
     }
 
@@ -131,20 +136,20 @@ where
         context: C2,
         message: ConsumerMessage<M::MessagePayload>,
         demand_type: DemandType,
-    ) -> Result<H::Output, Responded<H::Error>>
+    ) -> Result<H::Output, Failed<H::Error>>
     where
         M: HandlerMethod<H>,
         C2: EventContext<Payload = H::Payload>,
     {
         // Use the message's own span. An ambient middleware span must not
         // become the response's parent.
-        let meta = message.request().map(|request| ResultDelivery {
-            request,
-            trace: message.span().context(),
+        let meta = message.request().map(|request| {
+            let trace = message.span().context();
+            (Requested { request, trace }, context.clone())
         });
-        let result = M::call(&self.handler, context.clone(), message, demand_type).await;
+        let result = M::call(&self.handler, context, message, demand_type).await;
         match (result, meta) {
-            (Ok(output), Some(meta)) => {
+            (Ok(output), Some((meta, context))) => {
                 let answer = self.frame(meta, Ok::<_, &Infallible>(&output));
                 if hold_answer(&context, answer).is_err() {
                     DropReason::Stopped.record(self.route.peer_metrics());
@@ -152,12 +157,15 @@ where
                 Ok(output)
             }
             (Ok(output), None) => Ok(output),
-            (Err(inner), meta) => Err(Responded { inner, meta }),
+            (Err(inner), meta) => Err(Failed {
+                inner,
+                meta: meta.map(|(meta, _)| meta),
+            }),
         }
     }
 }
 
-impl<E: ClassifyError> ClassifyError for Responded<E> {
+impl<E: ClassifyError> ClassifyError for Failed<E> {
     /// This delegation is what keeps every retry, defer, settlement and marker
     /// decision exactly what it was without the layer.
     fn classify_error(&self) -> ErrorCategory {
@@ -173,7 +181,7 @@ where
     C: Codec<Payload = H::Output>,
     R: ResponseRoute + PeerMetricSource,
 {
-    type Error = Responded<H::Error>;
+    type Error = Failed<H::Error>;
     type Output = H::Output;
     type Payload = H::Payload;
 
@@ -223,7 +231,7 @@ where
         self.handler
             .on_timer(context, trigger, demand_type)
             .await
-            .map_err(|inner| Responded { inner, meta: None })
+            .map_err(|inner| Failed { inner, meta: None })
     }
 
     /// Answers a final failure after the handler's own hook. Thus, the answer
@@ -232,7 +240,7 @@ where
     where
         C2: EventContext<Payload = Self::Payload>,
     {
-        let Err(Responded {
+        let Err(Failed {
             inner,
             meta: Some(meta),
         }) = result
@@ -297,8 +305,17 @@ where
         self.outbox.stopped()
     }
 
-    async fn answer(&self, answer: Answer, signal: CancelSignal<'_>) {
-        answer.deliver(&self.route, signal.on_cancel()).await;
+    async fn answer(&self, answer: Answer, cancel: CancelSignal<'_>) {
+        answer.deliver(&*self.route, cancel.on_cancel()).await;
+    }
+}
+
+impl<O: Clone, R> Clone for Answering<O, R> {
+    fn clone(&self) -> Self {
+        Self {
+            outbox: self.outbox.clone(),
+            route: Arc::clone(&self.route),
+        }
     }
 }
 
@@ -314,7 +331,7 @@ where
     C: Codec<Payload = H::Output>,
     R: ResponseRoute + PeerMetricSource,
 {
-    let answers = route.clone();
+    let answers = Arc::new(route.clone());
     let handler = |handler| RespondHandler {
         handler,
         route,

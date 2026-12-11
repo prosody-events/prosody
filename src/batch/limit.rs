@@ -1,12 +1,10 @@
 //! The limits of a batch definition, and the load of a group member.
 
 use super::Measure;
-use super::erased::ErasedBatchError;
-use futures::future::BoxFuture;
+use super::erased::ClientSize;
 use std::iter::Sum;
 use std::num::NonZeroUsize;
 use std::ops::Add;
-use tracing::warn;
 
 /// The size reader of a batch type: [`Measure::size`], or the `size` method of
 /// a language client's object.
@@ -14,9 +12,12 @@ type SizeOf<B> = fn(&B) -> SizeRead;
 
 /// The size of one object: known now, or a read through a language client.
 /// The read keeps its own reference to the object, so no lock waits for it.
+///
+/// The two variants stay one enum. A typed read allocates nothing, and a
+/// trait with an associated future would add a trait for these two cases.
 pub(crate) enum SizeRead {
     Now(usize),
-    Client(BoxFuture<'static, Result<usize, ErasedBatchError>>),
+    Client(ClientSize),
 }
 
 /// The limits of a definition: a size, which
@@ -75,15 +76,7 @@ impl<B> Limit<B> {
             let size = match read {
                 None => 0,
                 Some(SizeRead::Now(size)) => size,
-                Some(SizeRead::Client(read)) => read.await.unwrap_or_else(|error| {
-                    warn!(
-                        %error,
-                        "The size method of a batch object of a language client failed, so \
-                         Prosody treats the object as full. The object flushes alone and ends \
-                         its run. Find why the size method failed."
-                    );
-                    usize::MAX
-                }),
+                Some(SizeRead::Client(read)) => read.read().await,
             };
             Load { size, messages }
         }

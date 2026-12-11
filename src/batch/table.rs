@@ -1,5 +1,6 @@
 //! The object tables of one subscription, and the rows that attempts claim.
 
+use super::gate::AccessLocks;
 use super::merge::Merger;
 use super::{Batch, Entry, Limit};
 use crate::error::{RetryAlert, log_at};
@@ -74,14 +75,15 @@ pub struct Table<K, B> {
 
 /// One slot: the objects of one definition for one attempt.
 ///
-/// Lock `access` before `objects`, and lock the gate mutex only after both.
-/// Hold `objects` only to move an object, or for one sync closure. Never hold
-/// it across an await.
+/// Lock `access` before the session gate and before `objects`, and lock the
+/// gate mutex only after both. Hold `objects` only to move an object, or for
+/// one sync closure. Never hold it across an await.
 pub struct Slot<B> {
-    /// An async access holds it while its closure runs. A commit and the end
-    /// of an attempt hold it while they take the current object. The current
-    /// object is out of the slot only while an async access holds it.
-    pub(super) access: Mutex<()>,
+    /// An async access holds it while its closure runs. A commit holds it
+    /// from before the session gate until its serve takes the current
+    /// object. The end of an attempt holds it while it takes the object. A
+    /// typed object is out of the slot only while an async access holds it.
+    pub(super) access: Arc<Mutex<()>>,
     pub(super) objects: SyncMutex<Objects<B>>,
 }
 
@@ -165,8 +167,8 @@ impl BatchRegistration {
             self.reentered.once(),
             batch,
             "A batch access ran inside an access of the same batch, so it would wait for itself. \
-             The access failed, and Prosody retries the event. End each access before the next \
-             access of the same batch, and before a commit."
+             The access failed. When the handler returns the error, Prosody retries the event. \
+             End each access before the next access of the same batch, and before a commit."
         );
     }
 }
@@ -253,11 +255,12 @@ impl<K, B: Batch> Table<K, B> {
         used.has(self.bit).then_some(self)
     }
 
-    /// Takes the current object out of the slot of `used`, after the async
-    /// access that holds it ends. `None` for a slot without one.
-    pub(crate) async fn take(&self, used: Used) -> Option<Entry<B>> {
+    /// Takes the current object out of the slot of `used`. `None` for a slot
+    /// without one. The caller holds the access locks of the attempt: the
+    /// serve of a commit holds those of the commit, and the end of the
+    /// attempt its own. So no async access holds the object.
+    pub(crate) fn take(&self, used: Used) -> Option<Entry<B>> {
         let slot = self.slots[used.row].load_full();
-        let _access = slot.access.lock().await;
         let (object, made_at) = {
             let mut objects = slot.objects.lock();
             (objects.current.take()?, objects.made_at)
@@ -312,6 +315,11 @@ impl<K, B: Batch> Table<K, B> {
     pub(super) fn slot(&self, row: &Row) -> Arc<Slot<B>> {
         self.slots[row.index].load_full()
     }
+
+    /// Records the access lock of the slot in `row` in `locks`.
+    pub(crate) fn lock(&self, row: &Row, locks: &mut AccessLocks) {
+        locks.set(self.bit, &self.slots[row.index].load().access, &self.name);
+    }
 }
 
 impl<B> Objects<B> {
@@ -333,7 +341,7 @@ impl<B> Objects<B> {
 impl<B> Default for Slot<B> {
     fn default() -> Self {
         Self {
-            access: Mutex::default(),
+            access: Arc::default(),
             objects: SyncMutex::default(),
         }
     }

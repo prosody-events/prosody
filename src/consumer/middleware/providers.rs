@@ -108,8 +108,8 @@ impl<H, T, O> LeafHandler<H, T, O> {
         }
     }
 
-    /// This leaf with the handler that `handler` makes from its handler, and
-    /// the outbox that `outbox` makes from its outbox.
+    /// Wraps the handler and the outbox of this leaf, and keeps its tables
+    /// and floor. The respond layer uses it to put itself inside the leaf.
     pub(crate) fn map<H2, O2>(
         self,
         handler: impl FnOnce(H) -> H2,

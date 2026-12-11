@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail, ensure, eyre};
+use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
@@ -247,11 +247,12 @@ fn an_answer_never_waits_for_the_group() -> Result<()> {
             let context = MockEventContext::new().with_session(UnavailableState::new());
             let begun = Instant::now();
             let answered = async {
-                let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await;
-                answer.ok().flatten().map(|_| begun.elapsed())
+                let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await?;
+                Ok::<_, Report>(answer.map(|_| begun.elapsed()))
             };
             let run = handler.on_run(context, script_run(&script).await?);
             let (ran, answered) = join(run, answered).await;
+            let answered = answered?;
             let took = begun.elapsed();
             mergers.close().await;
             ensure!(

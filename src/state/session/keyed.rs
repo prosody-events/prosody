@@ -362,13 +362,11 @@ where
         let session = self.clone();
         let id = self.id_for(state_type, name);
         run_to_end(self, async move {
-            let permit = session.mutate_permit().await?;
             let inner = &*session.inner;
-            let emptied = inner
-                .attempt_gate
-                .attempt_view(session.scope)
-                .flush(&permit)
-                .await?;
+            let view = inner.attempt_gate.attempt_view(session.scope);
+            let access = view.lock_accesses().await;
+            let permit = session.mutate_permit().await?;
+            let emptied = view.flush(access, &permit).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }
@@ -396,9 +394,9 @@ where
         // Rollback takes the session gate here, not in the engine. Each handle
         // path is one delegating call. The gate orders the drain with the
         // stage, promote, and drain of `commit()`. A closed session discards
-        // nothing, because the attempt stage or the settle boundary closed it. The
-        // signature cannot return `SessionClosed`, so a closed session returns
-        // `NoOp`.
+        // nothing, because the attempt stage or the settle boundary closed it.
+        // The signature cannot return `SessionClosed`, so a closed session
+        // returns `NoOp`.
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.
         if self.check_write_admission(&permit).is_err() {

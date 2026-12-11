@@ -4,9 +4,12 @@ transaction, and `flush` runs `COMMIT`. `abort` runs `ROLLBACK`. The row
 id comes from the message, so a repeat of the work writes the same rows.
 
 Each attempt that uses the batch holds one connection from the first access
-to the end of its phases. Size the pool for the attempts that can run at one
-time, which is `PROSODY_MAX_CONCURRENCY`, plus one connection for other
-work.
+to the end of its phases. A `commit()` retires the object, and the object
+keeps its connection to the end of the attempt. The next access opens a new
+transaction, so an attempt that commits k times holds k + 1 connections.
+Size the pool for the attempts that can run at one time, which is
+`PROSODY_MAX_CONCURRENCY`, and for their commits, plus one connection for
+other work.
 
 ```rust,no_run
 use prosody::batch::{AsyncFactory, AsyncHandle, BatchAsyncError};

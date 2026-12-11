@@ -92,16 +92,10 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// The error of a flush that the signal stopped. Its result is unknown.
     fn stopped(&self) -> Self::Error;
 
-    /// Delivers one held answer, until `signal` fires. Only the outbox that
-    /// the respond layer builds gets answers, because only that layer holds
-    /// them. Every other outbox keeps this default, which delivers nothing.
-    fn answer(
-        &self,
-        _answer: Answer,
-        _signal: CancelSignal<'_>,
-    ) -> impl Future<Output = ()> + Send {
-        ready(())
-    }
+    /// Delivers one held answer, until `cancel` fires. Only the outbox that
+    /// the respond layer builds has a route for answers. Another outbox
+    /// drops the answer, which counts it as stopped.
+    fn answer(&self, answer: Answer, cancel: CancelSignal<'_>) -> impl Future<Output = ()> + Send;
 }
 
 /// A failed enqueue.
@@ -196,7 +190,7 @@ impl Sends {
     pub(crate) async fn flush<P, O>(
         self,
         outbox: &O,
-        signal: CancelSignal<'_>,
+        cancel: CancelSignal<'_>,
     ) -> Result<(), O::Error>
     where
         O: Outbox<P>,
@@ -211,7 +205,7 @@ impl Sends {
                 continue;
             }
             let span = record.span();
-            match cooperative(enqueue(outbox, record, &span, deadline, signal)).await {
+            match cooperative(enqueue(outbox, record, &span, deadline, cancel)).await {
                 Ok(delivery) => waits.push((delivery, span)),
                 Err(error) => {
                     mark_failed(&span, &error);
@@ -228,7 +222,7 @@ impl Sends {
             let result = select! {
                 biased;
                 result = cooperative(delivery.as_mut()) => Some(result),
-                () = signal.on_cancel() => delivery.now_or_never(),
+                () = cancel.on_cancel() => delivery.now_or_never(),
             };
             match result {
                 Some(Ok(())) => {}
@@ -283,6 +277,15 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
     fn stopped(&self) -> BatchAccessError {
         BatchAccessError::Unregistered
     }
+
+    /// No respond layer wraps it, so it has no route for an answer.
+    fn answer(
+        &self,
+        _answer: Answer,
+        _cancel: CancelSignal<'_>,
+    ) -> impl Future<Output = ()> + Send {
+        ready(())
+    }
 }
 
 /// Enqueues `record`. A full queue waits for room until `deadline` or the
@@ -292,7 +295,7 @@ async fn enqueue<'a, P, O: Outbox<P>>(
     record: &'a Record,
     span: &Span,
     deadline: Option<Instant>,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
 ) -> Result<impl Future<Output = Result<(), O::Error>> + Send + 'a, O::Error> {
     loop {
         match outbox.enqueue(record, span) {
@@ -302,7 +305,7 @@ async fn enqueue<'a, P, O: Outbox<P>>(
             {
                 select! {
                     () = sleep(QUEUE_POLL) => {}
-                    () = signal.on_cancel() => return Err(outbox.stopped()),
+                    () = cancel.on_cancel() => return Err(outbox.stopped()),
                 }
             }
             Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => return Err(error),

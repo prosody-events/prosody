@@ -310,8 +310,9 @@ where
 
     /// Flushes the held work as a real session does, and stages nothing.
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+        let access = self.attempt_view().lock_accesses().await;
         let permit = MutatePermit::witness(self.gate.lock().await);
-        drop(self.attempt_view().flush(&permit).await?);
+        drop(self.attempt_view().flush(access, &permit).await?);
         Ok(Checkpoint {
             _permit: permit,
             completed: None,

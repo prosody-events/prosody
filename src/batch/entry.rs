@@ -11,6 +11,7 @@ use futures::future::Either;
 use std::mem::replace;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::select;
 
 /// The current object of one used definition, taken out of its slot, and
 /// its state in the phases of a commit or of the end of the attempt.
@@ -106,12 +107,18 @@ impl<B: Batch> Entry<B> {
 
     /// Phase 1. An object of a merger that `facts` lets join waits for the
     /// group pre-flush. An object at a limit does not join, and runs its own
-    /// step. When the merger gives the object back, `exit` decides its step.
-    pub(super) async fn phase_one(&mut self, facts: JoinFacts, signal: CancelSignal<'_>) -> Tally {
+    /// step. So does an object whose size read the signal cuts. When the
+    /// merger gives the object back, `exit` decides its step.
+    pub(super) async fn phase_one(&mut self, facts: JoinFacts, cancel: CancelSignal<'_>) -> Tally {
         let member = match (facts.messages(), &self.merger, &self.object) {
             (Some(messages), Some(_), Some(batch)) => {
                 let messages = messages.saturating_sub(self.made_at);
-                self.limit.member(batch, messages).await
+                let member = self.limit.member(batch, messages);
+                select! {
+                    biased;
+                    member = member => member,
+                    () = cancel.on_cancel() => None,
+                }
             }
             _ => None,
         };
@@ -120,7 +127,7 @@ impl<B: Batch> Entry<B> {
             && let Some(batch) = self.object.take()
         {
             let turn = match merger.join(batch, size) {
-                Ok(queued) => queued.wait_pre_flushed(signal).await,
+                Ok(queued) => queued.wait_pre_flushed(cancel).await,
                 Err(batch) => Err((batch, Exit::Returned)),
             };
             return match turn {
@@ -128,19 +135,19 @@ impl<B: Batch> Entry<B> {
                     self.step = Progress::GroupPreFlushed(pre_flushed);
                     self.tally()
                 }
-                Err(left) => self.exit(left, signal).await,
+                Err(left) => self.exit(left, cancel).await,
             };
         }
-        self.own_step(signal).await
+        self.own_step(cancel).await
     }
 
     /// Reports `ready` to the merger of a waiting object, and waits for the
     /// approval. After a failed group, the object runs its pre-flush alone.
-    pub(super) async fn decide(&mut self, joined: &PhaseOneOk, signal: CancelSignal<'_>) -> Tally {
+    pub(super) async fn decide(&mut self, joined: &PhaseOneOk, cancel: CancelSignal<'_>) -> Tally {
         match replace(&mut self.step, Progress::Fresh) {
             Progress::GroupPreFlushed(pre_flushed) => match pre_flushed.ready(joined).await {
                 Ok(approved) => self.step = Progress::Approved(approved),
-                Err(left) => return self.exit(left, signal).await,
+                Err(left) => return self.exit(left, cancel).await,
             },
             step => self.step = step,
         }
@@ -150,47 +157,47 @@ impl<B: Batch> Entry<B> {
     /// Phase 2: flushes a pre-flushed object, or waits for the flush of an
     /// approved group. After a failed group flush, the object runs its
     /// pre-flush and flushes alone.
-    pub(super) async fn phase_two(&mut self, _ready: &AllDecided, signal: CancelSignal<'_>) {
+    pub(super) async fn phase_two(&mut self, _ready: &AllDecided, cancel: CancelSignal<'_>) {
         match replace(&mut self.step, Progress::Fresh) {
             Progress::Approved(approved) => {
-                self.exit(approved.wait_for_flush().await, signal).await;
+                self.exit(approved.wait_for_flush().await, cancel).await;
             }
             step => self.step = step,
         }
         if let (Progress::PreFlushed, Some(batch)) = (&self.step, self.object.as_mut()) {
-            let flush = batch.flush(signal);
-            let result = call(&self.name, Method::Flush, self.scope, signal, flush).await;
+            let flush = batch.flush(cancel);
+            let result = call(&self.name, Method::Flush, self.scope, cancel, flush).await;
             self.step = Progress::after(Method::Flush, result);
         }
     }
 
     /// Puts an object that left its merger back in the entry. A covered object
     /// counts as flushed. Any other object runs its phase-1 step on its own.
-    async fn exit(&mut self, (batch, out): (B, Exit), signal: CancelSignal<'_>) -> Tally {
+    async fn exit(&mut self, (batch, out): (B, Exit), cancel: CancelSignal<'_>) -> Tally {
         self.object = Some(batch);
         match out {
             Exit::Covered => {
                 self.step = Progress::Flushed;
                 self.tally()
             }
-            Exit::Returned => self.own_step(signal).await,
+            Exit::Returned => self.own_step(cancel).await,
             Exit::NotApproved | Exit::NotFlushed => {
                 self.scope = Scope::Fallback;
-                self.own_step(signal).await
+                self.own_step(cancel).await
             }
         }
     }
 
     /// Runs the pre-flush of an object that has one, and flushes it
     /// otherwise.
-    async fn own_step(&mut self, signal: CancelSignal<'_>) -> Tally {
+    async fn own_step(&mut self, cancel: CancelSignal<'_>) -> Tally {
         if let Some(batch) = self.object.as_mut() {
-            let (method, step) = if let Some(pre_flush) = batch.pre_flush(signal) {
+            let (method, step) = if let Some(pre_flush) = batch.pre_flush(cancel) {
                 (Method::PreFlush, Either::Left(pre_flush))
             } else {
-                (Method::Flush, Either::Right(batch.flush(signal)))
+                (Method::Flush, Either::Right(batch.flush(cancel)))
             };
-            let result = call(&self.name, method, self.scope, signal, step).await;
+            let result = call(&self.name, method, self.scope, cancel, step).await;
             self.step = Progress::after(method, result);
         }
         self.tally()

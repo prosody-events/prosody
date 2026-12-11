@@ -3,7 +3,7 @@
 
 use super::erased::Erased;
 use super::subject::Typed;
-use super::{PLACES, isolation};
+use super::{GROUP_CAPACITY, isolation};
 use crate::batch::tests::probe::{PLAIN, Script, Step};
 use crate::batch::tests::status;
 use crate::consumer::DemandType;
@@ -31,10 +31,10 @@ pub(super) struct Case {
     pub(super) close: Option<Duration>,
     /// The partition that a rebalance revokes, and when.
     pub(super) revoke: Option<(usize, Duration)>,
-    /// Whether the first attempts of the keys share flushes. Only a clean
+    /// Whether the first attempts of the keys join groups. Only a clean
     /// case with no poison and no failed group sets it. A shrink keeps it,
     /// because a shrink only removes keys, attempts, events, and calls.
-    pub(super) shares: bool,
+    pub(super) joins: bool,
 }
 
 /// One key: its partition and its attempts, which run one after another.
@@ -183,15 +183,24 @@ impl Arbitrary for Case {
             defs,
             max_waits,
             capacity: if clean {
-                PLACES
+                GROUP_CAPACITY
             } else {
-                *g.choose(&[0, 1, 2, 3, 3, PLACES, PLACES, PLACES])
-                    .unwrap_or(&2)
+                *g.choose(&[
+                    0,
+                    1,
+                    2,
+                    3,
+                    3,
+                    GROUP_CAPACITY,
+                    GROUP_CAPACITY,
+                    GROUP_CAPACITY,
+                ])
+                .unwrap_or(&2)
             },
             keys,
             close: rare(g).then(|| millis(g, 1_500)),
             revoke: rare(g).then(|| (usize::from(u8::arbitrary(g)) % PARTITIONS, millis(g, 1_500))),
-            shares: kind < 2,
+            joins: kind < 2,
         }
     }
 
@@ -308,11 +317,11 @@ fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
     let case = Case {
         defs: [def(true), def(false)],
         max_waits: [Duration::ZERO, Duration::from_millis(250)],
-        capacity: PLACES,
+        capacity: GROUP_CAPACITY,
         keys: vec![key([true, false], 350), key([true, true], 150)],
         close: None,
         revoke: None,
-        shares: false,
+        joins: false,
     };
     let typed = isolation::<Typed>(case.clone());
     let erased = isolation::<Erased>(case);

@@ -2,7 +2,7 @@
 //! and the flush.
 
 use super::{Fake, Maker, boxed, definition};
-use crate::batch::erased::{BatchMethods, DynBatch, ErasedDefinition};
+use crate::batch::erased::{BatchMethods, ErasedBatchError, ErasedDefinition};
 use crate::batch::tests::probe::Probe;
 use crate::batch::tests::{Call, Fault, Log, Make, PLAIN, ProbeError, attempt, context, drain};
 use crate::batch::{
@@ -24,28 +24,38 @@ use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
 
 /// A failed flush of a client object names the definition, not the Rust
-/// type that wraps every client object.
+/// type that wraps every client object. The definition and the message of a
+/// client error give a binding the same text.
 #[tokio::test]
 async fn a_failed_flush_names_its_definition() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());
     let factory =
         Maker(move || ready(Ok(boxed(Fake::new(make.make(), BatchMethods::FLUSH)))).boxed());
-    let (handles, tables, _mergers) = register(
-        erased_set(vec![definition(Box::new(factory))?])?,
-        BatchSettings::without_groups(1),
-    )?;
+    let named = definition(Box::new(factory))?;
+    ensure!(
+        named.name() == "rows",
+        "the definition names {}",
+        named.name()
+    );
+    let error = super::gone();
+    ensure!(error.message() == error.to_string(), "the message differs");
+    let (handles, tables, _mergers) =
+        register(erased_set(vec![named])?, BatchSettings::without_groups(1))?;
     let handles = &erased_handles(handles);
     let failing = Fault {
         flush: Some(ErrorCategory::Permanent),
         ..Fault::default()
     };
-    let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let mut fail = |object: &dyn DynBatch| {
-            let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
+    let result = Box::pin(attempt(
+        &tables,
+        context(StageStatus::Ready),
+        |context| async move {
+            let lease = DynEventContext::batch(&context, &handles[0]).await?;
+            let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Probe>>();
             fake.and_then(|fake| fake.with(|probe| probe.hold(0, failing)));
-        };
-        DynEventContext::batch_async(&context, &handles[0], &mut fail).await
-    })
+            Ok::<_, ErasedBatchError>(())
+        },
+    ))
     .await;
 
     let Err(AttemptError::Phase {
@@ -94,9 +104,9 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
             .open_run(&RunIds::for_test());
 
         let called = run_call(&tables, &(), context.clone(), |holding| async move {
-            let mut hold = |_: &dyn DynBatch| ();
-            DynEventContext::batch_async(&holding, &handles[0], &mut hold)
+            DynEventContext::batch(&holding, &handles[0])
                 .await
+                .map(drop)
                 .map_err(|_| ProbeError(ErrorCategory::Transient))
         })
         .await;
@@ -114,8 +124,8 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
     Ok(())
 }
 
-/// An async access that drops while the client factory runs still ends the
-/// object that the factory returns later. The client factory runs in its own
+/// A lease that drops while the client factory runs still ends the object
+/// that the factory returns later. The client factory runs in its own
 /// runtime, as in a language client, and does not stop when Prosody stops
 /// waiting.
 #[tokio::test]
@@ -142,13 +152,16 @@ async fn a_dropped_access_aborts_its_late_object() -> Result<()> {
         BatchSettings::without_groups(1),
     )?;
     let handle = &erased_handles(handles)[0];
-    let ended = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let mut none = |_: &dyn DynBatch| ();
-        let mut access = DynEventContext::batch_async(&context, handle, &mut none).boxed();
-        let waited = (&mut access).now_or_never().is_none();
-        drop(access);
-        Ok::<_, ProbeError>(waited)
-    })
+    let ended = Box::pin(attempt(
+        &tables,
+        context(StageStatus::Ready),
+        |context| async move {
+            let mut access = DynEventContext::batch(&context, handle);
+            let waited = (&mut access).now_or_never().is_none();
+            drop(access);
+            Ok::<_, ProbeError>(waited)
+        },
+    ))
     .await;
     let Ok(flushed) = ended else {
         bail!("the attempt failed");

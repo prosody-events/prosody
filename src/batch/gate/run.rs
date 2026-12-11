@@ -26,9 +26,9 @@ use std::time::Duration;
 /// buffer when [`RunView::writes_call_layer`] returns `true`. Only a run makes
 /// [`RunIds`], so only a session in a run writes the call layer.
 pub(super) struct RunState {
-    /// The dedup ids of the run's messages.
+    /// The dedup ids of the run's records.
     ids: RunIds,
-    /// The messages, from the head, whose dedup ids a commit recorded.
+    /// The records, from the head, whose dedup ids a commit recorded.
     recorded: usize,
     /// Whether an object with work has reached its limit.
     at_limit: bool,
@@ -47,7 +47,7 @@ pub(super) struct RunState {
 pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 
 impl RunState {
-    /// The [`EarlierCalls`] messages of this run. `None` in the first call.
+    /// The [`EarlierCalls`] records of this run. `None` in the first call.
     pub(super) fn returned(&self) -> Option<EarlierCalls> {
         (self.calls > 0).then(|| EarlierCalls {
             ids: self.ids.clone(),
@@ -58,7 +58,7 @@ impl RunState {
 }
 
 impl RunView<'_> {
-    /// Puts the session in the run whose messages have the dedup ids `ids`.
+    /// Puts the session in the run whose records have the dedup ids `ids`.
     /// The dedup filter of a run calls it once, before the first call of the
     /// run.
     pub(crate) fn open_run(self, ids: &RunIds) {
@@ -153,20 +153,20 @@ impl RunView<'_> {
     }
 }
 
-/// The messages 1 to `calls` of a run, whose calls have returned. A later call
+/// The records 1 to `calls` of a run, whose calls have returned. A later call
 /// of the run runs. Only the flush of a commit makes it, in its
 /// [`Emptied`](super::Emptied) proof, so the head and the later ids always
 /// come from one run.
 pub struct EarlierCalls {
     ids: RunIds,
     calls: usize,
-    /// The messages, from the head, whose dedup ids an earlier commit
+    /// The records, from the head, whose dedup ids an earlier commit
     /// recorded. It is at most `calls`.
     recorded: usize,
 }
 
 impl EarlierCalls {
-    /// The head's dedup id, and the dedup ids of messages 2 to `calls`.
+    /// The head's dedup id, and the dedup ids of records 2 to `calls`.
     pub(crate) fn evidence(&self) -> (MessageMarker, LaterIds) {
         (
             MessageMarker::new(self.ids.head()),

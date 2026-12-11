@@ -1,5 +1,5 @@
-//! How a key takes its next unit of work when it becomes free: one message,
-//! or a run of the messages in its queue.
+//! How a key takes its next unit of work when it becomes free: one event, or
+//! a run of the records in its queue.
 
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
@@ -11,8 +11,8 @@ use crate::consumer::Keyed;
 
 /// How a free key takes its next unit of work.
 pub(crate) trait Gather<M>: Copy {
-    /// The unit that one dispatch processes. A message that found its key
-    /// free is a unit of one.
+    /// The unit that one dispatch processes. An event that found its key free
+    /// is a unit of one.
     type Unit: From<M>;
 
     /// The unit of the queue head `head`, which may take entries from the
@@ -20,18 +20,18 @@ pub(crate) trait Gather<M>: Copy {
     fn gather(self, head: M, queue: &mut VecDeque<M>) -> Self::Unit;
 }
 
-/// One message for each attempt. It contains no run code.
+/// One event for each attempt. It contains no run code.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Singles;
 
-/// Up to `limit` queued messages of one key for each attempt.
+/// Up to `limit` queued records of one key for each attempt.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Runs {
     limit: usize,
 }
 
-/// A queue entry that can join a run: a message of a key, as opposed to a
-/// timer.
+/// A queue entry that can join a run: a record of a key, which is a message
+/// or an excise, as opposed to a timer.
 pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Member> + Sized {
     /// The run member of an entry that can join a run.
     type Member: Keyed<Key = Self::Key>;
@@ -46,28 +46,28 @@ pub(crate) trait QueueEntry: Keyed<Key: PartialEq> + From<Self::Member> + Sized 
 pub(crate) enum Unit<M: QueueEntry> {
     /// One entry, processed alone.
     One(M),
-    /// Two or more messages of one key.
+    /// Two or more records of one key.
     Run(Run<M::Member>),
 }
 
-/// Two or more messages of one key, in offset order.
+/// Two or more records of one key, in offset order.
 ///
-/// A run is a prefix of its key's queue. Every message has the exact key of
+/// A run is a prefix of its key's queue. Every record has the exact key of
 /// the head, not only its hash. Only [`Runs::gather`] and [`Run::cut`] make a
 /// run, so every run holds these rules.
 pub(crate) struct Run<T> {
-    messages: RunBuf<T>,
+    records: RunBuf<T>,
 }
 
-/// The buffer of the messages of a run. It holds 16 messages inline, the run
+/// The buffer of the records of a run. It holds 16 records inline, the run
 /// length that the configuration guide recommends.
 pub(crate) type RunBuf<T> = SmallVec<[T; 16]>;
 
-/// The messages of a run after a cut: one message, or a run.
+/// The records of a run after a cut: one record, or a run.
 pub(crate) enum Rest<T> {
-    /// One message, processed alone.
+    /// One record, processed alone.
     One(T),
-    /// Two or more messages.
+    /// Two or more records.
     Run(Run<T>),
 }
 
@@ -101,54 +101,54 @@ impl<M: QueueEntry> Gather<M> for Runs {
         let Some(second) = next::<M>(queue, &head) else {
             return Unit::One(head.into());
         };
-        let mut messages: RunBuf<_> = smallvec![head, second];
-        while messages.len() < self.limit
-            && let Some(message) = next::<M>(queue, &messages[0])
+        let mut records: RunBuf<_> = smallvec![head, second];
+        while records.len() < self.limit
+            && let Some(record) = next::<M>(queue, &records[0])
         {
-            messages.push(message);
+            records.push(record);
         }
-        Unit::Run(Run { messages })
+        Unit::Run(Run { records })
     }
 }
 
 impl<M: QueueEntry> From<M> for Unit<M> {
-    fn from(message: M) -> Self {
-        Self::One(message)
+    fn from(entry: M) -> Self {
+        Self::One(entry)
     }
 }
 
 impl<T> Run<T> {
-    /// The messages, in offset order.
-    pub(crate) fn messages(&self) -> &[T] {
-        &self.messages
+    /// The records, in offset order.
+    pub(crate) fn records(&self) -> &[T] {
+        &self.records
     }
 
-    /// The messages, in offset order.
-    pub(crate) fn into_messages(self) -> RunBuf<T> {
-        self.messages
+    /// The records, in offset order.
+    pub(crate) fn into_records(self) -> RunBuf<T> {
+        self.records
     }
 
-    /// Splits the run after its first `count` messages: those messages, and
+    /// Splits the run after its first `count` records: those records, and
     /// the rest, if any. A suffix of a run is a run of the same key, so the
     /// rest keeps every rule of a run.
     pub(crate) fn cut(mut self, count: usize) -> (RunBuf<T>, Option<Rest<T>>) {
-        let count = count.min(self.messages.len());
-        let mut rest: RunBuf<T> = self.messages.drain(count..).collect();
+        let count = count.min(self.records.len());
+        let mut rest: RunBuf<T> = self.records.drain(count..).collect();
         let rest = match rest.len() {
             0 => None,
             1 => rest.pop().map(Rest::One),
-            _ => Some(Rest::Run(Self { messages: rest })),
+            _ => Some(Rest::Run(Self { records: rest })),
         };
-        (self.messages, rest)
+        (self.records, rest)
     }
 }
 
 impl<T> Rest<T> {
-    /// The messages, in offset order.
-    pub(crate) fn into_messages(self) -> RunBuf<T> {
+    /// The records, in offset order.
+    pub(crate) fn into_records(self) -> RunBuf<T> {
         match self {
-            Self::One(message) => smallvec![message],
-            Self::Run(run) => run.messages,
+            Self::One(record) => smallvec![record],
+            Self::Run(run) => run.records,
         }
     }
 }
@@ -157,18 +157,18 @@ impl<T> Rest<T> {
 impl<T: Keyed<Key: Debug>> Debug for Run<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Run")
-            .field("len", &self.messages.len())
-            .field("key", &self.messages.first().map(Keyed::key))
+            .field("len", &self.records.len())
+            .field("key", &self.records.first().map(Keyed::key))
             .finish()
     }
 }
 
-/// Takes the queue front when it is a message with the exact key of `head`.
+/// Takes the queue front when it is a record with the exact key of `head`.
 /// Any other entry stays at the front.
 fn next<M: QueueEntry>(queue: &mut VecDeque<M>, head: &M::Member) -> Option<M::Member> {
     let entry = match queue.pop_front()?.into_member() {
-        Ok(message) if message.key() == head.key() => return Some(message),
-        Ok(message) => message.into(),
+        Ok(record) if record.key() == head.key() => return Some(record),
+        Ok(record) => record.into(),
         Err(entry) => entry,
     };
     queue.push_front(entry);

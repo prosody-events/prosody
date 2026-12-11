@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::sleep;
 use uuid::Uuid;
 
 /// A keyed-state `commit()` flushes its batch work before its write, and
@@ -71,6 +72,42 @@ async fn commit_writes_no_change_after_its_flush() -> Result<()> {
         "the commit wrote {early:?} before its flush"
     );
     ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
+    Ok(())
+}
+
+/// A commit takes the access locks of the attempt before the session gate.
+/// An async access whose closure writes keyed state, and a collection commit
+/// beside it, therefore both end. The commit flushes the work of that access,
+/// and writes its change.
+///
+/// A commit that takes the session gate first waits for the access, which
+/// waits for the gate. The hang guard then fires.
+#[tokio::test(start_paused = true)]
+async fn a_commit_waits_for_an_access_that_writes_state() -> Result<()> {
+    let log = Log::default();
+    let ((.., c), tables) = subscribe(SCRIPTS, &log)?;
+    let (context, cells, key) = cart_context()?;
+    let result = guarded(attempt(&tables, context, |context| async move {
+        let cart = context.state(Registered::new(cart()))?;
+        let access = context.batch_async(&c, async |probe| {
+            sleep(Duration::from_millis(10)).await;
+            probe.hold(0, Fault::default());
+            cart.set(json!(1_u8)).await
+        });
+        let (accessed, committed) = join(access, cart.commit()).await;
+        accessed??;
+        committed?;
+        committed_json_value(&cells, key, "cart").await
+    }))
+    .await?;
+
+    let written = output(result)?;
+    ensure!(written == Some(json!(1_u8)), "the commit wrote {written:?}");
+    let ran = log.calls(2);
+    ensure!(
+        ran.starts_with(&[Call::Made, Call::Flush]),
+        "the object ran {ran:?}"
+    );
     Ok(())
 }
 

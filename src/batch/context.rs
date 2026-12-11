@@ -15,9 +15,9 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// The context of a handler call. It holds the call's sends and application
-/// timer calls until a commit or the end of the attempt. The respond layer
-/// holds the call's answer through it. It passes every
-/// other call to its inner context.
+/// timer calls until a commit or the end of the attempt. The context passes
+/// every other call to its inner context. Its session carries the scope of
+/// its call, so the respond layer holds the answer of the call through it.
 ///
 /// The context holds an application timer call while the attempt's handler
 /// call runs. A timer call on a cancelled context goes to the inner context.

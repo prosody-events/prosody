@@ -170,11 +170,6 @@ pub(super) fn check_leaf(leaf: &Leaf, script: &Script, model: &Model) -> Result<
             model.visible[*index]
         );
     }
-    let mismatched = leaf.mismatched.lock();
-    ensure!(
-        mismatched.is_empty(),
-        "the records {mismatched:?} took the handler method of the other kind"
-    );
     let (calls, hooks) = (
         leaf.calls.load(Ordering::SeqCst),
         leaf.hooks.load(Ordering::SeqCst),

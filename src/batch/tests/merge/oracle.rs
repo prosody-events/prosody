@@ -119,7 +119,7 @@ pub(super) fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log)
         }
     }
 
-    if case.shares {
+    if case.joins {
         for def in 0..2 {
             let users = case
                 .keys

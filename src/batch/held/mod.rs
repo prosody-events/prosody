@@ -7,7 +7,7 @@ mod answer;
 mod send;
 
 pub use answer::Answer;
-pub(crate) use answer::hold_answer;
+pub(crate) use answer::{Unsent, hold_answer};
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
@@ -18,7 +18,7 @@ use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
-use answer::{Answers, deliver};
+use answer::{Answers, deliver_all};
 use futures::future::{OptionFuture, join3};
 use std::mem::take;
 
@@ -89,6 +89,17 @@ impl HeldWork {
 }
 
 impl Unflushed {
+    /// Delivers only the answers, and drops the other work. An attempt whose
+    /// commit failed after an `Ok` call calls it, so that call still answers.
+    pub(crate) async fn answer<P, O>(self, outbox: &O, cancel: CancelSignal<'_>)
+    where
+        O: Outbox<P>,
+    {
+        if !self.answers.is_empty() {
+            deliver_all(self.answers, outbox, cancel).await;
+        }
+    }
+
     /// Flushes the sends, the timer calls, and the answers concurrently. A
     /// part with no work does not run. Returns the more severe failure. An
     /// answer that does not arrive is no failure of the flush.
@@ -96,7 +107,7 @@ impl Unflushed {
         self,
         context: &C,
         outbox: &O,
-        signal: CancelSignal<'_>,
+        cancel: CancelSignal<'_>,
     ) -> Option<PhaseFailure<F>>
     where
         C: EventContext,
@@ -108,11 +119,11 @@ impl Unflushed {
             answers,
         } = self;
         let sends = (!sends.is_empty())
-            .then(|| flush_held("prosody::send", signal, sends.flush(outbox, signal)));
+            .then(|| flush_held("prosody::send", cancel, sends.flush(outbox, cancel)));
         let timers = timers
             .as_ref()
-            .map(|timers| flush_held("prosody::timer", signal, context.apply_timers(timers)));
-        let answers = (!answers.is_empty()).then(|| deliver(answers, outbox, signal));
+            .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));
+        let answers = (!answers.is_empty()).then(|| deliver_all(answers, outbox, cancel));
         let (sends, timers, _answers) = join3(
             OptionFuture::from(sends),
             OptionFuture::from(timers),

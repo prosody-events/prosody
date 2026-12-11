@@ -3,9 +3,10 @@
 
 use crate::Topic;
 use crate::batch::{
-    Answer as HeldAnswer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
+    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError, Unsent,
 };
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::peer::metrics::PeerMetrics;
 use crate::peer::response::RequestId;
 use crate::peer::response::frame::FrameHeader;
 use crate::peer::response::headers::RequestDeadline;
@@ -29,7 +30,7 @@ use tracing::Span;
 /// The answer of the model producer to one enqueue. A delay is in
 /// milliseconds from the enqueue.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Answer {
+pub(super) enum Reply {
     /// The broker confirms the record after the delay.
     Delivers(u8),
     /// The delivery fails after the delay.
@@ -40,8 +41,8 @@ pub(super) enum Answer {
     Failed,
 }
 
-/// A model producer. It answers each enqueue with the next scripted answer,
-/// and with an immediate delivery when the script has no more answers. A
+/// A model producer. It answers each enqueue with the next scripted reply,
+/// and with an immediate delivery when the script has no more replies. A
 /// delivery wakes once before it completes, as a delivery report does. The
 /// tag of a send is its payload, and the tag of an excise is the text of its
 /// key.
@@ -50,7 +51,7 @@ pub(super) struct Model(Arc<Mutex<Broker>>);
 
 #[derive(Default)]
 struct Broker {
-    answers: VecDeque<Answer>,
+    replies: VecDeque<Reply>,
     timeout: Option<Duration>,
     /// The tags that the producer accepted, one list for each flush. A flush
     /// reads the send timeout once at its start, so that read starts a list.
@@ -66,9 +67,9 @@ struct Broker {
 }
 
 impl Model {
-    pub(super) fn new(answers: &[Answer], timeout: Option<Duration>) -> Self {
+    pub(super) fn new(replies: &[Reply], timeout: Option<Duration>) -> Self {
         Self(Arc::new(Mutex::new(Broker {
-            answers: answers.iter().copied().collect(),
+            replies: replies.iter().copied().collect(),
             timeout,
             ..Broker::default()
         })))
@@ -153,12 +154,12 @@ impl Outbox<Value> for Model {
             None => record.key.parse().ok(),
         };
         let mut broker = self.0.lock();
-        let (delay, delivers) = match broker.answers.pop_front() {
+        let (delay, delivers) = match broker.replies.pop_front() {
             None => (0, true),
-            Some(Answer::Delivers(delay)) => (delay, true),
-            Some(Answer::Fails(delay)) => (delay, false),
-            Some(Answer::Full) => return Err(EnqueueError::Full(ModelError::Full)),
-            Some(Answer::Failed) => return Err(EnqueueError::Failed(ModelError::Failed)),
+            Some(Reply::Delivers(delay)) => (delay, true),
+            Some(Reply::Fails(delay)) => (delay, false),
+            Some(Reply::Full) => return Err(EnqueueError::Full(ModelError::Full)),
+            Some(Reply::Failed) => return Err(EnqueueError::Failed(ModelError::Failed)),
         };
         if let Some(flush) = broker.flushes.last_mut() {
             flush.extend(tag);
@@ -185,18 +186,14 @@ impl Outbox<Value> for Model {
     }
 
     /// Records the tag of `answer`, the first byte of its request id.
-    fn answer(
-        &self,
-        answer: HeldAnswer,
-        _signal: CancelSignal<'_>,
-    ) -> impl Future<Output = ()> + Send {
+    fn answer(&self, answer: Answer, _signal: CancelSignal<'_>) -> impl Future<Output = ()> + Send {
         let [tag, ..] = answer.response.header().request.into_bytes();
         self.0.lock().answered.push(tag);
         ready(())
     }
 }
 
-impl Arbitrary for Answer {
+impl Arbitrary for Reply {
     fn arbitrary(g: &mut Gen) -> Self {
         let delay = u8::arbitrary(g) % 50;
         match u8::arbitrary(g) % 6 {
@@ -209,17 +206,18 @@ impl Arbitrary for Answer {
 }
 
 /// A held answer whose request id repeats its tag.
-pub(super) fn answer(tag: u8) -> Result<HeldAnswer> {
+pub(super) fn answer(tag: u8) -> Result<Answer> {
     let header = FrameHeader {
         target: PeerId::from_bytes([0; 16]),
         request: RequestId::from_bytes([tag; 16]),
         subsystem: SubsystemName::try_new("held")?,
         relay: None,
     };
-    Ok(HeldAnswer {
+    Ok(Answer {
         response: PreparedResponse::Rejected(header, DropReason::EncodeFailed),
         trace: Context::new(),
         deadline: RequestDeadline::from_unix_micros(0),
+        unsent: Unsent::new(&PeerMetrics::default()),
     })
 }
 

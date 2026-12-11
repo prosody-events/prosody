@@ -3,7 +3,8 @@
 
 use super::probe::Entry;
 use super::{
-    Call, Context, Fault, Handles, Log, Probe, SCRIPTS, attempt, context, output, paused, subscribe,
+    Call, Context, Fault, Handles, Log, Probe, SCRIPTS, attempt, context, guarded, output, paused,
+    subscribe,
 };
 use crate::batch::tables::Tables as _;
 use crate::batch::{BatchAccessError, BatchAsyncError, FlushError, HoldingContext};
@@ -162,6 +163,22 @@ impl Shared<'_> {
 #[test]
 fn prop_accesses_exclude_each_other() {
     QuickCheck::new().quickcheck((|script| paused(run(script))) as fn(Script) -> TestResult);
+}
+
+/// A commit holds its access locks until its serve takes the objects. An
+/// access that starts after the commit then joins the next flush, and the
+/// serve still flushes the work of the access before the commit. This case
+/// is a shrunk failure of the property above.
+#[tokio::test(start_paused = true)]
+async fn a_commit_keeps_its_locks_until_its_serve_takes_the_objects() -> Result<()> {
+    let access = |wait| Op::Async {
+        wait,
+        nested: false,
+    };
+    let script = Script {
+        tasks: vec![vec![access(1), Op::Commit], vec![access(1), access(2)]],
+    };
+    guarded(run(script)).await?
 }
 
 /// Runs the tasks of `script` in one attempt.

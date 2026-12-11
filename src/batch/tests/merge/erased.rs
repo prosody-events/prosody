@@ -3,11 +3,12 @@
 
 use super::script::{Attempt, Case, Key, Route};
 use super::subject::Subject;
-use super::{Context, FAILED, MAX_WAIT, PLACES, fault, isolation, joined, shared};
+use super::{Context, FAILED, GROUP_CAPACITY, MAX_WAIT, fault, in_groups, isolation, joined};
 use crate::batch::erased::ErasedSet;
 use crate::batch::erased::{BatchMethods, DynBatch, DynFactory, ErasedDefinition, ErasedHandle};
 use crate::batch::set::Register;
 use crate::batch::tests::erased::{Fake, Maker, limits, method, scripted};
+use crate::batch::tests::guarded;
 use crate::batch::tests::probe::{
     Call, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
@@ -32,7 +33,7 @@ use std::time::Duration;
 pub(super) struct Erased;
 
 impl Subject for Erased {
-    type Handles = (Vec<ErasedHandle>, Make);
+    type Handles = Vec<ErasedHandle>;
     type Tables = <ErasedSet as Register>::Tables;
 
     const DROP_ABORTS: bool = true;
@@ -81,30 +82,24 @@ impl Subject for Erased {
             })
             .collect::<Result<_, _>>()?;
         let (handles, tables, mergers) = register(erased_set(definitions)?, settings)?;
-        Ok(((erased_handles(handles), make(0)), tables, mergers))
+        Ok((erased_handles(handles), tables, mergers))
     }
 
     async fn hold(
         holding: &HoldingContext<Context, ()>,
-        (handles, make): &Self::Handles,
+        handles: &Self::Handles,
         def: usize,
         id: usize,
         poison: bool,
     ) -> Result<(), ProbeError> {
-        let mut output = None;
-        let mut hold = |object: &dyn DynBatch| {
-            let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
-            if poison && let Some(fake) = fake {
-                fake.refuse();
-            }
-            output = fake.and_then(|fake| fake.with(|probe| probe.hold(id, fault(poison))));
-        };
-        let mut factory = || Ok(fake(make.make(), make));
-        match def {
-            0 => DynEventContext::batch(holding, &handles[0], &mut factory, &mut hold),
-            _ => DynEventContext::batch_async(holding, &handles[1], &mut hold).await,
+        let lease = DynEventContext::batch(holding, &handles[def.min(1)])
+            .await
+            .map_err(|_| FAILED)?;
+        let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Probe>>();
+        if poison && let Some(fake) = fake {
+            fake.refuse();
         }
-        .map_err(|_| FAILED)?;
+        let output = fake.and_then(|fake| fake.with(|probe| probe.hold(id, fault(poison))));
         output.ok_or(FAILED)
     }
 }
@@ -117,14 +112,14 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let case = Case {
         defs: [PLAIN; 2],
         max_waits: [MAX_WAIT; 2],
-        capacity: PLACES,
+        capacity: GROUP_CAPACITY,
         keys: Vec::new(),
         close: None,
         revoke: None,
-        shares: false,
+        joins: false,
     };
     let log = Log::default();
-    let (handles, tables, mergers) = Erased::register(&case, &log, shared(2))?;
+    let (handles, tables, mergers) = Erased::register(&case, &log, in_groups(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
         joined(tables, move |holding| {
@@ -151,9 +146,60 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     Ok(())
 }
 
+/// A client merge that never returns stops at the cancel signal of its group.
+/// The group step then fails, and each member flushes alone. The second
+/// member stalls its merge into the group object.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_merge_stops_at_the_group_signal() -> Result<()> {
+    let case = Case {
+        defs: [PLAIN; 2],
+        max_waits: [MAX_WAIT; 2],
+        capacity: GROUP_CAPACITY,
+        keys: Vec::new(),
+        close: None,
+        revoke: None,
+        joins: false,
+    };
+    let log = Log::default();
+    let (handles, tables, mergers) = Erased::register(&case, &log, in_groups(2))?;
+    let (handles, tables) = (&handles, &tables);
+    let attempt = |id: usize| {
+        joined(tables, move |holding| {
+            HANDLER.scope((), async move {
+                let lease = DynEventContext::batch(&holding, &handles[0]).await;
+                let lease = lease.map_err(|_| FAILED)?;
+                let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Probe>>();
+                if id == 1
+                    && let Some(fake) = fake
+                {
+                    fake.stall();
+                }
+                let held = fake.and_then(|fake| fake.with(|probe| probe.hold(id, fault(false))));
+                held.ok_or(FAILED)
+            })
+        })
+    };
+    let (first, second) = guarded(join(attempt(0), attempt(1))).await?;
+    mergers.close().await;
+
+    ensure!(
+        first.is_ok() && second.is_ok(),
+        "the members gave {} and {}",
+        first.is_ok(),
+        second.is_ok()
+    );
+    let alone = (log.entries().into_iter())
+        .filter(|entry| entry.call == Call::Flush && entry.members.is_empty())
+        .count();
+    ensure!(alone == 2, "{alone} members flushed alone");
+    Ok(())
+}
+
 /// A failed group make of an async factory fails no attempt that makes its
 /// own object. The attempt makes its object with the same factory, on the
-/// task that Prosody spawns for the make.
+/// task that Prosody spawns for the make. This case is a shrunk failure of
+/// the isolation property, which reaches it with two definitions, one key,
+/// and a failed open step.
 #[test]
 fn an_own_make_survives_a_failing_group_make() {
     let script = |pre_flushes, size, fails, late| Script {
@@ -169,7 +215,7 @@ fn an_own_make_survives_a_failing_group_make() {
             script(true, 6, Some(Step::Open), true),
         ],
         max_waits: [Duration::from_millis(50), Duration::from_millis(250)],
-        capacity: PLACES,
+        capacity: GROUP_CAPACITY,
         keys: vec![Key {
             partition: 2,
             attempts: vec![Attempt {
@@ -186,7 +232,7 @@ fn an_own_make_survives_a_failing_group_make() {
         }],
         close: None,
         revoke: None,
-        shares: false,
+        joins: false,
     };
     assert!(!isolation::<Erased>(case).is_failure());
 }

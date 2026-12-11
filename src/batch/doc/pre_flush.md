@@ -7,6 +7,9 @@ ends the connection, and Postgres rolls the transaction back.
 Set `idle_in_transaction_session_timeout` on the database role. The open
 transaction then expires by itself, also when the network fails silently.
 
+A `Factory` makes an empty `Rows` for each attempt. The handler pushes one
+row for each message through `context.batch`, as in the bulk example.
+
 ```rust,no_run
 use prosody::prelude::*;
 # use thiserror::Error;

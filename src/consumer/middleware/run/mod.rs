@@ -182,7 +182,7 @@ impl<P: EventIdentity> RunRecords<P> {
         identity: DedupIdentity<'_>,
         shutdown: watch::Receiver<ShutdownPhase>,
     ) -> Self {
-        let records = run.messages();
+        let records = run.records();
         let id = |source: &Source<P>| dedup_uuid_for_record(identity, source.record());
         let ids = RunIds {
             head: id(&records[0]),
@@ -205,7 +205,7 @@ impl<P> RunRecords<P> {
 
     /// The records, in offset order.
     pub(crate) fn records(&self) -> &[Source<P>] {
-        self.run.messages()
+        self.run.records()
     }
 
     /// The dedup ids, in offset order.
@@ -220,7 +220,7 @@ impl<P> RunRecords<P> {
 
     /// The sources, in offset order.
     pub(crate) fn into_sources(self) -> RunBuf<Source<P>> {
-        self.run.into_messages()
+        self.run.into_records()
     }
 
     /// The run that ended after its calls. Pairs the head with `first`, and

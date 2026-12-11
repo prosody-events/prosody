@@ -1,7 +1,7 @@
 //! The phase floor: when the signal of the phases at the end of an attempt
 //! fires.
 
-use super::{Context, FAILED, PLACES, STALL, TIMEOUT};
+use super::{Context, FAILED, GROUP_CAPACITY, STALL, TIMEOUT};
 use crate::batch::tests::paused;
 use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, ProbeError};
 use crate::batch::{BatchSettings, attempt, batch, register};
@@ -66,7 +66,7 @@ async fn floor(case: Case) -> Result<()> {
     let settings = BatchSettings {
         rows: 1,
         flush_budget: FlushBudget::of(TIMEOUT, STALL)?,
-        capacity: PLACES,
+        capacity: GROUP_CAPACITY,
         mock: false,
     };
     let limit = settings.flush_budget.get();

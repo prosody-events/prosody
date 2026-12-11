@@ -22,7 +22,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageStatus;
 use color_eyre::eyre::{Result, bail, ensure};
 use futures::FutureExt;
-use futures::future::{BoxFuture, join, ready};
+use futures::future::{BoxFuture, join, pending, ready};
 use parking_lot::Mutex as SyncMutex;
 use std::any::Any;
 use std::array::from_fn;
@@ -43,11 +43,13 @@ pub(super) const LIMIT_KEYS: [&str; 2] = ["max_size", "max_messages"];
 /// A client object over a Rust batch. Each method locks the batch, and
 /// `post_flush` and `abort` take it. Those two, `size`, and `merge` yield
 /// once first, as a call into another runtime does. A merge of an object that
-/// refuses fails, and so does a size read of an object whose size fails.
+/// refuses fails, and a merge of an object that stalls never returns. A size
+/// read of an object whose size fails fails.
 pub(super) struct Fake<T> {
     batch: Arc<Mutex<Option<T>>>,
     methods: BatchMethods,
     refuses: AtomicBool,
+    stalls: AtomicBool,
     size_fails: Arc<AtomicBool>,
 }
 
@@ -61,7 +63,7 @@ struct Gone;
 
 /// The phase subject through the batch of a language client. Definition 0
 /// has every method but `merge`. Definition 1 has no `abort`. Definition 2
-/// has no `post_flush`, and its factory opens its objects.
+/// has no `post_flush`. Each factory makes its objects without waiting.
 pub(super) struct Erased;
 
 impl<T> Fake<T> {
@@ -70,6 +72,7 @@ impl<T> Fake<T> {
             batch: Arc::new(Mutex::new(Some(batch))),
             methods,
             refuses: AtomicBool::new(false),
+            stalls: AtomicBool::new(false),
             size_fails: Arc::default(),
         }
     }
@@ -82,6 +85,11 @@ impl<T> Fake<T> {
     /// Makes each later merge of this object fail.
     pub(super) fn refuse(&self) {
         self.refuses.store(true, Ordering::Relaxed);
+    }
+
+    /// Makes each later merge of this object wait forever.
+    pub(super) fn stall(&self) {
+        self.stalls.store(true, Ordering::Relaxed);
     }
 
     /// Runs `with` on the batch. `None` when a call holds it.
@@ -138,8 +146,13 @@ impl<T: Merge + Measure> DynBatch for Fake<T> {
             yield_now().await;
             let other = (other as &dyn Any)
                 .downcast_ref::<Self>()
-                .filter(|other| !other.refuses.load(Ordering::Relaxed))
                 .ok_or_else(gone)?;
+            if other.stalls.load(Ordering::Relaxed) {
+                pending::<()>().await;
+            }
+            if other.refuses.load(Ordering::Relaxed) {
+                return Err(gone());
+            }
             let mut batch = self.batch.lock().await;
             let Ok(other) = other.batch.try_lock() else {
                 return Err(gone());
@@ -187,7 +200,7 @@ where
 }
 
 impl Subject for Erased {
-    type Handles = (Vec<ErasedHandle>, [Make; OBJECTS]);
+    type Handles = Vec<ErasedHandle>;
     type Tables = <ErasedSet as Register>::Tables;
 
     const DROP_ABORTS: bool = true;
@@ -219,30 +232,26 @@ impl Subject for Erased {
             .collect::<Result<_, _>>()?;
         let (handles, tables, _mergers) =
             register(erased_set(definitions)?, BatchSettings::without_groups(1))?;
-        Ok(((erased_handles(handles), makes), tables))
+        Ok((erased_handles(handles), tables))
     }
 
     async fn hold(
         context: &HoldingContext<Context, ()>,
-        (handles, makes): &Self::Handles,
+        handles: &Self::Handles,
         id: usize,
         record: usize,
         fault: Fault,
     ) -> Result<(), Option<BatchAccessError>> {
-        let mut output = None;
-        let mut hold = |object: &dyn DynBatch| {
-            let fake = (object as &dyn Any).downcast_ref::<Fake<Probe>>();
-            output = fake.and_then(|fake| fake.with(|probe| probe.hold(record, fault)));
-        };
-        let mut factory = || Ok(fake(&makes[id]));
-        match id {
-            2 => DynEventContext::batch_async(context, &handles[id], &mut hold).await,
-            _ => DynEventContext::batch(context, &handles[id], &mut factory, &mut hold),
-        }
-        .map_err(|error| match error {
-            ErasedBatchError::Access(error) => Some(error),
-            ErasedBatchError::Method { .. } | ErasedBatchError::MissingMethod(_) => None,
-        })?;
+        let lease = DynEventContext::batch(context, &handles[id])
+            .await
+            .map_err(|error| match error {
+                ErasedBatchError::Access(error) => Some(error),
+                ErasedBatchError::Method { .. }
+                | ErasedBatchError::MissingMethod(_)
+                | ErasedBatchError::Cancelled => None,
+            })?;
+        let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Probe>>();
+        let output = fake.and_then(|fake| fake.with(|probe| probe.hold(record, fault)));
         output.ok_or(None)
     }
 
@@ -251,9 +260,9 @@ impl Subject for Erased {
     }
 }
 
-/// Two first accesses in one attempt each make an object, and both get the
-/// first one in the slot. The factory of the first access waits until the
-/// second access ends, so the second object reaches the slot first. The first
+/// Two first leases in one attempt each make an object, and both get the
+/// first one in the slot. The factory of the first lease waits until the
+/// second lease ends, so the second object reaches the slot first. The first
 /// object ends by abort. The attempt flushes only the second object.
 #[tokio::test]
 async fn concurrent_makes_share_one_object() -> Result<()> {
@@ -284,18 +293,25 @@ async fn concurrent_makes_share_one_object() -> Result<()> {
         BatchSettings::without_groups(1),
     )?;
     let (handles, released) = (&erased_handles(handles), &released);
-    let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let access =
-            || async { DynEventContext::batch_async(&context, &handles[0], &mut |_| ()).await };
-        let waiter = access();
-        let first = async {
-            let accessed = access().await;
-            released.notify_one();
-            accessed
-        };
-        let (second, first) = join(waiter, first).await;
-        second.and(first)
-    })
+    let result = Box::pin(attempt(
+        &tables,
+        context(StageStatus::Ready),
+        |context| async move {
+            let access = || async {
+                DynEventContext::batch(&context, &handles[0])
+                    .await
+                    .map(drop)
+            };
+            let waiter = access();
+            let first = async {
+                let accessed = access().await;
+                released.notify_one();
+                accessed
+            };
+            let (second, first) = join(waiter, first).await;
+            second.and(first)
+        },
+    ))
     .await
     .map(drop);
     ensure!(result.is_ok(), "an open failed: {:?}", result.err());
@@ -308,10 +324,10 @@ async fn concurrent_makes_share_one_object() -> Result<()> {
     Ok(())
 }
 
-/// An async access whose factory returns after the end of its attempt never
-/// runs its closure. The handler returns while the factory waits. The access
-/// then fails `Terminated`, which is `Transient`, and the made object ends by
-/// its abort.
+/// A lease whose factory returns after the end of its attempt fails. The
+/// handler returns while the factory waits. The lease then fails
+/// `Terminated`, which is `Transient`, and the made object ends by its abort.
+/// The end of the attempt does not wait for the factory.
 #[tokio::test]
 async fn a_make_past_the_attempt_fails() -> Result<()> {
     let log = Log::default();
@@ -337,18 +353,18 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
     )?;
     let (handles, mut kept) = (erased_handles(handles), None);
     let (handle, keep) = (&handles[0], &mut kept);
-    let ended = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let (context, handle) = (context.clone(), handle.clone());
-        let mut waiting = Box::pin(async move {
-            let mut ran = false;
-            let accessed =
-                DynEventContext::batch_async(&context, &handle, &mut |_| ran = true).await;
-            (accessed, ran)
-        });
-        let early = (&mut waiting).now_or_never();
-        *keep = Some((waiting, early.is_none()));
-        Ok::<_, ErasedBatchError>(())
-    })
+    let ended = Box::pin(attempt(
+        &tables,
+        context(StageStatus::Ready),
+        |context| async move {
+            let (context, handle) = (context.clone(), handle.clone());
+            let mut waiting =
+                Box::pin(async move { DynEventContext::batch(&context, &handle).await.map(drop) });
+            let early = (&mut waiting).now_or_never();
+            *keep = Some((waiting, early.is_none()));
+            Ok::<_, ErasedBatchError>(())
+        },
+    ))
     .await;
     ensure!(ended.is_ok(), "the attempt failed: {:?}", ended.err());
 
@@ -357,12 +373,12 @@ async fn a_make_past_the_attempt_fails() -> Result<()> {
     };
     ensure!(waited, "the access did not wait for its factory");
     released.notify_one();
-    let (late, ran) = waiting.await;
+    let late = waiting.await;
     let terminated = matches!(
         late,
         Err(ErasedBatchError::Access(BatchAccessError::Terminated))
     );
-    ensure!(terminated && !ran, "a late access gave {late:?}, ran {ran}");
+    ensure!(terminated, "a late lease gave {late:?}");
     let category = late.err().map(|error| error.category());
     ensure!(
         category == Some(ErasedCategory::Transient),

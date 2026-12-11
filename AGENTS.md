@@ -505,23 +505,29 @@ The leaf moves the held work out, flushes it, and runs both batch phases on the 
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
 Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush fails the checkpoint and the attempt. A checkpoint waits for each running batch access, and the flushed objects retire.
+Every path takes locks in one order: the access lock of a batch object first, then the session gate. A checkpoint takes the access locks before the session gate. Its serve releases them after it takes the objects.
+
+**Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.
+A failed checkpoint still delivers the answers of `Ok` calls. A split run drops its held answers, counts each as `stopped`, and its replay answers again.
 
 **Group flushes.** A definition whose batch implements `Merge` can have a `max_wait`. Its objects from different keys join one group, which a merger forms.
-The merger merges each object into one group object at its join, and flushes the group once.
+The merger merges each object into one group object, and flushes the group once. A typed object merges at its join. A client object merges in the first step of the group.
 A merger never merges a group past the `max_size` or the `max_messages` of the definition, and an object at a limit flushes alone.
 
 One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
-A member starts phase 2 only after each of its pre-flushed mergers answered. Failure demand and a checkpoint never join a merger.
+A member starts phase 2 only after each group of its pre-flushed objects answered. Failure demand and a checkpoint never join a group.
+"Merger" is an internal name. Public docs, errors, logs, and spans say "group".
 
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
 Telemetry, the scheduler, and monopolization detection count only handler time.
 
 **Cancel signal.** The cancel signal fires at the handler deadline, or at the phase start plus the floor, whichever is later. The floor is the least time that the phases get from their start.
-In a high-level subscription, the floor is the flush budget. It also includes the longest merger wait when the objects can join a merger.
+In a high-level subscription, the floor is the flush budget. It also includes the longest `max_wait` when the objects can join a group.
 A leaf without batches has a floor of zero. Mergers close after the consumer stops.
 
-**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches only the client object, inside an access closure.
+**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches the client object only through an `ErasedLease`, for one scope of the client.
+A lease holds the access lock, so a checkpoint waits for it. The binding refuses a checkpoint inside its own scope, and closes its client reference when the scope ends.
 The erased batch, the erased context, and the erased client are the only places that use `dyn` for batches.
 Every call into client code returns a future. A group merges its members through the client in its first step, and reads sizes asynchronously.
 Core runs each client factory on a task of its own, so a dropped access never leaks the object that the factory returns.

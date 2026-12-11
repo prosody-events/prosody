@@ -1,12 +1,15 @@
 //! The producer as the outbox of the sends that a handler holds.
 
 use super::{ProducerError, ProsodyProducer};
-use crate::batch::{BatchAccessError, EnqueueError, Outbox, Record, SendError};
+use crate::batch::{
+    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
+};
 use crate::codec::SerializeBufGuard;
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::util::Timeout;
+use std::future::ready;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,5 +100,14 @@ where
 
     fn stopped(&self) -> Self::Error {
         ProducerError::Kafka(KafkaError::Canceled)
+    }
+
+    /// No respond layer wraps it, so it has no route for an answer.
+    fn answer(
+        &self,
+        _answer: Answer,
+        _cancel: CancelSignal<'_>,
+    ) -> impl Future<Output = ()> + Send {
+        ready(())
     }
 }

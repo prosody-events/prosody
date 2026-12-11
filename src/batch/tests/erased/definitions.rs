@@ -1,7 +1,7 @@
 //! The rules of client definitions: their option keys, the methods of
 //! their classes and objects, and the order of their handles.
 
-use super::{Fake, NO_KEYS, boxed, definition, opener};
+use super::{Fake, Maker, NO_KEYS, boxed, definition, opener};
 use crate::batch::erased::{BatchMethods, ErasedBatchError, ErasedDefinition};
 use crate::batch::set::MAX_DEFINITIONS;
 use crate::batch::tests::{Call, Log, Make, PLAIN, attempt, context, drain};
@@ -13,12 +13,16 @@ use crate::consumer::event_context::DynEventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::StageStatus;
 use crate::test_util::capture_events;
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, bail, ensure};
+use futures::FutureExt;
+use futures::future::{pending, ready};
 use parking_lot::Mutex as SyncMutex;
 use quickcheck::QuickCheck;
 use std::sync::Arc;
 use std::thread::scope;
 use std::time::Duration;
+use tokio::select;
+use tokio::sync::oneshot;
 use tracing::Level;
 
 /// The option keys that a generated definition draws from. The first three
@@ -136,12 +140,16 @@ async fn erased_handles_keep_the_order_of_their_definitions() -> Result<()> {
         let (handles, tables, _mergers) = register(set?, BatchSettings::without_groups(1))?;
         let handles = erased_handles(handles);
         ensure!(handles.len() == count, "{} handles", handles.len());
-        let accessed = attempt(&tables, context(StageStatus::Ready), |context| async move {
-            for handle in handles.iter().flat_map(|handle| [handle, handle]) {
-                DynEventContext::batch_async(&context, handle, &mut |_| ()).await?;
-            }
-            Ok::<_, ErasedBatchError>(())
-        })
+        let accessed = Box::pin(attempt(
+            &tables,
+            context(StageStatus::Ready),
+            |context| async move {
+                for handle in handles.iter().flat_map(|handle| [handle, handle]) {
+                    DynEventContext::batch(&context, handle).await?;
+                }
+                Ok::<_, ErasedBatchError>(())
+            },
+        ))
         .await;
         ensure!(accessed.is_ok(), "an access failed");
         let order = order.lock().clone();
@@ -166,22 +174,28 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
     for (max_wait, max_size, methods, missing) in shapes {
         let log = Log::default();
         let make = Make::new(0, PLAIN, &log);
-        let opener = opener(&Arc::default(), 0);
+        let factory = Maker(move || ready(Ok(boxed(Fake::new(make.make(), methods)))).boxed());
+        let factory = Box::new(factory);
         let definition =
-            ErasedDefinition::new("rows", opener, None, NO_KEYS, max_wait, max_size, None)?;
+            ErasedDefinition::new("rows", factory, None, NO_KEYS, max_wait, max_size, None)?;
         let settings = BatchSettings {
             capacity: 2,
             ..BatchSettings::without_groups(1)
         };
         let (handles, tables, _mergers) = register(erased_set(vec![definition])?, settings)?;
-        let (handles, make) = (&erased_handles(handles), &make);
+        let handles = &erased_handles(handles);
 
         for (level, logs) in [(Level::ERROR, 1), (Level::ERROR, 0), (Level::WARN, 1)] {
             let (events, _guard) = capture_events(level);
-            let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
-                let mut make = || Ok(boxed(Fake::new(make.make(), methods)));
-                DynEventContext::batch(&context, &handles[0], &mut make, &mut |_| ())
-            })
+            let result = Box::pin(attempt(
+                &tables,
+                context(StageStatus::Ready),
+                |context| async move {
+                    DynEventContext::batch(&context, &handles[0])
+                        .await
+                        .map(drop)
+                },
+            ))
             .await;
             let misshaped = matches!(
                 &result,
@@ -207,28 +221,38 @@ async fn misshaped_objects_fail_transient_and_alert_once() -> Result<()> {
     Ok(())
 }
 
-/// A misshaped object that drops on a thread outside the runtime, as on the
-/// thread of a language client, still ends by its abort.
+/// A client object whose last holder is a lease that drops on a thread
+/// outside the runtime, as on the thread of a language client, still ends by
+/// its abort. The attempt drops while the lease lives, so the lease holds the
+/// last reference to the object.
 #[tokio::test]
-async fn a_misshaped_object_aborts_off_the_runtime() -> Result<()> {
+async fn a_lease_dropped_off_the_runtime_aborts_its_object() -> Result<()> {
     let log = Log::default();
     let make = Make::new(0, PLAIN, &log);
-    let opener = opener(&Arc::default(), 0);
-    let definition = definition(opener)?;
+    let methods = BatchMethods::FLUSH | BatchMethods::ABORT;
+    let factory = Maker(move || ready(Ok(boxed(Fake::new(make.make(), methods)))).boxed());
     let (handles, tables, _mergers) = register(
-        erased_set(vec![definition])?,
+        erased_set(vec![definition(Box::new(factory))?])?,
         BatchSettings::without_groups(1),
     )?;
-    let (handles, make) = (&erased_handles(handles), &make);
-    let result = attempt(&tables, context(StageStatus::Ready), |context| async move {
-        let mut misshaped = || Ok(boxed(Fake::new(make.make(), BatchMethods::ABORT)));
-        let access = || DynEventContext::batch(&context, &handles[0], &mut misshaped, &mut |_| ());
-        let accessed = scope(|scope| scope.spawn(access).join());
-        accessed.unwrap_or(Err(ErasedBatchError::Access(BatchAccessError::Terminated)))
-    })
-    .await;
-    ensure!(result.is_err(), "a misshaped object served its attempt");
+    let handle = &erased_handles(handles)[0];
+    let (sender, kept) = oneshot::channel();
+    let attempted = attempt(&tables, context(StageStatus::Ready), |context| async move {
+        let lease = DynEventContext::batch(&context, handle).await?;
+        sender
+            .send(lease)
+            .map_err(|_| BatchAccessError::Terminated)?;
+        pending::<()>().await;
+        Ok::<_, ErasedBatchError>(())
+    });
+    let lease = select! {
+        biased;
+        lease = kept => lease?,
+        _ = attempted => bail!("the attempt ended"),
+    };
 
+    let dropped = scope(|scope| scope.spawn(move || drop(lease)).join());
+    ensure!(dropped.is_ok(), "the client thread panicked");
     drain(&log).await;
     let ended = [Call::Made, Call::Abort, Call::Dropped];
     ensure!(log.calls(0) == ended, "calls {:?}", log.calls(0));

@@ -110,9 +110,6 @@ pub(super) struct Leaf {
     /// The messages whose checkpoint returned `Ok`, each with the count of
     /// dedup records then.
     pub(super) committed: Arc<Mutex<Vec<(usize, usize)>>>,
-    /// The indices whose call took the handler method of the other record
-    /// kind: `on_message` for an excise, or `on_excise` for a message.
-    pub(super) mismatched: Arc<Mutex<Vec<usize>>>,
     /// The dedup store of the harness that checks the leaf.
     pub(super) dedup: RecordingDedup,
     signal: Option<Signal>,
@@ -147,7 +144,6 @@ impl Leaf {
             commits: Arc::default(),
             aborts: Arc::default(),
             committed: Arc::default(),
-            mismatched: Arc::default(),
             dedup: RecordingDedup::new(),
             signal,
             handle: None,
@@ -161,18 +157,15 @@ impl Leaf {
         Self { handle, ..self }
     }
 
-    /// Runs the step of the record at `offset`, which an excise call reaches
-    /// when `excise` holds.
+    /// Runs the step of the record at `offset`. The payload types of
+    /// `on_message` and `on_excise` differ, so no record reaches the handler
+    /// method of the other kind.
     async fn record<C: EventContext<Payload = Value>>(
         &self,
         context: C,
         offset: i64,
-        excise: bool,
     ) -> Result<usize, TestError> {
         let index = usize::try_from(offset).map_err(|_| TestError(ErrorCategory::Terminal))?;
-        if (self.script.messages[index].1 == Step::Excise) != excise {
-            self.mismatched.lock().push(index);
-        }
         self.run(context, index).await.map(|()| index)
     }
 
@@ -298,7 +291,7 @@ impl FallibleHandler for Leaf {
     where
         C: EventContext<Payload = Value>,
     {
-        self.record(context, message.offset(), false).await
+        self.record(context, message.offset()).await
     }
 
     async fn on_excise<C>(
@@ -310,7 +303,7 @@ impl FallibleHandler for Leaf {
     where
         C: EventContext<Payload = Value>,
     {
-        self.record(context, message.offset(), true).await
+        self.record(context, message.offset()).await
     }
 
     /// The harness sends only records.

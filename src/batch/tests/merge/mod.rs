@@ -60,7 +60,7 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 
 /// The member capacity of a subscription whose mergers have room for every
 /// member.
-const PLACES: usize = 128;
+const GROUP_CAPACITY: usize = 128;
 
 /// The failure of a merger test step.
 const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
@@ -121,7 +121,7 @@ struct Harness<'a, S: Subject> {
 /// - An attempt that may not join a merger never reaches a group.
 /// - A member that leaves a group without a pre-flush before its flush ends the
 ///   group.
-/// - A clean run shares at least one flush.
+/// - A clean run flushes at least one group.
 ///
 /// The time and close rules:
 /// - No attempt passes the timeout plus three flush budgets.
@@ -376,9 +376,9 @@ where
 }
 
 /// Batch settings of `rows` rows whose mergers have room for every member.
-fn shared(rows: usize) -> BatchSettings {
+fn in_groups(rows: usize) -> BatchSettings {
     BatchSettings {
-        capacity: PLACES,
+        capacity: GROUP_CAPACITY,
         ..BatchSettings::without_groups(rows)
     }
 }

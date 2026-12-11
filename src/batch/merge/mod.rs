@@ -87,8 +87,9 @@ struct Members<B> {
     queue: VecDeque<(usize, MemberSize)>,
     /// The indexes of the members whose objects the group of the merge task
     /// merged, with their sizes, in join order. Each joined before every
-    /// queued member. Only a merge adds a member, so the group holds the work
-    /// of each grouped member. It is empty while the merge task holds no
+    /// queued member. Only a merge adds a member. A typed merge copies the
+    /// work of the member at once. A client batch keeps the member, and its
+    /// first group step merges it. It is empty while the merge task holds no
     /// group.
     grouped: Vec<(usize, MemberSize)>,
     /// The indexes of the members of the group that runs, in join order. Empty
@@ -249,8 +250,8 @@ impl Mergers {
         }
     }
 
-    /// Builds a merger for the objects of the batch `name`, with one record for each
-    /// unit of the group capacity of `subscription`. Gives the merger to
+    /// Builds a merger for the objects of the batch `name`, with one record for
+    /// each unit of the group capacity of `subscription`. Gives the merger to
     /// `table`, and starts its task. No merger exists without the task that
     /// serves it.
     pub(super) fn open<K: Source<Batch: Merge>>(

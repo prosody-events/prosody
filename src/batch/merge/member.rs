@@ -128,12 +128,12 @@ impl<B: Batch> Queued<B> {
     /// [`PreFlushedMember`] when the group ran its pre-flush, and the object
     /// otherwise.
     ///
-    /// The member takes its object back and runs it as its own when `signal`
+    /// The member takes its object back and runs it as its own when `cancel`
     /// has fired, or when its `max_wait` ends while a group runs. Once a group
     /// holds the object, the member waits for the group.
     pub(crate) async fn wait_pre_flushed(
         self,
-        signal: CancelSignal<'_>,
+        cancel: CancelSignal<'_>,
     ) -> Result<PreFlushedMember<B>, (B, Exit)> {
         let Token { merger, member } = &self.0;
         let joined = merger.members.lock().records[*member].joined;
@@ -141,13 +141,13 @@ impl<B: Batch> Queued<B> {
         let turn = loop {
             let mut woken = pin!(merger.wake_members[*member].notified());
             woken.as_mut().enable();
-            if let Some(turn) = self.poll_pre_flushed(signal.should_cancel(), deadline) {
+            if let Some(turn) = self.poll_pre_flushed(cancel.should_cancel(), deadline) {
                 break turn;
             }
             select! {
                 () = woken => {}
                 () = sleep_until(deadline), if Instant::now() < deadline => {}
-                () = signal.on_cancel(), if !signal.should_cancel() => {}
+                () = cancel.on_cancel(), if !cancel.should_cancel() => {}
             }
         };
         WAIT.record(joined.elapsed().as_secs_f64(), &[]);

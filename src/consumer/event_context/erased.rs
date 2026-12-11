@@ -2,7 +2,7 @@
 
 use crate::Topic;
 use crate::batch::BatchAccessError;
-use crate::batch::erased::{DynBatch, ErasedBatchError, ErasedHandle};
+use crate::batch::erased::{ErasedBatchError, ErasedHandle, ErasedLease};
 use crate::state::erased::Erased;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -32,9 +32,8 @@ impl Error for BoxEventContextError {}
 /// (boxed by `#[async_trait]`), `should_cancel` is a synchronous `bool`, and
 /// the seven keyed-state vend methods are synchronous fallible `fn`s returning
 /// a boxed erased handle (`Result<Box<dyn Dyn*State>, ErasedStateError>`).
-/// `batch` takes its factory and its access as `&mut dyn FnMut`, and
-/// `batch_async` is an `async fn` boxed by `#[async_trait]`. `send` and
-/// `excise` are synchronous and take plain values.
+/// `batch` is an `async fn` boxed by `#[async_trait]`, and returns an owned
+/// lease. `send` and `excise` are synchronous and take plain values.
 #[async_trait]
 pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The message payload type events on this context carry; mirrors
@@ -84,46 +83,19 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// partition shutdown).
     fn should_cancel(&self) -> bool;
 
-    /// The erased form of [`EventContext::batch`] for a language client.
-    /// `make` makes the object at the first access in the attempt, on the
-    /// caller's thread. Prosody calls `access` once, with the object, under
-    /// the slot mutex. In `access`, downcast the object and keep a reference
-    /// to it. Run no client code there. Prosody ends the object as
-    /// [`DynBatch::abort`] describes.
-    ///
-    /// A factory that makes its object with I/O, such as a database
-    /// transaction, has no `make` here. Its binding refuses this access with
-    /// its own error, and the user calls the async accessor.
+    /// The erased form of [`EventContext::batch_async`] for a language
+    /// client: a lease on the attempt's object for one scope of the client.
+    /// The definition's factory makes the object at the first lease in the
+    /// attempt. Later leases get the same object, until a commit retires it.
+    /// [`ErasedLease`] states the rules of the scope.
     ///
     /// # Errors
     ///
     /// Returns [`ErasedBatchError::Access`] for the reasons of
-    /// [`EventContext::batch`]. Returns the error of `make`, or
+    /// [`EventContext::batch_async`]. Returns the error of the factory, or
     /// [`ErasedBatchError::MissingMethod`] when its object lacks a method
     /// that the definition needs.
-    fn batch(
-        &self,
-        handle: &ErasedHandle,
-        make: &mut dyn FnMut() -> Result<Box<dyn DynBatch>, ErasedBatchError>,
-        access: &mut dyn for<'b> FnMut(&'b dyn DynBatch),
-    ) -> Result<(), ErasedBatchError>;
-
-    /// The erased form of [`EventContext::batch_async`] for a language
-    /// client. The definition's factory makes the object at the first access
-    /// in the attempt. Concurrent first accesses can each make an object.
-    /// Each access then gets the same object. Prosody ends every other object
-    /// as [`DynBatch::abort`] describes. Prosody calls `access` as
-    /// [`batch`](Self::batch) does.
-    ///
-    /// # Errors
-    ///
-    /// See [`batch`](Self::batch). The factory's error takes the place of
-    /// the error of `make`.
-    async fn batch_async(
-        &self,
-        handle: &ErasedHandle,
-        access: &mut (dyn for<'b> FnMut(&'b dyn DynBatch) + Send),
-    ) -> Result<(), ErasedBatchError>;
+    async fn batch(&self, handle: &ErasedHandle) -> Result<ErasedLease, ErasedBatchError>;
 
     /// The erased form of [`EventContext::send`]: holds a record for `topic`
     /// and `key` until the next commit or the end of the attempt.
@@ -291,27 +263,11 @@ where
         EventContext::should_cancel(self)
     }
 
-    fn batch(
-        &self,
-        handle: &ErasedHandle,
-        make: &mut dyn FnMut() -> Result<Box<dyn DynBatch>, ErasedBatchError>,
-        access: &mut dyn for<'b> FnMut(&'b dyn DynBatch),
-    ) -> Result<(), ErasedBatchError> {
+    async fn batch(&self, handle: &ErasedHandle) -> Result<ErasedLease, ErasedBatchError> {
         let session = self
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| BatchAccessError::Terminated)?;
-        handle.access(&session.attempt_view(), make, access)
-    }
-
-    async fn batch_async(
-        &self,
-        handle: &ErasedHandle,
-        access: &mut (dyn for<'b> FnMut(&'b dyn DynBatch) + Send),
-    ) -> Result<(), ErasedBatchError> {
-        let session = self
-            .state(Registered::new(LifecycleAccess))
-            .map_err(|_| BatchAccessError::Terminated)?;
-        handle.access_async(&session.attempt_view(), access).await
+        handle.lease(&session.attempt_view()).await
     }
 
     fn send(

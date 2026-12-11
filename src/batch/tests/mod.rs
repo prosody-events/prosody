@@ -162,14 +162,19 @@ fn paused(work: impl Future<Output = color_eyre::Result<()>>) -> TestResult {
     )
 }
 
-/// The flush step of a commit, under the session gate.
+/// The flush step of a commit: the access locks, then the session gate.
 async fn commit<C>(context: &C) -> Result<(), StateAccessError>
 where
     C: EventContext<State = UnavailableState<Value>>,
 {
     let session = context.state(Registered::new(LifecycleAccess))?;
+    let access = session.attempt_view().lock_accesses().await;
     let permit = session.gate().lock().await;
-    session.attempt_view().flush(&permit).await.map(drop)
+    session
+        .attempt_view()
+        .flush(access, &permit)
+        .await
+        .map(drop)
 }
 
 /// A context whose stage returns `status`.

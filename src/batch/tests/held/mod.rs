@@ -2,22 +2,21 @@
 //! the attempt gate. The work is sends against a model producer, timer calls
 //! against the mock timer store, and a probe object.
 
+mod delivery;
 mod model;
 mod script;
 
 use super::{
-    Call, Context, Log, Make, ProbeError, SCRIPTS, attempt, commit, context, output, paused,
-    subscribe, within,
+    Call, Context, Log, Make, ProbeError, SCRIPTS, attempt, commit, context, guarded, output,
+    paused, subscribe, within,
 };
 use crate::batch::attempt as batch_attempt;
-use crate::batch::held::Sends;
-use crate::batch::signal::Canceller;
 use crate::batch::{
     AttemptError, BatchAccessError, Flushed, Handle, HoldingContext, PhaseFailure, SendError,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
-use crate::error::ClassifyError;
+use crate::error::ErrorCategory;
 use crate::state::access::StateAccessError;
 use crate::state::session::StageStatus;
 use crate::state::tests::support::UnavailableState;
@@ -26,9 +25,9 @@ use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::{OptionFuture, join3};
 use futures::poll;
-use model::{Answer, Model, ModelError, record};
+use model::{Model, Reply};
 use quickcheck::{QuickCheck, TestResult};
-use script::{Commit, Ledger, Op, Script, Step};
+use script::{Commit, Ledger, Op, Script, Step, Timer};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fmt::Display;
@@ -96,94 +95,46 @@ fn prop_commits_follow_the_model() {
     QuickCheck::new().quickcheck((|script| paused(run_script(script))) as fn(Script) -> TestResult);
 }
 
-/// A delivery that is ready when the signal fires completes. Its record then
-/// enters the duplicate cache, and the next flush skips it.
-///
-/// The signal fires while the second record waits for queue room. The delivery
-/// of the first record then wakes once. The wait sees the signal before the
-/// delivery is ready.
-#[tokio::test]
-async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
-    let context: Context = MockEventContext::new().with_shutdown();
-    let sends = || {
-        let mut sends = Sends::default();
-        sends.push(record(TOPIC.into(), KEY, 0, Some(0)));
-        sends.push(record(TOPIC.into(), KEY, 1, Some(1)));
-        sends
-    };
-    let model = Model::new(&[Answer::Delivers(0), Answer::Full], None);
-    let clock = Canceller::default();
-    let stopped = {
-        let flush = pin!(sends().flush(&model, clock.signal()));
-        clock.watch(&context, Duration::ZERO, flush).await
-    };
-    ensure!(stopped.is_err(), "the flush did not stop");
-    sends().flush(&model, Canceller::default().signal()).await?;
-    let flushes = model.flushes();
-    ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
-    Ok(())
-}
-
-/// A delivery that is not ready when the signal fires has an unknown result,
-/// so the flush fails `Stopped`.
+/// Commits that hand their access locks to a serve that never takes them:
+/// the serve of the ticket already ran, or a failed serve ends the serves.
+/// The serve that ends releases the locks, so each later commit ends.
 #[tokio::test(start_paused = true)]
-async fn an_unready_delivery_fails_the_flush() -> Result<()> {
-    let context: Context = MockEventContext::new().with_shutdown();
-    let mut sends = Sends::default();
-    sends.push(record(TOPIC.into(), KEY, 0, Some(0)));
-    let model = Model::new(&[Answer::Delivers(1)], None);
-    let clock = Canceller::default();
-    let flush = pin!(sends.flush(&model, clock.signal()));
-    let stopped = clock.watch(&context, Duration::ZERO, flush).await;
-    ensure!(
-        stopped == Err(ModelError::Stopped),
-        "the flush gave {stopped:?}"
+async fn commits_release_access_locks_that_no_serve_takes() -> Result<()> {
+    let commit = |during: Vec<Op>, twin, dropped| {
+        Step::Commit(Commit {
+            during,
+            twin,
+            dropped,
+        })
+    };
+    let script = |steps, replies| Script {
+        steps,
+        replies,
+        timeout: None,
+        faults: 0,
+        category: ErrorCategory::Transient,
+        tail: None,
+    };
+    let served = script(
+        vec![
+            commit(vec![Op::Send(Some(2))], false, None),
+            commit(Vec::new(), true, Some(2)),
+            commit(vec![Op::Answer], true, None),
+        ],
+        vec![Reply::Delivers(28)],
     );
-    ensure!(
-        model.confirmed().is_empty(),
-        "the broker confirmed the record"
+    let unschedule = |index| Op::Timer(Timer::Unschedule(index));
+    let failed = script(
+        vec![
+            Step::Op(Op::Send(Some(1))),
+            commit(vec![unschedule(96), unschedule(174)], true, Some(2)),
+            commit(vec![Op::Timer(Timer::Schedule)], true, None),
+        ],
+        vec![Reply::Fails(1)],
     );
-    Ok(())
-}
-
-/// A failed flush returns its most severe failure, and the earliest one of
-/// equal severity. A failed enqueue ends the enqueues, and it comes before
-/// each failed delivery.
-#[test]
-fn prop_flush_returns_the_worst_failure() {
-    QuickCheck::new()
-        .quickcheck((|answers| paused(worst_failure(answers))) as fn(Vec<Answer>) -> TestResult);
-}
-
-/// Flushes one record for each of `answers`. A full queue fails immediately.
-async fn worst_failure(answers: Vec<Answer>) -> Result<()> {
-    let mut sends = Sends::default();
-    for tag in 0..answers.len() {
-        sends.push(record(TOPIC.into(), KEY, u8::try_from(tag)?, None));
+    for script in [served, failed] {
+        guarded(run_script(script)).await??;
     }
-    let model = Model::new(&answers, Some(Duration::ZERO));
-    let flushed = sends.flush(&model, Canceller::default().signal()).await;
-
-    let stop = answers
-        .iter()
-        .position(|answer| matches!(answer, Answer::Full | Answer::Failed));
-    let enqueue = stop.map(|at| match answers[at] {
-        Answer::Full => ModelError::Full,
-        _ => ModelError::Failed,
-    });
-    let lost = answers[..stop.unwrap_or(answers.len())]
-        .iter()
-        .filter(|answer| matches!(answer, Answer::Fails(_)))
-        .map(|_| ModelError::Lost);
-    // `max_by_key` keeps the last maximum, so the reverse order keeps the
-    // earliest one.
-    let expected = (enqueue.into_iter().chain(lost))
-        .rev()
-        .max_by_key(|error| error.classify_error().severity());
-    ensure!(
-        flushed.as_ref().err() == expected.as_ref(),
-        "{answers:?} gave {flushed:?}, expected {expected:?}"
-    );
     Ok(())
 }
 
@@ -207,11 +158,11 @@ async fn sends_without_a_producer_fail_unregistered() -> Result<()> {
 async fn run_script(script: Script) -> Result<()> {
     let clean = script.faults == 0
         && script
-            .answers
+            .replies
             .iter()
-            .all(|answer| matches!(answer, Answer::Delivers(_)));
+            .all(|reply| matches!(reply, Reply::Delivers(_)));
     let model = Model::new(
-        &script.answers,
+        &script.replies,
         script.timeout.map(|ms| Duration::from_millis(ms.into())),
     );
     let outer: Context =
@@ -222,7 +173,7 @@ async fn run_script(script: Script) -> Result<()> {
     let mut previous: Option<Held> = None;
     let mut earlier: Option<Context> = None;
 
-    for attempt in 0..script.answers.len() + usize::from(script.faults) + 2 {
+    for attempt in 0..script.replies.len() + usize::from(script.faults) + 2 {
         model.clear();
         log.clear();
         let context = outer.clone().with_session(state.clone());

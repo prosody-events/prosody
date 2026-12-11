@@ -314,7 +314,8 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// output. The first access in an attempt makes the object. Later accesses
     /// get the same object until a commit retires it. An access waits while
     /// another access of the same batch runs, and a commit waits for the
-    /// access.
+    /// access. The closure can use keyed state, because a commit waits for
+    /// the closure before it takes the keyed state.
     ///
     /// # Errors
     ///

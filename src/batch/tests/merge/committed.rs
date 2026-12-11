@@ -1,7 +1,7 @@
 //! Example tests of merger members whose group committed.
 
 use super::examples::access;
-use super::{Context, FAILED, GUARD, MAX_WAIT, shared};
+use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups};
 use crate::batch::tests::probe::ProbeError;
 use crate::batch::{
     Batch, BatchAccessError, CancelSignal, Factory, Merge, attempt, batch, register,
@@ -61,7 +61,7 @@ async fn a_merger_stopped_before_its_approval_answers_each_member() -> Result<()
 async fn stopped_merger(pre_flush: PreFlush) -> Result<()> {
     let (gate, aborts) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     let definition = batch(gated(&gate, &aborts, pre_flush)).max_wait(MAX_WAIT);
-    let (handle, tables, mergers) = register(definition, shared(3))?;
+    let (handle, tables, mergers) = register(definition, in_groups(3))?;
     let attempt = || Box::pin(access(&tables, &handle));
     let (mut first, mut second, mut stayed) = (attempt(), attempt(), attempt());
     let flying = timeout(MAX_WAIT * 2, join3(&mut first, &mut second, &mut stayed)).await;
@@ -93,7 +93,7 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
         batch(gated(&gate, &Arc::default(), PreFlush::Fails)).max_wait(MAX_WAIT),
         batch(gated(&gate, &own_aborts, PreFlush::Passes)),
     );
-    let ((a, b, own), tables, mergers) = register(definitions, shared(3))?;
+    let ((a, b, own), tables, mergers) = register(definitions, in_groups(3))?;
     let (a, b, own) = (&a, &b, &own);
     let attempt = |uses: [bool; 3], stage, status| {
         let session = UnavailableState::new()
@@ -119,7 +119,7 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
             },
         )
     };
-    // The first attempt shares merger `a` with the second, and merger `b` with
+    // The first attempt joins group `a` with the second, and group `b` with
     // the third. The third leaves merger `b` after the first reported
     // `ready`, so the first runs the pre-flush of its object of `b` alone, and
     // that pre-flush fails.
@@ -172,7 +172,7 @@ async fn a_stopped_approval_runs_its_member_alone() -> Result<()> {
         batch(gated(&gate, &Arc::default(), PreFlush::Fails)).max_wait(MAX_WAIT),
         batch(gated(&gate, &kept, PreFlush::Passes)),
     );
-    let settings = shared(3);
+    let settings = in_groups(3);
     let ((merger, own), tables, mergers) = register(definitions, settings)?;
     let (merger, own) = (&merger, &own);
     let attempt = |owns: bool, stage| {

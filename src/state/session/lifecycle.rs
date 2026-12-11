@@ -99,8 +99,9 @@ where
     }
 
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+        let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
-        let emptied = self.attempt_view().flush(&permit).await?;
+        let emptied = self.attempt_view().flush(access, &permit).await?;
         let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
         Ok(Checkpoint {
             _permit: permit,

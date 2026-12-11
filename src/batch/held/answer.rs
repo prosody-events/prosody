@@ -5,9 +5,10 @@
 use super::super::{BatchAccessError, CancelSignal};
 use super::Outbox;
 use crate::consumer::event_context::EventContext;
+use crate::peer::metrics::PeerMetrics;
 use crate::peer::response::headers::RequestDeadline;
 use crate::peer::response::sender::{
-    PeerMetricSource, PreparedResponse, ResponseRoute, deliver_response,
+    DropReason, PeerMetricSource, PreparedResponse, ResponseRoute, deliver_response,
 };
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -21,11 +22,24 @@ use tokio::task::coop::cooperative;
 ///
 /// The respond layer frames an answer from the output of a call that returned
 /// `Ok`, and holds it. It sends the answer of a final failure at once.
+///
+/// An answer that drops before its delivery starts counts as
+/// [`DropReason::Stopped`]. A split run, a failed call after it in the run,
+/// and a dropped attempt drop held answers in this way.
 pub struct Answer {
     pub(crate) response: PreparedResponse,
     pub(crate) trace: Context,
     pub(crate) deadline: RequestDeadline,
+    pub(crate) unsent: Unsent,
 }
+
+/// The held answers since the last commit. Each call holds at most one, so a
+/// flush holds at most one answer for each call of its run.
+pub(crate) type Answers = SmallVec<[Answer; 1]>;
+
+/// The count of a held answer that never starts its delivery. Its drop
+/// counts one [`DropReason::Stopped`], unless the delivery started.
+pub(crate) struct Unsent(Option<PeerMetrics>);
 
 impl Answer {
     /// Delivers this answer through `route`, until `stop` completes.
@@ -33,23 +47,43 @@ impl Answer {
     where
         R: ResponseRoute + PeerMetricSource,
     {
-        deliver_response(route, self.response, self.trace, self.deadline, stop).await;
+        let Self {
+            response,
+            trace,
+            deadline,
+            mut unsent,
+        } = self;
+        unsent.0 = None;
+        deliver_response(route, response, trace, deadline, stop).await;
     }
 }
 
-/// The held answers since the last commit. Each call holds at most one, so a
-/// flush holds at most one answer for each call of its run.
-pub(crate) type Answers = SmallVec<[Answer; 1]>;
+impl Unsent {
+    /// The count of an answer whose drop reports to `metrics`.
+    pub(crate) fn new(metrics: &PeerMetrics) -> Self {
+        Self(Some(metrics.clone()))
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(metrics) = self.0.take() {
+            DropReason::Stopped.record(&metrics);
+        }
+    }
+}
 
 /// Delivers every one of `answers` through `outbox`, concurrently and in no
-/// order. No answer waits for another. A delivery ends when `signal` fires.
-pub(crate) async fn deliver<P, O>(answers: Answers, outbox: &O, signal: CancelSignal<'_>)
+/// order. No answer waits for another. A delivery ends when `cancel` fires.
+/// `answers` must not be empty, because an unordered buffer of zero futures
+/// never ends.
+pub(crate) async fn deliver_all<P, O>(answers: Answers, outbox: &O, cancel: CancelSignal<'_>)
 where
     O: Outbox<P>,
 {
     let count = answers.len();
     stream::iter(answers)
-        .map(|answer| cooperative(outbox.answer(answer, signal)))
+        .map(|answer| cooperative(outbox.answer(answer, cancel)))
         .buffer_unordered(count)
         .collect::<()>()
         .await;
@@ -57,6 +91,8 @@ where
 
 /// Holds `answer` in the open attempt of the handler call of `context`,
 /// beside the sends of the call. The next flush of the attempt delivers it.
+/// The session of a [`HoldingContext`](crate::batch::HoldingContext) carries
+/// the scope of its call, as for a send.
 ///
 /// # Errors
 ///

@@ -44,9 +44,10 @@ impl<'a, T: Tables> AttemptCleanup<'a, T> {
     /// Takes the open attempt out of the gate, and takes the objects of the
     /// used slots for the phases: the current objects and the retired ones.
     /// Takes the work that no serve moved out, and the [`JoinFacts`] of the
-    /// phases.
+    /// phases. It holds the access locks of the row while it takes the
+    /// objects, so it waits for each async access that still runs.
     pub(super) async fn take_attempt(&mut self) -> (T::Entries, T::Objects, Unflushed, JoinFacts) {
-        let Some((open, unflushed, facts)) = self.gate.take_attempt() else {
+        let Some((open, locks, unflushed, facts)) = self.gate.take_attempt() else {
             return Default::default();
         };
         let Some(used) = self.open.insert(open).used() else {
@@ -57,7 +58,9 @@ impl<'a, T: Tables> AttemptCleanup<'a, T> {
                 facts,
             );
         };
-        let held = self.tables.take(used).await;
+        let access = locks.lock().await;
+        let held = self.tables.take(used);
+        drop(access);
         (held, self.tables.retired(used), unflushed, facts)
     }
 }
@@ -86,8 +89,10 @@ pub(crate) fn may_join(demand: DemandType) -> bool {
 ///
 /// A failed phase or a failed commit aborts each object whose flush did not
 /// return `Ok`. The attempt then returns the failure with the call's output.
-/// The phases run with the floor that [`flush_all`] describes. `join` is
-/// whether its objects may join groups.
+/// After a failed commit, the attempt still delivers the answers of the
+/// calls that returned `Ok`, within the floor. The phases run with the floor
+/// that [`flush_all`] describes. `join` is whether its objects may join
+/// groups.
 pub(crate) async fn attempt<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
@@ -125,7 +130,13 @@ where
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
     };
-    let (held, ..) = cleanup.take_attempt().await;
+    let (held, _, unflushed, _) = cleanup.take_attempt().await;
+    if let AttemptError::Phase { .. } = error {
+        let canceller = Canceller::default();
+        let answers = unflushed.answer::<C::Payload, _>(outbox, canceller.signal());
+        let answers = pin!(answers);
+        canceller.watch(&context, floor, answers).await;
+    }
     T::abort(held).await;
     Err(error)
 }
@@ -191,18 +202,16 @@ where
     O: Outbox<C::Payload>,
     F: Future,
 {
-    let gate = live.gate;
+    let serves = live.gate.serve_view();
     loop {
-        let (used, unflushed, ticket) = select! {
+        let (used, unflushed, ticket, access) = select! {
             biased;
             output = &mut call => return (output, None),
-            asked = gate.asked() => asked,
+            asked = serves.asked() => asked,
         };
         let mut flush = pin!(async move {
-            let mut held = match used {
-                Some(used) => tables.take(used).await,
-                None => T::Entries::default(),
-            };
+            let mut held = used.map_or_else(T::Entries::default, |used| tables.take(used));
+            drop(access);
             // The commit stages keyed state after the serve, so the stage
             // result is `Ready`.
             let stage = || ready(StageStatus::Ready);
@@ -212,7 +221,7 @@ where
             )
             .await;
             T::retire(held).await;
-            gate.served(ticket, failure.as_ref().map(PhaseFailure::applied));
+            serves.served(ticket, failure.as_ref().map(PhaseFailure::applied));
             failure
         });
         let failure = select! {
@@ -258,14 +267,14 @@ where
         floor
     };
     let canceller = Canceller::default();
-    let signal = canceller.signal();
+    let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, signal));
+    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel));
     let phases = pin!(phases::<T, _, _, _>(
         held,
         facts,
-        signal,
+        cancel,
         stage,
         flush.as_mut()
     ));

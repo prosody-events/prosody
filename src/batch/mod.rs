@@ -9,21 +9,21 @@
 //!
 //! # Use
 //!
-//! 1. Write a type that implements [`Batch`]. Its [`flush`](Batch::flush)
-//!    makes the work durable. A retry can flush the same work again, so make
-//!    the flush idempotent. Take the ids of the work from the messages, in
-//!    the handler.
+//! 1. Write a type that implements [`Batch`]. Its [`flush`](Batch::flush) makes
+//!    the work durable. A retry can flush the same work again, so make the
+//!    flush idempotent. Take the ids of the work from the messages, in the
+//!    handler.
 //! 2. Make a [`Definition`] with [`batch`] for a [`Factory`] that makes an
-//!    object without I/O, or with [`batch_async`] for an [`AsyncFactory`].
-//!    Give it to `subscribe_with`, which builds the handler from one
-//!    [`Handle`] or [`AsyncHandle`] for each definition.
+//!    object without I/O, or with [`batch_async`] for an [`AsyncFactory`]. Give
+//!    it to `subscribe_with`, which builds the handler from one [`Handle`] or
+//!    [`AsyncHandle`] for each definition.
 //! 3. In the handler, call
 //!    [`EventContext::batch`](crate::consumer::event_context::EventContext::batch)
 //!    with a closure, or
 //!    [`EventContext::batch_async`](crate::consumer::event_context::EventContext::batch_async)
 //!    with an async closure. The closure gets the object of the current
-//!    attempt, and the object never leaves it. The first access in an
-//!    attempt makes the object. Later accesses get the same object.
+//!    attempt, and the object never leaves it. The first access in an attempt
+//!    makes the object. Later accesses get the same object.
 //!
 //! The example below is a bulk indexer. [`AsyncFactory`] shows a database
 //! transaction for each attempt, and [`Batch::pre_flush`] shows a
@@ -56,20 +56,28 @@
 //! commits. The next access makes a fresh object. In an attempt that
 //! succeeds, Prosody flushes each object once.
 //!
+//! A retired object keeps what it holds until the end of the attempt, so an
+//! attempt that commits k times holds k + 1 objects of a definition. Release
+//! a scarce resource, such as a pooled connection, in `flush`. When the
+//! attempt fails after a commit, its retired objects drop. They get neither
+//! `post_flush` nor [`Batch::abort`].
+//!
 //! A key run holds the queued messages and excise records of one key. A
 //! timer is never part of a run. In a run, one object collects the work of
 //! each call, and the flush covers the whole run. See
 //! [Key runs](https://github.com/prosody-events/prosody/blob/main/CONFIGURATION.md#key-runs).
-//! Both commits flush the current state, with the work of each earlier call
-//! of the run. A `context.commit()` at message k also completes messages 1
-//! to k − 1, so a later failure of the run does not process them again. A
-//! `commit()` of a keyed-state collection completes no message.
+//! A `context.commit()` and a collection `commit()` both flush the current
+//! state, with the work of each earlier call of the run. A
+//! `context.commit()` in a call also completes the records of the earlier
+//! calls. A later failure of the run then does not process them again. A
+//! collection `commit()` completes no record.
 //!
 //! Prosody holds the handler's sends, excises, and application timer calls in
-//! its own batches, and flushes them at each commit and at the end of the
-//! attempt. It holds the answer to a request in the same way. A message that
-//! requests an answer can be at any position in a run. Prosody sends its
-//! answer concurrently with the held sends of the flush, at least once.
+//! its own batches. It flushes them at each commit and at the end of the
+//! attempt. It holds the response to a request in the same way. A message
+//! that requests a response can be at any position in a run. Prosody sends
+//! the response concurrently with the held sends of the flush. It sends each
+//! response at least once.
 //!
 //! # The end of an attempt
 //!
@@ -139,7 +147,7 @@ pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
     phase_start, with_run_view,
 };
-pub(crate) use held::{Answer, EnqueueError, Outbox, Record, hold_answer};
+pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Unsent, hold_answer};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
@@ -174,8 +182,8 @@ pub trait Batch: Send + 'static {
     /// - A payment authorization, then its capture.
     /// - An inventory or seat hold with a time limit, then its confirmation.
     /// - A draft, then its publication.
-    /// - An object that you stage under an expiry rule, then publish, when
-    ///   the publication starts work in other systems.
+    /// - An object that you stage under an expiry rule, then publish, when the
+    ///   publication starts work in other systems.
     ///
     /// Postgres `PREPARE TRANSACTION` does not expire by itself, so it is not
     /// a pre-flush.

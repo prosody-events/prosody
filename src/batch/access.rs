@@ -4,8 +4,9 @@
 //! A sync closure runs under the slot mutex. An async closure gets the object
 //! out of its slot, and holds the slot's access lock while it runs. A commit
 //! and the end of the attempt take that lock too, so they wait for the
-//! closure. An access or a commit inside a closure of the same batch would
-//! wait for itself. A task-local mask finds it first, and it fails
+//! closure. A commit takes it before the session gate, so the closure can
+//! use keyed state. An access or a commit inside a closure of the same batch
+//! would wait for itself. A task-local mask finds it first, and it fails
 //! `Reentered`.
 
 use super::gate::AttemptView;

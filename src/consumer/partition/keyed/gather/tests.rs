@@ -146,7 +146,7 @@ fn prop_gather_takes_a_valid_prefix() {
         let members: Vec<Entry> = match (Runs { limit: limit.0 }).gather(head, &mut queue) {
             Unit::One(entry) => vec![entry],
             Unit::Run(run) => {
-                let all = run.messages().to_vec();
+                let all = run.records().to_vec();
                 ensure!(all.len() >= 2, "a run of one message");
                 let count = cut % (all.len() + 1);
                 let (done, rest) = run.cut(count);
@@ -154,8 +154,8 @@ fn prop_gather_takes_a_valid_prefix() {
                     None => RunBuf::new(),
                     Some(Rest::One(message)) => smallvec![message],
                     Some(Rest::Run(rest)) => {
-                        ensure!(rest.messages().len() >= 2, "a cut left a run of one");
-                        rest.into_messages()
+                        ensure!(rest.records().len() >= 2, "a cut left a run of one");
+                        rest.into_records()
                     }
                 };
                 ensure!(
@@ -223,7 +223,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
         async move {
             let members: Vec<Entry> = match unit {
                 Unit::One(entry) => vec![entry],
-                Unit::Run(run) => run.into_messages().into_iter().map(Entry::from).collect(),
+                Unit::Run(run) => run.into_records().into_iter().map(Entry::from).collect(),
             };
             let count = members.len();
             units.lock().push(members);

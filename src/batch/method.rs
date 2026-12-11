@@ -58,14 +58,14 @@ impl Scope {
 /// Flushes one of Prosody's own batches as [`call`] flushes a user object.
 pub(super) fn flush_held<S, E, F>(
     batch: &'static str,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Option<PhaseFailure<F>>>
 where
     S: Future<Output = Result<(), E>>,
     E: ClassifyError + Display,
 {
-    call(batch, Method::Flush, Scope::Own, signal, step).map(move |result| {
+    call(batch, Method::Flush, Scope::Own, cancel, step).map(move |result| {
         result.err().map(|failure| PhaseFailure::HeldWork {
             batch,
             category: failure.category,
@@ -78,14 +78,14 @@ pub(super) fn call<S, E>(
     batch: &str,
     method: Method,
     scope: Scope,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Result<(), BatchFailure<E>>>
 where
     S: Future<Output = Result<(), E>>,
     E: ClassifyError + Display,
 {
-    timed(span(batch, method), batch, method, scope, signal, step)
+    timed(span(batch, method), batch, method, scope, cancel, step)
 }
 
 /// Runs one phase step of `batch` in `span`, and records its duration. See
@@ -97,7 +97,7 @@ pub(super) fn timed<S, E>(
     batch: &str,
     method: Method,
     scope: Scope,
-    signal: CancelSignal<'_>,
+    cancel: CancelSignal<'_>,
     step: S,
 ) -> impl Future<Output = Result<(), BatchFailure<E>>>
 where
@@ -111,7 +111,7 @@ where
             BatchFailure {
                 batch: Arc::from(batch),
                 method,
-                category: if signal.should_cancel() {
+                category: if cancel.should_cancel() {
                     ErrorCategory::Transient
                 } else {
                     cause.classify_error()

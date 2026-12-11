@@ -145,6 +145,11 @@ impl Setup {
         self.subscription.capacity()
     }
 
+    /// Whether the subscription runs in mock mode.
+    pub(super) fn mock(&self) -> bool {
+        self.settings.mock
+    }
+
     /// Checks that a definition with `max_wait` can flush in groups. The wait
     /// is at most the flush budget, and the group capacity is at least two.
     fn check_group(&self, batch: &str, max_wait: Duration) -> Result<(), BatchConfigurationError> {

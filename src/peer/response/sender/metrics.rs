@@ -44,8 +44,9 @@ pub enum DropReason {
     DeadlineExceeded,
     /// The selected endpoint did not accept the response.
     SendFailed,
-    /// The attempt ended before the delivery did: the phase signal fired, or
-    /// the handler call ended before the answer could be held.
+    /// The attempt ended before the delivery did. The phase signal fired,
+    /// the handler call ended before the hold, or the held answer dropped
+    /// before its flush.
     Stopped,
 }
 
