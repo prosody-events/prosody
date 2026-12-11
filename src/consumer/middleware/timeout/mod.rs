@@ -16,16 +16,6 @@
 //! 3. Reset the cancellation flag on the way out so a retry of the same logical
 //!    event starts with a clean context.
 //!
-//! # Apply-hook invariant
-//!
-//! Because this middleware never short-circuits the inner handler with a
-//! synthetic result and never swallows its return, the framework's
-//! exactly-one apply-hook contract is preserved by simple delegation: every
-//! `on_message` / `on_timer` invocation that runs to completion produces an
-//! inner outcome that is forwarded to exactly one of `after_commit` or
-//! `after_abort` on this handler. The inner is invoked at most once per call;
-//! per-invocation invariant trivially upheld.
-//!
 //! # Configuration
 //!
 //! - `timeout`: Fixed timeout duration (default: 80% of stall threshold)
@@ -38,14 +28,17 @@ use derive_builder::Builder;
 use humantime::format_duration;
 use thiserror::Error;
 use tokio::select;
+use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
+use crate::batch::{phase_start, with_run_view};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -62,7 +55,9 @@ pub struct TimeoutConfiguration {
     /// Default: 80% of stall threshold (typically 4 minutes when stall
     /// threshold is 5 minutes)
     ///
-    /// Set to "none" to use the default (80% of stall threshold).
+    /// Set to "none" to use the default (80% of stall threshold). It must be
+    /// above zero and below the stall threshold, or the consumer does not
+    /// start.
     #[builder(
         default = "from_option_duration_env(\"PROSODY_TIMEOUT\")?",
         setter(into)
@@ -90,65 +85,6 @@ pub struct TimeoutHandler<T> {
     timeout: Duration,
 }
 
-impl<T> TimeoutHandler<T> {
-    /// Run an operation with timeout, signaling cancellation if exceeded.
-    ///
-    /// If the timeout fires before the operation completes, cancellation is
-    /// signaled via `context.cancel()` and we continue waiting for the
-    /// operation to finish. This ensures the handler has a chance to clean up
-    /// before returning its result.
-    async fn run_with_timeout<C, F, R, E>(
-        &self,
-        context: C,
-        operation: F,
-        event_type: &str,
-    ) -> Result<R, E>
-    where
-        C: EventContext,
-        F: Future<Output = Result<R, E>>,
-    {
-        let start = Instant::now();
-        // Pin the operation for the timeout race and cancellation cleanup.
-        let mut operation = pin!(operation);
-
-        select! {
-            result = &mut operation => {
-                debug!(
-                    event_type,
-                    elapsed = ?start.elapsed(),
-                    "Handler completed within timeout"
-                );
-                result
-            }
-            () = sleep(self.timeout) => {
-                warn!(
-                    event_type,
-                    timeout = %format_duration(self.timeout),
-                    "Handler exceeded timeout, signaling cancellation"
-                );
-                context.cancel();
-
-                // Wait for handler to finish cleanup after cancellation
-                let cancel_start = Instant::now();
-                let result = operation.await;
-                let cleanup_elapsed = cancel_start.elapsed();
-
-                debug!(
-                    event_type,
-                    cleanup_time = ?cleanup_elapsed,
-                    total_elapsed = ?start.elapsed(),
-                    "Handler completed after cancellation signal"
-                );
-
-                // Reset cancellation flag so retry can continue with clean state
-                context.uncancel();
-
-                result
-            }
-        }
-    }
-}
-
 impl<T> TimeoutHandler<T>
 where
     T: FallibleHandler,
@@ -164,7 +100,8 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        self.run_with_timeout(
+        run_with_timeout(
+            self.timeout,
             context.clone(),
             H::call(&self.handler, context, message, demand_type),
             kind,
@@ -187,6 +124,12 @@ impl TimeoutConfiguration {
     pub fn builder() -> TimeoutConfigurationBuilder {
         TimeoutConfigurationBuilder::default()
     }
+
+    /// The handler timeout: the configured value, or 80% of
+    /// `stall_threshold`.
+    pub(crate) fn effective(&self, stall_threshold: Duration) -> Duration {
+        self.timeout.unwrap_or_else(|| stall_threshold / 5 * 4)
+    }
 }
 
 impl TimeoutMiddleware {
@@ -204,7 +147,7 @@ impl TimeoutMiddleware {
         stall_threshold: Duration,
     ) -> Result<Self, TimeoutInitError> {
         config.validate()?;
-        let timeout = config.timeout.unwrap_or_else(|| stall_threshold * 4 / 5);
+        let timeout = config.effective(stall_threshold);
 
         debug!(
             timeout = %format_duration(timeout),
@@ -293,7 +236,8 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.run_with_timeout(
+        run_with_timeout(
+            self.timeout,
             context.clone(),
             self.handler.on_timer(context, trigger, demand_type),
             "timer",
@@ -301,13 +245,6 @@ where
         .await
     }
 
-    /// Forward the final-dispatch apply hook to the inner handler verbatim.
-    ///
-    /// `TimeoutHandler` is a pure pass-through: it never short-circuits the
-    /// inner handler with a synthetic result. The inner handler is always
-    /// given a chance to return (even after cancellation), so `result` here
-    /// reflects the inner's actual return value and `after_commit` fires on
-    /// the inner exactly when it would have absent this middleware.
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = T::Payload>,
@@ -315,13 +252,6 @@ where
         self.handler.after_commit(context, result).await;
     }
 
-    /// Forward the non-final-dispatch apply hook to the inner handler verbatim.
-    ///
-    /// `TimeoutHandler` is a pure pass-through: it never short-circuits the
-    /// inner handler with a synthetic result. The inner handler is always
-    /// given a chance to return (even after cancellation), so `result` here
-    /// reflects the inner's actual return value and `after_abort` fires on
-    /// the inner exactly when it would have absent this middleware.
     async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = T::Payload>,
@@ -335,6 +265,61 @@ where
     }
 }
 
+/// The handler timeout is the budget of a whole run. See
+/// [`RunView::admits_call`](crate::batch::RunView::admits_call) for the rule.
+impl<T> CallHandler for TimeoutHandler<T>
+where
+    T: CallHandler,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        record: ConsumerRecord<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let allowance = with_run_view(&context, |gate| gate.call_allowance(self.timeout))
+            .unwrap_or(self.timeout);
+        let kind = match record {
+            ConsumerRecord::Message(_) => "message",
+            ConsumerRecord::Excise(_) => "excise",
+        };
+        let start = Instant::now();
+        let call = self.handler.call(context.clone(), record);
+        let result = run_with_timeout(allowance, context.clone(), call, kind).await;
+        with_run_view(&context, |gate| gate.record_call(start.elapsed()));
+        result
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        run: &RunRecords<Self::Payload>,
+        ran: usize,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let allowance = with_run_view(&context, |gate| gate.end_allowance(self.timeout))
+            .unwrap_or(self.timeout);
+        let end = self.handler.end(context.clone(), run, ran, first);
+        run_with_timeout(allowance, context, end, "run").await
+    }
+
+    fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        self.handler.clear(context);
+    }
+}
+
 impl<T> SettlementHandler for TimeoutHandler<T>
 where
     T: SettlementHandler,
@@ -343,6 +328,80 @@ where
     /// timeout surfaces as the inner's own cancellation-shaped error).
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         T::settlement(result)
+    }
+}
+
+/// Runs `operation` under the handler `timeout`.
+///
+/// When the timeout fires first, this signals cancellation through
+/// `context.cancel()`. While the handler call runs, the cancel stops it. When
+/// the phases at the end of the attempt already started, the cancel only
+/// marks their deadline. Their signal then waits for the minimum phase time.
+/// The function then waits for the operation to end, so that the handler can
+/// clean up. It then clears the cancel signal.
+pub(crate) async fn run_with_timeout<C, F, R, E>(
+    timeout: Duration,
+    context: C,
+    operation: F,
+    event_type: &str,
+) -> Result<R, E>
+where
+    C: EventContext,
+    F: Future<Output = Result<R, E>>,
+{
+    let start = Instant::now();
+    // Pin the operation for the timeout race and cancellation cleanup.
+    let mut operation = pin!(operation);
+
+    // The operation comes first. So the end of a run with no time left closes
+    // its attempt gate before the timeout reads the phase start. The sleep runs
+    // outside the task budget, so an operation that uses the whole budget in
+    // each poll still gets its cancel.
+    select! {
+        biased;
+        result = &mut operation => {
+            debug!(
+                event_type,
+                elapsed = ?start.elapsed(),
+                "Handler completed within timeout"
+            );
+            result
+        }
+        () = unconstrained(sleep(timeout)) => {
+            if phase_start(&context).is_none() {
+                warn!(
+                    event_type,
+                    timeout = %format_duration(timeout),
+                    "The handler ran longer than PROSODY_TIMEOUT, so Prosody cancels it. Find why \
+                     the handler is slow."
+                );
+            } else {
+                debug!(
+                    event_type,
+                    timeout = %format_duration(timeout),
+                    "The handler timeout passed while the batch phases ran. Prosody lets the \
+                     phases use their minimum time before it cancels them."
+                );
+            }
+            context.cancel();
+
+            // Wait for handler to finish cleanup after cancellation
+            let cancel_start = Instant::now();
+            let result = operation.await;
+            let cleanup_elapsed = cancel_start.elapsed();
+
+            debug!(
+                event_type,
+                cleanup_time = ?cleanup_elapsed,
+                total_elapsed = ?start.elapsed(),
+                "Handler completed after cancellation signal"
+            );
+
+            // Reset cancellation flag so retry can continue with clean state
+            context.uncancel();
+
+            result
+        }
     }
 }
 

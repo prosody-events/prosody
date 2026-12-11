@@ -14,6 +14,7 @@ use crate::consumer::middleware::defer::message::handler::{
 };
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     RecordingSession, RecordingTimer, StagingError, committed_json_value,
     recording_session_with_loader,
@@ -151,14 +152,8 @@ impl FallibleHandler for StagingLeaf {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for StagingLeaf {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 type PinStack = MessageDeferHandler<
-    DeduplicationHandler<StagingLeaf, MemoryDeduplicationStore>,
+    DeduplicationHandler<LeafHandler<StagingLeaf>, MemoryDeduplicationStore>,
     FailableStore<MemoryMessageDeferStore>,
     MemoryLoader<Value>,
     AlwaysDefer,
@@ -189,7 +184,7 @@ impl Fixture {
         let telemetry = Telemetry::new();
         let handler = MessageDeferHandler {
             handler: DeduplicationHandler {
-                inner: leaf.clone(),
+                inner: LeafHandler::new(leaf.clone()),
                 store: dedup_store.clone(),
             },
             loader: loader.clone(),
@@ -303,11 +298,11 @@ async fn uncommitted_message(offset: Offset) -> Result<(UncommittedMessage<Value
     Ok((message, tracker))
 }
 
-/// `Ok(Deferred)` records NOTHING and stages NOTHING, so the deferred
-/// reload re-runs (the fatal case a result-blind boundary would lose):
-/// the swallowed attempt's dirty write dies with the scope drop, no
-/// marker records, the offset commits — and firing the defer timer
-/// re-runs the leaf unfiltered.
+/// `Ok(Deferred)` records nothing and stages nothing, so the deferred reload
+/// runs again. No marker records, and the offset commits. No dirty residue
+/// remains after the scope end. The settle path clears the buffer, so this
+/// test cannot see the scope end discard alone. Then the defer timer fires and
+/// runs the leaf unfiltered.
 #[tokio::test]
 async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     let fx = Fixture::new()?;
@@ -340,10 +335,10 @@ async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
         Some(0),
         "the swallowed dispatch commits the offset",
     );
-    drop(scope);
+    scope.end().await;
     assert!(
-        dirty.touched(&Key::from(KEY)).is_empty(),
-        "the scope drop sweeps the swallowed attempt's dirty residue",
+        dirty.touched_collections(&Key::from(KEY)).is_empty(),
+        "no dirty residue of the swallowed attempt remains after the scope end",
     );
 
     // The reload re-runs: seed the loader, fire the defer timer with the
@@ -352,9 +347,7 @@ async fn defer_swallow_records_nothing_and_reload_reruns() -> Result<()> {
     fx.seed_message(0);
     let (timer_session, ..) = fx.session(timer_event())?;
     let timer_scope = EventStateScope::new(timer_session);
-    let timer_context = MockEventContext::new()
-        .with_session(timer_scope.handle())
-        .with_timer_tracking();
+    let timer_context = MockEventContext::new().with_session(timer_scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
     EventHandler::on_timer(&fx.handler, timer_context, timer, DemandType::Normal).await;
     assert_eq!(
@@ -379,9 +372,7 @@ async fn reload_records_the_reloaded_marker_and_redelivery_filters() -> Result<(
 
     let (session, cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     EventHandler::on_timer(&fx.handler, context, timer, DemandType::Normal).await;

@@ -130,7 +130,7 @@ enum Source<B> {
 /// A captured collection read with a source and an optional result limit.
 ///
 /// Each terminal applies the limit after absent cells have been removed.
-/// The final attempt fence covers every completion, including exhaustion.
+/// The final scope check covers every completion, including exhaustion.
 /// Source drivers cannot emit directly to the caller.
 pub(crate) struct Plan<S: StateSession, T: CellType, B> {
     base: PlanBase<S>,
@@ -140,9 +140,9 @@ pub(crate) struct Plan<S: StateSession, T: CellType, B> {
     cell: PhantomData<fn() -> T>,
 }
 
-/// Checks the attempt fence before each result, including errors and
+/// Checks the scope of the stream before each result, including errors and
 /// exhaustion. A failure or exhaustion ends the stream. No work follows the
-/// fence before emission.
+/// check before emission.
 #[pin_project]
 struct Fenced<S, I> {
     session: S,

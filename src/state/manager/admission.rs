@@ -7,7 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, MarkerState, MarkerVersion};
+use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -53,6 +53,10 @@ pub(super) struct AdmissionScope<'a> {
     shutdown: &'a watch::Receiver<ShutdownPhase>,
     alert: RetryAlert,
 }
+
+/// The sources that one marker names: its event, its dedup id, and its later
+/// ids.
+type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {
@@ -169,12 +173,28 @@ where
             .await?;
 
         // Freeze decisions before any resolve changes the durable evidence.
-        // Each collection has two markers, each with at most two sources.
-        let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(states.len() * 4);
+        // The markers of one run repeat the same sources, so admission sizes
+        // and retains each distinct set of sources once.
+        let mut distinct: SmallVec<[Origin<'_>; 16]> = SmallVec::with_capacity(states.len() * 2);
+        for (_, state) in &states {
+            let committed = state.committed.as_ref();
+            let committed = committed.map(|marker| (marker.event, marker.dedup, &marker.run));
+            let staged = state.staged.as_ref();
+            let staged = staged.map(|marker| (marker.event(), marker.dedup(), marker.run()));
+            for origin in committed.into_iter().chain(staged) {
+                if !distinct.contains(&origin) {
+                    distinct.push(origin);
+                }
+            }
+        }
+        let capacity = distinct.iter().map(|(.., run)| 2 + run.len()).sum();
+        let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
+        let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
         for (collection, state) in &states {
             if let Some(marker) = &state.committed {
-                retain_sources(&mut sources, marker.event, marker.dedup);
+                let origin = (marker.event, marker.dedup, &marker.run);
+                retain_sources(&mut sources, &mut retained, origin);
             }
             let Some(marker) = &state.staged else {
                 continue;
@@ -190,7 +210,8 @@ where
                     .any(|entry| entry.certifies(marker))
             };
             let decision = if committed {
-                retain_sources(&mut sources, marker.event(), marker.dedup());
+                let origin = (marker.event(), marker.dedup(), marker.run());
+                retain_sources(&mut sources, &mut retained, origin);
                 CommitDecision::Committed
             } else {
                 CommitDecision::NotCommitted
@@ -390,15 +411,27 @@ fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
     }
 }
 
-/// Retains each dedup id and timer attempt once for this admission.
-fn retain_sources(sources: &mut SmallVec<[EventRef; 32]>, event: EventRef, dedup: Option<Uuid>) {
+/// Retains each dedup id and timer attempt of `origin` once for this
+/// admission. Run ids follow the head id. A repeated origin retains nothing
+/// new, so `retained` skips it.
+fn retain_sources<'a>(
+    sources: &mut SmallVec<[EventRef; 32]>,
+    retained: &mut SmallVec<[Origin<'a>; 16]>,
+    origin: Origin<'a>,
+) {
+    if retained.contains(&origin) {
+        return;
+    }
+    retained.push(origin);
+    let (event, dedup, run) = origin;
     let timer = match event {
         EventRef::Timer(_) => Some(event),
         EventRef::Message { .. } => None,
     };
-    for source in [dedup.map(|dedup_id| EventRef::Message { dedup_id }), timer]
-        .into_iter()
-        .flatten()
+    let messages = dedup.into_iter().chain(run.ids());
+    for source in messages
+        .map(|dedup_id| EventRef::Message { dedup_id })
+        .chain(timer)
     {
         if !sources.contains(&source) {
             sources.push(source);
@@ -428,7 +461,7 @@ where
     let outcome = retry_step(&scope.alert, || scope.cancelled(), step, operation).await;
     match outcome {
         StepOutcome::Done(value) => Ok(Some(value)),
-        StepOutcome::Skip => Ok(None),
+        StepOutcome::Skip(_) => Ok(None),
         StepOutcome::Abandon => Err(Admission::Abandoned),
     }
 }

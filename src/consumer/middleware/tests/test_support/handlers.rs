@@ -1,5 +1,9 @@
 use super::*;
+use crate::subsystem::SubsystemName;
+use quanta::Mock;
 use std::future::ready;
+use std::marker::PhantomData;
+use std::time::Duration;
 use tokio::sync::TryAcquireError;
 
 /// Test error carrying its classification. Display matches the per-file
@@ -76,10 +80,10 @@ pub enum ScriptedHook {
     AfterAbort(Result<(), ErrorCategory>),
 }
 
-/// Scripted `FallibleHandler` double: succeeds, fails a fixed sequence then
-/// succeeds, or fails every call; counts calls, records demand types and hook
-/// firings, and can request shutdown on invocation (simulating shutdown
-/// mid-handler).
+/// A scripted `FallibleHandler` double. It succeeds, fails a fixed sequence
+/// then succeeds, or fails every call. It counts calls, records demand types
+/// and hooks, and can request shutdown or advance a mock clock on each
+/// invocation.
 #[derive(Clone)]
 pub struct ScriptedHandler {
     /// Remaining scripted failures, consumed front-first; empty ⇒ succeed.
@@ -93,6 +97,8 @@ pub struct ScriptedHandler {
     hooks: Arc<Mutex<Vec<ScriptedHook>>>,
     /// When set, `request_shutdown()` fires on every invocation.
     shutdown_on_call: Option<MockEventContext>,
+    /// When set, every invocation advances the mock clock by the duration.
+    advance: Option<(Arc<Mock>, Duration)>,
 }
 
 impl ScriptedHandler {
@@ -107,6 +113,7 @@ impl ScriptedHandler {
             demand_types: Arc::default(),
             hooks: Arc::default(),
             shutdown_on_call: None,
+            advance: None,
         }
     }
 
@@ -132,6 +139,13 @@ impl ScriptedHandler {
     #[must_use]
     pub fn with_shutdown_on_call(mut self, ctx: MockEventContext) -> Self {
         self.shutdown_on_call = Some(ctx);
+        self
+    }
+
+    /// Advance `mock` by `elapsed` at every invocation.
+    #[must_use]
+    pub fn with_clock_advance(mut self, mock: Arc<Mock>, elapsed: Duration) -> Self {
+        self.advance = Some((mock, elapsed));
         self
     }
 
@@ -167,6 +181,9 @@ impl ScriptedHandler {
         self.hooks.lock().push(ScriptedHook::Invoke(demand_type));
         if let Some(ctx) = &self.shutdown_on_call {
             ctx.request_shutdown();
+        }
+        if let Some((mock, elapsed)) = &self.advance {
+            mock.increment(*elapsed);
         }
         if let Some(category) = self.sticky {
             return Err(TestError(category));
@@ -249,15 +266,21 @@ impl SettlementHandler for ScriptedHandler {
     }
 }
 
-/// Probe leaf whose settlement classification is `Bypassed` for every
-/// result, so a wrapper's delegating rows are provably delegating in the
-/// classification tables — a wrapper hardcoding `Final` fails against it.
-#[derive(Clone)]
-pub struct BypassedHandler;
+/// A probe leaf that classifies every result `Bypassed`. A wrapper that
+/// delegates keeps `Bypassed` in the classification tables. A wrapper that
+/// hardcodes `Final` fails against it. `O` is its output, so a wrapper that
+/// needs a leaf output can probe it too.
+pub struct BypassedHandler<O = ()>(PhantomData<fn() -> O>);
 
-impl FallibleHandler for BypassedHandler {
+impl<O> Clone for BypassedHandler<O> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<O: Default + Send + 'static> FallibleHandler for BypassedHandler<O> {
     type Error = TestError;
-    type Output = ();
+    type Output = O;
     type Payload = Value;
 
     fn on_excise<C>(
@@ -269,7 +292,7 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     fn on_message<C>(
@@ -281,7 +304,7 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     fn on_timer<C>(
@@ -293,13 +316,13 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for BypassedHandler {
+impl<O: Default + Send + 'static> SettlementHandler for BypassedHandler<O> {
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
         Settlement::Bypassed
     }
@@ -312,9 +335,24 @@ impl SettlementHandler for BypassedHandler {
 pub fn create_test_message_from<P>(
     value: ConsumerMessageValue<P>,
 ) -> color_eyre::Result<ConsumerMessage<P>> {
+    create_answering_message(value, None)
+}
+
+/// [`create_test_message_from`] as the reader for `responder` builds it. The
+/// message answers a request in `value` only when the request awaits
+/// `responder`.
+pub fn create_answering_message<P>(
+    value: ConsumerMessageValue<P>,
+    responder: Option<&SubsystemName>,
+) -> color_eyre::Result<ConsumerMessage<P>> {
     let semaphore = Arc::new(Semaphore::new(10));
     let permit = semaphore.try_acquire_owned()?;
-    Ok(ConsumerMessage::new(value, Span::current(), permit))
+    Ok(ConsumerMessage::from_decoded(
+        Arc::new(value),
+        responder,
+        Span::current(),
+        permit,
+    ))
 }
 
 /// [`create_test_message_from`] over the default value (topic `test-topic`,

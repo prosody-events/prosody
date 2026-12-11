@@ -4,18 +4,20 @@ use std::time::Duration;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use tracing::info;
 
+use super::build::build_consumer;
 use super::{
     ClientBackend, ClientHandler, ClientStateReader, ConsumerState, ConsumerStateView,
-    HighLevelClient, HighLevelClientError, MessageCodec, MessageCodecError, ModeConfiguration,
-    ProsodyConsumer, ProsodyProducer, Registered, RequestError, Responding, ResponseCodec,
-    ResponsePolicy, Router, StateDescriptor, StateReaderClient, SubsystemName, SubsystemOutcomes,
-    Telemetry, Topic, deps,
+    HighLevelClient, HighLevelClientError, MessageCodec, MessageCodecError, ProsodyProducer,
+    Registered, RequestError, Responding, ResponseCodec, Router, StateDescriptor,
+    StateReaderClient, SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
 };
-use crate::consumer::{
-    LowLatencyMiddlewareConfiguration, NoResponses, PipelineMiddlewareConfiguration,
-};
+use crate::batch::{DefinitionSet, register};
+use crate::consumer::NoResponses;
+use crate::consumer::middleware::LeafHandler;
 use crate::producer::ProducerConfiguration;
-use crate::state_reader::{ConsumerReaderBackend, StateReaderDependencies};
+use crate::state_reader::ConsumerReaderBackend;
+#[cfg(test)]
+use crate::state_reader::StateReaderDependencies;
 
 impl<T, B> HighLevelClient<T, B>
 where
@@ -268,88 +270,14 @@ where
             .map_err(HighLevelClientError::StateReader)
     }
 
-    async fn build_consumer<RP>(
-        config: ModeConfiguration,
-        shared: StateReaderDependencies<MessageCodec<T>, B::Reader>,
-        producer: ProsodyProducer<MessageCodec<T>>,
-        telemetry: Telemetry,
-        handler: T,
-        response: RP,
-    ) -> (
-        Result<ProsodyConsumer<MessageCodec<T>>, HighLevelClientError<MessageCodecError<T>>>,
-        ModeConfiguration,
-    )
-    where
-        T: Clone,
-        T::Payload: crate::EventType + Clone,
-        B::Reader: ConsumerReaderBackend<MessageCodec<T>>,
-        RP: ResponsePolicy<T>,
-    {
-        let built = match &config {
-            ModeConfiguration::Pipeline {
-                consumer,
-                retry,
-                monopolization,
-                defer,
-                common,
-            } => ProsodyConsumer::<MessageCodec<T>>::pipeline_consumer_with_policy::<
-                T,
-                B::Reader,
-                RP,
-            >(
-                deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
-                PipelineMiddlewareConfiguration {
-                    retry: retry.clone(),
-                    monopolization: monopolization.clone(),
-                    defer: defer.clone(),
-                },
-                telemetry,
-                handler,
-                response,
-            )
-            .await
-            .map_err(Into::into),
-            ModeConfiguration::LowLatency {
-                consumer,
-                retry,
-                failure_topic,
-                common,
-            } => ProsodyConsumer::low_latency_consumer_with_policy::<T, B::Reader, RP>(
-                deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
-                LowLatencyMiddlewareConfiguration {
-                    retry: retry.clone(),
-                    failure_topic: failure_topic.clone(),
-                },
-                producer,
-                telemetry,
-                handler,
-                response,
-            )
-            .await
-            .map_err(Into::into),
-            ModeConfiguration::BestEffort { consumer, common } => {
-                ProsodyConsumer::<MessageCodec<T>>::best_effort_consumer_with_policy::<
-                    T,
-                    B::Reader,
-                    RP,
-                >(
-                    deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
-                    telemetry,
-                    handler,
-                    response,
-                )
-                .await
-                .map_err(Into::into)
-            }
-        };
-        (built, config)
-    }
-
-    pub(super) async fn subscribe_inner(
+    pub(super) async fn subscribe_inner<S, F>(
         &self,
-        handler: T,
+        definitions: S,
+        make: F,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>
     where
+        S: DefinitionSet,
+        F: FnOnce(S::Handles) -> T,
         T: Clone,
         T::Output: Sync + 'static,
         T::Error: Sync + 'static,
@@ -370,31 +298,38 @@ where
             }
         };
 
-        let shared = match self.reader().await {
-            Ok(reader) => reader.deps(),
+        let prepared = async {
+            let settings = config.batch_settings()?;
+            let shared = self.reader().await?.deps();
+            Ok::<_, HighLevelClientError<_>>((shared, settings, register(definitions, settings)?))
+        };
+        let (shared, settings, (registered, tables, mergers)) = match prepared.await {
+            Ok(prepared) => prepared,
             Err(error) => {
                 *guard = ConsumerState::Configured { config };
                 return Err(error);
             }
         };
-
+        let handler = make(registered);
+        let limit = settings.flush_budget;
+        let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), limit);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
-            Self::build_consumer(
+            build_consumer::<T, B, _, _>(
                 config,
                 shared,
                 self.producer.clone(),
                 self.telemetry.clone(),
-                handler.clone(),
+                leaf,
                 Responding::<ResponseCodec<T>, _>::new(&self.router, subsystem.clone()),
             )
             .await
         } else {
-            Self::build_consumer(
+            build_consumer::<T, B, _, _>(
                 config,
                 shared,
                 self.producer.clone(),
                 self.telemetry.clone(),
-                handler.clone(),
+                leaf,
                 NoResponses,
             )
             .await
@@ -414,6 +349,7 @@ where
             consumer,
             config,
             handler,
+            mergers,
         };
 
         Ok(())
@@ -426,7 +362,7 @@ where
     /// Returns a `HighLevelClientError` if the consumer is not currently
     /// subscribed.
     pub async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        let consumer = {
+        let (consumer, mergers) = {
             let mut guard = self.consumer.lock().await;
             match take(&mut *guard) {
                 state @ (ConsumerState::Unconfigured
@@ -436,16 +372,20 @@ where
                     return Err(HighLevelClientError::NotSubscribed);
                 }
                 ConsumerState::Running {
-                    consumer, config, ..
+                    consumer,
+                    config,
+                    mergers,
+                    ..
                 } => {
                     *guard = ConsumerState::Configured { config };
-                    consumer
+                    (consumer, mergers)
                 }
             }
         };
 
         info!("shutting down consumer");
         consumer.shutdown().await;
+        mergers.close().await;
         Ok(())
     }
 
@@ -457,9 +397,13 @@ where
     ///
     /// Returns a `HighLevelClientError` if a client service cannot stop.
     pub async fn shutdown(self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        if let ConsumerState::Running { consumer, .. } = self.consumer.into_inner() {
+        if let ConsumerState::Running {
+            consumer, mergers, ..
+        } = self.consumer.into_inner()
+        {
             info!("shutting down consumer");
             consumer.shutdown().await;
+            mergers.close().await;
         }
 
         self.router.shutdown().await?;

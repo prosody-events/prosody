@@ -2,46 +2,38 @@
 //! an independent model.
 
 use super::stage::{StageOp, cell_in};
-use super::{Fixture, Session, message, promote_receipt};
+use super::{Fixture, Session, message, promote_staged, stage_one};
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::error::RetryAlert;
-use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
-use crate::state::session::Finalized;
-use crate::state::session::Promoted;
+use crate::state::marker::LaterIds;
+use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::store::CellRead;
-use crate::state::tests::support::admit_collection;
-use crate::state::{CollectionRef, StateName, StateType};
+use crate::state::{StateName, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::{HashMap, HashSet};
 
 /// One event's outcome in the multi-section equivalence trace.
 #[derive(Clone, Copy, Debug)]
 enum MultiOutcome {
-    /// Commit and promote; `fail_promote` poisons the promote so it reports
-    /// `Incomplete` and the committed projection heals through the resolving
-    /// read window.
-    Commit { fail_promote: bool },
-    /// Stage then roll back — the committed projection is unchanged.
+    /// Stage and promote.
+    Commit,
+    /// Stage and drop the stage. Admission resolves it.
     Abort,
-    /// Drop the receipt, discard the dirty buffer, then re-apply and commit —
-    /// the retry re-stages over its own unsettled provisional cells' base.
+    /// Stage, reset, then re-apply on the next attempt and commit. The retry
+    /// stages over the base that the reset restored.
     Retry,
 }
 
 impl Arbitrary for MultiOutcome {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 4 {
+        match u8::arbitrary(g) % 3 {
             0 => Self::Abort,
             1 => Self::Retry,
-            2 => Self::Commit { fail_promote: true },
-            _ => Self::Commit {
-                fail_promote: false,
-            },
+            _ => Self::Commit,
         }
     }
 }
@@ -222,69 +214,38 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
             apply_concrete(&session, &name, &concrete).await;
 
             match ev.outcome {
-                MultiOutcome::Commit { fail_promote } => {
-                    let finalized = session.finalize().await?;
+                MultiOutcome::Commit => {
+                    let stage = stage_one(&session).await?;
                     fx.dedup.insert(dedup).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        promote_receipt(&fx, staged, fail_promote).await?;
+                    if let StageResult::Staged(staged) = stage {
+                        promote_staged(&fx, staged).await?;
                     }
-                    if !fail_promote {
-                        commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
-                    }
+                    commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }
-                MultiOutcome::Abort => {
-                    if let Finalized::Staged(staged) = session.finalize().await? {
-                        drop(staged);
-                        admit_collection(
-                            &fx.cell_store(),
-                            &fx.dedup,
-                            &CollectionRef::new(fx.value_id(), None),
-                        )
-                        .await?;
-                    }
-                }
+                MultiOutcome::Abort => drop(stage_one(&session).await?),
                 MultiOutcome::Retry => {
-                    drop(session.finalize().await?);
-                    session.discard_dirty();
-                    admit_collection(
-                        &fx.cell_store(),
-                        &fx.dedup,
-                        &CollectionRef::new(fx.value_id(), None),
-                    )
-                    .await?;
-                    apply_concrete(&session, &name, &concrete).await;
-                    let finalized = session.finalize().await?;
+                    let _ = session.stage_attempt(LaterIds::default()).await;
+                    session.reset(DispatchProof::for_test()).await;
+                    let next = session.in_middleware(DispatchProof::for_test());
+                    apply_concrete(&next, &name, &concrete).await;
+                    let stage = stage_one(&next).await?;
                     fx.dedup.insert(dedup).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        assert!(matches!(
-                            staged.promote(&RetryAlert::default(), || false).await,
-                            Promoted::Complete
-                        ));
+                    if let StageResult::Staged(staged) = stage {
+                        promote_staged(&fx, staged).await?;
                     }
                     commit_into_model(&mut model, &cells, &cleared, &surviving_clears);
                 }
             }
         }
 
-        admit_collection(
-            &fx.cell_store(),
-            &fx.dedup,
-            &CollectionRef::new(fx.value_id(), None),
-        )
-        .await?;
+        fx.admit_value().await?;
         for cell in &all {
-            let committed =
-                CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), cell.as_ref())
-                    .await?
-                    .0
-                    .into_inner();
+            let committed = fx.committed(&fx.value_id(), cell).await?;
             let expected = model.get(cell).cloned();
-            if committed != expected {
-                bail!(
-                    "after event {index}, committed {cell:?} = {committed:?}, expected \
-                     {expected:?}"
-                );
-            }
+            ensure!(
+                committed == expected,
+                "after event {index}, committed {cell:?} = {committed:?}, expected {expected:?}"
+            );
         }
     }
     Ok(())
@@ -295,11 +256,8 @@ async fn run_multi_section(trace: MultiTrace) -> Result<()> {
 /// with distinct per-cell bases so a reversed base pairing diverges.
 #[test]
 fn prop_multi_section_rc_equivalence() {
-    fn prop(trace: MultiTrace) -> TestResult {
-        match TEST_RUNTIME.block_on(run_multi_section(trace)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(trace: MultiTrace) -> Result<()> {
+        TEST_RUNTIME.block_on(run_multi_section(trace))
     }
-    QuickCheck::new().quickcheck(prop as fn(MultiTrace) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(MultiTrace) -> Result<()>);
 }

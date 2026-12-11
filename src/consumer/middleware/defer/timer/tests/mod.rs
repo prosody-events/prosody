@@ -3,6 +3,7 @@
 //! Contains integration tests, property-based tests, and test utilities for
 //! verifying [`TimerDeferHandler`](super::TimerDeferHandler) behavior.
 
+use crate::batch::BatchAccessError;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::StateAccessError;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
@@ -13,7 +14,7 @@ use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::{HandlerOutcome, OutcomeError, OutcomeSlot};
-use crate::consumer::middleware::{FallibleHandler, RepinProof};
+use crate::consumer::middleware::{DispatchProof, FallibleHandler};
 use crate::otel::SpanRelation;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -33,6 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::span::Id;
 
+/// A held change applies after the message cancel.
+mod apply;
 mod capture;
 mod context;
 /// A bypassed deferred timer commits its source without state or dedup.
@@ -117,6 +120,7 @@ impl TerminationSignals for MockContext {
 impl EventContext for MockContext {
     type Error = Infallible;
     type Payload = serde_json::Value;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(
@@ -129,8 +133,8 @@ impl EventContext for MockContext {
         registered.descriptor().bind(&UnavailableState::new())
     }
 
-    fn redispatch(&self, _proof: RepinProof) -> Self {
-        // Leaf mock over stateless keyed state: nothing to re-pin.
+    fn redispatch(&self, _proof: DispatchProof) -> Self {
+        // Leaf mock over stateless keyed state: nothing to redispatch.
         self.clone()
     }
 

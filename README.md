@@ -276,6 +276,8 @@ count.set(json!(current + 1)).await?;
 # Ok(()) } }
 ```
 
+A state handle works only during the handler call that got it. Await all state work before the handler returns. A task that keeps a handle after the handler returns gets `Terminated`.
+
 Keyed-state cache settings are listed in [CONFIGURATION.md](CONFIGURATION.md#keyed-state).
 
 ### Query collection state
@@ -422,6 +424,32 @@ fails if a subscribed topic does not exist. Subscribe to literal topic names,
 because a `^` pattern has no fixed topic set. Never increase the partition
 count of a subscribed topic. The routing rows would then send readers to the
 wrong partition.
+
+## Batch objects and key runs
+
+A batch object collects the writes that a handler gives to another system, such as bulk index lines or rows for one
+transaction. Prosody flushes the object once, before it commits the source. Use one when each event needs a write to
+another system, and that system takes many writes in one request.
+
+Define each batch with `batch` or `batch_async`, and register the definitions with `subscribe_with`. The handler gets
+one handle for each definition. In the handler, `context.batch(&handle, |object| ...)` runs a closure on the object of
+the current attempt. `context.batch_async(&handle, async |object| ...)` does the same for a factory with I/O, such as a
+database transaction. The object never leaves the closure.
+
+A definition can have up to three bounds. The first bound that an object reaches decides:
+
+- `max_size` is the largest size of one object, in the unit of `Measure::size`, such as bytes.
+- `max_messages` is the most messages in one object.
+- `max_wait` is the longest time that an attempt waits for other keys to join a group flush. It needs a batch that
+  implements `Merge`.
+
+A `commit()` flushes the current objects, and they retire. The next access makes a fresh object. In an attempt that
+succeeds, Prosody flushes each object once. A flush can run again after a failure, so make it idempotent and take the
+ids of the work from the messages.
+
+A key run lets one batch object collect the work of several queued messages of one key. Runs are off by default. See
+[Key runs](CONFIGURATION.md#key-runs) to turn them on. The `batch` module documentation has three examples: a bulk
+indexer, a database transaction for each attempt, and a transaction that stays open between the two phases.
 
 ## Quality of Service
 

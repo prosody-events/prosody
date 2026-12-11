@@ -12,14 +12,19 @@ use crate::consumer::middleware::CloneProvider;
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, DeduplicationConfiguration, MemoryDeduplicationStoreProvider,
 };
+use crate::consumer::middleware::defer::DeferConfiguration;
+use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
+use crate::consumer::middleware::retry::RetryConfiguration;
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::tests::test_support::SilentHandler;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
+use crate::consumer::partition::Singles;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerError, Managers, PeerInitError,
-    ProsodyConsumer,
+    PipelineMiddlewareConfiguration, ProsodyConsumer,
 };
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MemoryLoader;
@@ -60,6 +65,7 @@ mod lifecycle;
 mod rack;
 mod responding;
 mod selection;
+mod startup;
 
 const TOPIC: &str = "peer-lifecycle";
 
@@ -343,6 +349,7 @@ fn retain_manager(
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(1)))),
         telemetry_sender: Telemetry::new().sender(),
         timer_spans: SpanRelation::default(),
+        strategy: Singles,
         _payload: PhantomData,
     };
     let topic = Topic::from(RETAINED_TOPIC);
@@ -361,6 +368,14 @@ fn retain_manager(
 
 fn peer_config(bind: SocketAddr) -> Result<PeerConfiguration> {
     Ok(PeerConfiguration::builder().bind_address(bind).build()?)
+}
+
+fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
+    Ok(PipelineMiddlewareConfiguration {
+        retry: RetryConfiguration::builder().build()?,
+        monopolization: MonopolizationConfiguration::builder().build()?,
+        defer: DeferConfiguration::builder().build()?,
+    })
 }
 
 fn consumer_config(group: &str) -> Result<ConsumerConfiguration> {
@@ -417,12 +432,13 @@ async fn start(
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    Box::pin(initialize_consumer::<_, _, _, JsonCodec>(
+    Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
         config,
         RecordingProvider::new(log),
         PartitionProviders {
             triggers: InMemoryTriggerStoreProvider::new(),
             state,
+            strategy: Singles,
         },
         StartupServices {
             version: keyed_state.version.clone(),
@@ -430,6 +446,8 @@ async fn start(
             heartbeats,
             managers,
             owned: keyed_state.owned.clone(),
+            scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(config),
         },
         None,
     ))

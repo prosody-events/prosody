@@ -3,6 +3,7 @@ use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, MockEventContext, RecordingTimer, ScriptedHandler, StagingHook,
     StagingTransientHandler, TestError, committed_json_value, recording_session,
@@ -22,7 +23,7 @@ impl FallibleEventHandler
 }
 
 impl FallibleEventHandler
-    for TimerDeferHandler<ScriptedHandler, MemoryTimerDeferStore, AlwaysDefer>
+    for TimerDeferHandler<LeafHandler<ScriptedHandler>, MemoryTimerDeferStore, AlwaysDefer>
 {
 }
 
@@ -59,11 +60,12 @@ fn defer_handler<T>(
     })
 }
 
-/// Part A — the swallow: a staged-then-transient inner attempt swallowed
-/// into `Ok(Deferred)` arms NO recovery timer, stages nothing, records nothing,
-/// and commits the trigger; the dirty residue dies with the scope drop.
-/// Part B — the parity control: a clean success that staged nothing arms
-/// nothing either (`Finalized::Clean` never arms).
+/// Part A: a staged attempt fails `Transient`, and the defer layer swallows it
+/// into `Ok(Deferred)`. The swallow stages nothing, records nothing, and
+/// commits the trigger. No dirty residue remains after the scope end. The
+/// settle path clears the buffer, so this test cannot see the scope end
+/// discard alone.
+/// Part B: a clean leaf success under the defer layer commits the trigger.
 #[tokio::test]
 async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     use crate::state::manager::EventStateScope;
@@ -87,9 +89,7 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     let store = MemoryTimerDeferStore::new(SpanRelation::default());
     let handler = defer_handler(inner.clone(), store.clone(), topic, partition)?;
 
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, aborted) = RecordingTimer::new(Trigger::new(
         key.clone(),
         CompactDateTime::from(1000_u32),
@@ -109,11 +109,6 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     );
     // The Bypassed contract: nothing from the failed attempt settles.
     assert_eq!(
-        context.count_scheduled(TimerType::StateRecovery),
-        0,
-        "a bypassed dispatch must arm NO StateRecovery recovery timer",
-    );
-    assert_eq!(
         committed_json_value(&cell_store, state_key, "cart").await?,
         None,
         "the failed attempt's buffered write must not commit",
@@ -128,24 +123,22 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
         0,
         "the trigger never aborts"
     );
-    drop(scope);
+    scope.end().await;
     assert!(
-        dirty.touched(&key).is_empty(),
-        "the scope drop sweeps the swallowed attempt's dirty residue",
+        dirty.touched_collections(&key).is_empty(),
+        "no dirty residue of the swallowed attempt remains after the scope end",
     );
 
-    // Part B: a clean success that stages nothing arms nothing.
+    // Part B: a clean leaf success commits the trigger.
     let (clean_session, ..) = recording_session(
         CollectionDefRegistry::default(),
         StateKey::new(Uuid::from_u128(0xD3), Arc::from("user-2")),
         timer_event(),
     );
     let clean_scope = EventStateScope::new(clean_session);
-    let clean_context = MockEventContext::new()
-        .with_session(clean_scope.handle())
-        .with_timer_tracking();
+    let clean_context = MockEventContext::new().with_session(clean_scope.handle());
     let clean_handler = defer_handler(
-        ScriptedHandler::success(),
+        LeafHandler::new(ScriptedHandler::success()),
         MemoryTimerDeferStore::new(SpanRelation::default()),
         topic,
         partition,
@@ -163,11 +156,6 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
         DemandType::Normal,
     )
     .await;
-    assert_eq!(
-        clean_context.count_scheduled(TimerType::StateRecovery),
-        0,
-        "a clean (nothing-staged) success arms no recovery timer",
-    );
     assert_eq!(clean_committed.load(Ordering::SeqCst), 1);
     Ok(())
 }

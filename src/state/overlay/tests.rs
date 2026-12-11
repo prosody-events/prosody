@@ -49,11 +49,12 @@ async fn check(
     );
     let lower = CountingCellStore::new(MemoryCellStore::new(MemoryCells::new()));
     let overlay = Overlay::new(Arc::new(DirtyStore::new()), lower.clone());
+    let base = overlay.dirty().base();
 
     // The model applies the section clear first. Later dirty writes repopulate
     // the section, and the last write to a coordinate wins.
     if cleared {
-        overlay.dirty().clear_section(&id, SECTION);
+        base.clear_section(&id, SECTION);
     }
     let mut model = HashMap::new();
     for (coordinate, value) in dirty {
@@ -62,8 +63,8 @@ async fn check(
             coordinate: Coordinate::from_bytes(vec![coordinate]),
         };
         match value {
-            Some(byte) => overlay.dirty().set(&id, &cell, &[byte]),
-            None => overlay.dirty().clear(&id, &cell),
+            Some(byte) => base.set_owned(&id, &cell, Bytes::copy_from_slice(&[byte])),
+            None => base.clear(&id, &cell),
         }
         model.insert(coordinate, value);
     }

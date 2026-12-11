@@ -1,0 +1,261 @@
+//! Held application timer calls through the leaf handler, on a memory timer
+//! store. The property checks the store against a model.
+//!
+//! The model is a set of the application timers of the key. A schedule adds a
+//! time. An unschedule removes it. A clear empties the set. A replace leaves
+//! only its time.
+//!
+//! A handler call reads its own calls immediately. The store gets them only at
+//! a commit or at the end of a successful call. A failed call keeps only what
+//! its last commit wrote. The attempts share one session, as the retries of
+//! one event do.
+//!
+//! These calls write immediately: framework timers, calls on a cancelled
+//! context, and calls through a context after its attempt.
+
+use super::{AttemptError, attempt, commit, paused};
+use crate::Key;
+use crate::consumer::event_context::{EventContext, PartitionEventContext};
+use crate::state::tests::support::UnavailableState;
+use crate::timers::TimerType;
+use crate::timers::change::tests::{Call, TIMES, instants, issue};
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::test_support::setup_timer_manager;
+use color_eyre::eyre::{Result, bail, ensure, eyre};
+use futures::future::join;
+use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::mem::take;
+use tokio::sync::watch;
+use tokio::task::yield_now;
+
+/// The error of a scripted handler failure.
+const SCRIPTED: &str = "scripted failure";
+
+/// One step of a handler call.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// An application timer call.
+    Call(Call),
+    /// A read of the application timers.
+    Read,
+    /// A commit, and a step that comes while its flush runs.
+    Commit(During),
+    /// A framework timer schedule at the time with this index.
+    Framework(u8),
+    /// A cancel of the context. Each later timer call fails.
+    Cancel,
+}
+
+/// The step that comes while a commit's flush runs.
+#[derive(Clone, Copy, Debug)]
+enum During {
+    Nothing,
+    Call(Call),
+    Read,
+}
+
+/// The steps of one handler call, and whether the call fails at its end.
+#[derive(Clone, Debug)]
+struct Attempt {
+    steps: Vec<Step>,
+    fails: bool,
+}
+
+/// The handler calls of one key, one attempt each.
+#[derive(Clone, Debug)]
+struct Attempts(Vec<Attempt>);
+
+impl Arbitrary for Step {
+    fn arbitrary(g: &mut Gen) -> Self {
+        match u8::arbitrary(g) % 9 {
+            0 => Self::Read,
+            1 => Self::Commit(match u8::arbitrary(g) % 3 {
+                0 => During::Nothing,
+                1 => During::Read,
+                _ => During::Call(Call::arbitrary(g)),
+            }),
+            2 => Self::Framework(u8::arbitrary(g) % TIMES as u8),
+            3 => Self::Cancel,
+            _ => Self::Call(Call::arbitrary(g)),
+        }
+    }
+}
+
+impl Arbitrary for Attempt {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let steps = usize::arbitrary(g) % 8;
+        Self {
+            steps: (0..steps).map(|_| Step::arbitrary(g)).collect(),
+            fails: u8::arbitrary(g) % 4 == 0,
+        }
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        let fails = self.fails;
+        Box::new(self.steps.shrink().map(move |steps| Self { steps, fails }))
+    }
+}
+
+impl Arbitrary for Attempts {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let attempts = 1 + usize::arbitrary(g) % 4;
+        Self((0..attempts).map(|_| Attempt::arbitrary(g)).collect())
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        Box::new(self.0.shrink().map(Self))
+    }
+}
+
+/// The leaf handler holds each application timer call until a commit or the
+/// end of a successful call. A read sees the held calls. Framework timers
+/// write immediately.
+///
+/// Do not fold this into `prop_batch_lifecycle`: that property makes no timer
+/// call.
+#[test]
+fn prop_held_timer_calls_follow_the_model() {
+    QuickCheck::new().quickcheck((|attempts| paused(run(attempts))) as fn(Attempts) -> TestResult);
+}
+
+/// Runs each attempt through the leaf over one key, then a schedule through
+/// the attempt's context, and checks the store against the model.
+async fn run(attempts: Attempts) -> Result<()> {
+    let (_stream, manager, shutdown) = setup_timer_manager().await?;
+    let instants = instants()?;
+    let key = Key::from("held");
+    let mut stored = BTreeSet::new();
+    let mut leaked = None;
+    let mut session = UnavailableState::<Value>::new();
+
+    for Attempt { steps, fails } in attempts.0 {
+        let context = PartitionEventContext::new(
+            key.clone(),
+            shutdown.subscribe(),
+            watch::channel(false),
+            manager.clone(),
+            session.clone(),
+        );
+        session = session.next_attempt().await;
+        let (manager, key, instants) = (&manager, &key, &instants);
+        let mut written = stored.clone();
+        let committed = &mut written;
+        let held = &mut stored.clone();
+        let leak = &mut leaked;
+        let result = Box::pin(attempt(&(), context, |context| async move {
+            *leak = Some(context.clone());
+            for step in steps {
+                match step {
+                    Step::Call(call) => make(&context, instants, held, call).await?,
+                    Step::Cancel => context.cancel(),
+                    Step::Read | Step::Framework(_) if context.should_cancel() => {}
+                    Step::Read => read(&context, instants, held).await?,
+                    Step::Commit(during) => {
+                        committed.clone_from(held);
+                        let during = async {
+                            yield_now().await;
+                            match during {
+                                During::Call(call) => make(&context, instants, held, call).await,
+                                During::Read if !context.should_cancel() => {
+                                    read(&context, instants, held).await
+                                }
+                                During::Read | During::Nothing => Ok(()),
+                            }
+                        };
+                        let (applied, during) = join(commit(&context), during).await;
+                        applied?;
+                        during?;
+                    }
+                    Step::Framework(index) => {
+                        let time = instants[usize::from(index)];
+                        context.schedule(time, TimerType::DeferredMessage).await?;
+                        let framework = manager
+                            .scheduled_times(key, TimerType::DeferredMessage)
+                            .await?;
+                        ensure!(framework.contains(&time), "a framework timer was held");
+                    }
+                }
+            }
+            if fails {
+                bail!(SCRIPTED);
+            }
+            Ok(take(held))
+        }))
+        .await;
+
+        stored = match result {
+            Ok(flushed) => flushed.into_parts().0,
+            Err(AttemptError::Handler(error)) if error.to_string() == SCRIPTED => written,
+            Err(AttemptError::Handler(error)) => return Err(error),
+            Err(AttemptError::Phase { failure, .. }) => bail!("a phase failed: {failure}"),
+        };
+        if let Some(context) = leaked.take()
+            && !context.should_cancel()
+        {
+            issue(&context, instants, Call::Schedule(0)).await?;
+            stored.insert(0);
+        }
+        let mut rows = manager.scheduled_times(key, TimerType::Application).await?;
+        rows.sort_unstable();
+        let expected = times(&stored, instants);
+        ensure!(rows == expected, "stored {rows:?}, model {expected:?}");
+    }
+    Ok(())
+}
+
+/// Reads the application timers through `context`, and checks them against
+/// the model set `held`.
+async fn read<C: EventContext>(
+    context: &C,
+    instants: &[CompactDateTime; TIMES],
+    held: &BTreeSet<u8>,
+) -> Result<()> {
+    let read = context
+        .scheduled(TimerType::Application)
+        .await
+        .map_err(|error| eyre!("{error}"))?;
+    ensure!(
+        read == times(held, instants),
+        "read {read:?}, held {held:?}"
+    );
+    Ok(())
+}
+
+/// Makes `call` through `context`, and applies it to the model set `held`.
+/// On a cancelled context, the call must fail and change nothing.
+async fn make<C: EventContext>(
+    context: &C,
+    instants: &[CompactDateTime; TIMES],
+    held: &mut BTreeSet<u8>,
+    call: Call,
+) -> Result<()> {
+    let issued = issue(context, instants, call).await;
+    if context.should_cancel() {
+        ensure!(issued.is_err(), "a call on a cancelled context held");
+    } else {
+        issued?;
+        change(held, call);
+    }
+    Ok(())
+}
+
+/// Applies `call` to the model set of time indexes.
+fn change(set: &mut BTreeSet<u8>, call: Call) {
+    if matches!(call, Call::Clear | Call::Replace(_)) {
+        set.clear();
+    }
+    if let Call::Schedule(index) | Call::Replace(index) = call {
+        set.insert(index);
+    } else if let Call::Unschedule(index) = call {
+        set.remove(&index);
+    }
+}
+
+/// The sorted times of the model set.
+fn times(set: &BTreeSet<u8>, instants: &[CompactDateTime; TIMES]) -> Vec<CompactDateTime> {
+    set.iter()
+        .map(|index| instants[usize::from(*index)])
+        .collect()
+}

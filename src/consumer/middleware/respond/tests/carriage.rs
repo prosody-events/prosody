@@ -1,21 +1,15 @@
-//! What the layer's result carrier holds, and what it tells the settlement
-//! boundary.
+//! What the layer's failure carrier holds, and what an excise answers.
 
-use super::super::{RespondHandler, Responded};
 use super::{Fixture, ResultProbeCodec, offset_tracker, requesting, requesting_excise};
-use crate::consumer::middleware::providers::LeafHandler;
-use crate::consumer::middleware::tests::test_support::{
-    BypassedHandler, MockEventContext, ScriptedHandler, TestError,
-};
-use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
+use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::tests::test_support::{MockEventContext, ScriptedHandler};
 use crate::consumer::{DemandType, EventHandler};
 use crate::error::ErrorCategory;
 use crate::peer::response::RequestId;
 use crate::peer::response::frame::tests::decode_frame;
 use crate::peer::response::frame::{FrameResult, HandlerError};
-use crate::peer::router::loopback::{TestRouter, paused, peer};
+use crate::peer::router::loopback::{paused, peer};
 use color_eyre::Result;
-use std::sync::Arc;
 
 /// The request reaches the wire from the error arm and the success arm.
 ///
@@ -66,10 +60,7 @@ fn metadata_rides_the_error_arm() -> Result<()> {
 fn excise_returns_one_response() -> Result<()> {
     paused()?.block_on(async {
         let fixture = Fixture::<ResultProbeCodec>::new()?;
-        let handler = RespondHandler::new(
-            LeafHandler::new(ScriptedHandler::success()),
-            Arc::clone(&fixture.responder),
-        );
+        let handler = fixture.leaf(ScriptedHandler::success())?;
         let message = requesting_excise(3, 12, "obsolete")?;
 
         let result = FallibleHandler::on_excise(
@@ -89,44 +80,4 @@ fn excise_returns_one_response() -> Result<()> {
         assert!(matches!(frame.result, FrameResult::Success(_)));
         Ok(())
     })
-}
-
-/// The layer answers the settlement boundary with its inner handler's own
-/// classification, on both result arms.
-///
-/// Production always nests the layer around the chain's leaf adapter, whose
-/// classification is final on both arms. The bypassed rows therefore pin this
-/// implementation rather than a reachable production state — the layer stays
-/// correct over any inner handler, which is why it delegates instead of
-/// answering final.
-#[test]
-fn settlement_delegates_both_result_arms() {
-    let output = Responded {
-        inner: (),
-        meta: None,
-    };
-    let failure = Responded {
-        inner: TestError(ErrorCategory::Permanent),
-        meta: None,
-    };
-
-    let bypassed = [
-        RespondHandler::<BypassedHandler, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
-        RespondHandler::<BypassedHandler, ResultProbeCodec, TestRouter>::settlement(Err(&failure)),
-    ];
-    assert_eq!(
-        bypassed,
-        [Settlement::Bypassed, Settlement::Bypassed],
-        "a bypassing inner keeps its classification through the layer",
-    );
-
-    let settled = [
-        RespondHandler::<ScriptedHandler, ResultProbeCodec, TestRouter>::settlement(Ok(&output)),
-        RespondHandler::<ScriptedHandler, ResultProbeCodec, TestRouter>::settlement(Err(&failure)),
-    ];
-    assert_eq!(
-        settled,
-        [Settlement::Final, Settlement::Final],
-        "a settling inner keeps its classification through the layer",
-    );
 }

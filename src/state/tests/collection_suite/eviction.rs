@@ -113,13 +113,14 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
             handle.push_front(Value::from(value)).await?;
         }
 
-        // Physical buffered eviction count: entry-section deletes in the dirty
-        // overlay (the meta bounds cell and the appended entry are `Set`s, so a
-        // buffered `None` is exactly an evicted slot — including a holed one).
+        // The count of evictions in the dirty store: the deletes in the entry
+        // section. The meta bounds cell and the appended entry are `Set`s, so
+        // each buffered `Cleared` is one evicted slot. This includes a slot
+        // inside a hole.
         let physical_evictions = dirty
             .collection_snapshot(id)
             .iter()
-            .filter(|(_, val)| val.is_none())
+            .filter(|(_, val)| *val == DirtyVal::Cleared)
             .count();
         // G: at most `TRIM_MAX` clears per push, and the physical clears track
         // the model's net convergence exactly.
@@ -131,7 +132,7 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
             return Ok(false);
         }
 
-        finalize_and_promote(&session, &dedup, event_dedup(event), &store_cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &store_cells, id).await?;
 
         // Committed read-back: the span equals the model (holes included).
         let read = read_session(i + 1);

@@ -12,8 +12,6 @@ use super::*;
 /// Seeded directly — the only way to reach an over-reporting keyset the handle
 /// never produces.
 pub(crate) async fn run_map_key_scan_holes(shape: MapKeyHoles) -> Result<bool> {
-    use bytes::Bytes;
-
     let n = shape.cells.len();
     let all_keys: Vec<i64> = (0..n as i64).collect();
     let present: Vec<i64> = shape

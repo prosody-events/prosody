@@ -10,7 +10,7 @@ use crate::Key;
 use crate::error::ClassifyError;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::slab::{Slab, SlabId};
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use crate::timers::{TimerType, Trigger};
 use futures::Stream;
 use smallvec::SmallVec;
@@ -51,6 +51,12 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
 
     /// Persists this store's segment configuration.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Backs [`TriggerStore::update_segment_version`](super::TriggerStore::update_segment_version).
+    fn update_segment_version(
+        &self,
+        version: SegmentVersion,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Retrieves this store's segment and slab watermark in one read.
     fn get_segment(

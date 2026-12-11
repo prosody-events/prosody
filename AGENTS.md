@@ -114,15 +114,26 @@ Tiger style and data-oriented design agree: minimize allocation, and never
   ever seen") on the hot path. If a reusable scratch buffer is truly
   unavoidable, allocate it once at construction with a fixed bound and reuse it
   — never amortize-grow it per call.
-- **The caller controls boxing.** Never box a future inside the library to
-  make it smaller. A caller can compose other futures first and then box the
-  whole composition once. Tokio keeps every spawned task on the heap, so a
-  large future does not overflow a worker stack. When `clippy::large_futures`
-  fires at a call site, box at that call site: a test, an example, or a client
-  binding. Production library code uses `Box::pin` only to move a polled
-  future or stream, never to make a future smaller. Sole authorized
-  exception: `cassandra_queries!` boxes its concurrent statement preparation,
-  which runs only at store construction. Do not cite it to justify another.
+- **The caller controls boxing, except for a future that many layers move.**
+  A caller can compose other futures first and then box the whole composition
+  once. When `clippy::large_futures` fires at a call site, box at that call
+  site: a test, an example, or a client binding. A future is not boxed just
+  because it is large.
+- **Box a large future that many layers hold.** Each async layer that awaits
+  a future contains it, and can copy it on the stack when it moves or polls
+  it. A large leaf future under dozens of layers then costs dozens of
+  memcpys of its size. A stack overflow at Tokio's default worker stack is
+  the usual sign. Do not raise the stack size. Box the leaf future once, at
+  the innermost place that creates it. The layers above then move a pointer.
+  The held flush in `flush_all` (`src/batch/attempt.rs`) is the exemplar.
+  Measure the future sizes with `-Zprint-type-sizes` before you box.
+- A release build runs on Tokio's default worker stack of 2 MiB. A debug
+  build copies more, so `.cargo/config.toml` gives it 8 MiB. Raise that
+  value only after you box each large future that many layers hold.
+- Production library code uses `Box::pin` for no other reason than these two:
+  to move a polled future or stream, or to box a future that many layers
+  hold. The `cassandra_queries!` macro boxes its concurrent statement
+  preparation, which runs only at store construction.
 - **Simplicity is not sacrificed for this.** The design principles above still
   win: prefer the reading that's clearest. Zero-alloc and simple are usually
   *not* in conflict — the fn-item fix above removed an allocation *and* a line.
@@ -448,55 +459,134 @@ this way.
 `some_mw.layer(x)` adds `x` as the new **OUTERMOST** layer (it builds
 `ComposedMiddleware(outer=x, inner=self)`; `with_provider` nests as
 `outer.with_provider(inner.with_provider(base))`). `into_provider(handler)`
-terminates the chain with the handler as the **INNERMOST** component.
+terminates the chain with the leaf handler as the **INNERMOST** component.
 
-- **Handler is INNERMOST. Retry is OUTERMOST.** Request phase runs
-  OUTER→INNER (retry first, handler last); response phase unwinds INNER→OUTER.
+- **The leaf handler is INNERMOST. Retry is OUTERMOST.** Request phase runs
+  OUTER→INNER (retry first, leaf handler last); response phase unwinds INNER→OUTER.
 - The block built by `build_common_middleware`
   (`telemetry.layer(timeout).layer(scheduler).layer(cancellation).layer(dedup)`)
-  is the **innermost** block, directly outside the handler. It carries every
+  is the **innermost** block, directly outside the leaf handler. It carries every
   cross-mode concern — including the mandatory `dedup` filter — so modes
   layer only their mode-specific middleware OUTSIDE it. Within the block
   OUTER→INNER is
-  `dedup → cancellation → scheduler → timeout → telemetry → handler`.
+  `dedup → cancellation → scheduler → timeout → telemetry → leaf handler`.
 - Pipeline stack OUTERMOST→INNERMOST:
   `retry → message_defer → timer_defer → monopolization →
-  dedup → (cancellation → scheduler → timeout → telemetry) → handler`.
+  dedup → (cancellation → scheduler → timeout → telemetry) → leaf handler`.
+  The leaf handler (`LeafHandler`) calls the handler and ends each attempt,
+  inside retry. The handler's context holds its sends and its application
+  timer calls. After a successful call, phase 1 runs these steps together:
+  it stages keyed state, runs the pre-flush or the flush of each batch
+  object, and flushes the held work. Phase 2 flushes the pre-flushed objects
+  only when every step of phase 1 succeeded. `crate::batch` owns these rules.
 
-**The keyed-state durability sequence is NOT in the stack.** It runs once
-after the stack returns, owned by the `settle` boundary in
-`src/consumer/middleware/settle.rs` (called from the blanket
+**Only the stage of the keyed-state durability sequence runs in the stack.**
+The rest runs once after the stack returns, owned by the `settle` boundary in
+`src/consumer/middleware/settle/mod.rs` (called from the blanket
 `FallibleEventHandler → EventHandler` impl; `retry` routes its final outcome
 through the same `settle`/`abandon`). Whether a dispatch settles the event at
 all is a pure function of the stack's final result: the crate-internal
 `Settlement` classification (`SettlementHandler::settlement`, one explicit
-impl per framework wrapper, the leaf adapter minted at `into_provider`
+impl per framework wrapper, the leaf handler minted at `into_provider`
 hardcoding `Final`) decides `Final` vs `Bypassed` before the error category is
 consulted; the message commit marker is read from the session's event identity
 (`message_marker()` — the message `EventRef`'s dedup id, or the
 deferred-reload's last-wins identity override), never deposited by middleware.
-The boundary stages cells, promotes them, records the message dedup id, and commits the source.
-Read `settle_committed`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
+The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
+
+After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
+A rejected stage fails the attempt as `Permanent` only after a batch object ran its pre-flush. A stage that shutdown stops fails it as `Terminal`.
+Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
+
+**Checkpoints.** "Checkpoint" is the internal name of one `commit()` call. User text says "commit". The call is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
+It holds the session gate and gives its permit to the attempt gate.
+The leaf moves the held work out, flushes it, and runs both batch phases on the objects used so far. So no later flush sends or applies that work again.
+
+Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
+Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
+A failed flush fails the checkpoint and the attempt. A checkpoint waits for each running batch access, and the flushed objects retire.
+Every path takes locks in one order: the access lock of a batch object first, then the session gate. A checkpoint takes the access locks before the session gate. Its serve releases them after it takes the objects.
+
+**Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.
+A failed checkpoint still delivers the answers of `Ok` calls. A split run drops its held answers, counts each as `stopped`, and its replay answers again.
+
+**Group flushes.** A definition whose batch implements `Merge` can have a `max_wait`. Its objects from different keys join one group, which a merger forms.
+The merger merges each object into one group object, and flushes the group once. A typed object merges at its join. A client object merges in the first step of the group.
+A merger never merges a group past the `max_size` or the `max_messages` of the definition, and an object at a limit flushes alone.
+
+One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
+A group failure never fails a member. The member gets its object back and runs its steps alone.
+A member starts phase 2 only after each group of its pre-flushed objects answered. Failure demand and a checkpoint never join a group.
+"Merger" is an internal name. Public docs, errors, logs, and spans say "group".
+
+**Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
+Telemetry, the scheduler, and monopolization detection count only handler time.
+
+**Cancel signal.** The cancel signal fires at the handler deadline, or at the phase start plus the floor, whichever is later. The floor is the least time that the phases get from their start.
+In a high-level subscription, the floor is the flush budget. It also includes the longest `max_wait` when the objects can join a group.
+A leaf without batches has a floor of zero. Mergers close after the consumer stops.
+
+**Language clients.** A language client uses one erased batch, `ClientBatch` in `crate::batch::erased`. A binding reaches the client object only through an `ErasedLease`, for one scope of the client.
+A lease holds the access lock, so a checkpoint waits for it. The binding refuses a checkpoint inside its own scope, and closes its client reference when the scope ends.
+The erased batch, the erased context, and the erased client are the only places that use `dyn` for batches.
+Every call into client code returns a future. A group merges its members through the client in its first step, and reads sizes asynchronously.
+Core runs each client factory on a task of its own, so a dropped access never leaks the object that the factory returns.
+Each erased definition has a name, which errors, logs, and spans use in place of `ClientBatch`.
+Core fails an attempt as `Transient` when its client object lacks a method, and logs the first such object of a definition at error.
+A client object that Rust drops while it holds work that no successful flush covers runs its abort on a detached task. A group holds each member's object until the group ends.
+
+**Direct writes.** Direct mode, framework timers, `client.send`, and the timer calls of a hook write immediately, with no hold. A send from a hook fails as `Terminated`.
 
 The collection's `Committed` row supplies positive evidence. It certifies a `Staged` row only through the attempt identity.
+Each attempt makes its own stage id. A reader accepts a provisional cell only when the certified `Staged` row lists it.
 The promote writes evidence before cell changes. Each stage chunk writes its discovery row atomically with its cells.
+
 Admission runs before the key's first dispatch. It resolves residue and retires committed sources.
-The disk-backed check set records complete admission. Failed stages and interrupted promotes remove that proof.
+The disk-backed check set records complete admission. A failed stage, a restore, an abandoned event, and a promote that shutdown stops remove that proof.
 Permanent admission errors receive local repair and do not block dispatch.
-Permanent stage and promote rejections restore affected collections before the source commits.
+A permanent stage rejection restores the touched collections before the source commits.
+Promote retries every failure until it succeeds or shutdown stops it.
 A fully rejected event records no dedup id.
 No new event arms a `StateRecovery` timer. An old timer runs admission and commits its trigger.
 
+**Runs.** A key with a backlog can process up to `max_run_length` queued messages as one run.
+A run is one attempt with one session, one stage, and one settle.
+Each message of the run gets its own handler call, and each call reads what the earlier calls wrote.
+`max_run_length` 1 dispatches every message alone.
+The dedup filter folds the calls of a run in `deduplication/run.rs`.
+One `settle` resolves a single event and a run that ended, through the source shapes `One` and `Many` in `settle/sources.rs`.
+
+**Run storage.** The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`. Admission records each id.
+A partition that can run writes timer segment version V5. The segment bootstrap never lowers a stored version.
+
+**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
+Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+
+Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and Prosody then checks each message alone.
+The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.
+The dispatch uses the message abort alert of the outermost retry layer, so a run and a single message alert once for each partition.
+
+**Run checkpoints.** Checkpoints and `rollback()` work in a run. The dirty buffer has a base layer and a call layer.
+The first call writes the base. Each later call writes the call layer, which folds into the base before the next call. A rollback discards only the call layer.
+A whole checkpoint at message k also settles messages 1 to k − 1. Its Committed row names them.
+The checkpoint records each dedup id that no earlier checkpoint of the run recorded.
+Only a run opens the call layer, because only a run makes its dedup ids. A split then filters them, and processes the rest again on the committed writes.
+
 **No WAL.** Durable state consists of provisional cells and collection commit evidence.
 The shared in-memory `DirtyStore` is never a recovery source. Fjall holds the committed-value cache and admission checks.
-Store operations retry transient and terminal failures. Permanent data rejections can skip a step. Shutdown can stop the sequence.
+Store operations retry transient and terminal failures.
+A permanent rejection skips only a stage, a restore, or a best-effort dedup record.
+Promote and the dedup record of a success retry every failure. Shutdown can stop the sequence.
 
 Two residual order facts govern middleware placement:
   - `retry` stays OUTERMOST so each attempt is a fresh dispatch, isolated by
-    the `next_attempt` verb between attempts: its `reset` transition discards
-    the failed attempt's dirty overlay and bumps the session's attempt epoch
-    under one gate hold, so a handle leaked past its attempt is fenced
-    (`Terminated`) instead of joining the next attempt's transaction.
+    the `next_attempt` verb between attempts. Its `reset` transition does
+    three things under one permit of the session gate. It restores the failed
+    attempt's stage, discards its dirty overlay, and starts a new attempt. A
+    handle of an earlier attempt fails `Terminated` instead of joining the
+    next attempt's transaction. A handle from the handler's context fails
+    once its call returns. A handle from a middleware's context works until
+    the state closes. `ReadUncommitted` writes of a failed attempt stay.
   - The dedup filter sits INSIDE message-defer so a deferred reload's
     duplicate check sees the reload identity override. `dedup` is a stateless
     duplicate **filter** over the boundary-readable message marker; the settle
@@ -667,7 +757,7 @@ Hand-built spans are reserved for the cases the attribute cannot express: a
 function returning `impl Stream` (instrument each inner await with a clone of
 one span), a relation against a carried context (`related_span!`), a value
 known only mid-body (declare the field `Empty`, then
-`Span::current().record(...)`), and a span level known only at runtime (a tracing
+`Span::current().record(...)`), and a span level or name known only at runtime (a tracing
 callsite's level is static — branch between two invocations). Record unsigned
 integers as `i64` — the OTel layer exports signed ints as typed Int attributes
 but stringifies `u64`/`usize` through their Debug form. Timer instants on span

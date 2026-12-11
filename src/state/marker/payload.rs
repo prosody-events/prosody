@@ -1,8 +1,9 @@
 //! The frozen wire payload of the Staged and Committed marker rows.
 
-use super::{EventMarker, EventMarkerData, MarkerVersion, SectionClear, StageId, sort_distinct};
+use super::{
+    EventMarker, EventMarkerData, LaterIds, MarkerVersion, SectionClear, StageId, sort_distinct,
+};
 use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
-use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::cell_key::{CellKey, Coordinate, Section};
 use crate::state::event_ref::EventRef;
 use crate::state::identity::{StateName, StateType, StateTypeError};
@@ -119,8 +120,7 @@ fn encode_payload(
 ///
 /// # Errors
 ///
-/// Returns [`MarkerPayloadError`] for truncated input or trailing bytes. Both
-/// errors classify as [`Permanent`](ErrorCategory::Permanent) data rejections.
+/// Returns [`MarkerPayloadError`] for truncated input or trailing bytes.
 pub(in crate::state) fn decode_marker_payload(
     event: EventRef,
     bytes: &[u8],
@@ -218,6 +218,7 @@ pub(in crate::state) fn decode_marker_payload(
         touched: touched.into(),
         evidence_ttl: ttl,
         dedup,
+        run: LaterIds::default(),
     }))
 }
 
@@ -306,10 +307,4 @@ pub enum MarkerPayloadError {
     /// A count, coordinate length, or TTL cannot fit its wire range.
     #[error("event-marker payload field is outside its wire range")]
     TooLarge,
-}
-
-impl ClassifyError for MarkerPayloadError {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
-    }
 }

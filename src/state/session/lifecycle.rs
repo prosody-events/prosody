@@ -1,22 +1,31 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
+use super::checkpoint::{Extent, checkpoint};
 use super::sealed::{
-    Finalized, MarkerIdentity, MessageMarker, OpPermit, SessionGate, Staged, StateLifecycle,
+    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, StageResult, StageStatus,
+    StateLifecycle, restore,
 };
-use super::stage::{abort_stages, stage_collection};
+use super::stage::{new_evidence, stage};
+use crate::batch::{AttemptView, CallScope, HandleScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::middleware::{MarkerWrite, RepinProof};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
-use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionId;
-use crate::state::marker::{EventEvidence, StageId};
-use crate::state::{CommitMode, EventRef, STATE_FANOUT_CONCURRENCY, StateBackend};
-use futures::stream::{self, StreamExt};
-use std::sync::atomic::Ordering;
-use tokio::task::coop::cooperative;
-use tracing::warn;
+use crate::state::marker::LaterIds;
+use crate::state::retry::Step;
+use crate::state::{EventRef, StateBackend};
+use tracing::{error, warn};
+
+/// The step that stages the keyed state of an attempt.
+const STAGE_ATTEMPT: Step<'static> = Step {
+    action: "stage the changes of the event",
+    key: None,
+    collection: None,
+    on_rejection: "The store rejected the changes. Prosody restores the touched collections and \
+                   commits the event without its changes.",
+};
 
 impl<B, L> StateLifecycle for KeyedStateSession<B, L>
 where
@@ -26,97 +35,82 @@ where
     type Cell = B::Cell;
     type Checks = B::Checks;
 
-    fn gate(&self) -> &SessionGate {
-        &self.inner.gate
-    }
-
-    async fn close_gate(&self) -> OpPermit<'_> {
+    async fn close_state(&self) -> OpPermit<'_> {
         let event = self.inner.event;
         let key = &self.inner.state_key.key;
-        self.inner
+        let permit = self
+            .inner
             .gate
-            .close(|waited_s| {
+            .acquire(|waited_s| {
                 warn!(
                     event = ?event,
                     key = %key,
                     waited_s,
-                    "settle waiting on the session operation gate; a session op future may be \
-                     held un-polled"
+                    "Prosody waits for the state gate of this event. A state call in the handler \
+                     has not finished. The handler may hold the call without awaiting it. Make \
+                     the handler await every state call."
                 );
             })
-            .await
+            .await;
+        self.inner.attempt_gate.close_state(&permit);
+        permit
     }
 
-    async fn finalize(&self) -> Result<Finalized<B::Cell, B::Checks>, StateAccessError> {
-        let touched = self
-            .inner
+    async fn stage_attempt(&self, run: LaterIds) -> StageStatus {
+        let permit = self.close_state().await;
+        let inner = &*self.inner;
+        if let Some(earlier) = self.take_stage(&permit) {
+            error!(
+                event = ?inner.event,
+                key = %inner.state_key.key,
+                "Prosody tried to end one attempt twice. This is a defect. Prosody abandons the \
+                 event. Admission resolves its staged changes before the next event for the \
+                 key. Report this defect."
+            );
+            earlier.abandon().await;
+            return store(self, StageResult::Abandoned);
+        }
+
+        let names = inner
             .overlay
             .dirty()
-            .touched(&self.inner.state_key.key);
-        let registry = &self.inner.registry;
-        let lower = self.inner.overlay.lower();
-        let state_key = &self.inner.state_key;
-        let mut marker_touched = Vec::with_capacity(touched.len());
-        for ((state_type, name), ..) in &touched {
-            if registry.commit_mode_for(*state_type, name) == CommitMode::ReadCommitted {
-                marker_touched.push((*state_type, name.clone()));
-            }
+            .touched_collections(&inner.state_key.key);
+        if names.is_empty() {
+            return store(self, StageResult::Clean(Clean(())));
         }
-        marker_touched.sort_unstable();
-        marker_touched.dedup();
-        let evidence = EventEvidence {
-            stage: *self.inner.stage_id.get_or_init(StageId::new),
-            touched: marker_touched.into(),
-            evidence_ttl: self.inner.dedup_ttl,
-            dedup: self.message_marker().map(MessageMarker::into_uuid),
-        };
-        let capacity = touched.len();
-        let collections = stream::iter(touched)
-            .map(|((state_type, name), cleared, cells)| {
-                let id = CollectionId::new(state_key.clone(), state_type, name);
-                cooperative(stage_collection(&self.inner, id, cleared, cells, &evidence))
-            })
-            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
-            // Fold without a short circuit: every stage call must return
-            // before `abort_stages` reads the markers. A `try_fold` would drop
-            // stage writes in flight, and they could land after the rollback.
-            .fold(Ok(Vec::with_capacity(capacity)), |acc, staged| async move {
-                match (acc, staged) {
-                    (Ok(mut acc), Ok(staged)) => {
-                        acc.extend(staged);
-                        Ok(acc)
-                    }
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                }
-            })
-            .await;
-        let collections = match collections {
-            Ok(collections) => collections,
-            Err(error) => {
-                if error.classify_error() == ErrorCategory::Permanent {
-                    abort_stages(lower, registry, state_key, &evidence.touched, || {
-                        self.is_terminated()
-                    })
-                    .await;
-                }
-                if let Err(unmark_error) = self.inner.checks.unmark(&self.inner.state_key.key).await
-                {
-                    warn!(error = %unmark_error, key = %self.inner.state_key.key,
-                        "cannot remove admission proof after stage failure");
-                }
-                return Err(error);
-            }
-        };
-        self.discard_dirty();
-        if collections.is_empty() {
-            return Ok(Finalized::Clean);
+        let evidence = new_evidence(inner, &names, self.message_marker(), run);
+        let result = stage(
+            inner,
+            inner.event,
+            &names,
+            evidence,
+            STAGE_ATTEMPT,
+            &RetryAlert::default(),
+        )
+        .await;
+        if result.status() == StageStatus::Ready {
+            self.discard_dirty(&permit);
         }
-        Ok(Finalized::Staged(Staged {
-            store: lower.clone(),
-            collections,
-            checks: self.inner.checks.clone(),
-            key: self.inner.state_key.key.clone(),
-        }))
+        store(self, result)
+    }
+
+    fn attempt_view(&self) -> AttemptView<'_> {
+        self.inner.attempt_gate.attempt_view(self.scope)
+    }
+
+    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+        let access = self.attempt_view().lock_accesses().await;
+        let permit = self.mutate_permit().await?;
+        let emptied = self.attempt_view().flush(access, &permit).await?;
+        let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
+        Ok(Checkpoint {
+            _permit: permit,
+            completed,
+        })
+    }
+
+    fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<B::Cell, B::Checks>> {
+        self.inner.stage.lock().take()
     }
 
     async fn record_marker(
@@ -131,16 +125,7 @@ where
             .map_err(|e| StateAccessError::store(&e))
     }
 
-    fn discard_dirty(&self) {
-        // Sync and ungated (Drop paths cannot await). Every caller either holds
-        // the gate — settle/unwind under the closed-gate permit, or `reset`
-        // under its read-permit, which waits out any in-flight session op
-        // before clearing — or is the ungated `EventStateScope::Drop` teardown,
-        // whose already-admitted-op residual is documented on that type. A
-        // clone detached past its attempt does not survive into the next
-        // attempt: `reset` bumps the epoch under the same hold (see
-        // `AttemptEpoch`), so the stale write errors `Terminated`. Keep session
-        // ops inside the owning handler future all the same.
+    fn discard_dirty(&self, _permit: &OpPermit<'_>) {
         self.inner
             .overlay
             .dirty()
@@ -148,24 +133,46 @@ where
     }
 
     fn terminate(&self) {
-        self.inner.terminated.store(true, Ordering::Relaxed);
+        self.inner.attempt_gate.end();
     }
 
-    async fn reset(&self, _proof: RepinProof) {
-        // ONE gate hold spanning discard-then-bump. Separate steps would let a
-        // stale queued write acquire the gate after the clear, buffer under the
-        // old epoch, and survive into attempt N+1. Holding the gate here also
-        // waits out any in-flight session op (the no-un-polled-op contract
-        // still applies), so the discard sees a quiescent dirty range.
-        let _permit = self.inner.gate.read().await;
-        self.discard_dirty();
-        self.bump_epoch();
+    async fn ended(&self) {
+        self.inner.attempt_gate.ended().await;
     }
 
-    fn repin(&self, _proof: RepinProof) -> Self {
+    async fn reset(&self, _proof: DispatchProof) {
+        // One session-gate permit spans the restore, the discard, and the
+        // reset of the attempt gate. See [`StateLifecycle::reset`].
+        let permit = self.inner.gate.lock().await;
+        // An incomplete restore needs no other action: the restore removed
+        // the admission proof, so admission resolves the residue.
+        let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
+            self.inner.termination.is_shutdown()
+        })
+        .await;
+        self.discard_dirty(&permit);
+        self.inner.attempt_gate.reset(&permit);
+    }
+
+    async fn next_call(&self) {
+        let _permit = self.permit().await;
+        let (dirty, state_key) = (self.inner.overlay.dirty(), &self.inner.state_key);
+        for (state_type, name) in dirty.call().touched_collections(&state_key.key) {
+            dirty.merge_call_layer(&CollectionId::new(state_key.clone(), state_type, name));
+        }
+    }
+
+    fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.clone(),
-            pinned: self.current_epoch(),
+            scope: self.inner.attempt_gate.middleware_scope(proof),
+        }
+    }
+
+    fn in_call(self, call: CallScope) -> Self {
+        Self {
+            scope: HandleScope::Call(call),
+            ..self
         }
     }
 }
@@ -175,17 +182,23 @@ where
     B: StateBackend,
 {
     fn set_reload_marker(&self, marker: MessageMarker) {
-        // Only the deferred-message reload sets the override, under a timer
-        // event. `message_marker` never reads it on a message session.
         *self.inner.reload_marker.lock() = Some(marker);
     }
 
     fn message_marker(&self) -> Option<MessageMarker> {
         match self.inner.event {
-            // The message's own id — the override is never read here, so a
-            // divergent override on a message session is unreadable.
             EventRef::Message { dedup_id } => Some(MessageMarker::new(dedup_id)),
             EventRef::Timer(_) => *self.inner.reload_marker.lock(),
         }
     }
+}
+
+/// Stores the stage result of `session`'s attempt and returns its status.
+fn store<B: StateBackend, L>(
+    session: &KeyedStateSession<B, L>,
+    result: StageResult<B::Cell, B::Checks>,
+) -> StageStatus {
+    let status = result.status();
+    *session.inner.stage.lock() = Some(result);
+    status
 }

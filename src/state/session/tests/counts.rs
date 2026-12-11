@@ -7,11 +7,10 @@
 //! abort, so a reversed pairing diverges.
 
 use super::stage::{StageOp, apply_stage_ops, cell_in, replay_dirty, touched_cells};
-use super::{Fixture, message};
+use super::{Fixture, message, promote_staged, stage_one};
 use crate::codec::JsonCodec;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::descriptor::value_state;
@@ -19,21 +18,18 @@ use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, KeyedStateSession, SessionParts, TerminationWatch};
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead};
 use crate::state::tests::cell_suite::{MemoryDeduplicationStore, cell_at};
-use crate::state::tests::support::{CountingCellStore, admit_collection};
+use crate::state::tests::support::{CountingCellStore, promote_fully};
 use crate::state::{
-    CollectionId, CollectionRef, CommitMode, EventRef, MemoryBackend, StateKey, StateName,
-    StateType,
+    CollectionId, CommitMode, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, bail, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -47,11 +43,11 @@ type CountingBackend = MemoryBackend<MemoryDeduplicationStore, CountingCell>;
 type CountingSession = KeyedStateSession<CountingBackend, ()>;
 
 /// A single-collection session over a fresh key (row isolation) whose lower
-/// store counts every read the stage issues. Keeps the counting-store handle
-/// (shares the session's op counters), the shared dirty workspace (read for the
-/// stage's input truth before `finalize` drains it), the dedup store (records
-/// the message marker so a promoted stage's committed projection resolves), and
-/// the collection id / name.
+/// store counts every read the stage issues. The fixture holds four things.
+/// The counting-store handle shares the op counters of the session. The dirty
+/// store gives the stage input before the attempt stage drains it. The dedup store
+/// records the message dedup id, so the committed projection of a promoted
+/// stage resolves. The collection id and name complete the fixture.
 struct CountingFixture {
     session: CountingSession,
     counting: CountingCell,
@@ -127,15 +123,17 @@ impl CountingFixture {
     /// The `get_many` batches the RC stage will issue, derived the way
     /// `stage_collection` groups its input: survivors (dirty cells not subsumed
     /// by a section clear) per section, ceil-divided by `CELL_BATCH`. Zero when
-    /// nothing survives. Read from the live dirty store before `finalize`
+    /// nothing survives. Read from the live dirty store before the attempt stage
     /// drains it, so it is the stage's input, never its output.
     fn expected_batches(&self) -> usize {
-        let touched = self.dirty.touched(&self.state_key.key);
-        let Some((_, cleared, cells)) = touched.iter().find(|((_, n), ..)| *n == self.name) else {
-            return 0;
-        };
+        let id = CollectionId::new(
+            self.state_key.clone(),
+            StateType::Application,
+            self.name.clone(),
+        );
+        let cleared = self.dirty.cleared_sections(&id);
         let mut per_section: HashMap<Section, usize> = HashMap::new();
-        for (cell, value) in cells {
+        for (cell, value) in &self.dirty.collection_snapshot(&id) {
             let subsumed = *value == DirtyVal::Cleared && cleared.contains(&cell.section);
             if !subsumed {
                 *per_section.entry(cell.section).or_default() += 1;
@@ -147,19 +145,21 @@ impl CountingFixture {
             .sum()
     }
 
-    /// Settles a finalized receipt so the committed projection is readable: a
-    /// `Staged` receipt records the message marker (the boundary's post-stage
+    /// Settles a stage result so the committed projection is readable: a
+    /// `Staged` result records the message marker (the boundary's post-stage
     /// order) then promotes. `Clean` (RU direct writes, or nothing staged)
     /// needs no settle.
-    async fn settle(&self, finalized: Finalized<CountingCell, ()>) -> Result<()> {
-        if let Finalized::Staged(staged) = finalized {
-            self.dedup.insert(self.dedup_id).await?;
-            assert!(matches!(
-                staged.promote(&RetryAlert::default(), || false).await,
-                Promoted::Complete
-            ));
+    async fn settle(&self, stage: StageResult<CountingCell, ()>) -> Result<()> {
+        match stage {
+            StageResult::Staged(staged) => {
+                self.dedup.insert(self.dedup_id).await?;
+                promote_fully(staged).await
+            }
+            StageResult::Clean(_) => Ok(()),
+            StageResult::Rejected(_) | StageResult::Abandoned => {
+                bail!("the attempt stage failed on a healthy store")
+            }
         }
-        Ok(())
     }
 
     /// Returns the durable committed value of `cell`.
@@ -194,7 +194,7 @@ impl Arbitrary for StagePop {
     }
 }
 
-/// Drives one staging population through the real `finalize` and checks the
+/// Drives one staging population through the real attempt stage and checks the
 /// query-count law plus the committed projection.
 async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     let fx = CountingFixture::new(pop.ru, "qc")?;
@@ -203,28 +203,26 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
     // The expected batch count, derived from the stage's dirty input.
     let expected_batches = fx.expected_batches();
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = stage_one(&fx.session).await?;
 
     // Query-count law: never a visible point read; RC issues exactly the
     // per-section batch count, RU reads no bases at all.
-    if fx.counting.visible_point_reads() != 0 {
-        bail!(
-            "stage issued {} visible point reads, must be 0",
-            fx.counting.visible_point_reads()
-        );
-    }
+    ensure!(
+        fx.counting.visible_point_reads() == 0,
+        "stage issued {} visible point reads, must be 0",
+        fx.counting.visible_point_reads()
+    );
     let expected_reads = if pop.ru { 0 } else { expected_batches };
-    if fx.counting.batch_reads() != expected_reads {
-        bail!(
-            "stage issued {} batch reads, expected {expected_reads}",
-            fx.counting.batch_reads()
-        );
-    }
+    ensure!(
+        fx.counting.batch_reads() == expected_reads,
+        "stage issued {} batch reads, expected {expected_reads}",
+        fx.counting.batch_reads()
+    );
 
     // Committed projection parity: settle, then every touched cell equals the
     // model's `into_data` (Set → its bytes, Clear / cleared-section / untouched
     // → absent).
-    fx.settle(finalized).await?;
+    fx.settle(stage).await?;
     let (cells, _cleared) = replay_dirty(&pop.ops);
     for cell in &touched_cells(&pop.ops) {
         let expected = match cells.get(cell) {
@@ -232,9 +230,10 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
             Some(DirtyVal::Cleared) | None => None,
         };
         let committed = fx.committed(cell).await?;
-        if committed != expected {
-            bail!("committed {cell:?} = {committed:?}, expected {expected:?}");
-        }
+        ensure!(
+            committed == expected,
+            "committed {cell:?} = {committed:?}, expected {expected:?}"
+        );
     }
     Ok(())
 }
@@ -245,13 +244,10 @@ async fn run_stage_query_counts(pop: StagePop) -> Result<()> {
 /// committed projection tracks the model regardless.
 #[test]
 fn prop_stage_query_counts() {
-    fn prop(pop: StagePop) -> TestResult {
-        match TEST_RUNTIME.block_on(run_stage_query_counts(pop)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(pop: StagePop) -> Result<()> {
+        TEST_RUNTIME.block_on(run_stage_query_counts(pop))
     }
-    QuickCheck::new().quickcheck(prop as fn(StagePop) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(StagePop) -> Result<()>);
 }
 
 /// `n` distinct cells in one section stage in `ceil(n / CELL_BATCH)` batches
@@ -269,10 +265,10 @@ async fn stage_query_count_section_size(n: usize, expected_batches: usize) -> Re
             .await;
     }
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(fx.counting.batch_reads(), expected_batches);
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 #[tokio::test]
@@ -312,14 +308,14 @@ async fn stage_query_count_splits_per_section() -> Result<()> {
             .await;
     }
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(fx.counting.visible_point_reads(), 0);
     assert_eq!(
         fx.counting.batch_reads(),
         3,
         "ceil(130/128) + ceil(5/128) = 2 + 1",
     );
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 /// A stage with no surviving cells builds no batch and issues no read: a
@@ -336,20 +332,21 @@ async fn stage_clears_only_issues_no_read() -> Result<()> {
         .seed(StateType::Application, &fx.name, &cell_in(0, 7), None)
         .await;
     fx.counting.reset();
-    let finalized = fx.session.finalize().await?;
+    let stage = stage_one(&fx.session).await?;
     assert_eq!(
         fx.counting.batch_reads(),
         0,
         "a subsumed Cleared cell must build no batch",
     );
     assert_eq!(fx.counting.visible_point_reads(), 0);
-    fx.settle(finalized).await
+    fx.settle(stage).await
 }
 
 /// Each staged cell pairs with its OWN committed base: two same-section cells
 /// with distinct committed bases `A`/`B`, overwritten and then aborted, restore
 /// to `A`/`B` — a reversed base pairing would restore them swapped. The
 /// deterministic pairing falsifier (query counts stay green under a swap).
+/// Admission removes the aborted stage.
 #[tokio::test]
 async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     let fx = Fixture::new()?;
@@ -365,14 +362,11 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"B"))
         .await;
-    let Finalized::Staged(staged) = session.finalize().await? else {
+    let StageResult::Staged(staged) = stage_one(&session).await? else {
         bail!("the seeding event must stage");
     };
     fx.dedup.insert(dedup).await?;
-    assert!(matches!(
-        staged.promote(&RetryAlert::default(), || false).await,
-        Promoted::Complete
-    ));
+    promote_staged(&fx, staged).await?;
 
     // Overwrite both, then abort: each cell rolls back to its own base.
     let (event, _dedup) = message(2);
@@ -383,30 +377,19 @@ async fn stage_restores_distinct_bases_on_abort() -> Result<()> {
     session
         .seed(StateType::Application, &fx.value_name, &c1, Some(b"Y"))
         .await;
-    let Finalized::Staged(staged) = session.finalize().await? else {
+    let StageResult::Staged(staged) = stage_one(&session).await? else {
         bail!("the overwriting event must stage");
     };
     drop(staged);
-    admit_collection(
-        &fx.cell_store(),
-        &fx.dedup,
-        &CollectionRef::new(fx.value_id(), None),
-    )
-    .await?;
+    fx.admit_value().await?;
 
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), c0.as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.value_id(), &c0).await?,
         Some(Bytes::from_static(b"A")),
         "c0 restored to its own base",
     );
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &fx.value_id(), c1.as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&fx.value_id(), &c1).await?,
         Some(Bytes::from_static(b"B")),
         "c1 restored to its own base",
     );

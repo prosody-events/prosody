@@ -1,0 +1,436 @@
+//! The event settlement boundary.
+//!
+//! The leaf stages keyed state at the end of each successful attempt, inside
+//! retry, concurrently with the first phase of the attempt's batch objects.
+//! The boundary closes the state after the middleware stack returns. Then it
+//! takes that stage result.
+//!
+//! A successful final result promotes the stage, records the dedup ids, and
+//! commits the sources. Every other non-terminal result restores the stage
+//! before the sources commit. A terminal result abandons the sources and
+//! leaves the stage to admission. The blanket `EventHandler` implementation,
+//! `RetryHandler`, and the dispatch of a run use this same boundary.
+//!
+//! One `settle` resolves a single event or a run that ended, through the
+//! shapes in [`sources`]. A rejected stage records no dedup id. The sources
+//! commit only after state resolution.
+//!
+//! A whole checkpoint in a run also records the dedup ids of the messages
+//! that it completed, through [`checkpoint`].
+
+use tracing::{error, instrument};
+
+use super::FallibleHandler;
+use crate::consumer::Uncommitted;
+use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::run::SplitCause;
+use crate::consumer::partition::RunBuf;
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::state::access::StateAccessError;
+use crate::state::descriptor::Registered;
+use crate::state::marker::LaterIds;
+use crate::state::retry::{Step, retry_step, retry_until_done};
+use crate::state::session::sealed::{
+    MarkerIdentity, MessageMarker, Persisted, StateLifecycle, restore,
+};
+use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageStatus, run_to_end};
+
+mod sources;
+
+pub(crate) use sources::{Many, One, RecordedAll};
+use sources::{Recorded, Sources, record_all, settle_lifecycle};
+
+/// The dedup record of a final success. It repeats every failure, so its
+/// rejection text says so.
+const RECORD_REQUIRED: Step<'static> = Step {
+    action: "record the message ID for deduplication",
+    key: None,
+    collection: None,
+    on_rejection: "The store rejected the record. The event cannot finish until the store accepts \
+                   it, so Prosody retries every second. Find why the store rejects this write.",
+};
+
+/// The dedup record of a permanent failure. A rejection skips it.
+const RECORD_BEST_EFFORT: Step<'static> = Step {
+    action: "record the message ID for deduplication",
+    key: None,
+    collection: None,
+    on_rejection: "The store rejected the record, so a redelivery of this message can reach the \
+                   handler again.",
+};
+
+/// How the settlement boundary treats the stack's final result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    /// The event's final result. Success promotes the stage, records dedup,
+    /// and commits the source. A permanent failure records dedup and commits
+    /// the source without state changes.
+    Final,
+
+    /// Another operation owns the outcome. Settle restores the stage, commits
+    /// the source, and discards the dirty overlay. This dispatch records no
+    /// dedup id.
+    Bypassed,
+}
+
+/// How one settle ended.
+pub(crate) enum Settled<S> {
+    /// Every source committed.
+    Committed,
+    /// Every source processes again, alone. A single event never splits.
+    Split(S),
+    /// Every source aborted.
+    Abandoned,
+}
+
+/// Classifies the final result of the stack for the settlement boundary. Only
+/// this crate uses it.
+///
+/// The trait has no default method, so a new middleware must classify its own
+/// results. A middleware that swallows an error and reports `Final` records
+/// the message marker, and the dedup filter then drops the retry. No blanket
+/// impl covers all [`FallibleHandler`]s. Only
+/// [`LeafHandler`](super::providers::LeafHandler) returns `Final` without a
+/// check. Each framework wrapper has one explicit impl.
+pub(crate) trait SettlementHandler: FallibleHandler {
+    /// Classifies the final result of the stack, `Ok` and `Err`, for [`settle`].
+    fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement;
+}
+
+/// Restricts message dedup writes to the settlement boundary and to the
+/// record after a run checkpoint. Only this module can construct the
+/// capability. The sealed lifecycle carries it in its write signature.
+pub struct MarkerWrite(());
+
+/// The privilege to start the next attempt of a session, and to give a
+/// context the middleware scope of the current attempt. `reset`,
+/// `in_middleware`, and `redispatch` require it. Only this module can
+/// construct it, in `next_attempt` and `fire_apply_hooks`. A leaked clone of
+/// an earlier scope cannot give itself the current scope.
+///
+/// It is `pub` because the public [`EventContext::redispatch`] names it.
+pub struct DispatchProof(());
+
+impl DispatchProof {
+    /// Makes a proof for tests that call `reset`, `in_middleware`, or `redispatch`.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+/// The step between two attempts. Consumes the context of attempt N and runs
+/// the session reset. Returns the context of attempt N + 1, with the
+/// middleware scope of that attempt. It keeps the cancel flag, because the
+/// outer layers that cancel own it. An invalidated context has no session, so
+/// it only redispatches.
+pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
+    if let Ok(session) = settle_lifecycle(&context) {
+        session.reset(DispatchProof(())).await;
+    }
+    context.redispatch(DispatchProof(()))
+}
+
+/// The step between two calls of a run. See [`StateLifecycle::next_call`].
+pub(crate) async fn next_call<C: EventContext>(context: &C) {
+    if let Ok(session) = settle_lifecycle(context) {
+        session.next_call().await;
+    }
+}
+
+/// Checkpoints the whole attempt of `context`. Then records the dedup ids of
+/// the earlier messages that the checkpoint completed. The records follow the
+/// order of the [`Persisted`] proof. It skips the ids that an earlier checkpoint of
+/// the run recorded.
+///
+/// # Errors
+///
+/// The error of the checkpoint, or `Terminated` when the event ends or
+/// shutdown stops a record.
+#[instrument(name = "context.commit", skip_all, err(level = "warn"))]
+pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let (steps, context) = (session.clone(), context.clone());
+    run_to_end(&session, async move {
+        let checkpoint = steps.checkpoint().await?;
+        let Some((persisted, returned)) = checkpoint.completed else {
+            return Ok(());
+        };
+        let Some((markers, count)) = returned.unrecorded() else {
+            return Ok(());
+        };
+        let alert = RetryAlert::default();
+        let shutdown = || context.is_shutdown();
+        let recorded_all = record_all(&steps, markers, count, persisted, &alert, shutdown).await;
+        let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
+        steps
+            .attempt_view()
+            .run_view()
+            .recorded(returned, recorded_all);
+        Ok(())
+    })
+    .await
+}
+
+/// Ends one successful attempt. It stages keyed state for the settle boundary
+/// and returns the stage status. `run` lists the dedup ids of a run's later
+/// messages, and a single event passes an empty list. Only the leaf calls it.
+/// An invalidated context has no state, so it returns `Ready`.
+pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> StageStatus {
+    match settle_lifecycle(context) {
+        Ok(lifecycle) => lifecycle.stage_attempt(run).await,
+        Err(_) => StageStatus::Ready,
+    }
+}
+
+/// Settles the final result of each source, and calls one apply hook for
+/// each result.
+///
+/// A final success promotes the attempt's stage, records the dedup ids, and
+/// commits the sources. A rejected stage restores, and the sources commit
+/// with no record. A run of two or more calls splits instead, so the
+/// rejection reaches only the message that causes it.
+///
+/// Every other result restores the stage first. A permanent failure then
+/// records dedup best-effort. A bypassed or transient result commits the
+/// source without dedup. A terminal result abandons the sources before
+/// classification.
+///
+/// A final success without a complete stage breaks an invariant. The leaf
+/// stages every successful attempt, and it fails an attempt whose stage
+/// shutdown stopped. Settle logs the defect and abandons the sources.
+pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled<S::Split>
+where
+    T: SettlementHandler,
+    C: EventContext<Payload = T::Payload>,
+    S: Sources<T::Output, T::Error>,
+{
+    // The inner work is done. Clear a stale cancel flag, so that the cancel
+    // checks of the durability steps do not stop them. The timeout layer does
+    // the same after its inner call returns.
+    context.uncancel();
+
+    let result = sources.result();
+    let settlement = T::settlement(result);
+    let category = result.err().map(ClassifyError::classify_error);
+    // A terminal error abandons the sources, and the events run again after
+    // redelivery. This check comes before the settlement, so a terminal error
+    // abandons also when a wrapper classifies it `Bypassed`.
+    if category == Some(ErrorCategory::Terminal) {
+        abandon(handler, context, sources.abort()).await;
+        return Settled::Abandoned;
+    }
+
+    // Every live context carries a lifecycle, so only an invalidated context
+    // has none. It has no state to settle.
+    let lifecycle = match settle_lifecycle(&context) {
+        Ok(lifecycle) => lifecycle,
+        Err(recorded) => {
+            let results = sources.commit(recorded).await;
+            fire_apply_hooks(handler, &context, true, results).await;
+            return Settled::Committed;
+        }
+    };
+
+    // Hold the session-gate permit after the close until the sources commit,
+    // so a queued read sees the settled state.
+    let permit = lifecycle.close_state().await;
+    let alert = RetryAlert::default();
+    let shutdown = || context.is_shutdown();
+    let recorded = match (settlement, category, lifecycle.take_stage(&permit)) {
+        // The first successful promote is the commit point.
+        (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
+            match staged.promote(&alert, shutdown).await {
+                Some(proof) => sources.record(&lifecycle, proof, &alert, shutdown).await,
+                None => None,
+            }
+        }
+        (Settlement::Final, None, Some(StageResult::Clean(proof))) => {
+            sources
+                .record(&lifecycle, Persisted::Clean(proof), &alert, shutdown)
+                .await
+        }
+        (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
+            error!(
+                "Prosody found no complete stage for a successful attempt. This is a defect. \
+                 Prosody abandons the attempt, so its events run again. Report this defect to the \
+                 Prosody maintainers."
+            );
+            None
+        }
+        // A rejected stage restores. A run of two or more calls then splits.
+        (Settlement::Final, None, stage @ Some(StageResult::Rejected(_))) => {
+            match restore(stage, &alert, shutdown).await {
+                None => None,
+                Some(restored) => match sources.into_split() {
+                    Ok((split, results)) => {
+                        lifecycle.discard_dirty(&permit);
+                        drop(permit);
+                        fire_apply_hooks(handler, &context, false, results).await;
+                        return Settled::Split(split);
+                    }
+                    Err(whole) => {
+                        sources = whole;
+                        Some(restored.into())
+                    }
+                },
+            }
+        }
+        // A failure or a bypassed result: restore first. A permanent failure
+        // then records best-effort: a rejection or shutdown leaves the failed
+        // message to run again. Only a single event fails, so the session's
+        // id is its only id.
+        (Settlement::Final, Some(ErrorCategory::Permanent), stage) => {
+            let restored = restore(stage, &alert, shutdown).await;
+            if restored.is_some()
+                && let Some(marker) = lifecycle.message_marker()
+            {
+                let write = || lifecycle.record_marker(marker, MarkerWrite(()));
+                let _ = retry_step(&alert, shutdown, RECORD_BEST_EFFORT, write).await;
+            }
+            restored.map(Recorded::from)
+        }
+        (_, _, stage) => restore(stage, &alert, shutdown).await.map(Recorded::from),
+    };
+
+    let Some(recorded) = recorded else {
+        // Admission completes any residue after source redelivery.
+        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
+        return Settled::Abandoned;
+    };
+    let results = sources.commit(recorded).await;
+    lifecycle.discard_dirty(&permit);
+    drop(permit);
+    fire_apply_hooks(handler, &context, true, results).await;
+    Settled::Committed
+}
+
+/// Restores the stage of a run that split before its end, and discards its
+/// overlay, so each message can process again, alone. The batch objects of
+/// the run already aborted. A restore that shutdown stopped abandons the run.
+pub(crate) async fn split<T, C, G>(
+    handler: &T,
+    context: C,
+    cause: SplitCause,
+    guards: RunBuf<G>,
+    results: Vec<Result<T::Output, T::Error>>,
+) -> Settled<(SplitCause, RunBuf<G>)>
+where
+    T: SettlementHandler,
+    C: EventContext<Payload = T::Payload>,
+    G: Uncommitted + Send,
+{
+    if let Ok(lifecycle) = settle_lifecycle(&context) {
+        let permit = lifecycle.close_state().await;
+        let stage = lifecycle.take_stage(&permit);
+        if restore(stage, &RetryAlert::default(), || context.is_shutdown())
+            .await
+            .is_none()
+        {
+            let aborted = abort(guards, results);
+            abandon_closed(handler, context, aborted, &lifecycle, permit).await;
+            return Settled::Abandoned;
+        }
+        lifecycle.discard_dirty(&permit);
+    }
+    fire_apply_hooks(handler, &context, false, results).await;
+    Settled::Split((cause, guards))
+}
+
+/// Abandons the sources that `aborted` aborts, and calls `after_abort` for
+/// each result that it returns. A run has a source for each message and a
+/// result for each call.
+///
+/// The session-gate permit of the close protects the discard of the dirty
+/// overlay. Admission resolves durable residue before the next dispatch.
+/// Hook reads see the committed values, including the values of any
+/// successful checkpoint.
+pub(crate) async fn abandon<T, C, R>(handler: &T, context: C, aborted: impl Future<Output = R>)
+where
+    T: FallibleHandler,
+    C: EventContext<Payload = T::Payload>,
+    R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
+{
+    // Close the state here too. Retry calls `abandon` directly, so the close
+    // must not depend on `settle`.
+    if let Ok(lifecycle) = settle_lifecycle(&context) {
+        let permit = lifecycle.close_state().await;
+        abandon_closed(handler, context, aborted, &lifecycle, permit).await;
+    } else {
+        fire_apply_hooks(handler, &context, false, aborted.await).await;
+    }
+}
+
+/// Abandons the sources under the session-gate permit of the close. Leaves
+/// the attempt's stage result to admission, awaits `aborted`, and discards
+/// the dirty overlay. Then it releases the permit and calls `after_abort` for
+/// each result. The permit proves that the caller holds a session gate, which is
+/// not reentrant.
+async fn abandon_closed<'a, T, C, R>(
+    handler: &T,
+    context: C,
+    aborted: impl Future<Output = R>,
+    lifecycle: &'a C::State,
+    permit: OpPermit<'a>,
+) where
+    T: FallibleHandler,
+    C: EventContext<Payload = T::Payload>,
+    R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
+{
+    if let Some(stage) = lifecycle.take_stage(&permit) {
+        stage.abandon().await;
+    }
+    let results = aborted.await;
+    lifecycle.discard_dirty(&permit);
+    drop(permit);
+    fire_apply_hooks(handler, &context, false, results).await;
+}
+
+/// Aborts each of `guards`, and returns `results`.
+pub(crate) async fn abort<G: Uncommitted, R>(guards: impl IntoIterator<Item = G>, results: R) -> R {
+    for guard in guards {
+        guard.abort().await;
+    }
+    results
+}
+
+/// Records `marker` for a final success. It repeats every failure until the
+/// record succeeds, and returns `false` when shutdown stops it.
+fn record_required<L: StateLifecycle>(
+    lifecycle: &L,
+    marker: MessageMarker,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool,
+) -> impl Future<Output = bool> {
+    let write = move || lifecycle.record_marker(marker, MarkerWrite(()));
+    retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
+}
+
+/// Calls the apply hook of each result. `results` are in offset order.
+/// Commit hooks fire in offset order, and abort hooks fire newest first. This
+/// is the only site that fires an apply hook.
+///
+/// Each hook gets the context with the middleware scope of the current
+/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
+/// the final context can have an old scope, and each hook read would fail
+/// `Terminated`. A leaked clone keeps its old scope.
+async fn fire_apply_hooks<T, C>(
+    handler: &T,
+    context: &C,
+    commit: bool,
+    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
+) where
+    T: FallibleHandler,
+    C: EventContext<Payload = T::Payload>,
+{
+    let redispatched = || context.redispatch(DispatchProof(()));
+    if commit {
+        for result in results {
+            handler.after_commit(redispatched(), result).await;
+        }
+    } else {
+        for result in results.into_iter().rev() {
+            handler.after_abort(redispatched(), result).await;
+        }
+    }
+}

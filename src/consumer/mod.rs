@@ -128,9 +128,9 @@
 pub use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, PipelineMiddlewareConfiguration,
+    MockConfigurationError, PipelineMiddlewareConfiguration, StartupError,
 };
-pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup};
+pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
 };
@@ -141,7 +141,7 @@ pub use crate::consumer::kafka_state::{
     MessageResolver, MessageStateError, message_deque_state, message_map_state, message_state,
 };
 pub use crate::consumer::message::ConsumerMessage;
-pub use crate::consumer::middleware::{FallibleHandler, RepinProof};
+pub use crate::consumer::middleware::{DispatchProof, FallibleHandler};
 use crate::consumer::partition::PartitionManager;
 use crate::consumer::probes::ProbeServer;
 pub(crate) use crate::consumer::wiring::state::{

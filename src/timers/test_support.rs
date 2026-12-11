@@ -10,9 +10,10 @@ use crate::timers::active::Listed;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 pub(crate) use crate::timers::scheduler::tests::support::retirement_trace;
+use crate::timers::slab::Slab;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
-use crate::timers::store::{Segment, SegmentVersion};
+use crate::timers::store::{Segment, SegmentVersion, TriggerStore};
 use crate::timers::{
     PendingTimer, TimerManager, TimerManagerConfig, TimerSemaphores, TimerType, Trigger,
 };
@@ -144,15 +145,33 @@ pub(crate) async fn setup_timer_manager_at(
     setup_timer_manager_with_store(store, initial, &Telemetry::new()).await
 }
 
+/// Stores the segment of `store` with each past slab owned, so a manager
+/// that starts on this store fires a past timer immediately. Returns a time two slabs
+/// before now. Call it before the manager starts.
+///
+/// # Errors
+///
+/// Returns an error when a store write fails or the time is out of range.
+pub(crate) async fn own_past_slabs<T: TriggerStore>(store: &T) -> Result<CompactDateTime> {
+    let size = store.segment().slab_size;
+    let now = CompactDateTime::now()?;
+    store.insert_segment().await?;
+    let current = Slab::from_time(size, now).id();
+    store.set_slab_watermark(current.checked_sub(1)).await?;
+    Ok(CompactDateTime::from(
+        now.epoch_seconds().saturating_sub(2 * size.seconds()),
+    ))
+}
+
 /// Creates a manager over a store that the test can seed through table
 /// operations. The manager reports its events to `telemetry`.
-pub(crate) async fn setup_timer_manager_with_store(
-    store: TableAdapter<InMemoryTriggerStore>,
+pub(crate) async fn setup_timer_manager_with_store<T: TriggerStore>(
+    store: T,
     initial: ShutdownPhase,
     telemetry: &Telemetry,
 ) -> Result<(
-    impl Stream<Item = PendingTimer<TableAdapter<InMemoryTriggerStore>>> + use<>,
-    TimerManager<TableAdapter<InMemoryTriggerStore>>,
+    impl Stream<Item = PendingTimer<T>> + use<T>,
+    TimerManager<T>,
     watch::Sender<ShutdownPhase>,
 )> {
     let (shutdown_tx, shutdown_rx) = watch::channel(initial);
@@ -161,6 +180,7 @@ pub(crate) async fn setup_timer_manager_with_store(
         store,
         telemetry: telemetry.partition_sender(Topic::from("test"), 0),
         source: Arc::from(""),
+        segment_version: SegmentVersion::V4,
     };
 
     let (stream, manager) = TimerManager::new(

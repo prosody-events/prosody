@@ -10,7 +10,7 @@
 //! decode-failure and fence pins need.
 
 use crate::codec::{I64Codec, I64CodecError};
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::loader::MemoryLoader;
 use crate::state::cell::Values;
 use crate::state::cell_key::{CellKey, Direction};

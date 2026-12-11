@@ -1,0 +1,281 @@
+//! The timer defer layer splits a run of a key with deferred timers. The
+//! monopolization layer splits a run of a key over its threshold. The dedup
+//! fold stops a run whose end failed, and cuts a run at a size limit. The end
+//! of a run waits for a merger, and its answers never wait for the group.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use futures::future::join;
+use itertools::iproduct;
+use quanta::{Clock, with_clock};
+use quickcheck::QuickCheck;
+use tokio::runtime::Builder;
+use tokio::time::{Instant, timeout};
+
+use super::{Adapted, IndexCodec, Leaf, Script, Step, adapt, reader, run_records, script_run};
+use crate::Partition;
+use crate::batch::tests::probe::{self, Log, Make, PLAIN, weight};
+use crate::batch::{BatchSettings, batch, register};
+use crate::consumer::DemandType;
+use crate::consumer::message::ConsumerRecord;
+use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
+use crate::consumer::middleware::defer::config::DeferConfiguration;
+use crate::consumer::middleware::defer::decider::AlwaysDefer;
+use crate::consumer::middleware::defer::timer::TimerDeferHandler;
+use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, TimerDeferStore};
+use crate::consumer::middleware::monopolization::MonopolizationError;
+use crate::consumer::middleware::monopolization::tests::WindowedCase;
+use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::respond::respond;
+use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause};
+use crate::consumer::middleware::tests::test_support::{
+    MockEventContext, create_test_trigger_with, paused,
+};
+use crate::error::ErrorCategory;
+use crate::otel::SpanRelation;
+use crate::peer::router::loopback::TestRouter;
+use crate::state::tests::support::UnavailableState;
+use crate::telemetry::Telemetry;
+use crate::test_util::TEST_RUNTIME;
+use crate::timers::TimerType;
+
+/// A run of a key with a deferred timer splits before any call. A run of a
+/// key without one passes the gate to the dedup fold.
+#[test]
+fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let store = MemoryTimerDeferStore::new(SpanRelation::default());
+        let (topic, partition) = ("test-topic".into(), Partition::from(0_i32));
+        let handler = TimerDeferHandler {
+            handler: fold(Script::one_key(&[Step::Count; 2], 2))?,
+            store: store.clone(),
+            decider: AlwaysDefer,
+            config: DeferConfiguration::builder()
+                .enabled(true)
+                .base(Duration::from_secs(1))
+                .max_delay(Duration::from_hours(1))
+                .failure_threshold(0.9_f64)
+                .build()
+                .map_err(|error| eyre!("config error: {error}"))?,
+            topic,
+            partition,
+            sender: Telemetry::new().partition_sender(topic, partition),
+            source: Arc::from("test"),
+        };
+
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
+        ensure!(
+            !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
+            "a run of a key without deferred timers split at the gate"
+        );
+        let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
+        store.defer_first_timer(&trigger).await?;
+        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
+        ensure!(
+            matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
+            "a run of a key with a deferred timer did not split before its calls"
+        );
+        Ok(())
+    })
+}
+
+/// The monopolization gate splits a run before any call exactly when the
+/// run's key is over the threshold at the run's start. After the split, the
+/// check refuses each message of the run alone.
+#[test]
+fn prop_monopolized_run_splits_at_its_start() {
+    let property = |case: WindowedCase| monopolized_split(&case);
+    QuickCheck::new().quickcheck(property as fn(WindowedCase) -> Result<()>);
+}
+
+/// Checks the gate over `case`. A mock clock stands at the case's check
+/// instant, so the gate and the check of each message read the model's time.
+fn monopolized_split(case: &WindowedCase) -> Result<()> {
+    let (clock, mock) = Clock::mock();
+    let reference = clock.now();
+    mock.increment(case.elapsed());
+    let monopolized = case.monopolized(0);
+    with_clock(&clock, || {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let inner = fold(Script::one_key(&[Step::Count; 2], 2))?;
+                let handler = case.handler(inner, reference);
+                let ran = handler
+                    .on_run(MockEventContext::new(), run_records(2).await?)
+                    .await;
+                match ran {
+                    RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
+                        ensure!(
+                            monopolized && calls.is_empty(),
+                            "the gate split a run of a key under the threshold, or after a call"
+                        );
+                        for source in sources {
+                            let ConsumerRecord::Message(message) = source.record().clone() else {
+                                bail!("a run of counting messages holds an excise");
+                            };
+                            let single = handler
+                                .on_message(MockEventContext::new(), message, DemandType::Normal)
+                                .await;
+                            ensure!(
+                                matches!(single, Err(MonopolizationError::Monopolization { .. })),
+                                "the check let a message of a split run pass"
+                            );
+                        }
+                    }
+                    _ => ensure!(
+                        !monopolized,
+                        "the gate let a run of a key over the threshold pass"
+                    ),
+                }
+                Ok(())
+            })
+    })
+}
+
+/// A failed end of a run splits the run, and a terminal failure abandons it.
+/// Either way, each call of the run keeps its result. The end fails at the
+/// write of the held timers.
+#[test]
+fn failed_end_stops_the_run() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let handler = fold(Script::one_key(&[Step::Timer; 2], 2))?;
+        for category in [
+            ErrorCategory::Permanent,
+            ErrorCategory::Transient,
+            ErrorCategory::Terminal,
+        ] {
+            let context = MockEventContext::new()
+                .with_session(UnavailableState::new())
+                .with_timer_failures(1, category);
+            let terminal = category == ErrorCategory::Terminal;
+            let stopped = match handler.on_run(context, run_records(2).await?).await {
+                RunOutcome::Split(SplitCause::EndFailed, _, calls) => !terminal && calls.len() == 2,
+                RunOutcome::Abandoned(_, calls) => terminal && calls.len() == 2,
+                _ => false,
+            };
+            ensure!(
+                stopped,
+                "the end failed {category:?}, and the fold stopped the run wrongly"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// The dedup fold cuts a run after the first call that leaves its object at
+/// a limit, and names the cut. A run in which no call reaches a limit runs
+/// every call. A `max_messages` counts the calls of the run. With both
+/// limits, the first limit that a call reaches cuts the run.
+#[test]
+fn prop_run_cuts_at_the_limit() -> Result<()> {
+    let limits = || (0..7).map(NonZeroUsize::new);
+    for (messages, max_size, max_messages) in iproduct!(2..7, limits(), limits()) {
+        TEST_RUNTIME.block_on(check_cut(messages, max_size, max_messages))?;
+    }
+    Ok(())
+}
+
+/// Runs `messages` messages of one key that each hold their index in an
+/// object with `max_size` and `max_messages`, and checks where the fold cut
+/// the run.
+async fn check_cut(
+    messages: usize,
+    max_size: Option<NonZeroUsize>,
+    max_messages: Option<NonZeroUsize>,
+) -> Result<()> {
+    let batch = probe::Script {
+        max_size,
+        max_messages,
+        ..PLAIN
+    };
+    let script = Script {
+        batch: Some(batch),
+        ..Script::one_key(&vec![Step::Pass; messages], messages)
+    };
+    let context = MockEventContext::new().with_session(UnavailableState::new());
+    let ran = fold(script)?
+        .on_run(context, run_records(messages).await?)
+        .await;
+    let RunOutcome::Ended(many, cut) = ran else {
+        bail!("a run of {messages} did not end");
+    };
+
+    let at = |limit: Option<NonZeroUsize>, load: usize| limit.is_some_and(|l| load >= l.get());
+    let reached = |ran: usize| at(max_size, (0..ran).map(weight).sum()) || at(max_messages, ran);
+    let first = (1..=messages).find(|&ran| reached(ran));
+    let (calls, model) = (many.calls(), first.unwrap_or(messages));
+    ensure!(calls == model, "the run ran {calls} calls, model {model}");
+    let cut = cut.map(|(cut, _)| cut);
+    let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);
+    ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
+    Ok(())
+}
+
+/// The end of a run waits for the merger of its object, so a run with no other
+/// key waits the `max_wait`. A request at any place in the run still gets its
+/// answer before the `max_wait` ends, so an answer never waits for the group.
+#[test]
+fn an_answer_never_waits_for_the_group() -> Result<()> {
+    const MAX_WAIT: Duration = Duration::from_millis(100);
+    paused(async {
+        for request in 0..3 {
+            let mut steps = [Step::Pass; 3];
+            steps[request] = Step::Request;
+            let script = Script {
+                batch: Some(PLAIN),
+                ..Script::one_key(&steps, 3)
+            };
+            let definition = batch(Make::new(0, PLAIN, &Log::default())).max_wait(MAX_WAIT);
+            let settings = BatchSettings {
+                capacity: 2,
+                ..BatchSettings::without_groups(1)
+            };
+            let (handle, tables, mergers) = register(definition, settings)?;
+            let leaf = Leaf::new(Arc::new(script.clone()), None).holding(handle);
+            let leaf = LeafHandler::with_tables(leaf, tables, (), settings.flush_budget);
+            let (router, mut deliveries) = TestRouter::new()?;
+            let handler = DeduplicationHandler {
+                inner: respond::<IndexCodec, _, _, _, _>(leaf, router, reader()?),
+                store: MemoryDeduplicationStore::new(),
+            };
+            let context = MockEventContext::new().with_session(UnavailableState::new());
+            let begun = Instant::now();
+            let answered = async {
+                let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await?;
+                Ok::<_, Report>(answer.map(|_| begun.elapsed()))
+            };
+            let run = handler.on_run(context, script_run(&script).await?);
+            let (ran, answered) = join(run, answered).await;
+            let answered = answered?;
+            let took = begun.elapsed();
+            mergers.close().await;
+            ensure!(
+                matches!(ran, RunOutcome::Ended(_, None)),
+                "the run with a request at {request} did not end"
+            );
+            ensure!(
+                took >= MAX_WAIT,
+                "the run took {took:?} and joined no group"
+            );
+            ensure!(
+                answered.is_some_and(|answered| answered < MAX_WAIT),
+                "the request at {request} got its answer at {answered:?}"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// The dedup fold over a leaf of `script`.
+fn fold(script: Script) -> Result<DeduplicationHandler<Adapted, MemoryDeduplicationStore>> {
+    Ok(DeduplicationHandler {
+        inner: adapt(Leaf::new(Arc::new(script), None))?,
+        store: MemoryDeduplicationStore::new(),
+    })
+}

@@ -2,6 +2,7 @@
 //! [`HighLevelClient`](super::HighLevelClient).
 
 use crate::Topic;
+use crate::batch::BatchConfigurationError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
 use crate::consumer::{ConsumerError, ShutdownError};
 use crate::high_level::config::ModeConfigurationError;
@@ -45,6 +46,10 @@ pub enum HighLevelClientError<E> {
     /// Error when a state descriptor cannot be registered.
     #[error("state registration failed: {0:#}")]
     StateRegistration(#[from] RegisterStateError),
+
+    /// A batch definition that the subscription cannot serve.
+    #[error("invalid batch definition: {0:#}")]
+    Batch(#[from] BatchConfigurationError),
 
     /// Error when attempting to subscribe an already subscribed consumer.
     #[error("consumer is already subscribed")]

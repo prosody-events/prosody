@@ -11,13 +11,14 @@
 //! The middleware lives in the common block (built by
 //! `build_common_middleware`), just outside `cancellation`. It is a
 //! **stateless duplicate filter**: a dedup hit short-circuits before the
-//! inner runs. The marker it checks is the boundary-readable message
-//! identity (`message_marker()` — the session `EventRef`'s dedup id, or the
-//! deferred-reload override), and the marker **write** belongs to the
-//! `settle` durability boundary, strictly after the stage — filter and
-//! record read the same accessor, so they cannot disagree, and the commit
-//! marker can never precede the durable state it certifies. Deduplication is
-//! mandatory; there is no disabled variant.
+//! inner runs. The filter reads the message marker: the dedup id of the
+//! session `EventRef`, or the deferred-reload override (`message_marker()`).
+//! The `settle` boundary writes the marker.
+//!
+//! Deduplication is mandatory. It has no disabled variant.
+//!
+//! On the run path, the filter also folds the calls of a run. The `run`
+//! module owns the fold.
 //!
 //! # Apply hooks
 //!
@@ -29,6 +30,7 @@ pub mod cassandra;
 pub mod config;
 pub mod memory;
 pub(crate) mod queries;
+mod run;
 pub mod store;
 #[cfg(test)]
 pub mod tests;
@@ -47,7 +49,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
@@ -271,13 +273,13 @@ pub struct DedupIdentity<'a> {
 /// arguments (key, `event_id`, offset) from `message` and the fixed
 /// coordinates from `identity` in one place.
 ///
-/// This is the single source of truth for the message → dedup-id mapping,
-/// with exactly two callers: the partition loop (minting each message's
+/// This is the single source of truth for the message → dedup-id mapping.
+/// The single-event path calls it to mint each message's
 /// `EventRef::Message { dedup_id }`, which the settle boundary records and
-/// this middleware's filter checks) and the message-defer reload (setting
-/// the session's identity override for the reloaded message). Both must use
-/// the same [`DedupIdentity`] so derivations cannot drift apart on the
-/// `event_id`/offset branch selection inside [`dedup_uuid`].
+/// this middleware's filter checks. Runs and the message-defer reload call it
+/// through `dedup_uuid_for_record`. All callers must use the same
+/// [`DedupIdentity`], so the `event_id`/offset branch inside [`dedup_uuid`]
+/// cannot drift apart.
 #[must_use]
 pub fn dedup_uuid_for_message<P>(identity: DedupIdentity<'_>, message: &ConsumerMessage<P>) -> Uuid
 where
@@ -293,6 +295,22 @@ where
         event_id.map(str::as_bytes),
         message.offset(),
     )
+}
+
+/// Computes the dedup UUID for a message or an excise record through
+/// [`dedup_uuid_for_message`]. An excise has no event id, so its id hashes
+/// its offset.
+pub(crate) fn dedup_uuid_for_record<P>(
+    identity: DedupIdentity<'_>,
+    record: &ConsumerRecord<P>,
+) -> Uuid
+where
+    P: EventIdentity,
+{
+    match record {
+        ConsumerRecord::Message(message) => dedup_uuid_for_message(identity, message),
+        ConsumerRecord::Excise(excise) => dedup_uuid_for_message(identity, excise),
+    }
 }
 
 impl<T, S> FallibleHandler for DeduplicationHandler<T, S>
@@ -356,9 +374,8 @@ where
         // the inner never ran — so suppressing the inner's apply hook is
         // correct. `Store(_)` is classified Transient (see `ClassifyError`
         // below), so the outer retry layer redrives the whole stack and the
-        // inner sees a fresh invocation. (The marker is never written here;
-        // the `settle` boundary records it after the stage.) Apply hooks
-        // are best-effort by design — see `FallibleHandler::after_commit`.
+        // inner sees a fresh invocation. Apply hooks are best-effort by
+        // design. See `FallibleHandler::after_commit`.
         match result {
             Ok(Some(output)) => self.inner.after_commit(context, Ok(output)).await,
             Ok(None) | Err(DeduplicationError::Store(_)) => {}

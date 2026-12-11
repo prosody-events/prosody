@@ -2,6 +2,7 @@
 //! outside the common block.
 
 use super::{NoResponses, Responding, ResponsePolicy};
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerSetup, PipelineMiddlewareConfiguration,
     TypedConsumerSetup,
@@ -16,7 +17,8 @@ use crate::consumer::middleware::defer::{
 };
 use crate::consumer::middleware::monopolization::MonopolizationMiddleware;
 use crate::consumer::middleware::retry::RetryMiddleware;
-use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -47,6 +49,7 @@ struct PipelineMiddlewareStack {
     heartbeats: HeartbeatRegistry,
     telemetry: Telemetry,
     owned: OwnedPartitions,
+    max_uncommitted: MaxUncommitted,
 }
 
 impl PipelineMiddlewareStack {
@@ -55,7 +58,7 @@ impl PipelineMiddlewareStack {
         message_defer_middleware: MessageDeferMiddleware<MP, L, FailureTracker>,
         timer_provider: TP,
         dedup_provider: DP,
-        partition_providers: PartitionProviders<PP, SP>,
+        partition_providers: PartitionProviders<PP, SP, Option<Runs>>,
         handler: T,
         response: RP,
     ) -> Result<ProsodyConsumer<C>, ConsumerError>
@@ -114,10 +117,12 @@ impl PipelineMiddlewareStack {
             heartbeats: self.heartbeats,
             managers: Arc::clone(&managers),
             owned: self.owned,
+            scheduler: Some(&self.common_config.scheduler),
+            max_uncommitted: self.max_uncommitted,
         };
         // Preparation is the last fallible step of this mode: no `?` after it
         // could drop a served listener.
-        initialize_consumer::<_, _, _, C>(
+        initialize_consumer::<_, _, _, C, _>(
             &self.consumer_config,
             provider,
             partition_providers,
@@ -157,7 +162,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             NoResponses,
         )
         .await
@@ -187,7 +192,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             Responding::<R, _>::new(router, subsystem),
         )
         .await
@@ -257,7 +262,8 @@ where
             monopolization,
             defer,
         } = pipeline_config;
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats, max_uncommitted) =
+            build_typed_state(&setup).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,
@@ -274,6 +280,7 @@ where
             heartbeats,
             telemetry,
             owned: keyed_state.owned,
+            max_uncommitted,
         };
         let message_defer = MessageDeferMiddleware::new(
             defer,
@@ -292,6 +299,7 @@ where
                 PartitionProviders {
                     triggers: components.trigger,
                     state: components.state,
+                    strategy: Runs::new(setup.common.scheduler.max_run_length),
                 },
                 handler,
                 response,

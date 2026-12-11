@@ -11,6 +11,8 @@ use super::{
     RequestError, SharedDequeReader, SharedMapReader, SharedSetReader, SharedValueReader,
     SubsystemName, SubsystemOutcomes, Topic, deque, erased_config, map, set, value,
 };
+use crate::batch::erased::{ErasedDefinition, ErasedHandle};
+use crate::batch::{erased_handles, erased_set};
 use crate::high_level::{ClientBackend, ClientHandler};
 
 pub(super) struct ErasedClient<T, B>(pub(super) HighLevelClient<T, B>)
@@ -73,11 +75,15 @@ where
             .await
     }
 
-    async fn subscribe(
+    async fn subscribe_with(
         &self,
-        handler: T,
+        definitions: Vec<ErasedDefinition>,
+        build: Box<dyn FnOnce(Vec<ErasedHandle>) -> T + Send>,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.0.subscribe_inner(handler).await
+        let definitions = erased_set(definitions)?;
+        (self.0)
+            .subscribe_inner(definitions, |handles| build(erased_handles(handles)))
+            .await
     }
 
     async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {

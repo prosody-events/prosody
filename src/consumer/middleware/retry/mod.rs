@@ -430,16 +430,15 @@ where
 // EventHandler impl
 // ============================================================================
 //
-// As the outermost durability layer, transient errors retry forever (no
-// fallback exists below). This impl owns the commit-vs-abort *decision* — a
-// shutdown abort must redeliver, not commit, which only the `Resolution` from
-// `run` distinguishes — but it delegates the durability *sequence* (stage →
-// arm → marker record → commit → promote) to the shared `settle` / `abandon`
-// functions, the single owner of that sequence (see the `FallibleEventHandler`
-// docs). Settle-once, mirrored from the `FallibleHandler` impl above: only
-// this outermost position settles; the mid-stack impl loops and returns.
-// Per-attempt apply hooks are `run`'s responsibility — see its apply-hook
-// split.
+// This layer is the outermost. It retries transient errors forever.
+// This impl decides between commit and abort. A shutdown abort must redeliver,
+// so only the `Resolution` from `run` tells the two apart.
+//
+// The impl then calls the shared `settle` and `abandon` functions. They own the
+// settle sequence: promote or restore, then the dedup record, then the source
+// commit. See the `FallibleEventHandler` docs.
+// Only this outermost position settles. The mid-stack impl loops and returns.
+// Per-attempt apply hooks are the responsibility of `run`.
 
 mod event;
 

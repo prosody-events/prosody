@@ -1,6 +1,8 @@
 use super::*;
+use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::defer::message::handler::tests::store::StoreOp;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
+use std::convert::Infallible;
 use std::future::ready;
 
 #[tokio::test]
@@ -13,9 +15,7 @@ async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
 
     let (session, cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     fx.leaf.fail_next(ErrorCategory::Permanent);
@@ -62,7 +62,6 @@ async fn retry_redispatch_reloads_the_unchanged_head() -> Result<()> {
     // advance. The outer retry re-dispatches and attempt 2 reloads M1.
     let context = MockEventContext::new()
         .with_session(scope.handle())
-        .with_timer_tracking()
         .with_timer_failures(1, ErrorCategory::Transient);
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
@@ -108,9 +107,7 @@ async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
 
     let (session, _cell_store, _dirty, recorded) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
     // Poison the retry-count reset, which runs after the schedule and after
@@ -201,18 +198,19 @@ fn settlement_classification_table() {
     use crate::timers::datetime::CompactDateTimeError;
 
     type Subject = MessageDeferHandler<
-        DeduplicationHandler<StagingLeaf, MemoryDeduplicationStore>,
+        DeduplicationHandler<LeafHandler<StagingLeaf>, MemoryDeduplicationStore>,
         TableStore,
         MemoryLoader<Value>,
         AlwaysDefer,
     >;
-    type Out = MessageDeferOutput<Option<()>, DeduplicationError<StagingError>>;
-    type TableErr = DeferError<StagingError, DeduplicationError<StagingError>, MemoryLoaderError>;
+    type LeafErr = AttemptError<StagingError, (), Infallible>;
+    type Out = MessageDeferOutput<Option<Flushed<(), ()>>, DeduplicationError<LeafErr>>;
+    type TableErr = DeferError<StagingError, DeduplicationError<LeafErr>, MemoryLoaderError>;
 
     let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
         (
             "Inner(Some) delegates through dedup to the leaf's Final",
-            Ok(MessageDeferOutput::Inner(Some(()))),
+            Ok(MessageDeferOutput::Inner(Some(Flushed::default()))),
             Settlement::Final,
         ),
         (
@@ -223,7 +221,7 @@ fn settlement_classification_table() {
         (
             "Deferred is Bypassed (parked for retry)",
             Ok(MessageDeferOutput::Deferred(DeduplicationError::Inner(
-                StagingError(ErrorCategory::Transient),
+                AttemptError::Handler(StagingError(ErrorCategory::Transient)),
             ))),
             Settlement::Bypassed,
         ),
@@ -235,7 +233,7 @@ fn settlement_classification_table() {
         (
             "Handler(Inner leaf error) delegates to Final",
             Err(DeferError::Handler(DeduplicationError::Inner(
-                StagingError(ErrorCategory::Permanent),
+                AttemptError::Handler(StagingError(ErrorCategory::Permanent)),
             ))),
             Settlement::Final,
         ),

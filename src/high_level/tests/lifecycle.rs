@@ -1,4 +1,7 @@
 use super::*;
+use crate::consumer::ConsumerError;
+use crate::consumer::middleware::scheduler::SchedulerConfiguration;
+use crate::consumer::middleware::timeout::TimeoutConfiguration;
 
 #[test]
 fn erased_client_retains_consumer_failure_until_subscribe() -> Result<()> {
@@ -130,6 +133,57 @@ fn register_in_configured_state_binds() -> Result<()> {
     Ok(())
 }
 
+/// `subscribe` checks the range of the scheduler settings, then the startup
+/// rules, before it registers batches. A failed check keeps the client
+/// configured. A run length of 600 is out of range. Its derived
+/// `max_uncommitted` also breaks the startup rule. So the order decides the
+/// error.
+#[test]
+fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {
+    let mut timeout = TimeoutConfiguration::builder();
+    timeout.timeout(Some(Duration::ZERO));
+    let mut scheduler = SchedulerConfiguration::builder();
+    scheduler.max_run_length(600_usize);
+    let cases = [
+        (
+            "zero-flush-budget",
+            ConsumerBuilders {
+                timeout,
+                ..ConsumerBuilders::new()?
+            },
+        ),
+        (
+            "run-length-range",
+            ConsumerBuilders {
+                scheduler,
+                ..ConsumerBuilders::new()?
+            },
+        ),
+    ];
+    for (group, builders) in cases {
+        let client = test_client_with::<NoOpHandler>(group, None, builders)?;
+        TEST_RUNTIME.block_on(async {
+            let subscribed = client.subscribe(NoOpHandler).await;
+            if subscribed.is_ok() {
+                client.unsubscribe().await?;
+            }
+            let matched = match &subscribed {
+                Err(HighLevelClientError::Consumer(ConsumerError::Startup(_))) => {
+                    "zero-flush-budget"
+                }
+                Err(HighLevelClientError::Consumer(ConsumerError::Configuration(_))) => {
+                    "run-length-range"
+                }
+                _ => "",
+            };
+            ensure!(matched == group, "{group}: subscribe gave {subscribed:?}");
+            let _cart = client.register(value_state::<JsonCodec>("cart")).await?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// After `subscribe`, the registry is frozen: `register` returns
 /// `AlreadySubscribed` rather than mutating a running consumer's collections.
 #[test]
@@ -221,7 +275,7 @@ const GROUP: &str = "group-aaa";
 /// produced Kafka record. The in-process mock cluster cannot do that: it
 /// delivers no records and does not serve admin topic creation. Instead this
 /// test seeds the committed write directly into the retained bundle's shared
-/// stores, using the same owner `KeyedStateSession` path (finalize then
+/// stores, using the same owner `KeyedStateSession` path (stage then
 /// promote) as the reader-suite seeding helpers. It then reads the value back
 /// through a reader the client composes.
 ///

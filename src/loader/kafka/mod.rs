@@ -48,6 +48,7 @@ use super::cassandra::CassandraTier;
 use super::tiered::{Backstop, Coordinates, RecordTier, TieredLoader};
 use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::decode::{DecodedRecord, decode_record};
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::{ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::kafka::{LogContext, base_config};
@@ -181,7 +182,8 @@ impl<C: Codec> KafkaLoader<C> {
         Self::with_tier(config, tier, heartbeats)
     }
 
-    /// Builds a [`KafkaLoader`] configured from the surrounding consumer.
+    /// Builds a [`KafkaLoader`] configured from the surrounding consumer. An
+    /// unset `max_uncommitted` takes 64.
     ///
     /// # Errors
     ///
@@ -193,7 +195,11 @@ impl<C: Codec> KafkaLoader<C> {
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
         Self::new(
-            LoaderConfiguration::for_consumer(consumer_config, responder),
+            LoaderConfiguration::for_consumer(
+                consumer_config,
+                MaxUncommitted::without_scheduler(consumer_config),
+                responder,
+            ),
             store,
             heartbeats,
         )

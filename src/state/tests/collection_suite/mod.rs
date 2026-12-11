@@ -1,29 +1,38 @@
 //! Trace + model-oracle property suites for Map, Set, and Deque collections.
 //!
 //! Each runner drives a generated multi-event trace through the **real**
-//! [`KeyedStateSession`] lifecycle — handler ops buffer into the dirty overlay,
-//! `finalize` stages them in one co-stamped batch, then the event commits
-//! (promote), aborts (rollback), or crashes (a fresh store over the same warm
-//! `MemoryCells` recovers through the admission). After every event the
-//! collection's observable state must equal a plain `VecDeque`/`BTreeMap` model
-//! — and intermediate `pop`/`get` return values are asserted as they happen, so
-//! a mutation that corrupts the return but heals the final shape is still
-//! caught. This single property proves dense-window / exact-keyset invariants,
-//! key/positional ordering, containment, whole-collection `Clear` (in-event
-//! emptiness, survivor repopulation, abort exactness), and the
-//! keyset-and-entries-promote-together crash atomicity. The lifecycle
-//! properties run in **both** commit modes: `ReadCommitted` settles along the
-//! outcome, `ReadUncommitted` commits everything at `finalize` regardless of
-//! the outcome.
+//! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
+//! The attempt stage stages them in one batch with one timestamp. Then the
+//! event commits, aborts, or crashes.
 //!
-//! Both op alphabets include the mid-handler `Commit`: the runner
-//! snapshots the scratch model at each `commit()`, and on a non-committing
-//! outcome the committed read-back must equal the last `commit()`-landed
-//! snapshot — `commit()`-landed ops (entries *and* bookkeeping cells, as one
-//! batch) survive abort and crash-rollback while post-commit ops still roll
-//! back, the at-least-once `commit()` contract. A commit-then-clear-then-abort
-//! trace therefore pins that abort restores the `commit()`-landed state, never
-//! the pre-event state.
+//! A commit promotes. An abort rolls back. A crash opens a fresh store over
+//! the same `MemoryCells`, and admission recovers it.
+//!
+//! After every event the observable state of the collection must equal a plain
+//! `VecDeque` or `BTreeMap` model. The suite also asserts each intermediate
+//! `pop` and `get` value as it happens. So a mutation that corrupts the return
+//! but heals the final shape is still caught.
+//!
+//! This single property proves these invariants:
+//! - the dense window and the exact keyset;
+//! - key and positional ordering, and containment;
+//! - whole-collection `Clear`: in-event emptiness, survivor repopulation, and
+//!   abort exactness;
+//! - the crash atomicity of a keyset and its entries, which promote together.
+//!
+//! The lifecycle properties run in **both** commit modes. `ReadCommitted`
+//! settles along the outcome. `ReadUncommitted` commits everything at the
+//! attempt stage regardless of the outcome.
+//!
+//! Both op alphabets include `Commit`. The runner snapshots the scratch model
+//! at each `commit()`. On an outcome that does not commit, the committed
+//! read-back must equal the last snapshot. Ops that a `commit()` made durable
+//! survive an abort and a crash. This covers entries and bookkeeping cells
+//! together.
+//!
+//! Later ops still roll back. This is the at-least-once contract of
+//! `commit()`. So an abort after a commit and a clear restores the
+//! checkpoint state, not the state before the event.
 //!
 //! Memory-backed only: the `cell_suite` runners already prove memory ↔
 //! Cassandra parity for the underlying store, and the collection logic lives
@@ -35,32 +44,33 @@ use super::support::assert_no_settlement_residue;
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
+use crate::state::cell_key::CellRef;
 use crate::state::collection::StateSession;
 use crate::state::descriptor::map::{entry_cell_for, keyset_cell};
 use crate::state::descriptor::{
     DequeHandle, MapHandle, StateDescriptor, deque, deque_state, map_state,
 };
-use crate::state::dirty::DirtyStore;
+use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{Finalized, KeyedStateSession, SessionParts, TerminationWatch};
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
-use crate::state::tests::support::admit_collection;
 use crate::state::tests::support::seed_commit_evidence;
+use crate::state::tests::support::{admit_collection, promote_fully, stage_one_attempt};
 use crate::state::{
     CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
     StateName, StateType,
 };
+use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
-use color_eyre::eyre::{Result, bail, eyre};
+use bytes::Bytes;
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::{Stream, StreamExt, TryStreamExt};
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
@@ -136,9 +146,9 @@ fn make_session(
     make_session_with_dirty(cells, dedup, registry, state_key, event, Arc::default())
 }
 
-/// [`make_session`] over a caller-owned dirty workspace, so a test can snapshot
-/// the per-event buffered cells (the Map TTL keyset-refresh property inspects
-/// what `finalize` will stage through it).
+/// [`make_session`] over a dirty store that the caller owns, so a test can read
+/// the cells that the event buffered. The Map TTL keyset-refresh property uses
+/// this to inspect what the attempt stage will stage.
 fn make_session_with_dirty(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -188,66 +198,9 @@ where
     Ok((Arc::new(registry), collection_ref))
 }
 
-/// Promotes the event or runs admission after a rollback or crash.
-/// Returns `false` if admission fails or leaves residue.
-async fn resolve_event(
-    session: SuiteSession,
-    finalized: Finalized<MemoryCellStore, ()>,
-    outcome: Outcome,
-    cells: &MemoryCells,
-    dedup: &MemoryDeduplicationStore,
-    _registry: &Arc<CollectionDefRegistry>,
-    collection_ref: &CollectionRef,
-) -> Result<bool> {
-    match outcome {
-        Outcome::Commit => {
-            if let Finalized::Staged(staged) = finalized
-                && !matches!(
-                    staged.promote(&RetryAlert::default(), || false).await,
-                    Promoted::Complete
-                )
-            {
-                return Err(eyre!("promote incomplete on a healthy store"));
-            }
-        }
-        Outcome::Abort => {
-            if let Finalized::Staged(staged) = finalized {
-                drop(staged);
-                admit_collection(&MemoryCellStore::new(cells.clone()), dedup, collection_ref)
-                    .await?;
-            }
-        }
-        Outcome::CrashCommitted | Outcome::CrashAborted => {
-            // Dropping the receipt (and session) IS the crash: the durable
-            // staged cells and the dedup store survive; the in-memory record dies.
-            if matches!(outcome, Outcome::CrashCommitted)
-                && matches!(finalized, Finalized::Staged(_))
-            {
-                seed_commit_evidence(&MemoryCellStore::new(cells.clone()), collection_ref).await?;
-            }
-            drop(finalized);
-            drop(session);
-            // A cold store over the same warm backing — exactly a restart.
-            let store = MemoryCellStore::new(cells.clone());
-            if !admit_collection(&store, dedup, collection_ref)
-                .await
-                .map_err(|e| eyre!("admission: {e}"))?
-            {
-                return Ok(false);
-            }
-        }
-    }
-    // Every outcome in this runner's alphabet settles fully (promote and
-    // rollback delete the marker; admission resolves it), so no settlement
-    // residue may remain — checked raw, before the resolving read-back below
-    // heals a skipped settle to identical bytes and masks it.
-    assert_no_settlement_residue(cells, collection_ref.id()).await?;
-    Ok(true)
-}
-
-/// Finalizes and promotes an event, then records its dedup id.
+/// Stages and promotes an event, then records its dedup id.
 /// The physical cells must contain no settlement residue afterward.
-pub(crate) async fn finalize_and_promote<L>(
+pub(crate) async fn stage_and_promote<L>(
     session: &L,
     dedup: &MemoryDeduplicationStore,
     dedup_id: Uuid,
@@ -257,24 +210,21 @@ pub(crate) async fn finalize_and_promote<L>(
 where
     L: StateLifecycle,
 {
-    let finalized = session
-        .finalize()
-        .await
-        .map_err(|e| eyre!("finalize: {e}"))?;
+    let stage = stage_one_attempt(session).await?;
     dedup
         .insert(dedup_id)
         .await
         .map_err(|e| eyre!("marker: {e}"))?;
-    if let Finalized::Staged(staged) = finalized {
-        if !matches!(
-            staged.promote(&RetryAlert::default(), || false).await,
-            Promoted::Complete
-        ) {
-            bail!("promote incomplete on a healthy store");
+    match stage {
+        StageResult::Staged(staged) => {
+            promote_fully(staged).await?;
+            assert_no_settlement_residue(cells, collection).await
         }
-        assert_no_settlement_residue(cells, collection).await?;
+        StageResult::Clean(_) => Ok(()),
+        StageResult::Rejected(_) | StageResult::Abandoned => {
+            bail!("the attempt stage failed on a healthy store")
+        }
     }
-    Ok(())
 }
 
 /// `KeysetPresence` (Map): whenever the map holds any live entry, the raw
@@ -298,6 +248,16 @@ async fn assert_keyset_present(
         StateName::try_new("mp")?,
     );
     Ok(cells.stored_coordinates(&id).await.contains(&keyset_cell()))
+}
+
+/// Reads the committed bytes of one cell on the shared test runtime.
+fn committed_bytes(
+    store: &MemoryCellStore,
+    id: &CollectionId,
+    cell: CellRef<'_>,
+) -> Result<Option<Bytes>> {
+    let (committed, _) = TEST_RUNTIME.block_on(CellRead::<Values>::read(store, id, cell))?;
+    Ok(committed.into_inner())
 }
 
 /// Asserts a deque handle equals the model: `len`, `is_empty`, both stream

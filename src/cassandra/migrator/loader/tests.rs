@@ -67,6 +67,10 @@ fn checksums_match_baseline() -> Result<()> {
             "20261202_create_message_cache.cql",
             "469594a50db1bb8126c6de0c4f1ca16afcb725259b677ac03214e26072c6058f",
         ),
+        (
+            "20261205_add_keyed_state_run_dedup.cql",
+            "ed3a09f5b3cc84171977a412aa183636c6ae673478e25050777eb76405f41f86",
+        ),
     ]
     .into();
 

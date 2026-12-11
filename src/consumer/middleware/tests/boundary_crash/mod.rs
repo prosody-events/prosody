@@ -6,22 +6,18 @@ use crate::consumer::middleware::deduplication::{
 };
 use crate::consumer::middleware::tests::test_support::{GatedGuard, cart};
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::RetryAlert;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::state::backend::AdmissionChecks;
-use crate::state::cell::Values;
 use crate::state::descriptor::Registered;
 use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::MessageMarker;
-use crate::state::session::Promoted;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{EventSession, Finalized, TerminationWatch};
-use crate::state::store::{CellRead, CellStore};
-use crate::state::tests::support::seed_commit_evidence;
+use crate::state::session::sealed::MarkerIdentity;
+use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
+use crate::state::store::CellStore;
+use crate::state::tests::support::{promote_fully, seed_commit_evidence, stage_one_attempt};
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
@@ -39,7 +35,7 @@ mod admission;
 mod rejection;
 
 /// Replays a source at a selected durable cut, with a new event on either side.
-async fn run(kind: u8, cut: u8, value: u8) -> Result<bool> {
+async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     let cell = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
     let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
@@ -135,7 +131,7 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<bool> {
     .await?;
     ensure!(cell.marker_state(collection.id()).await?.staged.is_none());
     shutdown.send_replace(ShutdownPhase::Cancelling);
-    Ok(true)
+    Ok(())
 }
 
 struct Delivery {
@@ -163,24 +159,22 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
     match cut {
         0 => {}
         1..=3 => {
-            let finalized = session.finalize().await?;
+            let stage = stage_one_attempt(session).await?;
             if cut == 2 {
                 seed_commit_evidence(cell, collection).await?;
             }
             if cut == 3 {
-                let Finalized::Staged(staged) = finalized else {
+                let StageResult::Staged(staged) = stage else {
                     return Err(eyre!("the handler did not stage"));
                 };
-                ensure!(matches!(
-                    staged.promote(&RetryAlert::default(), || false).await,
-                    Promoted::Complete
-                ));
+                promote_fully(staged).await?;
             }
         }
         4 => {
             let (guard, entered, _release, ..) = GatedGuard::new();
             let task = tokio::spawn(async move {
-                settle(&handler, context, guard, Ok(0)).await;
+                let _ = end_attempt(&context, LaterIds::default()).await;
+                settle(&handler, context, One(guard, Ok(0))).await;
             });
             entered.await?;
             task.abort();
@@ -188,7 +182,8 @@ async fn crash<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         }
         _ => {
             let (guard, committed, _) = RecordingGuard::new();
-            settle(&handler, context, guard, Ok(0)).await;
+            let _ = end_attempt(&context, LaterIds::default()).await;
+            settle(&handler, context, One(guard, Ok(0))).await;
             ensure!(committed.load(Ordering::SeqCst) == 1);
         }
     }
@@ -204,7 +199,8 @@ async fn write_value<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
         .set(json!(value))
         .await?;
     let (guard, ..) = RecordingGuard::new();
-    settle(&ProbeHandler::ok(0), context, guard, Ok(0)).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
+    settle(&ProbeHandler::ok(0), context, One(guard, Ok(0))).await;
     Ok(())
 }
 
@@ -231,9 +227,10 @@ async fn replay<S: EventSession<Loader: MessageLoader<Payload = Value>>>(
             .state(Registered::new(cart()))?
             .set(json!(value))
             .await?;
+        let _ = end_attempt(&context, LaterIds::default()).await;
     }
     let (guard, ..) = RecordingGuard::new();
-    settle(&filter, context, guard, result).await;
+    settle(&filter, context, One(guard, result)).await;
     Ok(calls
         .lock()
         .iter()
@@ -319,8 +316,8 @@ async fn redeliver<
 
 #[test]
 fn prop_boundary_crash_exactly_once() {
-    fn property(kind: u8, cut: u8, value: u8) -> Result<bool> {
+    fn property(kind: u8, cut: u8, value: u8) -> Result<()> {
         TEST_RUNTIME.block_on(run(kind, cut, value))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, u8) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8) -> Result<()>);
 }

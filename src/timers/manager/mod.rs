@@ -16,25 +16,25 @@
 //! The manager ensures timers survive restarts, supports distributed ownership,
 //! and provides at-least-once delivery semantics for timer events.
 
-use crate::Key;
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::active::{Insert, Listed, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
-use crate::{Partition, Topic};
+use crate::{Key, Partition, Topic};
 
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
 use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
@@ -42,12 +42,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 /// Configuration for a [`TimerManager`] instance.
 ///
-/// Bundles all stable configuration parameters — storage backend and telemetry
-/// context — so they can be passed as a single value to [`TimerManager::new`].
-///
-/// # Type Parameters
-///
-/// * `T`: The [`TriggerStore`] backend for persistent timer data.
+/// It holds the stable settings that [`TimerManager::new`] takes. `T` is the
+/// [`TriggerStore`] backend for persistent timer data.
 #[derive(Clone)]
 pub struct TimerManagerConfig<T> {
     /// Persistent storage backend for timer triggers.
@@ -56,6 +52,8 @@ pub struct TimerManagerConfig<T> {
     pub telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     pub source: Arc<str>,
+    /// The lowest timer segment version. The bootstrap raises a lower stored one.
+    pub segment_version: SegmentVersion,
 }
 
 /// Manages timer scheduling, storage, and delivery for a specific segment.
@@ -117,7 +115,7 @@ where
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
         // Ensure the segment exists in persistent storage.
-        let segment = get_or_create_segment(&config.store).await?;
+        let segment = get_or_create_segment(&config.store, config.segment_version).await?;
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.
@@ -266,10 +264,27 @@ where
         key: &Key,
         timer_type: TimerType,
     ) -> Result<(), TimerManagerError<T::Error>> {
+        self.unschedule_except(key, timer_type, SmallVec::new())
+            .await
+    }
+
+    /// Cancels the timers of a key and type, except the timers at `kept`, as
+    /// [`unschedule_all`](Self::unschedule_all) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerManagerError`] if a storage operation fails or the
+    /// scheduler has shut down.
+    pub(crate) async fn unschedule_except(
+        &self,
+        key: &Key,
+        timer_type: TimerType,
+        kept: SmallVec<[CompactDateTime; 1]>,
+    ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
-        let (ticket, firing) = inner
+        let (ticket, spared) = inner
             .scheduler
-            .unschedule_all(key.clone(), timer_type)
+            .unschedule_all(key.clone(), timer_type, kept)
             .await?;
 
         // The read runs in the operation, so it sees the rows of the
@@ -280,7 +295,7 @@ where
                 .get_key_times(timer_type, key)
                 .try_collect()
                 .await?;
-            times.retain(|time| !firing.contains(time));
+            times.retain(|time| !spared.contains(time));
             stream::iter(times.iter().copied())
                 .map(|time| cooperative(inner.store.remove_trigger(key, time, timer_type)))
                 .buffer_unordered(DELETE_CONCURRENCY)
@@ -298,11 +313,12 @@ where
         Ok(())
     }
 
-    /// Atomically clears existing timers and schedules a new one.
+    /// Clears the key's other timers of the type and schedules a new one.
     ///
-    /// This is the path for singleton timer overwrites: one atomic store write
-    /// inserts the new row and deletes the rows of the key's other timers of
-    /// the type. Memory follows the same change.
+    /// This is the path for singleton timer overwrites. The store writes the
+    /// new row first, then deletes the rows of the key's other timers of the
+    /// type. A crash between the two can leave both timers. It always
+    /// leaves at least one timer. Memory follows the same change.
     ///
     /// # Errors
     ///

@@ -6,6 +6,7 @@ use crate::Key;
 use crate::consumer::message::{
     ConsumerMessage, ConsumerMessageValue, ConsumerRecord, UncommittedMessage,
 };
+use crate::consumer::partition::keyed::Singles;
 use crate::consumer::{DemandType, EventContext, EventHandler, Keyed, Uncommitted};
 use crate::loader::MemoryLoader;
 use crate::state::SharedStateBackend;
@@ -79,8 +80,12 @@ fn memory_state_provider(registry: CollectionDefRegistry) -> MemoryStateProvider
 }
 
 /// Returns a default `PartitionConfiguration` with sensible defaults.
-fn default_config()
--> PartitionConfiguration<InMemoryTriggerStoreProvider, MemoryStateProvider, serde_json::Value> {
+fn default_config() -> PartitionConfiguration<
+    InMemoryTriggerStoreProvider,
+    MemoryStateProvider,
+    serde_json::Value,
+    Singles,
+> {
     PartitionConfiguration {
         group_id: Arc::from("test-group"),
         version: Arc::from("1"),
@@ -95,6 +100,7 @@ fn default_config()
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(10)))),
         telemetry_sender: Telemetry::new().sender(),
         timer_spans: SpanRelation::default(),
+        strategy: Singles,
         _payload: PhantomData,
     }
 }
@@ -106,6 +112,7 @@ fn start<T>(
         InMemoryTriggerStoreProvider,
         MemoryStateProvider,
         serde_json::Value,
+        Singles,
     >,
     handler: T,
 ) -> (PartitionManager, Sender<ConsumerRecord<serde_json::Value>>)

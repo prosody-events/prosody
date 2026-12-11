@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::io::Error as IoError;
 
-use super::{ClassifyError, ErrorCategory, FallibleHandler, SettlementHandler, settle};
+use super::{ClassifyError, ErrorCategory, FallibleHandler, One, SettlementHandler, settle};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::{DemandType, EventHandler};
@@ -9,8 +9,9 @@ use crate::timers::UncommittedTimer;
 
 /// Runs a fallible handler through the shared settlement boundary.
 /// Each invocation produces one result and one apply hook.
-/// Successful final results stage cells, promote, record dedup, then commit the
-/// source. Bypassed results commit the source without state writes.
+/// The leaf stages each successful attempt. A successful final result promotes
+/// that stage, records dedup, then commits the source. A bypassed result
+/// restores the stage and commits the source without dedup.
 /// Permanent errors record dedup best-effort; transient errors commit without
 /// it. Terminal errors abort the source.
 /// [`RetryHandler`](crate::consumer::middleware::retry::RetryHandler) uses the
@@ -38,16 +39,16 @@ where
     ) where
         C: EventContext<Payload = T::Payload>,
     {
-        // Invoke the inner FallibleHandler EXACTLY ONCE, then hand its single
-        // result to the shared durability sequence. `settle` fires EXACTLY
-        // ONE apply hook, so the per-invocation invariant holds.
+        // Invoke the inner FallibleHandler once, then pass its single result
+        // to the shared settle boundary. `settle` fires one apply hook, so
+        // the per-invocation invariant holds.
         let (inner_message, uncommitted_offset) = message.into_inner();
         let result =
             FallibleHandler::on_message(self, context.clone(), inner_message, demand_type).await;
         if let Err(error) = &result {
             self.on_message_error(error);
         }
-        settle(self, context, uncommitted_offset, result).await;
+        settle(self, context, One(uncommitted_offset, result)).await;
     }
 
     async fn on_excise<C>(
@@ -63,7 +64,7 @@ where
         if let Err(error) = &result {
             self.on_message_error(error);
         }
-        settle(self, context, uncommitted_offset, result).await;
+        settle(self, context, One(uncommitted_offset, result)).await;
     }
 
     async fn on_timer<C, U>(&self, context: C, timer: U, demand_type: DemandType)
@@ -76,7 +77,7 @@ where
         if let Err(error) = &result {
             self.on_timer_error(error);
         }
-        settle(self, context, uncommitted_timer, result).await;
+        settle(self, context, One(uncommitted_timer, result)).await;
     }
 
     async fn shutdown(self) {

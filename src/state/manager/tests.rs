@@ -10,7 +10,6 @@ use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::marker::decode_marker_payload;
 use crate::state::marker::{EventMarker, MarkerVersion};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::session::Promoted;
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{MemoryDeduplicationStore, evidence, run_admit_soundness};
@@ -280,15 +279,19 @@ async fn legacy_deregistration(value: u8) -> Result<()> {
     Ok(())
 }
 
-/// Failed stages and repaired promotes remove the admission proof.
-async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
+/// A rejected stage and a promote that shutdown stops remove the admission
+/// proof. A complete promote keeps it.
+async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::registry::CollectionDef;
-    use crate::state::session::{Finalized, sealed::StateLifecycle};
+    use crate::state::session::StageResult;
+    use crate::state::session::sealed::restore;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
+    use crate::state::tests::support::stage_one_attempt;
     use crate::timers::test_support::setup_timer_manager;
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
 
+    let outcome = mode % 3;
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     let checks = cold_marker_checks()?;
@@ -332,40 +335,28 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
                 .seed(StateType::Application, name, &value_cell(), Some(&[value]))
                 .await;
         }
-        if mode.is_multiple_of(4) {
+        let rejected = outcome == 0;
+        if rejected {
             cell.set_poison(Some(Poison::WriteProvisional(
                 names[0].clone(),
                 ErrorCategory::Permanent,
             )));
         }
-        let finalized = session.finalize().await;
-        if mode.is_multiple_of(4) {
-            ensure!(finalized.is_err());
+        let alert = RetryAlert::default();
+        let stage = stage_one_attempt(&session).await?;
+        if rejected {
+            ensure!(matches!(stage, StageResult::Rejected(_)));
+            ensure!(restore(Some(stage), &alert, || false).await.is_some());
         } else {
-            let Finalized::Staged(staged) = finalized? else {
+            let StageResult::Staged(staged) = stage else {
                 return Ok(false);
             };
-            if mode % 4 == 1 {
-                cell.set_poison(Some(Poison::Collection(
-                    names[0].clone(),
-                    ErrorCategory::Permanent,
-                )));
-            }
-            let alert = RetryAlert::default();
-            match staged.promote(&alert, || mode % 4 == 2).await {
-                Promoted::Complete => ensure!(mode % 4 == 3),
-                Promoted::Torn(rejected) => {
-                    ensure!(mode % 4 == 1);
-                    ensure!(rejected.abort(&alert, || false).await);
-                }
-                Promoted::Abandoned => ensure!(mode % 4 == 2),
-                Promoted::Rejected(_) => return Ok(false),
-            }
+            ensure!(staged.promote(&alert, || outcome == 1).await.is_some() == (outcome == 2));
         }
         cell.set_poison(None);
         ensure!(
-            checks.contains(&key.key).await? == (mode % 4 == 3),
-            "a failed settle retained its admission proof"
+            checks.contains(&key.key).await? == (outcome == 2),
+            "a stage result that did not promote kept its admission proof"
         );
         ensure!(
             manager
@@ -383,9 +374,9 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
 }
 
 #[test]
-fn prop_settle_preserves_admission_proof() {
+fn prop_only_a_complete_promote_keeps_admission_proof() {
     fn property(mode: u8, value: u8) -> Result<bool> {
-        TEST_RUNTIME.block_on(run_settle_proof(mode, value))
+        TEST_RUNTIME.block_on(run_admission_proof(mode, value))
     }
     QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<bool>);
 }

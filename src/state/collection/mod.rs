@@ -34,26 +34,36 @@
 //! `Collection::rollback`: those two are `pub(crate)`, so the public handle
 //! docs cannot link to them.
 //!
-//! `commit()` durably commits the collection's buffered changes mid-handler, so
-//! they survive a restart after failure. A large or complex handler keeps
-//! incremental progress with it. It writes every currently-buffered op straight
-//! to committed state and drops it from the dirty buffer, so a multi-cell kind
-//! commits data and bookkeeping together. Handler idempotence across the resume
-//! is the contract.
+//! `commit()` makes the changes of one collection durable. It first flushes
+//! the held work of the attempt. Then it stages the collection's buffered
+//! changes and promotes them at once, under a new stage id, so they survive a
+//! restart after a failure. A `ReadCommitted` collection stages atomically, so
+//! a multi-cell kind commits data and bookkeeping together.
+//!
+//! A `ReadUncommitted` collection writes its resolved values directly. A
+//! handler that does large work can keep its progress this way. The handler
+//! must give the same result when it runs again.
 //!
 //! The guarantee is **at-least-once**. A committed write is durable and visible
-//! at once, and no rollback reaches it. Ops buffered *after* the commit ride
-//! the normal stage→settle path. This is **orthogonal to
-//! [`CommitMode`](crate::state::CommitMode)**, which governs only how
-//! *un-committed* writes settle at the event boundary. A committed write on a
-//! `ReadCommitted` collection is externally visible at once, and it survives an
-//! event abort.
+//! at once, and no rollback reaches it. In a run, the commit also commits the
+//! writes of the run's earlier calls to the collection. If the run then
+//! splits, a replayed message can see the committed writes of later messages.
+//! A handler that must replay on its own state alone does not commit in a
+//! run.
 //!
-//! `rollback()` discards the collection's buffered uncommitted ops — cells and
-//! dirty clear markers alike. Reads revert to the last `commit()`, or to the
-//! pre-event committed value if there was none. **It cannot cross a `commit()`
-//! floor.** The settle boundary also rolls back staged provisional cells, but
-//! that is a different, framework-only step after the handler returns.
+//! Ops that the handler buffers after the commit are staged and settled at the
+//! end of the event in the normal way. This is **orthogonal to
+//! [`CommitMode`](crate::state::CommitMode)**, which governs only how
+//! *un-committed* writes settle at the event boundary.
+//!
+//! A dropped commit cancels only its wait: its steps run to their end.
+//!
+//! `rollback()` discards the collection's buffered uncommitted ops of the
+//! current call, cells and dirty clear markers alike. Reads revert to the
+//! last `commit()`, to the writes of the run's earlier calls, or to the
+//! pre-event committed value. `rollback()` cannot undo a write that an earlier
+//! `commit()` made durable. The settle boundary also restores staged
+//! provisional cells. That framework step runs after the handler returns.
 
 use crate::codec::Codec;
 use crate::state::access::StateAccessError;
@@ -94,7 +104,7 @@ pub(crate) mod sealed;
 /// layout macro emits this marker, so a collection kind cannot exist without a
 /// declared durable layout.
 pub(crate) mod sealed_spec {
-    /// The seal marker; see the module item's doc.
+    /// The attempt stage marker; see the module item's doc.
     pub trait SealedSpec {}
 }
 
@@ -352,42 +362,34 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     /// Durably commits this collection's buffered changes mid-handler. The
     /// module's mid-handler durability section states the contract.
     ///
-    /// Within the batch budget the drained cells ride one atomic
-    /// same-partition batch. An over-budget commit splits into the fewest
-    /// batches that fit. The write is marker-free, so a crash mid-split can
-    /// leave a torn committed write that the store cannot reconstruct. That is
-    /// the over-budget residual on the collection-grain atomicity invariant,
-    /// stated in the [`store`](crate::state::store) module. Only the idempotent
-    /// handler re-run repairs it, by re-issuing the same ops. The bottom store
-    /// resolves any unsettled section clear before the write lands, so a
-    /// stale clear's replay cannot erase it.
-    ///
     /// # Errors
     ///
-    /// Admission refusal, or a store failure.
+    /// An admission refusal, a failed flush of the held work, or the store's
+    /// rejection of the stage. `Terminated` when shutdown, the end of the
+    /// event, or the end of the call stops a step.
     pub(crate) async fn commit(&self) -> Result<StoreOutcome, StateAccessError> {
         <S::Engine as sealed::WriteEngine<S>>::commit(&self.session, self.state_type, &self.name)
             .await
     }
 
-    /// Discards this collection's buffered uncommitted ops mid-handler. It is
-    /// [`commit`](Self::commit) minus the durable write: the same
-    /// whole-collection drain, to nothing. The module's mid-handler durability
-    /// section states the contract.
+    /// Discards this collection's buffered uncommitted ops of the current
+    /// call mid-handler, and writes nothing durable. The module's mid-handler
+    /// durability section states the contract.
     ///
-    /// It is async because it joins the session operation gate. A buffer drain
-    /// that raced the commit's snapshot→write→drain could otherwise persist a
-    /// partial set that no serial order explains.
+    /// It is async because it joins the session operation gate. A drain that
+    /// runs during the stage, promote, and drain of a commit could otherwise
+    /// persist a partial set that no serial order explains.
     ///
     /// It is still infallible, because it touches only the in-memory dirty
-    /// buffer. Two sessions discard nothing and return
-    /// [`StoreOutcome::NoOp`]: a terminated one (the partition shuts down, or
-    /// the event is cancelled) and a **closed** one (the settle boundary
-    /// already snapshotted it). That is the containment every other command
-    /// gets from the live guard and the gate's closure check. The infallible
-    /// signature cannot surface an error, so it reads as a `NoOp`. It stops a
-    /// stale clone that outlived its event from draining a later same-key
-    /// event's buffer.
+    /// store. A terminated session and a closed session discard nothing and
+    /// return [`StoreOutcome::NoOp`]. A session terminates when the partition
+    /// shuts down or the event is cancelled. The attempt stage or the settle
+    /// boundary closes a session.
+    ///
+    /// Every other command gets the same containment from the live guard and
+    /// the closure check of the gate. The signature cannot return an error, so
+    /// it returns `NoOp`. This stops a stale clone from draining the buffer of
+    /// a later event for the same key.
     pub(crate) async fn rollback(&self) -> StoreOutcome {
         <S::Engine as sealed::WriteEngine<S>>::rollback(&self.session, self.state_type, &self.name)
             .await

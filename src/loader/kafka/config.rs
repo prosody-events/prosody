@@ -7,6 +7,7 @@ use validator::Validate;
 use super::loader_capacity;
 use crate::cassandra::validate_ttl;
 use crate::consumer::ConsumerConfiguration;
+use crate::consumer::startup::MaxUncommitted;
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
 use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
@@ -74,10 +75,11 @@ impl LoaderConfiguration {
     ///
     /// The connection and concurrency fields come from
     /// [`ConsumerConfiguration`]; the loader-specific tuning comes from its
-    /// [`KafkaLoaderConfiguration`].
+    /// [`KafkaLoaderConfiguration`]. Its permits follow `max_uncommitted`.
     #[must_use]
     pub(crate) fn for_consumer(
         consumer_config: &ConsumerConfiguration,
+        max_uncommitted: MaxUncommitted,
         responder: Option<&SubsystemName>,
     ) -> Self {
         Self {
@@ -85,7 +87,7 @@ impl LoaderConfiguration {
             group_id: consumer_config.group_id.clone(),
             rack: consumer_config.rack.clone(),
             connections_max_idle: consumer_config.connections_max_idle,
-            max_permits: loader_capacity(consumer_config.max_uncommitted),
+            max_permits: loader_capacity(max_uncommitted.get()),
             cache_size: consumer_config.loader.cache_size,
             cassandra_ttl: consumer_config.loader.cassandra_ttl,
             seek_timeout: consumer_config.loader.seek_timeout,

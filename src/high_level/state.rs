@@ -1,6 +1,7 @@
 //! High-level consumer subscription state.
 
 use crate::Codec;
+use crate::batch::Mergers;
 use crate::consumer::ProsodyConsumer;
 use crate::high_level::config::{
     ModeConfiguration, ModeConfigurationBuildParams, ModeConfigurationError,
@@ -50,6 +51,10 @@ pub enum ConsumerState<T, C: Codec> {
         config: ModeConfiguration,
         /// The handler for processing messages.
         handler: T,
+        /// The mergers of the subscription. Close them after the consumer
+        /// stops.
+        #[educe(Debug(ignore))]
+        mergers: Mergers,
     },
 }
 

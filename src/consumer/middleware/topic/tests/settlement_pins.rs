@@ -54,9 +54,10 @@ async fn uncommitted_message()
     Ok((message, tracker))
 }
 
-/// `Ok(Routed)` records nothing and stages nothing: the outcome lives in
-/// the DLQ, so the settle boundary bypasses stage and marker while
-/// committing the offset; the dirty residue dies with the scope drop.
+/// `Ok(Routed)` records nothing and stages nothing. The outcome is in the
+/// DLQ. So the settle boundary bypasses the stage and the marker, and commits
+/// the offset. No dirty residue remains after the scope end. The settle path
+/// clears the buffer, so this test cannot see the scope end discard alone.
 #[tokio::test]
 async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Result<()> {
     let ((session, cell_store, dirty, recorded), state_key) = session_fixture()?;
@@ -93,11 +94,11 @@ async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Resu
         Some(0),
         "the routed dispatch commits the offset",
     );
-    drop(scope);
+    scope.end().await;
     let key: Key = Arc::from("user-1");
     assert!(
-        dirty.touched(&key).is_empty(),
-        "the scope drop sweeps the routed attempt's dirty residue",
+        dirty.touched_collections(&key).is_empty(),
+        "no dirty residue of the routed attempt remains after the scope end",
     );
     Ok(())
 }
@@ -110,7 +111,7 @@ async fn routed_swallow_records_nothing_and_stages_nothing() -> color_eyre::Resu
 #[tokio::test]
 async fn dlq_send_failed_with_transient_inner_records_no_marker() -> color_eyre::Result<()> {
     use crate::codec::JsonCodecError;
-    use crate::consumer::middleware::settle;
+    use crate::consumer::middleware::{One, settle};
 
     let ((session, _cell_store, _dirty, recorded), _state_key) = session_fixture()?;
     let scope = EventStateScope::new(session);
@@ -136,7 +137,7 @@ async fn dlq_send_failed_with_transient_inner_records_no_marker() -> color_eyre:
         producer: permanent_producer()?,
     });
 
-    settle(&handler, context, guard, result).await;
+    settle(&handler, context, One(guard, result)).await;
 
     assert!(
         recorded.lock().is_empty(),

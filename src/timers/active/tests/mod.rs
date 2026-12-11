@@ -34,7 +34,8 @@ struct At(usize, usize);
 enum Op {
     Insert(At, Insert, i32, Outcome, During),
     Unschedule(At, Outcome, During),
-    UnscheduleAll(usize, Outcome, During),
+    /// Removes every timer of a type, except the timer at the kept time.
+    UnscheduleAll(usize, Option<usize>, Outcome, During),
     /// Commits the delivery of the attempt with this tag.
     Complete(At, i32, Outcome),
     /// Aborts with the tag of a delivered attempt.
@@ -162,19 +163,8 @@ impl Trace {
                     self.kept_attempt(at, before, outcome)?;
                 }
             }
-            Op::UnscheduleAll(ty, outcome, during) => {
-                let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
-                let (change, firing) = self.timers.start_unschedule_all(key, TYPES[ty]);
-                self.during(during);
-                for (time, row) in self.rows.iter_mut().enumerate() {
-                    if !firing.contains(&time_of(time)) {
-                        delete(&mut row[ty], outcome);
-                    }
-                }
-                self.end(change, outcome);
-                for (time, before) in before.into_iter().enumerate() {
-                    self.kept_attempt(At(time, ty), before, outcome)?;
-                }
+            Op::UnscheduleAll(ty, kept, outcome, during) => {
+                self.unschedule_all(ty, kept, outcome, during)?;
             }
             // A delivery ends when its commit needs no delete or the delete is
             // done. A commit without its delivery changes nothing.
@@ -284,6 +274,32 @@ impl Trace {
             queued == self.timers.queue.len(),
             "the queue and the entries disagree"
         );
+        Ok(())
+    }
+
+    /// Removes every timer of type `ty`, except the timer at the `kept`
+    /// time. A running delivery keeps its row and loses only its waiting
+    /// attempt.
+    fn unschedule_all(
+        &mut self,
+        ty: usize,
+        kept: Option<usize>,
+        outcome: Outcome,
+        during: During,
+    ) -> Result<()> {
+        let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
+        let kept = kept.map(time_of).into_iter().collect();
+        let (change, spared) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
+        self.during(during);
+        for (time, row) in self.rows.iter_mut().enumerate() {
+            if !spared.contains(&time_of(time)) {
+                delete(&mut row[ty], outcome);
+            }
+        }
+        self.end(change, outcome);
+        for (time, before) in before.into_iter().enumerate() {
+            self.kept_attempt(At(time, ty), before, outcome)?;
+        }
         Ok(())
     }
 
@@ -446,7 +462,7 @@ impl Arbitrary for Op {
         match u8::arbitrary(g) % 10 {
             0..=2 => Op::Insert(at, insert, tag, outcome, during),
             3 => Op::Unschedule(at, outcome, during),
-            4 => Op::UnscheduleAll(at.1, outcome, during),
+            4 => Op::UnscheduleAll(at.1, bool::arbitrary(g).then_some(at.0), outcome, during),
             5 => Op::Complete(at, tag, outcome),
             6 => Op::Abort(at, tag),
             7 => Op::Pop(at),

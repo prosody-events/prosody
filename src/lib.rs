@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 //! # Subsystems
 //!
-//! Three subsystems make up the crate; each documents itself in detail on its
+//! Four subsystems make up the crate; each documents itself in detail on its
 //! own module:
 //!
 //! - **Consumer** ([`consumer`]) — hierarchical Kafka consumption (consumer →
@@ -15,13 +15,17 @@
 //!   time-based slabs behind the pluggable
 //!   [`TriggerStore`](timers::store::TriggerStore) (Cassandra or in-memory) and
 //!   fired by an in-memory scheduler that preloads upcoming slabs.
-//! - **Keyed state** ([`state`]) — typed Value/Map/Set/Deque collections over a
+//! - **Keyed state** ([`state`]): typed Value/Map/Set/Deque collections over a
 //!   uniform cell store, registered per collection and bound by handlers
 //!   through the event context. Durability is one provisional cell per value
-//!   with no write-ahead log: after the middleware stack returns, a single
-//!   settle boundary stages and promotes the writes, records dedup, and commits
-//!   the source. Admission resolves residue through collection evidence before
-//!   dispatch.
+//!   with no write-ahead log. The leaf stages the writes at the end of each
+//!   successful attempt. After the middleware stack returns, a single settle
+//!   boundary promotes them, records dedup, and commits the source. Admission
+//!   resolves residue through collection evidence before dispatch.
+//! - **Batch objects** ([`batch`]): the handler's own work for other systems,
+//!   one object for each key and attempt. The leaf flushes the objects in two
+//!   phases at the end of each successful attempt, together with the stage of
+//!   keyed state.
 
 #![allow(
     clippy::multiple_crate_versions,
@@ -44,6 +48,7 @@ use std::thread::{self, park};
 use std::time::Duration;
 
 pub mod admin;
+pub mod batch;
 pub mod cassandra;
 /// Wire-format abstraction for pluggable message encoding and decoding.
 pub mod codec;

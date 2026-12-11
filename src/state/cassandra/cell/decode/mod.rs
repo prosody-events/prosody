@@ -19,9 +19,12 @@
 //!
 //! | Coordinate | Payload | Decode |
 //! | --- | --- | --- |
-//! | `[]` | data, encoding, version, event | `Staged`, payload version 1 or 2 |
-//! | `[1]` | data, encoding, version, event | `Committed`, version 2 without cells or clears |
+//! | `[]` | data, encoding, version, event, `run_dedup_ids` | `Staged`, payload version 1 or 2 |
+//! | `[1]` | data, encoding, version, event, `run_dedup_ids` | `Committed`, version 2 without cells or clears |
 //! | other | any | permanent marker-coordinate corruption |
+//!
+//! A NULL `run_dedup_ids` is empty later ids. Later ids whose length is not a
+//! multiple of 16 bytes are permanent corruption.
 //!
 //! Point reads and recovery reads use the same row-shape validation. Recovery
 //! skips only the body decode for a valid resolved row.
@@ -55,7 +58,8 @@ use crate::state::cassandra::error::CassandraCellStoreError;
 use crate::state::cassandra::udt::RawEventRef;
 use crate::state::cell::{Cell, Committed, ProvisionalCell, Values};
 use crate::state::marker::{
-    CommittedMarker, EventMarker, MarkerState, MarkerVersion, decode_marker_payload,
+    CommittedMarker, EventMarker, LaterIds, LaterIdsError, MarkerState, MarkerVersion,
+    decode_marker_payload,
 };
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
@@ -112,13 +116,14 @@ pub(super) type MarkerRow<B = Vec<u8>> = (
     Option<RawEventRef>, // event (the staging event)
 );
 
-/// A marker-slice row with a borrowed coordinate and payload.
+/// A marker-slice row with a borrowed coordinate, payload, and later ids.
 pub(super) type BorrowedMarkerRow<'frame> = (
     &'frame [u8],
     Option<&'frame [u8]>,
     Option<i16>,
     Option<i32>,
     Option<RawEventRef>,
+    Option<&'frame [u8]>,
 );
 
 /// Decodes one row into the shared marker-slice result.
@@ -127,16 +132,18 @@ pub(super) fn decode_marker_row(
     row: BorrowedMarkerRow<'_>,
     legacy_ttl: Option<CompactDuration>,
 ) -> Result<(), CassandraCellStoreError> {
-    let (coordinate, data, encoding, version, event) = row;
+    let (coordinate, data, encoding, version, event, run) = row;
+    let decode = || -> Result<EventMarker, CassandraCellStoreError> {
+        // An older release wrote this row, so its later ids are NULL. Read
+        // NULL as no later ids.
+        let run = LaterIds::try_from(run.map_or_else(Bytes::new, Bytes::copy_from_slice))
+            .map_err(CellCorruptReason::from)?;
+        Ok(try_decode_marker((data, encoding, version, event), legacy_ttl)?.with_run(run))
+    };
     match coordinate {
-        [] => {
-            state.staged = Some(try_decode_marker(
-                (data, encoding, version, event),
-                legacy_ttl,
-            )?);
-        }
+        [] => state.staged = Some(decode()?),
         [1] => {
-            let marker = try_decode_marker((data, encoding, version, event), legacy_ttl)?;
+            let marker = decode()?;
             if marker.version() != MarkerVersion::V2
                 || !marker.staged().is_empty()
                 || !marker.clears().is_empty()
@@ -315,6 +322,10 @@ pub enum CellCorruptReason {
     /// A marker row lacks its event, or it lacks its payload.
     #[error("an event-marker row is missing its event or payload")]
     IncompleteMarker,
+
+    /// A marker row stores later ids of a bad length.
+    #[error(transparent)]
+    LaterIds(#[from] LaterIdsError),
 }
 
 #[cfg(test)]

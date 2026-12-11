@@ -6,6 +6,7 @@
 //! hands to consumers and readers alike lives in `deps`; topic reconciliation
 //! in `topics`; the consumer's state machine in [`state`].
 
+use crate::batch::DefinitionSet;
 use crate::consumer::{ProsodyConsumer, Responding, ResponsePolicy};
 pub use crate::high_level::config::ConsumerBuilders;
 use crate::high_level::config::ModeConfiguration;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 mod backend;
+mod build;
 mod client_impl;
 mod codecs;
 pub mod config;
@@ -94,7 +96,21 @@ macro_rules! impl_subscribe {
             T::Output: Sync + 'static,
             T::Error: Sync + 'static,
         {
-            /// Subscribes the consumer with the provided handler.
+            /// Subscribes the consumer with the provided handler. This is
+            /// [`Self::subscribe_with`] with no batch definitions.
+            pub fn subscribe(
+                &self,
+                handler: T,
+            ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
+            {
+                self.subscribe_inner((), |()| handler)
+            }
+
+            /// Registers the batch definitions, builds the handler from
+            /// their handles, and subscribes the consumer with it. The
+            /// handles come in the order of the definitions. Only these
+            /// handles reach the batch objects of this subscription. See
+            /// [`crate::batch`].
             ///
             /// A configured subsystem answers requests. Without one, the
             /// consumer processes events without answers.
@@ -102,13 +118,24 @@ macro_rules! impl_subscribe {
             /// # Errors
             ///
             /// Returns an error when the consumer is unconfigured, already
-            /// subscribed, or cannot be initialized.
-            pub fn subscribe(
+            /// subscribed, or cannot be initialized. Returns
+            /// [`HighLevelClientError::Batch`] for a `max_wait` above the flush
+            /// budget, or a `max_wait` with a group capacity below two. Returns
+            /// [`HighLevelClientError::Consumer`] with
+            /// [`ConsumerError::Startup`](crate::consumer::ConsumerError::Startup)
+            /// in two cases. The timeout and the stall threshold give a flush
+            /// budget of zero. Or runs are on and a set `max_uncommitted` is
+            /// below twice the run length.
+            pub fn subscribe_with<S, F>(
                 &self,
-                handler: T,
+                definitions: S,
+                build: F,
             ) -> impl Future<Output = Result<(), HighLevelClientError<MessageCodecError<T>>>> + Send + '_
+            where
+                S: DefinitionSet + Send + 'static,
+                F: FnOnce(S::Handles) -> T + Send + 'static,
             {
-                self.subscribe_inner(handler)
+                self.subscribe_inner(definitions, build)
             }
         }
     };

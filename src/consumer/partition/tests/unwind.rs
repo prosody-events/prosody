@@ -1,14 +1,13 @@
-//! Abnormal-exit fencing through [`guarded_dispatch`] — the single
-//! panic-unwind catch site, which `process_event` wraps every dispatch in
-//! (above `RetryHandler`'s own `EventHandler` impl). On an unwind the catch
-//! runs the gate-held terminal transition (close, discard, terminate — no epoch
-//! write) then resumes; on a dropped dispatch future the scope's `Drop` flips
-//! termination. Either way a handle the dispatch leaked past its attempt is
-//! fenced on the op's next effect, with zero orchestration by any caller.
+//! Exit fencing through [`EventStateScope::run`], the single panic-unwind
+//! catch site that `process_event` runs every dispatch in. On a return or an
+//! unwind, `EventStateScope::end` closes the gate, discards the dirty cells,
+//! and terminates the session. An unwind then resumes. On a dropped dispatch
+//! future, the `Drop` of the scope only terminates. In each case, a handle
+//! that the dispatch leaked past its attempt fails at its next operation.
 
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
-use crate::consumer::middleware::NextAttempt;
+use crate::consumer::middleware::next_attempt;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::tests::TestSession;
@@ -17,14 +16,17 @@ use crate::state::dirty::DirtyStore;
 use crate::state::manager::EventStateScope;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{EventRef, StateKey, StateName, StateType};
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
+use futures::poll;
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{Value, json};
+use std::future::ready;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -56,7 +58,7 @@ impl Fixture {
         })
     }
 
-    /// A fresh session (new event epoch) over the shared durable + dirty
+    /// A fresh session (a new event) over the shared durable + dirty
     /// state.
     fn session(&self) -> TestSession {
         let (_s, shutdown_rx) = watch::channel(ShutdownPhase::default());
@@ -112,45 +114,34 @@ async fn expect_unwind<F>(scope: EventStateScope<TestSession>, dispatch: F) -> R
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let joined = spawn(async move {
-        guarded_dispatch(&scope, dispatch).await;
-    })
-    .await;
+    let joined = spawn(scope.run(|_| dispatch)).await;
     match joined {
         Err(e) if e.is_panic() => Ok(()),
-        other => bail!("guarded_dispatch must resume the unwind, got {other:?}"),
+        other => bail!("the run must resume the unwind, got {other:?}"),
     }
 }
 
-/// Arm A/C — a handler (or final apply hook) panics with no attempt bump,
-/// so a handle leaked past it keeps a CURRENT pin. After the catch resumes
-/// the panic: a leaked read errors `Terminated`, a leaked `commit()` errors
-/// `SessionClosed` (current pin, gate Closed — Closed is checked before
-/// termination), and the dirty overlay is empty.
+/// A handler (or final apply hook) panics with no reset, so a
+/// handle leaked past it keeps the CURRENT scope. After the catch resumes
+/// the panic, a leaked read, `set`, and `commit()` each error `Terminated`,
+/// because the event ended. The dirty overlay is empty.
 ///
-/// Falsify: drop the `close_gate()` acquire from the catch arm — the gate
-/// stays Open, so the current-pin `commit()` falls through to the
-/// termination check and errors `Terminated`, not `SessionClosed`. Closing
-/// the gate under the panic is the catch's uniquely-pinned contribution
-/// here. The read-`Terminated` and empty-overlay postconditions are *also*
-/// produced by [`EventStateScope`]'s `Drop` re-running `terminate` +
-/// `discard_dirty` (ungated) as the still-live scope unwinds, so deleting
-/// those from the catch alone is masked — Drop's `terminate` is pinned by
-/// [`dropped_dispatch_future_terminates_the_session`]. The catch's
-/// gate-held discard uniquely defeats residue from a mutator admitted
-/// *before* closure (the Arm D no-residue guarantee below), which the
-/// ungated Drop cannot.
+/// Falsify: remove the catch from `run`. Only the `Drop` of
+/// [`EventStateScope`] then runs. It terminates, but the buffer keeps the
+/// write, so the residue check fails. A delete of `terminate` from `end`
+/// alone is masked by the `Drop`, and
+/// [`dropped_dispatch_future_terminates_the_session`] covers the `Drop`.
 #[tokio::test]
 #[expect(
     clippy::panic,
-    reason = "the unwind pins drive a deliberate panic through the catch"
+    reason = "the unwind tests drive a deliberate panic through the catch"
 )]
-async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Result<()> {
+async fn handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared() -> Result<()> {
     let fx = Fixture::new()?;
     let session = fx.session();
     let scope = EventStateScope::new(session.clone());
     let context = MockEventContext::new().with_session(session);
-    // Leak a current-pin handle and buffer a write, both at attempt 1.
+    // Leak a current-scope handle and buffer a write, both at attempt 1.
     let leaked = handle(&context)?;
     leaked.set(json!("leaked")).await?;
 
@@ -164,9 +155,13 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
         Err(CellStateError::Access(StateAccessError::Terminated)) => {}
         other => bail!("leaked read must be Terminated, got {other:?}"),
     }
+    match leaked.set(json!("late")).await {
+        Err(e) if tag(&e) == "Terminated" => {}
+        other => bail!("current-scope leaked set must be Terminated, got {other:?}"),
+    }
     match leaked.commit().await {
-        Err(e) if tag(&e) == "SessionClosed" => {}
-        other => bail!("current-pin leaked commit must be SessionClosed, got {other:?}"),
+        Err(e) if tag(&e) == "Terminated" => {}
+        other => bail!("a leaked commit must be Terminated, got {other:?}"),
     }
     assert_eq!(
         fx.residue().await?,
@@ -176,45 +171,43 @@ async fn handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared() -> Res
     Ok(())
 }
 
-/// Arm B — an intermediate `after_abort` panics mid retry loop, AFTER a
-/// `next_attempt` bump, so the leaked handle predates the bump and is
-/// STALE. Its `commit()` then errors `Terminated` (the pin compare fires
-/// before the closed-gate check), distinguishing it from the current-pin
-/// arms. Falsify: swap the pin/closed order in `mutate_permit` → this flips
-/// to `SessionClosed`.
+/// An intermediate `after_abort` panics mid retry loop, AFTER a
+/// `next_attempt` reset, so the leaked handle predates the reset and is
+/// STALE. Its `set` then errors `Terminated`. Falsify: map
+/// `Access::Refused` to `SessionClosed` in `check_write_admission`. This
+/// test then sees `SessionClosed`.
 #[tokio::test]
 #[expect(
     clippy::panic,
-    reason = "the unwind pins drive a deliberate panic through the catch"
+    reason = "the unwind tests drive a deliberate panic through the catch"
 )]
-async fn intermediate_bump_makes_leaked_commit_terminated() -> Result<()> {
+async fn reset_makes_leaked_set_terminated() -> Result<()> {
     let fx = Fixture::new()?;
     let session = fx.session();
     let scope = EventStateScope::new(session.clone());
     let context = MockEventContext::new().with_session(session);
-    // Leak a handle at attempt 1 BEFORE the bump.
+    // Leak a handle at attempt 1 BEFORE the reset.
     let leaked = handle(&context)?;
 
     expect_unwind(scope, async move {
         // Advance the attempt boundary via the real verb — exactly what
         // retry runs between attempts — then panic mid-loop.
-        let context = context.next_attempt().await;
+        let context = next_attempt(context).await;
         let _hold = context;
         panic!("intermediate after_abort boom");
     })
     .await?;
 
-    match leaked.commit().await {
+    match leaked.set(json!("late")).await {
         Err(e) if tag(&e) == "Terminated" => Ok(()),
-        other => bail!("stale-pin leaked commit must be Terminated, got {other:?}"),
+        other => bail!("stale-scope leaked set must be Terminated, got {other:?}"),
     }
 }
 
-/// Arm E — the dispatch future is DROPPED mid-flight (task cancellation),
+/// The dispatch future is DROPPED mid-flight (task cancellation),
 /// which no catch ever sees. The scope's `Drop` flips termination
-/// synchronously, so a handle leaked past it errors `Terminated`. (No
-/// no-residue claim: the ungated drop cannot revoke an already-admitted
-/// parked mutator — the documented drop-path residual.) Falsify: remove
+/// synchronously, so a handle leaked past it errors `Terminated`. The drop
+/// makes no claim about residue: it only terminates. Falsify: remove
 /// `terminate()` from `EventStateScope::Drop` → the leaked read returns
 /// `Ok`.
 #[tokio::test]
@@ -230,11 +223,12 @@ async fn dropped_dispatch_future_terminates_the_session() -> Result<()> {
     // task drops the future, running the scope's Drop.
     let task = spawn(async move {
         let scope = EventStateScope::new(session);
-        guarded_dispatch(&scope, async move {
-            parked_tx.send(()).ok();
-            let _ = never_rx.await;
-        })
-        .await;
+        scope
+            .run(|_| async move {
+                parked_tx.send(()).ok();
+                let _ = never_rx.await;
+            })
+            .await;
     });
     parked_rx
         .await
@@ -248,23 +242,75 @@ async fn dropped_dispatch_future_terminates_the_session() -> Result<()> {
     }
 }
 
-/// A handler that leaks a bound keyed-state handle into a detached task,
-/// then panics — the same current-pin leak as
-/// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
-/// exercised through the production `process_event` wiring rather than a
-/// direct [`guarded_dispatch`] call. The leaked task parks until the test
-/// releases it (strictly after the catch has run), then reports its
-/// `commit()` error tag.
+/// A dispatch that returns while a detached task holds the session gate.
+/// The end of the scope waits for the gate, and then discards the write of
+/// the event and terminates the session.
+///
+/// Falsify: remove `self.end().await` from `EventStateScope::run`. The
+/// dispatch then completes while the gate is held, and the write stays in
+/// the buffer.
+#[tokio::test]
+async fn returned_dispatch_discards_after_a_held_gate() -> Result<()> {
+    let fx = Fixture::new()?;
+    let session = fx.session();
+    let scope = EventStateScope::new(session.clone());
+    let context = MockEventContext::new().with_session(session.clone());
+    let leaked = handle(&context)?;
+    leaked.set(json!("written")).await?;
+
+    let (held_tx, held_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let holder = spawn(async move {
+        let _permit = session.close_state().await;
+        held_tx.send(()).ok();
+        release_rx.await.ok();
+    });
+    held_rx
+        .await
+        .map_err(|_| eyre!("holder never took the gate"))?;
+
+    let dispatch = scope.run(|_| ready(()));
+    tokio::pin!(dispatch);
+    ensure!(
+        poll!(&mut dispatch).is_pending(),
+        "the dispatch ended while a detached task held the gate"
+    );
+
+    release_tx
+        .send(())
+        .map_err(|()| eyre!("holder dropped its release channel"))?;
+    timeout(Duration::from_secs(5), dispatch)
+        .await
+        .map_err(|_| eyre!("the dispatch never ended"))?;
+    holder.await?;
+
+    ensure!(
+        fx.residue().await?.is_none(),
+        "the event's write stayed buffered"
+    );
+    match leaked.get().await {
+        Err(CellStateError::Access(StateAccessError::Terminated)) => Ok(()),
+        other => bail!("the ended session must be terminated, got {other:?}"),
+    }
+}
+
+/// A handler that leaks a bound keyed-state handle into a detached task, and
+/// then panics. It is the same leak of the current scope as
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`]. This
+/// test runs it through the production `process_event` path, not through a
+/// direct [`EventStateScope::run`] call. The leaked task parks until the
+/// test releases it (strictly after the catch has run), then reports the
+/// error tag of its `set`.
 struct PanicLeakHandler {
     /// Fires with the in-attempt `set` outcome the instant before the
     /// panic, so the test knows the message was dispatched (ruling out a
     /// `Draining` drop race) and the leaked handle was admitted while the
     /// attempt was live.
     reached: SyncMutex<Option<oneshot::Sender<Result<(), String>>>>,
-    /// Releases the leaked task's `commit()` — the test sends this only
-    /// after `shutdown()` has joined the panicked partition task.
+    /// Releases the leaked task's `set`. The test sends this only after
+    /// `shutdown()` has joined the panicked partition task.
     go: SyncMutex<Option<oneshot::Receiver<()>>>,
-    /// Reports the leaked `commit()`'s error tag back to the test.
+    /// Reports the error tag of the leaked `set` back to the test.
     tag: SyncMutex<Option<oneshot::Sender<String>>>,
 }
 
@@ -273,7 +319,7 @@ impl EventHandler for PanicLeakHandler {
 
     #[expect(
         clippy::panic,
-        reason = "the unwind pin drives a deliberate panic through the catch"
+        reason = "the unwind test drives a deliberate panic through the catch"
     )]
     fn on_message<C>(
         &self,
@@ -299,15 +345,15 @@ impl EventHandler for PanicLeakHandler {
                 }
             };
             let set_outcome = handle.set(json!("leaked")).await.map_err(|e| tag(&e));
-            // Leak the CURRENT-pin handle into a detached task that outlives
-            // the attempt; it commits only once the test releases `go`,
+            // Leak the CURRENT-scope handle into a detached task that outlives
+            // the attempt; it writes only once the test releases `go`,
             // which it does strictly after the catch has closed the gate.
             spawn(async move {
                 if go.await.is_err() {
                     return;
                 }
-                let outcome = match handle.commit().await {
-                    Ok(_) => "Ok".to_owned(),
+                let outcome = match handle.set(json!("late")).await {
+                    Ok(()) => "Ok".to_owned(),
                     Err(e) => tag(&e),
                 };
                 tag_tx.send(outcome).ok();
@@ -339,25 +385,21 @@ impl EventHandler for PanicLeakHandler {
 }
 
 /// Abnormal-exit fencing through the PRODUCTION entry — the same
-/// current-pin leak as
-/// [`handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared`], but
-/// driven through `process_event` (which wraps every dispatch in
-/// [`guarded_dispatch`]) instead of calling `guarded_dispatch` directly, so
-/// the zero-orchestration production wiring is what fences the leak. A
-/// handler leaks a live-attempt handle into a detached task and panics;
-/// after `shutdown()` joins the panicked partition task — which completes
-/// only once the catch has run `close_gate` → `resume_unwind` — the leaked
-/// `commit()` errors `SessionClosed`: current pin, closed gate, no epoch
-/// bump.
+/// current-scope leak as
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`], but
+/// driven through `process_event`, which runs every dispatch through
+/// [`EventStateScope::run`]. So the production wiring is what fences the
+/// leak. A handler leaks a live-attempt handle into a detached task and
+/// panics. `shutdown()` joins the panicked partition task, which completes
+/// only once the catch has ended the scope and resumed. The leaked `set`
+/// then errors `Terminated`, because the event ended.
 ///
-/// Falsify: in `process_event`'s message arm, replace
-/// `guarded_dispatch(&scope, …).await` with `….await` (keeping the trailing
-/// `cloned_context.invalidate();`). With no catch, only
-/// [`EventStateScope`]'s `Drop` runs during the unwind (terminate +
-/// discard, gate left OPEN), so the leaked `commit()` falls through to the
-/// termination check and errors `Terminated`, not `SessionClosed`. This is
-/// the half of the abnormal-exit fencing the direct-`guarded_dispatch` unit
-/// arms above cannot reach; the stale-pin-through-`RetryHandler` half lives
+/// This test is a smoke test of the wiring. Three guards fence the leaked
+/// `set`: the call end in the drop of `LiveCall`, the end of the scope, and
+/// the shutdown of the partition. No single injection makes it fail, so a
+/// dispatch outside [`EventStateScope::run`] still passes it.
+/// [`handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared`] proves
+/// the catch. The half that checks a stale scope through `RetryHandler` lives
 /// in `retry::tests`.
 #[tokio::test]
 async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
@@ -394,11 +436,11 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         bail!("in-attempt set must succeed, got {t}");
     }
 
-    // Joins the panicked partition task: `guarded_dispatch`'s catch (close
-    // gate, discard, terminate, resume) has fully run once shutdown returns.
+    // Joins the panicked partition task: the catch of the run (close gate,
+    // discard, terminate, resume) has fully run once shutdown returns.
     partition_manager.shutdown().await;
 
-    // Release the leaked handle's commit, now strictly after the catch.
+    // Release the leaked handle's set, now strictly after the catch.
     if go_tx.send(()).is_err() {
         bail!("leaked task dropped its release channel before committing");
     }
@@ -406,22 +448,20 @@ async fn process_event_wires_the_catch_for_a_panicking_handler() -> Result<()> {
         .await
         .map_err(|_| eyre!("leaked commit never reported"))?
         .map_err(|_| eyre!("tag sender dropped"))?;
-    if tag != "SessionClosed" {
-        bail!(
-            "leaked current-pin commit through the production catch must be SessionClosed, got \
-             {tag}"
-        );
-    }
+    ensure!(
+        tag == "Terminated",
+        "a leaked set through the production catch must fail `Terminated`, got {tag}"
+    );
     Ok(())
 }
 
-// Arm D (the paused-time admitted-mutator FIFO race — a detached `set`
-// parked mid-op while the catch's `close_gate()` waits behind its permit)
+// The paused-time admitted-mutator FIFO race (a detached `set`
+// parked mid-op while the catch's `close_state()` waits behind its permit)
 // is not a unit-level pin: forcing the park *between* `mutate_permit` and
 // the buffer write needs store instrumentation the memory backend does not
 // expose. Its no-residue outcome is covered by
-// `handler_panic_current_pin_leaks_are_fenced_and_overlay_cleared` (the
-// catch discards the handler's buffered write); the FIFO ordering itself —
-// `close_gate().await` strictly before the discard in `guarded_dispatch` —
-// is a code invariant backed by the gate-serialization pins in
-// `state::tests::gate_suite`.
+// `handler_panic_current_scope_leaks_are_fenced_and_overlay_cleared` (the
+// catch discards the handler's buffered write). The FIFO ordering itself is a
+// code invariant: `close_state().await` runs strictly before the discard in
+// `EventStateScope::end`. The gate-serialization pins in
+// `state::tests::gate_suite` back it.

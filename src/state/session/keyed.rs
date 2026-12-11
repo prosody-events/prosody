@@ -1,13 +1,15 @@
 //! The per-event keyed-state session and its operations.
 
+use super::checkpoint::{Extent, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
-use super::stage::write_direct;
-use super::{AttemptEpoch, SessionInner, SessionParts};
+use super::{SessionInner, SessionParts};
+use crate::batch::{Access, AttemptGate, HandleScope};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::identity::{CollectionId, CollectionRef};
+use crate::state::dirty::Layer;
+use crate::state::identity::CollectionId;
 use crate::state::overlay::Overlay;
 use crate::state::registry::CollectionDef;
 use crate::state::store::{Answers, CellRead, ReadBatch};
@@ -15,10 +17,9 @@ use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
 use async_stream::try_stream;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
-use parking_lot::{Mutex as SyncMutex, RwLock};
+use parking_lot::Mutex as SyncMutex;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// The real per-event session over a partition's cell store.
 ///
@@ -31,12 +32,10 @@ where
     B: StateBackend,
 {
     pub(super) inner: Arc<SessionInner<B, L>>,
-    /// This clone's pinned attempt epoch, copied verbatim by [`Clone`] and
-    /// living OUTSIDE the shared `inner` so a leaked clone (or a clone of a
-    /// clone) keeps its stale pin and can never re-pin itself. Only the
-    /// crate-internal [`StateLifecycle::repin`]
-    /// mints a clone re-pinned to the live epoch.
-    pub(super) pinned: AttemptEpoch,
+    /// The scope of this clone. [`Clone`] copies it. Only `in_middleware` and
+    /// `in_call` of [`StateLifecycle`](super::sealed::StateLifecycle) make a
+    /// clone with another scope.
+    pub(super) scope: HandleScope,
 }
 
 impl<B, L> Clone for KeyedStateSession<B, L>
@@ -46,7 +45,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            pinned: self.pinned,
+            scope: self.scope,
         }
     }
 }
@@ -84,27 +83,24 @@ where
             routes,
             termination,
         } = parts;
-        Self {
-            inner: Arc::new(SessionInner {
-                stage_id: OnceLock::new(),
-                overlay: Overlay::new(dirty, cell),
-                dedup,
-                loader,
-                registry,
-                state_key,
-                event,
-                dedup_ttl,
-                checks,
-                routes,
-                termination,
-                reload_marker: SyncMutex::new(None),
-                terminated: AtomicBool::new(false),
-                gate: SessionGate::new(),
-                epoch: RwLock::new(AttemptEpoch::INITIAL),
-            }),
-            // A freshly-minted session is attempt 1: `pinned == *epoch.read()`.
-            pinned: AttemptEpoch::INITIAL,
-        }
+        let (attempt_gate, scope) = AttemptGate::with_scope();
+        let inner = Arc::new(SessionInner {
+            stage: SyncMutex::new(None),
+            overlay: Overlay::new(dirty, cell),
+            dedup,
+            loader,
+            registry,
+            state_key,
+            event,
+            dedup_ttl,
+            checks,
+            routes,
+            termination,
+            reload_marker: SyncMutex::new(None),
+            gate: SessionGate::new(),
+            attempt_gate,
+        });
+        Self { inner, scope }
     }
 
     /// The collection id for `(state_type, name)` under this session's key.
@@ -118,38 +114,15 @@ where
         &self.inner.loader
     }
 
-    /// The session's live attempt epoch. A one-line copy-out: the leaf
-    /// `RwLock` read guard is dropped before returning, so it is never held
-    /// across an `.await`.
-    pub(super) fn current_epoch(&self) -> AttemptEpoch {
-        *self.inner.epoch.read()
-    }
-
-    /// Bumps the live attempt epoch to the next value. The **only** epoch
-    /// writer, with exactly one call site: inside
-    /// [`StateLifecycle::reset`], under the
-    /// held gate permit. Lock ordering is always gate → epoch (the gate is an
-    /// async tokio mutex, this is a `parking_lot` leaf), so there is no
-    /// sync lock-order cycle; the write guard is dropped before returning and
-    /// never crosses an `.await`.
-    pub(super) fn bump_epoch(&self) {
-        let mut epoch = self.inner.epoch.write();
-        *epoch = epoch.next();
-    }
-
     /// Acquires the session operation gate for one command — the owner
     /// engine's read state. See [`SessionGate`].
     pub(in crate::state) async fn permit(&self) -> OpPermit<'_> {
-        self.inner.gate.read().await
+        self.inner.gate.lock().await
     }
 
-    /// Whether this handle/session clone's pinned epoch still equals the live
-    /// session epoch. `false` once a later attempt boundary
-    /// ([`StateLifecycle::reset`]) bumped it — the pin half of the owner
-    /// engine's live guard, of the mutator admission order, and of
-    /// [`Self::rollback`]'s `NoOp` guard.
-    pub(in crate::state) fn attempt_current(&self) -> bool {
-        self.pinned == self.current_epoch()
+    /// What this clone's handles may do now, per its scope.
+    fn access(&self) -> Access {
+        self.inner.attempt_gate.access(self.scope)
     }
 
     /// The registry's operational settings for the name, defaults included. A
@@ -163,10 +136,11 @@ where
         self.inner.registry.def_for(state_type, name)
     }
 
-    /// Returns `true` once the partition is shutting down or the event has been
-    /// cancelled. The owner engine guards every command on this.
+    /// Returns `true` once the partition shuts down, a cancel stops the event,
+    /// or this clone's scope ended. The owner engine guards every
+    /// command on this.
     pub(in crate::state) fn is_terminated(&self) -> bool {
-        self.inner.termination.is_terminated() || self.inner.terminated.load(Ordering::Relaxed)
+        self.inner.termination.is_terminated() || self.access() == Access::Refused
     }
 
     /// Validates that the keyed-state collection named `(state_type, name)` is
@@ -268,30 +242,12 @@ where
         }
     }
 
-    /// Acquires the operation gate for a mutator, then applies the one total
-    /// admission order under the held permit before returning the witness:
-    ///
-    /// 1. **pin** — a stale attempt (this handle outlived its dispatch and the
-    ///    epoch was bumped) errors [`StateAccessError::Terminated`].
-    /// 2. **closed** — the settle boundary already closed the session, so an
-    ///    own-event mutation past the settle window errors
-    ///    [`StateAccessError::SessionClosed`].
-    /// 3. **termination** — shutdown or cancellation errors
-    ///    [`StateAccessError::Terminated`].
-    ///
-    /// The pin check runs first. So a mutation under a still-current pin
-    /// classifies `SessionClosed` rather than `Terminated`, even under
-    /// shutdown or cancellation.
-    ///
-    /// The permit is held across all three checks. The epoch bump needs the
-    /// gate exclusively, so the pin stays stable between the check and the
-    /// return.
+    /// Takes the operation gate, then applies [`Self::check_write_admission`]
+    /// under the permit.
     ///
     /// # Errors
     ///
-    /// [`StateAccessError::Terminated`] on a stale attempt or a
-    /// shutting-down/cancelled session, or [`StateAccessError::SessionClosed`]
-    /// once the settle boundary has closed the session.
+    /// As [`Self::check_write_admission`].
     pub(in crate::state) async fn mutate_permit(
         &self,
     ) -> Result<MutatePermit<'_>, StateAccessError> {
@@ -302,26 +258,26 @@ where
 
     /// The one total write-admission order, applied under a held `permit` — the
     /// single definition [`Self::mutate_permit`] runs to mint its witness and
-    /// the owner engine re-runs before each staged mutation. See
-    /// [`Self::mutate_permit`] for the order and why it is that order.
+    /// the owner engine re-runs before each staged mutation.
+    ///
+    /// A handle whose scope ended fails `Terminated`. A middleware handle after
+    /// the close fails `SessionClosed`, also under shutdown. Otherwise
+    /// shutdown or cancellation fails `Terminated`. The permit keeps the close
+    /// out until the operation ends.
     ///
     /// # Errors
     ///
-    /// As [`Self::mutate_permit`].
+    /// [`StateAccessError::Terminated`] or [`StateAccessError::SessionClosed`],
+    /// as above.
     pub(in crate::state) fn check_write_admission(
         &self,
-        permit: &OpPermit<'_>,
+        _permit: &OpPermit<'_>,
     ) -> Result<(), StateAccessError> {
-        if !self.attempt_current() {
-            return Err(StateAccessError::Terminated);
+        match self.access() {
+            Access::Write if !self.inner.termination.is_terminated() => Ok(()),
+            Access::Read => Err(StateAccessError::SessionClosed),
+            Access::Write | Access::Refused => Err(StateAccessError::Terminated),
         }
-        if permit.is_closed() {
-            return Err(StateAccessError::SessionClosed);
-        }
-        if self.is_terminated() {
-            return Err(StateAccessError::Terminated);
-        }
-        Ok(())
     }
 
     /// Stages one already-encoded mutation into this event's dirty overlay —
@@ -340,10 +296,10 @@ where
         value: Option<Bytes>,
     ) {
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
+        let layer = self.writes();
         match value {
-            Some(bytes) => dirty.set_owned(&id, cell, bytes),
-            None => dirty.clear(&id, cell),
+            Some(bytes) => layer.set_owned(&id, cell, bytes),
+            None => layer.clear(&id, cell),
         }
     }
 
@@ -360,53 +316,64 @@ where
         section: Section,
     ) {
         let id = self.id_for(state_type, name);
-        self.inner.overlay.dirty().clear_section(&id, section);
+        self.writes().clear_section(&id, section);
     }
 
-    /// Durably commits the collection's buffered changes mid-handler — the
-    /// engine command behind every handle's `commit()`. The contract lives on
-    /// the [`collection`](crate::state::collection) module's mid-handler
+    /// The layer that takes this session's writes and rollbacks: the call
+    /// layer after a run's first call, else the base layer. A single event
+    /// never opens a run, so it writes only the base.
+    fn writes(&self) -> &Layer {
+        let dirty = self.inner.overlay.dirty();
+        if self.inner.attempt_gate.run_view().writes_call_layer() {
+            dirty.call()
+        } else {
+            dirty.base()
+        }
+    }
+
+    /// Checkpoints one collection: the engine command behind every handle's
+    /// `commit()`. The contract lives on the
+    /// [`collection`](crate::state::collection) module's mid-handler
     /// durability section.
     ///
-    /// Returns [`StoreOutcome::Applied`] when buffered ops were written, or
-    /// [`StoreOutcome::NoOp`] when nothing was buffered.
+    /// Returns [`StoreOutcome::Applied`] when the collection had buffered
+    /// changes, or [`StoreOutcome::NoOp`].
     ///
-    /// `permit` is the admission witness: the whole sequence runs under the
-    /// caller's hold, so it never re-enters the non-reentrant gate. It is never
-    /// inspected. [`Self::rollback`] takes no witness, because it acquires the
-    /// gate itself.
+    /// The steps run on their own task, which takes the session gate. So the
+    /// caller must not hold a permit. The attempt's batch work flushes first,
+    /// so a commit never makes keyed state durable ahead of the work that the
+    /// handler batched.
     ///
     /// # Errors
     ///
-    /// Returns [`StateAccessError::Store`] when the underlying store fails (the
-    /// buffer is left intact, so the ops still ride the normal commit path).
+    /// Returns the admission error. Returns `Terminated` or
+    /// [`StateAccessError::Flush`] when the batch work did not flush, and then
+    /// it writes nothing. Returns the store's rejection of the stage after a
+    /// restore, and the buffer stays whole. Returns `Terminated` when shutdown
+    /// or the end of the event stops a step.
     pub(in crate::state) async fn commit(
         &self,
-        _permit: &OpPermit<'_>,
         state_type: StateType,
         name: &StateName,
-    ) -> Result<StoreOutcome, StateAccessError> {
+    ) -> Result<StoreOutcome, StateAccessError>
+    where
+        L: Clone + Send + Sync + 'static,
+    {
+        let session = self.clone();
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
-        let ttl = self.inner.registry.ttl_for(state_type, name);
-        let collection_ref = CollectionRef::new(id.clone(), ttl);
-        let written = write_direct(
-            self.inner.overlay.lower(),
-            &self.inner.routes,
-            &collection_ref,
-            &dirty.cleared_sections(&id),
-            dirty.collection_snapshot(&id),
-        )
-        .await?;
-        if !written {
-            return Ok(StoreOutcome::NoOp);
-        }
-        // Drain only after the write landed: a store failure leaves the
-        // buffer intact, so the ops still ride the normal commit path. The
-        // drain also drops the collection's dirty clear markers — sound
-        // because the clears were applied durably in the same write.
-        dirty.remove_collection(&id);
-        Ok(StoreOutcome::Applied)
+        run_to_end(self, async move {
+            let inner = &*session.inner;
+            let view = inner.attempt_gate.attempt_view(session.scope);
+            let access = view.lock_accesses().await;
+            let permit = session.mutate_permit().await?;
+            let emptied = view.flush(access, &permit).await?;
+            if !inner.overlay.dirty().collection_dirty(&id) {
+                return Ok(StoreOutcome::NoOp);
+            }
+            checkpoint(inner, emptied, Extent::Collection(id)).await?;
+            Ok(StoreOutcome::Applied)
+        })
+        .await
     }
 
     /// Discards the collection's buffered uncommitted ops mid-handler — the
@@ -416,32 +383,33 @@ where
     /// section.
     ///
     /// Returns [`StoreOutcome::Applied`] when buffered ops were discarded, or
-    /// [`StoreOutcome::NoOp`] on an empty, closed, stale-pinned, or terminated
-    /// session.
+    /// [`StoreOutcome::NoOp`] on an empty, closed, stale, or terminated
+    /// session. In a run, it discards only the current call's changes, and
+    /// the base keeps the changes of the earlier calls.
     pub(in crate::state) async fn rollback(
         &self,
         state_type: StateType,
         name: &StateName,
     ) -> StoreOutcome {
-        // The gate acquire for rollback lives HERE, not in the engine (every
-        // handle path is a single delegating call): the drain must serialize
-        // with commit()'s snapshot→write→drain (KV4), and rollback's
-        // infallible contract needs the gate's phase — a CLOSED session (the
-        // settle boundary already snapshotted it) discards nothing, expressed
-        // as a NoOp because the signature cannot surface `SessionClosed`.
+        // Rollback takes the session gate here, not in the engine. Each handle
+        // path is one delegating call. The gate orders the drain with the
+        // stage, promote, and drain of `commit()`. A closed session discards
+        // nothing, because the attempt stage or the settle boundary closed it.
+        // The signature cannot return `SessionClosed`, so a closed session
+        // returns `NoOp`.
         let permit = self.permit().await;
         // The infallible signature reports every admission refusal as `NoOp`.
         if self.check_write_admission(&permit).is_err() {
             return StoreOutcome::NoOp;
         }
         let id = self.id_for(state_type, name);
-        let dirty = self.inner.overlay.dirty();
+        let layer = self.writes();
         // Peek-then-drain is race-free under the held gate permit: no other
         // session op can interleave between the probe and the drain.
-        if !dirty.collection_dirty(&id) {
+        if !layer.collection_dirty(&id) {
             return StoreOutcome::NoOp;
         }
-        dirty.remove_collection(&id);
+        layer.remove_collection(&id);
         StoreOutcome::Applied
     }
 }

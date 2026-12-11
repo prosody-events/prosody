@@ -92,10 +92,11 @@ pub(super) enum Start<E> {
         id: TriggerId,
         reply: oneshot::Sender<Option<Ticket<E>>>,
     },
-    /// Starts the removal of every timer of a key and type.
+    /// Starts the removal of every timer of a key and type, except `kept`.
     UnscheduleAll {
         key: Key,
         timer_type: TimerType,
+        kept: SmallVec<[CompactDateTime; 1]>,
         reply: oneshot::Sender<(Ticket<E>, SmallVec<[CompactDateTime; 1]>)>,
     },
     /// Starts the commit of the delivery of the attempt with `tag`.
@@ -207,17 +208,20 @@ where
             .await
     }
 
-    /// Starts the removal of every timer of a key and type. Also returns the
-    /// times whose delivery runs: they keep their rows.
+    /// Starts the removal of every timer of a key and type, except the timers
+    /// at `kept`. Also returns the times that keep their rows: `kept` and each
+    /// time whose delivery runs.
     pub(crate) async fn unschedule_all(
         &self,
         key: Key,
         timer_type: TimerType,
+        kept: SmallVec<[CompactDateTime; 1]>,
     ) -> Result<(Ticket<E>, SmallVec<[CompactDateTime; 1]>), TimerSchedulerError<E>> {
         self.request(|reply| {
             Command::Start(Start::UnscheduleAll {
                 key,
                 timer_type,
+                kept,
                 reply,
             })
         })

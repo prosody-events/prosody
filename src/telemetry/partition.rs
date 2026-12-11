@@ -15,6 +15,7 @@ use educe::Educe;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use quanta::Clock;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Telemetry sender pre-configured for a specific partition.
@@ -60,7 +61,7 @@ impl TelemetryPartitionSender {
     }
 
     /// Emits a handler invoked event for the given key.
-    pub fn handler_invoked(&self, key: Key, demand_type: DemandType) {
+    pub(crate) fn handler_invoked(&self, key: Key, demand_type: DemandType) {
         let timestamp = self.clock.now();
         let _ = self.tx.send(TelemetryEvent {
             timestamp,
@@ -70,36 +71,6 @@ impl TelemetryPartitionSender {
                 key,
                 demand_type,
                 state: KeyState::HandlerInvoked,
-            })),
-        });
-    }
-
-    /// Emits a handler succeeded event for the given key.
-    pub fn handler_succeeded(&self, key: Key, demand_type: DemandType) {
-        let timestamp = self.clock.now();
-        let _ = self.tx.send(TelemetryEvent {
-            timestamp,
-            topic: self.topic,
-            partition: self.partition,
-            data: Arc::new(Data::Key(KeyEvent {
-                key,
-                demand_type,
-                state: KeyState::HandlerSucceeded,
-            })),
-        });
-    }
-
-    /// Emits a handler failed event for the given key.
-    pub fn handler_failed(&self, key: Key, demand_type: DemandType) {
-        let timestamp = self.clock.now();
-        let _ = self.tx.send(TelemetryEvent {
-            timestamp,
-            topic: self.topic,
-            partition: self.partition,
-            data: Arc::new(Data::Key(KeyEvent {
-                key,
-                demand_type,
-                state: KeyState::HandlerFailed,
             })),
         });
     }
@@ -288,5 +259,32 @@ impl TelemetryPartitionSender {
             timer_type,
             source,
         );
+    }
+
+    /// Emits the end of a handler call that returned `result`. `phases` is
+    /// the time since the call returned. The event time does not include it.
+    pub(crate) fn handler_ended<T, E>(
+        &self,
+        key: Key,
+        demand_type: DemandType,
+        phases: Duration,
+        result: &Result<T, E>,
+    ) {
+        let state = if result.is_ok() {
+            KeyState::HandlerSucceeded
+        } else {
+            KeyState::HandlerFailed
+        };
+        let now = self.clock.now();
+        let _ = self.tx.send(TelemetryEvent {
+            timestamp: now.checked_sub(phases).unwrap_or(now),
+            topic: self.topic,
+            partition: self.partition,
+            data: Arc::new(Data::Key(KeyEvent {
+                key,
+                demand_type,
+                state,
+            })),
+        });
     }
 }

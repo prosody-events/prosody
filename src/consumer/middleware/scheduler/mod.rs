@@ -45,6 +45,7 @@ use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
 mod dispatch;
+mod run;
 #[cfg(test)]
 mod tests;
 
@@ -176,6 +177,32 @@ pub struct SchedulerConfiguration {
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_CACHE_SIZE\", 8_192)?")]
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
+
+    /// While a handler processes a message, later messages with the same key
+    /// wait in a queue. A run is a set of queued messages with the same key
+    /// that Prosody processes together. Prosody still calls the handler once
+    /// for each message, in order. Prosody saves the keyed-state changes and
+    /// the offsets of the whole run together. A batch object collects the work
+    /// of the whole run. When a call fails, or the work of the run fails to
+    /// save, Prosody processes each message of the run again, one at a time.
+    ///
+    /// This value is the most messages in one run. A run takes only the
+    /// messages that already wait, and it can end early. For example, with a
+    /// value of 16 and 40 messages queued for one key, Prosody processes runs
+    /// of 16, 16, and 8. The value 1 turns runs off. To turn runs on, use 16.
+    ///
+    /// Turn runs on in a deploy that changes only this value. Do it after
+    /// every consumer of the group runs a release that supports runs. An older
+    /// release cannot process a partition that a consumer with runs on already
+    /// owned. Setting the value back to 1 does not change this. When runs are
+    /// on, a `max_uncommitted` that the user sets must be at least twice this
+    /// value, or the consumer does not start.
+    ///
+    /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
+    /// Default: 1
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_RUN_LENGTH\", 1)?")]
+    #[validate(range(min = 1_usize, max = 128_usize))]
+    pub max_run_length: usize,
 }
 
 /// Middleware that applies fair scheduling to handler invocations.
@@ -414,10 +441,11 @@ where
             Err(SchedulerError::Handler(inner)) => {
                 self.handler.after_abort(context, Err(inner)).await;
             }
-            // Permit acquisition failed at this layer; the inner handler's
-            // `on_message` / `on_timer` did not run, so per the
-            // `FallibleHandler` invariant we must not fire any apply hook on
-            // the inner for this dispatch.
+            // Permit acquisition failed at this layer, so the inner handler
+            // did not run, and it gets no apply hook. A run is the one
+            // exception: a failed end permit drops the output of call 1,
+            // which ran. Only a stopped dispatcher fails a permit, so this
+            // happens only at teardown.
             Err(SchedulerError::PermitAcquisition(_)) => {}
         }
     }

@@ -1,6 +1,10 @@
 //! Session gates serialize writes and commits.
 
 use super::*;
+use crate::state::manager::EventStateScope;
+use color_eyre::eyre::ensure;
+use std::pin::pin;
+use tokio::select;
 
 /// KV4 — a get-fill suspended across a `commit()` of the same cell.
 /// The harness FORCES the round-2 schedule — the fill's lower read completes
@@ -87,13 +91,12 @@ pub(super) fn gate_serializes_fill_against_commit() -> Result<()> {
     })
 }
 
-/// KV4 — a `set` racing `commit()`'s snapshot→drain window. The
-/// commit's lower write is withheld after it lands; the racing set parks on
-/// the gate, so its cell is buffered strictly after the drain and survives to
-/// the settle — nothing is lost. Red-proven by making
-/// `OwnerEngine::begin_write` hand back a witness over an already-released
-/// permit: the set buffers into the snapshot→drain window and the drain
-/// silently drops it (the pre-existing lost-update this gate closes).
+/// Invariant KV4: a `set` that races the stage-to-drain window of a
+/// checkpoint. The promote of the checkpoint is held. The `set` waits for the
+/// gate, so its cell is buffered after the drain and survives to the settle.
+/// The test fails if `OwnerEngine::begin_write` returns a permit that is
+/// already released. Then the `set` buffers inside the window and the drain
+/// drops it.
 #[test]
 pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
     runtime()?.block_on(async {
@@ -108,13 +111,14 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             .await
             .map_err(|e| eyre!("{e}"))?;
 
-        // Withhold the commit's durable write (it lands; the response parks).
-        fx.holds.write_resolved().arm(1);
+        // Withhold the response of the promote of the commit. The promote
+        // itself is written.
+        fx.holds.commit_provisional().arm(1);
         let commit_task = tokio::spawn({
             let handle = handle.clone();
             async move { handle.commit().await }
         });
-        timeout(HANG_GUARD, fx.holds.write_resolved().entered())
+        timeout(HANG_GUARD, fx.holds.commit_provisional().entered())
             .await
             .map_err(|_| eyre!("the commit never reached its hold"))?;
 
@@ -124,7 +128,7 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             async move { handle.set(&2, Value::from(20_i64)).await }
         });
         let_task_park().await;
-        fx.holds.write_resolved().release();
+        fx.holds.commit_provisional().release();
         timeout(HANG_GUARD, commit_task)
             .await
             .map_err(|_| eyre!("commit hung"))??
@@ -136,7 +140,7 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
 
         // Settle the event; BOTH cells must be durable — the parked set was
         // buffered after the drain, not swallowed by it.
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &fx.dedup,
             Uuid::from_u128(1),
@@ -158,6 +162,113 @@ pub(super) fn gate_serializes_set_against_commit_drain() -> Result<()> {
             Some(Value::from(20_i64)),
             "the racing set was never dropped by the drain"
         );
+        Ok(())
+    })
+}
+
+/// The scope of a dropped event terminates the session while a detached
+/// checkpoint stages. The checkpoint stops at its next await. It fails
+/// `Terminated` and writes nothing more to the store. So it cannot write over
+/// the next owner of the key.
+#[test]
+pub(super) fn checkpoint_after_scope_drop_writes_nothing() -> Result<()> {
+    runtime()?.block_on(async {
+        let fx = GateFixture::new("gate_checkpoint_scope_drop")?;
+        seed_committed_v(&fx, &Value::from("A")).await?;
+        let session = fx.session(1);
+        let handle = value_state::<JsonCodec>("v")
+            .bind(&session)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        handle
+            .set(Value::from("B"))
+            .await
+            .map_err(|e| eyre!("set: {e}"))?;
+
+        // Hold the stage at its read of the committed base.
+        let writes = fx.counting.durable_writes();
+        fx.holds.read().arm(1);
+        let commit_task = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.commit().await }
+        });
+        timeout(HANG_GUARD, fx.holds.read().entered())
+            .await
+            .map_err(|_| eyre!("the stage never reached its hold"))?;
+
+        drop(EventStateScope::new(session.clone()));
+        fx.holds.read().release();
+        let committed = timeout(HANG_GUARD, commit_task)
+            .await
+            .map_err(|_| eyre!("commit hung"))??;
+        ensure!(
+            committed.as_ref().is_err_and(is_terminated),
+            "the checkpoint gave {committed:?} after the scope drop"
+        );
+        let after = fx.counting.durable_writes();
+        ensure!(
+            after == writes,
+            "the checkpoint wrote {} times",
+            after - writes
+        );
+
+        let marker = fx.cells.marker_state(&fx.id("v")?).await;
+        ensure!(marker.committed.is_none(), "the checkpoint promoted");
+        let verify = fx.session(2);
+        let fresh = value_state::<JsonCodec>("v")
+            .bind(&verify)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        let value = fresh.get().await.map_err(|e| eyre!("get: {e}"))?;
+        ensure!(value == Some(Value::from("A")), "committed {value:?}");
+        Ok(())
+    })
+}
+
+/// A dropped checkpoint cancels only its wait: its steps run to their end.
+/// A second commit takes the gate only after them, and finds the buffer
+/// drained. The test fails if `run_to_end` awaits the steps in place instead of
+/// spawning them. The drop then stops the steps, and the second commit returns
+/// `Applied`.
+#[test]
+pub(super) fn dropped_checkpoint_runs_to_its_end() -> Result<()> {
+    runtime()?.block_on(async {
+        let fx = GateFixture::new("gate_dropped_checkpoint")?;
+        let session = fx.session(1);
+        let handle = value_state::<JsonCodec>("v")
+            .bind(&session)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        handle
+            .set(Value::from("B"))
+            .await
+            .map_err(|e| eyre!("set: {e}"))?;
+
+        // Poll the commit until its promote is held, then drop it.
+        fx.holds.commit_provisional().arm(1);
+        let parked = async {
+            let mut commit = pin!(handle.commit());
+            select! {
+                committed = &mut commit => bail!("the commit ended first: {committed:?}"),
+                () = fx.holds.commit_provisional().entered() => Ok(()),
+            }
+        };
+        timeout(HANG_GUARD, parked)
+            .await
+            .map_err(|_| eyre!("the commit never reached its hold"))??;
+        fx.holds.commit_provisional().release();
+
+        let second = timeout(HANG_GUARD, handle.commit())
+            .await
+            .map_err(|_| eyre!("the second commit hung"))?
+            .map_err(|e| eyre!("commit: {e}"))?;
+        ensure!(
+            second == StoreOutcome::NoOp,
+            "the second commit gave {second:?}"
+        );
+        let verify = fx.session(2);
+        let fresh = value_state::<JsonCodec>("v")
+            .bind(&verify)
+            .map_err(|e| eyre!("bind: {e}"))?;
+        let value = fresh.get().await.map_err(|e| eyre!("get: {e}"))?;
+        ensure!(value == Some(Value::from("B")), "committed {value:?}");
         Ok(())
     })
 }
@@ -248,9 +359,9 @@ pub(super) fn gate_serializes_set_against_clear() -> Result<()> {
         }
 
         // Settle, then probe the physical state: no live entry may survive with
-        // an absent keyset. With the gate the outcome is set-then-clear (empty);
-        // the injected race strands entry 1 with a cleared keyset.
-        finalize_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
+        // an absent keyset. With the gate the outcome is set-then-clear
+        // (empty); the injected race strands entry 1 with a cleared keyset.
+        stage_and_promote(&session, &fx.dedup, Uuid::from_u128(1), &fx.cells, &id).await?;
         let verify = fx.session(2);
         let fresh = map_state::<I64KeyCodec, JsonCodec>("m")
             .bind(&verify)

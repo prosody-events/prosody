@@ -58,15 +58,9 @@ pub mod tests;
 
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
-/// Unknown versions prevent acquisition. The V4 fence keeps one commit rule
-/// per partition.
-/// - V1: Legacy schema without `timer_type` field
-/// - V2: Schema with `timer_type` field; `state` MAP may be absent for
-///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
-/// - V3: Post-migration schema; `state` MAP is always populated, so NULL
-///   unambiguously means 0 timers
+/// Unknown versions prevent acquisition. A stored version never decreases.
 #[repr(i8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SegmentVersion {
     /// V1 schema without `timer_type` field.
     V1 = 1,
@@ -76,6 +70,10 @@ pub enum SegmentVersion {
     V3 = 3,
     /// Collection promotes commit events. No operation arms `StateRecovery`.
     V4 = 4,
+    /// A keyed-state Committed or Staged row may carry later ids. A release
+    /// that does not know V5 refuses the partition, so it never retires only
+    /// the first message of a committed run.
+    V5 = 5,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -93,6 +91,7 @@ impl TryFrom<i8> for SegmentVersion {
             2 => Ok(Self::V2),
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
+            5 => Ok(Self::V5),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -107,7 +106,7 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), or 4 (V4)",
+            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), 4 (V4), or 5 (V5)",
             self.0
         )
     }
@@ -117,8 +116,8 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // Invalid segment version value (not 1, 2, or 3). Indicates data corruption or
-        // incompatible schema version in database. Not recoverable by retry.
+        // A value outside 1 to 5 comes from corrupt data or from a newer
+        // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }
 }
@@ -334,6 +333,13 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// Persists this store's segment metadata.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Writes the version of this store's segment row. The segment row must
+    /// exist.
+    fn update_segment_version(
+        &self,
+        version: SegmentVersion,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     // ===================================================================
     // Slab Query Operations - Used by Loader
     // ===================================================================
@@ -430,8 +436,7 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Atomically clears existing timers for a key/type and schedules a new
-    /// one.
+    /// Clears existing timers for a key/type and schedules a new one.
     ///
     /// This is the core primitive for tombstone-free singleton timer
     /// overwrites. Reads existing trigger times from the key index, writes

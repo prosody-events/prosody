@@ -45,6 +45,20 @@ where
     T: ClientHandler,
     T::Payload: EventIdentity + Clone,
 {
+    test_client_with(group_id, source_system, ConsumerBuilders::new()?)
+}
+
+/// [`create_test_client`] with the builders of `builders` beside its
+/// consumer builder.
+fn test_client_with<T>(
+    group_id: &str,
+    source_system: Option<&str>,
+    builders: ConsumerBuilders,
+) -> Result<MemoryHighLevelClient<T>>
+where
+    T: ClientHandler,
+    T::Payload: EventIdentity + Clone,
+{
     let mut producer_builder = ProducerConfiguration::builder();
     producer_builder
         .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
@@ -62,7 +76,7 @@ where
 
     let consumer_builders = ConsumerBuilders {
         consumer: consumer_builder,
-        ..ConsumerBuilders::new()?
+        ..builders
     };
     Ok(TEST_RUNTIME.block_on(MemoryHighLevelClient::<T>::new(
         Mode::Pipeline,

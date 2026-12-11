@@ -1,4 +1,4 @@
-//! Parked writes check the attempt fence before staging.
+//! Parked writes check their scope before staging.
 
 use super::*;
 

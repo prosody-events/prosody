@@ -40,6 +40,14 @@ pub trait FallibleHandlerProvider: Send + Sync + 'static {
 /// A bare-chain construction with no anchor needs UFCS or a let-binding with
 /// an explicit type — usually a sign that you should terminate the chain with
 /// `.into_provider(handler)` instead.
+///
+/// # Keyed state
+///
+/// A state handle from a middleware's context works until Prosody closes the
+/// event's state. A successful handler call closes the state before it
+/// returns to the middleware. So write state before you call the inner
+/// handler. After the inner handler returns `Ok`, a write fails and a read
+/// still works.
 pub trait HandlerMiddleware<P: Send + Sync + 'static> {
     /// The provider type that wraps another fallible handler provider.
     ///

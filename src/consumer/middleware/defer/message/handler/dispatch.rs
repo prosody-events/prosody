@@ -4,13 +4,14 @@ use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
-use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::state::session::{MarkerAccessExt, MessageMarker};
 use crate::timers::{TimerType, Trigger};
@@ -201,10 +202,7 @@ where
                 topic: self.topic.as_ref(),
                 partition: self.partition,
             };
-            let dedup_id = match &message {
-                ConsumerRecord::Message(message) => dedup_uuid_for_message(identity, message),
-                ConsumerRecord::Excise(message) => dedup_uuid_for_message(identity, message),
-            };
+            let dedup_id = dedup_uuid_for_record(identity, &message);
             marker.set_reload_marker(MessageMarker::new(dedup_id));
         }
 
@@ -297,5 +295,37 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
+    }
+}
+
+/// A run of a deferred key splits, so each message queues behind the key's
+/// deferred messages alone.
+impl<T, M, L, D> RunHandler for MessageDeferHandler<T, M, L, D>
+where
+    T: RunHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: crate::EventIdentity,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        match self.store.is_deferred(run.key()).await {
+            Ok(None) => {
+                let ran = self.handler.on_run(context, run).await;
+                ran.map(MessageDeferOutput::Inner, DeferError::Handler)
+            }
+            _ => RunOutcome::split(SplitCause::Deferred, run),
+        }
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }

@@ -1,6 +1,7 @@
 //! Admission repairs residue before a dispatch.
 
 use super::*;
+use crate::consumer::partition::dispatch::Services;
 
 /// Admission repairs corrupt markers and dispatches the next event.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
@@ -39,21 +40,22 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     };
     let id = dedup_uuid_for_message(identity, &message);
     let message = message.into_uncommitted(tracker.take(0).await?);
-    let handler = ProbeHandler::ok(0);
+    let probe = ProbeHandler::ok(0);
+    let log = probe.log.clone();
+    let handler = LeafHandler::new(probe);
     Box::pin(process_event(
         UncommittedEvent::Message(message),
         &handler,
-        &shutdown.subscribe(),
-        &timers,
-        &manager,
+        Services {
+            shutdown_rx: &shutdown.subscribe(),
+            timer_manager: &timers,
+            state_manager: &manager,
+        },
         identity,
         SpanRelation::default(),
     ))
     .await;
-    ensure!(
-        handler.log.lock().len() == 2,
-        "admission blocked the next event"
-    );
+    ensure!(log.lock().len() == 2, "admission blocked the next event");
     ensure!(dedup.exists(id).await?);
     ensure!(checks.contains(&key).await?);
     ensure!(
@@ -69,7 +71,7 @@ fn prop_admit_dispatch_soundness() {
     use crate::test_util::GlobalMetrics;
     use std::sync::LazyLock;
     static METRICS: LazyLock<GlobalMetrics> = LazyLock::new(GlobalMetrics::install_global);
-    fn property(poisoned: bool) -> Result<bool> {
+    fn property(poisoned: bool) -> Result<()> {
         TEST_RUNTIME.block_on(async {
             let count = || -> Result<i64> {
                 Ok(METRICS
@@ -84,8 +86,8 @@ fn prop_admit_dispatch_soundness() {
                 count()? - before == i64::from(poisoned),
                 "corrupt marker repair did not increment its counter"
             );
-            Ok(true)
+            Ok(())
         })
     }
-    QuickCheck::new().quickcheck(property as fn(bool) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(bool) -> Result<()>);
 }

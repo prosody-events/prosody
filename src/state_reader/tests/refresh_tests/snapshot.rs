@@ -16,8 +16,8 @@ use crate::state_reader::tests::support::{
     CountingIdentityStore, ScriptedEnv, mock_clock_cache, topic,
 };
 use crate::subsystem::SubsystemName;
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::eyre::{Result, bail, eyre};
-use futures::executor::block_on;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::iter::{empty, once};
 use std::sync::Arc;
@@ -131,7 +131,7 @@ impl Arbitrary for RefreshScript {
 #[test]
 fn prop_snapshot_refresh() {
     fn property(script: RefreshScript) -> Result<bool> {
-        block_on(run_snapshot_refresh(script))
+        TEST_RUNTIME.block_on(run_snapshot_refresh(script))
     }
     QuickCheck::new().quickcheck(property as fn(RefreshScript) -> Result<bool>);
 }

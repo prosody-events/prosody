@@ -9,7 +9,8 @@
 //! Each case supplies local instruments to its response route.
 
 use super::super::metrics::{DropReason, Stage};
-use super::{Harness, PAYLOAD, attempts, deadline};
+use super::{CountingCodec, Harness, PAYLOAD, attempts, deadline};
+use crate::batch::{Answer, Unsent};
 use crate::codec::Codec;
 use crate::peer::response::sender::{deliver_response, stage};
 use crate::peer::router::loopback::{UNPUBLISHED_PEER, paused, peer};
@@ -18,6 +19,7 @@ use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use opentelemetry::Context;
 use std::convert::Infallible;
+use std::future::pending;
 use std::io::Error;
 use strum::VariantArray;
 
@@ -54,7 +56,14 @@ fn a_codec_failure_records_the_encode_drop() -> Result<()> {
             harness.header.clone(),
             Ok(&payload),
         );
-        deliver_response(&harness.router, prepared, Context::current(), deadline()).await;
+        deliver_response(
+            &harness.router,
+            prepared,
+            Context::current(),
+            deadline(),
+            pending(),
+        )
+        .await;
         Ok::<_, color_eyre::Report>(())
     })?;
     ensure!(
@@ -64,6 +73,41 @@ fn a_codec_failure_records_the_encode_drop() -> Result<()> {
     ensure!(
         metrics.points("prosody.response.stages")? == vec![(label("stage", "attempted"), 1)],
         "the response must stop before framing"
+    );
+    Ok(())
+}
+
+/// A held answer that drops before its delivery starts counts as `stopped`.
+/// A held answer whose delivery starts counts only by its outcome.
+#[test]
+fn an_unsent_held_answer_counts_as_stopped() -> Result<()> {
+    let metrics = GlobalMetrics::install();
+    paused()?.block_on(async {
+        let harness = Harness::with_metrics(metrics.metrics())?;
+        let payload = PAYLOAD.to_vec();
+        let answer = || Answer {
+            response: stage::<CountingCodec, Infallible, _>(
+                &harness.router,
+                harness.header.clone(),
+                Ok(&payload),
+            ),
+            trace: Context::current(),
+            deadline: deadline(),
+            unsent: Unsent::new(&metrics.metrics()),
+        };
+        drop(answer());
+        answer().deliver(&harness.router, pending()).await;
+        Ok::<_, color_eyre::Report>(())
+    })?;
+    let dropped = metrics.points("prosody.response.dropped")?;
+    ensure!(
+        dropped == vec![(label("reason", "stopped"), 1)],
+        "the drops were {dropped:?}"
+    );
+    let stages = metrics.points("prosody.response.stages")?;
+    ensure!(
+        stages.contains(&(label("stage", "delivered"), 1)),
+        "the stages were {stages:?}"
     );
     Ok(())
 }

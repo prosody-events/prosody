@@ -14,6 +14,9 @@ type Process = StateManagerProvider<
     (),
 >;
 
+/// The paused time after which the harness shuts an attempt stage down.
+const STOP_AFTER: Duration = Duration::from_secs(3);
+
 /// The state manager of one partition assignment.
 type Manager = <Process as PartitionStateProvider<()>>::Manager;
 
@@ -28,8 +31,7 @@ pub(super) struct Harness {
     pub(super) processes: Vec<Process>,
     /// The owner process and the state manager of each partition.
     pub(super) assignments: BTreeMap<Slot, (usize, Manager)>,
-    // The senders keep the termination receivers of each session open.
-    shutdown: watch::Sender<ShutdownPhase>,
+    // The sender keeps the cancel receiver of each session open.
     cancel: watch::Sender<bool>,
 }
 
@@ -74,7 +76,6 @@ impl Harness {
             }
         }
 
-        let (shutdown, _) = watch::channel(ShutdownPhase::default());
         let (cancel, _) = watch::channel(false);
         let mut harness = Self {
             publications,
@@ -85,7 +86,6 @@ impl Harness {
             group: Arc::from(GROUP),
             processes: Vec::with_capacity(PROCESSES),
             assignments: BTreeMap::new(),
-            shutdown,
             cancel,
         };
         for _ in 0..PROCESSES {
@@ -165,13 +165,16 @@ impl Harness {
     }
 
     /// Runs write number `n` through a new session of its assignment. Returns
-    /// whether the commit applied or the finalize staged, and whether a cell is
-    /// durable afterwards.
+    /// whether the commit applied or the attempt stage staged, and whether a cell is
+    /// durable afterwards. A failure returns its error category. The attempt stage
+    /// and the commit repeat a failure until shutdown, so the harness shuts
+    /// its session down after [`STOP_AFTER`] of paused time. A stopped attempt stage
+    /// fails `Terminal`, and a stopped commit fails `Transient`.
     pub(super) async fn write(
         &self,
         write: Write,
         n: u128,
-    ) -> Result<(Result<bool, StateAccessError>, bool)> {
+    ) -> Result<(Result<bool, ErrorCategory>, bool)> {
         let (topic, partition) = write.slot;
         let topic = Topic::from(TOPICS[topic].0);
         let name = StateName::try_new(COLLECTIONS[write.collection].0)?;
@@ -180,7 +183,8 @@ impl Harness {
             .assignments
             .get(&write.slot)
             .ok_or_else(|| eyre!("write {n} has no assignment"))?;
-        let termination = TerminationWatch::new(self.shutdown.subscribe(), self.cancel.subscribe());
+        let (stop, stopped) = watch::channel(ShutdownPhase::default());
+        let termination = TerminationWatch::new(stopped, self.cancel.subscribe());
         let scope = manager.session(key.clone(), probe(n), termination);
         let session = scope.handle();
         if write.seeded {
@@ -189,24 +193,29 @@ impl Harness {
                 .await;
         }
 
+        let stop_later = async {
+            sleep(STOP_AFTER).await;
+            stop.send_replace(ShutdownPhase::Cancelling);
+        };
         let result = if write.commit {
-            let permit = session.permit().await;
-            session
-                .commit(&permit, StateType::Application, &name)
-                .await
+            let (committed, ()) = join!(session.commit(StateType::Application, &name), stop_later);
+            committed
                 .map(|outcome| matches!(outcome, StoreOutcome::Applied))
+                .map_err(|error| error.classify_error())
         } else {
-            match session.finalize().await {
-                Ok(Finalized::Clean) => Ok(false),
-                Ok(Finalized::Staged(staged)) => {
-                    let promoted = staged.promote(&RetryAlert::default(), || false).await;
-                    ensure!(
-                        matches!(promoted, Promoted::Complete),
-                        "the promote of write {n} did not complete"
-                    );
+            let _ = join!(session.stage_attempt(LaterIds::default()), stop_later);
+            let stage = {
+                let permit = session.close_state().await;
+                session.take_stage(&permit)
+            };
+            match stage {
+                Some(StageResult::Clean(_)) => Ok(false),
+                Some(StageResult::Staged(staged)) => {
+                    promote_fully(staged).await?;
                     Ok(true)
                 }
-                Err(error) => Err(error),
+                Some(StageResult::Abandoned) => Err(ErrorCategory::Terminal),
+                Some(StageResult::Rejected(_)) | None => bail!("write {n} has no expected stage"),
             }
         };
 

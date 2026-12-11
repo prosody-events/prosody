@@ -1,0 +1,395 @@
+//! Tests of mergers: group flushes across the attempts of several keys.
+//!
+//! The property runs keys over partitions on a paused clock. Each key runs
+//! its attempts one after another, and the attempts of different keys share
+//! the mergers of two `Merge` definitions. An attempt is one handler call, or
+//! the calls of a run. The oracles compare each attempt with a run of its key
+//! alone, and check the log of every object.
+
+mod committed;
+mod erased;
+mod examples;
+mod mock;
+mod oracle;
+mod script;
+mod size;
+mod subject;
+mod time;
+
+use super::super::{
+    AttemptError, BatchConfigurationError, BatchSettings, Flushed, HoldingContext, RunView, Tables,
+    abort_run, attempt, clear_run, end_run, may_join, run_call, with_run_view,
+};
+use super::probe::{Fault, HANDLER, Log, ProbeError};
+use super::{no_failed_end, paused};
+use crate::batch::attempt as batch_attempt;
+use crate::consumer::middleware::next_call;
+use crate::consumer::middleware::run::RunIds;
+use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::consumer::middleware::timeout::run_with_timeout;
+use crate::consumer::startup::FlushBudget;
+use crate::error::ErrorCategory;
+use crate::state::marker::LaterIds;
+use crate::state::tests::support::UnavailableState;
+use crate::test_util::capture_events;
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use futures::future::{join, join_all};
+use quickcheck::{QuickCheck, TestResult};
+use script::{Attempt, Case, Key, PARTITIONS};
+use serde_json::Value;
+use std::time::Duration;
+use subject::{Subject, Typed};
+use tokio::select;
+use tokio::time::{Instant, sleep, timeout};
+use tracing::Level;
+
+/// The handler timeout.
+const TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The stall threshold.
+const STALL: Duration = Duration::from_secs(10);
+
+/// The time that an attempt may take beyond its bound.
+const SLACK: Duration = Duration::from_millis(10);
+
+/// The hang guard of one case. Only the bound check can fail a case.
+const GUARD: Duration = Duration::from_secs(120);
+
+/// The `max_wait` of each definition of an example.
+const MAX_WAIT: Duration = Duration::from_millis(100);
+
+/// The member capacity of a subscription whose mergers have room for every
+/// member.
+const GROUP_CAPACITY: usize = 128;
+
+/// The failure of a merger test step.
+const FAILED: ProbeError = ProbeError(ErrorCategory::Transient);
+
+/// The warning of the handler timeout when it stops a handler call.
+const TIMED_OUT: &str = "The handler ran longer than PROSODY_TIMEOUT";
+
+/// The error of a merge task that stopped before its subscription closed it.
+/// Its members then flush alone, so no other oracle sees the stop.
+const STOPPED: &str = "stopped before its subscription closed it";
+
+/// A context of one attempt.
+type Context = MockEventContext<Value, UnavailableState<Value>>;
+
+/// The result of one attempt over tables `T`.
+type Outcome<T> =
+    Result<Flushed<(), <T as Tables>::Objects>, AttemptError<ProbeError, (), <T as Tables>::Error>>;
+
+/// What one attempt did.
+struct Ended {
+    attempt: Attempt,
+    partition: usize,
+    /// `None` when the attempt's future dropped.
+    ok: Option<bool>,
+    took: Duration,
+    /// When the attempt ended or its future dropped.
+    at: Instant,
+}
+
+/// The parts of one case that each attempt borrows.
+struct Harness<'a, S: Subject> {
+    tables: &'a S::Tables,
+    handles: &'a S::Handles,
+    settings: BatchSettings,
+    log: &'a Log,
+}
+
+/// The attempts of different keys share flushes, and no key sees another.
+///
+/// The outcome rules:
+/// - Each attempt has the outcome of its key alone.
+/// - The handler timeout never stops a handler call.
+/// - Each record of a successful attempt is in exactly one successful flush.
+///
+/// The object rules:
+/// - A pre-flushed object flushes only after the stage of each attempt whose
+///   work it holds returned `Ready`.
+/// - Each object ends once.
+/// - Each object of a finished attempt that no successful flush covered ends by
+///   `abort`.
+/// - A group object whose step failed ends by `abort`.
+/// - No `abort` or `post_flush` fails, and a group object gets no `post_flush`.
+///
+/// The group rules:
+/// - A merger with one member never makes a group object. A group of one member
+///   never runs.
+/// - No group passes its limit, and no member at its limit joins one.
+/// - An attempt that may not join a merger never reaches a group.
+/// - A member that leaves a group without a pre-flush before its flush ends the
+///   group.
+/// - A clean run flushes at least one group.
+///
+/// The time and close rules:
+/// - No attempt passes the timeout plus three flush budgets.
+/// - After the mergers close, every member place is free.
+/// - No merge task stops before its close.
+///
+/// The configuration rules:
+/// - A subscription with fewer than two member capacity refuses each definition
+///   with a `max_wait`.
+/// - A run joins as one member, and an object without its own size counts the
+///   calls of the run.
+#[test]
+fn prop_merger_isolation() {
+    QuickCheck::new().quickcheck(isolation::<Typed> as fn(Case) -> TestResult);
+}
+
+/// [`prop_merger_isolation`] through the batch of a language client. Each
+/// object that no successful flush covers aborts once, including when the
+/// future of its attempt drops.
+#[test]
+fn prop_erased_merger_isolation() {
+    QuickCheck::new().quickcheck(isolation::<erased::Erased> as fn(Case) -> TestResult);
+}
+
+/// The isolation of one case of subject `S`.
+fn isolation<S: Subject>(case: Case) -> TestResult {
+    let (events, _captured) = capture_events(Level::WARN);
+    paused(async move {
+        let log = Log::default();
+        // A broken rule can stop the merge task from ever ending a group, so
+        // a probe's report ends the case immediately.
+        let checked = select! {
+            checked = timeout(GUARD, run_case::<S>(&case, &log)) => {
+                checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
+            }
+            () = log.violated() => Err(eyre!("{:?}", log.violations())),
+        };
+        checked
+            .and_then(|()| no_failed_end(&events))
+            .and_then(|()| {
+                let count = events.count(TIMED_OUT);
+                ensure!(count == 0, "the handler timeout cut {count} handler calls");
+                let stopped = events.count(STOPPED);
+                ensure!(
+                    stopped == 0,
+                    "{stopped} merger tasks stopped before their close"
+                );
+                Ok(())
+            })
+            .wrap_err_with(|| format!("{:#?}", log.entries()))
+    })
+}
+
+/// Runs every key of `case`, closes the mergers, and checks every oracle.
+async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
+    let settings = BatchSettings {
+        rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
+        flush_budget: FlushBudget::of(TIMEOUT, STALL)?,
+        capacity: case.capacity,
+        mock: false,
+    };
+    let registered = S::register(case, log, settings);
+    if case.capacity < 2 {
+        let capacity = case.capacity;
+        let refused = Err(BatchConfigurationError::GroupCapacityTooSmall { capacity });
+        ensure!(
+            registered.map(drop) == refused,
+            "a max_wait with {capacity} member capacity registered"
+        );
+        return Ok(());
+    }
+    let (handles, tables, mergers) = registered?;
+    let harness = Harness::<S> {
+        tables: &tables,
+        handles: &handles,
+        settings,
+        log,
+    };
+    let partitions: Vec<Context> = (0..PARTITIONS).map(|_| MockEventContext::new()).collect();
+
+    let mut first = 0;
+    let keys = case.keys.iter().map(|key| {
+        let start = first;
+        first += key.attempts.len();
+        harness.run_key(key, start, &partitions[key.partition])
+    });
+    let keys = join(join_all(keys), async {
+        if let Some((partition, at)) = case.revoke {
+            sleep(at).await;
+            partitions[partition].request_shutdown();
+        }
+    });
+    let ended: Vec<Ended> = if let Some(at) = case.close {
+        let closing = async {
+            sleep(at).await;
+            mergers.close().await;
+        };
+        join(keys, closing)
+            .await
+            .0
+            .0
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        let ended = keys.await.0.into_iter().flatten().collect();
+        mergers.close().await;
+        ended
+    };
+    // Let each detached abort run.
+    sleep(GUARD / 4).await;
+
+    oracle::check_attempts(case, &ended, settings)?;
+    oracle::check_objects::<S>(case, &ended, log)?;
+    let violations = log.violations();
+    ensure!(violations.is_empty(), "{violations:?}");
+    let subscription = Tables::subscription(&tables);
+    ensure!(
+        subscription.is_some_and(|subscription| subscription.unused() == subscription.capacity()),
+        "a member place stayed taken after the mergers closed"
+    );
+    Ok(())
+}
+
+impl<S: Subject> Harness<'_, S> {
+    /// Runs the attempts of one key in order. `first` is the id of its first
+    /// attempt.
+    async fn run_key(&self, key: &Key, first: usize, partition: &Context) -> Vec<Ended> {
+        let mut ended = Vec::with_capacity(key.attempts.len());
+        for (offset, attempt) in key.attempts.iter().enumerate() {
+            let id = first + offset;
+            let session = UnavailableState::new()
+                .with_status(attempt.status)
+                .with_stage(attempt.stage);
+            self.log.stage(id, session.clone(), attempt.status);
+            let context = partition.sibling().with_session(session);
+            let begun = Instant::now();
+            let ok = self.run_attempt(id, attempt, &context).await;
+            ended.push(Ended {
+                attempt: *attempt,
+                partition: key.partition,
+                ok,
+                took: begun.elapsed(),
+                at: Instant::now(),
+            });
+        }
+        ended
+    }
+
+    /// Runs one attempt under the handler timeout of the timeout layer.
+    /// Returns whether it succeeded, and `None` when its future dropped. A
+    /// dropped run is cleared in the same way as the guard of the dedup
+    /// middleware clears it.
+    async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
+        let objects = self.handles;
+        let join = may_join(attempt.demand());
+        let handler = |index: usize| {
+            move |holding: HoldingContext<Context, ()>| {
+                HANDLER.scope((), async move {
+                    sleep(attempt.work).await;
+                    for def in (0..2).filter(|&def| attempt.uses[def]) {
+                        S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
+                    }
+                    let failed = attempt.fails && index + 1 == attempt.calls;
+                    if failed { Err(FAILED) } else { Ok(()) }
+                })
+            }
+        };
+        let timed = async {
+            let floor = self.settings.flush_budget.get();
+            let ended = if attempt.calls == 1 {
+                let work =
+                    batch_attempt(self.tables, &(), floor, join, context.clone(), handler(0));
+                run_with_timeout(TIMEOUT, context.clone(), work, "message").await
+            } else {
+                self.run_calls(attempt.calls, context.clone(), handler, join)
+                    .await
+            };
+            match ended {
+                Ok(flushed) => {
+                    self.tables.post_flush(flushed.into_parts().1).await;
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        match attempt.drop {
+            Some(after) => select! {
+                ok = timed => Some(ok),
+                () = sleep(after) => {
+                    if attempt.calls > 1 {
+                        clear_run(self.tables, context);
+                    }
+                    None
+                }
+            },
+            None => Some(timed.await),
+        }
+    }
+
+    /// Runs `calls` calls of a run, then its end, as the dedup middleware
+    /// does, with the run timeout of the timeout layer. A failed call aborts
+    /// the run. The test has no handler stack, so it repeats how the timeout
+    /// layer times a run. `run_end_gets_the_rest_of_the_timeout` tests that
+    /// layer.
+    async fn run_calls<F, K>(
+        &self,
+        calls: usize,
+        context: Context,
+        handler: impl Fn(usize) -> K,
+        join: bool,
+    ) -> Outcome<S::Tables>
+    where
+        F: Future<Output = Result<(), ProbeError>>,
+        K: FnOnce(HoldingContext<Context, ()>) -> F,
+    {
+        with_run_view(&context, |gate: RunView<'_>| {
+            gate.open_run(&RunIds::for_test());
+        });
+        for index in 0..calls {
+            if index > 0 {
+                next_call(&context).await;
+            }
+            let limit = with_run_view(&context, |gate| gate.call_allowance(TIMEOUT));
+            let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
+            let called = run_call(self.tables, &(), context.clone(), handler(index));
+            let called = run_with_timeout(limit, context.clone(), called, "message").await;
+            with_run_view(&context, |gate| gate.record_call(start.elapsed()));
+            if let Err(error) = called {
+                abort_run(self.tables, &context).await;
+                return Err(error);
+            }
+        }
+        let limit = with_run_view(&context, |gate| gate.end_allowance(TIMEOUT));
+        let (floor, list) = (self.settings.flush_budget.get(), LaterIds::default());
+        let work = end_run(self.tables, &(), floor, join, context.clone(), list, ());
+        run_with_timeout(limit.unwrap_or(TIMEOUT), context, work, "run").await
+    }
+}
+
+/// Runs one attempt that may join a merger, on a fresh context.
+async fn joined<T, Out, E, F, K>(
+    tables: &T,
+    call: K,
+) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
+where
+    T: Tables,
+    F: Future<Output = Result<Out, E>>,
+    K: FnOnce(HoldingContext<Context, ()>) -> F,
+{
+    attempt(tables, &(), Duration::ZERO, true, Context::new(), call).await
+}
+
+/// Batch settings of `rows` rows whose mergers have room for every member.
+fn in_groups(rows: usize) -> BatchSettings {
+    BatchSettings {
+        capacity: GROUP_CAPACITY,
+        ..BatchSettings::without_groups(rows)
+    }
+}
+
+/// The fault of a record that is poisoned or not. A poisoned record fails
+/// each step of each object that holds it.
+fn fault(poison: bool) -> Fault {
+    let failure = poison.then_some(ErrorCategory::Transient);
+    Fault {
+        pre_flush: failure,
+        flush: failure,
+        late: false,
+    }
+}

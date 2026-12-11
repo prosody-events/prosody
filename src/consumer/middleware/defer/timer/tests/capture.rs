@@ -9,7 +9,7 @@ use super::*;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::StateAccessError;
 use crate::consumer::event_context::TerminationSignals;
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::tests::test_support::faults::{
     FaultSlot, Phase, TimerError, TimerOp,
 };
@@ -137,6 +137,7 @@ impl TerminationSignals for KeyedMockContext {
 impl EventContext for KeyedMockContext {
     type Error = TimerError;
     type Payload = serde_json::Value;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(
@@ -149,7 +150,7 @@ impl EventContext for KeyedMockContext {
         registered.descriptor().bind(&UnavailableState::new())
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
+    fn redispatch(&self, proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.redispatch(proof),
             next_fault: self.next_fault.clone(),

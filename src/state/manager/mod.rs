@@ -39,8 +39,10 @@ use crate::timers::TimerManager;
 use crate::timers::duration::CompactDuration;
 use crate::timers::store::TriggerStore;
 use crate::{Key, Partition, SegmentId, Topic};
+use futures::FutureExt;
 use std::error::Error;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -49,46 +51,26 @@ type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>
 
 /// The owned, per-event lifetime of a keyed-state session.
 ///
-/// `PartitionStateManager::session` mints exactly one of these per event. It
+/// `PartitionStateManager::session` creates exactly one of these per event. It
 /// is the single owner of the event's state lifetime: non-`Clone` and
-/// `#[must_use]`, so a mint site cannot drop it on the floor, and its `Drop`
-/// runs on **every** exit path — success, error, abandon, task cancellation,
-/// or panic unwind — where it both flips the session terminated (the sealed
-/// lifecycle's `terminate`) and clears the event's buffered dirty cells (its
-/// `discard_dirty`). That makes "the session
-/// outlives its event" unrepresentable: a handle leaked into a task that
-/// outlives this scope finds `is_terminated() == true` and its ops error, and
-/// "clear the buffer when the event ends" is structural rather than a
-/// scattered manual call a new code path could forget. On the success path
-/// `finalize` has already drained the buffer (the sealed lifecycle's
-/// `discard_dirty` doc owns that invariant), so the Drop clear is a no-op
-/// there: the scope is the failure-path backstop.
+/// `#[must_use]`, so a caller cannot drop it without using it. Only `run`
+/// gives the session to a dispatch. It ends the event on a return or an
+/// unwind. It discards the event's buffered dirty cells and terminates the
+/// session.
 ///
-/// The session itself stays a freely-cloned `Arc`-backed handle
-/// ([`EventSession`]): the
-/// [`EventContext`](crate::consumer::event_context::EventContext),
-/// the descriptor handles held across `.await`, and the `'static` FFI erasure
-/// all require `Clone + 'static`. So this scope owns one
-/// [`handle`](Self::handle) the rest of the framework shares; the runtime
-/// `invalidate` / per-op termination guards on that handle remain the
-/// stand-in for the compile-time "no write after the event ends" guarantee a
-/// full borrowed-handle refactor would give — they are load-bearing for the
-/// `Clone + 'static` surface and stay.
+/// The `Drop` terminates on every exit, also a dropped dispatch. So a handle
+/// that a task keeps after this scope ends finds `is_terminated() == true`,
+/// and its ops fail.
 ///
-/// # Residual (honest boundary)
+/// The session stays a cloned `Arc` handle ([`EventSession`]), because the
+/// [`EventContext`](crate::consumer::event_context::EventContext), the
+/// descriptor handles, and the FFI layer need `Clone + 'static`. The per-op
+/// termination checks on that handle stop writes after the event ends.
 ///
-/// Because `Drop` is sync it is **ungated**, so on the dropped-future path
-/// (task cancellation, where no panic-unwind catch runs) it cannot revoke an
-/// *already-admitted but parked* mutator: a detached `set` that acquired the
-/// gate and parked before writing, when the dispatch future is dropped, lands
-/// its write after this ungated `discard_dirty` — a one-event forward-leak of
-/// buffered cells (not corruption). It is benign because future-drop is
-/// partition teardown/rebalance: the shared dirty workspace dies with the
-/// partition and no next same-key event reads it. The panic path takes the
-/// gate-held catch in `partition::process_event`, which serializes after any
-/// admitted permit and so *does* give the admitted-mutator no-residue
-/// guarantee. The `terminate` flip still fences the detached task's
-/// *subsequent* ops on both paths.
+/// # Dropped dispatch
+///
+/// A dropped dispatch runs only the `Drop`, which terminates the session.
+/// The partition then ends, and its dirty store ends with it.
 #[must_use]
 pub struct EventStateScope<S>(S)
 where
@@ -103,10 +85,39 @@ where
         Self(session)
     }
 
-    /// A cheap (`Arc`) clone of the session handle for the context and handlers
-    /// to share. The scope keeps owning the lifetime; this hands out a view.
-    pub fn handle(&self) -> S {
+    /// A cheap (`Arc`) clone of the session handle, for tests that drive a
+    /// session with no dispatch.
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> S {
         self.0.clone()
+    }
+
+    /// Runs the dispatch of one event on the session, and then ends the
+    /// event. It is the one catch site above every
+    /// [`EventHandler`](crate::consumer::EventHandler) impl, retry included.
+    ///
+    /// On a return or an unwind, it ends the scope, per [`Self::end`]. On an
+    /// unwind it then resumes, so a panic still stops the partition task.
+    pub(crate) async fn run<F, Fut>(self, dispatch: F) -> Fut::Output
+    where
+        F: FnOnce(S) -> Fut,
+        Fut: Future,
+    {
+        let output = AssertUnwindSafe(dispatch(self.0.clone()))
+            .catch_unwind()
+            .await;
+        self.end().await;
+        output.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Ends the event. Under the session-gate permit of the close, it
+    /// discards the dirty cells of the event and terminates the session. The
+    /// session gate waits for each admitted operation, so a detached operation
+    /// ends before the discard.
+    pub(crate) async fn end(&self) {
+        let permit = self.0.close_state().await;
+        self.0.discard_dirty(&permit);
+        self.0.terminate();
     }
 }
 
@@ -115,14 +126,7 @@ where
     S: EventSession,
 {
     fn drop(&mut self) {
-        // Flip termination first, then discard: a dispatch future dropped
-        // mid-flight (task cancellation) runs no other teardown, so this sync
-        // Drop is the sole fence for a handle the dropped future leaked into a
-        // detached task — its subsequent ops then error `Terminated`. The
-        // ungated-vs-panic-path residue boundary is documented once on the
-        // type (`# Residual`).
         self.0.terminate();
-        self.0.discard_dirty();
     }
 }
 
@@ -136,16 +140,14 @@ where
 /// Its associated `Session` lets callers name the manager without its backend
 /// and loader, even with one production implementation, [`StateManager`].
 pub trait PartitionStateManager: Clone + Send + Sync + 'static {
-    /// Session type minted per event.
+    /// Session type created for each event.
     type Session: EventSession;
 
-    /// Mints the per-event session scope for `event` on `key`.
+    /// Creates the per-event session scope for `event` on `key`.
     ///
     /// Returns an [`EventStateScope`]: the single owned, non-`Clone` value
-    /// whose lifetime models the event's. Build the context from its
-    /// [`handle`](EventStateScope::handle) and keep the scope on the stack
-    /// through dispatch; its `Drop` clears the event's dirty buffer on every
-    /// exit path.
+    /// whose lifetime models the event's. Run the dispatch through its
+    /// `run`, which gives the session to the dispatch and ends the event.
     fn session(
         &self,
         key: Key,
@@ -155,11 +157,12 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 
     /// Repairs the key's durable state before its first dispatch.
     ///
-    /// An interrupted settle leaves a Staged row and provisional cells in each
-    /// collection it touched. Admission reads the marker rows of every
-    /// discovered collection and decides each Staged row. A Committed row with
-    /// the same stage id certifies a version 2 row. The old commit point
-    /// certifies a version 1 row.
+    /// An interrupted event can leave a Staged row and provisional cells in a
+    /// collection. This happens when a stage of the event touched the
+    /// collection and no promote or restore resolved it. Admission reads the
+    /// marker rows of every discovered collection and decides each Staged row. A Committed
+    /// row with the same stage id certifies a version 2 row. The old commit
+    /// point certifies a version 1 row.
     ///
     /// - A certified row promotes, registered or not.
     /// - An uncertified row in a registered collection aborts with the registry

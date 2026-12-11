@@ -1,154 +1,171 @@
-//! Delivering a handler result that a Kafka record requested.
+//! Answering a handler result that a Kafka record requested.
 //!
 //! A Kafka record can name a request, a peer and the subsystems it awaits. When
 //! this consumer answers for one of them, the parsed request rides the message.
-//! This layer reads that request and the record's own trace into an
-//! [`ResultDelivery`], carries it on both result arms, and — from
-//! [`after_commit`](FallibleHandler::after_commit) and nowhere else — moves
-//! the typed result to the response route.
+//! This layer wraps the user's handler inside the leaf. When a call returns
+//! `Ok` for a requesting message, the layer frames the answer. It holds the
+//! answer beside the sends and timer calls of the call.
 //!
-//! **A dispatch that never reaches the final apply hook is never answered.**
-//! The layer never reads an error category to make that decision, so a
-//! transient failure that exhausts its retries answers its requester while the
-//! attempts before it stay silent. A failed result carries its category and
-//! display text in Prosody's protocol.
+//! The flush that applies the work of the call delivers the answer. That flush
+//! is a `commit()` after the call returns, or phase 1 at the end of the
+//! attempt. The answers of one flush go out concurrently. They have no order
+//! among them, and no order relative to the save of the keyed state.
 //!
-//! Two live paths commit a requesting record and answer nothing. Dedup fires no
-//! inner hook for a duplicate, so its requester waits out its deadline. A crash
-//! between the durable commit and this hook loses the answer. The marker
-//! suppresses redelivery. A requester therefore always needs a deadline.
+//! Prosody sends each requested answer at least once. A retry, a split replay,
+//! or a failed save after a flush can send a second answer. The requester
+//! keeps the first.
 //!
-//! One live path answers a record whose keyed-state writes did not last. A
-//! permanently rejected stage still commits and still fires this hook, so the
-//! answer carries the handler's own result. It never reports the durability of
-//! the writes behind it.
+//! A failed call holds no answer. A final failure answers from
+//! [`after_commit`](FallibleHandler::after_commit) with its category and
+//! display text in Prosody's protocol. The layer never reads an error category
+//! to make that decision. So a transient failure that exhausts its retries
+//! answers, and the attempts before it stay silent. A phase failure after an
+//! `Ok` answer sends no failure answer. When a commit of an `Ok` call fails,
+//! the attempt still delivers the held answer before it aborts.
+//!
+//! An answer reports the result of the handler, never the durability of the
+//! work behind it. Two live paths answer nothing. Dedup fires no inner call
+//! for a duplicate, so its requester waits out its deadline. A delivery can
+//! also drop. A requester therefore always needs a deadline. A split run drops
+//! the held answers of its calls, and its replay answers them.
+use super::FallibleHandler;
 use super::handler::{HandlerMethod, OnExcise, OnMessage};
-use super::{FallibleHandler, Settlement, SettlementHandler};
+use super::providers::LeafHandler;
+use crate::Topic;
+use crate::batch::{
+    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, Unsent, hold_answer,
+};
 use crate::codec::Codec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::peer::response::headers::ResultRequest;
-use crate::peer::response::sender::{PeerMetricSource, ResponseRoute, deliver_response, stage};
+use crate::peer::response::sender::{DropReason, PeerMetricSource, ResponseRoute, stage};
 use crate::subsystem::SubsystemName;
 use crate::timers::Trigger;
+use educe::Educe;
 use opentelemetry::Context;
+use std::convert::Infallible;
+use std::fmt::Display;
+use std::future::pending;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
+use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 #[cfg(test)]
 mod tests;
 
-/// Sends one typed response for a subsystem.
+/// The request of one requesting message, and the trace of its answer.
 ///
-/// Construction takes a route from the process router. The route always tries
-/// local delivery before network delivery.
+/// The message supplies the request and trace. A deferred reload therefore
+/// answers the request in its record's trace.
 ///
-/// `subsystem` is the name this consumer answers requests for. The decode
-/// path and this responder use the same subsystem value.
-pub(crate) struct Responder<C: Codec, R: ResponseRoute> {
+/// The capture happens while the message's processing state is live, so
+/// `message.span()` is never `Span::none()` and the response leg can never
+/// open as a root of its own trace.
+#[derive(Debug)]
+struct Requested {
+    request: ResultRequest,
+    trace: Context,
+}
+
+/// A failed result and its [`Requested`] carrier. The carrier rides to
+/// [`after_commit`](FallibleHandler::after_commit), which answers a final
+/// failure. Its error implementation keeps the display text and source.
+#[derive(Debug, Error)]
+#[error("{inner}")]
+pub(crate) struct Failed<T> {
+    #[source]
+    inner: T,
+    meta: Option<Requested>,
+}
+
+/// Wraps the user's handler inside the leaf. It holds the answer of each call
+/// that returns `Ok`, and answers a final failure from its commit hook.
+///
+/// The route comes from the process router, and it always tries local
+/// delivery before network delivery. `subsystem` is the name this consumer
+/// answers requests for. The decode path and this layer use the same value.
+#[derive(Educe)]
+#[educe(Clone(bound(H: Clone, R: Clone)))]
+pub(crate) struct RespondHandler<H, C, R> {
+    handler: H,
     route: R,
     subsystem: SubsystemName,
     codec: PhantomData<fn() -> C>,
 }
 
-/// The metadata needed to deliver one requested handler result.
-///
-/// The message supplies the request and trace. A deferred reload therefore
-/// answers the request in its record's trace. A [`Context`] preserves this
-/// trace until the final apply hook.
-///
-/// The capture happens while the message's processing state is live, so
-/// `message.span()` is never `Span::none()` and the response leg can never
-/// open as a root of its own trace.
-///
-/// [`after_commit`](FallibleHandler::after_commit) moves the metadata into the
-/// responder. [`after_abort`](FallibleHandler::after_abort) drops it.
-#[derive(Debug)]
-struct ResultDelivery {
-    request: ResultRequest,
-    trace: Context,
+/// The outbox of a responding leaf: the leaf's own outbox for sends, and the
+/// route that delivers the held answers. The leaf clones its outbox for each
+/// call, so the route stays behind one `Arc`.
+pub(crate) struct Answering<O, R> {
+    outbox: O,
+    route: Arc<R>,
 }
 
-/// One result arm and its [`ResultDelivery`] carrier.
-///
-/// The enclosing [`Result`] distinguishes success from failure. This carrier
-/// keeps the same metadata shape on both arms. Its error implementation keeps
-/// a failed arm's display text and source.
-#[derive(Debug, Error)]
-#[error("{inner}")]
-pub(crate) struct Responded<T> {
-    #[source]
-    inner: T,
-    meta: Option<ResultDelivery>,
-}
-
-/// Wraps one handler and moves its final message result to a responder.
-///
-/// Response encoding borrows the final result before the apply hook consumes
-/// it.
-pub(crate) struct RespondHandler<H, C: Codec, R: ResponseRoute> {
-    handler: H,
-    responder: Arc<Responder<C, R>>,
-}
-
-impl<C: Codec, R: ResponseRoute> Responder<C, R> {
-    /// Builds a responder from one statically composed response route.
-    pub(crate) fn new(route: R, subsystem: SubsystemName) -> Self {
-        Self {
-            route,
-            subsystem,
-            codec: PhantomData,
-        }
-    }
-}
-
-impl<H, C: Codec, R: ResponseRoute> Clone for RespondHandler<H, C, R>
+impl<H, C, R> RespondHandler<H, C, R>
 where
-    H: Clone,
+    H: FallibleHandler,
+    C: Codec<Payload = H::Output>,
+    R: ResponseRoute + PeerMetricSource,
 {
-    fn clone(&self) -> Self {
-        Self {
-            handler: self.handler.clone(),
-            responder: Arc::clone(&self.responder),
+    /// Frames the answer to `requested` from `result`.
+    fn frame<E>(&self, requested: Requested, result: Result<&C::Payload, &E>) -> Answer
+    where
+        E: ClassifyError + Display,
+    {
+        let Requested { request, trace } = requested;
+        let header = request.delivery_header(self.subsystem.clone());
+        Answer {
+            response: stage::<C, _, _>(&self.route, header, result),
+            trace,
+            deadline: request.deadline(),
+            unsent: Unsent::new(self.route.peer_metrics()),
         }
     }
-}
 
-impl<H, C: Codec, R: ResponseRoute> RespondHandler<H, C, R> {
-    pub(crate) fn new(handler: H, responder: Arc<Responder<C, R>>) -> Self {
-        Self { handler, responder }
-    }
-
+    /// Calls the handler. An `Ok` result of a requesting message holds its
+    /// answer in the attempt of the call. A call that ended before the hold
+    /// drops the answer as `stopped`.
     async fn handle<M, C2>(
         &self,
         context: C2,
         message: ConsumerMessage<M::MessagePayload>,
         demand_type: DemandType,
-    ) -> Result<Responded<H::Output>, Responded<H::Error>>
+    ) -> Result<H::Output, Failed<H::Error>>
     where
-        H: FallibleHandler,
         M: HandlerMethod<H>,
         C2: EventContext<Payload = H::Payload>,
     {
         // Use the message's own span. An ambient middleware span must not
         // become the response's parent.
-        let meta = message.request().map(|request| ResultDelivery {
-            request,
-            trace: message.span().context(),
+        let meta = message.request().map(|request| {
+            let trace = message.span().context();
+            (Requested { request, trace }, context.clone())
         });
-        // Match the result because `map` and `map_err` would move the carrier twice.
-        match M::call(&self.handler, context, message, demand_type).await {
-            Ok(inner) => Ok(Responded { inner, meta }),
-            Err(inner) => Err(Responded { inner, meta }),
+        let result = M::call(&self.handler, context, message, demand_type).await;
+        match (result, meta) {
+            (Ok(output), Some((meta, context))) => {
+                let answer = self.frame(meta, Ok::<_, &Infallible>(&output));
+                if hold_answer(&context, answer).is_err() {
+                    DropReason::Stopped.record(self.route.peer_metrics());
+                }
+                Ok(output)
+            }
+            (Ok(output), None) => Ok(output),
+            (Err(inner), meta) => Err(Failed {
+                inner,
+                meta: meta.map(|(meta, _)| meta),
+            }),
         }
     }
 }
 
-impl<E: ClassifyError> ClassifyError for Responded<E> {
+impl<E: ClassifyError> ClassifyError for Failed<E> {
     /// This delegation is what keeps every retry, defer, settlement and marker
     /// decision exactly what it was without the layer.
     fn classify_error(&self) -> ErrorCategory {
@@ -164,8 +181,8 @@ where
     C: Codec<Payload = H::Output>,
     R: ResponseRoute + PeerMetricSource,
 {
-    type Error = Responded<H::Error>;
-    type Output = Responded<H::Output>;
+    type Error = Failed<H::Error>;
+    type Output = H::Output;
     type Payload = H::Payload;
 
     async fn on_message<C2>(
@@ -214,45 +231,35 @@ where
         self.handler
             .on_timer(context, trigger, demand_type)
             .await
-            .map(|inner| Responded { inner, meta: None })
-            .map_err(|inner| Responded { inner, meta: None })
+            .map_err(|inner| Failed { inner, meta: None })
     }
 
-    /// Sends a requested response after a final invocation.
-    ///
-    /// The handler's hook runs before response delivery. Thus, the response
-    /// cannot report completion before the handler applies its final result.
+    /// Answers a final failure after the handler's own hook. Thus, the answer
+    /// cannot report the failure before the handler applies it.
     async fn after_commit<C2>(&self, context: C2, result: Result<Self::Output, Self::Error>)
     where
         C2: EventContext<Payload = Self::Payload>,
     {
-        let (result, meta) = match result {
-            Ok(Responded { inner, meta }) => (Ok(inner), meta),
-            Err(Responded { inner, meta }) => (Err(inner), meta),
-        };
-        let Some(ResultDelivery { request, trace }) = meta else {
+        let Err(Failed {
+            inner,
+            meta: Some(meta),
+        }) = result
+        else {
+            let result = result.map_err(|failed| failed.inner);
             return self.handler.after_commit(context, result).await;
         };
-        let deadline = request.deadline();
-        let header = request.delivery_header(self.responder.subsystem.clone());
-        let response = stage::<C, _, _>(&self.responder.route, header, result.as_ref());
-        self.handler.after_commit(context, result).await;
-        deliver_response(&self.responder.route, response, trace, deadline).await;
+        let answer = self.frame(meta, Err(&inner));
+        self.handler.after_commit(context, Err(inner)).await;
+        answer.deliver(&self.route, pending()).await;
     }
 
-    /// Forwards a non-final invocation's result to the inner hook.
-    ///
-    /// Another invocation is coming for this event, so nothing is answered
-    /// here. This arm drops the request without binding it. Thus, it holds
-    /// nothing that can build a frame header.
+    /// Forwards a non-final invocation's result to the inner hook. Another
+    /// invocation is coming for this event, so nothing is answered here.
     async fn after_abort<C2>(&self, context: C2, result: Result<Self::Output, Self::Error>)
     where
         C2: EventContext<Payload = Self::Payload>,
     {
-        let result = match result {
-            Ok(Responded { inner, .. }) => Ok(inner),
-            Err(Responded { inner, .. }) => Err(inner),
-        };
+        let result = result.map_err(|failed| failed.inner);
         self.handler.after_abort(context, result).await;
     }
 
@@ -261,23 +268,78 @@ where
     }
 }
 
-impl<H, C, R> SettlementHandler for RespondHandler<H, C, R>
+impl<P, O, R> Outbox<P> for Answering<O, R>
 where
-    H: SettlementHandler,
-    H::Output: Sync + 'static,
-    H::Error: Sync + 'static,
+    O: Outbox<P>,
+    R: ResponseRoute + PeerMetricSource,
+{
+    type Error = O::Error;
+    type SendError = O::SendError;
+
+    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Option<Record>, O::SendError> {
+        self.outbox.hold(topic, key, payload)
+    }
+
+    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
+        self.outbox.excise(topic, key)
+    }
+
+    fn sent(&self, id: u128) -> bool {
+        self.outbox.sent(id)
+    }
+
+    fn send_timeout(&self) -> Option<Duration> {
+        self.outbox.send_timeout()
+    }
+
+    fn enqueue<'a>(
+        &'a self,
+        record: &'a Record,
+        span: &Span,
+    ) -> Result<impl Future<Output = Result<(), O::Error>> + Send + 'a, EnqueueError<O::Error>>
+    {
+        self.outbox.enqueue(record, span)
+    }
+
+    fn stopped(&self) -> O::Error {
+        self.outbox.stopped()
+    }
+
+    async fn answer(&self, answer: Answer, cancel: CancelSignal<'_>) {
+        answer.deliver(&*self.route, cancel.on_cancel()).await;
+    }
+}
+
+impl<O: Clone, R> Clone for Answering<O, R> {
+    fn clone(&self) -> Self {
+        Self {
+            outbox: self.outbox.clone(),
+            route: Arc::clone(&self.route),
+        }
+    }
+}
+
+/// The leaf `leaf` with a respond layer around its handler. The answers that
+/// the layer holds go out through `route`, in the flushes of the leaf.
+pub(crate) fn respond<C, R, H, T, O>(
+    leaf: LeafHandler<H, T, O>,
+    route: R,
+    subsystem: SubsystemName,
+) -> LeafHandler<RespondHandler<H, C, R>, T, Answering<O, R>>
+where
+    H: FallibleHandler,
     C: Codec<Payload = H::Output>,
     R: ResponseRoute + PeerMetricSource,
 {
-    /// Delegates the inner classification.
-    ///
-    /// An unconditional final answer would discard an inner wrapper's
-    /// classification.
-    fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        H::settlement(
-            result
-                .map(|value| &value.inner)
-                .map_err(|error| &error.inner),
-        )
-    }
+    let answers = Arc::new(route.clone());
+    let handler = |handler| RespondHandler {
+        handler,
+        route,
+        subsystem,
+        codec: PhantomData,
+    };
+    leaf.map(handler, |outbox| Answering {
+        outbox,
+        route: answers,
+    })
 }

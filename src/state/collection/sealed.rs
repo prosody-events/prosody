@@ -36,7 +36,7 @@ pub trait Session: Sized {
 /// for these, so "mutate through read admission" is unrepresentable.
 pub trait WritableSession: Session<Engine: WriteEngine<Self>> {}
 
-/// Owns read admission, plan capture, and the dispatch fence.
+/// Owns read admission, plan capture, and the scope check.
 pub trait ReadEngine<S: ?Sized> {
     /// The per-invocation state: the owner's gate permit, or the reader's
     /// operation-local source selection.

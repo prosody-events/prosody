@@ -96,7 +96,7 @@ pub(super) fn deque_stream_issues_no_scans() -> Result<()> {
             StateType::Application,
             StateName::try_new("dq")?,
         );
-        finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
         // Stream in both directions; each is a pure sequence of point gets.
         for (n, (dir, expected)) in [

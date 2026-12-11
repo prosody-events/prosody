@@ -2,9 +2,12 @@
 //! the poll loop, and hands back a running consumer.
 
 use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::startup::{self, MaxUncommitted};
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
+use crate::consumer::middleware::scheduler::SchedulerConfiguration;
+use crate::consumer::partition::Strategy;
 use crate::consumer::poll::poll;
 use crate::consumer::probes::ProbeServer;
 use crate::consumer::source::Reader;
@@ -51,6 +54,11 @@ pub(in crate::consumer) struct StartupServices<'a> {
     pub(in crate::consumer) managers: Arc<Managers>,
     /// The partition count that divides the local cache's memtable budget.
     pub(in crate::consumer) owned: OwnedPartitions,
+    /// The scheduler settings for the start log, or `None` in direct mode,
+    /// which has none.
+    pub(in crate::consumer) scheduler: Option<&'a SchedulerConfiguration>,
+    /// The resolved `max_uncommitted`.
+    pub(in crate::consumer) max_uncommitted: MaxUncommitted,
 }
 
 /// Initializes a Prosody consumer with a trigger store provider, wiring the
@@ -63,16 +71,17 @@ pub(in crate::consumer) struct StartupServices<'a> {
 /// (if enabled), the consumer context can't be created, the hostname can't be
 /// retrieved for the client ID, the Kafka consumer can't be created with the
 /// provided configuration, or topic subscription fails.
-pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C>(
+pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
-    providers: PartitionProviders<P, SP>,
+    providers: PartitionProviders<P, SP, D>,
     services: StartupServices<'_>,
     responder: Option<SubsystemName>,
 ) -> Result<ProsodyConsumer<C>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     P: TriggerStoreProvider,
     SP: PartitionStateProvider<P::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -87,7 +96,15 @@ where
         heartbeats,
         managers,
         owned,
+        scheduler,
+        max_uncommitted,
     } = services;
+    startup::log_start(
+        consumer_config,
+        scheduler,
+        max_uncommitted,
+        providers.strategy.segment_version(),
+    );
 
     let watermark_version: Arc<WatermarkVersion> = Arc::default();
     let shutdown: Arc<AtomicBool> = Arc::default();
@@ -104,11 +121,8 @@ where
         .map(|port| ProbeServer::new(port, managers.clone(), heartbeats.clone()))
         .transpose()?;
 
-    let reader = Reader::<C>::new(
-        consumer_config.max_uncommitted,
-        responder,
-        consumer_config.message_spans,
-    );
+    let max_uncommitted = max_uncommitted.get();
+    let reader = Reader::<C>::new(max_uncommitted, responder, consumer_config.message_spans);
     let started = start_client(
         consumer_config,
         handler_provider,
@@ -120,6 +134,7 @@ where
             assignment_tx,
             owned,
             telemetry: telemetry.sender(),
+            max_uncommitted,
         },
         version,
     )
@@ -180,18 +195,19 @@ where
 ///
 /// Returns [`ConsumerError`] when the context, the client, or the subscription
 /// fails, or when the blocking task does not join.
-async fn start_client<T, P, SP, C>(
+async fn start_client<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
     handler_provider: T,
-    providers: PartitionProviders<P, SP>,
+    providers: PartitionProviders<P, SP, D>,
     reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
     handles: ContextHandles,
     version: Arc<str>,
-) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C>>>, ConsumerError>
+) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, D>>>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
+    D: Strategy<T::Handler>,
     P: TriggerStoreProvider,
     SP: PartitionStateProvider<P::Store>,
     <SP::Manager as PartitionStateManager>::Session:

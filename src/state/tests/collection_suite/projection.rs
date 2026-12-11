@@ -14,7 +14,6 @@ pub(super) fn map_stream_classifies_corrupt_coordinate_permanent() -> Result<()>
     use crate::state::cell_key::Coordinate;
     use crate::state::descriptor::CellStateError;
     use crate::state::descriptor::map::MapStateError;
-    use bytes::Bytes;
     use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
@@ -71,7 +70,6 @@ pub(super) fn map_stream_classifies_corrupt_coordinate_permanent() -> Result<()>
 #[test]
 pub(super) fn map_presence_survives_an_undecodable_value() -> Result<()> {
     use crate::error::{ClassifyError, ErrorCategory};
-    use bytes::Bytes;
     use futures::executor::block_on;
 
     // A valid `I64KeyCodec` coordinate (8 bytes) whose value bytes are not

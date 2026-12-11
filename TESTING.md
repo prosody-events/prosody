@@ -30,6 +30,9 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 | Cassandra (`TEST_KEYSPACE`, `test_cassandra_config`, `test_cassandra_store`: one store per test process) | `src/tests/test_util/cassandra.rs` |
 | Metric capture (`GlobalMetrics`, `label`, `assert_distinct_labels`) | `src/tests/test_util/metrics.rs` |
 | Consumer middleware (mock contexts, handlers, fixtures) | `src/consumer/middleware/tests/test_support/mod.rs` |
+| Monopolization windows (`WindowedCase`, its seeded handler and model) | `src/consumer/middleware/monopolization/tests/case.rs` |
+| Batch objects (the scripted `Probe`, its `Script` and `Fault`, and its `Log` in `log.rs`) | `src/batch/tests/probe/` |
+| Batch twin subjects (the Rust batch and the client batch behind one `Subject` trait; the merger twin in `merge/`) | `src/batch/tests/subject.rs`, `src/batch/tests/merge/subject.rs` |
 | Kafka statistics (report fixtures: `Report`, `Topology`, `statistics_with`) | `src/consumer/statistics/tests/support.rs` |
 | Keyed state (cells, collections, `UnavailableState`) | `src/state/tests/support/mod.rs` |
 | Timers (segment/trigger factories, in-memory `TimerManager` harness) | `src/timers/test_support.rs` |

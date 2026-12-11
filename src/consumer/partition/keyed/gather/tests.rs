@@ -1,0 +1,290 @@
+//! Properties of run formation.
+//!
+//! A run is a prefix of its key's queue. Every member has the head's exact
+//! key, and the run holds at most `limit` messages. Every entry that does not
+//! join a run keeps its place.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use color_eyre::eyre::{Result, ensure};
+use futures::StreamExt;
+use futures::stream::iter;
+use parking_lot::Mutex;
+use quickcheck::{Arbitrary, Gen, QuickCheck};
+use smallvec::smallvec;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use super::{Gather, QueueEntry, Rest, RunBuf, Runs, Singles, Unit};
+use crate::consumer::Keyed;
+use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::keyed::KeyManager;
+use crate::consumer::partition::keyed::test::held;
+use crate::heartbeat::Heartbeat;
+use crate::test_util::TEST_RUNTIME;
+
+/// The count of keys in a queue.
+const KEYS: u8 = 3;
+
+/// A queue entry: a message that can join a run, or a timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Message(Message),
+    Other { key: u8, id: u16 },
+}
+
+/// A message with its key and a unique id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Message {
+    key: u8,
+    id: u16,
+}
+
+/// A run limit from 2 to 8.
+#[derive(Clone, Copy, Debug)]
+struct Limit(usize);
+
+/// Entries of [`KEYS`] keys, with unique ids. A key mostly repeats, so a key
+/// often has a backlog.
+#[derive(Clone, Debug)]
+struct Entries(Vec<Entry>);
+
+impl Entry {
+    /// Whether a member can follow this entry: only a message.
+    fn open(self) -> bool {
+        matches!(self, Self::Message(_))
+    }
+}
+
+impl Keyed for Entry {
+    type Key = u8;
+
+    fn key(&self) -> &u8 {
+        match self {
+            Self::Message(message) => &message.key,
+            Self::Other { key, .. } => key,
+        }
+    }
+}
+
+impl Keyed for Message {
+    type Key = u8;
+
+    fn key(&self) -> &u8 {
+        &self.key
+    }
+}
+
+impl From<Message> for Entry {
+    fn from(message: Message) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl QueueEntry for Entry {
+    type Member = Message;
+
+    fn into_member(self) -> Result<Message, Self> {
+        match self {
+            Self::Message(message) => Ok(message),
+            other @ Self::Other { .. } => Err(other),
+        }
+    }
+}
+
+impl Arbitrary for Limit {
+    fn arbitrary(g: &mut Gen) -> Self {
+        Self(usize::arbitrary(g) % 7 + 2)
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        Box::new((2..self.0).rev().map(Self))
+    }
+}
+
+impl Arbitrary for Entries {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let len = usize::arbitrary(g) % 24;
+        let mut key = u8::arbitrary(g) % KEYS;
+        let next = |id| {
+            if u8::arbitrary(g) % 4 == 0 {
+                key = u8::arbitrary(g) % KEYS;
+            }
+            entry(g, key, id)
+        };
+        Self((0_u16..).take(len).map(next).collect())
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        let entries = self.0.clone();
+        Box::new((0..entries.len()).rev().map(move |skip| {
+            let mut fewer = entries.clone();
+            fewer.remove(skip);
+            Self(fewer)
+        }))
+    }
+}
+
+/// The run rules hold for every queue and limit, with two keys in one queue as
+/// after a hash collision. The first entry is the head. `Singles` takes only
+/// the head. A cut at any count splits a run in order, and its rest is a run
+/// only when it holds two or more messages.
+#[test]
+fn prop_gather_takes_a_valid_prefix() {
+    fn property(entries: Entries, limit: Limit, cut: usize) -> Result<()> {
+        let mut original: VecDeque<Entry> = entries.0.into_iter().collect();
+        let Some(head) = original.pop_front() else {
+            return Ok(());
+        };
+
+        let mut queue = original.clone();
+        ensure!(Singles.gather(head, &mut queue) == head && queue == original);
+
+        let mut queue = original.clone();
+        let members: Vec<Entry> = match (Runs { limit: limit.0 }).gather(head, &mut queue) {
+            Unit::One(entry) => vec![entry],
+            Unit::Run(run) => {
+                let all = run.records().to_vec();
+                ensure!(all.len() >= 2, "a run of one message");
+                let count = cut % (all.len() + 1);
+                let (done, rest) = run.cut(count);
+                let rest = match rest {
+                    None => RunBuf::new(),
+                    Some(Rest::One(message)) => smallvec![message],
+                    Some(Rest::Run(rest)) => {
+                        ensure!(rest.records().len() >= 2, "a cut left a run of one");
+                        rest.into_records()
+                    }
+                };
+                ensure!(
+                    done[..] == all[..count] && rest[..] == all[count..],
+                    "a cut at {count} reordered the run"
+                );
+                all.into_iter().map(Entry::from).collect()
+            }
+        };
+        ensure!(members[0] == head, "the unit does not start at the head");
+        let taken = members.len() - 1;
+        ensure!(
+            members[1..].iter().eq(original.iter().take(taken)),
+            "the members are not a prefix of the queue"
+        );
+        ensure!(
+            queue.iter().eq(original.iter().skip(taken)),
+            "the rest of the queue moved"
+        );
+        ensure!(members.len() <= limit.0, "the run is longer than its limit");
+        ensure!(
+            taken == 0 || members.iter().all(|m| matches!(m, Entry::Message(_))),
+            "a timer joined a run"
+        );
+        ensure!(
+            members.iter().all(|m| m.key() == head.key()),
+            "a run mixes keys"
+        );
+        let last = members[taken];
+        let blocked = queue.front().is_none_or(|front| match front {
+            Entry::Message(next) => next.key() != last.key(),
+            Entry::Other { .. } => true,
+        });
+        ensure!(
+            members.len() == limit.0 || !last.open() || blocked,
+            "the unit stopped before a message that could join it"
+        );
+        Ok(())
+    }
+    QuickCheck::new().quickcheck(property as fn(Entries, Limit, usize) -> Result<()>);
+}
+
+/// A key manager under `Runs` dispatches each key's entries in arrival order,
+/// and one unit at a time for each key. A unit of two or more messages starts
+/// only from the queue. Every handler waits until the stream gives all its
+/// entries. So every later entry of a key waits in its queue. The units then
+/// equal the model of a queue drain.
+#[test]
+fn prop_key_manager_forms_runs() {
+    fn property(entries: Entries, limit: Limit) -> Result<()> {
+        TEST_RUNTIME.block_on(drive(entries.0, limit.0))
+    }
+    QuickCheck::new().quickcheck(property as fn(Entries, Limit) -> Result<()>);
+}
+
+async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
+    let total = entries.len();
+    let (open_rx, done_tx, end) = held(total);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
+    let units = Arc::new(Mutex::new(Vec::with_capacity(total)));
+
+    let manager = KeyManager::new(Runs { limit }, |unit: Unit<Entry>| {
+        let units = units.clone();
+        let (mut open, done) = (open_rx.clone(), done_tx.clone());
+        async move {
+            let members: Vec<Entry> = match unit {
+                Unit::One(entry) => vec![entry],
+                Unit::Run(run) => run.into_records().into_iter().map(Entry::from).collect(),
+            };
+            let count = members.len();
+            units.lock().push(members);
+            open.wait_for(|open| *open).await?;
+            done.send_modify(|done| *done += count);
+            Ok::<_, watch::error::RecvError>(())
+        }
+    });
+    let processed = manager.process_messages(
+        iter(entries.clone()).chain(end),
+        Heartbeat::new("test", Duration::from_secs(30)),
+        shutdown_rx,
+    );
+    timeout(Duration::from_secs(60), processed).await?;
+
+    let units = units.lock();
+    for key in 0..KEYS {
+        let mine: Vec<Entry> = entries
+            .iter()
+            .copied()
+            .filter(|e| *e.key() == key)
+            .collect();
+        let actual: Vec<&Vec<Entry>> = units
+            .iter()
+            .filter(|members| *members[0].key() == key)
+            .collect();
+        let mut expected = Vec::with_capacity(mine.len());
+        if let Some((&first, rest)) = mine.split_first() {
+            expected.push(vec![first]);
+            let mut queue: VecDeque<Entry> = rest.iter().copied().collect();
+            while let Some(head) = queue.pop_front() {
+                expected.push(model(head, &mut queue, limit));
+            }
+        }
+        ensure!(
+            actual.iter().copied().eq(&expected),
+            "key {key}: units {actual:?}, expected {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The members of the unit at `head`, by the run rules alone.
+fn model(head: Entry, queue: &mut VecDeque<Entry>, limit: usize) -> Vec<Entry> {
+    let mut members = vec![head];
+    loop {
+        let open = members[members.len() - 1].open();
+        match queue.front() {
+            Some(&Entry::Message(next)) if open && members.len() < limit => {
+                queue.pop_front();
+                members.push(Entry::Message(next));
+            }
+            _ => return members,
+        }
+    }
+}
+
+/// An entry of `key`: mostly messages.
+fn entry(g: &mut Gen, key: u8, id: u16) -> Entry {
+    match u8::arbitrary(g) % 8 {
+        0 => Entry::Other { key, id },
+        _ => Entry::Message(Message { key, id }),
+    }
+}

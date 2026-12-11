@@ -3,18 +3,22 @@
 //! This module defines abstractions for delivering shutdown signals and
 //! managing timer scheduling within message handlers. It provides:
 //! - `EventContext`: Trait for handler contexts to schedule, unschedule, clear,
-//!   and list timers, bind keyed-state descriptors, and detect shutdown.
+//!   and list timers, send records, bind keyed-state descriptors, detect
+//!   shutdown, and reach the attempt's batch objects.
 //! - `TerminationSignals`: Internal trait for distinguishing shutdown from
 //!   message-level cancellation (used by retry middleware).
 //! - `PartitionEventContext<T, S>`: Concrete `EventContext` implementation
 //!   backed by a `TimerManager<T>` and a per-event keyed-state session `S`.
 //! - `DynEventContext`: Object-safe wrapper around any `EventContext`.
 
-use crate::Key;
+use crate::batch::{
+    AsyncAccess, AsyncFactory, AsyncHandle, Batch, BatchAccessError, BatchAsyncError, Factory,
+    Handle,
+};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::{DispatchProof, checkpoint};
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::ClassifyError;
 use crate::loader::MessageLoader;
@@ -23,11 +27,14 @@ use crate::state::descriptor::{
     Registered, StateDescriptor, deque_state, map_state, set_state, value_state,
 };
 use crate::state::order_codec::Utf8KeyCodec;
-use crate::state::session::EventSession;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{EventSession, LifecycleAccess};
+use crate::timers::change::apply_by_calls;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::store::TriggerStore;
-use crate::timers::{TimerManager, TimerRequest, TimerType, timer_span};
+use crate::timers::{TimerChange, TimerManager, TimerRequest, TimerType, timer_span};
+use crate::{Key, Topic};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use dyn_clone::DynClone;
@@ -49,6 +56,9 @@ pub use crate::state::erased::{
     DynSetState, DynValueState, ErasedCategory, ErasedStateError, StateCursor,
 };
 
+/// The error of the batch that an async factory opens.
+type BatchError<F> = <<F as AsyncFactory>::Batch as Batch>::Error;
+
 /// Marker trait for errors that can be returned from event context operations.
 ///
 /// This trait is automatically implemented for any type that satisfies the
@@ -66,6 +76,7 @@ impl<T> EventContextError for T where T: StdError + ClassifyError + Send + Sync 
 /// - Unschedule one or all existing timers for the key.
 /// - Clear any scheduled timers and reschedule a fresh one.
 /// - Inspect all scheduled timer execution times for the key.
+/// - Hold records to send at a `commit()` or at the end of the attempt.
 /// - Check synchronously if cancellation has been requested.
 pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// The message payload type events on this context carry.
@@ -79,6 +90,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Error type returned by timer-related operations.
     type Error: EventContextError;
+
+    /// The error of a held [`send`](Self::send).
+    type SendError: EventContextError + From<BatchAccessError>;
 
     /// Returns `true` if this message processing has been cancelled.
     ///
@@ -111,10 +125,16 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Schedule a new timer at the given execution time for this key.
     ///
+    /// In a handler call of a consumer, an application timer call changes the
+    /// attempt's held timers. The next `commit()` or the end of a
+    /// successful attempt applies the change, and a store failure then fails
+    /// the attempt. A failed handler call discards the calls that no commit
+    /// applied. Other timer types, hooks, and direct mode write at once.
+    ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if scheduling in the persistent store
-    /// or in-memory scheduler fails.
+    /// Returns `Err(Self::Error)` if the context is cancelled or ended, or if
+    /// a timer call that writes at once fails in the store or the scheduler.
     fn schedule(
         &self,
         time: CompactDateTime,
@@ -123,42 +143,46 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Unschedule all existing timers for this key, then schedule exactly one.
     ///
-    /// All prior timers for this key are removed in parallel before a new
-    /// timer at `time` is added.
+    /// The call writes the timer at `time` first, then removes the key's other
+    /// timers of this type. A crash between the two steps can keep an old
+    /// timer, so a timer can fire twice, but the new one is never lost. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if any unschedule or the final schedule
-    /// operation fails.
+    /// See [`schedule`](Self::schedule).
     fn clear_and_schedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Unschedule a single timer for this key at the specified time.
+    /// Unschedule a single timer for this key at the specified time. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if the unschedule operation fails.
+    /// See [`schedule`](Self::schedule).
     fn unschedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Unschedule *all* timers for this key of the specified type.
+    /// Unschedule *all* timers for this key of the specified type. See
+    /// [`schedule`](Self::schedule) for a held call.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::Error)` if any unschedule operation fails.
+    /// See [`schedule`](Self::schedule).
     fn clear_scheduled(
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// List all scheduled execution times for timers on this key of the
-    /// specified type.
+    /// specified type. In a handler call, the list shows the attempt's held
+    /// timer calls as applied.
     ///
     /// # Errors
     ///
@@ -168,6 +192,55 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
+
+    /// Applies held application timer calls. Prosody calls this method at each
+    /// `commit()` and at the end of the attempt. It passes the
+    /// calls that no earlier flush applied. The default replays the change
+    /// through the timer calls of this context. A context that wraps another
+    /// forwards this method. The handler's own context holds `send` and
+    /// `excise`, so a wrapper below it keeps their defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure of a timer call. A repeat applies the rest.
+    fn apply_timers(
+        &self,
+        change: &TimerChange,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        apply_by_calls(self, change)
+    }
+
+    /// Holds a record for `topic` and `key` until the next mid-handler
+    /// commit or the end of the attempt. The payload serializes now. The
+    /// producer can keep a duplicate cache. Then Prosody drops a record for
+    /// the same topic and key when the producer already sent its event id, or
+    /// the attempt already holds it. The flush sends the held records in call
+    /// order, and a failed delivery fails the attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BatchAccessError::Unregistered`] when the consumer has no
+    /// producer, as in direct mode. Returns [`BatchAccessError::Terminated`]
+    /// when the handler call of the attempt already returned. A payload
+    /// that does not serialize fails `Permanent`.
+    fn send(
+        &self,
+        _topic: Topic,
+        _key: &str,
+        _payload: Self::Payload,
+    ) -> Result<(), Self::SendError> {
+        Err(BatchAccessError::Unregistered.into())
+    }
+
+    /// Holds an excise record for `topic` and `key`, as [`send`](Self::send)
+    /// holds a record.
+    ///
+    /// # Errors
+    ///
+    /// See [`send`](Self::send).
+    fn excise(&self, _topic: Topic, _key: &str) -> Result<(), BatchAccessError> {
+        Err(BatchAccessError::Unregistered)
+    }
 
     /// The per-event keyed-state session descriptor binds operate over.
     ///
@@ -194,6 +267,12 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     /// 'static`; repeated binds of one collection share the per-event
     /// transaction.
     ///
+    /// A state handle works only during the handler call that got it, so
+    /// await all state work before the handler returns. A task that keeps a
+    /// handle gets [`StateAccessError::Terminated`] after the return. A handle
+    /// from a middleware's context works until Prosody closes the event's
+    /// state. See [`HandlerMiddleware`](crate::consumer::middleware::HandlerMiddleware).
+    ///
     /// # Errors
     ///
     /// Returns [`StateAccessError::Unavailable`] when keyed state is not
@@ -208,20 +287,93 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     where
         DESC: StateDescriptor;
 
-    /// Rebuilds this context re-pinned to the session's CURRENT attempt epoch —
-    /// the crate-internal re-pin primitive wrapper contexts forward (like
-    /// [`state`](Self::state)). Gated by [`RepinProof`], so only the
-    /// `next_attempt` verb and the settle final-hook stamp (the two mint sites)
-    /// produce a live attempt-N+1 (or stamped-final) view; a leaked stale clone
-    /// can never re-pin itself.
+    /// Runs `access` on the current attempt's object of a registered batch,
+    /// and returns its output. The first access in an attempt makes the
+    /// object. Later accesses get the same object until a commit retires it.
+    /// The object is available only inside the closure.
     ///
-    /// The leaf rebuilds into a **fresh** inner cell, so a leaked clone of the
-    /// prior context keeps its stale pin (and stays fenced). An invalidated
-    /// context (its inner already stored `None`) stays invalidated — re-pin
-    /// must never resurrect it. Wrapper contexts forward to their inner,
-    /// recursively, so the fence reaches the whole stack.
+    /// # Errors
+    ///
+    /// Returns [`BatchAccessError::Terminated`] after the handler call
+    /// returned. Returns [`BatchAccessError::Unregistered`] when the
+    /// subscription did not register the handle. Returns
+    /// [`BatchAccessError::Reentered`] inside an access of the same batch.
+    fn batch<F: Factory, R>(
+        &self,
+        handle: &Handle<F>,
+        access: impl FnOnce(&mut F::Batch) -> R,
+    ) -> Result<R, BatchAccessError> {
+        let session = self
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| BatchAccessError::Terminated)?;
+        handle.access(&session.attempt_view(), access)
+    }
+
+    /// Runs the async closure `access` on the current attempt's object of a
+    /// registered batch whose factory makes it with I/O, and returns its
+    /// output. The first access in an attempt makes the object. Later accesses
+    /// get the same object until a commit retires it. An access waits while
+    /// another access of the same batch runs, and a commit waits for the
+    /// access. The closure can use keyed state, because a commit waits for
+    /// the closure before it takes the keyed state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BatchAsyncError::Access`] for the reasons of [`Self::batch`],
+    /// and [`BatchAsyncError::Make`] when the factory fails.
+    fn batch_async<'a, F, A, R>(
+        &'a self,
+        handle: &'a AsyncHandle<F>,
+        access: A,
+    ) -> impl Future<Output = Result<R, BatchAsyncError<BatchError<F>>>> + Send + 'a
+    where
+        F: AsyncFactory,
+        A: AsyncFnOnce(&mut F::Batch) -> R + for<'b> AsyncAccess<'b, F::Batch, Output = R> + 'a,
+    {
+        async move {
+            let session = self
+                .state(Registered::new(LifecycleAccess))
+                .map_err(|_| BatchAccessError::Terminated)?;
+            handle.access(&session.attempt_view(), access).await
+        }
+    }
+
+    /// Makes the work of the attempt durable inside the handler call. It
+    /// flushes the held sends, timer calls, answers, and batch objects through
+    /// the two phases of [`crate::batch`]. Then it stages and promotes every
+    /// keyed-state collection that the attempt changed. A later failure of the
+    /// attempt does not undo it, so the handler must give the same result when
+    /// it runs again.
+    ///
+    /// In a run, a commit at message k also makes messages 1 to k − 1 durable,
+    /// and it sends their answers.
+    /// A later failure of the run does not process them again. Their offsets
+    /// and hooks still wait for the end of the run. A dropped commit cancels
+    /// only its wait. Its steps run to their end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`state`](Self::state) when the context has no
+    /// keyed-state session. Returns `Terminated` after the handler call
+    /// returns or when shutdown stops a step. Returns
+    /// [`StateAccessError::Flush`] when a flush fails. Returns the error of
+    /// the store when it rejects the stage.
+    fn commit(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send {
+        checkpoint(self)
+    }
+
+    /// Redispatches this context: a copy with the middleware scope of the
+    /// session's current attempt. Wrapper contexts forward it, as they forward
+    /// [`state`](Self::state). It needs a [`DispatchProof`], which only the
+    /// `settle` module can make. A leaked stale clone cannot redispatch
+    /// itself.
+    ///
+    /// The leaf copies into a new inner cell, so a leaked clone of the prior
+    /// context keeps its stale scope, so its scope check fails. An
+    /// invalidated context stays invalidated. Wrapper contexts forward to
+    /// their inner context, so the scope check reaches the whole stack.
     #[must_use]
-    fn redispatch(&self, proof: RepinProof) -> Self;
+    fn redispatch(&self, proof: DispatchProof) -> Self;
 
     /// Return a boxed, type-erased event context for the FFI seam.
     ///

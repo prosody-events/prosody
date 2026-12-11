@@ -2,38 +2,41 @@
 //!
 //! A session owns an overlay over the partition's committed cell store. Clones
 //! share the dirty workspace and event identity. Collection handles use scoped
-//! operations through the session gate. The gate serializes operations and
-//! fences stale attempt handles.
+//! operations through the session gate. The gate serializes operations. The
+//! attempt gate refuses a handle whose scope ended.
 //!
-//! The framework closes the gate after the handler returns. Finalize stages
-//! each `ReadCommitted` collection and returns a linear receipt.
-//! `ReadUncommitted` collections write resolved values during finalize. The
-//! boundary promotes the receipt before it records dedup evidence and commits
-//! the source.
+//! The attempt stage ends each successful attempt. It takes the gate, closes
+//! the state, and stages each `ReadCommitted` collection under a stage id of
+//! that attempt. `ReadUncommitted` collections write resolved values during
+//! the attempt stage. The session holds the stage result until settle takes
+//! it. Settle promotes a successful stage, then records dedup evidence and
+//! commits the source.
+//! Settle restores every other stage first.
 //!
 //! `EventSession` bundles the writable session with sealed lifecycle and marker
 //! interfaces. Downstream code cannot implement those interfaces. Retry resets
-//! the overlay and advances the attempt epoch. A deferred reload retains its
-//! last message identity across that reset.
+//! the session: it restores the stage, discards the overlay, and opens the
+//! state for the next attempt. A deferred reload retains its last message
+//! identity across that reset.
 
+use crate::batch::AttemptGate;
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
-use crate::state::marker::StageId;
 use crate::state::overlay::Overlay;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::{EventRef, StateBackend, StateKey};
 use crate::timers::duration::CompactDuration;
-use parking_lot::{Mutex as SyncMutex, RwLock};
+use parking_lot::Mutex as SyncMutex;
 pub(in crate::state) use sealed::MutatePermit;
-pub(crate) use sealed::{Finalized, MessageMarker, OpPermit, Promoted, SessionGate};
 use sealed::{MarkerIdentity, StateLifecycle};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageStatus};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 mod access;
+mod checkpoint;
 mod keyed;
 mod lifecycle;
 mod stage;
@@ -41,6 +44,7 @@ mod stage;
 mod tests;
 
 pub(crate) use access::{LifecycleAccess, MarkerAccessExt};
+pub(crate) use checkpoint::run_to_end;
 pub use keyed::KeyedStateSession;
 
 /// The per-event session bound: a writable collection session that also
@@ -84,7 +88,13 @@ impl TerminationWatch {
     /// been cancelled.
     #[must_use]
     pub fn is_terminated(&self) -> bool {
-        *self.shutdown.borrow() >= ShutdownPhase::Cancelling || *self.cancel.borrow()
+        self.is_shutdown() || *self.cancel.borrow()
+    }
+
+    /// `true` once the partition is `Cancelling` or later.
+    #[must_use]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        *self.shutdown.borrow() >= ShutdownPhase::Cancelling
     }
 }
 
@@ -133,30 +143,6 @@ where
     pub termination: TerminationWatch,
 }
 
-/// The per-event attempt epoch. Bumped once per retry attempt boundary
-/// ([`StateLifecycle::reset`]); a
-/// handle/stream/session clone pins the epoch that was live when it was minted,
-/// and every cell op fails once its pin no longer equals the session's live
-/// epoch (`ensure_live`, mutator admission, `rollback`). This is what turns a
-/// handle leaked past its handler attempt into an enforced `Terminated` error
-/// rather than a silent write into the next attempt's transaction.
-///
-/// Wrapping is deliberate: 2^64 attempt boundaries is unreachable in any
-/// process lifetime, and wrapping keeps the retry-forever design panic-free (a
-/// checked add would be a reachable panic).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AttemptEpoch(u64);
-
-impl AttemptEpoch {
-    /// The epoch a freshly-minted session pins (attempt 1).
-    const INITIAL: Self = Self(0);
-
-    /// The next epoch — see the wrapping rationale on the type.
-    fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
-
 struct SessionInner<B, L>
 where
     B: StateBackend,
@@ -167,10 +153,10 @@ where
     registry: Arc<CollectionDefRegistry>,
     state_key: StateKey,
     event: EventRef,
-    /// One id for the whole session. It stays the same across `finalize`
-    /// retries, so each re-stage overwrites Staged under the same id and a
-    /// Committed row from an earlier promote still certifies it.
-    stage_id: OnceLock<StageId>,
+    /// The stage result of the current attempt. See [`StageResult`]. It stays
+    /// apart from the attempt gate's lifecycle, because the result is generic
+    /// and the gate is not.
+    stage: SyncMutex<Option<StageResult<B::Cell, B::Checks>>>,
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,
@@ -181,28 +167,9 @@ where
     /// identity only; the commit decision lives in the settle boundary's
     /// typed classification, never in this cell's occupancy.
     reload_marker: SyncMutex<Option<MessageMarker>>,
-    /// Session-owned termination flag, flipped synchronously by
-    /// [`StateLifecycle::terminate`]. It is
-    /// the teardown half of the session's `is_terminated`: the
-    /// [`EventStateScope`](crate::state::manager::EventStateScope)'s `Drop`
-    /// runs on every dispatch exit — including a future dropped mid-flight
-    /// (task cancellation), where no other teardown runs — so a handle leaked
-    /// past its event finds `is_terminated() == true`. A monotonic
-    /// `false → true` flag set through `&self`; `Relaxed` suffices because it
-    /// publishes no other state, so a reader that observes `true` relies on no
-    /// happens-before edge — it simply errors its op. On the paths that also
-    /// bump the attempt epoch or close the gate this flag is a redundant
-    /// backstop; the one path where it is the sole fence is task-cancellation
-    /// teardown, whose already-benign forward-leak boundary is owned by
-    /// [`EventStateScope`](crate::state::manager::EventStateScope)'s
-    /// `# Residual`.
-    terminated: AtomicBool,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
-    /// The shared live attempt epoch — the truth every clone of this session
-    /// compares its pin against (see [`AttemptEpoch`]). Behind an `RwLock` so
-    /// the store-visibility window a bare atomic exposes cannot let a racing
-    /// emission read a pre-bump value; the guard is a leaf, dropped inside the
-    /// one-line accessors and never held across an `.await`.
-    epoch: RwLock<AttemptEpoch>,
+    /// The attempt gate of the session: its batch objects and the lifecycle
+    /// of its state. See [`AttemptGate`].
+    attempt_gate: AttemptGate,
 }
