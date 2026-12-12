@@ -271,6 +271,7 @@ designs are where bloat and bug re-introduction live:
 
 - Never add self-attribution to branch names, commits, PR titles, PR descriptions, or code comments.
 - Use conventional commits for commit titles and PR titles (e.g., `fix:`, `feat:`, `docs:`, `refactor:`).
+- **Do not mark a change as breaking.** Prosody is before 1.0, and release-please makes a `!` title a 1.0.0 release. Do not put `!` or a `BREAKING CHANGE:` footer in a commit or PR. When users must change their code, add a `## Breaking changes` section after `## Summary` in the PR. In it, list each change that users must make.
 - PR titles and descriptions are written for a reader who is **not** intimately familiar with the project. Be readable, well written, and well styled. Lead with what changed and why; assume nothing about the reader's session context.
 - **Never hard-wrap paragraphs in GitHub PR descriptions, PR comments, or issue text.** GitHub renders literal newlines, so a paragraph wrapped at 80 columns displays as ragged broken lines instead of flowing to the layout. Each prose paragraph is one single line; blank lines separate paragraphs. (Column-wrapping stays correct where it belongs: code, commit message bodies, and markdown files read in editors.)
 - **PR descriptions never include a test plan or a list of verification steps.** Reviewers don't need a checklist of what you ran — they need to understand what changed and why. Test coverage belongs in the tests themselves.
