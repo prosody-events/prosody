@@ -174,11 +174,23 @@ where
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Copy + Send + Sync,
     ) -> impl Future<Output = Option<Recorded>> + Send {
+        // A `context.commit()` of the run already recorded the ids of its
+        // earlier calls, so the end records only the ids after them.
+        let recorded = lifecycle.attempt_view().run_view().recorded_count();
         let later = self.later.ids().map(MessageMarker::new);
-        let markers = lifecycle.message_marker().into_iter().chain(later);
-        let count = NonZeroUsize::MIN.saturating_add(self.later.len());
-        let recorded_all = record_all(lifecycle, markers, count, persisted, alert, shutdown);
-        recorded_all.map(|recorded_all| recorded_all.map(|_| Recorded(())))
+        let markers = lifecycle
+            .message_marker()
+            .into_iter()
+            .chain(later)
+            .skip(recorded);
+        let count = NonZeroUsize::new(self.calls().saturating_sub(recorded));
+        let write =
+            count.map(|count| record_all(lifecycle, markers, count, persisted, alert, shutdown));
+        OptionFuture::from(write).map(|recorded_all| {
+            recorded_all
+                .unwrap_or(Some(RecordedAll(())))
+                .map(|_| Recorded(()))
+        })
     }
 
     /// A run of one call does not split. Its source commits with no record,

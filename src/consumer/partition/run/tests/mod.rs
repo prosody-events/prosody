@@ -7,7 +7,7 @@
 //! with one probe batch definition and the respond layer.
 //! The model processes each message alone, in offset order.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -122,15 +122,20 @@ fn prop_run_settles_as_singles() {
         .quickcheck((|script| paused(run(script)).map(drop)) as fn(Script) -> Result<()>);
 }
 
-/// A whole checkpoint in each call of a run records only the dedup ids that
-/// no earlier checkpoint of the run recorded. The head of the key settles
-/// alone, and the other four messages run as one. The first checkpoint of
-/// calls 2 to 4 records one id, the second checkpoint of each call records
-/// none, and the run's settle records four. So the store holds eight records.
+/// Each dedup id of a run gets one record. A whole checkpoint records only
+/// the ids that no earlier checkpoint of the run recorded, and so does the
+/// settle of the run. The head of the key settles alone, and the other four
+/// messages run as one. The first checkpoint of calls 2 to 4 records one id,
+/// and the second checkpoint of each call records none. The settle then
+/// records only the id of the last call. So the store holds five records.
 #[test]
 fn run_checkpoints_record_each_id_once() -> Result<()> {
     let recorded = paused(run(Script::one_key(&[Step::Checkpoint; 5], 5)))?;
-    ensure!(recorded.len() == 8, "the records were {recorded:?}");
+    let distinct: HashSet<_> = recorded.iter().collect();
+    ensure!(
+        recorded.len() == 5 && distinct.len() == 5,
+        "the records were {recorded:?}"
+    );
     Ok(())
 }
 

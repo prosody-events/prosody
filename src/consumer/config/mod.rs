@@ -164,14 +164,16 @@ pub struct ConsumerConfiguration {
     /// records wait in librdkafka. See
     /// [`partition_prefetch`](Self::partition_prefetch).
     ///
-    /// When runs are on, this value must be at least two times
-    /// `max_run_length`, because a run needs room for its own messages and
-    /// for the messages behind it. If it is lower, the consumer does not
-    /// start. A value below `max_concurrency` logs a warning at start.
+    /// When runs are on, this value must be at least two times the run
+    /// length, because a run needs room for its own messages and for the
+    /// messages behind it. If it is lower, the consumer does not start. An
+    /// unset `max_run_length` is half of this value, so only a set run length
+    /// can break this rule. A value below `max_concurrency` logs a warning at
+    /// start.
     ///
     /// If you do not set it, the consumer uses the largest of 64, two times
-    /// `max_concurrency`, and two times `max_run_length`. With the default
-    /// settings, the value is 64. Direct mode always uses 64.
+    /// `max_concurrency`, and two times a `max_run_length` that you set. With
+    /// the default settings, the value is 64. Direct mode always uses 64.
     ///
     /// The value is from 1 to 1,024.
     #[builder(

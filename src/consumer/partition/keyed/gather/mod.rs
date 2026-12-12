@@ -59,8 +59,9 @@ pub(crate) struct Run<T> {
     records: RunBuf<T>,
 }
 
-/// The buffer of the records of a run. It holds 16 records inline, the run
-/// length that the configuration guide recommends.
+/// The buffer of the records of a run. It holds 16 records inline, which
+/// keeps the futures that hold a run small. A longer run moves its records to
+/// the heap once.
 pub(crate) type RunBuf<T> = SmallVec<[T; 16]>;
 
 /// The records of a run after a cut: one record, or a run.

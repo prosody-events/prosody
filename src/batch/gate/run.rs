@@ -101,6 +101,12 @@ impl RunView<'_> {
         (used, calls)
     }
 
+    /// The records, from the head, whose dedup ids a commit of the run
+    /// recorded. Zero outside a run.
+    pub(crate) fn recorded_count(self) -> usize {
+        self.with_run(|run| run.recorded).unwrap_or(0)
+    }
+
     /// Marks that an object with work has reached its limit.
     pub(in crate::batch) fn reach_limit(self) {
         self.with_run(|run| run.at_limit = true);

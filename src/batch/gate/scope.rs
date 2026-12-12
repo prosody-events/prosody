@@ -1,6 +1,7 @@
 //! The lifecycle of one event's state, and the check that every handle takes.
 
 use super::{AttemptGate, State};
+use std::mem::take;
 
 /// The lifecycle of one event's keyed state and batch work. The attempt gate
 /// holds it under its mutex. Only the transitions on [`AttemptGate`] and the
@@ -125,13 +126,19 @@ impl LiveCall<'_> {
     }
 }
 
+/// The end of a call releases the access locks of a commit that the call left
+/// in flight. No serve of the call runs after it, so a later commit of the
+/// run would otherwise wait for those locks forever.
 impl Drop for LiveCall<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock();
-        if state.epoch == self.call && matches!(state.lifecycle, Lifecycle::InCall(_)) {
+        let current = state.epoch == self.call;
+        if current && matches!(state.lifecycle, Lifecycle::InCall(_)) {
             state.lifecycle = Lifecycle::Idle;
         }
+        let access = current.then(|| take(&mut state.access));
         drop(state);
+        drop(access);
         self.gate.changed.notify_waiters();
     }
 }

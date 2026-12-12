@@ -159,6 +159,7 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         let Some((markers, count)) = returned.unrecorded() else {
             return Ok(());
         };
+        // Each durability sequence has its own alert, as each settle does.
         let alert = RetryAlert::default();
         let shutdown = || context.is_shutdown();
         let recorded_all = record_all(&steps, markers, count, persisted, &alert, shutdown).await;

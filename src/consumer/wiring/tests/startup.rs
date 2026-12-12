@@ -24,8 +24,8 @@ struct Startup {
     stall: Duration,
     /// `None` takes the default timeout of the stall threshold.
     timeout: Option<Duration>,
-    /// `max_run_length`, also 0, which its range rule rejects.
-    run_length: usize,
+    /// `max_run_length`. `None` derives it from `max_uncommitted`.
+    run_length: Option<usize>,
     concurrency: usize,
     /// `None` derives `max_uncommitted`.
     max_uncommitted: Option<usize>,
@@ -52,15 +52,12 @@ impl Arbitrary for Startup {
             4 => Some(any(g)),
             _ => Some(Duration::MAX),
         };
-        let run_length = match u8::arbitrary(g) % 4 {
-            0 => 1,
-            1 => usize::from(u8::arbitrary(g)) + 1,
-            2 => step(g, 512),
-            _ => match u8::arbitrary(g) % 3 {
-                0 => 0,
-                1 => usize::from(u16::arbitrary(g)),
-                _ => usize::MAX,
-            },
+        let run_length = match u8::arbitrary(g) % 5 {
+            0 => None,
+            1 => Some(1),
+            2 => Some(usize::from(u8::arbitrary(g)) + 1),
+            3 => Some(step(g, 512)),
+            _ => Some(usize::from(u16::arbitrary(g))),
         };
         let concurrency = match u8::arbitrary(g) % 4 {
             0 => usize::from(u8::arbitrary(g) % 8) + 1,
@@ -70,7 +67,7 @@ impl Arbitrary for Startup {
         };
         let max_uncommitted = match u8::arbitrary(g) % 5 {
             0 => None,
-            1 | 2 => Some(step(g, run_length.saturating_mul(2))),
+            1 | 2 => Some(step(g, run_length.unwrap_or(32).saturating_mul(2))),
             3 => Some(step(g, concurrency)),
             _ => Some(usize::from(u16::arbitrary(g))),
         }
@@ -105,15 +102,16 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     common.scheduler.max_run_length = input.run_length;
     common.scheduler.max_concurrency = input.concurrency;
 
-    let (stall, run_length) = (input.stall, input.run_length);
+    let stall = input.stall;
     let timeout = common.timeout.effective(stall);
     let quantum = Duration::from_nanos(4);
     let merger = timeout >= quantum && timeout.checked_add(quantum).is_some_and(|end| end <= stall);
     let derived = 64_usize
         .max(input.concurrency.saturating_mul(2))
-        .max(run_length.saturating_mul(2))
+        .max(input.run_length.unwrap_or(0).saturating_mul(2))
         .min(MAX_UNCOMMITTED);
     let resolved = input.max_uncommitted.unwrap_or(derived);
+    let run_length = input.run_length.unwrap_or(resolved / 2).max(1);
     let runs = run_length > 1
         && run_length
             .checked_mul(2)
@@ -187,10 +185,10 @@ fn prop_startup_check(input: Startup) -> Result<()> {
 /// its state through the same checks.
 #[tokio::test]
 async fn pipeline_takes_the_startup_checks() -> Result<()> {
-    let (_, built) = pipeline(0, Some(64), None).await?;
+    let (_, built) = pipeline(513, Some(64), None).await?;
     ensure!(
         matches!(built, Err(ConsumerError::Configuration(_))),
-        "a run length of 0 gave {built:?}"
+        "a run length of 513 gave {built:?}"
     );
 
     let stall = consumer_config("startup-wiring")?.stall_threshold;
@@ -242,7 +240,7 @@ async fn pipeline(
     let mut consumer = consumer_config("startup-wiring")?;
     consumer.max_uncommitted = max_uncommitted;
     let mut common = common_config(None)?;
-    common.scheduler.max_run_length = run_length;
+    common.scheduler.max_run_length = Some(run_length);
     common.timeout.timeout = timeout;
     let mut config = pipeline_config()?;
     config.monopolization.enabled = true;

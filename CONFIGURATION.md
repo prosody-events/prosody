@@ -55,7 +55,7 @@ If you do not set `PROSODY_MAX_UNCOMMITTED`, Prosody uses the largest of these t
 
 - 64
 - Two times `PROSODY_MAX_CONCURRENCY`
-- Two times `PROSODY_MAX_RUN_LENGTH` (see [Key runs](#key-runs))
+- Two times `PROSODY_MAX_RUN_LENGTH`, if you set it (see [Key runs](#key-runs))
 
 With the default settings, the value is 64. If you set a value below `PROSODY_MAX_CONCURRENCY`, the consumer logs a
 warning when it starts.
@@ -265,7 +265,7 @@ Use runs when one key gets a backlog and each message costs a fixed amount of I/
 
 | Environment Variable     | Description                            | Default |
 |--------------------------|----------------------------------------|---------|
-| `PROSODY_MAX_RUN_LENGTH` | Max records in one run, at least 1     | 32      |
+| `PROSODY_MAX_RUN_LENGTH` | Max records in one run, from 1 to 512  | Half of `PROSODY_MAX_UNCOMMITTED` |
 
 A run takes only the records that already wait, up to `PROSODY_MAX_RUN_LENGTH`. For example, with a value of 32 and
 80 messages queued for one key, Prosody processes runs of 32, 32, and 16. A record that deletes the key (an excise
@@ -275,6 +275,10 @@ response therefore leaves at the end of the run or at a `commit()`, not when its
 waits for a response in a long run waits longer. A run also ends after a call that brings a batch object to its
 `max_size` or its `max_messages`. A run also ends when the next call could take the run past half of
 `PROSODY_TIMEOUT`.
+
+If you do not set `PROSODY_MAX_RUN_LENGTH`, the run length is half of `PROSODY_MAX_UNCOMMITTED`, and at least 1. With
+the default settings, this is 32. If you set it, `PROSODY_MAX_UNCOMMITTED` must be at least two times the run length, or
+the consumer does not start.
 
 The value 1 turns runs off. A larger value lowers the cost of saving and flushing for each message of a key with a
 backlog. A failure then makes Prosody process more messages a second time.

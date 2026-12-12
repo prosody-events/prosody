@@ -29,6 +29,7 @@ use std::time::Duration;
 use thiserror::Error;
 use validator::{Validate, ValidationErrors};
 
+use crate::consumer::MAX_UNCOMMITTED;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
@@ -40,7 +41,7 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, from_option_env};
 use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
@@ -48,6 +49,10 @@ mod dispatch;
 mod run;
 #[cfg(test)]
 mod tests;
+
+/// The largest run length: a run needs `max_uncommitted` of at least two
+/// times its length.
+const MAX_RUN_LENGTH: usize = MAX_UNCOMMITTED / 2;
 
 /// Configuration for the scheduler middleware.
 #[derive(Builder, Clone, Debug, Validate)]
@@ -189,15 +194,20 @@ pub struct SchedulerConfiguration {
     /// This value is the most messages in one run. A run takes only the
     /// messages that already wait, and it can end early. For example, with a
     /// value of 32 and 80 messages queued for one key, Prosody processes runs
-    /// of 32, 32, and 16. The value 1 turns runs off. When runs are on,
-    /// `max_uncommitted` must be at least twice this value, or the consumer
-    /// does not start. So the largest value that starts is 512.
+    /// of 32, 32, and 16. The value 1 turns runs off.
+    ///
+    /// If you do not set it, the run length is half of `max_uncommitted`, and
+    /// at least 1. With the default settings, this is 32. If you set it,
+    /// `max_uncommitted` must be at least two times this value, or the
+    /// consumer does not start.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
-    /// Default: 32, half of the default `max_uncommitted`
-    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_RUN_LENGTH\", 32)?")]
-    #[validate(range(min = 1_usize))]
-    pub max_run_length: usize,
+    /// Default: half of `max_uncommitted`
+    ///
+    /// The value is from 1 to 512.
+    #[builder(default = "from_option_env(\"PROSODY_MAX_RUN_LENGTH\")?", setter(into))]
+    #[validate(range(min = 1_usize, max = MAX_RUN_LENGTH))]
+    pub max_run_length: Option<usize>,
 }
 
 /// Middleware that applies fair scheduling to handler invocations.

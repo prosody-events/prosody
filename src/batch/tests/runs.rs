@@ -32,9 +32,11 @@ use crate::state::session::LifecycleAccess;
 use crate::state::session::StageStatus;
 use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, bail, ensure};
+use futures::poll;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::array::from_fn;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::time::Duration;
 
 /// How a run of calls closes.
@@ -48,12 +50,24 @@ enum Close {
     Drop,
 }
 
+/// How a call of a run commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Commit {
+    /// The call does not commit.
+    No,
+    /// The call commits.
+    Yes,
+    /// The call starts a commit, and returns while the commit waits for its
+    /// serve. The commit then fails, and it changes no object.
+    Left,
+}
+
 /// A script of one run. Each call names the definitions that it uses and
-/// whether it commits. Each definition has a `max_size` and a
-/// `max_messages`. The script names how the run closes.
+/// how it commits. Each definition has a `max_size` and a `max_messages`.
+/// The script names how the run closes.
 #[derive(Clone, Debug)]
 struct Script {
-    calls: Vec<([bool; OBJECTS], bool)>,
+    calls: Vec<([bool; OBJECTS], Commit)>,
     limits: [(Option<NonZeroUsize>, Option<NonZeroUsize>); OBJECTS],
     close: Close,
 }
@@ -67,7 +81,11 @@ impl Arbitrary for Script {
                 (limit(), limit())
             }),
             calls: (0..len)
-                .map(|_| (from_fn(|_| bool::arbitrary(g)), bool::arbitrary(g)))
+                .map(|_| {
+                    let commits = [Commit::No, Commit::Yes, Commit::Left];
+                    let commit = *g.choose(&commits).unwrap_or(&Commit::No);
+                    (from_fn(|_| bool::arbitrary(g)), commit)
+                })
                 .collect(),
             close: *g
                 .choose(&[Close::End, Close::Abort, Close::Drop])
@@ -122,7 +140,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         .open_run(&RunIds::for_test());
 
     let mut leaked = None;
-    for (index, &(used, checkpoint)) in script.calls.iter().enumerate() {
+    for (index, &(used, how)) in script.calls.iter().enumerate() {
         if index > 0 {
             next_call(&context).await;
         }
@@ -134,10 +152,12 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
             for id in (0..OBJECTS).filter(|&id| used[id]) {
                 S::hold(&holding, handles, id, index, Fault::default()).await?;
             }
-            if checkpoint {
-                commit(&holding)
+            match how {
+                Commit::No => {}
+                Commit::Yes => commit(&holding)
                     .await
-                    .map_err(|_| ProbeError(ErrorCategory::Terminal))?;
+                    .map_err(|_| ProbeError(ErrorCategory::Terminal))?,
+                Commit::Left => drop(poll!(pin!(commit(&holding)))),
             }
             Ok::<_, ProbeError>(())
         })
@@ -208,8 +228,9 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
 /// retires the current object. The accesses of a call come before its commit.
 fn objects(script: &Script, id: usize, ran: usize) -> Vec<(usize, bool)> {
     let mut objects: Vec<(usize, bool)> = Vec::new();
-    for (index, (uses, checkpoint)) in script.calls[..ran].iter().enumerate() {
+    for (index, (uses, how)) in script.calls[..ran].iter().enumerate() {
         let current = objects.last_mut().filter(|(_, retired)| !retired);
+        let checkpoint = &(*how == Commit::Yes);
         match current {
             Some(object) if *checkpoint => object.1 = true,
             None if uses[id] => objects.push((index, *checkpoint)),

@@ -410,7 +410,7 @@ impl<'a> AttemptView<'a> {
         loop {
             let mut served = pin!(gate.changed.notified());
             served.as_mut().enable();
-            let deposited = {
+            let replaced = {
                 let mut guard = gate.state.lock();
                 let write = guard.access(self.scope) == Access::Write;
                 let state = &mut *guard;
@@ -438,10 +438,10 @@ impl<'a> AttemptView<'a> {
                 if tickets.done >= ticket {
                     return Ok(emptied());
                 }
-                let deposit = access.take().map(|access| (ticket, access));
-                deposit.map(|deposit| replace(&mut state.access, deposit))
+                let locks = access.take().map(|access| (ticket, access));
+                locks.map(|locks| replace(&mut state.access, locks))
             };
-            drop(deposited);
+            drop(replaced);
             gate.asked.notify_waiters();
             served.await;
         }

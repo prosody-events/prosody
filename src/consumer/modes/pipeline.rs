@@ -299,7 +299,10 @@ where
                 PartitionProviders {
                     triggers: components.trigger,
                     state: components.state,
-                    strategy: Runs::new(setup.common.scheduler.max_run_length),
+                    strategy: Runs::new(
+                        MaxUncommitted::new(setup.consumer, &setup.common.scheduler)
+                            .run_length(&setup.common.scheduler),
+                    ),
                 },
                 handler,
                 response,

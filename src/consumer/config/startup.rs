@@ -58,7 +58,7 @@ impl FlushBudget {
 
 /// The `max_uncommitted` of a consumer: the value that the user set, or else
 /// a derived value. The derived value is the largest of 64, twice
-/// `max_concurrency`, and twice `max_run_length`, at most
+/// `max_concurrency`, and twice a `max_run_length` that the user set, at most
 /// [`MAX_UNCOMMITTED`]. A run and the backlog behind it share this value,
 /// and each merger member keeps one permit. So twice the run length keeps half
 /// of the permits for other keys.
@@ -77,7 +77,7 @@ impl MaxUncommitted {
         Self(consumer.max_uncommitted.unwrap_or_else(|| {
             scheduler
                 .max_concurrency
-                .max(scheduler.max_run_length)
+                .max(scheduler.max_run_length.unwrap_or(0))
                 .saturating_mul(2)
                 .clamp(MIN_DERIVED_UNCOMMITTED, MAX_UNCOMMITTED)
         }))
@@ -92,6 +92,13 @@ impl MaxUncommitted {
     pub(crate) fn get(self) -> usize {
         self.0
     }
+
+    /// The run length: the value that the user set, or else half of this
+    /// value, at least 1. An unset run length therefore always passes
+    /// [`check`].
+    pub(crate) fn run_length(self, scheduler: &SchedulerConfiguration) -> usize {
+        scheduler.max_run_length.unwrap_or(self.0 / 2).max(1)
+    }
 }
 
 /// Checks each rule that a consumer needs before it starts, and returns the
@@ -102,8 +109,8 @@ impl MaxUncommitted {
 ///
 /// A consumer starts only with a flush budget above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
-/// Otherwise one run can hold every message permit. Inside the range of the
-/// run length, only a set value can be below it.
+/// Otherwise one run can hold every message permit. Only a run length that
+/// the user set can break this rule.
 ///
 /// # Errors
 ///
@@ -115,8 +122,8 @@ pub(crate) fn check(
     let stall = consumer.stall_threshold;
     let budget = FlushBudget::new(common.timeout.effective(stall), stall);
 
-    let run_length = common.scheduler.max_run_length;
     let max_uncommitted = MaxUncommitted::new(consumer, &common.scheduler);
+    let run_length = max_uncommitted.run_length(&common.scheduler);
     let runs = (run_length > 1 && max_uncommitted.0 < run_length.saturating_mul(2)).then_some(
         StartupRule::MaxUncommitted {
             value: max_uncommitted.0,
@@ -140,7 +147,8 @@ pub(crate) fn log_start(
 ) {
     info!(
         release = env!("CARGO_PKG_VERSION"),
-        max_run_length = scheduler.map_or(1, |scheduler| scheduler.max_run_length) as i64,
+        max_run_length =
+            scheduler.map_or(1, |scheduler| max_uncommitted.run_length(scheduler)) as i64,
         max_uncommitted = max_uncommitted.0 as i64,
         max_uncommitted_derived = consumer.max_uncommitted.is_none(),
         "Prosody starts a consumer"

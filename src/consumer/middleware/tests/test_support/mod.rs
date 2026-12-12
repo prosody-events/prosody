@@ -183,7 +183,9 @@ mod context;
 /// Fault slots, error categories, and settlement records.
 pub(crate) mod faults;
 pub use context::*;
+mod fixtures;
 mod handlers;
+pub use fixtures::*;
 pub use handlers::*;
 mod recording_state;
 pub use recording_state::*;
