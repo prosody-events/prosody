@@ -3,7 +3,6 @@
 
 use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
-use crate::timers::store::SegmentVersion;
 use humantime::format_duration;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
@@ -138,14 +137,12 @@ pub(crate) fn log_start(
     consumer: &ConsumerConfiguration,
     scheduler: Option<&SchedulerConfiguration>,
     max_uncommitted: MaxUncommitted,
-    segment_version: SegmentVersion,
 ) {
     info!(
         release = env!("CARGO_PKG_VERSION"),
         max_run_length = scheduler.map_or(1, |scheduler| scheduler.max_run_length) as i64,
         max_uncommitted = max_uncommitted.0 as i64,
         max_uncommitted_derived = consumer.max_uncommitted.is_none(),
-        ?segment_version,
         "Prosody starts a consumer"
     );
 

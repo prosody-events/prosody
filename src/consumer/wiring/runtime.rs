@@ -99,12 +99,7 @@ where
         scheduler,
         max_uncommitted,
     } = services;
-    startup::log_start(
-        consumer_config,
-        scheduler,
-        max_uncommitted,
-        providers.strategy.segment_version(),
-    );
+    startup::log_start(consumer_config, scheduler, max_uncommitted);
 
     let watermark_version: Arc<WatermarkVersion> = Arc::default();
     let shutdown: Arc<AtomicBool> = Arc::default();

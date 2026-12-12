@@ -12,8 +12,8 @@
 -- row of a release without runs, and readers treat it as an empty list.
 --
 -- Compatibility with older releases:
---   Additive. Older releases select columns by name, so they never read it. A
---   partition whose rows can carry a list is at timer segment version 5, which
---   older releases refuse.
+--   Additive. Older releases select columns by name, so they never read it.
+--   A consumer of this release migrates each partition to timer segment
+--   version 5 when it takes the partition, and older releases refuse version 5.
 
 ALTER TABLE {{KEYSPACE}}.{{TABLE_KEYED_STATE_CELL}} ADD run_dedup_ids blob;

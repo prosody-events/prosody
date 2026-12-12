@@ -58,9 +58,16 @@ pub mod tests;
 
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
-/// Unknown versions prevent acquisition. A stored version never decreases.
+/// Unknown versions prevent acquisition. Acquisition migrates every older
+/// version to V5, and new segments start at V5, so a partition holds one
+/// layout and one commit rule.
+/// - V1: Legacy schema without `timer_type` field
+/// - V2: Schema with `timer_type` field; `state` MAP may be absent for
+///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
+/// - V3: Post-migration schema; `state` MAP is always populated, so NULL
+///   unambiguously means 0 timers
 #[repr(i8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentVersion {
     /// V1 schema without `timer_type` field.
     V1 = 1,
@@ -70,9 +77,9 @@ pub enum SegmentVersion {
     V3 = 3,
     /// Collection promotes commit events. No operation arms `StateRecovery`.
     V4 = 4,
-    /// A keyed-state Committed or Staged row may carry later ids. A release
-    /// that does not know V5 refuses the partition, so it never retires only
-    /// the first message of a committed run.
+    /// A keyed-state Committed or Staged row can name every message of a
+    /// run. A release that does not know V5 refuses the partition, because
+    /// it would see only the first message of a run as saved.
     V5 = 5,
 }
 
@@ -106,7 +113,9 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), 4 (V4), or 5 (V5)",
+            "the partition has timer segment version {}, and this release knows versions 1 to \
+             5. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
+             consumer to the release that the other consumers of its group run",
             self.0
         )
     }
@@ -184,9 +193,10 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// Canonical per-Kafka-partition segment, layout V4. The name is
+    /// Canonical per-Kafka-partition segment, layout V5. The name is
     /// `{group}:{topic}/{partition}`, and the id is `UUIDv5(NAMESPACE_URL,
-    /// name)`. Both are frozen on-disk contracts, checked by `segment_ids_frozen`.
+    /// name)`. Both are frozen on-disk contracts, checked by
+    /// `segment_ids_frozen`.
     ///
     /// The partition loop creates this segment once at acquisition.
     /// State admission receives the resulting trigger store.
@@ -202,7 +212,7 @@ impl Segment {
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()),
             name,
             slab_size,
-            version: SegmentVersion::V4,
+            version: SegmentVersion::V5,
         }
     }
 }
@@ -332,13 +342,6 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
 
     /// Persists this store's segment metadata.
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Writes the version of this store's segment row. The segment row must
-    /// exist.
-    fn update_segment_version(
-        &self,
-        version: SegmentVersion,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     // ===================================================================
     // Slab Query Operations - Used by Loader

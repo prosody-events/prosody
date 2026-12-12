@@ -18,7 +18,7 @@ use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::PartitionStateManager;
 use crate::state::session::EventSession;
-use crate::timers::store::{SegmentVersion, TriggerStore};
+use crate::timers::store::TriggerStore;
 use crate::{EventIdentity, EventType};
 
 /// The dispatch strategy of a partition loop for the handler `T`.
@@ -28,11 +28,6 @@ use crate::{EventIdentity, EventType};
 /// dispatches singles. The consumer mode makes the choice once for each
 /// partition.
 pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static {
-    /// The lowest timer segment version of the partition. A partition that
-    /// can write the later dedup ids of a run needs V5, so a release that
-    /// does not know them refuses it.
-    fn segment_version(self) -> SegmentVersion;
-
     /// Processes `events` until the stream ends or the partition drains.
     fn process<S, M, Q>(
         self,
@@ -53,10 +48,6 @@ pub(crate) trait Strategy<T: EventHandler + Sync>: Copy + Send + Sync + 'static 
 }
 
 impl<T: EventHandler + Sync> Strategy<T> for Singles {
-    fn segment_version(self) -> SegmentVersion {
-        SegmentVersion::V4
-    }
-
     async fn process<S, M, Q>(
         self,
         handler: &T,
@@ -84,10 +75,6 @@ impl<T> Strategy<T> for Option<Runs>
 where
     T: RunHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
 {
-    fn segment_version(self) -> SegmentVersion {
-        self.map_or(SegmentVersion::V4, |_| SegmentVersion::V5)
-    }
-
     async fn process<S, M, Q>(
         self,
         handler: &T,

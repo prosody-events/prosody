@@ -41,7 +41,7 @@ mod tombstones;
 
 /// Creates a test store and segment, returning `(store, segment_id)`.
 async fn setup_test_store(name: &str) -> Result<(CassandraTriggerStore, SegmentId)> {
-    setup_test_store_with_version(name, SegmentVersion::V4).await
+    setup_test_store_with_version(name, SegmentVersion::V5).await
 }
 
 /// Creates a test store and segment with the given version, returning `(store,
@@ -84,12 +84,15 @@ trigger_store_tests!(
     integration_test_count(25)
 );
 
-/// Acquisition stamps V4 durably and rejects an unknown future layout.
+/// Acquisition raises a V3, V4, or V5 segment to V5 durably, and a repeat
+/// acquisition keeps V5. Acquisition rejects an unknown later version, as a
+/// release that does not know V5 rejects V5.
 #[test]
 fn prop_segment_layout_fence() {
-    async fn run(slab_size: u16) -> Result<bool> {
+    async fn run(slab_size: u16, start: u8) -> Result<bool> {
         use crate::error::{ClassifyError, ErrorCategory};
-        let (store, id) = setup_test_store_with_version("layout-fence", SegmentVersion::V3).await?;
+        let start = SegmentVersion::try_from(3 + (start % 3).cast_signed())?;
+        let (store, id) = setup_test_store_with_version("layout-fence", start).await?;
         let slab_size = CompactDuration::new(u32::from(slab_size).max(1));
         let segment = Segment {
             slab_size,
@@ -98,16 +101,18 @@ fn prop_segment_layout_fence() {
         store
             .update_segment_slab_size(&StoredSegment::from(segment))
             .await?;
-        let acquired = store
-            .get_segment()
-            .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("segment missing"))?;
-        assert_eq!(acquired.into_parts().0.version, SegmentVersion::V4);
-        let durable = store
-            .get_segment_unchecked(&id)
-            .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("segment missing"))?;
-        assert_eq!(durable.into_parts().0.version, SegmentVersion::V4);
+        for _ in 0_u8..2 {
+            let acquired = store
+                .get_segment()
+                .await?
+                .ok_or_else(|| color_eyre::eyre::eyre!("segment missing"))?;
+            assert_eq!(acquired.into_parts().0.version, SegmentVersion::V5);
+            let durable = store
+                .get_segment_unchecked(&id)
+                .await?
+                .ok_or_else(|| color_eyre::eyre::eyre!("segment missing"))?;
+            assert_eq!(durable.into_parts().0.version, SegmentVersion::V5);
+        }
         store
             .session()
             .execute_unpaged(&store.queries().update_segment_version, (6_i8, id))
@@ -121,12 +126,12 @@ fn prop_segment_layout_fence() {
         store.delete_segment().await?;
         Ok(true)
     }
-    fn property(size: u16) -> Result<bool> {
-        TEST_RUNTIME.block_on(run(size))
+    fn property(size: u16, start: u8) -> Result<bool> {
+        TEST_RUNTIME.block_on(run(size, start))
     }
     quickcheck::QuickCheck::new()
         .tests(integration_test_count(25))
-        .quickcheck(property as fn(u16) -> Result<bool>);
+        .quickcheck(property as fn(u16, u8) -> Result<bool>);
 }
 
 #[tokio::test]
@@ -380,7 +385,8 @@ async fn test_provider_creates_independent_stores() -> Result<()> {
     let times: Vec<CompactDateTime> = ops_b.get_key_times(tt, &key).try_collect().await?;
     assert_eq!(times, vec![t1], "store B should read t1 via shared session");
 
-    // After the read, store B's cache should now be warm (Inline cached from DB).
+    // After the read, store B's cache should now be warm (Inline cached from
+    // DB).
     let warm_b = ops_b.state_cache.get(&cache_key);
     assert!(warm_b.is_some(), "store B cache should be warm after read");
     let warm_b_state = warm_b.as_ref().map(|h| h.try_lock().map(|g| g.clone()));

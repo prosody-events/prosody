@@ -81,8 +81,8 @@ impl<M> Gather<M> for Singles {
 
 impl Runs {
     /// The run strategy for `max_run_length`, or `None` at 1, where the
-    /// partition dispatches singles. The configuration's range rule admits 1
-    /// to 128, and it runs before this constructor.
+    /// partition dispatches singles. The configuration's range rule rejects
+    /// 0, and it runs before this constructor.
     pub(crate) fn new(max_run_length: usize) -> Option<Self> {
         (max_run_length > 1).then_some(Self {
             limit: max_run_length,

@@ -27,7 +27,7 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::{SegmentVersion, TriggerStore};
+use crate::timers::store::TriggerStore;
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
@@ -52,8 +52,6 @@ pub struct TimerManagerConfig<T> {
     pub telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     pub source: Arc<str>,
-    /// The lowest timer segment version. The bootstrap raises a lower stored one.
-    pub segment_version: SegmentVersion,
 }
 
 /// Manages timer scheduling, storage, and delivery for a specific segment.
@@ -115,7 +113,7 @@ where
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
         // Ensure the segment exists in persistent storage.
-        let segment = get_or_create_segment(&config.store, config.segment_version).await?;
+        let segment = get_or_create_segment(&config.store).await?;
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.

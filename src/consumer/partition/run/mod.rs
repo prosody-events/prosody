@@ -244,8 +244,9 @@ where
     }
 }
 
-/// Whether two ids of `ids` are equal. A run holds at most 128 ids, so the
-/// pairwise check costs at most 8128 comparisons and allocates nothing.
+/// Whether two ids of `ids` are equal. A run holds at most half of
+/// `max_uncommitted`, which is 512 ids, so the pairwise check allocates
+/// nothing and costs at most 130,816 comparisons.
 fn repeats(ids: &RunIds) -> bool {
     ids.iter()
         .enumerate()

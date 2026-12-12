@@ -250,6 +250,7 @@ async fn open_interval_closed_on_completion() -> Result<()> {
 
     let telemetry = Telemetry::new();
     let config = MonopolizationConfiguration::builder()
+        .enabled(true)
         .window_duration(Duration::from_secs(100))
         .build()?;
     let middleware = MonopolizationMiddleware::new(&config, &telemetry)?;

@@ -88,13 +88,13 @@ pub(crate) fn test_semaphores() -> Arc<TimerSemaphores> {
     }))
 }
 
-/// Fresh V4 [`Segment`] with a random id.
+/// Fresh V5 [`Segment`] with a random id.
 pub(crate) fn test_segment(name: &str, slab_size: impl Into<CompactDuration>) -> Segment {
     Segment {
         id: Uuid::new_v4(),
         name: name.to_owned(),
         slab_size: slab_size.into(),
-        version: SegmentVersion::V4,
+        version: SegmentVersion::V5,
     }
 }
 
@@ -146,8 +146,8 @@ pub(crate) async fn setup_timer_manager_at(
 }
 
 /// Stores the segment of `store` with each past slab owned, so a manager
-/// that starts on this store fires a past timer immediately. Returns a time two slabs
-/// before now. Call it before the manager starts.
+/// that starts on this store fires a past timer immediately. Returns a time two
+/// slabs before now. Call it before the manager starts.
 ///
 /// # Errors
 ///
@@ -180,7 +180,6 @@ pub(crate) async fn setup_timer_manager_with_store<T: TriggerStore>(
         store,
         telemetry: telemetry.partition_sender(Topic::from("test"), 0),
         source: Arc::from(""),
-        segment_version: SegmentVersion::V4,
     };
 
     let (stream, manager) = TimerManager::new(

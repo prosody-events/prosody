@@ -17,7 +17,7 @@ use strum::VariantArray;
 /// Verifies that segment metadata is correct after migration, and returns the
 /// slab watermark.
 ///
-/// Expected: version V4, the target slab size, the model slab watermark, and
+/// Expected: version V5, the target slab size, the model slab watermark, and
 /// the initial name (not for V1).
 pub(super) fn verify_segment_metadata(
     segment: Option<StoredSegment>,
@@ -334,16 +334,15 @@ pub(super) async fn verify_cleanup(
 ///   (data moved into the state MAP column).
 /// - ≥2 triggers → state is `Overflow`, and clustering rows remain.
 ///
-/// Applies to both V1-initial (V1→V2→V3) and V2-initial (V2→V3) segments.
-/// V3-initial segments already have correct state; they are skipped here since
-/// the state column was populated by the original write path, not by backfill.
+/// Applies to V1-initial and V2-initial segments, which the backfill fills.
+/// The write path filled the state of a V3 or later segment, so the check
+/// skips it.
 pub(super) async fn verify_key_state_invariant(
     store: &TableAdapter<CassandraTriggerStore>,
     model: &MigrationModel,
     initial_version: SegmentVersion,
 ) -> color_eyre::Result<()> {
-    // Only verify for segments that went through backfill (V1 and V2 initials).
-    if initial_version == SegmentVersion::V3 {
+    if !matches!(initial_version, SegmentVersion::V1 | SegmentVersion::V2) {
         return Ok(());
     }
 

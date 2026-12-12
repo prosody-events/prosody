@@ -1,7 +1,7 @@
 //! Property-based tests for timer store migration.
 //!
-//! Tests V1→V2 schema migration, V2→V3 key state backfill, and slab size
-//! migration using random scenarios to verify all migration invariants.
+//! Tests V1→V2 schema migration, V2→V3 key state backfill, the raise of every
+//! older version to V5, and slab size migration, over random scenarios.
 
 use super::test_cassandra_config;
 use crate::Key;
@@ -70,11 +70,13 @@ impl Arbitrary for MigrationTestInput {
         // Generate random segment name
         let segment_name = format!("segment-{}", u8::arbitrary(g) % 100);
 
-        // Randomly choose initial version (33% V1, 33% V2, 33% V3)
-        let initial_version = match u8::arbitrary(g) % 3 {
+        // Each stored version is equally likely.
+        let initial_version = match u8::arbitrary(g) % 5 {
             0 => SegmentVersion::V1,
             1 => SegmentVersion::V2,
-            _ => SegmentVersion::V3,
+            2 => SegmentVersion::V3,
+            3 => SegmentVersion::V4,
+            _ => SegmentVersion::V5,
         };
 
         // Slab sizes run from 1 second to 7 days, which avoids TTL overflow.
@@ -159,12 +161,11 @@ impl MigrationModel {
     ///
     /// Applies migration transformation rules:
     /// - V1→V2: All triggers become Application type
-    /// - V2→V3: Timer types preserved, segment version bumped to V3
+    /// - V2→V3: Timer types preserved
+    /// - Every version ends at V5
     #[must_use]
     pub fn from_input(input: &MigrationTestInput) -> Self {
-        // V1 goes V1→V2→V3 (both phases run sequentially).
-        // V2 goes V2→V3. V3 stays V3 (no migration needed).
-        let expected_version = SegmentVersion::V4;
+        let expected_version = SegmentVersion::V5;
 
         let segment = Segment {
             id: input.segment_id,
@@ -385,7 +386,8 @@ pub async fn prop_migration_invariants(
         }
         SegmentVersion::V2 => {
             // Write true V2 layout: clustering rows + slab entries, no state
-            // MAP entries.  backfill_key_state must populate state from scratch.
+            // MAP entries.  backfill_key_state must populate state from
+            // scratch.
             let config = test_cassandra_config(TEST_KEYSPACE);
             let cassandra_base = CassandraStore::new(&config).await?;
             let segment = Segment {
@@ -399,15 +401,16 @@ pub async fn prop_migration_invariants(
                     .await?;
             setup_v2_state(&cassandra_store, &input).await?;
         }
-        SegmentVersion::V3 | SegmentVersion::V4 | SegmentVersion::V5 => {
-            // Write V3 layout: triggers go through the full state-aware path.
+        version @ (SegmentVersion::V3 | SegmentVersion::V4 | SegmentVersion::V5) => {
+            // V3 and later share one timer layout: triggers go through the
+            // full state-aware path.
             let config = test_cassandra_config(TEST_KEYSPACE);
             let cassandra_base = CassandraStore::new(&config).await?;
             let segment = Segment {
                 id: input.segment_id,
                 name: input.segment_name.clone(),
                 slab_size: input.initial_slab_size,
-                version: SegmentVersion::V3,
+                version,
             };
             let cassandra_store =
                 CassandraTriggerStore::with_store(cassandra_base, &config.keyspace, segment)
@@ -424,7 +427,7 @@ pub async fn prop_migration_invariants(
         id: input.segment_id,
         name: String::new(),
         slab_size: input.target_slab_size,
-        version: SegmentVersion::V3,
+        version: SegmentVersion::V5,
     };
 
     // Anchor the seed TTL in the initial slab size, because a target-size

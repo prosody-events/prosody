@@ -51,9 +51,14 @@ pub struct MonopolizationConfiguration {
     /// When disabled, the monopolization middleware is entirely bypassed and
     /// all messages/timers pass through to the inner handler without checks.
     ///
+    /// Detection is off by default. A key with a steady backlog spends most
+    /// of the window in its handler, so detection would defer the keys that
+    /// runs process fastest. Turn it on when a slow handler on one key must
+    /// not hold the slots of its partition.
+    ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_ENABLED`
-    /// Default: true
-    #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_ENABLED\", true)?")]
+    /// Default: false
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_ENABLED\", false)?")]
     pub enabled: bool,
 
     /// Threshold for monopolization detection.

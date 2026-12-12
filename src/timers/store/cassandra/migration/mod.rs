@@ -108,9 +108,12 @@ pub(crate) async fn migrate_segment_if_needed(
         stored.segment = migrate_key_states(store, stored.segment).await?;
     }
 
-    if stored.segment.version == SegmentVersion::V3 {
-        store.update_segment_version(SegmentVersion::V4).await?;
-        stored.segment.version = SegmentVersion::V4;
+    if matches!(
+        stored.segment.version,
+        SegmentVersion::V3 | SegmentVersion::V4
+    ) {
+        store.update_segment_version(SegmentVersion::V5).await?;
+        stored.segment.version = SegmentVersion::V5;
     }
 
     Ok(stored)
@@ -189,17 +192,20 @@ pub(crate) async fn migrate_segment_version(
                             v1_trigger.context,
                         );
 
-                        // Recalculate slab based on trigger time and segment slab_size.
-                        // Since slab_size is unchanged during version migration, this produces
-                        // the same slab_id as V1, so slab metadata row already exists.
+                        // Recalculate slab based on trigger time and segment
+                        // slab_size. Since slab_size is unchanged during
+                        // version migration, this produces the same slab_id as
+                        // V1, so slab metadata row already exists.
                         let target_slab = Slab::from_time(slab_size, v2_trigger.time);
 
                         // Write to V2 tables (slab and key indices).
-                        // Use add_key_trigger_clustering (not upsert_key_trigger) to
-                        // write directly to clustering rows without touching the state
-                        // column. V2→V3 migration (migrate_key_states) will backfill
-                        // the state column afterward, which handles the case of multiple
-                        // concurrent writes for the same (key, timer_type).
+                        // Use add_key_trigger_clustering (not
+                        // upsert_key_trigger) to write directly to clustering
+                        // rows without touching the state column. V2→V3
+                        // migration (migrate_key_states) will backfill
+                        // the state column afterward, which handles the case of
+                        // multiple concurrent writes for the same (key,
+                        // timer_type).
                         try_join!(
                             store.insert_slab_trigger(target_slab, v2_trigger.clone()),
                             store.add_key_trigger_clustering(&segment_id, v2_trigger),
@@ -216,8 +222,9 @@ pub(crate) async fn migrate_segment_version(
     })
     .await?;
 
-    // Phase 3: Update segment version (atomic marker indicating migration complete)
-    // This is the critical point - after this, the system uses v2 tables
+    // Phase 3: Update segment version (atomic marker indicating migration
+    // complete) This is the critical point - after this, the system uses v2
+    // tables
     store.update_segment_version(SegmentVersion::V2).await?;
 
     info!("Successfully migrated segment {segment_id} from V1 to V2");

@@ -188,20 +188,15 @@ pub struct SchedulerConfiguration {
     ///
     /// This value is the most messages in one run. A run takes only the
     /// messages that already wait, and it can end early. For example, with a
-    /// value of 16 and 40 messages queued for one key, Prosody processes runs
-    /// of 16, 16, and 8. The value 1 turns runs off. To turn runs on, use 16.
-    ///
-    /// Turn runs on in a deploy that changes only this value. Do it after
-    /// every consumer of the group runs a release that supports runs. An older
-    /// release cannot process a partition that a consumer with runs on already
-    /// owned. Setting the value back to 1 does not change this. When runs are
-    /// on, a `max_uncommitted` that the user sets must be at least twice this
-    /// value, or the consumer does not start.
+    /// value of 32 and 80 messages queued for one key, Prosody processes runs
+    /// of 32, 32, and 16. The value 1 turns runs off. When runs are on,
+    /// `max_uncommitted` must be at least twice this value, or the consumer
+    /// does not start. So the largest value that starts is 512.
     ///
     /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
-    /// Default: 1
-    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_RUN_LENGTH\", 1)?")]
-    #[validate(range(min = 1_usize, max = 128_usize))]
+    /// Default: 32, half of the default `max_uncommitted`
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_RUN_LENGTH\", 32)?")]
+    #[validate(range(min = 1_usize))]
     pub max_run_length: usize,
 }
 

@@ -33,9 +33,9 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::keyed::{Gather, Runs, Singles, Unit};
-use crate::consumer::partition::{ShutdownPhase, Strategy};
+use crate::consumer::partition::keyed::{Gather, Runs, Unit};
 use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
@@ -51,7 +51,6 @@ use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::{StateKey, StateName};
 use crate::subsystem::SubsystemName;
 use crate::timers::TimerType;
-use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
@@ -374,27 +373,6 @@ impl Codec for IndexCodec {
     fn serialize_ref(&mut self, payload: &usize, buf: &mut Vec<u8>) -> Result<(), Infallible> {
         buf.extend_from_slice(&payload.to_le_bytes());
         Ok(())
-    }
-}
-
-/// `Singles` and a run limit below 2 keep timer segment version V4. Runs raise
-/// it to V5.
-#[test]
-fn version_follows_the_run_limit() {
-    assert_eq!(
-        Strategy::<Stack>::segment_version(Singles),
-        SegmentVersion::V4
-    );
-    for limit in 0..=128 {
-        let expected = if limit > 1 {
-            SegmentVersion::V5
-        } else {
-            SegmentVersion::V4
-        };
-        assert_eq!(
-            Strategy::<Stack>::segment_version(Runs::new(limit)),
-            expected
-        );
     }
 }
 

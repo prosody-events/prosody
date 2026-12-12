@@ -143,7 +143,7 @@ fn subscribe_checks_the_configuration_and_stays_configured() -> Result<()> {
     let mut timeout = TimeoutConfiguration::builder();
     timeout.timeout(Some(Duration::ZERO));
     let mut scheduler = SchedulerConfiguration::builder();
-    scheduler.max_run_length(600_usize);
+    scheduler.max_run_length(0_usize);
     let cases = [
         (
             "zero-flush-budget",

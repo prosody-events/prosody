@@ -24,7 +24,7 @@ struct Startup {
     stall: Duration,
     /// `None` takes the default timeout of the stall threshold.
     timeout: Option<Duration>,
-    /// `max_run_length`, also outside its range of 1 to 128.
+    /// `max_run_length`, also 0, which its range rule rejects.
     run_length: usize,
     concurrency: usize,
     /// `None` derives `max_uncommitted`.
@@ -54,11 +54,11 @@ impl Arbitrary for Startup {
         };
         let run_length = match u8::arbitrary(g) % 4 {
             0 => 1,
-            1 => usize::from(u8::arbitrary(g) % 128) + 1,
-            2 => 128,
+            1 => usize::from(u8::arbitrary(g)) + 1,
+            2 => step(g, 512),
             _ => match u8::arbitrary(g) % 3 {
                 0 => 0,
-                1 => 129,
+                1 => usize::from(u16::arbitrary(g)),
                 _ => usize::MAX,
             },
         };
@@ -182,15 +182,15 @@ fn prop_startup_check(input: Startup) -> Result<()> {
 
 /// A pipeline constructor checks the range of the run length before the
 /// startup rules, and it returns the error of the startup check. It starts
-/// when every rule holds, also at a run length of 128 with monopolization
-/// detection on. One mode is enough, because each mode builds its state
-/// through the same checks.
+/// when every rule holds, also at the largest run length, 512, with
+/// monopolization detection on. One mode is enough, because each mode builds
+/// its state through the same checks.
 #[tokio::test]
 async fn pipeline_takes_the_startup_checks() -> Result<()> {
-    let (_, built) = pipeline(129, Some(64), None).await?;
+    let (_, built) = pipeline(0, Some(64), None).await?;
     ensure!(
         matches!(built, Err(ConsumerError::Configuration(_))),
-        "a run length of 129 gave {built:?}"
+        "a run length of 0 gave {built:?}"
     );
 
     let stall = consumer_config("startup-wiring")?.stall_threshold;
@@ -203,7 +203,7 @@ async fn pipeline_takes_the_startup_checks() -> Result<()> {
         "the pipeline gave {built:?}, not the error of the check {checked:?}"
     );
 
-    let (_, built) = pipeline(128, None, None).await?;
+    let (_, built) = pipeline(512, None, None).await?;
     ensure!(built.is_ok(), "the pipeline failed with {built:?}");
     Ok(())
 }

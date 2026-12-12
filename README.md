@@ -33,7 +33,7 @@ chain. Handler timeouts cancel handlers that exceed their deadline, preventing a
 - **Timer System**: Persistent scheduled execution backed by Cassandra or in-memory store.
 - **Keyed State**: Durable Value, Map, Set, and Deque collections scoped to each Kafka message key.
 - **Quality of Service**: Fair scheduling limits concurrency and prevents failures from starving fresh traffic. Pipeline
-  mode adds deferred retry and monopolization detection.
+  mode adds deferred retry and optional monopolization detection.
 - **Deferred Retry**: Moves transiently-failing keys to timer-based retry, unblocking the partition to continue
   processing other keys (Pipeline mode).
 - **Message Deduplication**: Two-tier cache (in-memory + Cassandra) reduces duplicate processing on a best-effort basis. Source-system headers
@@ -454,7 +454,7 @@ indexer, a database transaction for each attempt, and a transaction that stays o
 ## Quality of Service
 
 All modes use **fair scheduling** to limit concurrency and distribute execution time. Pipeline mode adds **deferred
-retry** and **monopolization detection**.
+retry** and optional **monopolization detection**.
 
 ### Fair Scheduling (All Modes)
 
@@ -485,7 +485,9 @@ partition, applying backpressure.
 
 ### Monopolization Detection (Pipeline Mode)
 
-Rejects keys that consume too much execution time.
+Rejects keys that consume too much execution time. It is off by default. A key with a steady backlog uses most of the
+window, so detection would defer the keys that runs process fastest. Turn it on with `PROSODY_MONOPOLIZATION_ENABLED`
+when a slow handler on one key must not hold the slots of its partition.
 
 The middleware tracks per-key execution time in 5-minute rolling windows. Keys exceeding 90% of window time are rejected
 with a transient error, routing them through defer.
@@ -494,7 +496,7 @@ with a transient error, routing them through defer.
 
 ### Pipeline Mode
 
-All messages must be processed. Retries indefinitely. Uses defer and monopolization detection.
+All messages must be processed. Retries indefinitely. Uses defer, and monopolization detection when you turn it on.
 
 ```text
 Kafka → Retry → Defer → Monopolization → Deduplication → Cancellation → Scheduler → Timeout → Telemetry → Handler

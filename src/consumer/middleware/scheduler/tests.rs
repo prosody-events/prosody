@@ -51,15 +51,16 @@ fn settlement_classification_table() {
     assert_eq!(Probe::settlement(inner_err.as_ref()), Settlement::Bypassed);
 }
 
-/// The run limit accepts 1 to 128 and rejects every other value.
+/// The run limit rejects 0 and accepts every larger value. The startup check
+/// bounds it from above through `max_uncommitted`.
 #[test]
-fn max_run_length_accepts_1_to_128() -> Result<()> {
-    for limit in 0..=256 {
+fn max_run_length_rejects_only_zero() -> Result<()> {
+    for limit in (0..=1_024).chain([usize::MAX]) {
         let config = SchedulerConfiguration::builder()
             .max_run_length(limit)
             .build()?;
         ensure!(
-            config.validate().is_ok() == (1..=128).contains(&limit),
+            config.validate().is_ok() == (limit > 0),
             "the validator gave the wrong answer for {limit}"
         );
     }
