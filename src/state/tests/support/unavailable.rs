@@ -45,6 +45,8 @@ pub struct UnavailableState<P> {
     stage: Duration,
     /// Whether an attempt stage returned. Clones share it.
     staged: Arc<AtomicBool>,
+    /// The dedup id of the event, if it has one.
+    marker: Option<MessageMarker>,
 }
 
 impl<P> UnavailableState<P>
@@ -63,6 +65,7 @@ where
             status: StageStatus::Ready,
             stage: Duration::ZERO,
             staged: Arc::new(AtomicBool::new(false)),
+            marker: None,
         }
     }
 
@@ -76,6 +79,15 @@ where
     #[must_use]
     pub fn with_status(self, status: StageStatus) -> Self {
         Self { status, ..self }
+    }
+
+    /// The stub of the event whose dedup id is `marker`.
+    #[must_use]
+    pub fn with_marker(self, marker: MessageMarker) -> Self {
+        Self {
+            marker: Some(marker),
+            ..self
+        }
     }
 
     /// The stub whose attempt stages take `stage` before they return.
@@ -370,8 +382,8 @@ where
 {
     fn set_reload_marker(&self, _marker: MessageMarker) {}
 
+    /// `None` unless [`Self::with_marker`] set it.
     fn message_marker(&self) -> Option<MessageMarker> {
-        // Stateless: no event identity, so nothing filters or records.
-        None
+        self.marker
     }
 }

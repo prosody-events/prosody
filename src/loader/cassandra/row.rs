@@ -27,6 +27,7 @@ pub(crate) type StoredRow = (
     Option<(i16, Bytes)>,
     Option<StoredRequest>,
     Option<HashMap<String, String>>,
+    Option<String>,
 );
 
 /// One cached record as the durable tier stores it.
@@ -35,7 +36,8 @@ pub(crate) type StoredRow = (
 /// them. The payload holds the codec bytes in the keyed-state cell encoding,
 /// with the [`Encoding`] in the same column, so a payload always has its
 /// encoding. A `None` payload marks an excise record. A `None` request marks
-/// a record without a request.
+/// a record without a request, and a `None` record id a record without an
+/// identity header.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MessageRow {
     pub(crate) key: String,
@@ -44,6 +46,7 @@ pub(crate) struct MessageRow {
     pub(crate) payload: Option<(Encoding, Bytes)>,
     pub(crate) request: Option<StoredRequest>,
     pub(crate) span: Option<HashMap<String, String>>,
+    pub(crate) record_id: Option<String>,
 }
 
 impl MessageRow {
@@ -110,6 +113,7 @@ impl MessageRow {
                 .transpose()?,
             parent_context: propagator.extract(&self.span.unwrap_or_default()),
             source_system: self.source_system.as_deref().map(Into::into),
+            record_id: self.record_id.as_deref().map(Into::into),
             topic,
             partition,
             offset,
@@ -135,6 +139,7 @@ impl MessageRow {
             payload,
             request: value.request.as_ref().map(StoredRequest::from),
             span: (!span.is_empty()).then_some(span),
+            record_id: value.record_id.as_ref().map(|id| id.as_str().to_owned()),
         }
     }
 }
@@ -143,7 +148,7 @@ impl TryFrom<StoredRow> for MessageRow {
     type Error = EncodingError;
 
     fn try_from(
-        (key, timestamp, source_system, payload, request, span): StoredRow,
+        (key, timestamp, source_system, payload, request, span, record_id): StoredRow,
     ) -> Result<Self, EncodingError> {
         let payload = match payload {
             Some((encoding, bytes)) => Some((Encoding::try_from(encoding)?, bytes)),
@@ -156,6 +161,7 @@ impl TryFrom<StoredRow> for MessageRow {
             payload,
             request,
             span,
+            record_id,
         })
     }
 }

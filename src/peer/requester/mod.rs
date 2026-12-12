@@ -122,7 +122,7 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
     /// Sends one request and waits for one answer per subsystem.
     ///
     /// A complete response set still waits for Kafka to report delivery. This
-    /// preserves the producer's telemetry and idempotence update.
+    /// preserves the producer's telemetry.
     ///
     /// The span is named for the function, exactly as
     /// [`ProsodyProducer::send`] is, and it covers the whole wait. A client

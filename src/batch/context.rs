@@ -185,10 +185,7 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
-        if let Some(record) = self.outbox.hold(topic, key, payload)? {
-            self.push(record)?;
-        }
-        Ok(())
+        Ok(self.push(self.outbox.hold(topic, key, payload)?)?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {

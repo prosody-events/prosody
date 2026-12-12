@@ -2,11 +2,11 @@
 //! tracks the records that the broker must confirm, the application timers
 //! that the store must hold, and the first failed commit.
 
-use super::model::{Model, Reply, answer};
+use super::model::{Reply, answer};
 use super::{Held, KEY, TOPIC, payload, send};
 use crate::Topic;
 use crate::batch::tests::probe::CATEGORIES;
-use crate::batch::{FlushError, Outbox, hold_answer};
+use crate::batch::{FlushError, hold_answer};
 use crate::consumer::event_context::EventContext;
 use crate::error::ErrorCategory;
 use crate::state::access::StateAccessError;
@@ -15,7 +15,7 @@ use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// The number of distinct event ids that the records use.
 const IDS: u8 = 3;
@@ -86,14 +86,13 @@ pub(super) struct Script {
     pub(super) tail: Option<bool>,
 }
 
-/// The model of one attempt. It tracks the next tag, the event ids that the
-/// attempt holds, and the tags that the broker must confirm. It also tracks the
+/// The model of one attempt. It tracks the next tag, and the tags that the
+/// broker must confirm. It also tracks the
 /// held timers after each call, the use of the probe object since the latest
 /// commit started, and the first failed commit.
 #[derive(Default)]
 pub(super) struct Ledger {
     tag: u8,
-    ids: HashSet<u8>,
     pub(super) expected: Vec<u8>,
     next: u32,
     held: BTreeSet<CompactDateTime>,
@@ -115,14 +114,11 @@ impl Ledger {
         })
     }
 
-    /// Sends the next tag with `id` through `context`. The record is expected
-    /// when it has no id. It is also expected when its id is new in the attempt
-    /// and the producer did not send it yet. An odd tag goes through the
-    /// erased context of a language client.
-    pub(super) fn send(&mut self, context: &Held, model: &Model, id: Option<u8>) -> Result<()> {
-        if id.is_none_or(|id| !model.sent(id.into()) && self.ids.insert(id)) {
-            self.expected.push(self.tag);
-        }
+    /// Sends the next tag with `id` through `context`. Each record is
+    /// expected, also one that repeats an event id. An odd tag goes through
+    /// the erased context of a language client.
+    pub(super) fn send(&mut self, context: &Held, id: Option<u8>) -> Result<()> {
+        self.expected.push(self.tag);
         if self.tag % 2 == 1 {
             erased_send(context, TOPIC.into(), KEY, payload(self.tag, id))?;
         } else {

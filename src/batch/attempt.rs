@@ -15,7 +15,7 @@ use crate::consumer::middleware::end_attempt;
 use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
-use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::session::{LifecycleAccess, StageStatus};
 use std::future::ready;
 use std::pin::{Pin, pin};
@@ -117,7 +117,10 @@ where
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    let live = view.gate().start_call(tables).await;
+    let live = view
+        .gate()
+        .start_call(tables, session.message_marker())
+        .await;
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;

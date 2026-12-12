@@ -18,7 +18,7 @@ use opentelemetry::Context;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,10 +58,6 @@ struct Broker {
     flushes: Vec<Vec<u8>>,
     /// The tags of the records that the broker confirmed.
     confirmed: Vec<u8>,
-    /// The duplicate cache: the ids of confirmed records.
-    cache: HashSet<u128>,
-    /// Whether the broker confirmed an id twice.
-    twice: bool,
     /// The tags of the answers that the flushes delivered.
     answered: Vec<u8>,
 }
@@ -81,11 +77,6 @@ impl Model {
 
     pub(super) fn confirmed(&self) -> Vec<u8> {
         self.0.lock().confirmed.clone()
-    }
-
-    /// Whether the broker confirmed an id twice.
-    pub(super) fn twice(&self) -> bool {
-        self.0.lock().twice
     }
 
     /// The tags of the delivered answers, in delivery order.
@@ -109,12 +100,7 @@ impl Outbox<Value> for Model {
 
     /// Holds a payload with a one-byte tag. Any other payload fails to
     /// serialize.
-    fn hold(
-        &self,
-        topic: Topic,
-        key: &str,
-        payload: Value,
-    ) -> Result<Option<Record>, Self::SendError> {
+    fn hold(&self, topic: Topic, key: &str, payload: Value) -> Result<Record, Self::SendError> {
         let tag = payload
             .get("tag")
             .and_then(Value::as_u64)
@@ -122,19 +108,11 @@ impl Outbox<Value> for Model {
                 u8::try_from(tag).map_err(|_| ModelError::Payload)
             })
             .map_err(SendError::Serialization)?;
-        let id = payload.get("id").and_then(Value::as_u64).map(u128::from);
-        if id.is_some_and(|id| self.sent(id)) {
-            return Ok(None);
-        }
-        Ok(Some(record(topic, key, tag, id)))
+        Ok(record(topic, key, tag))
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
         Ok(Record::new(topic, key, None, None))
-    }
-
-    fn sent(&self, id: u128) -> bool {
-        self.0.lock().cache.contains(&id)
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -174,9 +152,7 @@ impl Outbox<Value> for Model {
             if !delivers {
                 return Err(ModelError::Lost);
             }
-            let mut broker = self.0.lock();
-            broker.confirmed.extend(tag);
-            broker.twice |= record.id.is_some_and(|id| !broker.cache.insert(id));
+            self.0.lock().confirmed.extend(tag);
             Ok(())
         })
     }
@@ -222,8 +198,8 @@ pub(super) fn answer(tag: u8) -> Result<Answer> {
 }
 
 /// A held record whose payload is its tag.
-pub(super) fn record(topic: Topic, key: &str, tag: u8, id: Option<u128>) -> Record {
-    Record::new(topic, key, Some(Box::new([tag])), id)
+pub(super) fn record(topic: Topic, key: &str, tag: u8) -> Record {
+    Record::new(topic, key, Some(Box::new([tag])), None)
 }
 
 #[derive(Debug, Eq, Error, PartialEq)]

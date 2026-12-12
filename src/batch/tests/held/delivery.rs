@@ -13,8 +13,8 @@ use quickcheck::{QuickCheck, TestResult};
 use std::pin::pin;
 use std::time::Duration;
 
-/// A delivery that is ready when the signal fires completes. Its record then
-/// enters the duplicate cache, and the next flush skips it.
+/// A delivery that is ready when the signal fires completes, so the broker
+/// confirms its record.
 ///
 /// The signal fires while the second record waits for queue room. The delivery
 /// of the first record then wakes once. The wait sees the signal before the
@@ -22,22 +22,16 @@ use std::time::Duration;
 #[tokio::test]
 async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
     let context: Context = MockEventContext::new().with_shutdown();
-    let sends = || {
-        let mut sends = Sends::default();
-        sends.push(record(TOPIC.into(), KEY, 0, Some(0)));
-        sends.push(record(TOPIC.into(), KEY, 1, Some(1)));
-        sends
-    };
+    let mut sends = Sends::default();
+    sends.push(record(TOPIC.into(), KEY, 0));
+    sends.push(record(TOPIC.into(), KEY, 1));
     let model = Model::new(&[Reply::Delivers(0), Reply::Full], None);
     let clock = Canceller::default();
-    let stopped = {
-        let flush = pin!(sends().flush(&model, clock.signal()));
-        clock.watch(&context, Duration::ZERO, flush).await
-    };
+    let flush = pin!(sends.flush(&model, clock.signal()));
+    let stopped = clock.watch(&context, Duration::ZERO, flush).await;
     ensure!(stopped.is_err(), "the flush did not stop");
-    sends().flush(&model, Canceller::default().signal()).await?;
-    let flushes = model.flushes();
-    ensure!(flushes == [[0], [1]], "the flushes sent {flushes:?}");
+    let confirmed = model.confirmed();
+    ensure!(confirmed == [0], "the broker confirmed {confirmed:?}");
     Ok(())
 }
 
@@ -47,7 +41,7 @@ async fn a_ready_delivery_outlives_the_signal() -> Result<()> {
 async fn an_unready_delivery_fails_the_flush() -> Result<()> {
     let context: Context = MockEventContext::new().with_shutdown();
     let mut sends = Sends::default();
-    sends.push(record(TOPIC.into(), KEY, 0, Some(0)));
+    sends.push(record(TOPIC.into(), KEY, 0));
     let model = Model::new(&[Reply::Delivers(1)], None);
     let clock = Canceller::default();
     let flush = pin!(sends.flush(&model, clock.signal()));
@@ -76,7 +70,7 @@ fn prop_flush_returns_the_worst_failure() {
 async fn worst_failure(replies: Vec<Reply>) -> Result<()> {
     let mut sends = Sends::default();
     for tag in 0..replies.len() {
-        sends.push(record(TOPIC.into(), KEY, u8::try_from(tag)?, None));
+        sends.push(record(TOPIC.into(), KEY, u8::try_from(tag)?));
     }
     let model = Model::new(&replies, Some(Duration::ZERO));
     let flushed = sends.flush(&model, Canceller::default().signal()).await;

@@ -7,22 +7,17 @@
 use crate::kafka::LogContext;
 use educe::Educe;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use quick_cache::sync::Cache;
 use rdkafka::client::Client;
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::Delivery;
 use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
-use std::hash::Hasher;
-use std::num::NonZeroUsize;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{Span, info_span, instrument};
+use tracing::{Span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use validator::Validate;
-use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::codec::{JsonCodec, SerializeBufGuard};
 use crate::producer::injector::RecordInjector;
@@ -31,7 +26,6 @@ use crate::telemetry::sender::TelemetrySender;
 use crate::{Codec, EventIdentity, Key, SOURCE_SYSTEM_HEADER, Topic};
 use std::marker::PhantomData;
 use tracing::field::debug;
-use tracing::info;
 
 mod config;
 mod error;
@@ -46,9 +40,15 @@ pub use error::ProducerError;
 
 /// High-level Kafka producer implementation.
 ///
-/// `ProsodyProducer` handles message serialization, OpenTelemetry context
-/// propagation, and provides idempotent delivery semantics through an optional
-/// cache.
+/// `ProsodyProducer` handles message serialization and OpenTelemetry context
+/// propagation.
+///
+/// The producer sends every record that a caller gives it. It enqueues the
+/// records of one caller in call order, and the idempotent Kafka producer
+/// keeps that order in each topic-partition. So the last record of a key on
+/// the topic is the last record that its caller sent. Do not add a filter
+/// that skips a record here: a skip can leave an earlier record as the last
+/// record of its key.
 ///
 /// The producer can be configured in three operational modes:
 /// - Pipeline: Focuses on reliable delivery with indefinite retries
@@ -66,9 +66,6 @@ pub struct ProsodyProducer<C: Codec = JsonCodec> {
     /// Underlying Kafka producer.
     #[educe(Debug(ignore))]
     producer: FutureProducer<LogContext>,
-
-    /// Idempotence cache for deduplicating messages.
-    idempotence_cache: Option<Arc<Cache<u128, ()>>>,
 
     /// OpenTelemetry context propagator.
     #[educe(Debug(ignore))]
@@ -88,7 +85,6 @@ impl<C: Codec> Clone for ProsodyProducer<C> {
             send_timeout: self.send_timeout,
             source_system: self.source_system.clone(),
             producer: self.producer.clone(),
-            idempotence_cache: self.idempotence_cache.clone(),
             propagator: new_propagator(),
             telemetry: self.telemetry.clone(),
             _codec: PhantomData,
@@ -113,14 +109,10 @@ impl<C: Codec> ProsodyProducer<C> {
 
         let send_timeout = config.send_timeout.map_or(Timeout::Never, Timeout::After);
 
-        let idempotence_cache = NonZeroUsize::new(config.idempotence_cache_size)
-            .map(|size| Arc::new(Cache::new(size.into())));
-
         Ok(Self {
             send_timeout,
             source_system: config.source_system.clone().into_boxed_str(),
             producer: client_config(config)?.create_with_context(LogContext)?,
-            idempotence_cache,
             propagator: new_propagator(),
             telemetry,
             _codec: PhantomData,
@@ -216,9 +208,6 @@ impl<C: Codec> ProsodyProducer<C> {
     where
         C::Payload: EventIdentity,
     {
-        let ControlFlow::Continue(dedup_hash) = self.dedup(&topic, key, payload.event_id()) else {
-            return Ok(());
-        };
         let key: Key = key.into();
 
         // Serialize the payload using a thread-local cached codec into a
@@ -237,13 +226,7 @@ impl<C: Codec> ProsodyProducer<C> {
         }
 
         self.send_record(headers, topic, key, Some(serialized.as_slice()))
-            .await?;
-
-        // Update the idempotence cache if needed
-        if let (Some(cache), Some(hash)) = (&self.idempotence_cache, dedup_hash) {
-            cache.insert(hash, ());
-        }
-        Ok(())
+            .await
     }
 
     /// Sends an excise record with the specified key and no payload.
@@ -304,32 +287,6 @@ impl<C: Codec> ProsodyProducer<C> {
         Ok(())
     }
 
-    /// The duplicate hash of a record with `event_id` for `topic` and `key`.
-    /// It is `None` without an event id or a duplicate cache. Breaks, and
-    /// logs the skip, when the cache holds the hash.
-    fn dedup(
-        &self,
-        topic: &Topic,
-        key: &str,
-        event_id: Option<&str>,
-    ) -> ControlFlow<(), Option<u128>> {
-        let (Some(cache), Some(event_id)) = (&self.idempotence_cache, event_id) else {
-            return ControlFlow::Continue(None);
-        };
-        let hash = compute_dedup_hash(topic, key, event_id);
-        if cache.get(&hash).is_none() {
-            return ControlFlow::Continue(Some(hash));
-        }
-        let span = info_span!("message.filtered", reason = "duplicate-event-id", event_id);
-        span.in_scope(|| {
-            info!(
-                event_id,
-                "Prosody skipped a record that its producer already sent. No action is needed."
-            );
-        });
-        ControlFlow::Break(())
-    }
-
     /// Builds a Kafka record with the source system header and the trace
     /// context of `span`.
     fn record<'a>(
@@ -372,8 +329,7 @@ impl<C: Codec> ProsodyProducer<C> {
         );
     }
 
-    /// The outbox of a leaf's held sends. It shares this producer's queue
-    /// and duplicate cache.
+    /// The outbox of a leaf's held sends. It shares this producer's queue.
     pub(crate) fn outbox(&self) -> Arc<Self> {
         Arc::new(self.clone())
     }
@@ -385,16 +341,4 @@ impl<C: Codec> ProsodyProducer<C> {
     pub(crate) fn kafka_client(&self) -> &Client<FutureProducerContext<LogContext>> {
         self.producer.client()
     }
-}
-
-/// The duplicate hash of a record with `event_id` for `topic` and `key`.
-fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
-    let mut hasher = Xxh3Default::new();
-    hasher.write_u32(topic.len() as u32);
-    hasher.write(topic.as_bytes());
-    hasher.write_u32(key.len() as u32);
-    hasher.write(key.as_bytes());
-    hasher.write_u32(event_id.len() as u32);
-    hasher.write(event_id.as_bytes());
-    hasher.digest128()
 }

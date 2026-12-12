@@ -63,6 +63,7 @@ pub mod peer;
 pub mod prelude;
 pub mod producer;
 pub mod propagator;
+mod record;
 pub mod requester {
     //! Request types.
 

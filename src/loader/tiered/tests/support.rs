@@ -156,6 +156,7 @@ pub(crate) struct ArbRecord {
     key: u8,
     millis: i64,
     source_system: Option<u8>,
+    record_id: Option<u8>,
     payload: ArbJson,
     request: Option<(u128, u128, u64, Vec<bool>)>,
     trace: bool,
@@ -176,6 +177,7 @@ impl ArbRecord {
             source_system: self
                 .source_system
                 .map(|system| format!("system-{system}").as_str().into()),
+            record_id: self.record_id.map(|id| format!("id-{id}").as_str().into()),
             topic,
             partition: 0,
             offset,
@@ -218,6 +220,7 @@ impl Arbitrary for ArbRecord {
             // Kafka and Cassandra both keep millisecond timestamps.
             millis: i64::from(u32::arbitrary(g)) * 1_000 + i64::from(u16::arbitrary(g) % 1_000),
             source_system: Option::arbitrary(g),
+            record_id: Option::arbitrary(g),
             payload: if u8::arbitrary(g) % 8 == 0 {
                 large_json(g)
             } else {
@@ -241,6 +244,7 @@ impl Arbitrary for ArbRecord {
             key: 0,
             millis: 0,
             source_system: None,
+            record_id: None,
             payload: ArbJson(Value::Null),
             request: None,
             trace: false,
@@ -291,6 +295,7 @@ pub(crate) fn same(
 ) -> bool {
     fn fields<P: PartialEq>(a: &ConsumerMessageValue<P>, b: &ConsumerMessageValue<P>) -> bool {
         a.source_system == b.source_system
+            && a.record_id == b.record_id
             && (a.topic, a.partition, a.offset) == (b.topic, b.partition, b.offset)
             && a.key == b.key
             && a.timestamp == b.timestamp

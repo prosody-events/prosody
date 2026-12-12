@@ -72,8 +72,7 @@ struct Harness<'a> {
 ///   call since the commit started. If the attempt used the probe object since
 ///   the commit before, a probe object flushed.
 /// - A read gives the held timers.
-/// - Each flush enqueues in call order, no id is confirmed twice, and no answer
-///   goes out twice.
+/// - Each flush enqueues in call order, and no answer goes out twice.
 /// - After a failed commit, each later commit and the attempt fail with its
 ///   error, and the current probe object aborts.
 /// - A successful attempt confirms each expected record, and it delivers each
@@ -273,7 +272,7 @@ impl Harness<'_> {
     /// Runs `op` through `context`, and applies it to the ledger.
     async fn act(&self, context: &Held, op: Op) -> Result<()> {
         match op {
-            Op::Send(id) => self.ledger.borrow_mut().send(context, self.model, id)?,
+            Op::Send(id) => self.ledger.borrow_mut().send(context, id)?,
             Op::Excise => self.ledger.borrow_mut().excise(context)?,
             Op::Timer(call) => {
                 let time = self.ledger.borrow_mut().timer(call);
@@ -375,7 +374,6 @@ impl Harness<'_> {
                 "a flush enqueued out of order: {flush:?}"
             );
         }
-        ensure!(!self.model.twice(), "the broker confirmed an id twice");
         let mut answered = self.model.answered();
         answered.sort_unstable();
         ensure!(

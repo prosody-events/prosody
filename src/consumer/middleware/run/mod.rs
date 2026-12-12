@@ -255,6 +255,16 @@ impl RunIds {
         }
     }
 
+    /// The ids `head` and `later` of a run, for tests that open a run
+    /// without its records.
+    #[cfg(test)]
+    pub(crate) fn of(head: Uuid, later: &[Uuid]) -> Self {
+        Self {
+            head,
+            list: LaterIds::new(later.iter().copied()),
+        }
+    }
+
     /// The head's id.
     pub(crate) fn head(&self) -> Uuid {
         self.head

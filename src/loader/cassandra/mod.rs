@@ -32,15 +32,15 @@ cassandra_queries! {
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
-            "SELECT key, timestamp, source_system, payload, request, span \
+            "SELECT key, timestamp, source_system, payload, request, span, record_id \
              FROM $keyspace.{} WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
             TABLE_MESSAGE_CACHE
         ),
         /// Writes one cached record with a TTL.
         insert: (
             "INSERT INTO $keyspace.{} (topic, partition, offset, key, timestamp, \
-             source_system, format, payload, request, span) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+             source_system, format, payload, request, span, record_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_MESSAGE_CACHE
         ),
     }
@@ -95,6 +95,7 @@ impl<C: Codec> CassandraTier<C> {
                     MaybeUnset::from_option(row.payload.as_ref()),
                     MaybeUnset::from_option(row.request.as_ref()),
                     MaybeUnset::from_option(row.span.as_ref()),
+                    MaybeUnset::from_option(row.record_id.as_deref()),
                     self.ttl.seconds(),
                 ),
             )

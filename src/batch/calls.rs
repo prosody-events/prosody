@@ -12,7 +12,7 @@ use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -46,7 +46,10 @@ where
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    let live = view.gate().start_call(tables).await;
+    let live = view
+        .gate()
+        .start_call(tables, session.message_marker())
+        .await;
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;

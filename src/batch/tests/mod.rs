@@ -1,13 +1,14 @@
 //! Tests of batch objects at one key and one attempt. The submodules cover the
 //! phases, the lifecycle of each object, and the attempt gate. They also cover
 //! the row pool and the held sends and timer calls. The last submodules cover
-//! the producer outbox, the canceller of the phases, and the batch of a
-//! language client.
+//! the identities of held records across replays, the producer outbox, the
+//! canceller of the phases, and the batch of a language client.
 
 mod access;
 mod erased;
 mod gate;
 mod held;
+mod identity;
 mod merge;
 mod phases;
 mod pool;
@@ -125,7 +126,7 @@ pub(crate) async fn in_phases<C: EventContext, F: Future>(
         bail!("the context has no session");
     };
     let gate = session.attempt_view().gate();
-    drop(gate.start_call(&()).await);
+    drop(gate.start_call(&(), None).await);
     drop(gate.take_attempt());
     Ok(work.await)
 }

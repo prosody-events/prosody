@@ -5,12 +5,12 @@ use crate::batch::{
     Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
 };
 use crate::codec::SerializeBufGuard;
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::OwnedHeaders;
+use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::util::Timeout;
 use std::future::ready;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Span;
@@ -28,10 +28,8 @@ where
         topic: Topic,
         key: &str,
         payload: C::Payload,
-    ) -> Result<Option<Record>, Self::SendError> {
-        let ControlFlow::Continue(id) = self.dedup(&topic, key, payload.event_id()) else {
-            return Ok(None);
-        };
+    ) -> Result<Record, Self::SendError> {
+        let id = payload.event_id().map(RecordId::from);
 
         // The held record owns its serialized bytes, in one allocation of
         // their exact size.
@@ -39,17 +37,11 @@ where
         C::with_cached_local(|codec| codec.serialize(payload, &mut serialized))
             .map_err(SendError::Serialization)?;
         let payload = Some(serialized.as_slice().into());
-        Ok(Some(Record::new(topic, key, payload, id)))
+        Ok(Record::new(topic, key, payload, id))
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
         Ok(Record::new(topic, key, None, None))
-    }
-
-    fn sent(&self, id: u128) -> bool {
-        self.idempotence_cache
-            .as_ref()
-            .is_some_and(|cache| cache.get(&id).is_some())
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -65,7 +57,13 @@ where
         span: &Span,
     ) -> Result<impl Future<Output = Result<(), Self::Error>> + Send + 'a, EnqueueError<Self::Error>>
     {
-        let headers = OwnedHeaders::new_with_capacity(1);
+        let mut headers = OwnedHeaders::new_with_capacity(2);
+        if let Some(id) = &record.id {
+            headers = headers.insert(Header {
+                key: RECORD_ID_HEADER,
+                value: Some(id.as_str()),
+            });
+        }
         let built = self
             .record(
                 headers,
@@ -90,9 +88,6 @@ where
                 .await
                 .map_err(|_| KafkaError::Canceled)?
                 .map_err(|(error, _)| error)?;
-            if let (Some(cache), Some(id)) = (&self.idempotence_cache, record.id) {
-                cache.insert(id, ());
-            }
             self.delivered(&span, record.topic, record.key.clone(), &delivery);
             Ok(())
         })

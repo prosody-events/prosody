@@ -10,7 +10,7 @@ use whoami::hostname;
 use crate::kafka::{base_config, validate_connections_max_idle};
 use crate::mock_cluster_bootstrap;
 use crate::util::{
-    DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_env, from_env_with_fallback, from_option_duration_env,
+    from_env, from_env_with_fallback, from_option_duration_env,
     from_option_duration_env_with_fallback, from_vec_env,
 };
 
@@ -61,19 +61,6 @@ pub struct ProducerConfiguration {
         setter(into)
     )]
     pub send_timeout: Option<Duration>,
-
-    /// Idempotence cache size.
-    ///
-    /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
-    /// Default: 8192
-    ///
-    /// Set to 0 to disable the producer idempotence cache.
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_IDEMPOTENCE_CACHE_SIZE\", \
-                   DEFAULT_IDEMPOTENCE_CACHE_SIZE)?",
-        setter(into)
-    )]
-    pub idempotence_cache_size: usize,
 
     /// Name of producing system.
     ///

@@ -16,10 +16,14 @@ use super::error::PhaseFailure;
 use super::method::flush_held;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
+use crate::record::RecordId;
+use crate::state::session::sealed::MessageMarker;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
+use crate::{Key, Topic};
 use answer::{Answers, deliver_all};
 use futures::future::{OptionFuture, join3};
+use smallvec::SmallVec;
 use std::mem::take;
 
 /// The held work of one attempt.
@@ -36,6 +40,20 @@ use std::mem::take;
 pub(crate) struct HeldWork {
     unflushed: Unflushed,
     attempt_timers: TimerChange,
+    call: CallSends,
+}
+
+/// The sends of the running handler call, which derive the identities of its
+/// records. One call handles one event, so a retry or a split replays the
+/// same sends from zero. The derived identities then repeat.
+#[derive(Default)]
+struct CallSends {
+    /// The dedup id of the call's event. `None` for a pure timer, whose
+    /// records carry only the payload's event id.
+    source: Option<MessageMarker>,
+    /// The count of records for each topic and key so far. A call sends to
+    /// few keys, so a scan finds the count.
+    counts: SmallVec<[(Topic, Key, u32); 1]>,
 }
 
 /// The work that one flush applies: the records, the timer calls, and the
@@ -52,8 +70,23 @@ pub(crate) struct Unflushed {
 }
 
 impl HeldWork {
-    /// Holds `record` after the others.
-    pub(crate) fn push(&mut self, record: Record) {
+    /// Starts the call of the event `source`.
+    pub(crate) fn start_call(&mut self, source: Option<MessageMarker>) {
+        self.call = CallSends {
+            source,
+            counts: SmallVec::new(),
+        };
+    }
+
+    /// Holds `record` after the others. A record without the payload's event
+    /// id gets the [`RecordId::derived`] identity of the call's event.
+    pub(crate) fn push(&mut self, mut record: Record) {
+        let sends = self.call.count(&record);
+        if record.id.is_none() {
+            record.id = (self.call.source).map(|source| {
+                RecordId::derived(source.into_uuid(), record.topic, &record.key, sends)
+            });
+        }
         self.unflushed.sends.push(record);
     }
 
@@ -85,6 +118,25 @@ impl HeldWork {
     /// Moves out the work since the last commit.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         take(&mut self.unflushed)
+    }
+}
+
+impl CallSends {
+    /// Counts `record`. Returns the count of earlier records of the call to
+    /// its topic and key.
+    fn count(&mut self, record: &Record) -> u32 {
+        let same =
+            |(topic, key, _): &&mut (Topic, Key, u32)| *topic == record.topic && *key == record.key;
+        match self.counts.iter_mut().find(same) {
+            Some((.., sends)) => {
+                *sends += 1;
+                *sends - 1
+            }
+            None => {
+                self.counts.push((record.topic, record.key.clone(), 1));
+                0
+            }
+        }
     }
 }
 

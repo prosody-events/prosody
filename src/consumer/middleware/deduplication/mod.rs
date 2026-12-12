@@ -55,6 +55,7 @@ use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
+use crate::record::RecordId;
 use crate::state::session::MarkerAccessExt;
 use crate::timers::Trigger;
 use crate::{EventIdentity, Partition, Topic};
@@ -214,7 +215,8 @@ where
 /// deriver of a message's dedup UUID — the partition loop's per-message
 /// `EventRef` derivation and the deferred-reload override, both through
 /// [`dedup_uuid_for_message`] — must call this function with identical
-/// arguments to produce the same UUID.
+/// arguments to produce the same UUID. `record_id` is the identity of the
+/// record, and the offset applies only without one.
 #[must_use]
 pub fn dedup_uuid(
     version: &str,
@@ -222,7 +224,7 @@ pub fn dedup_uuid(
     topic: &str,
     partition: i32,
     key: &[u8],
-    event_id: Option<&[u8]>,
+    record_id: Option<&[u8]>,
     offset: i64,
 ) -> Uuid {
     let mut hasher = Xxh3Default::new();
@@ -236,7 +238,7 @@ pub fn dedup_uuid(
     hasher.write_u32(key.len() as u32);
     hasher.write(key);
 
-    if let Some(id) = event_id {
+    if let Some(id) = record_id {
         hasher.write_u8(1);
         hasher.write_u32(id.len() as u32);
         hasher.write(id);
@@ -270,36 +272,43 @@ pub struct DedupIdentity<'a> {
 }
 
 /// Computes the dedup UUID for a message, assembling the per-message hash
-/// arguments (key, `event_id`, offset) from `message` and the fixed
+/// arguments (key, record identity, offset) from `message` and the fixed
 /// coordinates from `identity` in one place.
+///
+/// The identity of the record is its identity header. A record of an older
+/// producer has no header, so its identity is the payload's event id. A
+/// record without either hashes its offset. A Prosody producer writes the
+/// event id into the header when the payload has one. So a record with an
+/// event id has the same dedup id with or without the header.
 ///
 /// This is the single source of truth for the message → dedup-id mapping.
 /// The single-event path calls it to mint each message's
 /// `EventRef::Message { dedup_id }`, which the settle boundary records and
 /// this middleware's filter checks. Runs and the message-defer reload call it
 /// through `dedup_uuid_for_record`. All callers must use the same
-/// [`DedupIdentity`], so the `event_id`/offset branch inside [`dedup_uuid`]
+/// [`DedupIdentity`], so the identity/offset branch inside [`dedup_uuid`]
 /// cannot drift apart.
 #[must_use]
 pub fn dedup_uuid_for_message<P>(identity: DedupIdentity<'_>, message: &ConsumerMessage<P>) -> Uuid
 where
     P: EventIdentity,
 {
-    let event_id = message.payload().event_id();
+    let header = message.record_id().map(RecordId::as_str);
+    let id = header.or_else(|| message.payload().event_id());
     dedup_uuid(
         identity.version,
         identity.group_id,
         identity.topic,
         identity.partition,
         message.key().as_bytes(),
-        event_id.map(str::as_bytes),
+        id.map(str::as_bytes),
         message.offset(),
     )
 }
 
 /// Computes the dedup UUID for a message or an excise record through
 /// [`dedup_uuid_for_message`]. An excise has no event id, so its id hashes
-/// its offset.
+/// its identity header, or its offset without one.
 pub(crate) fn dedup_uuid_for_record<P>(
     identity: DedupIdentity<'_>,
     record: &ConsumerRecord<P>,

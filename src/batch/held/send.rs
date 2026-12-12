@@ -5,6 +5,7 @@ use super::Answer;
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
+use crate::record::RecordId;
 use crate::{Key, Topic};
 use futures::FutureExt;
 use opentelemetry::Context;
@@ -28,17 +29,20 @@ pub struct Record {
     pub(crate) key: Key,
     /// `None` for an excise.
     pub(crate) payload: Option<Box<[u8]>>,
-    /// The duplicate hash of the record's event id, if it has one.
-    pub(crate) id: Option<u128>,
+    /// The identity that the record carries. The hold sets the payload's
+    /// event id, and the held work derives the others.
+    pub(crate) id: Option<RecordId>,
     /// The trace context of the call.
     context: Context,
 }
 
 /// The held records since the last commit, in call order.
 ///
-/// A flush enqueues them in that order, so the producer keeps the order
-/// within each topic-partition. The object holds at most one record for each
-/// event id, topic, and key.
+/// A flush enqueues every held record in that order, so the producer keeps
+/// the order within each topic-partition. The last record of a key on the
+/// topic is then the last record that the handler sent for it. Do not drop
+/// a held record: a replay must send each record again, so that the topic
+/// and each consumer end on the same record.
 #[derive(Default)]
 pub(crate) struct Sends(SmallVec<[Record; 1]>);
 
@@ -51,15 +55,13 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// The error of a flush.
     type Error: EventContextError;
 
-    /// Builds the held record of a send. Returns `None` when the producer
-    /// already sent a record with the payload's event id to `topic` and
-    /// `key`.
+    /// Builds the held record of a send.
     ///
     /// # Errors
     ///
     /// Returns `Unregistered` without a producer, and the codec's error when
     /// the payload does not serialize.
-    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Option<Record>, Self::SendError>;
+    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Record, Self::SendError>;
 
     /// Builds the held record of an excise.
     ///
@@ -67,11 +69,6 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     ///
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError>;
-
-    /// Whether the producer already sent the record with duplicate hash `id`.
-    /// It knows the id once the delivery of the record returns `Ok`. A
-    /// producer without a duplicate cache knows no record.
-    fn sent(&self, id: u128) -> bool;
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -108,12 +105,12 @@ pub enum EnqueueError<E> {
 }
 
 impl Record {
-    /// A record that a call holds now.
+    /// A record that a call holds now, with the payload's event id `id`.
     pub(crate) fn new(
         topic: Topic,
         key: &str,
         payload: Option<Box<[u8]>>,
-        id: Option<u128>,
+        id: Option<RecordId>,
     ) -> Self {
         Self {
             topic,
@@ -163,16 +160,9 @@ impl Sends {
         self.0.is_empty()
     }
 
-    /// Holds `record` after the others. Drops it when a held record has its
-    /// event id. The id's hash binds the topic and the key. The search is a
-    /// scan, because an attempt holds few records.
+    /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
-        if record
-            .id
-            .is_none_or(|id| self.0.iter().all(|held| held.id != Some(id)))
-        {
-            self.0.push(record);
-        }
+        self.0.push(record);
     }
 
     /// Sends the held records.
@@ -181,8 +171,8 @@ impl Sends {
     /// at most for the producer's send timeout in one flush, and the waiting
     /// record goes first. An enqueue error ends the enqueues. The flush then
     /// waits for each pending delivery. When the signal cancels, the flush
-    /// completes each delivery that is ready, so `sent` knows its record. The
-    /// result of each other delivery is unknown, so it fails `stopped`.
+    /// completes each delivery that is ready. The result of each other
+    /// delivery is unknown, so it fails `stopped`.
     ///
     /// # Errors
     ///
@@ -201,9 +191,6 @@ impl Sends {
         let mut waits = SmallVec::<[_; 1]>::with_capacity(self.0.len());
         let mut failure = None;
         for record in &self.0 {
-            if record.id.is_some_and(|id| outbox.sent(id)) {
-                continue;
-            }
             let span = record.span();
             match cooperative(enqueue(outbox, record, &span, deadline, cancel)).await {
                 Ok(delivery) => waits.push((delivery, span)),
@@ -241,21 +228,12 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
     type Error = BatchAccessError;
     type SendError = BatchAccessError;
 
-    fn hold(
-        &self,
-        _topic: Topic,
-        _key: &str,
-        _payload: P,
-    ) -> Result<Option<Record>, BatchAccessError> {
+    fn hold(&self, _topic: Topic, _key: &str, _payload: P) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
     }
 
     fn excise(&self, _topic: Topic, _key: &str) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
-    }
-
-    fn sent(&self, _id: u128) -> bool {
-        false
     }
 
     fn send_timeout(&self) -> Option<Duration> {

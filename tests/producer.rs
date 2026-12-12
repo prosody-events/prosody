@@ -1,7 +1,7 @@
-//! Tests for the producer deduplication functionality in Prosody.
+//! Tests of deduplication by event id from the producer to the consumer.
 //!
-//! This module verifies that the Prosody messaging system correctly handles
-//! message deduplication based on event IDs within message payloads.
+//! The producer sends every record. The dedup filter of the consumer skips a
+//! record whose event id it already processed for the same key.
 
 #![recursion_limit = "512"]
 
@@ -67,8 +67,8 @@ async fn case_duplicate_id_same_key(
     producer.send([], *topic, key, second).await?;
     producer.send([], *topic, key, eof).await?;
 
-    // Only the first should be emitted; second is deduped; EOF proves it was
-    // skipped
+    // The consumer skips the second, which repeats the event id. EOF proves
+    // that it skipped it.
     expect_message(
         rx,
         receive_timeout,
@@ -145,8 +145,8 @@ async fn case_distinct_ids_same_key(
 }
 
 /// Tests that a no-ID message does not clear dedup state.
-/// Sending id=X, no-id, id=X delivers only the first two; the third is
-/// deduplicated because the hash of (topic, key, X) is still in the cache.
+/// Sending id=X, no-id, id=X delivers only the first two. The consumer skips
+/// the third, because it already processed id X for the key.
 async fn case_reset_after_none(
     producer: &ProsodyProducer<JsonCodec>,
     topic: &Topic,
@@ -173,7 +173,7 @@ async fn case_reset_after_none(
         &json!({"id": event_id, "value": "first"}),
     )
     .await?;
-    // No-ID message delivered (skips cache entirely)
+    // No-ID message delivered
     expect_message(rx, receive_timeout, key, &json!({"value": "second"})).await?;
     // Third message (same id=X) is deduplicated; EOF proves it was skipped
     expect_message(rx, receive_timeout, key, &json!({"eof": true})).await?;
@@ -181,8 +181,8 @@ async fn case_reset_after_none(
 }
 
 /// Tests that sending id1→id2→id1 on the same key deduplicates the third
-/// message, because the hash-based cache remembers all seen (topic, key, id)
-/// triples — not just the most recent.
+/// message. The consumer remembers each processed id of a key, not only the
+/// most recent one.
 async fn case_return_to_original_id(
     producer: &ProsodyProducer<JsonCodec>,
     topic: &Topic,
@@ -222,7 +222,7 @@ async fn case_return_to_original_id(
     Ok(())
 }
 
-/// Tests the message deduplication behavior of the Prosody producer.
+/// Tests deduplication by event id from the producer to the consumer.
 #[tokio::test]
 async fn test_producer_deduplication() -> Result<()> {
     init_test_logging();
@@ -244,7 +244,6 @@ async fn test_producer_deduplication() -> Result<()> {
         &ProducerConfiguration::builder()
             .bootstrap_servers(brokers.clone())
             .source_system("test-producer")
-            .idempotence_cache_size(20usize)
             .build()?,
         Telemetry::new().sender(),
     )?;

@@ -627,9 +627,10 @@ Every consumer mode includes a deduplication middleware that filters duplicate m
 2. **Persistent store**: A Cassandra-backed store that survives restarts and rebalances.
 
 When a message arrives, the middleware computes a deterministic UUID by hashing the version, consumer group, topic,
-partition, key, and either the message's `id` field or its Kafka offset. It checks the local cache first, then
-Cassandra. If found in either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in
-both tiers. Other messages can arrive between duplicates.
+partition, key, and the identity of the message. The identity is the `record-id` header. A message without the header
+uses its `id` field, or its Kafka offset without one. It checks the local cache first, then Cassandra. If found in
+either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in both tiers. Other
+messages can arrive between duplicates.
 
 - **Store errors**: A failed Cassandra deduplication read returns a transient error before the handler runs.
   Successful settlement retries deduplication writes before it commits the source offset. Shutdown can stop these retries.
@@ -638,9 +639,10 @@ both tiers. Other messages can arrive between duplicates.
 - **TTL expiry**: Dedup records in Cassandra expire after `PROSODY_IDEMPOTENCE_TTL` (default: 7 days).
 - **Always on**: Deduplication cannot be disabled; `PROSODY_IDEMPOTENCE_CACHE_SIZE` must be at least 1.
 
-The producer also maintains a separate local deduplication cache to avoid sending duplicate messages. It hashes the
-`(topic, key, id)` triple into a 128-bit key and stores it in a bounded in-memory set. Messages without an `id` field
-bypass the cache entirely. Once a triple is seen, it stays in the cache until evicted by capacity.
+Each record that a handler sends carries a `record-id` header. Its value is the payload's `id` field. For a payload
+without one, and for an excise, Prosody derives the value from the message that the handler processes. When a failure
+makes Prosody process that message again, the handler sends each record again, in order, with the same values. A
+consumer then skips all of the repeated records, and each key keeps its last state.
 
 ## Liveness and Readiness Probes
 

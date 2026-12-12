@@ -276,16 +276,12 @@ where
     type Error = O::Error;
     type SendError = O::SendError;
 
-    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Option<Record>, O::SendError> {
+    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Record, O::SendError> {
         self.outbox.hold(topic, key, payload)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
         self.outbox.excise(topic, key)
-    }
-
-    fn sent(&self, id: u128) -> bool {
-        self.outbox.sent(id)
     }
 
     fn send_timeout(&self) -> Option<Duration> {

@@ -48,6 +48,7 @@ fn a_record_row_is_frozen() -> Result<()> {
     ];
     let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
         source_system: Some("orders-service".into()),
+        record_id: Some("event-1".into()),
         topic: Topic::from("orders"),
         partition: 3,
         offset: 42,
@@ -65,6 +66,7 @@ fn a_record_row_is_frozen() -> Result<()> {
         timestamp: DateTime::from_timestamp_millis(1_700_000_000_123)
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
+        record_id: Some("event-1".to_owned()),
         payload: Some((Encoding::Raw, Bytes::from_static(br#"{"id":1}"#))),
         request: Some(StoredRequest {
             awaited: vec!["billing".to_owned(), "ledger".to_owned()],
@@ -160,7 +162,8 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
                 format!(
                     "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET \
                      source_system = 'seed', payload = (1, 0x00), request = {{awaited: [], id: \
-                     {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}} \
+                     {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}}, \
+                     record_id = 'seed' \
                      WHERE topic = ? AND partition = ? AND offset = ? AND format = ?"
                 ),
                 (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
@@ -173,12 +176,16 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
         }));
         tier.put(&record).await;
 
-        let (_, _, source_system, payload, request, span) = tier
+        let (_, _, source_system, payload, request, span, record_id) = tier
             .read_row((topic, 0_i32, 0_i64))
             .await?
             .ok_or_else(|| eyre!("the row is missing"))?;
         ensure!(
-            source_system.is_some() && payload.is_some() && request.is_some() && span.is_some(),
+            source_system.is_some()
+                && payload.is_some()
+                && request.is_some()
+                && span.is_some()
+                && record_id.is_some(),
             "the write deleted a seeded cell"
         );
         Ok(())

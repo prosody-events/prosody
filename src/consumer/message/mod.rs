@@ -23,6 +23,7 @@ use tracing::{Span, debug};
 use crate::consumer::partition::offsets::UncommittedOffset;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::peer::response::headers::{RequestHeaders, ResultRequest};
+use crate::record::RecordId;
 use crate::subsystem::SubsystemName;
 use crate::timers::PendingTimer;
 use crate::timers::store::TriggerStore;
@@ -247,6 +248,10 @@ pub struct ConsumerMessageValue<P> {
     /// Optional header indicating the source system that produced the message.
     pub source_system: Option<SourceSystem>,
 
+    /// The identity header of the record. A record of an older producer has
+    /// none.
+    pub(crate) record_id: Option<RecordId>,
+
     /// Name of the Kafka topic.
     pub topic: Topic,
 
@@ -285,6 +290,7 @@ impl<P: Default> Default for ConsumerMessageValue<P> {
     fn default() -> Self {
         Self {
             source_system: None,
+            record_id: None,
             topic: "test-topic".into(),
             partition: 0,
             offset: 0,
@@ -353,6 +359,11 @@ impl<P> ConsumerMessage<P> {
     #[must_use]
     pub fn source_system(&self) -> Option<&SourceSystem> {
         self.value.source_system.as_ref()
+    }
+
+    /// The identity header of the record, if it has one.
+    pub(crate) fn record_id(&self) -> Option<&RecordId> {
+        self.value.record_id.as_ref()
     }
 
     /// Returns the message's topic.
@@ -445,6 +456,7 @@ impl<P> ConsumerMessage<P> {
         Ok(Self::new(
             ConsumerMessageValue {
                 source_system: None,
+                record_id: None,
                 topic,
                 partition,
                 offset,

@@ -47,6 +47,11 @@ pub(super) struct RunState {
 pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 
 impl RunState {
+    /// The dedup id of the record of the running call.
+    pub(super) fn current(&self) -> Option<MessageMarker> {
+        self.ids.iter().nth(self.calls).map(MessageMarker::new)
+    }
+
     /// The [`EarlierCalls`] records of this run. `None` in the first call.
     pub(super) fn returned(&self) -> Option<EarlierCalls> {
         (self.calls > 0).then(|| EarlierCalls {

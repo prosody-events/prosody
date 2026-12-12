@@ -69,7 +69,6 @@ more fetch requests.
 | Environment Variable                | Description                                          | Default |
 |-------------------------------------|------------------------------------------------------|---------|
 | `PROSODY_SEND_TIMEOUT`              | Give up sending after this long                      | 1s      |
-| `PROSODY_IDEMPOTENCE_CACHE_SIZE`    | Producer dedup cache capacity (0 to disable)         | 8192    |
 
 ## Requests
 

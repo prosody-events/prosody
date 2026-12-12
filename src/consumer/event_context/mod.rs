@@ -212,10 +212,9 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
 
     /// Holds a record for `topic` and `key` until the next mid-handler
     /// commit or the end of the attempt. The payload serializes now. The
-    /// producer can keep a duplicate cache. Then Prosody drops a record for
-    /// the same topic and key when the producer already sent its event id, or
-    /// the attempt already holds it. The flush sends the held records in call
-    /// order, and a failed delivery fails the attempt.
+    /// flush sends the held records in call order, and a failed delivery
+    /// fails the attempt. Each record carries a `record-id` header, and a
+    /// replay of the event sends the same values again.
     ///
     /// # Errors
     ///

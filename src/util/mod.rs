@@ -10,13 +10,6 @@
 //! parsed, and a value that fails to parse is an error — never a silent
 //! substitution of the default.
 
-/// Default capacity for idempotence caches (producer and consumer
-/// deduplication).
-///
-/// Both sides read `PROSODY_IDEMPOTENCE_CACHE_SIZE` and share this default so
-/// they stay in sync when the env var is unset.
-pub const DEFAULT_IDEMPOTENCE_CACHE_SIZE: usize = 8192;
-
 use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
