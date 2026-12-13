@@ -49,7 +49,7 @@ pub(super) enum Reply {
 /// tag of a send is its payload, and the tag of an excise is the text of its
 /// key.
 #[derive(Clone, Default)]
-pub(super) struct Model(Arc<Mutex<Broker>>);
+pub(crate) struct Model(Arc<Mutex<Broker>>);
 
 #[derive(Default)]
 struct Broker {
@@ -73,11 +73,11 @@ impl Model {
         })))
     }
 
-    pub(super) fn flushes(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn flushes(&self) -> Vec<Vec<u8>> {
         self.0.lock().flushes.clone()
     }
 
-    pub(super) fn confirmed(&self) -> Vec<u8> {
+    pub(crate) fn confirmed(&self) -> Vec<u8> {
         self.0.lock().confirmed.clone()
     }
 
@@ -211,7 +211,7 @@ pub(super) fn record(topic: Topic, key: &str, tag: u8) -> Record {
 }
 
 #[derive(Debug, Eq, Error, PartialEq)]
-pub(super) enum ModelError {
+pub(crate) enum ModelError {
     #[error("the queue is full")]
     Full,
     #[error("the enqueue failed")]

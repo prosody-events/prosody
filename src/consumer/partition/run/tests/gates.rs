@@ -106,9 +106,8 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
             .block_on(async {
                 let inner = fold(Script::one_key(&[Step::Count; 2], 2))?;
                 let handler = case.handler(inner, reference);
-                let ran = handler
-                    .on_run(MockEventContext::new(), run_records(2).await?)
-                    .await;
+                let ran =
+                    Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
                 match ran {
                     RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
                         ensure!(

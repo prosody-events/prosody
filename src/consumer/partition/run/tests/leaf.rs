@@ -13,7 +13,9 @@ use strum::VariantArray;
 
 use super::shutdown::Signal;
 use super::{COUNT, KEYS, POISON};
+use crate::Topic;
 use crate::batch::Handle;
+use crate::batch::tests::held::model::Model as Producer;
 use crate::batch::tests::probe::{self, Fault, Make, PLAIN, Probe};
 use crate::codec::JsonCodec;
 use crate::consumer::DemandType;
@@ -58,6 +60,13 @@ pub(super) enum Step {
     Terminal,
     /// Schedules an application timer at [`fire_time`] of its index.
     Timer,
+    /// Unschedules the application timer of [`target`], or with `clear`,
+    /// every application timer of the key.
+    Cancel { clear: bool },
+    /// Sends one record to [`SENDS`]. The record's tag is the message index.
+    /// With `id`, the payload also has the index as its event id. Uses no
+    /// keyed state.
+    Send { id: bool },
     /// Takes the event id of the key's previous message, and increments the
     /// count when that id has no record.
     Repeat,
@@ -86,6 +95,9 @@ pub(super) type Times = Vec<CompactDateTime>;
 /// The indices that a key's count lists, as one call read them.
 pub(super) type Read = Vec<usize>;
 
+/// The topic of the records that send steps send.
+const SENDS: &str = "effects";
+
 /// The leaf. It runs each message's step. It records what each call read, how
 /// many calls and hooks ran, and the order of the commit and abort hooks. Each
 /// call returns its message's offset. With a signal, call `at` sends its phase.
@@ -108,10 +120,12 @@ pub(super) struct Leaf {
     /// share the count.
     pub(super) aborts: Arc<Mutex<Vec<(usize, usize)>>>,
     /// The messages whose checkpoint returned `Ok`, each with the count of
-    /// dedup records then.
-    pub(super) committed: Arc<Mutex<Vec<(usize, usize)>>>,
+    /// dedup records and of confirmed records then.
+    pub(super) committed: Arc<Mutex<Vec<(usize, usize, usize)>>>,
     /// The dedup store of the harness that checks the leaf.
     pub(super) dedup: RecordingDedup,
+    /// The producer of the records that the leaf sends.
+    pub(super) producer: Producer,
     signal: Option<Signal>,
     /// The handle of the probe definition when the script has a batch.
     handle: Option<Handle<Make>>,
@@ -145,6 +159,7 @@ impl Leaf {
             aborts: Arc::default(),
             committed: Arc::default(),
             dedup: RecordingDedup::new(),
+            producer: Producer::default(),
             signal,
             handle: None,
         }
@@ -187,7 +202,18 @@ impl Leaf {
                 .batch(handle, hold)
                 .map_err(|_| TestError(ErrorCategory::Terminal))?;
         }
-        let step = self.script.messages[index].1;
+        let (key, step) = self.script.messages[index];
+        if let Step::Send { id } = step {
+            let tag = json!(index);
+            let payload = if id {
+                json!({ "tag": tag, "id": tag })
+            } else {
+                json!({ "tag": tag })
+            };
+            return context
+                .send(Topic::from(SENDS), &format!("k{key}"), payload)
+                .map_err(|_| TestError(ErrorCategory::Terminal));
+        }
         if matches!(step, Step::Pass | Step::Request) {
             return Ok(());
         }
@@ -202,21 +228,10 @@ impl Leaf {
                 .map_err(|_| TestError(ErrorCategory::Terminal));
         }
 
-        let mut timers = context
-            .scheduled(TimerType::Application)
+        self.timers(&context, index, attempt)
             .await
             .map_err(|_| TestError(ErrorCategory::Terminal))?;
-        timers.sort_unstable();
-        if attempt == 1 {
-            self.timers.lock().push((index, timers));
-        }
-        if matches!(step, Step::Timer | Step::Crash { .. }) {
-            context
-                .schedule(fire_time(index), TimerType::Application)
-                .await
-                .map_err(|_| TestError(ErrorCategory::Terminal))?;
-        }
-        if step == Step::Timer {
+        if matches!(step, Step::Timer | Step::Cancel { .. }) {
             return Ok(());
         }
 
@@ -261,7 +276,8 @@ impl Leaf {
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
             Step::Commit | Step::Checkpoint => {
                 let records = self.dedup.recorded().lock().len();
-                self.committed.lock().push((index, records));
+                let sent = self.producer.confirmed().len();
+                self.committed.lock().push((index, records, sent));
                 Ok(())
             }
             Step::Crash { .. } => pending().await,
@@ -271,7 +287,34 @@ impl Leaf {
                 Ok(())
             }
             // Steps that count, heal, repeat, or excise share this arm. Steps
-            // that pass, poison, or set a timer returned above.
+            // that pass, send, poison, or set a timer returned above.
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the application timers, and records the read of the first call
+    /// of message `index`. Then it makes the timer call of the message's step.
+    async fn timers<C: EventContext>(
+        &self,
+        context: &C,
+        index: usize,
+        attempt: usize,
+    ) -> Result<(), C::Error> {
+        let mut timers = context.scheduled(TimerType::Application).await?;
+        timers.sort_unstable();
+        if attempt == 1 {
+            self.timers.lock().push((index, timers));
+        }
+        let application = TimerType::Application;
+        match self.script.messages[index].1 {
+            Step::Timer | Step::Crash { .. } => {
+                context.schedule(fire_time(index), application).await
+            }
+            Step::Cancel { clear: false } => {
+                let time = fire_time(target(&self.script, index));
+                context.unschedule(time, application).await
+            }
+            Step::Cancel { clear: true } => context.clear_scheduled(application).await,
             _ => Ok(()),
         }
     }
@@ -355,18 +398,25 @@ impl FallibleHandler for Leaf {
 
 impl Arbitrary for Step {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 13 {
+        match u8::arbitrary(g) % 16 {
             0 => Self::Permanent,
             1 => Self::Heals(usize::arbitrary(g) % 2 + 2),
             2 => Self::Poison,
             3 => Self::Commit,
             4 => Self::Rollback,
             5 => Self::Pass,
-            6 => Self::Timer,
+            // Cancels need earlier timers, so timers come twice as often.
+            6 | 13 => Self::Timer,
             7 => Self::Repeat,
             8 => Self::Checkpoint,
             9 => Self::Request,
             10 => Self::Excise,
+            11 => Self::Send {
+                id: bool::arbitrary(g),
+            },
+            12 => Self::Cancel {
+                clear: u8::arbitrary(g) % 4 == 0,
+            },
             _ => Self::Count,
         }
     }
@@ -413,6 +463,17 @@ impl Arbitrary for Script {
                 }),
         )
     }
+}
+
+/// The message whose timer the cancel step at `index` unschedules: the key's
+/// latest earlier timer step. Without one, it is `index`, whose time no step
+/// schedules.
+pub(super) fn target(script: &Script, index: usize) -> usize {
+    let key = script.messages[index].0;
+    script.messages[..index]
+        .iter()
+        .rposition(|&message| message == (key, Step::Timer))
+        .unwrap_or(index)
 }
 
 /// The fire time of the timer of message `index`: one minute apart, far

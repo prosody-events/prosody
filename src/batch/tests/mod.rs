@@ -7,7 +7,7 @@
 mod access;
 mod erased;
 mod gate;
-mod held;
+pub(crate) mod held;
 mod identity;
 mod merge;
 mod phases;
