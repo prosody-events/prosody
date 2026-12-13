@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::session::MarkerAccessExt;
 use quanta::Mock;
 use std::future::ready;
 use std::marker::PhantomData;
@@ -94,6 +95,8 @@ pub struct ScriptedHandler {
     excisions: Arc<AtomicUsize>,
     demand_types: Arc<Mutex<Vec<DemandType>>>,
     hooks: Arc<Mutex<Vec<ScriptedHook>>>,
+    /// The send source of each timer call whose context has a session.
+    send_sources: Arc<Mutex<Vec<Uuid>>>,
     /// When set, `request_shutdown()` fires on every invocation.
     shutdown_on_call: Option<MockEventContext>,
     /// When set, every invocation advances the mock clock by the duration.
@@ -111,6 +114,7 @@ impl ScriptedHandler {
             excisions: Arc::default(),
             demand_types: Arc::default(),
             hooks: Arc::default(),
+            send_sources: Arc::default(),
             shutdown_on_call: None,
             advance: None,
         }
@@ -166,6 +170,13 @@ impl ScriptedHandler {
         self.demand_types.lock().clone()
     }
 
+    /// The send source of each timer call, in order. See
+    /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
+    #[must_use]
+    pub fn send_sources(&self) -> Vec<Uuid> {
+        self.send_sources.lock().clone()
+    }
+
     /// The hook firings recorded so far, in order.
     #[must_use]
     pub fn hook_events(&self) -> Vec<ScriptedHook> {
@@ -215,13 +226,16 @@ impl FallibleHandler for ScriptedHandler {
 
     fn on_timer<C>(
         &self,
-        _context: C,
+        context: C,
         _trigger: Trigger,
         demand_type: DemandType,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>>
     where
         C: EventContext<Payload = Self::Payload>,
     {
+        if let Ok(marker) = context.marker_identity() {
+            self.send_sources.lock().push(marker.send_source());
+        }
         ready(self.dispatch(demand_type))
     }
 

@@ -1,6 +1,6 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
-use super::sealed::{MarkerIdentity, MessageMarker};
+use super::sealed::{MarkerIdentity, MessageMarker, Reload};
 use crate::consumer::event_context::EventContext;
 use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
@@ -77,9 +77,9 @@ pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
     /// Sets the deferred-reload identity override — see
-    /// [`MarkerIdentity::set_reload_marker`].
-    pub(crate) fn set_reload_marker(&self, marker: MessageMarker) {
-        self.0.set_reload_marker(marker);
+    /// [`MarkerIdentity::set_reload`].
+    pub(crate) fn set_reload(&self, reload: Reload) {
+        self.0.set_reload(reload);
     }
 
     /// The message commit-marker identity — see
@@ -98,7 +98,7 @@ impl<S: MarkerIdentity> MarkerHandle<S> {
 /// Crate-private descriptor binding a session's marker-identity surface,
 /// forwarded through the one public [`EventContext::state`] method exactly as
 /// [`LifecycleAccess`] is. Binding yields a [`MarkerHandle`], never the raw
-/// session, so the audience reaches only `set_reload_marker`/`message_marker`.
+/// session, so the audience reaches only the [`MarkerIdentity`] methods.
 ///
 /// Deliberately a full sibling of `LifecycleAccess` rather than a shared
 /// generic descriptor — the two distinct bound `Handle` types are the tunnel

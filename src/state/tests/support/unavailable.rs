@@ -13,7 +13,7 @@ use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
 use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
 use crate::state::session::{
-    MessageMarker, MutatePermit, OpPermit, SessionGate, StageResult, StageStatus,
+    MessageMarker, MutatePermit, OpPermit, Reload, SessionGate, StageResult, StageStatus,
 };
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
@@ -381,7 +381,7 @@ impl<P> MarkerIdentity for UnavailableState<P>
 where
     P: Clone + Send + Sync + 'static,
 {
-    fn set_reload_marker(&self, _marker: MessageMarker) {}
+    fn set_reload(&self, _reload: Reload) {}
 
     /// `None` unless [`Self::with_marker`] set it.
     fn message_marker(&self) -> Option<MessageMarker> {

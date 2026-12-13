@@ -96,7 +96,7 @@ where
             checks,
             routes,
             termination,
-            reload_marker: SyncMutex::new(None),
+            reload: SyncMutex::new(None),
             gate: SessionGate::new(),
             attempt_gate,
         });

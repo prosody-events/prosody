@@ -31,7 +31,7 @@ use crate::timers::duration::CompactDuration;
 use parking_lot::Mutex as SyncMutex;
 pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
-pub(crate) use sealed::{MessageMarker, OpPermit, SessionGate, StageResult, StageStatus};
+pub(crate) use sealed::{MessageMarker, OpPermit, Reload, SessionGate, StageResult, StageStatus};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -161,12 +161,12 @@ where
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,
     termination: TerminationWatch,
-    /// The deferred-reload identity override: the dedup id of the message
-    /// the current dispatch loaded, on a timer session. Last-wins and never
-    /// cleared — see [`sealed::MarkerIdentity::set_reload_marker`]. Carries
-    /// identity only; the commit decision lives in the settle boundary's
-    /// typed classification, never in this cell's occupancy.
-    reload_marker: SyncMutex<Option<MessageMarker>>,
+    /// The deferred-reload identity override: the event the current
+    /// dispatch loaded, on a timer session. Last-wins and never cleared —
+    /// see [`sealed::MarkerIdentity::set_reload`]. Carries identity only;
+    /// the commit decision lives in the settle boundary's typed
+    /// classification, never in this cell's occupancy.
+    reload: SyncMutex<Option<Reload>>,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
     /// The attempt gate of the session: its batch objects and the lifecycle

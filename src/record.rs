@@ -95,7 +95,8 @@ pub(crate) enum Sender {
 
 /// The source of the sends of a timer handler: a hash of the timer's segment,
 /// key, type, time, and tag. A retry of the fire has the same timer, so it
-/// derives the same source.
+/// derives the same source. A deferred retry runs the stored timer, which
+/// keeps the tag of the first fire.
 pub(crate) fn timer_source(segment: Uuid, key: &str, timer: TimerEventRef) -> Uuid {
     let mut hasher = Xxh3Default::new();
     hasher.write(segment.as_bytes());

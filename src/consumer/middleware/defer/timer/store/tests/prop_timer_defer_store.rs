@@ -15,7 +15,7 @@ use ahash::{HashMap, HashSet};
 use chrono::Utc;
 use color_eyre::eyre::Report;
 use quickcheck::{Arbitrary, Gen};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::sync::Arc;
 use tracing::Span;
@@ -56,6 +56,8 @@ pub enum TimerDeferOperation {
         key_index: usize,
         /// Timer original time.
         time: CompactDateTime,
+        /// Timer tag.
+        tag: i32,
     },
     /// Defer additional timer for an already-deferred key (compound operation).
     DeferAdditional {
@@ -63,6 +65,8 @@ pub enum TimerDeferOperation {
         key_index: usize,
         /// Timer original time.
         time: CompactDateTime,
+        /// Timer tag.
+        tag: i32,
     },
     /// Complete successful retry (compound operation).
     CompleteRetrySuccess {
@@ -84,6 +88,8 @@ pub enum TimerDeferOperation {
         key_index: usize,
         /// Timer original time.
         time: CompactDateTime,
+        /// Timer tag.
+        tag: i32,
     },
     /// Remove a timer for a key (primitive operation).
     Remove {
@@ -152,6 +158,7 @@ impl Arbitrary for TimerDeferTestInput {
             let now = Utc::now().timestamp() as u32;
             let unsigned_offset = (offset_seconds.unsigned_abs() % u64::from(u32::MAX)) as u32;
             let time = CompactDateTime::from(now.saturating_add(unsigned_offset));
+            let tag = i32::arbitrary(g);
 
             let op = match u8::arbitrary(g) % 100 {
                 // Compound operations (60%)
@@ -160,7 +167,11 @@ impl Arbitrary for TimerDeferTestInput {
                     // those become SeedLegacy (the legacy on-read repair arm).
                     if deferred_indices.contains(&key_index) {
                         // Use DeferAdditional instead
-                        TimerDeferOperation::DeferAdditional { key_index, time }
+                        TimerDeferOperation::DeferAdditional {
+                            key_index,
+                            time,
+                            tag,
+                        }
                     } else {
                         deferred_indices.insert(key_index);
                         if !touched_indices.contains(&key_index) && u8::arbitrary(g) % 10 == 0 {
@@ -181,13 +192,21 @@ impl Arbitrary for TimerDeferTestInput {
                                 retry_count,
                             }
                         } else {
-                            TimerDeferOperation::DeferFirst { key_index, time }
+                            TimerDeferOperation::DeferFirst {
+                                key_index,
+                                time,
+                                tag,
+                            }
                         }
                     }
                 }
                 15..=29 => {
                     // DeferAdditional (15%)
-                    TimerDeferOperation::DeferAdditional { key_index, time }
+                    TimerDeferOperation::DeferAdditional {
+                        key_index,
+                        time,
+                        tag,
+                    }
                 }
                 30..=44 => {
                     // CompleteRetrySuccess (15%)
@@ -215,7 +234,11 @@ impl Arbitrary for TimerDeferTestInput {
                 // Primitive operations (20%)
                 80..=84 => {
                     // Append (5%)
-                    TimerDeferOperation::Append { key_index, time }
+                    TimerDeferOperation::Append {
+                        key_index,
+                        time,
+                        tag,
+                    }
                 }
                 85..=89 => {
                     // Remove (5%)
@@ -246,10 +269,14 @@ impl Arbitrary for TimerDeferTestInput {
     }
 }
 
+/// The tag of each deferred timer of a key, by time. A legacy seed has no tag.
+type Tags = BTreeMap<CompactDateTime, Option<i32>>;
+
 /// Reference model for timer defer store behavior.
 ///
 /// Uses simple data structures to track expected state:
-/// - `BTreeSet<CompactDateTime>` for timers (maintains FIFO ordering by time)
+/// - `BTreeMap<CompactDateTime, Option<i32>>` for timers and their tags
+///   (maintains FIFO ordering by time). A legacy seed has no tag.
 /// - `Option<u32>` for `retry_count` (represents Cassandra static column NULL
 ///   state)
 ///
@@ -258,14 +285,14 @@ impl Arbitrary for TimerDeferTestInput {
 /// (created via `set_retry_count` on a non-existent key).
 #[derive(Clone, Debug)]
 pub struct TimerDeferModel {
-    /// Map from message key to (timers by time, `retry_count`).
+    /// Map from message key to (tags by timer time, `retry_count`).
     ///
     /// States:
     /// - Key not present: Key has no deferred timers
     /// - `retry_count = None`: Retry count not explicitly set (reads as 0)
     /// - `retry_count = Some(n)`: Retry count explicitly set to `n`
     /// - Empty timers: Key exists but has no deferred timers
-    keys: HashMap<Key, (BTreeSet<CompactDateTime>, Option<u32>)>,
+    keys: HashMap<Key, (Tags, Option<u32>)>,
 }
 
 impl Default for TimerDeferModel {
@@ -292,25 +319,33 @@ impl TimerDeferModel {
             TimerDeferOperation::GetNext(_) | TimerDeferOperation::IsDeferred(_) => {}
 
             // Compound operations
-            TimerDeferOperation::DeferFirst { key_index, time } => {
+            TimerDeferOperation::DeferFirst {
+                key_index,
+                time,
+                tag,
+            } => {
                 let key = Arc::clone(&key_components[*key_index].key);
                 // Set retry_count=0 and append timer
                 // Note: Does NOT delete existing timers (INSERT behavior)
                 let entry = self
                     .keys
                     .entry(key)
-                    .or_insert_with(|| (BTreeSet::new(), None));
-                entry.0.insert(*time);
+                    .or_insert_with(|| (BTreeMap::new(), None));
+                entry.0.insert(*time, Some(*tag));
                 entry.1 = Some(0);
             }
-            TimerDeferOperation::DeferAdditional { key_index, time } => {
+            TimerDeferOperation::DeferAdditional {
+                key_index,
+                time,
+                tag,
+            } => {
                 let key = Arc::clone(&key_components[*key_index].key);
                 // Append timer without modifying retry_count
                 let entry = self.keys.entry(key).or_insert_with(|| {
                     // Shouldn't happen (should use DeferFirst first), but handle gracefully
-                    (BTreeSet::new(), Some(0))
+                    (BTreeMap::new(), Some(0))
                 });
-                entry.0.insert(*time);
+                entry.0.insert(*time, Some(*tag));
             }
             TimerDeferOperation::CompleteRetrySuccess { key_index, time } => {
                 let key = &key_components[*key_index].key;
@@ -344,13 +379,17 @@ impl TimerDeferModel {
             }
 
             // Primitive operations
-            TimerDeferOperation::Append { key_index, time } => {
+            TimerDeferOperation::Append {
+                key_index,
+                time,
+                tag,
+            } => {
                 let key = Arc::clone(&key_components[*key_index].key);
                 let entry = self.keys.entry(key).or_insert_with(|| {
                     // When creating a new key, retry_count defaults to None
-                    (BTreeSet::new(), None)
+                    (BTreeMap::new(), None)
                 });
-                entry.0.insert(*time);
+                entry.0.insert(*time, Some(*tag));
             }
             TimerDeferOperation::Remove { key_index, time } => {
                 let key = &key_components[*key_index].key;
@@ -393,9 +432,9 @@ impl TimerDeferModel {
                 let entry = self
                     .keys
                     .entry(key)
-                    .or_insert_with(|| (BTreeSet::new(), None));
+                    .or_insert_with(|| (BTreeMap::new(), None));
                 for time in clustering_times {
-                    entry.0.insert(*time);
+                    entry.0.insert(*time, None);
                 }
                 entry.1 = *retry_count;
             }
@@ -416,10 +455,18 @@ impl TimerDeferModel {
                 // Only return a result if there are actual timers (BTreeSet iteration is
                 // ordered) Convert None (NULL) to 0 to match store read behavior
                 timers
-                    .iter()
+                    .keys()
                     .next()
                     .map(|&time| (time, retry_count.unwrap_or(0)))
             })
+    }
+
+    /// The tag of the next deferred timer of a key. `None` when the key has
+    /// no timers, or when a legacy seed wrote the timer without a tag.
+    #[must_use]
+    pub fn next_tag(&self, key: &Key) -> Option<i32> {
+        let (timers, _) = self.keys.get(key.as_ref())?;
+        timers.values().next().copied().flatten()
     }
 
     /// Checks if a key is deferred.
@@ -439,9 +486,32 @@ impl TimerDeferModel {
     }
 }
 
-/// Creates a test trigger with the given key and time.
-fn create_test_trigger(key: &Key, time: CompactDateTime) -> Trigger {
-    Trigger::new(key.clone(), time, TimerType::Application, Span::current())
+/// Creates a test trigger with the given key, time, and tag.
+fn create_test_trigger(key: &Key, time: CompactDateTime, tag: i32) -> Trigger {
+    Trigger::with_tag(
+        key.clone(),
+        time,
+        TimerType::Application,
+        tag,
+        Span::current(),
+    )
+}
+
+/// Checks that the store returned the tag that the model holds for the next
+/// timer of `key`. A legacy row has no tag, so it takes any tag.
+fn verify_tag(
+    model: &TimerDeferModel,
+    key: &Key,
+    next: Option<&Trigger>,
+    op: &str,
+) -> color_eyre::Result<()> {
+    match (model.next_tag(key), next) {
+        (Some(expected), Some(trigger)) if trigger.tag != expected => Err(color_eyre::eyre::eyre!(
+            "{op} tag mismatch for key={key}: expected {expected}, got {}",
+            trigger.tag
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Verifies that model and store are equivalent for all key components.
@@ -459,11 +529,17 @@ where
         let key = &key_comp.key;
 
         let model_result = model.get_next(key);
-        let store_result = store
+        let next = store
             .get_next_deferred_timer(key)
             .await
-            .map_err(|e| color_eyre::eyre::eyre!("Get next failed: {e:?}"))?
-            .map(|(trigger, retry_count)| (trigger.time, retry_count));
+            .map_err(|e| color_eyre::eyre::eyre!("Get next failed: {e:?}"))?;
+        verify_tag(
+            model,
+            key,
+            next.as_ref().map(|(trigger, _)| trigger),
+            "Final",
+        )?;
+        let store_result = next.map(|(trigger, retry_count)| (trigger.time, retry_count));
 
         match (model_result, store_result) {
             (Some((exp_time, exp_retry)), Some((act_time, act_retry))) => {
@@ -503,7 +579,7 @@ where
 /// whether the queue keeps work, and the store reports the successor itself.
 async fn verify_completion_result<S>(
     store: &S,
-    expected_next: Option<(CompactDateTime, u32)>,
+    model: &TimerDeferModel,
     result: TimerRetryCompletionResult,
     key: &Key,
     op_idx: usize,
@@ -512,6 +588,7 @@ where
     S: TimerDeferStore,
     S::Error: Error + Send + Sync + 'static,
 {
+    let expected_next = model.get_next(key);
     let expected = if expected_next.is_some() {
         TimerRetryCompletionResult::MoreTimers
     } else {
@@ -524,15 +601,12 @@ where
         ));
     }
 
-    let actual_next = store
-        .get_next_deferred_timer(key)
-        .await
-        .map_err(|e| {
-            color_eyre::eyre::eyre!(
-                "Op #{op_idx} CompleteRetrySuccess successor read failed: {e:?}"
-            )
-        })?
-        .map(|(trigger, _)| trigger.time);
+    let next = store.get_next_deferred_timer(key).await.map_err(|e| {
+        color_eyre::eyre::eyre!("Op #{op_idx} CompleteRetrySuccess successor read failed: {e:?}")
+    })?;
+    let op = format!("Op #{op_idx} CompleteRetrySuccess");
+    verify_tag(model, key, next.as_ref().map(|(trigger, _)| trigger), &op)?;
+    let actual_next = next.map(|(trigger, _)| trigger.time);
     if expected_next.map(|(time, _)| time) != actual_next {
         return Err(color_eyre::eyre::eyre!(
             "Op #{op_idx} CompleteRetrySuccess successor mismatch for key={key}: expected \
@@ -560,11 +634,13 @@ where
             let key = &key_components[*key_index].key;
 
             let expected = model.get_next(key);
-            let actual = store
+            let next = store
                 .get_next_deferred_timer(key)
                 .await
-                .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} GetNext failed: {e:?}"))?
-                .map(|(trigger, retry_count)| (trigger.time, retry_count));
+                .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} GetNext failed: {e:?}"))?;
+            let op = format!("Op #{op_idx} GetNext");
+            verify_tag(model, key, next.as_ref().map(|(trigger, _)| trigger), &op)?;
+            let actual = next.map(|(trigger, retry_count)| (trigger.time, retry_count));
 
             if expected != actual {
                 return Err(color_eyre::eyre::eyre!(
@@ -620,8 +696,7 @@ where
         .await
         .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} CompleteRetrySuccess failed: {e:?}"))?;
 
-    let expected_next = model.get_next(key);
-    verify_completion_result(store, expected_next, result, key, op_idx).await
+    verify_completion_result(store, model, result, key, op_idx).await
 }
 
 /// Applies `increment_retry_count` with return value verification.
@@ -680,10 +755,10 @@ where
         model: &mut TimerDeferModel,
         op: &TimerDeferOperation,
         key_index: usize,
-        time: CompactDateTime,
+        (time, tag): (CompactDateTime, i32),
     ) -> color_eyre::Result<()> {
         let key = self.key(key_index);
-        let trigger = create_test_trigger(key, time);
+        let trigger = create_test_trigger(key, time, tag);
         model.apply(op, self.key_components);
         self.store
             .defer_first_timer(&trigger)
@@ -696,10 +771,10 @@ where
         model: &mut TimerDeferModel,
         op: &TimerDeferOperation,
         key_index: usize,
-        time: CompactDateTime,
+        (time, tag): (CompactDateTime, i32),
     ) -> color_eyre::Result<()> {
         let key = self.key(key_index);
-        let trigger = create_test_trigger(key, time);
+        let trigger = create_test_trigger(key, time, tag);
         model.apply(op, self.key_components);
         self.store
             .defer_additional_timer(&trigger)
@@ -712,10 +787,10 @@ where
         model: &mut TimerDeferModel,
         op: &TimerDeferOperation,
         key_index: usize,
-        time: CompactDateTime,
+        (time, tag): (CompactDateTime, i32),
     ) -> color_eyre::Result<()> {
         let key = self.key(key_index);
-        let trigger = create_test_trigger(key, time);
+        let trigger = create_test_trigger(key, time, tag);
         model.apply(op, self.key_components);
         self.store
             .append_deferred_timer(&trigger)
@@ -782,7 +857,7 @@ where
         // this path with raw CQL that leaves `next_timer = NULL` to exercise
         // the real legacy state.
         for &time in clustering_times {
-            let trigger = create_test_trigger(key, time);
+            let trigger = create_test_trigger(key, time, 0);
             self.store
                 .append_deferred_timer(&trigger)
                 .await
@@ -817,11 +892,18 @@ where
     };
 
     match op {
-        TimerDeferOperation::DeferFirst { key_index, time } => {
-            ctx.defer_first(model, op, *key_index, *time).await
-        }
-        TimerDeferOperation::DeferAdditional { key_index, time } => {
-            ctx.defer_additional(model, op, *key_index, *time).await
+        TimerDeferOperation::DeferFirst {
+            key_index,
+            time,
+            tag,
+        } => ctx.defer_first(model, op, *key_index, (*time, *tag)).await,
+        TimerDeferOperation::DeferAdditional {
+            key_index,
+            time,
+            tag,
+        } => {
+            ctx.defer_additional(model, op, *key_index, (*time, *tag))
+                .await
         }
         TimerDeferOperation::CompleteRetrySuccess { key_index, time } => {
             apply_complete_retry(store, model, *key_index, *time, op_idx, op, key_components).await
@@ -841,9 +923,11 @@ where
             )
             .await
         }
-        TimerDeferOperation::Append { key_index, time } => {
-            ctx.append(model, op, *key_index, *time).await
-        }
+        TimerDeferOperation::Append {
+            key_index,
+            time,
+            tag,
+        } => ctx.append(model, op, *key_index, (*time, *tag)).await,
         TimerDeferOperation::Remove { key_index, time } => {
             ctx.remove(model, op, *key_index, *time).await
         }

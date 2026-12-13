@@ -1,6 +1,5 @@
 use super::*;
 use crate::consumer::EventHandler;
-use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
 use crate::consumer::middleware::providers::LeafHandler;
@@ -33,31 +32,6 @@ fn timer_event() -> EventRef {
         CompactDateTime::from(1000_u32),
         0,
     ))
-}
-
-fn defer_handler<T>(
-    inner: T,
-    store: MemoryTimerDeferStore,
-    topic: Topic,
-    partition: Partition,
-) -> color_eyre::Result<TimerDeferHandler<T, MemoryTimerDeferStore, AlwaysDefer>> {
-    let telemetry = Telemetry::new();
-    Ok(TimerDeferHandler {
-        handler: inner,
-        store,
-        decider: AlwaysDefer,
-        config: DeferConfiguration::builder()
-            .enabled(true)
-            .base(Duration::from_secs(1))
-            .max_delay(Duration::from_hours(1))
-            .failure_threshold(0.9_f64)
-            .build()
-            .map_err(|e| eyre!("config error: {e}"))?,
-        topic,
-        partition,
-        sender: telemetry.partition_sender(topic, partition),
-        source: Arc::from("test"),
-    })
 }
 
 /// Part A: a staged attempt fails `Transient`, and the defer layer swallows it

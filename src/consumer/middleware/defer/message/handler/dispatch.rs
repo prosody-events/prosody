@@ -13,7 +13,7 @@ use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, Split
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
-use crate::state::session::{MarkerAccessExt, MessageMarker};
+use crate::state::session::{MarkerAccessExt, MessageMarker, Reload};
 use crate::timers::{TimerType, Trigger};
 
 impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
@@ -203,7 +203,7 @@ where
                 partition: self.partition,
             };
             let dedup_id = dedup_uuid_for_record(identity, &message);
-            marker.set_reload_marker(MessageMarker::new(dedup_id));
+            marker.set_reload(Reload::Message(MessageMarker::new(dedup_id)));
         }
 
         debug!(

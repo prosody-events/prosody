@@ -75,6 +75,10 @@ fn checksums_match_baseline() -> Result<()> {
             "20261212_add_message_cache_record_id.cql",
             "10ac3bdb3705fa305d0d86afcb5c5d6b6ccf559802f2bcc78c0d332221900e41",
         ),
+        (
+            "20261213_add_deferred_timer_tag.cql",
+            "f2f68801f3b8181c5709c9a2bfa8ff71a477ac6b5f185281d8c940641ae76232",
+        ),
     ]
     .into();
 

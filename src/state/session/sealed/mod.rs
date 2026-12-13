@@ -10,7 +10,7 @@ use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
-use crate::state::{StateBackend, StateKey};
+use crate::state::{StateBackend, StateKey, TimerEventRef};
 use crate::state::{StateName, StateType};
 use std::future::Future;
 use std::sync::Arc;
@@ -22,10 +22,21 @@ mod gate;
 pub use gate::{MutatePermit, OpPermit, SessionGate};
 
 /// The message dedup id that settlement records and the duplicate filter
-/// reads. Message sessions use their event id. Deferred reloads supply
-/// an override through [`MarkerIdentity::set_reload_marker`].
+/// reads. Message sessions use their event id. A deferred message reload
+/// supplies an override through [`MarkerIdentity::set_reload`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageMarker(Uuid);
+
+/// The event that a deferred retry loads and runs on a timer session, in
+/// place of the retry timer that fired. The session keeps the last one.
+#[derive(Clone, Copy, Debug)]
+pub enum Reload {
+    /// A deferred message, by its dedup id.
+    Message(MessageMarker),
+    /// A deferred application timer, as it fired first. A timer has no dedup
+    /// id, so it only gives the source of the sends.
+    Timer(TimerEventRef),
+}
 
 impl MessageMarker {
     /// Wraps a message's dedup id.
@@ -345,7 +356,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// event must clear its own cells. A successful [`Self::stage_attempt`]
     /// drained the buffer already.
     ///
-    /// Promote and restore never read the dirty store. The reload marker
+    /// Promote and restore never read the dirty store. The reload override
     /// stays.
     fn discard_dirty(&self, permit: &OpPermit<'_>);
 
@@ -393,9 +404,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 /// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
 /// lifecycle session.
 pub trait MarkerIdentity {
-    /// Sets the reload override: the dedup id of the message that the
-    /// current dispatch loaded from the defer queue. Only the message-defer
-    /// reload calls it, after the load and before the inner dispatch.
+    /// Sets the reload override: the event that the current dispatch loaded
+    /// from a defer queue. Only the defer reloads call it, after the load and
+    /// before the inner dispatch.
     ///
     /// The last call wins, and nothing clears the override. An unclear queue
     /// advance can happen. Then a retry of the same defer timer can load the
@@ -403,16 +414,17 @@ pub trait MarkerIdentity {
     /// necessary. Each settle path that reads [`Self::message_marker`] ran the
     /// inner handler of the final attempt. That attempt's reload set the
     /// override.
-    fn set_reload_marker(&self, marker: MessageMarker);
+    fn set_reload(&self, reload: Reload);
 
     /// The dedup id of this event. It is the id of a message session or the
-    /// reload override of a timer session. A pure timer has `None`, because its
-    /// trigger commit is its dedup. A message session never reads the
-    /// override.
+    /// message reload override of a timer session. A timer without a message
+    /// reload has `None`, because its trigger commit is its dedup. A message
+    /// session never reads the override.
     fn message_marker(&self) -> Option<MessageMarker>;
 
     /// The source from which the handler's sends derive their identities.
-    /// It is the [`Self::message_marker`] when there is one. A pure timer has
-    /// the [`timer_source`](crate::record::timer_source) of its fire.
+    /// It is the [`Self::message_marker`] when there is one. Otherwise it is
+    /// the [`timer_source`](crate::record::timer_source) of the timer that a
+    /// [`Reload::Timer`] loaded, else of the timer that fired.
     fn send_source(&self) -> Uuid;
 }

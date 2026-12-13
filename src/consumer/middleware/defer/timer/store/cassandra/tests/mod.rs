@@ -22,7 +22,7 @@ fn future_time(offset_secs: u32) -> CompactDateTime {
     CompactDateTime::from(now.saturating_add(offset_secs))
 }
 
-pub(super) async fn build_test_store() -> color_eyre::Result<CassandraTimerDeferStore> {
+pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDeferStore> {
     let config = CassandraConfiguration::builder()
         .nodes(vec!["localhost:9042".to_owned()])
         .keyspace(TEST_KEYSPACE.to_owned())

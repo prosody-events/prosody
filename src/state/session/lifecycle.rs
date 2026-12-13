@@ -3,7 +3,7 @@
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, checkpoint};
 use super::sealed::{
-    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, StageResult, StageStatus,
+    Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
@@ -183,26 +183,28 @@ impl<B, L> MarkerIdentity for KeyedStateSession<B, L>
 where
     B: StateBackend,
 {
-    fn set_reload_marker(&self, marker: MessageMarker) {
-        *self.inner.reload_marker.lock() = Some(marker);
+    fn set_reload(&self, reload: Reload) {
+        *self.inner.reload.lock() = Some(reload);
     }
 
     fn message_marker(&self) -> Option<MessageMarker> {
-        match self.inner.event {
-            EventRef::Message { dedup_id } => Some(MessageMarker::new(dedup_id)),
-            EventRef::Timer(_) => *self.inner.reload_marker.lock(),
+        match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Message { dedup_id }, _) => Some(MessageMarker::new(dedup_id)),
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => Some(marker),
+            (EventRef::Timer(_), Some(Reload::Timer(_)) | None) => None,
         }
     }
 
     fn send_source(&self) -> Uuid {
+        let timer = match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Message { dedup_id }, _) => return dedup_id,
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => return marker.into_uuid(),
+            (EventRef::Timer(_), Some(Reload::Timer(timer))) | (EventRef::Timer(timer), None) => {
+                timer
+            }
+        };
         let StateKey { segment_id, key } = &self.inner.state_key;
-        match self.inner.event {
-            EventRef::Message { dedup_id } => dedup_id,
-            EventRef::Timer(timer) => self.inner.reload_marker.lock().map_or_else(
-                || timer_source(*segment_id, key, timer),
-                MessageMarker::into_uuid,
-            ),
-        }
+        timer_source(*segment_id, key, timer)
     }
 }
 

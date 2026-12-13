@@ -166,6 +166,11 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
 pub struct CachedTimerEntry {
     /// Earliest timer's fire time.
     pub time: CompactDateTime,
+    /// The tag of the earliest timer when it was deferred, or `None` for a
+    /// row of a release without the column. A retry derives the source of its
+    /// sends from it. The timer store row stays the only authority for a live
+    /// tag, so never read this copy to schedule, fire, or commit a timer.
+    pub tag: Option<i32>,
     /// Parent trace context for span reconstruction.
     pub context: Context,
     /// Retry count for backoff calculation.

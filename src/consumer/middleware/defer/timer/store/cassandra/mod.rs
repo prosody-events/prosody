@@ -41,6 +41,13 @@ use tracing::{debug, instrument};
 
 pub(crate) mod queries;
 
+/// The `original_time`, `span`, and `tag` of a probed clustering row.
+type ProbedRow = (
+    Option<CompactDateTime>,
+    Option<HashMap<String, String>>,
+    Option<i32>,
+);
+
 /// Cassandra-backed timer defer store with internal write-through cache.
 ///
 /// # Storage Model
@@ -51,10 +58,11 @@ pub(crate) mod queries;
 /// - **Static columns**: `next_timer frozen<deferred_next_timer>`, `retry_count
 ///   int`
 /// - **Span context**: `frozen<map<text, text>>` on each clustering row (W3C)
+/// - **Tag**: `int` on each clustering row, the tag of the deferred timer
 /// - **TTL**: Time-based via [`CassandraStore::calculate_ttl()`]
 ///
 /// `next_timer` strictly encodes the minimum live timer (I1). The UDT bundles
-/// `time` and `span` atomically so they can never drift (I4).
+/// `time`, `span`, and `tag` atomically so they can never drift (I4).
 #[derive(Clone)]
 pub struct CassandraTimerDeferStore {
     store: CassandraStore,
@@ -127,24 +135,24 @@ impl CassandraTimerDeferStore {
     /// `set_dispatch_span`, so the `timer_defer.load` span built here per the
     /// configured relation IS the dispatch span, and the trigger carries it
     /// live for the handler. `cached` is `true` when served from the
-    /// in-memory write-through cache, `false` on a DB read.
-    fn reconstruct_trigger(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        context: &Context,
-        cached: bool,
-    ) -> Trigger {
+    /// in-memory write-through cache, `false` on a DB read. The trigger keeps
+    /// the stored tag, else it takes a new random tag.
+    fn reconstruct_trigger(&self, key: &Key, entry: &CachedTimerEntry, cached: bool) -> Trigger {
+        let time = entry.time;
         let span = related_span!(
             self.timer_spans,
-            context.clone(),
+            entry.context.clone(),
             "timer_defer.load",
             key = %key,
             timer.fire_time = %time.to_rfc3339(),
             timer.type = ?TimerType::Application,
             cached = cached
         );
-        let trigger = Trigger::new(key.clone(), time, TimerType::Application, span.clone());
+        let (key, application) = (key.clone(), TimerType::Application);
+        let trigger = match entry.tag {
+            Some(tag) => Trigger::with_tag(key, time, application, tag, span.clone()),
+            None => Trigger::new(key, time, application, span.clone()),
+        };
         trigger.set_span(span);
         trigger
     }
@@ -176,15 +184,10 @@ impl CassandraTimerDeferStore {
 
         match row_opt {
             None | Some((None, None)) => Ok(None),
-            Some((Some(udt), retry_opt)) => {
-                let context = self.extract_context(&udt.span);
-                let retry_count = retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0);
-                Ok(Some(CachedTimerEntry {
-                    time: udt.time,
-                    context,
-                    retry_count,
-                }))
-            }
+            Some((Some(udt), retry_opt)) => Ok(Some(CachedTimerEntry {
+                retry_count: retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0),
+                ..self.udt_to_cache_entry(&udt)
+            })),
             Some((None, Some(rc_raw))) => {
                 self.repair_legacy_partition(segment_id, key, rc_raw).await
             }
@@ -211,19 +214,19 @@ impl CassandraTimerDeferStore {
         let row_opt = probe
             .into_rows_result()
             .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<(Option<CompactDateTime>, Option<HashMap<String, String>>)>()
+            .maybe_first_row::<ProbedRow>()
             .map_err(CassandraStoreError::from)?;
 
-        let Some((Some(min_time), span_opt)) = row_opt else {
+        let Some((Some(min_time), span_opt, tag)) = row_opt else {
             // No clustering row exists — orphan `retry_count`. `next_timer =
             // NULL` is already the correct state; do not issue a repair.
             return Ok(None);
         };
 
-        let span_map = span_opt.unwrap_or_default();
         let next_udt = DeferredNextTimer {
             time: min_time,
-            span: span_map.clone(),
+            span: span_opt.unwrap_or_default(),
+            tag,
         };
 
         // Match next_timer's TTL to its referenced clustering row so the static
@@ -237,12 +240,9 @@ impl CassandraTimerDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        let context = self.extract_context(&span_map);
-        let retry_count: u32 = raw_retry_count.try_into().unwrap_or(0);
         Ok(Some(CachedTimerEntry {
-            time: min_time,
-            context,
-            retry_count,
+            retry_count: raw_retry_count.try_into().unwrap_or(0),
+            ..self.udt_to_cache_entry(&next_udt)
         }))
     }
 
@@ -265,13 +265,14 @@ impl CassandraTimerDeferStore {
         let row_opt = result
             .into_rows_result()
             .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<(Option<CompactDateTime>, Option<HashMap<String, String>>)>()
+            .maybe_first_row::<ProbedRow>()
             .map_err(CassandraStoreError::from)?;
 
-        Ok(row_opt.and_then(|(time_opt, span_opt)| {
+        Ok(row_opt.and_then(|(time_opt, span_opt, tag)| {
             time_opt.map(|time| DeferredNextTimer {
                 time,
                 span: span_opt.unwrap_or_default(),
+                tag,
             })
         }))
     }
@@ -294,6 +295,7 @@ impl CassandraTimerDeferStore {
         let context = self.extract_context(&udt.span);
         CachedTimerEntry {
             time: udt.time,
+            tag: udt.tag,
             context,
             retry_count: 0,
         }
@@ -314,17 +316,21 @@ impl CassandraTimerDeferStore {
         let ttl = self.store.calculate_ttl(trigger.time);
         let span_map = self.inject_span_context(trigger);
 
-        let (next_time, next_span_map) = match &cached {
+        let next_timer = match &cached {
             Some(entry) if entry.time < trigger.time => {
                 // A lower live time already exists: keep it as next_timer.
                 // Reconstruct its span map from the cached context.
-                (entry.time, self.span_map_from_context(&entry.context))
+                DeferredNextTimer {
+                    time: entry.time,
+                    span: self.span_map_from_context(&entry.context),
+                    tag: entry.tag,
+                }
             }
-            _ => (trigger.time, span_map.clone()),
-        };
-        let next_timer = DeferredNextTimer {
-            time: next_time,
-            span: next_span_map,
+            _ => DeferredNextTimer {
+                time: trigger.time,
+                span: span_map.clone(),
+                tag: Some(trigger.tag),
+            },
         };
 
         self.session()
@@ -335,6 +341,7 @@ impl CassandraTimerDeferStore {
                     trigger.key.as_ref(),
                     trigger.time,
                     &span_map,
+                    trigger.tag,
                     0_i32,
                     &next_timer,
                     ttl,
@@ -343,14 +350,9 @@ impl CassandraTimerDeferStore {
             .await
             .map_err(CassandraStoreError::from)?;
 
-        let context = self.extract_context(&next_timer.span);
         self.cache.insert(
             Arc::clone(&trigger.key),
-            Some(CachedTimerEntry {
-                time: next_time,
-                context,
-                retry_count: 0,
-            }),
+            Some(self.udt_to_cache_entry(&next_timer)),
         );
 
         Ok(())
@@ -390,7 +392,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         // attributed as cached
         if let Some(cached) = self.cache.get(key.as_ref()) {
             return Ok(cached.map(|entry| {
-                let trigger = self.reconstruct_trigger(key, entry.time, &entry.context, true);
+                let trigger = self.reconstruct_trigger(key, &entry, true);
                 (trigger, entry.retry_count)
             }));
         }
@@ -402,7 +404,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         self.cache.insert(Arc::clone(key), entry_opt.clone());
 
         Ok(entry_opt.map(|entry| {
-            let trigger = self.reconstruct_trigger(key, entry.time, &entry.context, false);
+            let trigger = self.reconstruct_trigger(key, &entry, false);
             (trigger, entry.retry_count)
         }))
     }
@@ -507,15 +509,11 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 .map_err(CassandraStoreError::from)?;
 
             // cur_next is unchanged; retry_count reset to 0
-            let next_time = entry.time;
-            self.cache.insert(
-                Arc::clone(key),
-                Some(CachedTimerEntry {
-                    time: next_time,
-                    context: entry.context.clone(),
-                    retry_count: 0,
-                }),
-            );
+            let entry = CachedTimerEntry {
+                retry_count: 0,
+                ..entry
+            };
+            self.cache.insert(Arc::clone(key), Some(entry));
             Ok(TimerRetryCompletionResult::MoreTimers)
         }
     }
@@ -535,11 +533,14 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 self.defer_first_timer_resolved(&segment_id, trigger, None)
                     .await?;
             }
-            Some(entry) if trigger.time < entry.time => {
-                // Out-of-order: lower next_timer in the same BATCH
+            Some(entry) if trigger.time <= entry.time => {
+                // Out-of-order, or a new row at the minimum time: rewrite
+                // next_timer in the same BATCH, so it keeps the row's span
+                // and tag (I4).
                 let new_udt = DeferredNextTimer {
                     time: trigger.time,
                     span: span_map.clone(),
+                    tag: Some(trigger.tag),
                 };
                 self.session()
                     .execute_unpaged(
@@ -549,6 +550,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                             trigger.key.as_ref(),
                             trigger.time,
                             &span_map,
+                            trigger.tag,
                             ttl, // INSERT params
                             ttl,
                             &new_udt,
@@ -559,15 +561,11 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
 
-                let context = self.extract_context(&span_map);
-                self.cache.insert(
-                    Arc::clone(&trigger.key),
-                    Some(CachedTimerEntry {
-                        time: trigger.time,
-                        context,
-                        retry_count: entry.retry_count,
-                    }),
-                );
+                let entry = CachedTimerEntry {
+                    retry_count: entry.retry_count,
+                    ..self.udt_to_cache_entry(&new_udt)
+                };
+                self.cache.insert(Arc::clone(&trigger.key), Some(entry));
             }
             Some(_) => {
                 // Monotonic append: current next_timer remains the minimum, just INSERT
@@ -579,6 +577,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                             trigger.key.as_ref(),
                             trigger.time,
                             &span_map,
+                            trigger.tag,
                             ttl,
                         ),
                     )
@@ -625,16 +624,11 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                         .await
                         .map_err(CassandraStoreError::from)?;
 
-                    let context = self.extract_context(&next_udt.span);
-                    let cur_rc = cached.as_ref().map_or(0, |e| e.retry_count);
-                    self.cache.insert(
-                        Arc::clone(key),
-                        Some(CachedTimerEntry {
-                            time: next_udt.time,
-                            context,
-                            retry_count: cur_rc,
-                        }),
-                    );
+                    let entry = CachedTimerEntry {
+                        retry_count: cached.as_ref().map_or(0, |e| e.retry_count),
+                        ..self.udt_to_cache_entry(&next_udt)
+                    };
+                    self.cache.insert(Arc::clone(key), Some(entry));
                 }
                 None => {
                     self.delete_key(key).await?;
@@ -682,9 +676,8 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         self.cache.insert(
             Arc::clone(key),
             Some(CachedTimerEntry {
-                time: entry.time,
-                context: entry.context,
                 retry_count,
+                ..entry
             }),
         );
 
@@ -823,8 +816,8 @@ impl CassandraTimerDeferStore {
             .execute_unpaged(&self.queries.probe_min, (&segment_id, key.as_ref()))
             .await?
             .into_rows_result()?
-            .maybe_first_row::<(Option<CompactDateTime>, Option<HashMap<String, String>>)>()?;
-        let has_clustering = matches!(probe, Some((Some(_), _)));
+            .maybe_first_row::<ProbedRow>()?;
+        let has_clustering = matches!(probe, Some((Some(_), ..)));
 
         Ok((has_clustering, next_set, rc_set))
     }
@@ -851,7 +844,7 @@ impl CassandraTimerDeferStore {
             self.session()
                 .execute_unpaged(
                     &self.queries.insert_deferred_timer_without_retry_count,
-                    (&segment_id, key.as_ref(), time, &span_map, ttl),
+                    (&segment_id, key.as_ref(), time, &span_map, None::<i32>, ttl),
                 )
                 .await?;
         }
@@ -872,4 +865,4 @@ impl CassandraTimerDeferStore {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -10,6 +10,8 @@ use crate::consumer::middleware::defer::calculate_backoff;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::TimerEventRef;
+use crate::state::session::{MarkerAccessExt, Reload};
 use crate::telemetry::event::TimerEventType;
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::{TimerType, Trigger};
@@ -140,6 +142,14 @@ where
             partition = self.partition,
             "Prosody loaded a deferred timer and retries it"
         );
+
+        // The retry runs the stored timer, so its sends derive from that timer,
+        // as on its first fire. See `MarkerIdentity::send_source`.
+        if let Ok(marker) = context.marker_identity() {
+            let timer = &stored_trigger;
+            let event = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
+            marker.set_reload(Reload::Timer(event));
+        }
 
         let demand = demand.retried(retry_count.saturating_add(1));
 

@@ -15,7 +15,7 @@ use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::MarkerIdentity;
-use crate::state::session::{EventSession, MessageMarker, StageResult, TerminationWatch};
+use crate::state::session::{EventSession, MessageMarker, Reload, StageResult, TerminationWatch};
 use crate::state::store::CellStore;
 use crate::state::tests::support::{promote_fully, seed_commit_evidence, stage_one_attempt};
 use crate::state::{
@@ -82,7 +82,7 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     let scope = manager.session(key.key.clone(), event, termination.clone());
     let session = scope.handle();
     if kind == 2 {
-        session.set_reload_marker(MessageMarker::new(id));
+        session.set_reload(Reload::Message(MessageMarker::new(id)));
     }
     let context = MockEventContext::new().with_session(session.clone());
     crash(&session, context, &cell, &collection, cut, value).await?;
@@ -273,7 +273,7 @@ async fn redeliver<
             let scope = manager.session(key.clone(), event, termination.clone());
             let session = scope.handle();
             if kind == 2 {
-                session.set_reload_marker(MessageMarker::new(id));
+                session.set_reload(Reload::Message(MessageMarker::new(id)));
             }
             let calls = replay(MockEventContext::new().with_session(session), dedup, value).await?;
             ensure!(

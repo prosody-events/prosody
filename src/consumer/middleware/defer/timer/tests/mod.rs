@@ -9,7 +9,7 @@ use crate::consumer::event_context::StateAccessError;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
-use crate::consumer::middleware::defer::decider::TraceBasedDecider;
+use crate::consumer::middleware::defer::decider::{AlwaysDefer, TraceBasedDecider};
 use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
@@ -44,6 +44,7 @@ mod faults;
 mod integration;
 mod properties;
 mod replay;
+mod source;
 mod store;
 mod types;
 
@@ -448,4 +449,31 @@ impl TestHarness {
     fn has_deferred_timer(&self) -> bool {
         self.context.has_scheduled_timer(TimerType::DeferredTimer)
     }
+}
+
+/// A timer defer handler over `inner` and `store` that defers every
+/// transient failure.
+fn defer_handler<T, S: TimerDeferStore>(
+    inner: T,
+    store: S,
+    topic: Topic,
+    partition: Partition,
+) -> color_eyre::Result<TimerDeferHandler<T, S, AlwaysDefer>> {
+    let telemetry = Telemetry::new();
+    Ok(TimerDeferHandler {
+        handler: inner,
+        store,
+        decider: AlwaysDefer,
+        config: DeferConfiguration::builder()
+            .enabled(true)
+            .base(Duration::from_secs(1))
+            .max_delay(Duration::from_hours(1))
+            .failure_threshold(0.9_f64)
+            .build()
+            .map_err(|e| eyre!("config error: {e}"))?,
+        topic,
+        partition,
+        sender: telemetry.partition_sender(topic, partition),
+        source: Arc::from("test"),
+    })
 }
