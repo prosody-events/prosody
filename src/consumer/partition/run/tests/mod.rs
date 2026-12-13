@@ -4,7 +4,8 @@
 //! first message runs alone. Then each unit that `Runs` takes from the queue
 //! runs.
 //! The stack is retry, the dedup filter with its fold, and the leaf handler
-//! with one probe batch definition and the respond layer.
+//! with one probe batch definition, the model producer, and the respond
+//! layer.
 //! The model processes each message alone, in offset order.
 
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 use super::process_run;
 use crate::Key;
+use crate::batch::tests::held::model::Model as Producer;
 use crate::batch::tests::probe::{Log, Make, PLAIN, ProbeTables, limited};
 use crate::batch::{BatchSettings, batch, register};
 use crate::codec::{Codec, JsonCodec};
@@ -55,15 +57,16 @@ use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
 use crate::timers::test_support::setup_timer_manager;
 use leaf::{Leaf, Script, Step};
-use model::{check_answers, check_count, check_leaf, model};
+use model::{check_answers, check_count, check_leaf, check_sends, model};
 pub(crate) use queue::run_records;
 use queue::{events, one_run, script_run, tracker};
 
 /// The trigger store of the test timer manager.
 type Adapter = TableAdapter<InMemoryTriggerStore>;
 
-/// The leaf handler over the leaf, with its probe definition.
-type Adapted = LeafHandler<Leaf, ProbeTables>;
+/// The leaf handler over the leaf, with its probe definition and its
+/// producer.
+type Adapted = LeafHandler<Leaf, ProbeTables, Producer>;
 
 /// The handler stack of the harness, over the dedup store `D`.
 type Stack<D = MemoryDeduplicationStore> = RetryHandler<DeduplicationHandler<Adapted, D>>;
@@ -116,6 +119,20 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// any error category, and each promote repeats until it succeeds. A batch
 /// object at its size limit cuts a run, and the rest of the run settles as a
 /// new attempt.
+///
+/// Timer steps schedule, and cancel steps unschedule a timer of an earlier
+/// message of the key or clear them all. The calls of a run apply these in
+/// offset order, so the stored timers equal the model.
+///
+/// Send steps send one record each. A flush sends the records in offset order,
+/// so the first record of each message comes in offset order. Each sending
+/// message's record arrives at least once. A failed attempt sends nothing,
+/// and every checkpoint and run end sends the records that it holds. So a
+/// record arrives a second time only when a run sends it and then splits, and
+/// its message then processes again. `model::resends` names the steps that
+/// cause this. A record with an event id arrives once, because the producer
+/// drops a record whose event id it sent. A checkpoint returns only after the
+/// records of the key's earlier messages arrived.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new()
@@ -265,6 +282,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
         );
     }
     check_leaf(&leaf, &script, &model)?;
+    check_sends(&script, &model, &leaf.producer)?;
     check_answers(&script, &ids, &model, &answers(&mut deliveries).await?)?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(dedup.recorded().lock().clone())
@@ -287,17 +305,19 @@ fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
     })
 }
 
-/// The leaf handler over `leaf`, with the probe definition of its script.
+/// The leaf handler over `leaf`, with the probe definition of its script and
+/// the producer of the leaf.
 fn adapt(leaf: Leaf) -> Result<Adapted> {
     let script = leaf.script.batch.unwrap_or(PLAIN);
     let definition = limited(script, batch(Make::new(0, script, &Log::default())));
     let settings = BatchSettings::without_groups(1);
     let (handle, tables, _mergers) = register(definition, settings)?;
     let leaf = leaf.holding(handle);
+    let producer = leaf.producer.clone();
     Ok(LeafHandler::with_tables(
         leaf,
         tables,
-        (),
+        producer,
         settings.flush_budget,
     ))
 }

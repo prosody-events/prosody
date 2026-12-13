@@ -3,7 +3,7 @@
 //! against the mock timer store, and a probe object.
 
 mod delivery;
-mod model;
+pub(crate) mod model;
 mod script;
 
 use super::{
