@@ -131,7 +131,12 @@ impl Arbitrary for Case {
         Box::new(
             parts
                 .shrink()
-                .filter(|(messages, ..)| !messages.is_empty())
+                // A shrunk case keeps one retry list per message and a
+                // commit within the messages.
+                .filter(move |(messages, _, retries)| {
+                    let calls = messages.len();
+                    calls > 0 && retries.len() == calls && commit.is_none_or(|at| at < calls)
+                })
                 .map(move |(messages, confirms, retries)| Self {
                     messages,
                     commit,
