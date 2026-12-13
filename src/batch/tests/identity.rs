@@ -91,7 +91,7 @@ struct Partition {
     budget: Option<usize>,
     /// The confirmed records in offset order: the key, the payload, and the
     /// identity header.
-    log: Vec<(Key, Option<Value>, Option<RecordId>)>,
+    log: Vec<(Key, Option<Value>, RecordId)>,
 }
 
 /// A record that the broker did not confirm.
@@ -148,7 +148,7 @@ impl Broker {
         self.0.lock().budget = budget.map(usize::from);
     }
 
-    fn log(&self) -> Vec<(Key, Option<Value>, Option<RecordId>)> {
+    fn log(&self) -> Vec<(Key, Option<Value>, RecordId)> {
         self.0.lock().log.clone()
     }
 }
@@ -157,15 +157,21 @@ impl Outbox<Value> for Broker {
     type Error = Lost;
     type SendError = SendError<Lost>;
 
-    fn hold(&self, topic: Topic, key: &str, payload: Value) -> Result<Record, Self::SendError> {
-        let id = payload.event_id().map(RecordId::from);
+    fn hold(
+        &self,
+        topic: Topic,
+        key: &str,
+        id: RecordId,
+        payload: Value,
+    ) -> Result<Record, Self::SendError> {
+        let id = RecordId::of(payload.event_id(), id);
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| SendError::Serialization(Lost::Payload))?;
         Ok(Record::new(topic, key, Some(bytes.into()), id))
     }
 
-    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
-        Ok(Record::new(topic, key, None, None))
+    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
+        Ok(Record::new(topic, key, None, id))
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -343,7 +349,7 @@ where
 
 /// Checks the topic `log` against the records that the handlers sent.
 fn check(
-    log: &[(Key, Option<Value>, Option<RecordId>)],
+    log: &[(Key, Option<Value>, RecordId)],
     payloads: &[Vec<(Key, Option<Value>)>],
 ) -> Result<()> {
     let mut sent = BTreeMap::<&Key, Vec<&Option<Value>>>::new();
@@ -356,7 +362,7 @@ fn check(
     let mut seen = HashSet::new();
     for (offset, (key, payload, id)) in log.iter().enumerate() {
         last.insert(key, payload);
-        if seen.insert(dedup_id(key, payload, id, offset)?) {
+        if seen.insert(dedup_id(key, payload.as_ref(), id, offset)?) {
             applied.entry(key).or_default().push(payload);
         }
     }
@@ -377,12 +383,7 @@ fn check(
 }
 
 /// The dedup id that a consumer derives for the record at `offset`.
-fn dedup_id(
-    key: &Key,
-    payload: &Option<Value>,
-    id: &Option<RecordId>,
-    offset: usize,
-) -> Result<Uuid> {
+fn dedup_id(key: &Key, payload: Option<&Value>, id: &RecordId, offset: usize) -> Result<Uuid> {
     let record = match payload {
         Some(payload) => ConsumerRecord::Message(message(key, id, offset, payload.clone())?),
         None => ConsumerRecord::Excise(message(key, id, offset, ())?),
@@ -393,12 +394,12 @@ fn dedup_id(
 /// The consumer message of the record at `offset`.
 fn message<P: Default>(
     key: &Key,
-    id: &Option<RecordId>,
+    id: &RecordId,
     offset: usize,
     payload: P,
 ) -> Result<ConsumerMessage<P>> {
     let value = ConsumerMessageValue {
-        record_id: id.clone(),
+        record_id: Some(id.clone()),
         offset: i64::try_from(offset)?,
         key: key.clone(),
         payload,

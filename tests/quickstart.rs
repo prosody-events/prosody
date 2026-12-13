@@ -132,7 +132,12 @@ async fn quickstart() -> Result<()> {
     client.subscribe(MyHandler { sender }).await?;
 
     client
-        .send(topic, "message-key", json!({"value": "Hello, Kafka!"}))
+        .send(
+            topic,
+            "message-key",
+            Uuid::new_v4().into(),
+            json!({"value": "Hello, Kafka!"}),
+        )
         .await?;
 
     // Hang-guard for the round-trip; sized generously so cluster slowness never

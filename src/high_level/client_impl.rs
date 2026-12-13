@@ -15,6 +15,7 @@ use crate::batch::{DefinitionSet, register};
 use crate::consumer::NoResponses;
 use crate::consumer::middleware::LeafHandler;
 use crate::producer::ProducerConfiguration;
+use crate::record::RecordId;
 use crate::state_reader::ConsumerReaderBackend;
 #[cfg(test)]
 use crate::state_reader::StateReaderDependencies;
@@ -82,7 +83,8 @@ where
         &self.telemetry
     }
 
-    /// Sends a message to the specified topic.
+    /// Sends a message to the specified topic. Its identity is the payload's
+    /// event id, else `id`, as [`ProsodyProducer::send`] describes.
     ///
     /// # Errors
     ///
@@ -91,13 +93,14 @@ where
         &self,
         topic: Topic,
         key: &str,
+        id: RecordId,
         payload: T::Payload,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.producer.send([], topic, key, payload).await?;
+        self.producer.send([], topic, key, id, payload).await?;
         Ok(())
     }
 
-    /// Sends an excise record to the specified topic.
+    /// Sends an excise record with identity `id` to the specified topic.
     ///
     /// # Errors
     ///
@@ -106,8 +109,9 @@ where
         &self,
         topic: Topic,
         key: &str,
+        id: RecordId,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.producer.excise([], topic, key).await?;
+        self.producer.excise([], topic, key, id).await?;
         Ok(())
     }
 

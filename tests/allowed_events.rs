@@ -17,6 +17,7 @@ use prosody::{
 use serde_json::json;
 use tokio::sync::mpsc::channel;
 use tokio::time::{Duration, timeout};
+use uuid::Uuid;
 
 mod common;
 
@@ -82,9 +83,17 @@ async fn test_allowed_events_filtering() -> Result<()> {
         });
 
         // Send both disallowed and allowed messages
-        producer.send([], topic, key, payload_filtered).await?;
         producer
-            .send([], topic, key, payload_allowed.clone())
+            .send([], topic, key, Uuid::new_v4().into(), payload_filtered)
+            .await?;
+        producer
+            .send(
+                [],
+                topic,
+                key,
+                Uuid::new_v4().into(),
+                payload_allowed.clone(),
+            )
             .await?;
 
         // Validate receipt of only the allowed message. The wait is a

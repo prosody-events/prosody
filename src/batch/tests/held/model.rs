@@ -12,6 +12,7 @@ use crate::peer::response::frame::FrameHeader;
 use crate::peer::response::headers::RequestDeadline;
 use crate::peer::response::sender::{DropReason, PreparedResponse};
 use crate::peer::router::PeerId;
+use crate::record::RecordId;
 use crate::subsystem::SubsystemName;
 use color_eyre::eyre::Result;
 use opentelemetry::Context;
@@ -26,6 +27,7 @@ use thiserror::Error;
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep_until};
 use tracing::Span;
+use uuid::Uuid;
 
 /// The answer of the model producer to one enqueue. A delay is in
 /// milliseconds from the enqueue.
@@ -100,7 +102,13 @@ impl Outbox<Value> for Model {
 
     /// Holds a payload with a one-byte tag. Any other payload fails to
     /// serialize.
-    fn hold(&self, topic: Topic, key: &str, payload: Value) -> Result<Record, Self::SendError> {
+    fn hold(
+        &self,
+        topic: Topic,
+        key: &str,
+        id: RecordId,
+        payload: Value,
+    ) -> Result<Record, Self::SendError> {
         let tag = payload
             .get("tag")
             .and_then(Value::as_u64)
@@ -108,11 +116,11 @@ impl Outbox<Value> for Model {
                 u8::try_from(tag).map_err(|_| ModelError::Payload)
             })
             .map_err(SendError::Serialization)?;
-        Ok(record(topic, key, tag))
+        Ok(Record::new(topic, key, Some(Box::new([tag])), id))
     }
 
-    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
-        Ok(Record::new(topic, key, None, None))
+    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
+        Ok(Record::new(topic, key, None, id))
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -199,7 +207,7 @@ pub(super) fn answer(tag: u8) -> Result<Answer> {
 
 /// A held record whose payload is its tag.
 pub(super) fn record(topic: Topic, key: &str, tag: u8) -> Record {
-    Record::new(topic, key, Some(Box::new([tag])), None)
+    Record::new(topic, key, Some(Box::new([tag])), Uuid::nil().into())
 }
 
 #[derive(Debug, Eq, Error, PartialEq)]

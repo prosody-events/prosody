@@ -39,6 +39,7 @@ use tokio::runtime::Builder;
 use tokio::select;
 use tokio::task::yield_now;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 /// The number of definitions in a probe subscription.
 const OBJECTS: usize = 3;
@@ -126,7 +127,7 @@ pub(crate) async fn in_phases<C: EventContext, F: Future>(
         bail!("the context has no session");
     };
     let gate = session.attempt_view().gate();
-    drop(gate.start_call(&(), None).await);
+    drop(gate.start_call(&(), Uuid::nil()).await);
     drop(gate.take_attempt());
     Ok(work.await)
 }

@@ -2,7 +2,7 @@
 
 use super::BatchAccessError;
 use super::gate::CallScope;
-use super::held::{Outbox, Record};
+use super::held::{HeldWork, Outbox};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
@@ -68,12 +68,12 @@ impl<C: EventContext, O> HoldingContext<C, O> {
             })
     }
 
-    /// Holds `record` in the attempt of this context.
-    fn push(&self, record: Record) -> Result<(), BatchAccessError> {
+    /// Changes the held work of the attempt of this context with `change`.
+    fn held<R>(&self, change: impl FnOnce(&mut HeldWork) -> R) -> Result<R, BatchAccessError> {
         self.session()
             .map_err(|_| BatchAccessError::Terminated)?
             .attempt_view()
-            .held_work(|held| held.push(record))
+            .held_work(change)
     }
 }
 
@@ -185,11 +185,15 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
-        Ok(self.push(self.outbox.hold(topic, key, payload)?)?)
+        let id = self.held(|held| held.next_id(topic, key))?;
+        let record = self.outbox.hold(topic, key, id, payload)?;
+        Ok(self.held(|held| held.push(record))?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
-        self.push(self.outbox.excise(topic, key)?)
+        let id = self.held(|held| held.next_id(topic, key))?;
+        let record = self.outbox.excise(topic, key, id)?;
+        self.held(|held| held.push(record))
     }
 
     fn state<DESC>(

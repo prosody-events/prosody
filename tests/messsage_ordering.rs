@@ -308,9 +308,13 @@ fn spawn_producers(
                 // topic/group cannot leak traffic across iterations.
                 let key = format!("{run_id}-{key}");
                 for message in messages {
-                    producer.send([], topic, &key, json!(message)).await?; // Send each message
+                    producer
+                        .send([], topic, &key, Uuid::new_v4().into(), json!(message))
+                        .await?; // Send each message
                 }
-                producer.send([], topic, &key, Value::Null).await?; // Send the end-of-stream marker
+                producer
+                    .send([], topic, &key, Uuid::new_v4().into(), Value::Null)
+                    .await?; // Send the end-of-stream marker
             }
             Ok(())
         });

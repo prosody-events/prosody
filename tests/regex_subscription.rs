@@ -132,7 +132,9 @@ async fn send_test_messages(
             "data": format!("from {} topic", topic.source_id)
         });
 
-        client.send(topic.name, TEST_KEY, payload).await?;
+        client
+            .send(topic.name, TEST_KEY, Uuid::new_v4().into(), payload)
+            .await?;
     }
 
     Ok(topics.iter().filter(|t| t.should_match_pattern).count())

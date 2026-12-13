@@ -45,6 +45,8 @@ pub use crate::error::ErrorCategory;
 
 /// Peer listener, routing, and request configuration.
 pub use crate::PeerConfiguration;
+/// The identity of a record that the client sends.
+pub use crate::RecordId;
 /// Cassandra connection configuration (required for production timer storage).
 pub use crate::cassandra::config::CassandraConfigurationBuilder;
 /// Codecs for JSON, empty values, and uninhabited errors.

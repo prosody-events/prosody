@@ -22,6 +22,7 @@ use validator::Validate;
 use crate::codec::{JsonCodec, SerializeBufGuard};
 use crate::producer::injector::RecordInjector;
 use crate::propagator::new_propagator;
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::telemetry::sender::TelemetrySender;
 use crate::{Codec, EventIdentity, Key, SOURCE_SYSTEM_HEADER, Topic};
 use std::marker::PhantomData;
@@ -163,6 +164,10 @@ impl<C: Codec> ProsodyProducer<C> {
 
     /// Sends a message to a Kafka topic.
     ///
+    /// The record's identity is the payload's event id, else `id`. A consumer
+    /// skips a record whose identity it already handled. So give each logical
+    /// record one `id`, and give the same `id` again when you retry the send.
+    ///
     /// # Errors
     ///
     /// Returns a `ProducerError` if:
@@ -174,6 +179,7 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: H,
         topic: Topic,
         key: &str,
+        id: RecordId,
         payload: C::Payload,
     ) -> Result<(), ProducerError<C::Error>>
     where
@@ -181,20 +187,20 @@ impl<C: Codec> ProsodyProducer<C> {
         C::Payload: EventIdentity,
     {
         let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 1);
+        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
         for (key, value) in headers {
             owned = owned.insert(Header {
                 key,
                 value: Some(value.as_bytes()),
             });
         }
-        self.send_owned(owned, topic, key, payload).await
+        self.send_owned(owned, topic, key, id, payload).await
     }
 
     /// Sends a message with headers that the caller already owns.
     #[instrument(
         name = "send",
-        skip(self, topic, headers, payload),
+        skip(self, topic, headers, id, payload),
         fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, payload_size, partition, offset, timestamp),
         err(level = "warn")
     )]
@@ -203,12 +209,14 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: OwnedHeaders,
         topic: Topic,
         key: &str,
+        id: RecordId,
         payload: C::Payload,
     ) -> Result<(), ProducerError<C::Error>>
     where
         C::Payload: EventIdentity,
     {
         let key: Key = key.into();
+        let id = RecordId::of(payload.event_id(), id);
 
         // Serialize the payload using a thread-local cached codec into a
         // thread-local buffer. The guard returns the buffer to the TLS slot on
@@ -225,17 +233,18 @@ impl<C: Codec> ProsodyProducer<C> {
             Span::current().record("payload_size", payload_size);
         }
 
-        self.send_record(headers, topic, key, Some(serialized.as_slice()))
+        self.send_record(headers, topic, key, &id, Some(serialized.as_slice()))
             .await
     }
 
-    /// Sends an excise record with the specified key and no payload.
+    /// Sends an excise record with the specified key and no payload. Its
+    /// identity is `id`, as [`Self::send`] describes.
     ///
     /// # Errors
     ///
     /// Returns a `ProducerError` if the system clock or Kafka send fails.
     #[instrument(
-        skip(self, topic, headers),
+        skip(self, topic, headers, id),
         fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, partition, offset, timestamp),
         err(level = "warn")
     )]
@@ -244,19 +253,20 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: H,
         topic: Topic,
         key: &str,
+        id: RecordId,
     ) -> Result<(), ProducerError<C::Error>>
     where
         H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
     {
         let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 1);
+        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
         for (key, value) in headers {
             owned = owned.insert(Header {
                 key,
                 value: Some(value.as_bytes()),
             });
         }
-        self.excise_owned(owned, topic, key).await
+        self.excise_owned(owned, topic, key, id).await
     }
 
     /// Sends an excise record with headers that the caller already owns.
@@ -265,8 +275,10 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: OwnedHeaders,
         topic: Topic,
         key: &str,
+        id: RecordId,
     ) -> Result<(), ProducerError<C::Error>> {
-        self.send_record(headers, topic, key.into(), None).await
+        self.send_record(headers, topic, key.into(), &id, None)
+            .await
     }
 
     async fn send_record(
@@ -274,10 +286,11 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: OwnedHeaders,
         topic: Topic,
         key: Key,
+        id: &RecordId,
         payload: Option<&[u8]>,
     ) -> Result<(), ProducerError<C::Error>> {
         let span = Span::current();
-        let record = self.record(headers, &topic, &key, payload, &span)?;
+        let record = self.record(headers, &topic, &key, id, payload, &span)?;
         let delivery = self
             .producer
             .send(record, self.send_timeout)
@@ -287,13 +300,14 @@ impl<C: Codec> ProsodyProducer<C> {
         Ok(())
     }
 
-    /// Builds a Kafka record with the source system header and the trace
-    /// context of `span`.
+    /// Builds a Kafka record with the source system header, the identity
+    /// header of `id`, and the trace context of `span`.
     fn record<'a>(
         &self,
         mut headers: OwnedHeaders,
         topic: &'a Topic,
         key: &'a Key,
+        id: &RecordId,
         payload: Option<&'a [u8]>,
         span: &Span,
     ) -> Result<FutureRecord<'a, str, [u8]>, ProducerError<C::Error>> {
@@ -304,10 +318,15 @@ impl<C: Codec> ProsodyProducer<C> {
             record = record.payload(payload);
         }
 
-        headers = headers.insert(Header {
-            key: SOURCE_SYSTEM_HEADER,
-            value: Some(self.source_system.as_bytes()),
-        });
+        headers = headers
+            .insert(Header {
+                key: SOURCE_SYSTEM_HEADER,
+                value: Some(self.source_system.as_bytes()),
+            })
+            .insert(Header {
+                key: RECORD_ID_HEADER,
+                value: Some(id.as_str()),
+            });
         record.headers = Some(headers);
         self.propagator
             .inject_context(&span.context(), &mut RecordInjector::new(&mut record));

@@ -9,7 +9,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
-use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, OpPermit};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
@@ -21,6 +21,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 /// The attempt gate of one session.
 ///
@@ -168,12 +169,12 @@ impl AttemptGate {
     /// session gate between two calls, so no commit of an earlier call still
     /// waits on a ticket.
     ///
-    /// `event` is the dedup id of the session's event. The call handles that
-    /// event, or in a run the record of the call.
+    /// `event` is the send source of the session's event. The call handles
+    /// that event, or in a run the record of the call.
     pub(in crate::batch) async fn start_call<T: Tables>(
         &self,
         tables: &T,
-        event: Option<MessageMarker>,
+        event: Uuid,
     ) -> LiveCall<'_> {
         let open = matches!(self.state.lock().status, AttemptStatus::Open(_));
         if !open {
@@ -193,8 +194,8 @@ impl AttemptGate {
         }
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
-        let source = state.run.as_ref().map_or(event, RunState::current);
-        state.held.start_call(source);
+        let source = state.run.as_ref().and_then(RunState::current);
+        state.held.start_call(source.unwrap_or(event));
         if let Lifecycle::Idle = state.lifecycle {
             state.lifecycle = Lifecycle::InCall(Tickets::default());
         }

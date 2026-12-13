@@ -9,6 +9,7 @@ use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
 /// [`EventContext::state`] method — the sole state surface wrapper contexts
@@ -68,9 +69,9 @@ impl StateDescriptor for LifecycleAccess {
     }
 }
 
-/// The marker-identity handle of the defer reload and the dedup filter.
-/// It wraps a session clone but exposes only the two [`MarkerIdentity`]
-/// methods. It never gives the raw session, so it cannot call the
+/// The marker-identity handle of the defer reload, the dedup filter, and the
+/// failure topic. It wraps a session clone but exposes only the
+/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
 /// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
@@ -85,6 +86,12 @@ impl<S: MarkerIdentity> MarkerHandle<S> {
     /// [`MarkerIdentity::message_marker`].
     pub(crate) fn message_marker(&self) -> Option<MessageMarker> {
         self.0.message_marker()
+    }
+
+    /// The source of the handler's sends — see
+    /// [`MarkerIdentity::send_source`].
+    pub(crate) fn send_source(&self) -> Uuid {
+        self.0.send_source()
     }
 }
 

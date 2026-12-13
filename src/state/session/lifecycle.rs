@@ -11,12 +11,14 @@ use crate::batch::{AttemptView, CallScope, HandleScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
+use crate::record::timer_source;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
-use crate::state::{EventRef, StateBackend};
+use crate::state::{EventRef, StateBackend, StateKey};
 use tracing::{error, warn};
+use uuid::Uuid;
 
 /// The step that stages the keyed state of an attempt.
 const STAGE_ATTEMPT: Step<'static> = Step {
@@ -189,6 +191,17 @@ where
         match self.inner.event {
             EventRef::Message { dedup_id } => Some(MessageMarker::new(dedup_id)),
             EventRef::Timer(_) => *self.inner.reload_marker.lock(),
+        }
+    }
+
+    fn send_source(&self) -> Uuid {
+        let StateKey { segment_id, key } = &self.inner.state_key;
+        match self.inner.event {
+            EventRef::Message { dedup_id } => dedup_id,
+            EventRef::Timer(timer) => self.inner.reload_marker.lock().map_or_else(
+                || timer_source(*segment_id, key, timer),
+                MessageMarker::into_uuid,
+            ),
         }
     }
 }

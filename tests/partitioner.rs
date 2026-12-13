@@ -131,7 +131,9 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
         for _ in 0..n {
             let key = format!("k-{}", Uuid::new_v4());
             let partition = partition_for_key(key.as_bytes(), count)?;
-            producer.send([], topic, &key, json!({})).await?;
+            producer
+                .send([], topic, &key, Uuid::new_v4().into(), json!({}))
+                .await?;
             expected.insert(key, partition);
         }
 

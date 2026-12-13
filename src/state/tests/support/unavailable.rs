@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
+use uuid::Uuid;
 
 /// A stateless session stub. Every state op returns
 /// [`StateAccessError::Unavailable`], and the lifecycle does nothing. Contexts
@@ -385,5 +386,10 @@ where
     /// `None` unless [`Self::with_marker`] set it.
     fn message_marker(&self) -> Option<MessageMarker> {
         self.marker
+    }
+
+    /// The marker's id, else the nil id.
+    fn send_source(&self) -> Uuid {
+        self.marker.map_or(Uuid::nil(), MessageMarker::into_uuid)
     }
 }

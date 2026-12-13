@@ -4,8 +4,12 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
+use crate::Topic;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::error::RetryAlert;
+use crate::record::RecordId;
+use crate::state::session::MarkerAccessExt;
+use uuid::Uuid;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -54,6 +58,7 @@ where
         let source_kind = MESSAGE_SOURCE_KIND;
 
         // Attempt to process the record with the wrapped handler.
+        let source = context.marker_identity().map(|marker| marker.send_source());
         let error = match self
             .handler
             .on_message(context, message.clone(), demand_type)
@@ -62,6 +67,11 @@ where
             Ok(output) => return Ok(FailureTopicOutput::Inner(output)),
             Err(error) => error,
         };
+        // A context that was terminated before the dispatch has no source.
+        let Ok(source) = source else {
+            return Err(FailureTopicError::Handler(error));
+        };
+        let id = failure_id(source, self.topic, key);
 
         // Handle terminal errors by aborting
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
@@ -101,7 +111,7 @@ where
         // apply hook can fire on outer-retry re-dispatch.
         let sent = self
             .producer
-            .send(headers, self.topic, key, message.payload().clone())
+            .send(headers, self.topic, key, id, message.payload().clone())
             .await;
         match sent {
             // The inner attempt failed but the dispatch resolves `Ok`: the
@@ -133,6 +143,7 @@ where
         let timestamp = message
             .timestamp()
             .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let source = context.marker_identity().map(|marker| marker.send_source());
         let error = match self
             .handler
             .on_excise(context, message.clone(), demand_type)
@@ -141,6 +152,11 @@ where
             Ok(output) => return Ok(FailureTopicOutput::Inner(output)),
             Err(error) => error,
         };
+        // A context that was terminated before the dispatch has no source.
+        let Ok(source) = source else {
+            return Err(FailureTopicError::Handler(error));
+        };
+        let id = failure_id(source, self.topic, key);
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
             info!(
                 topic,
@@ -169,7 +185,7 @@ where
             ("source-group-id", &self.group_id),
             ("source-error", &error.to_string()),
         ];
-        match self.producer.excise(headers, self.topic, key).await {
+        match self.producer.excise(headers, self.topic, key, id).await {
             Ok(()) => Ok(FailureTopicOutput::Routed(error)),
             Err(producer) => Err(FailureTopicError::DlqSendFailed {
                 inner: error,
@@ -323,4 +339,11 @@ where
             },
         }
     }
+}
+
+/// The identity of the failure-topic record of the failed event `source`: the
+/// first send of the event to `topic` and `key`. A replay of the event sends
+/// the record with the same identity.
+fn failure_id(source: Uuid, topic: Topic, key: &str) -> RecordId {
+    RecordId::derived(source, topic, key, 0)
 }

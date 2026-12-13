@@ -154,7 +154,9 @@ async fn handlers_run_inside_their_event_spans() -> Result<()> {
 
     let fire_at = CompactDateTime::now()?.add_duration(CompactDuration::new(2))?;
     client.subscribe(AmbientProbe { sender, fire_at }).await?;
-    client.send(topic, "ambient-key", json!({})).await?;
+    client
+        .send(topic, "ambient-key", Uuid::new_v4().into(), json!({}))
+        .await?;
 
     // Collect all reports before asserting: the consumer must be shut down
     // before a failure propagates, or lingering rdkafka threads hang the test.

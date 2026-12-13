@@ -161,7 +161,9 @@ impl ConsumerEnv {
     ///
     /// Returns an error if the send fails.
     pub(crate) async fn send_message(&self, key: &str, payload: Value) -> Result<()> {
-        self.producer.send([], self.topic, key, payload).await?;
+        self.producer
+            .send([], self.topic, key, Uuid::new_v4().into(), payload)
+            .await?;
         Ok(())
     }
 

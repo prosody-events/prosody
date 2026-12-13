@@ -187,9 +187,11 @@ impl CartEnv {
         let second = json!({ "id": "evt-2", "item": "banana" });
         let outcome = async {
             let first = json!({ "id": "evt-1", "item": "apple" });
-            self.producer.send([], self.topic, KEY, first).await?;
             self.producer
-                .send([], self.topic, KEY, second.clone())
+                .send([], self.topic, KEY, Uuid::new_v4().into(), first)
+                .await?;
+            self.producer
+                .send([], self.topic, KEY, Uuid::new_v4().into(), second.clone())
                 .await?;
             verify_observations(&mut self.observations, &second).await?;
             scenario(CartFacts {

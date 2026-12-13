@@ -29,9 +29,8 @@ pub struct Record {
     pub(crate) key: Key,
     /// `None` for an excise.
     pub(crate) payload: Option<Box<[u8]>>,
-    /// The identity that the record carries. The hold sets the payload's
-    /// event id, and the held work derives the others.
-    pub(crate) id: Option<RecordId>,
+    /// The identity of the record.
+    pub(crate) id: RecordId,
     /// The trace context of the call.
     context: Context,
 }
@@ -55,20 +54,27 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// The error of a flush.
     type Error: EventContextError;
 
-    /// Builds the held record of a send.
+    /// Builds the held record of a send. Its identity is the payload's event
+    /// id, else `id`.
     ///
     /// # Errors
     ///
     /// Returns `Unregistered` without a producer, and the codec's error when
     /// the payload does not serialize.
-    fn hold(&self, topic: Topic, key: &str, payload: P) -> Result<Record, Self::SendError>;
+    fn hold(
+        &self,
+        topic: Topic,
+        key: &str,
+        id: RecordId,
+        payload: P,
+    ) -> Result<Record, Self::SendError>;
 
-    /// Builds the held record of an excise.
+    /// Builds the held record of an excise with identity `id`.
     ///
     /// # Errors
     ///
     /// Returns `Unregistered` without a producer.
-    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError>;
+    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError>;
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -105,13 +111,8 @@ pub enum EnqueueError<E> {
 }
 
 impl Record {
-    /// A record that a call holds now, with the payload's event id `id`.
-    pub(crate) fn new(
-        topic: Topic,
-        key: &str,
-        payload: Option<Box<[u8]>>,
-        id: Option<RecordId>,
-    ) -> Self {
+    /// A record with identity `id` that a call holds now.
+    pub(crate) fn new(topic: Topic, key: &str, payload: Option<Box<[u8]>>, id: RecordId) -> Self {
         Self {
             topic,
             key: key.into(),
@@ -228,11 +229,17 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
     type Error = BatchAccessError;
     type SendError = BatchAccessError;
 
-    fn hold(&self, _topic: Topic, _key: &str, _payload: P) -> Result<Record, BatchAccessError> {
+    fn hold(
+        &self,
+        _topic: Topic,
+        _key: &str,
+        _id: RecordId,
+        _payload: P,
+    ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
     }
 
-    fn excise(&self, _topic: Topic, _key: &str) -> Result<Record, BatchAccessError> {
+    fn excise(&self, _topic: Topic, _key: &str, _id: RecordId) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
     }
 

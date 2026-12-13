@@ -410,4 +410,9 @@ pub trait MarkerIdentity {
     /// trigger commit is its dedup. A message session never reads the
     /// override.
     fn message_marker(&self) -> Option<MessageMarker>;
+
+    /// The source from which the handler's sends derive their identities.
+    /// It is the [`Self::message_marker`] when there is one. A pure timer has
+    /// the [`timer_source`](crate::record::timer_source) of its fire.
+    fn send_source(&self) -> Uuid;
 }

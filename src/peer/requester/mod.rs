@@ -12,6 +12,7 @@ use crate::peer::response::headers::{
 };
 use crate::peer::router::PeerId;
 use crate::producer::{ProducerError, ProsodyProducer};
+use crate::record::RecordId;
 use crate::subsystem::SubsystemName;
 use crate::{Codec, EventIdentity, Topic};
 use opentelemetry::KeyValue;
@@ -30,6 +31,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 use tracing::field::{Empty, display};
 use tracing::{Span, instrument};
+use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
@@ -155,9 +157,9 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             key,
             subsystems,
             timeout,
-            |record_headers| async move {
+            |record_headers, id| async move {
                 self.producer
-                    .send_owned(record_headers, topic, key, payload)
+                    .send_owned(record_headers, topic, key, id, payload)
                     .await
             },
         )
@@ -191,8 +193,10 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             key,
             subsystems,
             timeout,
-            |record_headers| async move {
-                self.producer.excise_owned(record_headers, topic, key).await
+            |record_headers, id| async move {
+                self.producer
+                    .excise_owned(record_headers, topic, key, id)
+                    .await
             },
         )
         .await
@@ -237,7 +241,7 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
     where
         C::Payload: EventIdentity,
         R: Codec<Payload = V>,
-        F: FnOnce(OwnedHeaders) -> Fut,
+        F: FnOnce(OwnedHeaders, RecordId) -> Fut,
         Fut: Future<Output = Result<(), ProducerError<C::Error>>>,
     {
         // The two id texts are declared before the header list, so they outlive
@@ -270,8 +274,13 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             subsystems,
         );
 
+        // A request record's identity is its request id, unless the payload
+        // has an event id. A request is never sent again, so the identity of
+        // each request is new.
+        let id = RecordId::from(Uuid::from(registration.id()));
         let started = Instant::now();
-        let collected = collect::<R, _, _>(registration, subsystems, produce(record_headers)).await;
+        let produce = produce(record_headers, id);
+        let collected = collect::<R, _, _>(registration, subsystems, produce).await;
         // A request refused before this point sent nothing, so it has no
         // latency to report. Only a call that really waited records one.
         let elapsed = started.elapsed();

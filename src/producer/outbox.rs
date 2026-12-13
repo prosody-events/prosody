@@ -5,10 +5,10 @@ use crate::batch::{
     Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
 };
 use crate::codec::SerializeBufGuard;
-use crate::record::{RECORD_ID_HEADER, RecordId};
+use crate::record::RecordId;
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::{Header, OwnedHeaders};
+use rdkafka::message::OwnedHeaders;
 use rdkafka::util::Timeout;
 use std::future::ready;
 use std::sync::Arc;
@@ -27,9 +27,10 @@ where
         &self,
         topic: Topic,
         key: &str,
+        id: RecordId,
         payload: C::Payload,
     ) -> Result<Record, Self::SendError> {
-        let id = payload.event_id().map(RecordId::from);
+        let id = RecordId::of(payload.event_id(), id);
 
         // The held record owns its serialized bytes, in one allocation of
         // their exact size.
@@ -40,8 +41,8 @@ where
         Ok(Record::new(topic, key, payload, id))
     }
 
-    fn excise(&self, topic: Topic, key: &str) -> Result<Record, BatchAccessError> {
-        Ok(Record::new(topic, key, None, None))
+    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
+        Ok(Record::new(topic, key, None, id))
     }
 
     fn send_timeout(&self) -> Option<Duration> {
@@ -57,18 +58,12 @@ where
         span: &Span,
     ) -> Result<impl Future<Output = Result<(), Self::Error>> + Send + 'a, EnqueueError<Self::Error>>
     {
-        let mut headers = OwnedHeaders::new_with_capacity(2);
-        if let Some(id) = &record.id {
-            headers = headers.insert(Header {
-                key: RECORD_ID_HEADER,
-                value: Some(id.as_str()),
-            });
-        }
         let built = self
             .record(
-                headers,
+                OwnedHeaders::new_with_capacity(2),
                 &record.topic,
                 &record.key,
+                &record.id,
                 record.payload.as_deref(),
                 span,
             )

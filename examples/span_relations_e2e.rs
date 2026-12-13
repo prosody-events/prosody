@@ -296,7 +296,9 @@ async fn main() -> Result<()> {
 
     for i in 0..keys {
         let key = format!("k{i:03}");
-        client.send(topic, &key, json!({"probe": i})).await?;
+        client
+            .send(topic, &key, Uuid::new_v4().into(), json!({"probe": i}))
+            .await?;
     }
 
     let (sched, disp, sched_threads, disp_threads) =

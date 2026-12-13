@@ -14,6 +14,7 @@ use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
 use std::num::NonZeroUsize;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// The state of the session's run.
 ///
@@ -48,8 +49,8 @@ pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 
 impl RunState {
     /// The dedup id of the record of the running call.
-    pub(super) fn current(&self) -> Option<MessageMarker> {
-        self.ids.iter().nth(self.calls).map(MessageMarker::new)
+    pub(super) fn current(&self) -> Option<Uuid> {
+        self.ids.iter().nth(self.calls)
     }
 
     /// The [`EarlierCalls`] records of this run. `None` in the first call.

@@ -22,11 +22,12 @@ use uuid::Uuid;
 /// The partitions of a mock topic.
 const PARTITIONS: i32 = 3;
 
-/// A held send carries its payload's event id in its identity header. A held
-/// excise carries the identity that the held work derived. A consumer decodes
-/// each identity from its record.
+/// Each record that the producer writes carries its identity header: the
+/// payload's event id when it has one, else the identity that the caller
+/// gives. This holds for held sends and excises, and for direct sends and
+/// excises. A consumer decodes each identity from its record.
 #[tokio::test]
-async fn flushed_records_carry_their_identity() -> Result<()> {
+async fn every_record_carries_its_identity() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());
     create_mock_topic(&name).map_err(|error| eyre!(error))?;
     let config = ProducerConfiguration::builder()
@@ -39,24 +40,31 @@ async fn flushed_records_carry_their_identity() -> Result<()> {
         Telemetry::new().sender(),
     )?);
     let topic = Topic::from(name.as_str());
-
-    let send = outbox.hold(topic, "key", json!({ "id": "event-1" }))?;
-    ensure!(send.id == Some(RecordId::from("event-1")));
-    let mut excise = outbox.excise(topic, "key")?;
-    ensure!(excise.id.is_none(), "the outbox derives no identity");
-    let derived = RecordId::derived(Uuid::nil(), topic, "key", 1);
-    excise.id = Some(derived.clone());
+    let given = |n| RecordId::derived(Uuid::nil(), topic, "key", n);
 
     let mut sends = Sends::default();
-    sends.push(send);
-    sends.push(excise);
+    sends.push(outbox.hold(topic, "key", given(0), json!({ "id": "event-1" }))?);
+    sends.push(outbox.hold(topic, "key", given(1), json!({ "n": 1_i32 }))?);
+    sends.push(outbox.excise(topic, "key", given(2))?);
     sends.flush(&outbox, Canceller::default().signal()).await?;
+    outbox
+        .send([], topic, "key", given(3), json!({ "id": "event-2" }))
+        .await?;
+    outbox
+        .send([], topic, "key", given(4), json!({ "n": 4_i32 }))
+        .await?;
+    ProsodyProducer::excise(&outbox, [], topic, "key", given(5)).await?;
 
-    let ids = read_ids(&name, 2)?;
-    ensure!(
-        ids == [Some(RecordId::from("event-1")), Some(derived)],
-        "the consumer decoded {ids:?}"
-    );
+    let ids = read_ids(&name, 6)?;
+    let expected = [
+        Some(RecordId::from("event-1")),
+        Some(given(1)),
+        Some(given(2)),
+        Some(RecordId::from("event-2")),
+        Some(given(4)),
+        Some(given(5)),
+    ];
+    ensure!(ids == expected, "the consumer decoded {ids:?}");
     Ok(())
 }
 
@@ -68,7 +76,7 @@ fn read_ids(name: &str, count: usize) -> Result<Vec<Option<RecordId>>> {
         .set("enable.auto.commit", "false")
         .create()?;
     let mut assignment = TopicPartitionList::with_capacity(PARTITIONS as usize);
-    for partition in 0..PARTITIONS {
+    for partition in 0_i32..PARTITIONS {
         assignment.add_partition_offset(name, partition, Offset::Beginning)?;
     }
     consumer.assign(&assignment)?;
