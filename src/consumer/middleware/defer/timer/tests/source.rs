@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 /// The first fire of an application timer fails and defers. Two retries
 /// fire as new `DeferredTimer` timers and fail again. Each call sees the
-/// source of the first fire, so a retry sends the same identities.
+/// source of the first fire, so a retry of an identical record sends the
+/// same identity.
 async fn retries_keep_the_send_source<S: TimerDeferStore>(store: S) -> color_eyre::Result<()> {
     let (topic, partition) = (Topic::from("test-topic"), Partition::from(0_i32));
     let key: Key = Arc::from(format!("source-{}", Uuid::new_v4()));

@@ -186,12 +186,13 @@ impl<C: Codec> ProsodyProducer<C> {
         C::Payload: EventIdentity,
     {
         let headers = owned_headers(headers);
-        self.send_owned(headers, topic, key, RecordId::fresh(), payload)
+        self.send_owned(headers, topic, key, |_| RecordId::fresh(), payload)
             .await
     }
 
     /// Sends a message with headers that the caller already owns. Its
-    /// identity is the payload's event id, else `id`.
+    /// identity is the payload's event id, else `id` of the serialized
+    /// payload. See [`RecordId::of`].
     #[instrument(
         name = "send",
         skip(self, topic, headers, id, payload),
@@ -203,20 +204,19 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: OwnedHeaders,
         topic: Topic,
         key: &str,
-        id: RecordId,
+        id: impl FnOnce(&[u8]) -> RecordId + Send,
         payload: C::Payload,
     ) -> Result<(), ProducerError<C::Error>>
     where
         C::Payload: EventIdentity,
     {
         let key: Key = key.into();
-        let id = RecordId::of(payload.event_id(), id);
 
         // Serialize the payload using a thread-local cached codec into a
         // thread-local buffer. The guard returns the buffer to the TLS slot on
         // drop, preserving its capacity across calls.
         let mut serialized = SerializeBufGuard::acquire();
-        C::with_cached_local(|codec| codec.serialize(payload, &mut serialized))
+        let id = RecordId::of::<C>(payload, &mut serialized, id)
             .map_err(ProducerError::Serialization)?;
 
         // Recorded as i64: the OTel layer exports signed ints as typed Int

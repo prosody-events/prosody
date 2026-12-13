@@ -25,7 +25,8 @@ const PARTITIONS: i32 = 3;
 
 /// Each record that the producer writes carries its identity header: the
 /// payload's event id when it has one. Otherwise a held send or excise takes
-/// the identity that its call derives, and each direct send or excise takes a
+/// the identity that its origin and content derive, and each direct send or
+/// excise takes a
 /// new version 4 UUID. A consumer decodes each identity from its record, and
 /// an empty identity as none.
 #[tokio::test]
@@ -42,7 +43,10 @@ async fn every_record_carries_its_identity() -> Result<()> {
         Telemetry::new().sender(),
     )?);
     let topic = Topic::from(name.as_str());
-    let given = |n| RecordId::derived(Uuid::nil(), Sender::Handler(n), topic, "key");
+    let given = |n| Sender::Handler {
+        source: Uuid::nil(),
+        sends: n,
+    };
 
     let mut sends = Sends::default();
     sends.push(outbox.hold(topic, "key", given(0), json!({ "id": "event-1" }))?);
@@ -63,8 +67,13 @@ async fn every_record_carries_its_identity() -> Result<()> {
     let (held, direct) = ids.split_at(4);
     let expected = [
         Some(RecordId::from("event-1")),
-        Some(given(1)),
-        Some(given(2)),
+        Some(RecordId::derived(
+            given(1),
+            topic,
+            "key",
+            Some(br#"{"n":1}"#),
+        )),
+        Some(RecordId::derived(given(2), topic, "key", None)),
         Some(RecordId::from("event-2")),
     ];
     ensure!(held == expected, "the consumer decoded {ids:?}");

@@ -16,7 +16,7 @@ use super::error::PhaseFailure;
 use super::method::flush_held;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
-use crate::record::{RecordId, Sender};
+use crate::record::Sender;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Topic};
@@ -43,9 +43,10 @@ pub(crate) struct HeldWork {
     call: CallSends,
 }
 
-/// The sends of the running handler call, which derive the identities of its
-/// records. One call handles one event, so a retry or a split replays the
-/// same sends from zero. The derived identities then repeat.
+/// The sends of the running handler call, which give the positions of its
+/// records. One call handles one event, so a retry or a split counts its
+/// sends from zero. An identical record at the same position then repeats its
+/// derived identity.
 #[derive(Default)]
 struct CallSends {
     /// The send source of the call's event. See
@@ -78,12 +79,14 @@ impl HeldWork {
         };
     }
 
-    /// The [`RecordId::derived`] identity of the next send of the call to
-    /// `topic` and `key`. Each send of the call takes one, also a send whose
-    /// payload has an event id.
-    pub(crate) fn next_id(&mut self, topic: Topic, key: &str) -> RecordId {
+    /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
+    /// send of the call takes one, also a send whose payload has an event id.
+    pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
         let sends = self.call.count(topic, key);
-        RecordId::derived(self.call.source, Sender::Handler(sends), topic, key)
+        Sender::Handler {
+            source: self.call.source,
+            sends,
+        }
     }
 
     /// Holds `record` after the others.

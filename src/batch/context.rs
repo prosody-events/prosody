@@ -185,14 +185,14 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
-        let id = self.held(|held| held.next_id(topic, key))?;
-        let record = self.outbox.hold(topic, key, id, payload)?;
+        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let record = self.outbox.hold(topic, key, sender, payload)?;
         Ok(self.held(|held| held.push(record))?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
-        let id = self.held(|held| held.next_id(topic, key))?;
-        let record = self.outbox.excise(topic, key, id)?;
+        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let record = self.outbox.excise(topic, key, sender)?;
         self.held(|held| held.push(record))
     }
 

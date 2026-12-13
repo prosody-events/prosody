@@ -5,7 +5,7 @@ use super::Answer;
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::{Key, Topic};
 use futures::FutureExt;
 use opentelemetry::Context;
@@ -54,8 +54,9 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// The error of a flush.
     type Error: EventContextError;
 
-    /// Builds the held record of a send. Its identity is the payload's event
-    /// id, else `id`.
+    /// Builds the held record of a send from `sender`. Its identity is the
+    /// payload's event id, else the [`RecordId::derived`] identity of its
+    /// serialized payload. See [`RecordId::of`].
     ///
     /// # Errors
     ///
@@ -65,16 +66,17 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
         &self,
         topic: Topic,
         key: &str,
-        id: RecordId,
+        sender: Sender,
         payload: P,
     ) -> Result<Record, Self::SendError>;
 
-    /// Builds the held record of an excise with identity `id`.
+    /// Builds the held record of an excise from `sender`, with its
+    /// [`RecordId::derived`] identity.
     ///
     /// # Errors
     ///
     /// Returns `Unregistered` without a producer.
-    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError>;
+    fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -233,13 +235,18 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
         &self,
         _topic: Topic,
         _key: &str,
-        _id: RecordId,
+        _sender: Sender,
         _payload: P,
     ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
     }
 
-    fn excise(&self, _topic: Topic, _key: &str, _id: RecordId) -> Result<Record, BatchAccessError> {
+    fn excise(
+        &self,
+        _topic: Topic,
+        _key: &str,
+        _sender: Sender,
+    ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
     }
 

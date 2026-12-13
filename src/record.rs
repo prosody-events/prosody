@@ -1,14 +1,16 @@
 //! The identity of each record that Prosody sends.
 //!
-//! A replay of an event sends each of its records again, in order. A consumer
-//! must then skip all of the replayed records or none of them. When it skips
-//! only the records with an event id, an earlier record can become the last
-//! state of its key. So each record carries an identity in the
-//! [`RECORD_ID_HEADER`] header, and a replay sends the same identity again.
-//! The dedup filter of a consumer reads that header first.
+//! A replay of an event sends its records again. A consumer must then skip
+//! each replayed record that it applied, and apply each other record. When it
+//! skips only the records with an event id, an earlier record can become the
+//! last state of its key. So each record carries an identity in the
+//! [`RECORD_ID_HEADER`] header, and a replay of an identical record sends the
+//! same identity again. The dedup filter of a consumer reads that header
+//! first.
 
+use crate::codec::Codec;
 use crate::state::TimerEventRef;
-use crate::{Topic, UUID_STR_LEN};
+use crate::{EventIdentity, Topic, UUID_STR_LEN};
 use fixedstr::Flexstr;
 use std::hash::Hasher;
 use uuid::{Builder, Uuid};
@@ -21,14 +23,19 @@ pub(crate) const RECORD_ID_HEADER: &str = "record-id";
 ///
 /// A record whose payload has an event id takes that event id. A handler's
 /// context derives the identity of every other record from the event that it
-/// handles, so a replay of the event sends the same identities. A direct send
-/// has no such event, so it takes a [`Self::fresh`] identity. Most identities
-/// are UUIDs, so the text stays inline.
+/// handles, the position of the record, and the content of the record. The
+/// position is the topic, the key, and the count of earlier sends of the
+/// event to them. A direct send has no such event, so it takes a
+/// [`Self::fresh`] identity. Most identities are UUIDs, so the text stays
+/// inline.
 ///
-/// A consumer skips each replayed record whose identity it recorded. The skip
-/// is correct only when the delivered records of a failed flush are a prefix
-/// of its records. A record that expires in the producer queue during a long
-/// broker stall can leave a consumer on an older record.
+/// A consumer skips each record whose identity it recorded. So when a retry
+/// sends an identical record at the same position, the consumer skips it. It
+/// applies a changed or moved record, possibly twice, and loses none.
+///
+/// The skip is correct only when the delivered records of a failed flush are
+/// a prefix of its records. A record that expires in the producer queue
+/// during a long broker stall can leave a consumer on an older record.
 ///
 /// The type is `pub` only because the `pub` trait [`Outbox`] names it. This
 /// module is private, so the type is not part of the public API.
@@ -38,29 +45,55 @@ pub(crate) const RECORD_ID_HEADER: &str = "record-id";
 pub struct RecordId(Flexstr<UUID_STR_LEN>);
 
 impl RecordId {
-    /// The identity of a record whose payload has `event_id`: the event id,
-    /// else `otherwise`. Every send picks its identity here.
-    pub(crate) fn of(event_id: Option<&str>, otherwise: Self) -> Self {
-        event_id.map_or(otherwise, Self::from)
+    /// Serializes `payload` into `buffer` with codec `C`, and returns the
+    /// identity of its record. A payload with an event id takes the event id.
+    /// Any other record takes `otherwise` of its serialized bytes. Every send
+    /// of a payload picks its identity here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec's error when the payload does not serialize.
+    pub(crate) fn of<C>(
+        payload: C::Payload,
+        buffer: &mut Vec<u8>,
+        otherwise: impl FnOnce(&[u8]) -> Self,
+    ) -> Result<Self, C::Error>
+    where
+        C: Codec,
+        C::Payload: EventIdentity,
+    {
+        let event_id = payload.event_id().map(Self::from);
+        C::with_cached_local(|codec| codec.serialize(payload, buffer))?;
+        Ok(event_id.unwrap_or_else(|| otherwise(buffer)))
     }
 
-    /// The identity of the record that `sender` sends for the event `source`
-    /// to `topic` and `key`. A replay of the event makes the same sends in the
-    /// same order, so it derives the same identities.
-    pub(crate) fn derived(source: Uuid, sender: Sender, topic: Topic, key: &str) -> Self {
+    /// The identity of the record that `sender` sends to `topic` and `key`,
+    /// with the serialized payload `content`, or `None` for an excise.
+    pub(crate) fn derived(sender: Sender, topic: Topic, key: &str, content: Option<&[u8]>) -> Self {
         let mut hasher = Xxh3Default::new();
-        hasher.write(source.as_bytes());
         match sender {
-            Sender::Handler(sends) => {
+            Sender::Handler { source, sends } => {
+                hasher.write(source.as_bytes());
                 hasher.write_u8(0);
                 hasher.write_u32(sends);
             }
-            Sender::FailureTopic => hasher.write_u8(1),
+            Sender::FailureTopic { source } => {
+                hasher.write(source.as_bytes());
+                hasher.write_u8(1);
+            }
         }
         hasher.write_u32(topic.len() as u32);
         hasher.write(topic.as_bytes());
         hasher.write_u32(key.len() as u32);
         hasher.write(key.as_bytes());
+        match content {
+            Some(payload) => {
+                hasher.write_u8(1);
+                hasher.write_u64(payload.len() as u64);
+                hasher.write(payload);
+            }
+            None => hasher.write_u8(0),
+        }
         Self::uuid(hasher.digest128())
     }
 
@@ -83,14 +116,23 @@ impl RecordId {
     }
 }
 
-/// The part of Prosody that sends a record for an event. Each part derives
-/// its identities in its own domain, so no two parts share an identity.
+/// The part of Prosody that sends a derived record, with the send source of
+/// its event. See
+/// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
+/// Each part derives its identities in its own domain, so no two parts share
+/// an identity.
+///
+/// The type is `pub` only because the `pub` trait [`Outbox`] names it.
+///
+/// [`Outbox`]: crate::batch::Outbox
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Sender {
-    /// Send number `n`, from zero, of the handler to one topic and key.
-    Handler(u32),
-    /// The failure topic, which sends one record for a failed event.
-    FailureTopic,
+pub enum Sender {
+    /// Send number `sends`, from zero, of the handler of the event `source`
+    /// to one topic and key.
+    Handler { source: Uuid, sends: u32 },
+    /// The failure topic, which sends one record for the failed event
+    /// `source`.
+    FailureTopic { source: Uuid },
 }
 
 /// The source of the sends of a timer handler: a hash of the timer's segment,
@@ -136,39 +178,44 @@ mod tests {
 
     /// The failure topic derives its identity in its own domain. So its
     /// record never takes the identity of a handler send to the same topic
-    /// and key, whatever the send number.
+    /// and key with the same content, whatever the send number.
     #[quickcheck]
     fn a_failure_record_never_takes_a_handler_identity(
         source: u128,
         topic: String,
         key: String,
         sends: u32,
+        content: Option<Vec<u8>>,
     ) -> bool {
         let (source, topic) = (Uuid::from_u128(source), Topic::from(topic.into_boxed_str()));
-        let key: Key = key.into();
-        let failure = RecordId::derived(source, Sender::FailureTopic, topic, &key);
+        let (key, content): (Key, _) = (key.into(), content.map(Vec::into_boxed_slice));
+        let content = content.as_deref();
+        let id = |sender| RecordId::derived(sender, topic, &key, content);
+        let failure = id(Sender::FailureTopic { source });
         [0, sends]
             .into_iter()
-            .all(|sends| RecordId::derived(source, Sender::Handler(sends), topic, &key) != failure)
+            .all(|sends| id(Sender::Handler { source, sends }) != failure)
     }
 
-    /// The header name and the derived identity of a fixed send. A replay can
-    /// run on a later release than the first attempt, so a change to either
-    /// makes a consumer apply the replayed records again.
+    /// The header name and the derived identities of a fixed send and a
+    /// fixed excise. A replay can run on a later release than the first
+    /// attempt, so a change to any of them makes a consumer apply the
+    /// replayed records again.
     #[test]
     fn a_derived_identity_is_frozen() {
         let source = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-        let id = RecordId::derived(
-            source,
-            Sender::Handler(2),
-            Topic::from("orders"),
-            "customer-7",
-        );
+        let sender = Sender::Handler { source, sends: 2 };
+        let id = |content| RecordId::derived(sender, Topic::from("orders"), "customer-7", content);
         assert_eq!(RECORD_ID_HEADER, "record-id", "the header name changed");
         assert_eq!(
-            id.as_str(),
-            "8b633305-ea3b-816a-9718-5571f014ef3e",
-            "the derivation changed"
+            id(Some(br#"{"n":1}"#)).as_str(),
+            "0a04d4af-f70e-89ee-9d38-f82a2e1d9001",
+            "the derivation of a send changed"
+        );
+        assert_eq!(
+            id(None).as_str(),
+            "4a229e96-70ce-8a91-a44b-619a7365c4a2",
+            "the derivation of an excise changed"
         );
 
         let timer = TimerEventRef {

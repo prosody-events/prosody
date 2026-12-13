@@ -3,38 +3,36 @@
 //!
 //! A run of source messages sends records with event ids, records without
 //! one, and excises to a few output keys. A failure replays a suffix of the
-//! run, one message for each attempt. The broker confirms a prefix of the
-//! records of each failed attempt. A consumer then reads the topic and skips
-//! each record whose dedup id it already saw.
+//! run, one message for each attempt. A replay can send other records than
+//! the first attempt: it can resume after a checkpoint, reorder its sends, or
+//! change its payloads. The broker confirms a prefix of the records of each
+//! failed attempt. A consumer then reads the topic and skips each record whose
+//! dedup id it already saw.
+
+mod broker;
 
 use super::{Context, commit, paused};
-use crate::batch::{
-    Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError, abort_run,
-    attempt, end_run, run_call,
-};
+use crate::Key;
+use crate::batch::{abort_run, attempt, end_run, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::next_call;
 use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
-use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::RecordId;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
 use crate::state::tests::support::UnavailableState;
-use crate::{EventIdentity, Key, Topic};
+use broker::Broker;
 use color_eyre::eyre::{Report, Result, ensure};
-use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
-use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::Span;
 use uuid::Uuid;
@@ -64,6 +62,19 @@ enum Kind {
     Excise,
 }
 
+/// How a replay attempt changes the sends of its message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The same sends.
+    Same,
+    /// The sends from this one on, as after a checkpoint.
+    Resume(u8),
+    /// The sends in reverse order.
+    Reverse,
+    /// The same sends, with a new payload for each send without an event id.
+    Rewrite,
+}
+
 /// A run, and the failures that replay a suffix of it.
 #[derive(Clone, Debug)]
 struct Case {
@@ -77,30 +88,10 @@ struct Case {
     /// record, and the run still replays, as after a failed source commit.
     confirms: Option<u8>,
     /// The records that the broker confirms in each failed attempt of a
-    /// replayed message, by message.
-    retries: Vec<Vec<u8>>,
-}
-
-/// A model broker with one partition. It confirms a budget of records, and
-/// each later delivery fails.
-#[derive(Clone, Default)]
-struct Broker(Arc<Mutex<Partition>>);
-
-#[derive(Default)]
-struct Partition {
-    budget: Option<usize>,
-    /// The confirmed records in offset order: the key, the payload, and the
-    /// identity header.
-    log: Vec<(Key, Option<Value>, RecordId)>,
-}
-
-/// A record that the broker did not confirm.
-#[derive(Debug, Error)]
-enum Lost {
-    #[error("the broker lost the record")]
-    Delivery,
-    #[error("the payload did not serialize")]
-    Payload,
+    /// replayed message, and the change of the attempt, by message.
+    retries: Vec<Vec<(u8, Change)>>,
+    /// The change of the attempt that completes each replayed message.
+    finals: Vec<Change>,
 }
 
 impl Arbitrary for Kind {
@@ -110,130 +101,81 @@ impl Arbitrary for Kind {
     }
 }
 
+impl Arbitrary for Change {
+    /// Half of the attempts make the same sends.
+    fn arbitrary(g: &mut Gen) -> Self {
+        match u8::arbitrary(g) % 6 {
+            0..=2 => Self::Same,
+            3 => Self::Resume(u8::arbitrary(g) % 4),
+            4 => Self::Reverse,
+            _ => Self::Rewrite,
+        }
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        Box::new((*self != Self::Same).then_some(Self::Same).into_iter())
+    }
+}
+
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let messages = 1 + usize::arbitrary(g) % 4;
         let send = |g: &mut Gen| (u8::arbitrary(g) % KEYS, Kind::arbitrary(g));
         let sends = |g: &mut Gen| (0..usize::arbitrary(g) % 5).map(|_| send(g)).collect();
         let budget = |g: &mut Gen| u8::arbitrary(g) % 8;
-        let retries = |g: &mut Gen| (0..usize::arbitrary(g) % 3).map(|_| budget(g)).collect();
+        let retry = |g: &mut Gen| (budget(g), Change::arbitrary(g));
+        let retries = |g: &mut Gen| (0..usize::arbitrary(g) % 3).map(|_| retry(g)).collect();
         Self {
             messages: (0..messages).map(|_| sends(g)).collect(),
             commit: bool::arbitrary(g).then(|| usize::arbitrary(g) % messages),
             confirms: bool::arbitrary(g).then(|| budget(g)),
             retries: (0..messages).map(|_| retries(g)).collect(),
+            finals: (0..messages).map(|_| Change::arbitrary(g)).collect(),
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let parts = (self.messages.clone(), self.confirms, self.retries.clone());
+        let parts = (
+            self.messages.clone(),
+            self.confirms,
+            self.retries.clone(),
+            self.finals.clone(),
+        );
         let commit = self.commit;
         Box::new(
             parts
                 .shrink()
-                // A shrunk case keeps one retry list per message and a
-                // commit within the messages.
-                .filter(move |(messages, _, retries)| {
+                // A shrunk case keeps one retry list and one final change per
+                // message, and a commit within the messages.
+                .filter(move |(messages, _, retries, finals)| {
                     let calls = messages.len();
-                    calls > 0 && retries.len() == calls && commit.is_none_or(|at| at < calls)
+                    calls > 0
+                        && retries.len() == calls
+                        && finals.len() == calls
+                        && commit.is_none_or(|at| at < calls)
                 })
-                .map(move |(messages, confirms, retries)| Self {
+                .map(move |(messages, confirms, retries, finals)| Self {
                     messages,
                     commit,
                     confirms,
                     retries,
+                    finals,
                 }),
         )
     }
 }
 
-impl Broker {
-    /// Confirms the next `budget` records, or each record with `None`.
-    fn confirm(&self, budget: Option<u8>) {
-        self.0.lock().budget = budget.map(usize::from);
-    }
-
-    fn log(&self) -> Vec<(Key, Option<Value>, RecordId)> {
-        self.0.lock().log.clone()
-    }
-}
-
-impl Outbox<Value> for Broker {
-    type Error = Lost;
-    type SendError = SendError<Lost>;
-
-    fn hold(
-        &self,
-        topic: Topic,
-        key: &str,
-        id: RecordId,
-        payload: Value,
-    ) -> Result<Record, Self::SendError> {
-        let id = RecordId::of(payload.event_id(), id);
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|_| SendError::Serialization(Lost::Payload))?;
-        Ok(Record::new(topic, key, Some(bytes.into()), id))
-    }
-
-    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
-        Ok(Record::new(topic, key, None, id))
-    }
-
-    fn send_timeout(&self) -> Option<Duration> {
-        None
-    }
-
-    fn enqueue<'a>(
-        &'a self,
-        record: &'a Record,
-        _span: &Span,
-    ) -> Result<impl Future<Output = Result<(), Lost>> + Send + 'a, EnqueueError<Lost>> {
-        let mut partition = self.0.lock();
-        if let Some(budget) = &mut partition.budget {
-            let Some(left) = budget.checked_sub(1) else {
-                return Ok(ready(Err(Lost::Delivery)));
-            };
-            *budget = left;
-        }
-        let payload = record.payload.as_deref().map(serde_json::from_slice);
-        let payload = payload
-            .transpose()
-            .map_err(|_| EnqueueError::Failed(Lost::Payload))?;
-        let entry = (record.key.clone(), payload, record.id.clone());
-        partition.log.push(entry);
-        Ok(ready(Ok(())))
-    }
-
-    fn stopped(&self) -> Lost {
-        Lost::Delivery
-    }
-
-    fn answer(
-        &self,
-        _answer: Answer,
-        _cancel: CancelSignal<'_>,
-    ) -> impl Future<Output = ()> + Send {
-        ready(())
-    }
-}
-
-impl ClassifyError for Lost {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Delivery => ErrorCategory::Transient,
-            Self::Payload => ErrorCategory::Permanent,
-        }
-    }
-}
-
-/// A replay of a run ends with the records of each key in send order, at most
-/// once each, after a consumer skips the duplicates.
+/// A consumer that skips the duplicates of a replay loses no record. When
+/// each replay makes the same sends, it also applies each record once.
 ///
 /// The checks:
-/// - The last record of each key on the topic is the last record that the
-///   handlers sent for it.
-/// - The records of each key that a consumer applies are the records that
-///   the handlers sent for it, once each, in send order.
+/// - The consumer skips a record only when it applied an identical record
+///   of the same key before.
+/// - When each replay makes the same sends, the last record of each key on
+///   the topic is the last record that the handlers sent for it.
+/// - When each replay makes the same sends, the records of each key that a
+///   consumer applies are the records that the handlers sent for it, once
+///   each, in send order.
 #[test]
 fn prop_replays_keep_the_last_record() {
     QuickCheck::new().quickcheck((|case| paused(replay(case))) as fn(Case) -> TestResult);
@@ -251,11 +193,14 @@ async fn replay(case: Case) -> Result<()> {
     let completed = run(&case, &ids, &payloads, &broker).await?;
     for index in completed..case.messages.len() {
         let mut state = UnavailableState::new().with_marker(MessageMarker::new(ids[index]));
-        let retries = case.retries[index].iter().map(|&budget| Some(budget));
-        for budget in retries.chain([None]) {
+        let retries = case.retries[index]
+            .iter()
+            .map(|&(budget, change)| (Some(budget), change));
+        let attempts = retries.chain([(None, case.finals[index])]).enumerate();
+        for (tries, (budget, change)) in attempts {
             broker.confirm(budget);
             let context: Context = MockEventContext::new().with_session(state.clone());
-            let sent = &payloads[index];
+            let sent = &vary(&payloads[index], change, tries);
             let result = attempt(
                 &(),
                 &broker,
@@ -271,7 +216,11 @@ async fn replay(case: Case) -> Result<()> {
             state = state.next_attempt().await;
         }
     }
-    check(&broker.log(), &payloads)
+    let same = case.retries.iter().flatten().map(|&(_, change)| change);
+    let same = same
+        .chain(case.finals.iter().copied())
+        .all(|change| change == Change::Same);
+    check(&broker.log(), &payloads, same)
 }
 
 /// Runs the messages of `case` as one run, and returns the count of messages
@@ -336,6 +285,31 @@ fn payloads(messages: &[Vec<(u8, Kind)>]) -> Vec<Vec<(Key, Option<Value>)>> {
     messages.iter().map(sends).collect()
 }
 
+/// The sends of replay `attempt` of a message that first sent `sent`.
+fn vary(
+    sent: &[(Key, Option<Value>)],
+    change: Change,
+    attempt: usize,
+) -> Vec<(Key, Option<Value>)> {
+    match change {
+        Change::Same => sent.to_vec(),
+        Change::Resume(from) => sent[usize::from(from).min(sent.len())..].to_vec(),
+        Change::Reverse => sent.iter().rev().cloned().collect(),
+        Change::Rewrite => sent
+            .iter()
+            .map(|(key, payload)| {
+                let payload = payload.clone().map(|mut payload| {
+                    if payload.get("id").is_none() {
+                        payload["attempt"] = json!(attempt);
+                    }
+                    payload
+                });
+                (key.clone(), payload)
+            })
+            .collect(),
+    }
+}
+
 /// Sends each record of `sent` through `context`.
 fn send_all<C>(context: &C, sent: &[(Key, Option<Value>)]) -> Result<()>
 where
@@ -352,24 +326,35 @@ where
     Ok(())
 }
 
-/// Checks the topic `log` against the records that the handlers sent.
+/// Checks the topic `log` against the records that the handlers first sent.
+/// The checks that need the same sends in each replay run only when `same`.
 fn check(
     log: &[(Key, Option<Value>, RecordId)],
     payloads: &[Vec<(Key, Option<Value>)>],
+    same: bool,
 ) -> Result<()> {
-    let mut sent = BTreeMap::<&Key, Vec<&Option<Value>>>::new();
-    for (key, payload) in payloads.iter().flatten() {
-        sent.entry(key).or_default().push(payload);
-    }
-
     let mut last = BTreeMap::new();
     let mut applied = BTreeMap::<&Key, Vec<&Option<Value>>>::new();
     let mut seen = HashSet::new();
     for (offset, (key, payload, id)) in log.iter().enumerate() {
         last.insert(key, payload);
+        let earlier = applied.entry(key).or_default();
         if seen.insert(dedup_id(key, payload.as_ref(), id, offset)?) {
-            applied.entry(key).or_default().push(payload);
+            earlier.push(payload);
+        } else {
+            ensure!(
+                earlier.contains(&payload),
+                "the consumer lost {payload:?} of key {key} at offset {offset}"
+            );
         }
+    }
+    if !same {
+        return Ok(());
+    }
+
+    let mut sent = BTreeMap::<&Key, Vec<&Option<Value>>>::new();
+    for (key, payload) in payloads.iter().flatten() {
+        sent.entry(key).or_default().push(payload);
     }
 
     let intended: BTreeMap<_, _> = sent

@@ -159,7 +159,7 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             timeout,
             |record_headers, id| async move {
                 self.producer
-                    .send_owned(record_headers, topic, key, id, payload)
+                    .send_owned(record_headers, topic, key, |_| id, payload)
                     .await
             },
         )

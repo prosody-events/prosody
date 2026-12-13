@@ -5,7 +5,7 @@ use crate::batch::{
     Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
 };
 use crate::codec::SerializeBufGuard;
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::OwnedHeaders;
@@ -27,21 +27,22 @@ where
         &self,
         topic: Topic,
         key: &str,
-        id: RecordId,
+        sender: Sender,
         payload: C::Payload,
     ) -> Result<Record, Self::SendError> {
-        let id = RecordId::of(payload.event_id(), id);
-
         // The held record owns its serialized bytes, in one allocation of
         // their exact size.
         let mut serialized = SerializeBufGuard::acquire();
-        C::with_cached_local(|codec| codec.serialize(payload, &mut serialized))
-            .map_err(SendError::Serialization)?;
+        let id = RecordId::of::<C>(payload, &mut serialized, |content| {
+            RecordId::derived(sender, topic, key, Some(content))
+        })
+        .map_err(SendError::Serialization)?;
         let payload = Some(serialized.as_slice().into());
         Ok(Record::new(topic, key, payload, id))
     }
 
-    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
+    fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError> {
+        let id = RecordId::derived(sender, topic, key, None);
         Ok(Record::new(topic, key, None, id))
     }
 

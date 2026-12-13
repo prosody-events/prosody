@@ -4,13 +4,11 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
-use crate::Topic;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::error::RetryAlert;
 use crate::producer::owned_headers;
 use crate::record::{RecordId, Sender};
 use crate::state::session::MarkerAccessExt;
-use uuid::Uuid;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -72,7 +70,7 @@ where
         let Ok(source) = source else {
             return Err(FailureTopicError::Handler(error));
         };
-        let id = failure_id(source, self.topic, key);
+        let sender = Sender::FailureTopic { source };
 
         // Handle terminal errors by aborting
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
@@ -116,7 +114,7 @@ where
                 owned_headers(headers),
                 self.topic,
                 key,
-                id,
+                |content| RecordId::derived(sender, self.topic, key, Some(content)),
                 message.payload().clone(),
             )
             .await;
@@ -163,7 +161,7 @@ where
         let Ok(source) = source else {
             return Err(FailureTopicError::Handler(error));
         };
-        let id = failure_id(source, self.topic, key);
+        let sender = Sender::FailureTopic { source };
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
             info!(
                 topic,
@@ -194,7 +192,12 @@ where
         ];
         let excised = self
             .producer
-            .excise_owned(owned_headers(headers), self.topic, key, id)
+            .excise_owned(
+                owned_headers(headers),
+                self.topic,
+                key,
+                RecordId::derived(sender, self.topic, key, None),
+            )
             .await;
         match excised {
             Ok(()) => Ok(FailureTopicOutput::Routed(error)),
@@ -350,10 +353,4 @@ where
             },
         }
     }
-}
-
-/// The identity of the failure-topic record of the failed event `source`. A
-/// replay of the event sends the record with the same identity.
-fn failure_id(source: Uuid, topic: Topic, key: &str) -> RecordId {
-    RecordId::derived(source, Sender::FailureTopic, topic, key)
 }

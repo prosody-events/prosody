@@ -12,7 +12,7 @@ use crate::peer::response::frame::FrameHeader;
 use crate::peer::response::headers::RequestDeadline;
 use crate::peer::response::sender::{DropReason, PreparedResponse};
 use crate::peer::router::PeerId;
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::subsystem::SubsystemName;
 use color_eyre::eyre::Result;
 use opentelemetry::Context;
@@ -106,7 +106,7 @@ impl Outbox<Value> for Model {
         &self,
         topic: Topic,
         key: &str,
-        id: RecordId,
+        sender: Sender,
         payload: Value,
     ) -> Result<Record, Self::SendError> {
         let tag = payload
@@ -116,10 +116,12 @@ impl Outbox<Value> for Model {
                 u8::try_from(tag).map_err(|_| ModelError::Payload)
             })
             .map_err(SendError::Serialization)?;
+        let id = RecordId::derived(sender, topic, key, Some(&[tag]));
         Ok(Record::new(topic, key, Some(Box::new([tag])), id))
     }
 
-    fn excise(&self, topic: Topic, key: &str, id: RecordId) -> Result<Record, BatchAccessError> {
+    fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError> {
+        let id = RecordId::derived(sender, topic, key, None);
         Ok(Record::new(topic, key, None, id))
     }
 
