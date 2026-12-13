@@ -16,7 +16,7 @@ use super::error::PhaseFailure;
 use super::method::flush_held;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Topic};
@@ -83,7 +83,7 @@ impl HeldWork {
     /// payload has an event id.
     pub(crate) fn next_id(&mut self, topic: Topic, key: &str) -> RecordId {
         let sends = self.call.count(topic, key);
-        RecordId::derived(self.call.source, topic, key, sends)
+        RecordId::derived(self.call.source, Sender::Handler(sends), topic, key)
     }
 
     /// Holds `record` after the others.

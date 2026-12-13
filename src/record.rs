@@ -39,17 +39,23 @@ impl RecordId {
         event_id.map_or(otherwise, Self::from)
     }
 
-    /// The identity of send number `sends`, from zero, of the event `source`
+    /// The identity of the record that `sender` sends for the event `source`
     /// to `topic` and `key`. A replay of the event makes the same sends in the
     /// same order, so it derives the same identities.
-    pub(crate) fn derived(source: Uuid, topic: Topic, key: &str, sends: u32) -> Self {
+    pub(crate) fn derived(source: Uuid, sender: Sender, topic: Topic, key: &str) -> Self {
         let mut hasher = Xxh3Default::new();
         hasher.write(source.as_bytes());
+        match sender {
+            Sender::Handler(sends) => {
+                hasher.write_u8(0);
+                hasher.write_u32(sends);
+            }
+            Sender::FailureTopic => hasher.write_u8(1),
+        }
         hasher.write_u32(topic.len() as u32);
         hasher.write(topic.as_bytes());
         hasher.write_u32(key.len() as u32);
         hasher.write(key.as_bytes());
-        hasher.write_u32(sends);
         Self::uuid(hasher.digest128())
     }
 
@@ -70,6 +76,16 @@ impl RecordId {
     fn uuid(hash: u128) -> Self {
         Self::from(Builder::from_custom_bytes(hash.to_le_bytes()).into_uuid())
     }
+}
+
+/// The part of Prosody that sends a record for an event. Each part derives
+/// its identities in its own domain, so no two parts share an identity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sender {
+    /// Send number `n`, from zero, of the handler to one topic and key.
+    Handler(u32),
+    /// The failure topic, which sends one record for a failed event.
+    FailureTopic,
 }
 
 /// The source of the sends of a timer handler: a hash of the timer's segment,
@@ -104,12 +120,31 @@ impl From<&str> for RecordId {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECORD_ID_HEADER, RecordId, timer_source};
-    use crate::Topic;
+    use super::{RECORD_ID_HEADER, RecordId, Sender, timer_source};
     use crate::state::TimerEventRef;
     use crate::timers::TimerType;
     use crate::timers::datetime::CompactDateTime;
+    use crate::{Key, Topic};
+    use quickcheck_macros::quickcheck;
     use uuid::Uuid;
+
+    /// The failure topic derives its identity in its own domain. So its
+    /// record never takes the identity of a handler send to the same topic
+    /// and key, whatever the send number.
+    #[quickcheck]
+    fn a_failure_record_never_takes_a_handler_identity(
+        source: u128,
+        topic: String,
+        key: String,
+        sends: u32,
+    ) -> bool {
+        let (source, topic) = (Uuid::from_u128(source), Topic::from(topic.into_boxed_str()));
+        let key: Key = key.into();
+        let failure = RecordId::derived(source, Sender::FailureTopic, topic, &key);
+        [0, sends]
+            .into_iter()
+            .all(|sends| RecordId::derived(source, Sender::Handler(sends), topic, &key) != failure)
+    }
 
     /// The header name and the derived identity of a fixed send. A replay can
     /// run on a later release than the first attempt, so a change to either
@@ -117,11 +152,16 @@ mod tests {
     #[test]
     fn a_derived_identity_is_frozen() {
         let source = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-        let id = RecordId::derived(source, Topic::from("orders"), "customer-7", 2);
+        let id = RecordId::derived(
+            source,
+            Sender::Handler(2),
+            Topic::from("orders"),
+            "customer-7",
+        );
         assert_eq!(RECORD_ID_HEADER, "record-id", "the header name changed");
         assert_eq!(
             id.as_str(),
-            "be71cf6b-f407-89cc-a198-1ea4de6627f4",
+            "8b633305-ea3b-816a-9718-5571f014ef3e",
             "the derivation changed"
         );
 

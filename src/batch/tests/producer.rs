@@ -8,7 +8,7 @@ use crate::consumer::decode::{DecodedRecord, decode_record};
 use crate::kafka::base_config;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::propagator::new_propagator;
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::telemetry::Telemetry;
 use crate::{Topic, create_mock_topic, mock_cluster_bootstrap};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -41,7 +41,7 @@ async fn every_record_carries_its_identity() -> Result<()> {
         Telemetry::new().sender(),
     )?);
     let topic = Topic::from(name.as_str());
-    let given = |n| RecordId::derived(Uuid::nil(), topic, "key", n);
+    let given = |n| RecordId::derived(Uuid::nil(), Sender::Handler(n), topic, "key");
 
     let mut sends = Sends::default();
     sends.push(outbox.hold(topic, "key", given(0), json!({ "id": "event-1" }))?);

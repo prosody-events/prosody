@@ -8,7 +8,7 @@ use crate::Topic;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::error::RetryAlert;
 use crate::producer::owned_headers;
-use crate::record::RecordId;
+use crate::record::{RecordId, Sender};
 use crate::state::session::MarkerAccessExt;
 use uuid::Uuid;
 
@@ -352,9 +352,8 @@ where
     }
 }
 
-/// The identity of the failure-topic record of the failed event `source`: the
-/// first send of the event to `topic` and `key`. A replay of the event sends
-/// the record with the same identity.
+/// The identity of the failure-topic record of the failed event `source`. A
+/// replay of the event sends the record with the same identity.
 fn failure_id(source: Uuid, topic: Topic, key: &str) -> RecordId {
-    RecordId::derived(source, topic, key, 0)
+    RecordId::derived(source, Sender::FailureTopic, topic, key)
 }
