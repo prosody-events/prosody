@@ -29,7 +29,7 @@ use crate::consumer::extractor::MessageExtractor;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::otel::SpanRelation;
 use crate::peer::response::headers::{RequestHeaders, parse_result_request};
-use crate::record::RECORD_ID_HEADER;
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::subsystem::SubsystemName;
 use crate::{Codec, Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic, related_span};
 
@@ -190,7 +190,10 @@ fn decode_value<P>(
     let parent_context = propagator.extract(&MessageExtractor::new(message));
 
     let source_system = read_header(message, SOURCE_SYSTEM_HEADER);
-    let record_id = read_header(message, RECORD_ID_HEADER);
+    // An empty header carries no identity. The message cache stores a record
+    // without a header as the empty value.
+    let record_id =
+        read_header::<RecordId>(message, RECORD_ID_HEADER).filter(|id| !id.as_str().is_empty());
     let request = read_request(message.headers(), responder);
     let timestamp = resolve_timestamp(message);
 

@@ -15,6 +15,13 @@ use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The `record_id` value of a record without an identity header. A Kafka
+/// decode reads an empty header as no header, so the value is free. A NULL
+/// `record_id` is a row of a release without the column, or a cell that
+/// expired before the others. Its header is unknown, so a read of the row
+/// is a cache miss.
+pub(crate) const NO_RECORD_ID: &str = "";
+
 /// The columns of one row as a read returns them. The encoding is the raw
 /// `i16`, so the conversion to [`MessageRow`] classifies an unknown value as
 /// `Permanent`, not `Terminal`. A write binds [`MessageRow`], whose
@@ -37,7 +44,7 @@ pub(crate) type StoredRow = (
 /// with the [`Encoding`] in the same column, so a payload always has its
 /// encoding. A `None` payload marks an excise record. A `None` request marks
 /// a record without a request, and a `None` record id a record without an
-/// identity header.
+/// identity header. The column stores that case as [`NO_RECORD_ID`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MessageRow {
     pub(crate) key: String,
@@ -142,26 +149,31 @@ impl MessageRow {
             record_id: value.record_id.as_ref().map(|id| id.as_str().to_owned()),
         }
     }
-}
 
-impl TryFrom<StoredRow> for MessageRow {
-    type Error = EncodingError;
-
-    fn try_from(
+    /// The cached record of a stored row, or `None` when the row has no
+    /// `record_id` value. See [`NO_RECORD_ID`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodingError`] when the payload has an unknown encoding.
+    pub(crate) fn stored(
         (key, timestamp, source_system, payload, request, span, record_id): StoredRow,
-    ) -> Result<Self, EncodingError> {
+    ) -> Result<Option<Self>, EncodingError> {
+        let Some(record_id) = record_id else {
+            return Ok(None);
+        };
         let payload = match payload {
             Some((encoding, bytes)) => Some((Encoding::try_from(encoding)?, bytes)),
             None => None,
         };
-        Ok(Self {
+        Ok(Some(Self {
             key,
             timestamp,
             source_system,
             payload,
             request,
             span,
-            record_id,
-        })
+            record_id: (record_id != NO_RECORD_ID).then_some(record_id),
+        }))
     }
 }

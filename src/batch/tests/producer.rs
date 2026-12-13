@@ -26,7 +26,8 @@ const PARTITIONS: i32 = 3;
 /// Each record that the producer writes carries its identity header: the
 /// payload's event id when it has one. Otherwise a held send or excise takes
 /// the identity that its call derives, and each direct send or excise takes a
-/// new version 4 UUID. A consumer decodes each identity from its record.
+/// new version 4 UUID. A consumer decodes each identity from its record, and
+/// an empty identity as none.
 #[tokio::test]
 async fn every_record_carries_its_identity() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());
@@ -54,8 +55,11 @@ async fn every_record_carries_its_identity() -> Result<()> {
     outbox.send([], topic, "key", json!({ "n": 4_i32 })).await?;
     outbox.send([], topic, "key", json!({ "n": 4_i32 })).await?;
     ProsodyProducer::excise(&outbox, [], topic, "key").await?;
+    outbox.send([], topic, "key", json!({ "id": "" })).await?;
 
-    let ids = read_ids(&name, 7)?;
+    let mut ids = read_ids(&name, 8)?;
+    let empty = ids.pop().flatten();
+    ensure!(empty.is_none(), "an empty identity decoded as {empty:?}");
     let (held, direct) = ids.split_at(4);
     let expected = [
         Some(RecordId::from("event-1")),

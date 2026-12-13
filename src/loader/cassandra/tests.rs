@@ -22,7 +22,7 @@ use crate::test_util::{
 use bytes::Bytes;
 use chrono::DateTime;
 use color_eyre::Result;
-use color_eyre::eyre::{ensure, eyre};
+use color_eyre::eyre::{bail, ensure, eyre};
 use quickcheck::QuickCheck;
 use serde_json::json;
 use std::collections::HashMap;
@@ -187,6 +187,49 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
                 && span.is_some()
                 && record_id.is_some(),
             "the write deleted a seeded cell"
+        );
+        Ok(())
+    })
+}
+
+/// A row without a `record_id` value comes from a release without the
+/// column, or its cell expired. Its identity header is unknown, so a read of
+/// the row is a miss, and the load reads Kafka. The same row with the empty
+/// value loads as a record without the header.
+#[test]
+fn a_row_without_a_record_id_is_a_miss() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let store = test_cassandra_store().await?;
+        let tier =
+            CassandraTier::<JsonCodec>::new(store.clone(), Ttl::try_from(Duration::from_hours(1))?)
+                .await?;
+        let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
+        let seed = async |record_id: &str| {
+            store
+                .session()
+                .query_unpaged(
+                    format!(
+                        "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET key = \
+                         'key', timestamp = 0, payload = (1, 0x7b7d){record_id} WHERE topic = ? \
+                         AND partition = ? AND offset = ? AND format = ?"
+                    ),
+                    (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
+                )
+                .await
+        };
+
+        seed("").await?;
+        let loaded = tier.get((topic, 0_i32, 0_i64)).await;
+        ensure!(loaded.is_none(), "the tier loaded {loaded:?}");
+
+        seed(", record_id = ''").await?;
+        let Some(DecodedRecord::Message(loaded)) = tier.get((topic, 0_i32, 0_i64)).await else {
+            bail!("the row with an empty record id did not load");
+        };
+        ensure!(
+            loaded.record_id.is_none(),
+            "the tier loaded {:?}",
+            loaded.record_id
         );
         Ok(())
     })
