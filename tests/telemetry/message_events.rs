@@ -19,14 +19,7 @@ async fn message_lifecycle_events_on_kafka() -> Result<()> {
 
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
-        client
-            .send(
-                source,
-                "test-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
-            .await?;
+        client.send(source, "test-key", json!({"v": 1_i32})).await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         let events = collect_events_for_key(
@@ -59,9 +52,7 @@ async fn producer_message_sent_on_kafka() -> Result<()> {
         let client = build_client(&dest_topic, &telemetry_topic, true).await?;
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
-        client
-            .send(dest, "sent-key", Uuid::new_v4().into(), json!({"v": 1_i32}))
-            .await?;
+        client.send(dest, "sent-key", json!({"v": 1_i32})).await?;
 
         let sent = consume_telemetry_event_by_type(
             &telemetry_consumer,
@@ -137,12 +128,7 @@ async fn emitter_disabled_no_events() -> Result<()> {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client
-            .send(
-                source,
-                "no-emit-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "no-emit-key", json!({"v": 1_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
@@ -177,12 +163,7 @@ async fn json_payload_contract_validation() -> Result<()> {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client
-            .send(
-                source,
-                "contract-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "contract-key", json!({"v": 1_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 

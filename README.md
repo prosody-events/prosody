@@ -186,10 +186,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     client.subscribe(MyHandler).await?;
 
-    // A payload without an `id` field takes the record identity that you give.
-    let id = RecordId::from("greeting-1");
-    client.send("my-topic".into(), "message-key", id, json!({"value": "Hello, Kafka!"})).await?;
-    client.excise("my-topic".into(), "obsolete-key", RecordId::from("obsolete-1")).await?;
+    client.send("my-topic".into(), "message-key", json!({"value": "Hello, Kafka!"})).await?;
+    client.excise("my-topic".into(), "obsolete-key").await?;
 
     // Run your application logic here
 
@@ -642,14 +640,15 @@ messages can arrive between duplicates.
 - **Always on**: Deduplication cannot be disabled; `PROSODY_IDEMPOTENCE_CACHE_SIZE` must be at least 1.
 
 Each record that Prosody sends carries a `record-id` header. Its value is the payload's `id` field. For a payload
-without one, and for an excise, the value comes from the sender:
+without one, and for an excise, the value depends on the send:
 
 - **Handler sends**: Prosody derives the value from the message or timer that the handler processes. When a failure
   makes Prosody process that event again, the handler sends each record again, in order, with the same values. A
   consumer then skips all of the repeated records, and each key keeps its last state.
 - **Failure topic**: A failed message goes to the failure topic with a value that Prosody derives from that message.
 - **Requests**: The value is the request id.
-- **Client sends and excises**: The caller gives a `RecordId`. Give the same value again when you retry a send.
+- **Client sends and excises**: Prosody makes a new random value for each call. Each retry inside the call keeps
+  that value.
 
 ## Liveness and Readiness Probes
 

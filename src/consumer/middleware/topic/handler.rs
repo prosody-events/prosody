@@ -7,6 +7,7 @@ use super::{
 use crate::Topic;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::error::RetryAlert;
+use crate::producer::owned_headers;
 use crate::record::RecordId;
 use crate::state::session::MarkerAccessExt;
 use uuid::Uuid;
@@ -111,7 +112,13 @@ where
         // apply hook can fire on outer-retry re-dispatch.
         let sent = self
             .producer
-            .send(headers, self.topic, key, id, message.payload().clone())
+            .send_owned(
+                owned_headers(headers),
+                self.topic,
+                key,
+                id,
+                message.payload().clone(),
+            )
             .await;
         match sent {
             // The inner attempt failed but the dispatch resolves `Ok`: the
@@ -185,7 +192,11 @@ where
             ("source-group-id", &self.group_id),
             ("source-error", &error.to_string()),
         ];
-        match self.producer.excise(headers, self.topic, key, id).await {
+        let excised = self
+            .producer
+            .excise_owned(owned_headers(headers), self.topic, key, id)
+            .await;
+        match excised {
             Ok(()) => Ok(FailureTopicOutput::Routed(error)),
             Err(producer) => Err(FailureTopicError::DlqSendFailed {
                 inner: error,

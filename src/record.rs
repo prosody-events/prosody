@@ -19,12 +19,16 @@ pub(crate) const RECORD_ID_HEADER: &str = "record-id";
 
 /// The identity of a record, as its `record-id` header holds it.
 ///
-/// A record whose payload has an event id takes that event id. Every other
-/// record takes the identity that its sender gives. A handler's context
-/// derives that identity from the event that it handles, so a replay of the
-/// event sends the same identities. A send outside a handler has no such
-/// event, so its caller must give an identity that a retry of the send
-/// repeats. Most identities are UUIDs, so the text stays inline.
+/// A record whose payload has an event id takes that event id. A handler's
+/// context derives the identity of every other record from the event that it
+/// handles, so a replay of the event sends the same identities. A direct send
+/// has no such event, so it takes a [`Self::fresh`] identity. Most identities
+/// are UUIDs, so the text stays inline.
+///
+/// The type is `pub` only because the `pub` trait [`Outbox`] names it. This
+/// module is private, so the type is not part of the public API.
+///
+/// [`Outbox`]: crate::batch::Outbox
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordId(Flexstr<UUID_STR_LEN>);
 
@@ -49,9 +53,16 @@ impl RecordId {
         Self::uuid(hasher.digest128())
     }
 
+    /// A new random identity for one direct send. The producer writes it into
+    /// the record once, before its first attempt, so each retry of that send
+    /// keeps it.
+    pub(crate) fn fresh() -> Self {
+        Self::from(Uuid::new_v4())
+    }
+
     /// The identity as text.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
@@ -85,8 +96,7 @@ impl From<Uuid> for RecordId {
 }
 
 impl From<&str> for RecordId {
-    /// An identity from its text: an event id, a header value, or a caller's
-    /// identity.
+    /// An identity from its text: an event id or a header value.
     fn from(id: &str) -> Self {
         Self(Flexstr::make(id))
     }

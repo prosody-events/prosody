@@ -12,7 +12,6 @@ use crate::high_level::{
 };
 use crate::peer::requester::{RequestError, SubsystemOutcomes};
 use crate::producer::{ProducerConfiguration, ProducerConfigurationBuilder};
-use crate::record::RecordId;
 use crate::state_reader::ConsumerReaderBackend;
 use crate::subsystem::SubsystemName;
 use crate::{EventIdentity, EventType, Topic};
@@ -75,7 +74,6 @@ where
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
         payload: T::Payload,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     /// Sends one excise record.
@@ -83,7 +81,6 @@ where
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn request(
         &self,
@@ -191,9 +188,9 @@ where
         }
     }
 
-    /// Sends one event. Its identity is the payload's event id, else `id`. A
-    /// consumer skips a record whose identity it already handled, so give
-    /// the same `id` again when you retry the send.
+    /// Sends one event. Its identity is the payload's event id, else a new
+    /// random identity, as
+    /// [`ProsodyProducer::send`](crate::producer::ProsodyProducer::send) describes.
     ///
     /// # Errors
     ///
@@ -202,16 +199,14 @@ where
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
         payload: T::Payload,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
         let guard = self.client.read().await;
         let client = guard.as_deref().ok_or(HighLevelClientError::Closed)?;
-        client.send(topic, key, id, payload).await
+        client.send(topic, key, payload).await
     }
 
-    /// Sends one excise record with identity `id`, as [`Self::send`]
-    /// describes.
+    /// Sends one excise record with a new random identity.
     ///
     /// # Errors
     ///
@@ -220,11 +215,10 @@ where
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
         let guard = self.client.read().await;
         let client = guard.as_deref().ok_or(HighLevelClientError::Closed)?;
-        client.excise(topic, key, id).await
+        client.excise(topic, key).await
     }
 
     /// Sends one request and returns one result per subsystem.

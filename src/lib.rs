@@ -85,7 +85,6 @@ pub use crate::peer::{
     PeerConfiguration, PeerConfigurationBuilder, PeerConfigurationBuilderError, PeerEndpoint,
     PeerEndpointError,
 };
-pub use crate::record::RecordId;
 
 /// A lazily initialized mock Kafka cluster for testing.
 ///

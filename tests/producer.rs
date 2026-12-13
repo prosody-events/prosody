@@ -2,8 +2,8 @@
 //!
 //! The producer sends every record with its identity. The dedup filter of a
 //! pipeline consumer skips a record whose identity it already processed for
-//! the same key. A record's identity is its event id, else the identity that
-//! its sender gives.
+//! the same key. A record's identity is its event id, else a new random
+//! identity for each send.
 
 #![recursion_limit = "512"]
 
@@ -24,7 +24,7 @@ use prosody::producer::{ProducerConfiguration, ProsodyProducer};
 
 use prosody::telemetry::Telemetry;
 use prosody::tracing::init_test_logging;
-use prosody::{JsonCodec, RecordId, Topic};
+use prosody::{JsonCodec, Topic};
 use serde_json::{Value, json};
 
 type Payload = Value;
@@ -73,15 +73,9 @@ async fn case_duplicate_id_same_key(
     let second = Payload::from(json!({"id": event_id, "value": "second"}));
     let eof = Payload::from(json!({"eof": true}));
 
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), first)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), second)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), eof)
-        .await?;
+    producer.send([], *topic, key, first).await?;
+    producer.send([], *topic, key, second).await?;
+    producer.send([], *topic, key, eof).await?;
 
     // The consumer skips the second, which repeats the event id. EOF proves
     // that it skipped it.
@@ -108,9 +102,7 @@ async fn case_same_id_different_keys(
     let payload = Payload::from(json!({"id": event_id, "value": "payload"}));
     let keys = ["key-A", "key-B"];
     for &k in &keys {
-        producer
-            .send([], *topic, k, Uuid::new_v4().into(), payload.clone())
-            .await?;
+        producer.send([], *topic, k, payload.clone()).await?;
     }
 
     let mut seen = Vec::new();
@@ -142,12 +134,8 @@ async fn case_distinct_ids_same_key(
     let one = Payload::from(json!({"id": "e1", "value": "one"}));
     let two = Payload::from(json!({"id": "e2", "value": "two"}));
 
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), one)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), two)
-        .await?;
+    producer.send([], *topic, key, one).await?;
+    producer.send([], *topic, key, two).await?;
 
     expect_message(
         rx,
@@ -182,18 +170,10 @@ async fn case_reset_after_none(
     let b = Payload::from(json!({"id": event_id, "value": "third"}));
     let eof = Payload::from(json!({"eof": true}));
 
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), a)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), none)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), b)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), eof)
-        .await?;
+    producer.send([], *topic, key, a).await?;
+    producer.send([], *topic, key, none).await?;
+    producer.send([], *topic, key, b).await?;
+    producer.send([], *topic, key, eof).await?;
 
     // First message delivered
     expect_message(
@@ -227,18 +207,10 @@ async fn case_return_to_original_id(
     let m3 = Payload::from(json!({"id": id1, "value": "three"}));
     let eof = Payload::from(json!({"eof": true}));
 
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), m1)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), m2)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), m3)
-        .await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), eof)
-        .await?;
+    producer.send([], *topic, key, m1).await?;
+    producer.send([], *topic, key, m2).await?;
+    producer.send([], *topic, key, m3).await?;
+    producer.send([], *topic, key, eof).await?;
 
     // First two delivered (distinct IDs)
     expect_message(
@@ -260,30 +232,23 @@ async fn case_return_to_original_id(
     Ok(())
 }
 
-/// Tests that a record without an event id takes the identity that its sender
-/// gives. The consumer skips a second record with the same identity.
-async fn case_repeated_record_id(
+/// Tests that each send of a payload without an event id is a new record. The
+/// consumer processes both sends of the same payload, so each send has its own
+/// identity.
+async fn case_fresh_record_ids(
     producer: &ProsodyProducer<JsonCodec>,
     topic: &Topic,
     rx: &mut Receiver<(String, Value)>,
     receive_timeout: Duration,
 ) -> Result<()> {
-    let key = "record-key";
-    let id = RecordId::from(Uuid::new_v4());
-    let first = Payload::from(json!({"value": "first"}));
-    let again = Payload::from(json!({"value": "again"}));
-    let eof = Payload::from(json!({"eof": true}));
+    let key = "fresh-key";
+    let payload = Payload::from(json!({"value": "same"}));
 
-    producer.send([], *topic, key, id.clone(), first).await?;
-    producer.send([], *topic, key, id, again).await?;
-    producer
-        .send([], *topic, key, Uuid::new_v4().into(), eof)
-        .await?;
+    producer.send([], *topic, key, payload.clone()).await?;
+    producer.send([], *topic, key, payload.clone()).await?;
 
-    // The consumer skips the second, which repeats the record identity. EOF
-    // proves that it skipped it.
-    expect_message(rx, receive_timeout, key, &json!({"value": "first"})).await?;
-    expect_message(rx, receive_timeout, key, &json!({"eof": true})).await?;
+    expect_message(rx, receive_timeout, key, &payload).await?;
+    expect_message(rx, receive_timeout, key, &payload).await?;
     Ok(())
 }
 
@@ -362,7 +327,7 @@ async fn test_producer_deduplication() -> Result<()> {
         case_distinct_ids_same_key(&producer, &topic, &mut rx, receive_timeout).await?;
         case_reset_after_none(&producer, &topic, &mut rx, receive_timeout).await?;
         case_return_to_original_id(&producer, &topic, &mut rx, receive_timeout).await?;
-        case_repeated_record_id(&producer, &topic, &mut rx, receive_timeout).await?;
+        case_fresh_record_ids(&producer, &topic, &mut rx, receive_timeout).await?;
         Ok::<(), eyre::Report>(())
     })
     .await

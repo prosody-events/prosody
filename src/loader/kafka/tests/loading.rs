@@ -1,5 +1,4 @@
 use super::*;
-use uuid::Uuid;
 
 #[tokio::test]
 async fn test_partition_truncated_mid_flight() -> color_eyre::Result<()> {
@@ -228,9 +227,7 @@ async fn null_payload_loads_as_excise() -> color_eyre::Result<()> {
                 .build()?,
             Telemetry::new().sender(),
         )?;
-        producer
-            .excise([], topic, "test-key", Uuid::new_v4().into())
-            .await?;
+        producer.excise([], topic, "test-key").await?;
         let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
 
         let message = timeout(Duration::from_mins(1), loader.load_message(topic, 0, 0)).await??;

@@ -164,9 +164,9 @@ impl<C: Codec> ProsodyProducer<C> {
 
     /// Sends a message to a Kafka topic.
     ///
-    /// The record's identity is the payload's event id, else `id`. A consumer
-    /// skips a record whose identity it already handled. So give each logical
-    /// record one `id`, and give the same `id` again when you retry the send.
+    /// The record's identity is the payload's event id. A payload without one
+    /// takes a new random identity. Each retry inside this call keeps the
+    /// identity, but each call sends a new record.
     ///
     /// # Errors
     ///
@@ -179,25 +179,19 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: H,
         topic: Topic,
         key: &str,
-        id: RecordId,
         payload: C::Payload,
     ) -> Result<(), ProducerError<C::Error>>
     where
         H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
         C::Payload: EventIdentity,
     {
-        let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
-        for (key, value) in headers {
-            owned = owned.insert(Header {
-                key,
-                value: Some(value.as_bytes()),
-            });
-        }
-        self.send_owned(owned, topic, key, id, payload).await
+        let headers = owned_headers(headers);
+        self.send_owned(headers, topic, key, RecordId::fresh(), payload)
+            .await
     }
 
-    /// Sends a message with headers that the caller already owns.
+    /// Sends a message with headers that the caller already owns. Its
+    /// identity is the payload's event id, else `id`.
     #[instrument(
         name = "send",
         skip(self, topic, headers, id, payload),
@@ -237,39 +231,34 @@ impl<C: Codec> ProsodyProducer<C> {
             .await
     }
 
-    /// Sends an excise record with the specified key and no payload. Its
-    /// identity is `id`, as [`Self::send`] describes.
+    /// Sends an excise record with the specified key and no payload. It takes
+    /// a new random identity, as [`Self::send`] describes.
     ///
     /// # Errors
     ///
     /// Returns a `ProducerError` if the system clock or Kafka send fails.
-    #[instrument(
-        skip(self, topic, headers, id),
-        fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, partition, offset, timestamp),
-        err(level = "warn")
-    )]
     pub async fn excise<'a, H>(
         &'a self,
         headers: H,
         topic: Topic,
         key: &str,
-        id: RecordId,
     ) -> Result<(), ProducerError<C::Error>>
     where
         H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
     {
-        let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
-        for (key, value) in headers {
-            owned = owned.insert(Header {
-                key,
-                value: Some(value.as_bytes()),
-            });
-        }
-        self.excise_owned(owned, topic, key, id).await
+        let headers = owned_headers(headers);
+        self.excise_owned(headers, topic, key, RecordId::fresh())
+            .await
     }
 
-    /// Sends an excise record with headers that the caller already owns.
+    /// Sends an excise record with identity `id` and headers that the caller
+    /// already owns.
+    #[instrument(
+        name = "excise",
+        skip(self, topic, headers, id),
+        fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, partition, offset, timestamp),
+        err(level = "warn")
+    )]
     pub(crate) async fn excise_owned(
         &self,
         headers: OwnedHeaders,
@@ -360,4 +349,20 @@ impl<C: Codec> ProsodyProducer<C> {
     pub(crate) fn kafka_client(&self) -> &Client<FutureProducerContext<LogContext>> {
         self.producer.client()
     }
+}
+
+/// The owned form of `headers`, with room for the two headers that each record
+/// adds.
+pub(crate) fn owned_headers<'a, H>(headers: H) -> OwnedHeaders
+where
+    H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
+{
+    let headers = headers.into_iter();
+    let owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
+    headers.fold(owned, |owned, (key, value)| {
+        owned.insert(Header {
+            key,
+            value: Some(value.as_bytes()),
+        })
+    })
 }

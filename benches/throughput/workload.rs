@@ -102,9 +102,7 @@ impl Workload {
                 let payload = payload(fields);
                 async move {
                     let key = format!("key-{}", index % keys);
-                    producer
-                        .send([], self.topic, &key, Uuid::new_v4().into(), payload)
-                        .await?;
+                    producer.send([], self.topic, &key, payload).await?;
                     Ok::<_, color_eyre::Report>(())
                 }
             })

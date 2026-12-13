@@ -16,14 +16,7 @@ async fn message_failed_event_on_kafka() -> Result<()> {
 
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
-        client
-            .send(
-                source,
-                "fail-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
-            .await?;
+        client.send(source, "fail-key", json!({"v": 1_i32})).await?;
         let _ = timeout(RECEIVE_TIMEOUT, fail_rx.recv()).await?;
 
         let events = collect_events_for_key(
@@ -65,12 +58,7 @@ async fn timer_lifecycle_events_on_kafka() -> Result<()> {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client
-            .send(
-                source,
-                "timer-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "timer-key", json!({"v": 1_i32}))
             .await?;
 
         // Wait for message handler to complete (timer scheduled inside)
@@ -122,12 +110,7 @@ async fn timer_failed_event_on_kafka() -> Result<()> {
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
         client
-            .send(
-                source,
-                "timer-fail-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "timer-fail-key", json!({"v": 1_i32}))
             .await?;
 
         // Wait for message handler to complete (timer scheduled inside)
@@ -183,23 +166,13 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
         // the transient failure arrives and deferral is enabled.
         for i in 0_i32..3_i32 {
             client
-                .send(
-                    source,
-                    &format!("warmup-{i}"),
-                    Uuid::new_v4().into(),
-                    json!({"v": 0_i32}),
-                )
+                .send(source, &format!("warmup-{i}"), json!({"v": 0_i32}))
                 .await?;
             let _ = timeout(RECEIVE_TIMEOUT, done_rx.recv()).await?;
         }
 
         client
-            .send(
-                source,
-                "defer-msg-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "defer-msg-key", json!({"v": 1_i32}))
             .await?;
 
         // Wait for the retry to succeed
@@ -255,23 +228,13 @@ async fn deferred_timer_timer_three_event_invariant() -> Result<()> {
         // the transient timer failure arrives and deferral is enabled.
         for i in 0_i32..3_i32 {
             client
-                .send(
-                    source,
-                    &format!("warmup-{i}"),
-                    Uuid::new_v4().into(),
-                    json!({"v": 0_i32}),
-                )
+                .send(source, &format!("warmup-{i}"), json!({"v": 0_i32}))
                 .await?;
             let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
         }
 
         client
-            .send(
-                source,
-                "defer-timer-key",
-                Uuid::new_v4().into(),
-                json!({"v": 1_i32}),
-            )
+            .send(source, "defer-timer-key", json!({"v": 1_i32}))
             .await?;
 
         // Wait for the message handler to schedule the application timer
@@ -327,22 +290,12 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
         // A handler call holds its timer calls until the call succeeds, so
         // the schedule and the cancel come from two messages of one key.
         client
-            .send(
-                source,
-                "cancel-key",
-                Uuid::new_v4().into(),
-                json!({"step": 1_i32}),
-            )
+            .send(source, "cancel-key", json!({"step": 1_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         client
-            .send(
-                source,
-                "cancel-key",
-                Uuid::new_v4().into(),
-                json!({"step": 2_i32}),
-            )
+            .send(source, "cancel-key", json!({"step": 2_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
@@ -410,23 +363,13 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
 
         // First message: schedule a timer at t+60
         client
-            .send(
-                source,
-                "cas-key",
-                Uuid::new_v4().into(),
-                json!({"step": 1_i32}),
-            )
+            .send(source, "cas-key", json!({"step": 1_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         // Second message (same key): clear_and_schedule at t+120
         client
-            .send(
-                source,
-                "cas-key",
-                Uuid::new_v4().into(),
-                json!({"step": 2_i32}),
-            )
+            .send(source, "cas-key", json!({"step": 2_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 

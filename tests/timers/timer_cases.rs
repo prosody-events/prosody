@@ -375,23 +375,13 @@ async fn inline_replacement_fires_once_at_replacement_time() -> Result<()> {
 
         // Step 1: schedule at t+3s
         client
-            .send(
-                source,
-                "replace-key",
-                Uuid::new_v4().into(),
-                json!({"step": 1_i32}),
-            )
+            .send(source, "replace-key", json!({"step": 1_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         // Step 2: clear_and_schedule at t+5s (replaces the original)
         client
-            .send(
-                source,
-                "replace-key",
-                Uuid::new_v4().into(),
-                json!({"step": 2_i32}),
-            )
+            .send(source, "replace-key", json!({"step": 2_i32}))
             .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 

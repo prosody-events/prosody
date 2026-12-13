@@ -15,6 +15,7 @@ use color_eyre::eyre::{Result, bail, ensure, eyre};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -23,9 +24,9 @@ use uuid::Uuid;
 const PARTITIONS: i32 = 3;
 
 /// Each record that the producer writes carries its identity header: the
-/// payload's event id when it has one, else the identity that the caller
-/// gives. This holds for held sends and excises, and for direct sends and
-/// excises. A consumer decodes each identity from its record.
+/// payload's event id when it has one. Otherwise a held send or excise takes
+/// the identity that its call derives, and each direct send or excise takes a
+/// new version 4 UUID. A consumer decodes each identity from its record.
 #[tokio::test]
 async fn every_record_carries_its_identity() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());
@@ -48,23 +49,34 @@ async fn every_record_carries_its_identity() -> Result<()> {
     sends.push(outbox.excise(topic, "key", given(2))?);
     sends.flush(&outbox, Canceller::default().signal()).await?;
     outbox
-        .send([], topic, "key", given(3), json!({ "id": "event-2" }))
+        .send([], topic, "key", json!({ "id": "event-2" }))
         .await?;
-    outbox
-        .send([], topic, "key", given(4), json!({ "n": 4_i32 }))
-        .await?;
-    ProsodyProducer::excise(&outbox, [], topic, "key", given(5)).await?;
+    outbox.send([], topic, "key", json!({ "n": 4_i32 })).await?;
+    outbox.send([], topic, "key", json!({ "n": 4_i32 })).await?;
+    ProsodyProducer::excise(&outbox, [], topic, "key").await?;
 
-    let ids = read_ids(&name, 6)?;
+    let ids = read_ids(&name, 7)?;
+    let (held, direct) = ids.split_at(4);
     let expected = [
         Some(RecordId::from("event-1")),
         Some(given(1)),
         Some(given(2)),
         Some(RecordId::from("event-2")),
-        Some(given(4)),
-        Some(given(5)),
     ];
-    ensure!(ids == expected, "the consumer decoded {ids:?}");
+    ensure!(held == expected, "the consumer decoded {ids:?}");
+
+    let fresh = direct
+        .iter()
+        .map(|id| Uuid::parse_str(id.as_ref().map_or("", RecordId::as_str)))
+        .collect::<Result<HashSet<_>, _>>()?;
+    ensure!(
+        fresh.len() == direct.len(),
+        "two direct sends share an identity: {ids:?}"
+    );
+    ensure!(
+        fresh.iter().all(|id| id.get_version_num() == 4),
+        "a direct identity is not a version 4 UUID: {ids:?}"
+    );
     Ok(())
 }
 

@@ -14,7 +14,6 @@ use super::{
 use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::batch::{erased_handles, erased_set};
 use crate::high_level::{ClientBackend, ClientHandler};
-use crate::record::RecordId;
 
 pub(super) struct ErasedClient<T, B>(pub(super) HighLevelClient<T, B>)
 where
@@ -36,19 +35,17 @@ where
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
         payload: T::Payload,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.0.send(topic, &key, id, payload).await
+        self.0.send(topic, &key, payload).await
     }
 
     async fn excise(
         &self,
         topic: Topic,
         key: String,
-        id: RecordId,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.0.excise(topic, &key, id).await
+        self.0.excise(topic, &key).await
     }
 
     async fn request(
