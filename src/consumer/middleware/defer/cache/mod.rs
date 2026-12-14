@@ -1,4 +1,4 @@
-//! The write-through cache that the Cassandra defer stores of one process
+//! The write-through cache that the Cassandra defer stores of one consumer
 //! share.
 
 use crate::Key;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One bounded write-through cache for the defer stores of every partition.
 ///
-/// The capacity bounds the whole process, so memory does not grow with the
+/// The capacity bounds the whole consumer, so memory does not grow with the
 /// assigned partitions. Each partition assignment reads and writes through
 /// its own [`AssignmentCache`].
 ///

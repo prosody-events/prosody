@@ -89,8 +89,8 @@ pub struct DeferConfiguration {
 
     /// Capacity, in entries, of each Cassandra defer store cache.
     ///
-    /// The process has two caches: one for deferred messages and one for
-    /// deferred timers. Every partition of the process shares them, so memory
+    /// Each consumer has two caches: one for deferred messages and one for
+    /// deferred timers. Every partition of the consumer shares them, so memory
     /// does not grow with the assigned partitions. A larger value saves
     /// Cassandra reads when many keys defer at once.
     ///
