@@ -5,8 +5,8 @@
 --          the dedup id of a record from that header first, so a record that
 --          a load reads from the cache must keep it.
 --
--- A write leaves the column unset when the record has no header. A NULL value
--- is a record without the header, or a row of a release without the column.
+-- A write stores an empty string when the record has no header. A NULL value
+-- is a row of a release without the column, so a load reads it from Kafka.
 --
 -- Compatibility with older releases:
 --   Additive. Older releases select columns by name, so they never read it.
