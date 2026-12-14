@@ -16,11 +16,12 @@ use crate::state::cell::{Cell, Committed, ProvisionalCell, Values};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail};
 use quickcheck::{QuickCheck, TestResult};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use zstd::bulk::compress;
-use zstd::stream::encode_all;
+use zstd::stream::Encoder;
 use zstd::zstd_safe::get_frame_content_size;
 
 struct FrameOwner {
@@ -57,6 +58,15 @@ fn blob(s: &str) -> Result<Bytes> {
         &Bytes::copy_from_slice(s.as_bytes()),
         Encoding::Zstd,
     )?)
+}
+
+/// Encodes a payload as the legacy stream writer did. The frame does not
+/// record its content size. Do not use `encode_all` here: it records the size
+/// of a short source.
+fn legacy_frame(source: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = Encoder::new(Vec::new(), 0)?;
+    encoder.write_all(source)?;
+    encoder.finish()
 }
 
 fn message_event() -> EventRef {
@@ -321,7 +331,7 @@ fn prop_payload_encoding_round_trips() {
 fn prop_legacy_zstd_frames_decode() {
     fn prop(bytes: Vec<u8>) -> TestResult {
         let source = Bytes::from(bytes);
-        let encoded = match encode_all(source.as_ref(), 0) {
+        let encoded = match legacy_frame(source.as_ref()) {
             Ok(encoded) => encoded,
             Err(error) => return TestResult::error(format!("{error}")),
         };
@@ -336,7 +346,7 @@ fn prop_legacy_zstd_frames_decode() {
 #[test]
 fn failed_stream_decode_does_not_poison_the_next_frame() -> Result<()> {
     reset_encoding_state();
-    let valid = encode_all(b"valid after corrupt".as_slice(), 0)?;
+    let valid = legacy_frame(b"valid after corrupt")?;
     assert!(matches!(get_frame_content_size(&valid), Ok(None)));
     let mut truncated = valid.clone();
     truncated.truncate(truncated.len().saturating_sub(1));
