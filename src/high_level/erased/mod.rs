@@ -4,7 +4,6 @@ use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::MockConfigurationError;
-use crate::high_level::config::ModeConfiguration;
 use crate::high_level::state::ConsumerState;
 use crate::high_level::{
     CassandraHighLevelClient, ClientHandler, ConsumerBuilders, HighLevelClient,
@@ -471,15 +470,6 @@ where
         Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
             CassandraHighLevelClient::new(cassandra, mode, producer, consumers).await?,
         ))))
-    }
-}
-
-fn erased_config(config: &ModeConfiguration) -> ErasedConsumerConfiguration {
-    let consumer = config.consumer_config();
-    ErasedConsumerConfiguration {
-        mode: config.mode(),
-        topics: consumer.subscribed_topics.clone(),
-        group_id: consumer.group_id.clone(),
     }
 }
 
