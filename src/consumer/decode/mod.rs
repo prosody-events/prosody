@@ -145,7 +145,7 @@ fn decode_message<C: Codec>(
     //     borrowed payload bytes, so the codec's destructive parse cannot
     //     affect downstream code.
     // The audit boundary is the rdkafka version resolved in `Cargo.lock`, not
-    // `Cargo.toml` (which uses caret semver and accepts any 0.39.x via
+    // `Cargo.toml` (which uses caret semver and accepts any 0.40.x via
     // `cargo update`). Re-audit on any rdkafka bump, including patch updates.
     #[allow(unsafe_code)]
     let payload_bytes = (unsafe { message.payload_mut() })?;
