@@ -66,12 +66,6 @@ where
             Ok(output) => return Ok(FailureTopicOutput::Inner(output)),
             Err(error) => error,
         };
-        // A context that was terminated before the dispatch has no source.
-        let Ok(source) = source else {
-            return Err(FailureTopicError::Handler(error));
-        };
-        let sender = Sender::FailureTopic { source };
-
         // Handle terminal errors by aborting
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
             info!(
@@ -83,6 +77,21 @@ where
             );
             return Err(FailureTopicError::Handler(error));
         }
+
+        // A context that was terminated before the dispatch has no source.
+        // Its partition has a new owner, which handles the message again.
+        let Ok(source) = source else {
+            debug!(
+                topic,
+                partition,
+                key = key.as_ref(),
+                offset,
+                "the {source_kind} failed after its context ended: {error:#}; the next owner \
+                 handles it"
+            );
+            return Err(FailureTopicError::Handler(error));
+        };
+        let sender = Sender::FailureTopic { source };
 
         // Log the error and prepare to send to failure topic
         error!(
@@ -341,12 +350,13 @@ where
             // Marker eligibility follows the INNER error, guarded by its
             // category, even though the retry-facing classification is the
             // producer's:
-            // - a Permanent inner would have certified on its own (it is final regardless of the
-            //   DLQ), so delegate its settlement;
-            // - a Transient inner never certifies — the message is neither handled nor in the DLQ,
-            //   so a marker here would silently filter its redelivery under a Permanent producer
-            //   error. An unconditional delegate would bottom out at the leaf's `Final` and do
-            //   exactly that.
+            // - a Permanent inner would have certified on its own (it is final
+            //   regardless of the DLQ), so delegate its settlement;
+            // - a Transient inner never certifies — the message is neither
+            //   handled nor in the DLQ, so a marker here would silently filter
+            //   its redelivery under a Permanent producer error. An
+            //   unconditional delegate would bottom out at the leaf's `Final`
+            //   and do exactly that.
             Err(FailureTopicError::DlqSendFailed { inner, .. }) => match inner.classify_error() {
                 ErrorCategory::Permanent => T::settlement(Err(inner)),
                 _ => Settlement::Bypassed,
