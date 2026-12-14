@@ -417,6 +417,7 @@ fn client_config(
 
 /// Errors that can occur when creating the telemetry emitter.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EmitterError {
     /// The emitter configuration is invalid.
     #[error("invalid telemetry configuration: {0:#}")]

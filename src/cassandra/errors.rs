@@ -37,6 +37,7 @@ use validator::ValidationErrors;
 
 /// Error type for Cassandra store operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CassandraStoreError {
     /// Expected integer type but got something else.
     #[error("expected integer type")]
@@ -181,8 +182,8 @@ impl From<DeserializationError> for CassandraStoreError {
 impl ClassifyError for CassandraStoreError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Schema mismatch: code expects integer but database has different type.
-            // An invalid retention or configuration is a configuration error.
+            // A schema mismatch or an invalid configuration. A retry cannot
+            // fix either one.
             Self::IntExpected
             | Self::TinyIntExpected
             | Self::Retention(_)
