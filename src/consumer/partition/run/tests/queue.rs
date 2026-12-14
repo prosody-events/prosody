@@ -125,5 +125,5 @@ pub(super) async fn script_run(script: &Script) -> Result<RunRecords<Value>> {
     let ([queue, ..], _ids) = events(script, &tracker(count)).await?;
     let run = one_run(queue, script.limit)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
-    Ok(RunRecords::new(run, IDENTITY, shutdown))
+    Ok(RunRecords::new(run, count, IDENTITY, shutdown))
 }

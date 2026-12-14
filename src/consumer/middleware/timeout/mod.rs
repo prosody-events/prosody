@@ -33,7 +33,7 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
-use crate::batch::{phase_start, with_run_view};
+use crate::batch::{CallDiscarded, phase_start, with_run_view};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
@@ -306,6 +306,13 @@ where
             .unwrap_or(self.timeout);
         let end = self.handler.end(context.clone(), run, ran, first);
         run_with_timeout(allowance, context, end, "run").await
+    }
+
+    fn discard<C>(&self, context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.discard(context)
     }
 
     fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send

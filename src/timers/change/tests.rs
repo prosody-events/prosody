@@ -20,7 +20,7 @@
 //! can store one more row, at the firing time. After the deliveries commit,
 //! the three keys must store equal rows.
 
-use super::{APPLICATION, Change, TimerChange, apply, apply_by_calls, request};
+use super::{APPLICATION, Change, Entry, TimerChange, apply, apply_by_calls, request};
 use crate::Key;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
@@ -400,4 +400,56 @@ fn prop_held_timers_match_immediate_calls() {
         })
     }
     QuickCheck::new().quickcheck(prop as fn(Attempts) -> Result<()>);
+}
+
+/// The times and flags of a change, without its trace contexts.
+#[derive(Debug, PartialEq)]
+enum Shape {
+    NoClear(Vec<(CompactDateTime, bool)>),
+    ClearScheduled(Vec<CompactDateTime>),
+    ClearAndSchedule(CompactDateTime, bool, Vec<CompactDateTime>),
+}
+
+/// The shape of `change`. A `NoClear` entry is `true` for a schedule.
+fn shape(change: &TimerChange) -> Shape {
+    let times = |others: &[(CompactDateTime, Context)]| others.iter().map(|(at, _)| *at).collect();
+    match &change.0 {
+        Change::NoClear(entries) => Shape::NoClear(
+            (entries.iter())
+                .map(|(at, entry)| (*at, matches!(entry, Entry::Schedule(_))))
+                .collect(),
+        ),
+        Change::ClearScheduled(others) => Shape::ClearScheduled(times(others)),
+        Change::ClearAndSchedule {
+            time,
+            unscheduled,
+            others,
+            ..
+        } => Shape::ClearAndSchedule(*time, *unscheduled, times(others)),
+    }
+}
+
+/// The merge of the changes of two call sequences equals the change of both
+/// sequences in order. A merged change then reads and applies as those calls.
+#[test]
+fn prop_merge_equals_the_calls_in_order() {
+    fn prop(first: Vec<Call>, second: Vec<Call>) -> Result<()> {
+        let instants = instants()?;
+        let held = |calls: &[Call]| {
+            let mut change = TimerChange::default();
+            for &call in calls {
+                hold(&mut change, &instants, call);
+            }
+            change
+        };
+        let mut merged = held(&first);
+        merged.merge(&held(&second));
+        let whole = held(&[first, second].concat());
+        ensure!(
+            shape(&merged) == shape(&whole),
+            "the merge gave {merged:?}, not {whole:?}"
+        );
+        Ok(())
+    }
+    QuickCheck::new().quickcheck(prop as fn(Vec<Call>, Vec<Call>) -> Result<()>);
 }

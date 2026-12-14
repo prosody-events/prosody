@@ -134,17 +134,38 @@ impl<T> Run<T> {
     /// rest keeps every rule of a run.
     pub(crate) fn cut(mut self, count: usize) -> (RunBuf<T>, Option<Rest<T>>) {
         let count = count.min(self.records.len());
-        let mut rest: RunBuf<T> = self.records.drain(count..).collect();
-        let rest = match rest.len() {
-            0 => None,
-            1 => rest.pop().map(Rest::One),
-            _ => Some(Rest::Run(Self { records: rest })),
-        };
-        (self.records, rest)
+        let rest = self.records.drain(count..).collect();
+        (self.records, Rest::of(rest))
+    }
+
+    /// The head of the run, and the rest. A run has two or more records, so
+    /// the rest is never empty.
+    pub(crate) fn split_first(self) -> (T, Option<Rest<T>>) {
+        let mut records = self.records;
+        let head = records.remove(0);
+        (head, Rest::of(records))
+    }
+}
+
+impl<T> IntoIterator for Run<T> {
+    type IntoIter = <RunBuf<T> as IntoIterator>::IntoIter;
+    type Item = T;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
     }
 }
 
 impl<T> Rest<T> {
+    /// The records of a suffix of a run, or `None` when it is empty.
+    fn of(mut records: RunBuf<T>) -> Option<Self> {
+        match records.len() {
+            0 => None,
+            1 => records.pop().map(Self::One),
+            _ => Some(Self::Run(Run { records })),
+        }
+    }
+
     /// The records, in offset order.
     pub(crate) fn into_records(self) -> RunBuf<T> {
         match self {

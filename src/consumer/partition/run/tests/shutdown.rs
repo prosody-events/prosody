@@ -49,11 +49,11 @@ pub(super) struct Signal {
 
 /// What a signaled run left: the leaf's calls, the committed offset, the
 /// recorded dedup ids, and whether a staged row remains.
-struct Signaled {
-    calls: usize,
-    watermark: Option<i64>,
-    records: usize,
-    residue: bool,
+pub(super) struct Signaled {
+    pub(super) calls: usize,
+    pub(super) watermark: Option<i64>,
+    pub(super) records: usize,
+    pub(super) residue: bool,
 }
 
 /// A drain at call `k` of a run stops the run after call `k`. The calls that
@@ -76,7 +76,8 @@ fn prop_drain_stops_a_run() {
         let poison =
             Poison::WriteProvisional(StateName::try_new(POISON)?, ErrorCategory::Permanent);
         let signal = Some((at, ShutdownPhase::Draining));
-        let run = signaled_run(&steps, length, signal, Some(poison), None, None);
+        let script = Script::one_key(&steps, length);
+        let run = signaled_run(&script, signal, Some(poison), None, None);
         let ran = paused(run)?;
 
         let rejected = steps[..at].contains(&Step::Poison);
@@ -125,8 +126,8 @@ fn prop_shutdown_in_settle_commits_nothing() {
             let count = StateName::try_new(COUNT)?;
             (Some(Poison::Collection(count, category)), None)
         };
-        let steps = vec![Step::Count; length];
-        let run = signaled_run(&steps, length, None, poison, refusal, Some(OUTAGE));
+        let script = Script::one_key(&vec![Step::Count; length], length);
+        let run = signaled_run(&script, None, poison, refusal, Some(OUTAGE));
         let ran = paused(run)?;
         ensure!(ran.calls == length, "{} calls ran", ran.calls);
         ensure!(
@@ -154,8 +155,8 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
                 (ShutdownPhase::Cancelling, 0),
             ] {
                 let (events, _guard) = capture_events(level);
-                let steps = vec![Step::Terminal; length];
-                let ran = paused(signaled_run(&steps, 2, Some((1, phase)), None, None, None))?;
+                let script = Script::one_key(&vec![Step::Terminal; length], 2);
+                let ran = paused(signaled_run(&script, Some((1, phase)), None, None, None))?;
                 ensure!(
                     ran.watermark.is_none(),
                     "offset {:?} committed",
@@ -175,14 +176,13 @@ fn abandoned_run_alerts_once_per_partition() -> Result<()> {
     Ok(())
 }
 
-/// Processes one message of one key for each of `steps`, in the runs of up
-/// to `limit` that they form on one partition assignment. The leaf sends the
-/// phase of a `signal` at the call that it names. The cell store applies
-/// `poison`, and the dedup store refuses each record with `refusal`. After an
-/// `outage`, the partition cancels.
-async fn signaled_run(
-    steps: &[Step],
-    limit: usize,
+/// Processes the messages of `script`, all of key 0, in the runs that they
+/// form on one partition assignment. The leaf sends the phase of a `signal`
+/// at the call that it names. The cell store applies `poison`, and the dedup
+/// store refuses each record with `refusal`. After an `outage`, the
+/// partition cancels.
+pub(super) async fn signaled_run(
+    script: &Script,
     signal: Option<(usize, ShutdownPhase)>,
     poison: Option<Poison>,
     refusal: Option<ErrorCategory>,
@@ -208,7 +208,6 @@ async fn signaled_run(
     let shutdown = Arc::new(shutdown);
     let shutdown_rx = shutdown.subscribe();
 
-    let script = Script::one_key(steps, limit);
     let signal = signal.map(|(at, phase)| Signal {
         at,
         phase,
@@ -216,15 +215,15 @@ async fn signaled_run(
     });
     let leaf = Leaf::new(Arc::new(script.clone()), signal);
     let handler = stack(leaf.clone(), dedup.clone())?;
-    let tracker = tracker(steps.len());
-    let ([queue, ..], ids) = events(&script, &tracker).await?;
+    let tracker = tracker(script.messages.len());
+    let ([queue, ..], ids) = events(script, &tracker).await?;
 
     let services = Services {
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
     };
-    let process = drain(queue, Runs::new(limit), &handler, services);
+    let process = drain(queue, Runs::new(script.limit), &handler, services);
     let cancel = async {
         if let Some(outage) = outage {
             sleep(outage).await;

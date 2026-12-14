@@ -307,8 +307,9 @@ where
     }
 }
 
-/// A run passes through. A failed call splits the run, so a call error in a
-/// run never routes a message. Each message routes alone.
+/// A run passes through. A failed call never settles in a run: the run
+/// splits, or its message processes alone. So a call error in a run never
+/// routes a message. Each message routes alone.
 impl<T, Enc> RunHandler for FailureTopicHandler<T, Enc>
 where
     T: RunHandler,

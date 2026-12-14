@@ -56,7 +56,7 @@ impl<C: EventContext, O> HoldingContext<C, O> {
     /// timer changes. Returns `false` when the call writes immediately.
     fn hold<F>(&self, timer_type: TimerType, change: F) -> bool
     where
-        F: Fn(&mut TimerChange),
+        F: FnOnce(&mut TimerChange),
     {
         timer_type.is_application()
             && !self.inner.should_cancel()

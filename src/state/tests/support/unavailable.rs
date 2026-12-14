@@ -362,6 +362,8 @@ where
 
     async fn next_call(&self) {}
 
+    async fn discard_call(&self) {}
+
     fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {
             scope: self.attempt_gate.middleware_scope(proof),

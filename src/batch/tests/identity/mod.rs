@@ -2,18 +2,19 @@
 //! handler to a consumer.
 //!
 //! A run of source messages sends records with event ids, records without
-//! one, and excises to a few output keys. A failure replays a suffix of the
-//! run, one message for each attempt. A replay can send other records than
-//! the first attempt: it can resume after a checkpoint, reorder its sends, or
-//! change its payloads. The broker confirms a prefix of the records of each
-//! failed attempt. A consumer then reads the topic and skips each record whose
-//! dedup id it already saw.
+//! one, and excises to a few output keys. A later call of the run can fail
+//! after its sends. The leaf discards it, and the run ends before it. A
+//! failure replays a suffix of the run, one message for each attempt. A replay
+//! can send other records than the first attempt: it can resume after a
+//! checkpoint, reorder its sends, or change its payloads. The broker confirms a
+//! prefix of the records of each failed attempt. A consumer then reads the
+//! topic and skips each record whose dedup id it already saw.
 
 mod broker;
 
 use super::{Context, commit, paused};
 use crate::Key;
-use crate::batch::{abort_run, attempt, end_run, run_call};
+use crate::batch::{abort_run, attempt, discard_call, end_run, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
@@ -84,6 +85,10 @@ struct Case {
     /// The call of the run that commits. The commit completes the messages
     /// before it, so they do not replay.
     commit: Option<usize>,
+    /// The later call of the run that fails after its sends and its commit.
+    /// When the leaf discards it, the end of the run completes the messages
+    /// before it.
+    fails: Option<usize>,
     /// The records that the broker confirms in the run. `None` confirms each
     /// record, and the run still replays, as after a failed source commit.
     confirms: Option<u8>,
@@ -138,6 +143,8 @@ impl Arbitrary for Case {
         Self {
             messages: (0..messages).map(|_| sends(g)).collect(),
             commit: bool::arbitrary(g).then(|| usize::arbitrary(g) % messages),
+            fails: (messages > 1 && bool::arbitrary(g))
+                .then(|| 1 + usize::arbitrary(g) % (messages - 1)),
             confirms: bool::arbitrary(g).then(|| budget(g)),
             retries: (0..messages).map(|_| retries(g)).collect(),
             finals: (0..messages).map(|_| change(g)).collect(),
@@ -151,22 +158,24 @@ impl Arbitrary for Case {
             self.retries.clone(),
             self.finals.clone(),
         );
-        let commit = self.commit;
+        let (commit, fails) = (self.commit, self.fails);
         Box::new(
             parts
                 .shrink()
                 // A shrunk case keeps one retry list and one final change per
-                // message, and a commit within the messages.
+                // message, and a commit and a failure within the messages.
                 .filter(move |(messages, _, retries, finals)| {
                     let calls = messages.len();
                     calls > 0
                         && retries.len() == calls
                         && finals.len() == calls
                         && commit.is_none_or(|at| at < calls)
+                        && fails.is_none_or(|at| at < calls)
                 })
                 .map(move |(messages, confirms, retries, finals)| Self {
                     messages,
                     commit,
+                    fails,
                     confirms,
                     retries,
                     finals,
@@ -234,7 +243,7 @@ async fn replay(case: Case) -> Result<()> {
 }
 
 /// Runs the messages of `case` as one run, and returns the count of messages
-/// that a commit completed.
+/// that a commit or the end of the run completed.
 async fn run(
     case: &Case,
     ids: &[Uuid],
@@ -253,16 +262,30 @@ async fn run(
         if index > 0 {
             next_call(&context).await;
         }
-        let commits = case.commit == Some(index);
+        let (commits, fails) = (case.commit == Some(index), case.fails == Some(index));
         let called = run_call(&(), broker, context.clone(), |holding| async move {
             send_all(&holding, sent)?;
             if commits {
                 commit(&holding).await?;
             }
+            ensure!(!fails, "call {index} failed");
             Ok::<_, Report>(())
         })
         .await;
         if called.is_err() {
+            if index > 0 && discard_call(&context).await.is_some() {
+                let list = LaterIds::default();
+                let end = end_run::<_, _, _, _, Report>(
+                    &(),
+                    broker,
+                    Duration::ZERO,
+                    false,
+                    context,
+                    list,
+                    (),
+                );
+                return Ok(if end.await.is_ok() { index } else { completed });
+            }
             abort_run(&(), &context).await;
             return Ok(completed);
         }

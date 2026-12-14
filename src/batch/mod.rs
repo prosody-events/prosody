@@ -135,7 +135,7 @@ pub(crate) mod tests;
 pub use access::AsyncAccess;
 pub(crate) use access::holds_object;
 pub(crate) use attempt::{attempt, may_join};
-pub(crate) use calls::{abort_run, clear_run, end_run, run_call};
+pub(crate) use calls::{CallDiscarded, abort_run, clear_run, discard_call, end_run, run_call};
 pub(crate) use context::HoldingContext;
 use entry::Entry;
 pub(crate) use erased::{handles as erased_handles, set as erased_set};

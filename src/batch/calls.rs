@@ -1,6 +1,6 @@
-//! The leaf handler's part in a run: each call, the end, and the cleanup of a
-//! run that does not end. The end finds the gate that the calls kept open, and
-//! it flushes their work once.
+//! The leaf handler's part in a run: each call, the discard of a failed call,
+//! the end, and the cleanup of a run that does not end. The end finds the
+//! gate that the calls kept open, and it flushes their work once.
 
 use super::Flushed;
 use super::attempt::{AttemptCleanup, finish, serve};
@@ -15,6 +15,10 @@ use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use std::pin::pin;
 use std::time::Duration;
+
+/// Shows that the leaf removed all work of a failed call of a run, and kept
+/// the work of the calls before it. Only [`discard_call`] makes it.
+pub(crate) struct CallDiscarded(());
 
 /// One call of a run. The first call opens the attempt gate. Every call leaves
 /// it open. The batch work, sends, and timer changes of each call then wait
@@ -63,6 +67,20 @@ where
         gate.reach_limit();
     }
     Ok(Flushed::new(output, T::Objects::default()))
+}
+
+/// Discards the call of a run that returned last, after it failed: its held
+/// sends, answers, and timer calls, and its keyed-state call layer. The leaf
+/// can discard the call only when no current batch object holds its work and
+/// no commit of the attempt failed. A batch object has no undo for one call.
+/// Returns `None`, and discards nothing, when it cannot.
+pub(crate) async fn discard_call<C: EventContext>(context: &C) -> Option<CallDiscarded> {
+    let session = context.state(Registered::new(LifecycleAccess)).ok()?;
+    if !session.attempt_view().gate().discard_call() {
+        return None;
+    }
+    session.discard_call().await;
+    Some(CallDiscarded(()))
 }
 
 /// Ends a run whose first call returned `output`: flushes the held work of

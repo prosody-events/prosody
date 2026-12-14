@@ -403,6 +403,12 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// commit of the earlier call end before the next call starts.
     fn next_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
+    /// Drops the call layer of a run, under one session-gate permit: the
+    /// writes of the call that failed. The base keeps the writes of the
+    /// earlier calls. The permit makes each state operation of the failed
+    /// call end before the drop.
+    fn discard_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
+
     /// A clone of this session with the middleware scope of the current
     /// attempt. A [`DispatchProof`] value gates it.
     fn in_middleware(&self, proof: DispatchProof) -> Self;

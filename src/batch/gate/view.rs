@@ -66,6 +66,7 @@ impl<'a> AttemptView<'a> {
         }
         let slot = slot(row);
         open.used |= 1 << bit;
+        open.call_used |= 1 << bit;
         Ok((slot, calls))
     }
 

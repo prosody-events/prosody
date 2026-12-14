@@ -23,6 +23,7 @@ enum DirtyOp {
     Fold(u8, u8),
     RemoveCollection(u8, u8),
     ClearEvent(u8),
+    DiscardCall(u8),
 }
 
 impl Arbitrary for DirtyOp {
@@ -32,12 +33,13 @@ impl Arbitrary for DirtyOp {
         let coll = u8::arbitrary(g) % OP_COLLS;
         let section = i8::arbitrary(g).rem_euclid(OP_SECTIONS);
         let coord = u8::arbitrary(g) % OP_COORDS;
-        match u8::arbitrary(g) % 9 {
+        match u8::arbitrary(g) % 10 {
             0 | 1 => Self::Set(on_call, key, coll, section, coord, u8::arbitrary(g)),
             2 => Self::Clear(on_call, key, coll, section, coord),
             3 | 4 => Self::ClearSection(on_call, key, coll, section),
             5 | 6 => Self::Fold(key, coll),
             7 => Self::RemoveCollection(key, coll),
+            8 => Self::DiscardCall(key),
             _ => Self::ClearEvent(key),
         }
     }
@@ -342,6 +344,10 @@ fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
                 model.base.clear_event(key);
                 model.call.clear_event(key);
             }
+            DirtyOp::DiscardCall(key) => {
+                store.discard_call(&ids[key as usize][0].state_key().key);
+                model.call.clear_event(key);
+            }
         }
         ensure!(
             view!(store.base(), &ids) == model.base.view(),
@@ -361,9 +367,9 @@ fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
 }
 
 /// The dirty store matches the two-layer model over random traces of set,
-/// clear, clear-section, merge, remove, and clear-event ops. A trace uses 2
-/// keys, 2 collections, and 2 sections. The test checks the reads of each
-/// layer and the merged reads after every op.
+/// clear, clear-section, merge, remove, clear-event, and discard ops. A trace
+/// uses 2 keys, 2 collections, and 2 sections. The test checks the reads of
+/// each layer and the merged reads after every op.
 #[test]
 fn prop_dirty_store_tracks_model() {
     fn property(trace: DirtyTrace) -> TestResult {

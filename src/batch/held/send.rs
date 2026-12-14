@@ -168,6 +168,16 @@ impl Sends {
         self.0.push(record);
     }
 
+    /// The count of held records.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Drops each held record after the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
     /// Sends the held records.
     ///
     /// The flush enqueues the records in order. A full queue waits for room,

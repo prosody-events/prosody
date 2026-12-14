@@ -164,6 +164,12 @@ where
         }
     }
 
+    async fn discard_call(&self) {
+        let _permit = self.permit().await;
+        let key = &self.inner.state_key.key;
+        self.inner.overlay.dirty().discard_call(key);
+    }
+
     fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.clone(),

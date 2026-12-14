@@ -24,7 +24,6 @@ use tracing::{error, instrument};
 use super::FallibleHandler;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::partition::RunBuf;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
@@ -183,7 +182,8 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 }
 
 /// Settles the final result of each source, and calls one apply hook for
-/// each result.
+/// each result. The result of a discarded call of a run gets `after_abort`
+/// after the commit hooks.
 ///
 /// A final success promotes the attempt's stage, records the session's dedup
 /// id and the later ids that the stage names, and commits the sources. A
@@ -226,8 +226,8 @@ where
     let lifecycle = match settle_lifecycle(&context) {
         Ok(lifecycle) => lifecycle,
         Err(recorded) => {
-            let results = sources.commit(recorded).await;
-            fire_apply_hooks(handler, &context, true, results).await;
+            let (results, discarded) = sources.commit(recorded).await;
+            fire_apply_hooks(handler, &context, results, discarded).await;
             return Settled::Committed;
         }
     };
@@ -280,27 +280,27 @@ where
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     };
-    let results = sources.commit(recorded).await;
+    let (results, discarded) = sources.commit(recorded).await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
-    fire_apply_hooks(handler, &context, true, results).await;
+    fire_apply_hooks(handler, &context, results, discarded).await;
     Settled::Committed
 }
 
-/// Restores the stage of a run that split, and discards its overlay, so each
-/// message can process again, alone. The batch objects of the run already
-/// aborted. Returns the guards of the messages. A restore that shutdown
-/// stopped abandons the run and returns `None`.
+/// Restores the stage of a run that split or runs again, and discards its
+/// overlay, so its messages can process again. The batch objects of the run
+/// already aborted. Returns the guards of the messages. A restore that
+/// shutdown stopped abandons the run and returns `None`.
 pub(crate) async fn split<T, C, G>(
     handler: &T,
     context: C,
-    guards: RunBuf<G>,
+    guards: G,
     results: Vec<Result<T::Output, T::Error>>,
-) -> Option<RunBuf<G>>
+) -> Option<G>
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
+    G: IntoIterator<Item: Uncommitted + Send>,
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_state().await;
@@ -315,7 +315,7 @@ where
         }
         lifecycle.discard_dirty(&permit);
     }
-    fire_apply_hooks(handler, &context, false, results).await;
+    fire_apply_hooks(handler, &context, None, results).await;
     Some(guards)
 }
 
@@ -339,7 +339,7 @@ where
         let permit = lifecycle.close_state().await;
         abandon_closed(handler, context, aborted, &lifecycle, permit).await;
     } else {
-        fire_apply_hooks(handler, &context, false, aborted.await).await;
+        fire_apply_hooks(handler, &context, None, aborted.await).await;
     }
 }
 
@@ -365,7 +365,7 @@ async fn abandon_closed<'a, T, C, R>(
     let results = aborted.await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
-    fire_apply_hooks(handler, &context, false, results).await;
+    fire_apply_hooks(handler, &context, None, results).await;
 }
 
 /// Aborts each of `guards`, and returns `results`.
@@ -388,9 +388,10 @@ fn record_required<L: StateLifecycle>(
     retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
 }
 
-/// Calls the apply hook of each result. `results` are in offset order.
-/// Commit hooks fire in offset order, and abort hooks fire newest first. This
-/// is the only site that fires an apply hook.
+/// Calls `after_commit` for each of `committed`, and then `after_abort` for
+/// each of `aborted`. Both are in offset order. Commit hooks fire in offset
+/// order, and abort hooks fire newest first. This is the only site that
+/// fires an apply hook.
 ///
 /// Each hook gets the context with the middleware scope of the current
 /// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
@@ -399,20 +400,17 @@ fn record_required<L: StateLifecycle>(
 async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,
-    commit: bool,
-    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
+    committed: impl IntoIterator<Item = Result<T::Output, T::Error>>,
+    aborted: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
     let redispatched = || context.redispatch(DispatchProof(()));
-    if commit {
-        for result in results {
-            handler.after_commit(redispatched(), result).await;
-        }
-    } else {
-        for result in results.into_iter().rev() {
-            handler.after_abort(redispatched(), result).await;
-        }
+    for result in committed {
+        handler.after_commit(redispatched(), result).await;
+    }
+    for result in aborted.into_iter().rev() {
+        handler.after_abort(redispatched(), result).await;
     }
 }

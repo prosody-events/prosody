@@ -41,10 +41,15 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
 
-    /// Commits each source in offset order, and returns the results.
-    fn commit(self, recorded: Recorded) -> impl Future<Output = Self::Results> + Send;
+    /// Commits each source in offset order. Returns the result of each call
+    /// that settles, and the result of a discarded call, which settles no
+    /// event.
+    fn commit(
+        self,
+        recorded: Recorded,
+    ) -> impl Future<Output = (Self::Results, Option<Result<O, E>>)> + Send;
 
-    /// Aborts each source, and returns the results.
+    /// Aborts each source, and returns every result, a discarded call last.
     fn abort(self) -> impl Future<Output = Self::Results> + Send;
 }
 
@@ -53,15 +58,19 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 
 /// The sources of a run that ended, each with the output of its own call, in
 /// offset order. The head holds the output of the end, which carries the
-/// run's flushed objects.
+/// run's flushed objects. `discarded` holds the result of the call after
+/// them that the leaf discarded. That call settles no event, so it gets
+/// `after_abort`.
 ///
-/// Only [`RunRecords::ended`](crate::consumer::middleware::run::RunRecords::ended)
-/// makes it, in the fold that ran the calls, and only
+/// Only the constructors of
+/// [`RunRecords`](crate::consumer::middleware::run::RunRecords) make it, in
+/// the fold that ran the calls, and only
 /// [`RunOutcome::map`](crate::consumer::middleware::run::RunOutcome::map)
 /// changes it.
-pub(crate) struct Many<G, O> {
+pub(crate) struct Many<G, O, E> {
     pub(in crate::consumer::middleware) first: (G, O),
     pub(in crate::consumer::middleware) rest: Vec<(G, O)>,
+    pub(in crate::consumer::middleware) discarded: Option<Result<O, E>>,
 }
 
 impl From<Restored> for Recorded {
@@ -82,9 +91,9 @@ where
         self.1.as_ref()
     }
 
-    async fn commit(self, _: Recorded) -> Self::Results {
+    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
         self.0.commit().await;
-        once(self.1)
+        (once(self.1), None)
     }
 
     fn abort(self) -> impl Future<Output = Self::Results> + Send {
@@ -92,26 +101,30 @@ where
     }
 }
 
-impl<G, O> Many<G, O> {
-    /// The count of calls that ran, one for each source.
+impl<G, O, E> Many<G, O, E> {
+    /// The count of calls that settle, one for each source.
     pub(crate) fn calls(&self) -> usize {
         self.rest.len() + 1
     }
 
-    /// Ends each source with `end`, in offset order, and returns the
-    /// result of each call. The results take one allocation, because each
-    /// source leaves its pair.
-    async fn end<E, F: Future<Output = ()>>(self, end: impl Fn(G) -> F) -> IntoIter<Result<O, E>> {
-        let mut results = Vec::with_capacity(self.rest.len() + 1);
+    /// Ends each source with `end`, in offset order. Returns the result of
+    /// each call that settles, and the result of the discarded call. The
+    /// results take one allocation, because each source leaves its pair.
+    async fn end<F>(self, end: impl Fn(G) -> F) -> (Vec<Result<O, E>>, Option<Result<O, E>>)
+    where
+        F: Future<Output = ()>,
+    {
+        let discarded = usize::from(self.discarded.is_some());
+        let mut results = Vec::with_capacity(self.rest.len() + 1 + discarded);
         for (source, output) in once(self.first).chain(self.rest) {
             end(source).await;
             results.push(Ok(output));
         }
-        results.into_iter()
+        (results, self.discarded)
     }
 }
 
-impl<G, O, E> Sources<O, E> for Many<G, O>
+impl<G, O, E> Sources<O, E> for Many<G, O, E>
 where
     G: Uncommitted + Send,
     O: Send,
@@ -124,12 +137,15 @@ where
         Ok(&self.first.1)
     }
 
-    fn commit(self, _: Recorded) -> impl Future<Output = Self::Results> + Send {
-        self.end(G::commit)
+    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
+        let (results, discarded) = self.end(G::commit).await;
+        (results.into_iter(), discarded)
     }
 
-    fn abort(self) -> impl Future<Output = Self::Results> + Send {
-        self.end(G::abort)
+    async fn abort(self) -> Self::Results {
+        let (mut results, discarded) = self.end(G::abort).await;
+        results.extend(discarded);
+        results.into_iter()
     }
 }
 
@@ -199,5 +215,5 @@ pub(super) fn settle_lifecycle<C: EventContext>(context: &C) -> Result<C::State,
 mod sealed {
     pub trait Sealed {}
     impl<G, O, E> Sealed for super::One<G, O, E> {}
-    impl<G, O> Sealed for super::Many<G, O> {}
+    impl<G, O, E> Sealed for super::Many<G, O, E> {}
 }
