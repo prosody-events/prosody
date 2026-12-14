@@ -43,6 +43,12 @@ impl LaterIds {
             .map(Uuid::from_bytes)
     }
 
+    /// The id at `index`, from zero.
+    pub(crate) fn get(&self, index: usize) -> Option<Uuid> {
+        let id = self.0.as_chunks::<ID>().0.get(index)?;
+        Some(Uuid::from_bytes(*id))
+    }
+
     /// The count of ids.
     pub(crate) fn len(&self) -> usize {
         self.0.len() / ID

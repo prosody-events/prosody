@@ -50,7 +50,7 @@ pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 impl RunState {
     /// The dedup id of the record of the running call.
     pub(super) fn current(&self) -> Option<Uuid> {
-        self.ids.iter().nth(self.calls)
+        self.ids.get(self.calls)
     }
 
     /// The [`EarlierCalls`] records of this run. `None` in the first call.

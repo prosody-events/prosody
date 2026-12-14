@@ -270,6 +270,14 @@ impl RunIds {
         self.head
     }
 
+    /// The id of record `index`, from zero.
+    pub(crate) fn get(&self, index: usize) -> Option<Uuid> {
+        match index.checked_sub(1) {
+            None => Some(self.head),
+            Some(later) => self.list.get(later),
+        }
+    }
+
     /// Every id, in offset order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Uuid> + '_ {
         once(self.head).chain(self.list.ids())
