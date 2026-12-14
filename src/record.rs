@@ -31,7 +31,9 @@ pub(crate) const RECORD_ID_HEADER: &str = "record-id";
 ///
 /// A consumer skips each record whose identity it recorded. So when a retry
 /// sends an identical record at the same position, the consumer skips it. It
-/// applies a changed or moved record, possibly twice, and loses none.
+/// applies a changed or moved record, possibly twice, and loses none. A record
+/// with an event id is the same event at any position, so the consumer
+/// applies it once, also when a retry moves it.
 ///
 /// The skip is correct only when the delivered records of a failed flush are
 /// a prefix of its records. A producer with no send timeout, as in pipeline
@@ -96,7 +98,7 @@ impl RecordId {
             }
             None => hasher.write_u8(0),
         }
-        Self::uuid(hasher.digest128())
+        Self::from(v8(hasher.digest128()))
     }
 
     /// A new random identity for one direct send. The producer writes it into
@@ -110,11 +112,6 @@ impl RecordId {
     #[must_use]
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
-    }
-
-    /// The identity whose text is the version 8 UUID of `hash`.
-    fn uuid(hash: u128) -> Self {
-        Self::from(Builder::from_custom_bytes(hash.to_le_bytes()).into_uuid())
     }
 }
 
@@ -149,7 +146,13 @@ pub(crate) fn timer_source(segment: Uuid, key: &str, timer: TimerEventRef) -> Uu
     hasher.write_i8(timer.timer_type.into());
     hasher.write_u32(timer.time.epoch_seconds());
     hasher.write_i32(timer.tag);
-    Builder::from_custom_bytes(hasher.digest128().to_le_bytes()).into_uuid()
+    v8(hasher.digest128())
+}
+
+/// The version 8 UUID of `hash`. Every derived identity takes this step, so
+/// the identities of a replay match those of its first attempt.
+fn v8(hash: u128) -> Uuid {
+    Builder::from_custom_bytes(hash.to_le_bytes()).into_uuid()
 }
 
 impl From<Uuid> for RecordId {

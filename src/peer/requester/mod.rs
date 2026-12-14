@@ -274,9 +274,9 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             subsystems,
         );
 
-        // A request record's identity is its request id, unless the payload
-        // has an event id. A request is never sent again, so the identity of
-        // each request is new.
+        // A request record's identity is its payload's event id, else its
+        // request id. A request is never sent again, so a payload without an
+        // event id gives each request a new identity.
         let id = RecordId::from(Uuid::from(registration.id()));
         let started = Instant::now();
         let produce = produce(record_headers, id);
