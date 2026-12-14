@@ -56,6 +56,7 @@ pub mod tests;
 /// See the module-level apply-hooks section for how `after_commit` /
 /// `after_abort` dispatch on these variants.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
