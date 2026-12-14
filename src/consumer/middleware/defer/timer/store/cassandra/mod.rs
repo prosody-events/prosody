@@ -14,7 +14,7 @@
 
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
-use crate::consumer::middleware::defer::cache::{AssignmentCache, SharedCache};
+use crate::consumer::middleware::defer::cache::{AssignmentCache, Cached, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
 use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
@@ -33,6 +33,7 @@ use scylla::client::session::Session;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(crate) mod queries;
 
@@ -42,6 +43,14 @@ mod ops;
 type ProbedRow = (
     Option<CompactDateTime>,
     Option<HashMap<String, String>>,
+    Option<i32>,
+);
+
+/// The `get_next_static` row: `next_timer`, `retry_count`, and their TTLs.
+type StaticRow = (
+    Option<DeferredNextTimer>,
+    Option<i32>,
+    Option<i32>,
     Option<i32>,
 );
 
@@ -166,7 +175,8 @@ impl CassandraTimerDeferStore {
         &self,
         segment_id: &uuid::Uuid,
         key: &Key,
-    ) -> Result<Option<CachedTimerEntry>, CassandraDeferStoreError> {
+    ) -> Result<Cached<Option<CachedTimerEntry>>, CassandraDeferStoreError> {
+        let start = Instant::now();
         let result = self
             .session()
             .execute_unpaged(&self.queries.get_next_static, (segment_id, key.as_ref()))
@@ -176,17 +186,27 @@ impl CassandraTimerDeferStore {
         let row_opt = result
             .into_rows_result()
             .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<(Option<DeferredNextTimer>, Option<i32>)>()
+            .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
         match row_opt {
-            None | Some((None, None)) => Ok(None),
-            Some((Some(udt), retry_opt)) => Ok(Some(CachedTimerEntry {
-                retry_count: retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0),
-                ..self.udt_to_cache_entry(&udt)
-            })),
-            Some((None, Some(rc_raw))) => {
-                self.repair_legacy_partition(segment_id, key, rc_raw).await
+            None | Some((None, None, ..)) => Ok(Cached::lasting(None)),
+            Some((Some(udt), retry_opt, next_ttl, retry_ttl)) => {
+                let entry = CachedTimerEntry {
+                    retry_count: retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0),
+                    ..self.udt_to_cache_entry(&udt)
+                };
+                Ok(Cached::read(Some(entry), start, [next_ttl, retry_ttl]))
+            }
+            Some((None, Some(rc_raw), _, retry_ttl)) => {
+                // The repair writes `next_timer` with a TTL of at least the
+                // base TTL; `retry_count` keeps its TTL.
+                let cells = Cached::read((), start, [retry_ttl]);
+                let cells = cells.then((), i32::from(self.store.base_ttl()));
+                let repaired = self
+                    .repair_legacy_partition(segment_id, key, rc_raw)
+                    .await?;
+                Ok(cells.with(repaired))
             }
         }
     }
@@ -278,13 +298,11 @@ impl CassandraTimerDeferStore {
     async fn resolve_cache_or_read(
         &self,
         key: &Key,
-    ) -> Result<(uuid::Uuid, Option<CachedTimerEntry>), CassandraDeferStoreError> {
+    ) -> Result<(uuid::Uuid, Cached<Option<CachedTimerEntry>>), CassandraDeferStoreError> {
         let segment_id = self.segment_id().await?;
-        if let Some(cached) = self.cache.get(key) {
-            return Ok((segment_id, cached));
-        }
-        let db_val = self.read_next_static(&segment_id, key).await?;
-        Ok((segment_id, db_val))
+        let read = self.read_next_static(&segment_id, key);
+        let cached = self.cache.read(key, read).await?;
+        Ok((segment_id, cached))
     }
 
     /// Converts a `DeferredNextTimer` UDT into a `CachedTimerEntry`.
@@ -308,12 +326,12 @@ impl CassandraTimerDeferStore {
         &self,
         segment_id: &uuid::Uuid,
         trigger: &Trigger,
-        cached: Option<CachedTimerEntry>,
+        cached: &Cached<Option<CachedTimerEntry>>,
     ) -> Result<(), CassandraDeferStoreError> {
         let ttl = self.store.calculate_ttl(trigger.time);
         let span_map = self.inject_span_context(trigger);
 
-        let next_timer = match &cached {
+        let next_timer = match &cached.value {
             Some(entry) if entry.time < trigger.time => {
                 // A lower live time already exists: keep it as next_timer.
                 // Reconstruct its span map from the cached context.
@@ -330,25 +348,24 @@ impl CassandraTimerDeferStore {
             },
         };
 
-        self.session()
-            .execute_unpaged(
-                &self.queries.insert_deferred_timer_with_retry_count,
-                (
-                    segment_id,
-                    trigger.key.as_ref(),
-                    trigger.time,
-                    &span_map,
-                    trigger.tag,
-                    0_i32,
-                    &next_timer,
-                    ttl,
-                ),
-            )
+        let next = cached.then(Some(self.udt_to_cache_entry(&next_timer)), ttl);
+        let write = self.session().execute_unpaged(
+            &self.queries.insert_deferred_timer_with_retry_count,
+            (
+                segment_id,
+                trigger.key.as_ref(),
+                trigger.time,
+                &span_map,
+                trigger.tag,
+                0_i32,
+                &next_timer,
+                ttl,
+            ),
+        );
+        self.cache
+            .write(&trigger.key, next, write)
             .await
             .map_err(CassandraStoreError::from)?;
-
-        self.cache
-            .insert(&trigger.key, Some(self.udt_to_cache_entry(&next_timer)));
 
         Ok(())
     }

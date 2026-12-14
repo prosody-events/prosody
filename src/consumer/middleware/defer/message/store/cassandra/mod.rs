@@ -8,7 +8,7 @@
 
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
-use crate::consumer::middleware::defer::cache::{AssignmentCache, SharedCache};
+use crate::consumer::middleware::defer::cache::{AssignmentCache, Cached, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::message::store::cassandra::queries::Queries;
 use crate::consumer::middleware::defer::message::store::provider::MessageDeferStoreProvider;
@@ -20,11 +20,15 @@ use crate::{Key, Offset, Partition, Topic};
 use scylla::client::session::Session;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, instrument};
 
 pub(crate) mod queries;
 
 pub use queries::Queries as MessageQueries;
+
+/// The `get_next_static` row: `next_offset`, `retry_count`, and their TTLs.
+type StaticRow = (Option<Offset>, Option<i32>, Option<i32>, Option<i32>);
 
 /// Cassandra-backed message defer store with internal write-through cache.
 ///
@@ -91,7 +95,8 @@ impl CassandraMessageDeferStore {
         &self,
         segment_id: &uuid::Uuid,
         key: &Key,
-    ) -> Result<Option<(Offset, u32)>, CassandraDeferStoreError> {
+    ) -> Result<Cached<Option<(Offset, u32)>>, CassandraDeferStoreError> {
+        let start = Instant::now();
         let result = self
             .session()
             .execute_unpaged(&self.queries.get_next_static, (segment_id, key.as_ref()))
@@ -101,17 +106,24 @@ impl CassandraMessageDeferStore {
         let row_opt = result
             .into_rows_result()
             .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<(Option<Offset>, Option<i32>)>()
+            .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
         match row_opt {
-            None | Some((None, None)) => Ok(None),
-            Some((Some(offset), retry_opt)) => {
+            None | Some((None, None, ..)) => Ok(Cached::lasting(None)),
+            Some((Some(offset), retry_opt, next_ttl, retry_ttl)) => {
                 let retry_count = retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0);
-                Ok(Some((offset, retry_count)))
+                let value = Some((offset, retry_count));
+                Ok(Cached::read(value, start, [next_ttl, retry_ttl]))
             }
-            Some((None, Some(rc_raw))) => {
-                self.repair_legacy_partition(segment_id, key, rc_raw).await
+            Some((None, Some(rc_raw), _, retry_ttl)) => {
+                // The repair writes `next_offset`; `retry_count` keeps its TTL.
+                let cells = Cached::read((), start, [retry_ttl]);
+                let cells = cells.then((), i32::from(self.store.base_ttl()));
+                let repaired = self
+                    .repair_legacy_partition(segment_id, key, rc_raw)
+                    .await?;
+                Ok(cells.with(repaired))
             }
         }
     }
@@ -189,13 +201,11 @@ impl CassandraMessageDeferStore {
     async fn resolve_cache_or_read(
         &self,
         key: &Key,
-    ) -> Result<(uuid::Uuid, Option<(Offset, u32)>), CassandraDeferStoreError> {
+    ) -> Result<(uuid::Uuid, Cached<Option<(Offset, u32)>>), CassandraDeferStoreError> {
         let segment_id = self.segment_id().await?;
-        if let Some(cached) = self.cache.get(key) {
-            return Ok((segment_id, cached));
-        }
-        let db_val = self.read_next_static(&segment_id, key).await?;
-        Ok((segment_id, db_val))
+        let read = self.read_next_static(&segment_id, key);
+        let cached = self.cache.read(key, read).await?;
+        Ok((segment_id, cached))
     }
 
     /// First-deferral INSERT given pre-resolved partition state. Writes the
@@ -209,20 +219,22 @@ impl CassandraMessageDeferStore {
         segment_id: &uuid::Uuid,
         key: &Key,
         offset: Offset,
-        cached: Option<(Offset, u32)>,
+        cached: &Cached<Option<(Offset, u32)>>,
     ) -> Result<(), CassandraDeferStoreError> {
         let ttl = self.store.base_ttl();
-        let new_next = cached.map_or(offset, |(cur_next, _)| cur_next.min(offset));
+        let new_next = cached
+            .value
+            .map_or(offset, |(cur_next, _)| cur_next.min(offset));
 
-        self.session()
-            .execute_unpaged(
-                &self.queries.insert_deferred_message_with_retry_count,
-                (segment_id, key.as_ref(), offset, 0_i32, new_next, ttl),
-            )
+        let next = cached.then(Some((new_next, 0)), ttl.into());
+        let write = self.session().execute_unpaged(
+            &self.queries.insert_deferred_message_with_retry_count,
+            (segment_id, key.as_ref(), offset, 0_i32, new_next, ttl),
+        );
+        self.cache
+            .write(key, next, write)
             .await
             .map_err(CassandraStoreError::from)?;
-
-        self.cache.insert(key, Some((new_next, 0)));
 
         Ok(())
     }
@@ -245,7 +257,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         // "fresh key" precondition is violated: the new row must not raise
         // `next_offset` above a lower live offset that already exists.
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        self.defer_first_message_resolved(&segment_id, key, offset, cached)
+        self.defer_first_message_resolved(&segment_id, key, offset, &cached)
             .await
     }
 
@@ -254,17 +266,13 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         &self,
         key: &Key,
     ) -> Result<Option<(Offset, u32)>, Self::Error> {
-        // Cache hit
-        if let Some(cached) = self.cache.get(key) {
-            return Ok(cached);
-        }
-
-        // Cache miss: single static-column read, reverse-scan skips the
+        // On a cache miss: one static-column read. The reverse scan skips the
         // FIFO tombstone graveyard at low `offset`.
-        let segment_id = self.segment_id().await?;
-        let result = self.read_next_static(&segment_id, key).await?;
-        self.cache.insert(key, result);
-        Ok(result)
+        let read = async {
+            let segment_id = self.segment_id().await?;
+            self.read_next_static(&segment_id, key).await
+        };
+        Ok(self.cache.read(key, read).await?.value)
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
@@ -276,11 +284,11 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
 
-        // cached: Option<(Offset, u32)> — None = no live offsets. Still need
+        // A `None` value means no live offsets. Still need
         // to clean up the partition because `retry_count` may hold an orphan
         // value from a prior `set_retry_count`; leaving it leaks state that
         // differs from the memory store / model.
-        let Some((cur_next, _cur_rc)) = cached else {
+        let Some((cur_next, _cur_rc)) = cached.value else {
             self.delete_key(key).await?;
             return Ok(MessageRetryCompletionResult::Completed);
         };
@@ -289,23 +297,23 @@ impl MessageDeferStore for CassandraMessageDeferStore {
             // FIFO hot path: probe for the successor before deleting
             let found_next = self.probe_next(&segment_id, key, offset).await?;
             if let Some(next_offset) = found_next {
-                self.session()
-                    .execute_unpaged(
-                        &self.queries.batch_complete_retry,
-                        (
-                            &segment_id,
-                            key.as_ref(),
-                            offset,
-                            ttl,
-                            next_offset,
-                            &segment_id,
-                            key.as_ref(),
-                        ),
-                    )
+                let next = cached.then(Some((next_offset, 0)), ttl.into());
+                let write = self.session().execute_unpaged(
+                    &self.queries.batch_complete_retry,
+                    (
+                        &segment_id,
+                        key.as_ref(),
+                        offset,
+                        ttl,
+                        next_offset,
+                        &segment_id,
+                        key.as_ref(),
+                    ),
+                );
+                self.cache
+                    .write(key, next, write)
                     .await
                     .map_err(CassandraStoreError::from)?;
-
-                self.cache.insert(key, Some((next_offset, 0)));
                 Ok(MessageRetryCompletionResult::MoreMessages)
             } else {
                 self.delete_key(key).await?;
@@ -313,22 +321,22 @@ impl MessageDeferStore for CassandraMessageDeferStore {
             }
         } else {
             // Non-FIFO path: offset is not the minimum; leave next_offset alone
-            self.session()
-                .execute_unpaged(
-                    &self.queries.batch_complete_retry_no_advance,
-                    (
-                        &segment_id,
-                        key.as_ref(),
-                        offset,
-                        ttl,
-                        &segment_id,
-                        key.as_ref(),
-                    ),
-                )
+            let next = cached.then(Some((cur_next, 0)), ttl.into());
+            let write = self.session().execute_unpaged(
+                &self.queries.batch_complete_retry_no_advance,
+                (
+                    &segment_id,
+                    key.as_ref(),
+                    offset,
+                    ttl,
+                    &segment_id,
+                    key.as_ref(),
+                ),
+            );
+            self.cache
+                .write(key, next, write)
                 .await
                 .map_err(CassandraStoreError::from)?;
-
-            self.cache.insert(key, Some((cur_next, 0)));
             Ok(MessageRetryCompletionResult::MoreMessages)
         }
     }
@@ -338,36 +346,35 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
 
-        // cached: Option<(Offset, u32)>
-        match cached {
+        match cached.value {
             None => {
                 // Empty partition: precondition violation (caller should have
                 // used defer_first_message). Recover via the shared
                 // first-deferral INSERT, which writes retry_count = 0 and so
                 // wipes any orphan static left by a prior set_retry_count.
-                self.defer_first_message_resolved(&segment_id, key, offset, None)
+                self.defer_first_message_resolved(&segment_id, key, offset, &cached)
                     .await?;
             }
             Some((cur_next, cur_rc)) if offset < cur_next => {
                 // Out-of-order: lower next_offset in the same BATCH as the INSERT
-                self.session()
-                    .execute_unpaged(
-                        &self.queries.batch_append_with_next,
-                        (
-                            &segment_id,
-                            key.as_ref(),
-                            offset,
-                            ttl,
-                            ttl,
-                            offset,
-                            &segment_id,
-                            key.as_ref(),
-                        ),
-                    )
+                let next = cached.then(Some((offset, cur_rc)), ttl.into());
+                let write = self.session().execute_unpaged(
+                    &self.queries.batch_append_with_next,
+                    (
+                        &segment_id,
+                        key.as_ref(),
+                        offset,
+                        ttl,
+                        ttl,
+                        offset,
+                        &segment_id,
+                        key.as_ref(),
+                    ),
+                );
+                self.cache
+                    .write(key, next, write)
                     .await
                     .map_err(CassandraStoreError::from)?;
-
-                self.cache.insert(key, Some((offset, cur_rc)));
             }
             Some(_) => {
                 // Monotonic append: cur_next remains the minimum, just INSERT
@@ -389,31 +396,30 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
 
-        // cached: Option<(Offset, u32)>
-        let cur_next = cached.map(|(o, _)| o);
+        let cur_next = cached.value.map(|(o, _)| o);
 
         if cur_next == Some(offset) {
             let found_next = self.probe_next(&segment_id, key, offset).await?;
             match found_next {
                 Some(next_offset) => {
-                    self.session()
-                        .execute_unpaged(
-                            &self.queries.batch_remove_and_repair_next,
-                            (
-                                &segment_id,
-                                key.as_ref(),
-                                offset,
-                                ttl,
-                                next_offset,
-                                &segment_id,
-                                key.as_ref(),
-                            ),
-                        )
+                    let cur_rc = cached.value.map_or(0, |(_, rc)| rc);
+                    let next = cached.then(Some((next_offset, cur_rc)), ttl.into());
+                    let write = self.session().execute_unpaged(
+                        &self.queries.batch_remove_and_repair_next,
+                        (
+                            &segment_id,
+                            key.as_ref(),
+                            offset,
+                            ttl,
+                            next_offset,
+                            &segment_id,
+                            key.as_ref(),
+                        ),
+                    );
+                    self.cache
+                        .write(key, next, write)
                         .await
                         .map_err(CassandraStoreError::from)?;
-
-                    let cur_rc = cached.map_or(0, |(_, rc)| rc);
-                    self.cache.insert(key, Some((next_offset, cur_rc)));
                 }
                 None => {
                     self.delete_key(key).await?;
@@ -440,7 +446,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         // legacy repair, so a partition with clustering rows but a NULL
         // next_offset still resolves as Some(_) here.
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let Some((cur_next, _)) = cached else {
+        let Some((cur_next, _)) = cached.value else {
             debug!(key = %key, "The key has no deferred messages, so Prosody does not change the retry count");
             return Ok(());
         };
@@ -448,15 +454,15 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         let ttl = self.store.base_ttl();
         let retry_count_i32: i32 = retry_count.try_into().unwrap_or(i32::MAX);
 
-        self.session()
-            .execute_unpaged(
-                &self.queries.update_retry_count,
-                (ttl, retry_count_i32, &segment_id, key.as_ref()),
-            )
+        let next = cached.then(Some((cur_next, retry_count)), ttl.into());
+        let write = self.session().execute_unpaged(
+            &self.queries.update_retry_count,
+            (ttl, retry_count_i32, &segment_id, key.as_ref()),
+        );
+        self.cache
+            .write(key, next, write)
             .await
             .map_err(CassandraStoreError::from)?;
-
-        self.cache.insert(key, Some((cur_next, retry_count)));
 
         Ok(())
     }
@@ -465,12 +471,13 @@ impl MessageDeferStore for CassandraMessageDeferStore {
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
         let segment_id = self.segment_id().await?;
 
-        self.session()
-            .execute_unpaged(&self.queries.delete_key, (&segment_id, key.as_ref()))
+        let write = self
+            .session()
+            .execute_unpaged(&self.queries.delete_key, (&segment_id, key.as_ref()));
+        self.cache
+            .write(key, Cached::lasting(None), write)
             .await
             .map_err(CassandraStoreError::from)?;
-
-        self.cache.insert(key, None);
 
         Ok(())
     }
@@ -491,10 +498,8 @@ impl CassandraMessageDeferStore {
             .session()
             .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
             .await?;
-        let row = result
-            .into_rows_result()?
-            .maybe_first_row::<(Option<Offset>, Option<i32>)>()?;
-        Ok(row.and_then(|(off_opt, _)| off_opt))
+        let row = result.into_rows_result()?.maybe_first_row::<StaticRow>()?;
+        Ok(row.and_then(|(off_opt, ..)| off_opt))
     }
 
     /// Reads the raw partition state for the no-orphan invariant: any
@@ -515,10 +520,10 @@ impl CassandraMessageDeferStore {
             .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
             .await?
             .into_rows_result()?
-            .maybe_first_row::<(Option<Offset>, Option<i32>)>()?;
+            .maybe_first_row::<StaticRow>()?;
         let (next_set, rc_set) = match static_row {
             None => (false, false),
-            Some((off_opt, rc_opt)) => (off_opt.is_some(), rc_opt.is_some()),
+            Some((off_opt, rc_opt, ..)) => (off_opt.is_some(), rc_opt.is_some()),
         };
 
         let probe = self

@@ -193,7 +193,7 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     assert!(first.is_some());
 
     // Cache populated; second call served from cache, no re-probe.
-    let cached = store.cache.get(&k);
+    let cached = store.cache.get(&k).map(|cached| cached.value);
     assert!(matches!(cached, Some(Some(entry)) if entry.time == t && entry.retry_count == 5));
 
     let second = store.get_next_deferred_timer(&k).await?;
@@ -294,7 +294,7 @@ async fn test_legacy_none_none_returns_none_without_repair() -> color_eyre::Resu
     // No repair UPDATE was issued; next_timer stays NULL. Cache is
     // populated with Some(None) so subsequent reads stay on the fast path.
     assert_next_timer(&store, &k, None).await?;
-    let cached = store.cache.get(&k);
+    let cached = store.cache.get(&k).map(|cached| cached.value);
     assert!(matches!(cached, Some(None)));
     Ok(())
 }

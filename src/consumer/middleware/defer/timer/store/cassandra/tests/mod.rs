@@ -29,10 +29,8 @@ impl CassandraTimerDeferStore {
             .session()
             .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
             .await?;
-        let row = result
-            .into_rows_result()?
-            .maybe_first_row::<(Option<DeferredNextTimer>, Option<i32>)>()?;
-        Ok(row.and_then(|(udt_opt, _)| udt_opt.map(|udt| (udt.time, udt.span))))
+        let row = result.into_rows_result()?.maybe_first_row::<StaticRow>()?;
+        Ok(row.and_then(|(udt_opt, ..)| udt_opt.map(|udt| (udt.time, udt.span))))
     }
 
     /// Reads the raw partition state for the no-orphan invariant: any
@@ -53,10 +51,10 @@ impl CassandraTimerDeferStore {
             .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
             .await?
             .into_rows_result()?
-            .maybe_first_row::<(Option<DeferredNextTimer>, Option<i32>)>()?;
+            .maybe_first_row::<StaticRow>()?;
         let (next_set, rc_set) = match static_row {
             None => (false, false),
-            Some((udt_opt, rc_opt)) => (udt_opt.is_some(), rc_opt.is_some()),
+            Some((udt_opt, rc_opt, ..)) => (udt_opt.is_some(), rc_opt.is_some()),
         };
 
         let probe = self
