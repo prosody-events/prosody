@@ -37,11 +37,11 @@ fn consumer() -> ConsumerConfigurationBuilder {
 }
 
 /// Each duration setting with a lower bound accepts exactly the values in
-/// its range. A zero duration fails before startup, and so does a retry
-/// delay limit below the retry base.
+/// its range. A zero duration fails before startup, and so do a slab size
+/// below one second and a retry delay limit below the retry base.
 ///
-/// Falsify: drop the `validate_non_zero` rule of any field in the rows, or
-/// the retry `validate_max_delay` rule.
+/// Falsify: drop the `validate_non_zero` rule of any field in the rows, the
+/// `validate_slab_size` rule, or the retry `validate_max_delay` rule.
 #[quickcheck]
 fn prop_durations_accept_only_their_range(
     anchor: u8,
@@ -52,7 +52,7 @@ fn prop_durations_accept_only_their_range(
     let hour = Duration::from_hours(1);
     let value = near_bound(Duration::from_millis(1), hour, anchor, below, exponent);
     let other = near_bound(Duration::from_millis(1), hour, other.0, other.1, other.2);
-    let rows: [(Check, Rule); 8] = [
+    let rows: [(Check, Rule); 9] = [
         (
             |value, _| Ok(consumer().poll_interval(value).build()?.validate().is_ok()),
             non_zero,
@@ -66,6 +66,10 @@ fn prop_durations_accept_only_their_range(
                     .is_ok())
             },
             non_zero,
+        ),
+        (
+            |value, _| Ok(consumer().slab_size(value).build()?.validate().is_ok()),
+            |value, _| value.as_secs() >= 1,
         ),
         (
             |value, _| {

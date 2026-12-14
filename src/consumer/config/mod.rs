@@ -392,7 +392,12 @@ pub struct ConsumerConfiguration {
     /// # Default
     ///
     /// Defaults to 1 hour if not specified or if parsing from environment
-    /// fails.
+    /// fails. The value must be at least 1 second, because a slab counts
+    /// whole seconds.
+    #[validate(custom(
+        function = "validate_slab_size",
+        message = "set PROSODY_SLAB_SIZE to 1s or more"
+    ))]
     pub slab_size: Duration,
 
     /// Span relation for message execution spans.
@@ -472,6 +477,15 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// requests without a pause.
 fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
+}
+
+/// Rejects a slab size below one second. A slab counts whole seconds, so a
+/// shorter size puts every timer in one slab.
+fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
+    if size.as_secs() == 0 {
+        return Err(ValidationError::new("below_a_second"));
+    }
+    Ok(())
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.
