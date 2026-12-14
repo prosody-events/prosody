@@ -49,7 +49,7 @@ humantime = "2.4"
 internment = "0.8"
 intervallum = "1.4"
 itoa = "1"
-netdev = { version = "0.47", default-features = false, features = ["gateway"] }
+netdev = { version = "0.48", default-features = false, features = ["gateway"] }
 nohash-hasher = "0.2"
 opentelemetry = { version = "0.33", features = ["metrics"] }
 opentelemetry-otlp = { version = "0.33", features = [
@@ -64,20 +64,20 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 parking_lot = "0.13"
 parse-size = "1.1"
 paste = "1.0"
-pin-project = "1.1"
+pin-project = "1.2"
 portable-atomic = { version = "1.15", features = ["float"] }
 prosody-macros = { version = "0.9.0", path = "crates/prosody-macros" }
-prost = "0.14.4"
+prost = "0.14.6"
 quanta = "0.13"
-quick_cache = "0.7"
+quick_cache = "0.8"
 rand = "0.10"
 # SAFETY-AUDIT: src/consumer/decode.rs uses `unsafe { payload_mut() }` whose
-# soundness argument is pinned to rdkafka 0.39.x. Re-audit on any bump.
-rdkafka = { version = "0.39", features = ["tracing"] }
+# soundness argument is pinned to rdkafka 0.40.x. Re-audit on any bump.
+rdkafka = { version = "0.40", features = ["tracing"] }
 rmp-serde = "1"
-rust-embed = { version = "8.13", features = ["include-exclude"] }
-scc = "3.8"
-scylla = { version = "1.9", features = ["chrono-04"] }
+rust-embed = { version = "8.14", features = ["include-exclude"] }
+scc = "3.9"
+scylla = { version = "1.10", features = ["chrono-04"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
@@ -87,9 +87,9 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["macros", "parking_lot", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["time"] }
-tonic = "0.14.9"
-tonic-health = "0.14.9"
-tonic-reflection = "0.14.9"
+tonic = "0.14.10"
+tonic-health = "0.14.10"
+tonic-reflection = "0.14.10"
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = [
@@ -103,7 +103,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = { version = "0.14", features = ["experimental"] }
 
 [build-dependencies]
-tonic-prost-build = "0.14.9"
+tonic-prost-build = "0.14.10"
 
 [features]
 default = ["cmake-build"]
@@ -140,9 +140,9 @@ simd-json = { version = "0.19", features = ["serde_impl"] }
 [dev-dependencies]
 color-eyre = "0.6"
 derive-quickcheck-arbitrary = "0.1"
-itertools = "0.15"
+itertools = "0.16"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
-prost-types = "0.14.4"
+prost-types = "0.14.6"
 quickcheck = "1.1"
 quickcheck_macros = "1.2"
 reqwest = "0.13"
