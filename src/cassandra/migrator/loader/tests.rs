@@ -68,16 +68,8 @@ fn checksums_match_baseline() -> Result<()> {
             "469594a50db1bb8126c6de0c4f1ca16afcb725259b677ac03214e26072c6058f",
         ),
         (
-            "20261205_add_keyed_state_run_dedup.cql",
-            "96d647af631c74c1fcefa23a1611d204d0ce8cd458380da109dcd6db9b105374",
-        ),
-        (
-            "20261212_add_message_cache_record_id.cql",
-            "10ac3bdb3705fa305d0d86afcb5c5d6b6ccf559802f2bcc78c0d332221900e41",
-        ),
-        (
-            "20261213_add_deferred_timer_tag.cql",
-            "f2f68801f3b8181c5709c9a2bfa8ff71a477ac6b5f185281d8c940641ae76232",
+            "20261213_add_key_runs.cql",
+            "7dd68270cbd3609aa9b80c781cdb16c3af1112c4f95d59a58ed78c17091bfc09",
         ),
     ]
     .into();
