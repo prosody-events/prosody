@@ -2,13 +2,14 @@
 //! handler to a consumer.
 //!
 //! A run of source messages sends records with event ids, records without
-//! one, and excises to a few output keys. A later call of the run can fail
-//! after its sends. The leaf discards it, and the run ends before it. A
-//! failure replays a suffix of the run, one message for each attempt. A replay
-//! can send other records than the first attempt: it can resume after a
-//! checkpoint, reorder its sends, or change its payloads. The broker confirms a
-//! prefix of the records of each failed attempt. A consumer then reads the
-//! topic and skips each record whose dedup id it already saw.
+//! one, and excises to a few output keys. One call can commit between its
+//! sends. A later call of the run can fail after its sends. The leaf discards
+//! it, and the run ends before it. A failure replays a suffix of the run, one
+//! message for each attempt. A replay can send other records than the first
+//! attempt: it can resume after a checkpoint, reorder its sends, or change
+//! its payloads. The broker confirms a prefix of the records of each failed
+//! attempt. A consumer then reads the topic and skips each record whose dedup
+//! id it already saw.
 
 mod broker;
 
@@ -82,9 +83,10 @@ struct Case {
     /// The sends of each message of the run, in offset order: the output key
     /// and the kind.
     messages: Vec<Vec<(u8, Kind)>>,
-    /// The call of the run that commits. The commit completes the messages
-    /// before it, so they do not replay.
-    commit: Option<usize>,
+    /// The call of the run that commits, and the count of its sends before
+    /// the commit. The commit completes the messages before it, so they do
+    /// not replay.
+    commit: Option<(usize, u8)>,
     /// The later call of the run that fails after its sends and its commit.
     /// When the leaf discards it, the end of the run completes the messages
     /// before it.
@@ -142,7 +144,8 @@ impl Arbitrary for Case {
         let retries = |g: &mut Gen| (0..usize::arbitrary(g) % 3).map(|_| retry(g)).collect();
         Self {
             messages: (0..messages).map(|_| sends(g)).collect(),
-            commit: bool::arbitrary(g).then(|| usize::arbitrary(g) % messages),
+            commit: bool::arbitrary(g)
+                .then(|| (usize::arbitrary(g) % messages, u8::arbitrary(g) % 5)),
             fails: (messages > 1 && bool::arbitrary(g))
                 .then(|| 1 + usize::arbitrary(g) % (messages - 1)),
             confirms: bool::arbitrary(g).then(|| budget(g)),
@@ -169,7 +172,7 @@ impl Arbitrary for Case {
                     calls > 0
                         && retries.len() == calls
                         && finals.len() == calls
-                        && commit.is_none_or(|at| at < calls)
+                        && commit.is_none_or(|(at, _)| at < calls)
                         && fails.is_none_or(|at| at < calls)
                 })
                 .map(move |(messages, confirms, retries, finals)| Self {
@@ -262,12 +265,17 @@ async fn run(
         if index > 0 {
             next_call(&context).await;
         }
-        let (commits, fails) = (case.commit == Some(index), case.fails == Some(index));
+        let commits = (case.commit)
+            .filter(|&(at, _)| at == index)
+            .map(|(_, before)| usize::from(before).min(sent.len()));
+        let fails = case.fails == Some(index);
         let called = run_call(&(), broker, context.clone(), |holding| async move {
-            send_all(&holding, sent)?;
-            if commits {
+            let (before, after) = sent.split_at(commits.unwrap_or(sent.len()));
+            send_all(&holding, before)?;
+            if commits.is_some() {
                 commit(&holding).await?;
             }
+            send_all(&holding, after)?;
             ensure!(!fails, "call {index} failed");
             Ok::<_, Report>(())
         })
@@ -289,7 +297,7 @@ async fn run(
             abort_run(&(), &context).await;
             return Ok(completed);
         }
-        if commits {
+        if commits.is_some() {
             completed = index;
         }
     }

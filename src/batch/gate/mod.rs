@@ -82,7 +82,7 @@ pub(super) struct OpenAttempt {
     pub(super) used: u8,
     /// The definitions that the running call used since the last serve
     /// retired their objects. A current object of such a definition can
-    /// hold work of the call.
+    /// hold work of the call. It clears when a call of a run returns `Ok`.
     pub(super) call_used: u8,
     /// The error of the first serve that failed. It never changes.
     failed: Option<FlushError>,
@@ -190,9 +190,6 @@ impl AttemptGate {
         }
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
-        if let AttemptStatus::Open(open) = &mut state.status {
-            open.call_used = 0;
-        }
         let source = state.run.as_ref().and_then(RunState::current);
         state.held.start_call(source.unwrap_or(event));
         if let Lifecycle::Idle = state.lifecycle {
@@ -204,10 +201,11 @@ impl AttemptGate {
         }
     }
 
-    /// Drops the held work of the call that returned last. The call ended,
-    /// so each handle of the call already fails. Returns `false`, and drops
-    /// nothing, when a current batch object can hold work of the call or a
-    /// serve of the attempt failed.
+    /// Drops the held work of the failed call: the work that it held since
+    /// it started or since the last flush. A call that failed before it
+    /// started holds none. The call ended, so each handle of the call already
+    /// fails. Returns `false`, and drops nothing, when a current batch object
+    /// can hold work of the call or a serve of the attempt failed.
     pub(in crate::batch) fn discard_call(&self) -> bool {
         let mut state = self.state.lock();
         let open = |open: &OpenAttempt| open.call_used == 0 && open.failed.is_none();

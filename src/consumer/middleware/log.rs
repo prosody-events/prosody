@@ -193,9 +193,10 @@ where
     }
 }
 
-/// A run passes through. A failed run splits, and each message then logs its
-/// own failure alone. The dispatch of the run logs a run that a terminal
-/// error abandons.
+/// A run passes through. A failed call ends the run by the failure rule of
+/// the dedup fold, and each message that runs alone then logs its own
+/// failure. The dispatch of the run logs a run that a terminal error
+/// abandons.
 impl<T> RunHandler for LogHandler<T>
 where
     T: RunHandler,

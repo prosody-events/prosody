@@ -36,8 +36,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 ///
 /// The work of the running handler call is a layer apart from the work of
 /// the earlier calls, so a discard can drop the work of one failed call
-/// whole. The layer closes into the attempt when the next call starts or a
-/// flush takes the work.
+/// whole. The layer closes into the attempt when a call of a run returns
+/// `Ok` or a flush takes the work. So a call that fails before it starts
+/// finds an empty layer.
 ///
 /// The attempt keeps all of its timer calls, because `scheduled()` reads
 /// through them. That read is exact while an [`Unflushed`] value flushes. A
@@ -92,10 +93,8 @@ pub(crate) struct Unflushed {
 }
 
 impl HeldWork {
-    /// Starts the call of the event `source`. The layer of the call before
-    /// closes into the attempt.
+    /// Starts the call of the event `source`.
     pub(crate) fn start_call(&mut self, source: Uuid) {
-        self.close_call();
         self.call = CallSends {
             source,
             counts: SmallVec::new(),
@@ -170,7 +169,7 @@ impl HeldWork {
     /// Closes the layer of the running call: its timer calls join the
     /// change of the attempt and the change of the next flush, and the next
     /// layer starts after its records and answers.
-    fn close_call(&mut self) {
+    pub(crate) fn close_call(&mut self) {
         if let Some(timers) = self.layer.timers.take() {
             self.attempt_timers.merge(&timers);
             (self.unflushed.timers.get_or_insert_default()).merge(&timers);

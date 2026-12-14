@@ -511,7 +511,7 @@ Every path takes locks in one order: the access lock of a batch object first, th
 
 **Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.
 A failed checkpoint still delivers the answers of `Ok` calls. A split run drops its held answers, counts each as `stopped`, and its replay answers again.
-A failed call holds no answer, so the discard of a failed call drops none.
+The discard of a failed call drops only the answers of that call. The answers of the earlier calls of the run stay.
 
 **Group flushes.** A definition whose batch implements `Merge` can have a `max_wait`. Its objects from different keys join one group, which a merger forms.
 The merger merges each object into one group object, and flushes the group once. A typed object merges at its join. A client object merges in the first step of the group.

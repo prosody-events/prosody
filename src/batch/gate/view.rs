@@ -33,9 +33,10 @@ impl<'a> AttemptView<'a> {
     }
 
     /// Reads one slot of the open attempt's row with `slot`, under the gate
-    /// mutex, and marks the definition `bit` used. Also returns the calls of
-    /// the run that have returned, or zero outside a run. The access then
-    /// locks the slot, and calls [`check`](Self::check) under that lock.
+    /// mutex, and marks the definition `bit` used by the attempt. Also
+    /// returns the calls of the run that have returned, or zero outside a
+    /// run. The access then locks the slot, and calls [`check`](Self::check)
+    /// under that lock.
     ///
     /// # Errors
     ///
@@ -66,24 +67,30 @@ impl<'a> AttemptView<'a> {
         }
         let slot = slot(row);
         open.used |= 1 << bit;
-        open.call_used |= 1 << bit;
         Ok((slot, calls))
     }
 
-    /// Checks again that the attempt of a [`claim`](Self::claim) is open. An
-    /// access calls it under the slot mutex, so the end of the attempt takes
-    /// each object that an access made.
+    /// Checks again that the attempt of a [`claim`](Self::claim) is open, and
+    /// marks the definition `bit` used by the running call. An access calls
+    /// it under the slot mutex, after the access lock, so the end of the
+    /// attempt takes each object that an access made. A serve takes the
+    /// objects under the same locks, so it never clears the mark of a later
+    /// use.
     ///
     /// # Errors
     ///
     /// `Terminated` for a use outside the open attempt.
-    pub(in crate::batch) fn check(&self) -> Result<(), BatchAccessError> {
-        let state = self.gate.state.lock();
-        let open = matches!(state.status, AttemptStatus::Open(_));
-        if open && state.writes_in_call(self.scope) {
-            Ok(())
-        } else {
-            Err(BatchAccessError::Terminated)
+    pub(in crate::batch) fn check(&self, bit: u8) -> Result<(), BatchAccessError> {
+        let mut state = self.gate.state.lock();
+        let live = state.writes_in_call(self.scope);
+        match &mut state.status {
+            AttemptStatus::Open(open) if live => {
+                open.call_used |= 1 << bit;
+                Ok(())
+            }
+            AttemptStatus::NotStarted | AttemptStatus::Open(_) | AttemptStatus::Phases { .. } => {
+                Err(BatchAccessError::Terminated)
+            }
         }
     }
 

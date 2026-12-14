@@ -67,9 +67,10 @@ fn rule(steps: &[Step], batch: bool) -> (usize, Vec<bool>) {
 }
 
 /// The dispatch of one run follows the failure rule. Its handler calls, its
-/// committed offset, and its dedup records equal the model of [`rule`]. A
-/// failure at call k of a run of N costs N + 1 calls with a discard. A
-/// terminal error abandons the whole run, also after a later call failed.
+/// committed offset, its dedup records, and its stored count equal the model
+/// of [`rule`]. Each call gets one apply hook. A failure at call k of a run
+/// of N costs N + 1 calls with a discard. A terminal error abandons the
+/// whole run, also after a later call failed.
 ///
 /// With `drain`, the partition drains at the first failed call. Then only a
 /// discard settles a prefix: a rerun, a split, and an abandon settle
@@ -113,20 +114,27 @@ fn prop_failed_calls_follow_the_rule() {
         let unsettled = settled.iter().position(|settled| !settled);
         let watermark = unsettled.unwrap_or(length).checked_sub(1);
         let watermark = watermark.map(i64::try_from).transpose()?;
-        let records = settled.iter().filter(|&&settled| settled).count();
+        let counted = (0..length).filter(|&index| settled[index] && steps[index] == Step::Count);
+        let count: Vec<usize> = counted.collect();
+        let case = format!("{steps:?}, batch {batch}, drain {drain}");
         ensure!(
-            ran.calls == calls,
-            "{steps:?}, batch {batch}, drain {drain}: {} calls, model {calls}",
-            ran.calls
+            (ran.calls, ran.hooks) == (calls, calls),
+            "{case}: {} calls and {} hooks, model {calls}",
+            ran.calls,
+            ran.hooks
         );
         ensure!(
-            (ran.watermark, ran.records) == (watermark, records),
-            "{steps:?}, batch {batch}, drain {drain}: offset {:?} and {} ids, model {watermark:?} \
-             and {records}",
+            (ran.watermark, &ran.recorded) == (watermark, &settled),
+            "{case}: offset {:?} and ids {:?}, model {watermark:?} and {settled:?}",
             ran.watermark,
-            ran.records
+            ran.recorded
         );
-        ensure!(!ran.residue, "{steps:?} left a staged row");
+        ensure!(
+            ran.count == count,
+            "{case}: count {:?}, model {count:?}",
+            ran.count
+        );
+        ensure!(!ran.residue, "{case} left a staged row");
         Ok(())
     }
     QuickCheck::new().quickcheck(property as fn(Vec<u8>, bool, bool) -> Result<()>);

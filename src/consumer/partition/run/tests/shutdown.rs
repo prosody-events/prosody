@@ -14,15 +14,18 @@ use std::time::Duration;
 use color_eyre::eyre::{Result, ensure};
 use futures::join;
 use quickcheck::QuickCheck;
-use serde_json::Value;
+use serde_json::{Value, from_value};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::Level;
 use uuid::Uuid;
 
+use super::leaf::Read;
 use super::{COUNT, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::middleware::tests::test_support::{FlakyMarkerDedup, paused};
+use crate::consumer::middleware::tests::test_support::{
+    FlakyMarkerDedup, committed_json_value, paused,
+};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
@@ -47,13 +50,23 @@ pub(super) struct Signal {
     pub(super) shutdown: Arc<watch::Sender<ShutdownPhase>>,
 }
 
-/// What a signaled run left: the leaf's calls, the committed offset, the
-/// recorded dedup ids, and whether a staged row remains.
+/// What a signaled run left: the leaf's calls and apply hooks, the
+/// committed offset, whether each message has a dedup record, the stored
+/// count of the key, and whether a staged row remains.
 pub(super) struct Signaled {
     pub(super) calls: usize,
+    pub(super) hooks: usize,
     pub(super) watermark: Option<i64>,
-    pub(super) records: usize,
+    pub(super) recorded: Vec<bool>,
+    pub(super) count: Read,
     pub(super) residue: bool,
+}
+
+impl Signaled {
+    /// The count of messages with a dedup record.
+    pub(super) fn records(&self) -> usize {
+        self.recorded.iter().filter(|&&recorded| recorded).count()
+    }
 }
 
 /// A drain at call `k` of a run stops the run after call `k`. The calls that
@@ -92,11 +105,11 @@ fn prop_drain_stops_a_run() {
             ran.calls
         );
         ensure!(
-            (ran.watermark, ran.records) == (watermark, records),
+            (ran.watermark, ran.records()) == (watermark, records),
             "{steps:?} drained at call {at}: offset {:?} and {} ids, expected {watermark:?} and \
              {records}",
             ran.watermark,
-            ran.records
+            ran.records()
         );
         ensure!(
             !ran.residue,
@@ -111,10 +124,15 @@ fn prop_drain_stops_a_run() {
 /// records no id. The store fails the step with a transient error or a
 /// rejection, and both repeat until shutdown. The record comes after a
 /// promote that succeeded, and only the record lets the sources commit.
+///
+/// With `failed`, a later call fails `Permanent`, and the leaf discards it.
+/// The calls before it then settle, and shutdown stops that settle. Each
+/// call still gets one apply hook, the discarded call too.
 #[test]
 fn prop_shutdown_in_settle_commits_nothing() {
-    fn property(length: u8, permanent: bool, record: bool) -> Result<()> {
+    fn property(length: u8, permanent: bool, record: bool, failed: Option<u8>) -> Result<()> {
         let length = usize::from(length % 7 + 2);
+        let failed = failed.map(|at| 1 + usize::from(at) % (length - 1));
         let category = if permanent {
             ErrorCategory::Permanent
         } else {
@@ -126,19 +144,30 @@ fn prop_shutdown_in_settle_commits_nothing() {
             let count = StateName::try_new(COUNT)?;
             (Some(Poison::Collection(count, category)), None)
         };
-        let script = Script::one_key(&vec![Step::Count; length], length);
+        let mut steps = vec![Step::Count; length];
+        if let Some(at) = failed {
+            steps[at] = Step::Permanent;
+        }
+        let script = Script::one_key(&steps, length);
         let run = signaled_run(&script, None, poison, refusal, Some(OUTAGE));
         let ran = paused(run)?;
-        ensure!(ran.calls == length, "{} calls ran", ran.calls);
+        let calls = failed.map_or(length, |at| at + 1);
+        ensure!(ran.calls == calls, "{steps:?}: {} calls ran", ran.calls);
+        ensure!(
+            ran.hooks == ran.calls,
+            "{steps:?}: {} calls got {} apply hooks",
+            ran.calls,
+            ran.hooks
+        );
         ensure!(
             ran.watermark.is_none(),
             "offset {:?} committed",
             ran.watermark
         );
-        ensure!(ran.records == 0, "{} ids recorded", ran.records);
+        ensure!(ran.records() == 0, "{} ids recorded", ran.records());
         Ok(())
     }
-    QuickCheck::new().quickcheck(property as fn(u8, bool, bool) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, bool, bool, Option<u8>) -> Result<()>);
 }
 
 /// A run that a terminal error abandons shares the partition's message abort
@@ -232,11 +261,13 @@ pub(super) async fn signaled_run(
     };
     timeout(Duration::from_secs(600), async { join!(process, cancel) }).await?;
 
-    let mut records = 0;
+    let mut recorded = Vec::with_capacity(ids.len());
     for id in ids {
-        records += usize::from(dedup.exists(id).await?);
+        recorded.push(dedup.exists(id).await?);
     }
     let key = StateKey::new(segment, Arc::from("k0"));
+    let count = committed_json_value(&raw, key.clone(), COUNT).await?;
+    let count = count.map(from_value).transpose()?.unwrap_or_default();
     let mut residue = false;
     for name in [COUNT, POISON] {
         let name = StateName::try_new(name)?;
@@ -246,8 +277,10 @@ pub(super) async fn signaled_run(
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(Signaled {
         calls: leaf.calls.load(Ordering::SeqCst),
+        hooks: leaf.hooks.load(Ordering::SeqCst),
         watermark: tracker.shutdown().await,
-        records,
+        recorded,
+        count,
         residue,
     })
 }

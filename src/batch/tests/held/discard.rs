@@ -1,9 +1,11 @@
 //! The discard of a failed call of a run.
 //!
 //! The calls of a run send records, hold answers, make application timer
-//! calls, use probe objects, and commit. The last call fails, and the leaf
-//! discards it. The run then ends, and it must flush the same work as a twin
-//! run. In the twin, the last call stops after its last commit and succeeds.
+//! calls, use probe objects, and commit. A use can start while a commit of
+//! its call waits for its serve. The last call fails, also before the leaf
+//! starts it, and the leaf discards it. The run then ends, and it must flush
+//! the same work as a twin run. In the twin, the last call stops after its
+//! last commit and succeeds.
 
 use super::super::probe::Fault;
 use super::super::{
@@ -25,8 +27,12 @@ use crate::state::tests::support::UnavailableState;
 use crate::timers::change::tests::{Call, TIMES, instants, issue};
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use futures::future::join;
+use futures::poll;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::cell::Cell;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 /// The error of the scripted failure of the last call.
@@ -41,13 +47,20 @@ enum Op {
     /// A use of the probe object of definition 0 or 1.
     Use(bool),
     Commit,
+    /// A commit, and a use of the async probe object that starts while the
+    /// commit waits for its serve. The use then waits for the access lock,
+    /// and adds its work to an object after the serve took the objects.
+    Race,
 }
 
 /// The calls of one run, two or more, and the replies of the producer.
+/// With `early`, the last call fails in a layer above the leaf, before the
+/// leaf starts it.
 #[derive(Clone, Debug)]
 struct Script {
     calls: Vec<Vec<Op>>,
     replies: Vec<Reply>,
+    early: bool,
 }
 
 /// What a run flushed: whether its end succeeded, the confirmed records, the
@@ -57,18 +70,35 @@ type Flushed = (
     Vec<u8>,
     Vec<u8>,
     Vec<CompactDateTime>,
-    [Vec<Vec<Logged>>; 2],
+    [Vec<Vec<Logged>>; 3],
 );
+
+impl Op {
+    /// Whether the op commits.
+    fn commits(self) -> bool {
+        matches!(self, Self::Commit | Self::Race)
+    }
+}
 
 impl Arbitrary for Op {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 6 {
+        match u8::arbitrary(g) % 7 {
             0 => Self::Answer,
             1 => Self::Timer(Call::arbitrary(g)),
             2 => Self::Use(bool::arbitrary(g)),
             3 => Self::Commit,
+            4 => Self::Race,
             _ => Self::Send,
         }
+    }
+}
+
+impl Script {
+    /// The ops that call `index` runs. The last call of an `early` script
+    /// runs none.
+    fn ops(&self, index: usize) -> &[Op] {
+        let early = self.early && index == self.calls.len() - 1;
+        if early { &[] } else { &self.calls[index] }
     }
 }
 
@@ -85,20 +115,23 @@ impl Arbitrary for Script {
             replies: (0..usize::arbitrary(g) % 4)
                 .map(|_| Reply::arbitrary(g))
                 .collect(),
+            early: u8::arbitrary(g) % 4 == 0,
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let replies = self.replies.clone();
+        let (replies, early) = (self.replies.clone(), self.early);
         let calls = self.calls.shrink().filter(|calls| calls.len() >= 2);
         let fewer = calls.map(move |calls| Self {
             calls,
             replies: replies.clone(),
+            early,
         });
         let calls = self.calls.clone();
         let replies = self.replies.shrink().map(move |replies| Self {
             calls: calls.clone(),
             replies,
+            early,
         });
         Box::new(fewer.chain(replies))
     }
@@ -106,12 +139,13 @@ impl Arbitrary for Script {
 
 /// The leaf discards a failed call of a run exactly when no probe object
 /// can hold work of the call and no commit of the run failed. A call that
-/// used an object after its last commit holds work in that object.
+/// used an object after its last commit holds work in that object. A use
+/// that waits for the access lock of a commit counts as after the commit.
 ///
 /// After a discard, the end of the run flushes the same work as the twin
 /// run: the same records, answers, timers, and object calls. So a discard
 /// drops each held send, answer, and timer call of the failed call since its
-/// last commit, and nothing else.
+/// last commit, and nothing else. A call that never started drops nothing.
 #[test]
 fn prop_discard_drops_the_failed_call() {
     QuickCheck::new().quickcheck((|script| paused(check(script))) as fn(Script) -> TestResult);
@@ -131,11 +165,11 @@ async fn check(script: Script) -> Result<()> {
         abort_run(&run.tables, &run.context).await;
         return Ok(());
     }
-    let ops = &script.calls[called];
-    let after = ops.iter().rposition(|op| matches!(op, Op::Commit));
-    let used = ops[after.map_or(0, |at| at + 1)..]
-        .iter()
-        .any(|op| matches!(op, Op::Use(_)));
+    let ops = script.ops(called);
+    let after = ops.iter().rposition(|op| op.commits());
+    let raced = after.is_some_and(|at| matches!(ops[at], Op::Race));
+    let used =
+        raced || (ops[after.map_or(0, |at| at + 1)..].iter()).any(|op| matches!(op, Op::Use(_)));
     let failed = run.failed.get();
 
     let discarded = discard_call(&run.context).await.is_some();
@@ -196,20 +230,25 @@ impl Run {
     }
 
     /// Runs the calls of `script` until one fails. The last call fails at
-    /// its end. In the `twin`, it stops after its last commit and succeeds.
-    /// Returns the index of the failed call.
+    /// its end, or before the leaf starts it when `early`. In the `twin`, it
+    /// stops after its last commit and succeeds. Returns the index of the
+    /// failed call.
     async fn calls(&self, script: &Script, twin: bool) -> Result<Option<usize>> {
         let last = script.calls.len() - 1;
-        for (index, ops) in script.calls.iter().enumerate() {
+        for index in 0..script.calls.len() {
             if index > 0 {
                 next_call(&self.context).await;
             }
-            let ops = match ops.iter().rposition(|op| matches!(op, Op::Commit)) {
-                _ if !twin || index < last => &ops[..],
+            let fails = !twin && index == last;
+            if fails && script.early {
+                return Ok(Some(index));
+            }
+            let ops = script.ops(index);
+            let ops = match ops.iter().rposition(|op| op.commits()) {
+                _ if !twin || index < last => ops,
                 Some(at) => &ops[..=at],
                 None => &[],
             };
-            let fails = !twin && index == last;
             let call = |holding| self.call(holding, index, ops, fails);
             let called = run_call(&self.tables, &self.model, self.context.clone(), call).await;
             if called.is_err() {
@@ -222,7 +261,7 @@ impl Run {
     /// Runs `ops` as call `index` through `holding`, and fails at the end
     /// when the call `fails`.
     async fn call(&self, holding: Held, index: usize, ops: &[Op], fails: bool) -> Result<()> {
-        let (a, b, _) = &self.handles;
+        let (a, b, c) = &self.handles;
         let hold = |probe: &mut Probe| probe.hold(0, Fault::default());
         for (at, op) in ops.iter().enumerate() {
             let tag = u8::try_from(index * 8 + at)?;
@@ -238,6 +277,22 @@ impl Run {
                         self.failed.set(true);
                         bail!("a commit failed");
                     }
+                }
+                Op::Race => {
+                    // The first poll takes the access locks and asks for a
+                    // serve. The use then claims its object while the
+                    // commit waits.
+                    let mut committed = pin!(commit(&holding));
+                    let used = || holding.batch_async(c, async |probe| hold(probe));
+                    let (committed, used) = match poll!(committed.as_mut()) {
+                        Poll::Ready(committed) => (committed, used().await),
+                        Poll::Pending => join(committed, used()).await,
+                    };
+                    if committed.is_err() {
+                        self.failed.set(true);
+                        bail!("a commit failed");
+                    }
+                    used.map_err(|error| eyre!("{error:?}"))?;
                 }
             }
         }
@@ -265,7 +320,7 @@ impl Run {
             Err(_) => false,
         };
         drain(&self.log).await;
-        let objects = [self.log.objects(0), self.log.objects(1)];
+        let objects = [0, 1, 2].map(|def| self.log.objects(def));
         let (confirmed, answered) = (self.model.confirmed(), self.model.answered());
         Ok((ended, confirmed, answered, stored(&self.context), objects))
     }

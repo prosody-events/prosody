@@ -24,8 +24,8 @@ use tokio::task::coop::cooperative;
 /// `Ok`, and holds it. It sends the answer of a final failure at once.
 ///
 /// An answer that drops before its delivery starts counts as
-/// [`DropReason::Stopped`]. A split run, a failed call after it in the run,
-/// and a dropped attempt drop held answers in this way.
+/// [`DropReason::Stopped`]. A split run, a run that runs again, a dropped
+/// attempt, and the discard of its own call drop held answers in this way.
 pub struct Answer {
     pub(crate) response: PreparedResponse,
     pub(crate) trace: Context,
