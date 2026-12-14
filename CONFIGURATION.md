@@ -42,7 +42,7 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 |----------------------------------|------------------------------------------------------|------------------------|
 | `PROSODY_MAX_CONCURRENCY`        | Max messages being processed simultaneously          | 32                     |
 | `PROSODY_MAX_UNCOMMITTED`        | Max decoded messages in flight across all partitions (1 to 1,024) | derived (see below) |
-| `PROSODY_PARTITION_PREFETCH`     | Bytes each partition fetches ahead of its handlers; also the fetch size of one partition (1 KiB to 1 GB, and at most `PROSODY_FETCH_MAX_BYTES`) | 128 KiB |
+| `PROSODY_PARTITION_PREFETCH`     | Bytes each partition fetches ahead of its handlers; also the fetch size of one partition (1 KiB to 1 GB) | 128 KiB |
 | `PROSODY_FETCH_MAX_BYTES`        | Size limit of one fetch response from one broker (1 MB to 2 GiB less 512 bytes) | 50 MiB |
 | `PROSODY_FETCH_WAIT`             | Longest time a broker holds a fetch request that finds no new records (1ms to 59s) | 500ms |
 | `PROSODY_TIMEOUT`                | Cancel handler if it runs longer than this; must be above zero and below `PROSODY_STALL_THRESHOLD` | 80% of stall threshold |

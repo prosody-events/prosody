@@ -70,7 +70,6 @@ const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
 /// Kafka consumer. It uses the Builder pattern for flexible initialization and
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
-#[validate(schema(function = "validate_prefetch"))]
 pub struct ConsumerConfiguration {
     /// List of Kafka bootstrap servers.
     ///
@@ -199,8 +198,7 @@ pub struct ConsumerConfiguration {
     /// again.
     ///
     /// Accepts a human-readable byte size such as `1 MiB`. A bare number is
-    /// interpreted as bytes. The accepted range is 1 KiB to 1 GB. The value
-    /// must not be above [`fetch_max_bytes`](Self::fetch_max_bytes).
+    /// interpreted as bytes. The accepted range is 1 KiB to 1 GB.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_PARTITION_PREFETCH\", \
                    DEFAULT_PARTITION_PREFETCH)?",
@@ -219,8 +217,7 @@ pub struct ConsumerConfiguration {
     /// partitions read them, so this limit also bounds the memory of each
     /// response. A response still returns one record batch that is larger.
     /// Each partition gets at most
-    /// [`partition_prefetch`](Self::partition_prefetch) of a response. So
-    /// the prefetch must not be above this limit.
+    /// [`partition_prefetch`](Self::partition_prefetch) of a response.
     ///
     /// Accepts a human-readable byte size such as `16 MiB`. A bare number is
     /// interpreted as bytes. The accepted range is 1 MB to 2 GiB less 512
@@ -475,19 +472,6 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// requests without a pause.
 fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
-}
-
-/// Rejects a partition prefetch above the fetch response limit. A response
-/// holds at most `fetch_max_bytes`, so a larger prefetch can never fill.
-fn validate_prefetch(config: &ConsumerConfiguration) -> Result<(), ValidationError> {
-    if config.partition_prefetch.get() > config.fetch_max_bytes.get() {
-        return Err(
-            ValidationError::new("prefetch_above_fetch_max_bytes").with_message(
-                "set PROSODY_PARTITION_PREFETCH at or below PROSODY_FETCH_MAX_BYTES".into(),
-            ),
-        );
-    }
-    Ok(())
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.
