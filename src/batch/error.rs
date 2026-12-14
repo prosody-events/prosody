@@ -188,10 +188,10 @@ pub enum PhaseFailure<F> {
     #[error(transparent)]
     Batch(BatchFailure<F>),
 
-    /// The store rejected the stage of keyed state, and an object of the
-    /// attempt has a pre-flush. Keyed state cannot commit, so no object with
-    /// a pre-flush flushes.
-    #[error("the store rejected the keyed-state changes, so no batch flushed after its pre-flush")]
+    /// The store rejected the stage of keyed state, and the attempt has an
+    /// object with a pre-flush or is a run of two or more calls. Keyed state
+    /// cannot commit, so no object with a pre-flush flushes, and a run splits.
+    #[error("the store rejected the keyed-state changes of the attempt")]
     StageRejected,
 
     /// Shutdown stopped the stage of keyed state.

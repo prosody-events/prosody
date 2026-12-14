@@ -209,6 +209,23 @@ fn prop_erased_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Attempt) -> TestResult);
 }
 
+/// [`prop_batch_attempt_equivalence`] for a run of two calls that succeed and
+/// whose stage the store rejects. The end fails with or without a pre-flush.
+/// A random attempt reaches this case too seldom to catch a change of the
+/// rule.
+#[test]
+fn prop_rejected_stage_fails_a_run() {
+    let rejected = |script: Attempt| {
+        equivalence::<Typed>(Attempt {
+            handler: None,
+            status: StageStatus::Rejected,
+            run: true,
+            ..script
+        })
+    };
+    QuickCheck::new().quickcheck(rejected as fn(Attempt) -> TestResult);
+}
+
 /// In every attempt, including one whose future drops, Prosody makes each
 /// object once and drops it once. The first step of an object is its pre-flush
 /// exactly when its definition has a pre-flush. No object both aborts and

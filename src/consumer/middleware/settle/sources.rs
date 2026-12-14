@@ -33,8 +33,7 @@ pub(crate) struct Recorded(());
 /// call, in offset order.
 ///
 /// [`One`] contains a single event, and [`Many`] contains a run that ended.
-/// Each dispatch strategy builds only the shapes that it dispatches, so the
-/// single-event strategy compiles no run code.
+/// Each dispatch strategy builds only the shapes that it dispatches.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result of each call, in offset order.
     type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
@@ -158,11 +157,14 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
 }
 
 /// Records the dedup ids `markers`, each until it succeeds. After a promote,
-/// the records run at once, at most `count` together, and admission
+/// two or more records run at once, at most `count` together, and admission
 /// completes an interrupted record from the Committed row. After a clean
 /// stage, they run in offset order. An interrupted record then leaves a
 /// prefix, so an older message never runs again after a newer one was
 /// filtered. Returns `None` when shutdown stops a record.
+///
+/// One record runs directly, with no allocation, because it is the record of
+/// each single event.
 pub(super) async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
@@ -174,11 +176,11 @@ pub(super) async fn record_all<L: StateLifecycle>(
     let markers = stream::iter(markers);
     let write = move |marker| cooperative(record_required(lifecycle, marker, alert, shutdown));
     let recorded_all = match persisted {
-        Persisted::Promoted(_) => {
+        Persisted::Promoted(_) if count.get() > 1 => {
             let concurrent = markers.map(write).buffer_unordered(count.get());
             concurrent.all(ready).await
         }
-        Persisted::Clean(_) => markers.then(write).all(ready).await,
+        Persisted::Promoted(_) | Persisted::Clean(_) => markers.then(write).all(ready).await,
     };
     recorded_all.then_some(RecordedAll(()))
 }
