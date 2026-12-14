@@ -119,18 +119,28 @@ impl Arbitrary for Change {
 
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
+        // In half of the cases every replay makes the same sends, so the
+        // checks of each applied record run.
+        let same = bool::arbitrary(g);
+        let change = |g: &mut Gen| {
+            if same {
+                Change::Same
+            } else {
+                Change::arbitrary(g)
+            }
+        };
         let messages = 1 + usize::arbitrary(g) % 4;
         let send = |g: &mut Gen| (u8::arbitrary(g) % KEYS, Kind::arbitrary(g));
         let sends = |g: &mut Gen| (0..usize::arbitrary(g) % 5).map(|_| send(g)).collect();
         let budget = |g: &mut Gen| u8::arbitrary(g) % 8;
-        let retry = |g: &mut Gen| (budget(g), Change::arbitrary(g));
+        let retry = |g: &mut Gen| (budget(g), change(g));
         let retries = |g: &mut Gen| (0..usize::arbitrary(g) % 3).map(|_| retry(g)).collect();
         Self {
             messages: (0..messages).map(|_| sends(g)).collect(),
             commit: bool::arbitrary(g).then(|| usize::arbitrary(g) % messages),
             confirms: bool::arbitrary(g).then(|| budget(g)),
             retries: (0..messages).map(|_| retries(g)).collect(),
-            finals: (0..messages).map(|_| Change::arbitrary(g)).collect(),
+            finals: (0..messages).map(|_| change(g)).collect(),
         }
     }
 

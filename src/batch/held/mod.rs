@@ -14,17 +14,19 @@ pub use send::{EnqueueError, Outbox, Record};
 use super::CancelSignal;
 use super::error::PhaseFailure;
 use super::method::flush_held;
+use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
 use crate::record::Sender;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
-use crate::{Key, Topic};
 use answer::{Answers, deliver_all};
 use futures::future::{OptionFuture, join3};
 use smallvec::SmallVec;
+use std::hash::Hasher;
 use std::mem::take;
 use uuid::Uuid;
+use xxhash_rust::xxh3::Xxh3Default;
 
 /// The held work of one attempt.
 ///
@@ -52,9 +54,12 @@ struct CallSends {
     /// The send source of the call's event. See
     /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
     source: Uuid,
-    /// The count of records for each topic and key so far. A call sends to
-    /// few keys, so a scan finds the count.
-    counts: SmallVec<[(Topic, Key, u32); 1]>,
+    /// The count of records for each hash of a topic and key so far. A call
+    /// sends to few keys, so a scan finds the count. Two keys whose hashes
+    /// match share a count. Their positions still repeat on a retry, and
+    /// their identities still differ, because each identity hashes its topic
+    /// and key.
+    counts: SmallVec<[(u64, u32); 1]>,
 }
 
 /// The work that one flush applies: the records, the timer calls, and the
@@ -129,13 +134,17 @@ impl CallSends {
     /// Counts a send to `topic` and `key`. Returns the count of earlier
     /// sends of the call to them.
     fn count(&mut self, topic: Topic, key: &str) -> u32 {
-        let same =
-            |(held, held_key, _): &&mut (Topic, Key, u32)| *held == topic && **held_key == *key;
-        if let Some((.., sends)) = self.counts.iter_mut().find(same) {
+        let mut hasher = Xxh3Default::new();
+        for part in [topic.as_bytes(), key.as_bytes()] {
+            hasher.write_u32(part.len() as u32);
+            hasher.write(part);
+        }
+        let hash = hasher.finish();
+        if let Some((_, sends)) = self.counts.iter_mut().find(|(held, _)| *held == hash) {
             *sends += 1;
             return *sends - 1;
         }
-        self.counts.push((topic, key.into(), 1));
+        self.counts.push((hash, 1));
         0
     }
 }
