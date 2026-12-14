@@ -38,9 +38,10 @@ use uuid::Uuid;
 /// failed serve fails the attempt. Each later `commit()` of the attempt then
 /// fails with the same error.
 ///
-/// Two commits of one session never run together, because each holds the
-/// exclusive session-gate permit. The steps of a commit run on their own
-/// task, so its serve still runs when its caller drops it.
+/// The concurrent tasks of one handler call share its session. Their commits
+/// run one at a time, because each holds the session gate's exclusive
+/// permit. The steps of a commit run on their own task, so its serve still
+/// runs when its caller drops it.
 ///
 /// The gate records the phase start that [`phase_start`] reads.
 ///
