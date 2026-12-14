@@ -99,7 +99,9 @@ pub(crate) enum SplitCause {
     Deferred,
     /// The dedup store holds an id of the run, or its read failed.
     Dedup,
-    /// The context of the run has no keyed-state session.
+    /// The context of the run ended before the run started, so it has no
+    /// session. Every dispatch opens a session, also when the handler uses no
+    /// keyed state.
     NoSession,
     /// A call failed.
     CallFailed,
