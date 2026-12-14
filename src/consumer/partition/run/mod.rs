@@ -23,7 +23,7 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, abandons,
+    Cut, RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, abandons,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -43,6 +43,16 @@ static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .with_description("Records in each run of one key, by how the run ended")
         .build()
 });
+
+/// How the sources of one run attempt resolved.
+enum Resolved<P> {
+    /// The sources of the calls committed. A cut leaves the rest.
+    Committed(usize, Option<(Cut, Rest<UncommittedRecord<P>>)>),
+    /// Each record processes again, alone.
+    Split(SplitCause, RunBuf<UncommittedRecord<P>>),
+    /// The sources aborted. The rest of a cut aborts too.
+    Abandoned(Option<(Cut, Rest<UncommittedRecord<P>>)>),
+}
 
 /// What the dispatch of a run does after one run attempt.
 enum Next<P> {
@@ -175,7 +185,7 @@ where
     let event = EventRef::Message {
         dedup_id: calls.ids().head(),
     };
-    let (outcome, ended, rest) = services
+    let resolved = services
         .dispatch(key.clone(), event, |context| {
             async {
                 let ran = RunHandler::on_run(handler, context.clone(), calls).await;
@@ -190,16 +200,20 @@ where
                     // records after the calls start a new attempt.
                     RunOutcome::Ended(sources, rest) => {
                         let ended = sources.calls();
-                        let settled = settle(handler, context, sources).await;
-                        (settled, ended, rest)
+                        match settle(handler, context, sources).await {
+                            Settled::Committed => Resolved::Committed(ended, rest),
+                            Settled::Abandoned => Resolved::Abandoned(rest),
+                        }
                     }
                     RunOutcome::Split(cause, sources, results) => {
-                        let settled = split(handler, context, cause, sources, results).await;
-                        (settled, 0, None)
+                        match split(handler, context, sources, results).await {
+                            Some(sources) => Resolved::Split(cause, sources),
+                            None => Resolved::Abandoned(None),
+                        }
                     }
                     RunOutcome::Abandoned(sources, results) => {
                         abandon(handler, context, abort(sources, results)).await;
-                        (Settled::Abandoned, 0, None)
+                        Resolved::Abandoned(None)
                     }
                 }
             }
@@ -207,18 +221,18 @@ where
         })
         .await;
 
-    let (released, end) = match (&outcome, &rest) {
-        (Settled::Committed, None) => (ended, "complete"),
-        (Settled::Committed, Some((cut, _))) => (ended, <&str>::from(cut)),
-        (Settled::Split((cause, _)), _) => (0, <&str>::from(cause)),
-        (Settled::Abandoned, _) => (length, "abandoned"),
+    let (released, end) = match &resolved {
+        Resolved::Committed(ended, None) => (*ended, "complete"),
+        Resolved::Committed(ended, Some((cut, _))) => (*ended, <&str>::from(cut)),
+        Resolved::Split(cause, _) => (0, <&str>::from(cause)),
+        Resolved::Abandoned(_) => (length, "abandoned"),
     };
     kept.released = released;
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
     debug!(length, released, "Prosody processed a run of records");
     let head = &kept.records[0];
-    match outcome {
-        Settled::Committed => {
+    match resolved {
+        Resolved::Committed(_, rest) => {
             let (cut, rest) = rest?;
             debug!(
                 cut = <&str>::from(cut),
@@ -229,13 +243,11 @@ where
             );
             Some(Next::Rest(rest))
         }
-        Settled::Split((cause, mut records)) => {
+        Resolved::Split(cause, records) => {
             log_split(cause, head);
-            let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_records());
-            records.extend(rest);
             Some(Next::Replay(records))
         }
-        Settled::Abandoned => {
+        Resolved::Abandoned(rest) => {
             for source in rest.into_iter().flat_map(|(_, rest)| rest.into_records()) {
                 source.abort().await;
             }

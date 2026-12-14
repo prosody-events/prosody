@@ -107,10 +107,9 @@ pub(crate) enum SplitCause {
     CallFailed,
     /// A call returned an output that does not settle the event.
     Bypassed,
-    /// The end of the attempt failed.
+    /// The end of the attempt failed. A rejected stage fails the end of a
+    /// run of two or more calls.
     EndFailed,
-    /// The store rejected the run's stage.
-    StageRejected,
     /// The key was over the monopolization threshold when the run started.
     Monopolized,
     /// Two records of the run have the same dedup id.
@@ -236,13 +235,11 @@ impl<P> RunRecords<P> {
         rest: Vec<O>,
         cut: Option<Cut>,
     ) -> RunOutcome<P, O, E> {
-        let calls = rest.len() + 1;
-        let later = self.ids.list(calls);
-        let (mut sources, after) = self.run.cut(calls);
+        let (mut sources, after) = self.run.cut(rest.len() + 1);
         // A run is never empty, so the cut keeps its head.
         let first = (sources.remove(0), first);
         let rest = sources.into_iter().zip(rest).collect();
-        RunOutcome::Ended(Many { first, rest, later }, cut.zip(after))
+        RunOutcome::Ended(Many { first, rest }, cut.zip(after))
     }
 }
 
@@ -311,10 +308,10 @@ impl<P, O, E> RunOutcome<P, O, E> {
         };
         let pair = |(source, output)| (source, ok(output));
         match self {
-            Self::Ended(Many { first, rest, later }, cut) => {
+            Self::Ended(Many { first, rest }, cut) => {
                 let first = pair(first);
                 let rest = rest.into_iter().map(&pair).collect();
-                RunOutcome::Ended(Many { first, rest, later }, cut)
+                RunOutcome::Ended(Many { first, rest }, cut)
             }
             Self::Split(cause, sources, results) => {
                 RunOutcome::Split(cause, sources, calls(results))

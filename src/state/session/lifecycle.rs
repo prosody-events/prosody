@@ -78,7 +78,7 @@ where
             .dirty()
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
-            return store(self, StageResult::Clean(Clean(())));
+            return store(self, StageResult::Clean(Clean(run)));
         }
         let evidence = new_evidence(inner, &names, self.message_marker(), run);
         let result = stage(

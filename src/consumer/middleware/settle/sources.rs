@@ -1,24 +1,19 @@
-//! The shapes of the sources that one settle resolves: a single event, or a
-//! run that ended.
+//! The shapes of the sources that one settle resolves, a single event or a
+//! run that ended, and the dedup records that let them commit.
 
-use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::iter::{Once, once};
 use std::num::NonZeroUsize;
 use std::vec::IntoIter;
 
-use futures::future::OptionFuture;
-use futures::{FutureExt, StreamExt, stream};
+use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::SplitCause;
-use crate::consumer::partition::RunBuf;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{
     MarkerIdentity, MessageMarker, Persisted, Restored, StateLifecycle,
@@ -43,26 +38,9 @@ pub(crate) struct Recorded(());
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result of each call, in offset order.
     type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
-    /// What a split returns to the dispatch.
-    type Split;
 
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
-
-    /// Records the session's dedup id and the dedup id of each later source,
-    /// in the order of `persisted`. Returns `None` when shutdown
-    /// stops a record.
-    fn record<L: StateLifecycle + MarkerIdentity>(
-        &self,
-        lifecycle: &L,
-        persisted: Persisted,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Copy + Send + Sync,
-    ) -> impl Future<Output = Option<Recorded>> + Send;
-
-    /// Takes the sources apart for a split after a rejected stage, or returns
-    /// them whole when they cannot split.
-    fn into_split(self) -> Result<(Self::Split, Self::Results), Self>;
 
     /// Commits each source in offset order, and returns the results.
     fn commit(self, recorded: Recorded) -> impl Future<Output = Self::Results> + Send;
@@ -71,13 +49,12 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     fn abort(self) -> impl Future<Output = Self::Results> + Send;
 }
 
-/// The source of a single event, and the result of its call. It never
-/// splits, so its split type has no value.
+/// The source of a single event, and the result of its call.
 pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 
 /// The sources of a run that ended, each with the output of its own call, in
 /// offset order. The head holds the output of the end, which carries the
-/// run's flushed objects. `later` holds the dedup ids of the other sources.
+/// run's flushed objects.
 ///
 /// Only [`RunRecords::ended`](crate::consumer::middleware::run::RunRecords::ended)
 /// makes it, in the fold that ran the calls, and only
@@ -86,7 +63,6 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 pub(crate) struct Many<G, O> {
     pub(in crate::consumer::middleware) first: (G, O),
     pub(in crate::consumer::middleware) rest: Vec<(G, O)>,
-    pub(in crate::consumer::middleware) later: LaterIds,
 }
 
 impl From<Restored> for Recorded {
@@ -102,26 +78,9 @@ where
     E: Send,
 {
     type Results = Once<Result<O, E>>;
-    type Split = Infallible;
 
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()
-    }
-
-    fn record<L: StateLifecycle + MarkerIdentity>(
-        &self,
-        lifecycle: &L,
-        _: Persisted,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Copy + Send + Sync,
-    ) -> impl Future<Output = Option<Recorded>> + Send {
-        let head = lifecycle.message_marker();
-        let write = head.map(|marker| record_required(lifecycle, marker, alert, shutdown));
-        OptionFuture::from(write).map(|recorded| recorded.unwrap_or(true).then_some(Recorded(())))
-    }
-
-    fn into_split(self) -> Result<(Infallible, Self::Results), Self> {
-        Err(self)
     }
 
     async fn commit(self, _: Recorded) -> Self::Results {
@@ -160,49 +119,10 @@ where
     E: Send,
 {
     type Results = IntoIter<Result<O, E>>;
-    type Split = (SplitCause, RunBuf<G>);
 
     /// The output of the end, which settles every call of the run.
     fn result(&self) -> Result<&O, &E> {
         Ok(&self.first.1)
-    }
-
-    fn record<L: StateLifecycle + MarkerIdentity>(
-        &self,
-        lifecycle: &L,
-        persisted: Persisted,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Copy + Send + Sync,
-    ) -> impl Future<Output = Option<Recorded>> + Send {
-        // A `context.commit()` of the run already recorded the ids of its
-        // earlier calls, so the end records only the ids after them.
-        let recorded = lifecycle.attempt_view().run_view().recorded_count();
-        let later = self.later.ids().map(MessageMarker::new);
-        let markers = lifecycle
-            .message_marker()
-            .into_iter()
-            .chain(later)
-            .skip(recorded);
-        let count = NonZeroUsize::new(self.calls().saturating_sub(recorded));
-        let write =
-            count.map(|count| record_all(lifecycle, markers, count, persisted, alert, shutdown));
-        OptionFuture::from(write).map(|recorded_all| {
-            recorded_all
-                .unwrap_or(Some(RecordedAll(())))
-                .map(|_| Recorded(()))
-        })
-    }
-
-    /// A run of one call does not split. Its source commits with no record,
-    /// as a single event does.
-    fn into_split(self) -> Result<(Self::Split, Self::Results), Self> {
-        if self.rest.is_empty() {
-            return Err(self);
-        }
-        let pairs = once(self.first).chain(self.rest);
-        let (guards, results): (RunBuf<_>, Vec<_>) =
-            pairs.map(|(guard, output)| (guard, Ok(output))).unzip();
-        Ok(((SplitCause::StageRejected, guards), results.into_iter()))
     }
 
     fn commit(self, _: Recorded) -> impl Future<Output = Self::Results> + Send {
@@ -212,6 +132,29 @@ where
     fn abort(self) -> impl Future<Output = Self::Results> + Send {
         self.end(G::abort)
     }
+}
+
+/// Records the session's dedup id and the later ids of `persisted`, in the
+/// order of `persisted`. It skips the ids that a whole checkpoint of the run
+/// recorded. Returns `None` when shutdown stops a record.
+///
+/// The stage names exactly the messages whose calls it settles. So settle
+/// records the same ids that admission records from a Committed row.
+pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
+    lifecycle: &L,
+    persisted: Persisted,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Copy + Send + Sync,
+) -> Option<Recorded> {
+    let (head, later) = (lifecycle.message_marker(), persisted.later());
+    let recorded = lifecycle.attempt_view().run_view().recorded_count();
+    let count = (usize::from(head.is_some()) + later.len()).saturating_sub(recorded);
+    if let Some(count) = NonZeroUsize::new(count) {
+        let later = later.ids().map(MessageMarker::new);
+        let markers = head.into_iter().chain(later).skip(recorded);
+        record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
+    }
+    Some(Recorded(()))
 }
 
 /// Records the dedup ids `markers`, each until it succeeds. After a promote,
@@ -224,7 +167,7 @@ pub(super) async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
     count: NonZeroUsize,
-    persisted: Persisted,
+    persisted: &Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<RecordedAll> {
