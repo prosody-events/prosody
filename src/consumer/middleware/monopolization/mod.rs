@@ -86,7 +86,8 @@ pub struct MonopolizationConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_MONOPOLIZATION_WINDOW above zero"
+        message = "PROSODY_MONOPOLIZATION_WINDOW is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 5m."
     ))]
     pub window_duration: Duration,
 

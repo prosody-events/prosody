@@ -103,7 +103,7 @@ pub enum CassandraStoreError {
     Deserialization(Box<DeserializationError>),
 
     /// The Cassandra configuration is invalid.
-    #[error("invalid cassandra configuration: {0:#}")]
+    #[error("a Cassandra setting is invalid: {0:#}")]
     Configuration(Box<ValidationErrors>),
 }
 

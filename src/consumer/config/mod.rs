@@ -8,7 +8,7 @@ use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
-    from_vec_env, validate_non_zero,
+    from_vec_env, validate_at_least, validate_non_zero,
 };
 use derive_builder::Builder;
 use std::env::var;
@@ -287,7 +287,8 @@ pub struct ConsumerConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_SHUTDOWN_TIMEOUT above zero"
+        message = "PROSODY_SHUTDOWN_TIMEOUT is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 30s."
     ))]
     pub shutdown_timeout: Duration,
 
@@ -306,7 +307,8 @@ pub struct ConsumerConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_POLL_INTERVAL above zero"
+        message = "PROSODY_POLL_INTERVAL is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 100ms."
     ))]
     pub poll_interval: Duration,
 
@@ -391,13 +393,9 @@ pub struct ConsumerConfiguration {
     ///
     /// # Default
     ///
-    /// Defaults to 1 hour if not specified or if parsing from environment
-    /// fails. The value must be at least 1 second, because a slab counts
-    /// whole seconds.
-    #[validate(custom(
-        function = "validate_slab_size",
-        message = "set PROSODY_SLAB_SIZE to 1s or more"
-    ))]
+    /// Defaults to 1 hour. The value must be at least 1 second, because a slab
+    /// counts whole seconds.
+    #[validate(custom(function = "validate_slab_size"))]
     pub slab_size: Duration,
 
     /// Span relation for message execution spans.
@@ -479,13 +477,10 @@ fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
 }
 
-/// Rejects a slab size below one second. A slab counts whole seconds, so a
-/// shorter size puts every timer in one slab.
+/// Rejects a slab size below one second.
 fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
-    if size.as_secs() == 0 {
-        return Err(ValidationError::new("below_a_second"));
-    }
-    Ok(())
+    let reason = "Timer storage counts whole seconds";
+    validate_at_least("PROSODY_SLAB_SIZE", *size, Duration::from_secs(1), reason)
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.

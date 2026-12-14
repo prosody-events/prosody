@@ -1,4 +1,5 @@
-//! The warnings name exactly the set settings that a mode does not read.
+//! The startup messages name exactly the set settings that a mode does not
+//! read.
 
 use super::ignored;
 use crate::high_level::config::ConsumerBuilders;
@@ -9,8 +10,49 @@ use quickcheck_macros::quickcheck;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Sets one setting through its builder.
-type Set = fn(&mut ConsumerBuilders, &mut ProducerConfigurationBuilder);
+/// The settings, in the bit order of [`set_fields`].
+const SETTINGS: [&str; 15] = [
+    "PROSODY_RETRY_BASE",
+    "PROSODY_RETRY_MAX_DELAY",
+    "PROSODY_MAX_RETRIES",
+    "PROSODY_SEND_TIMEOUT",
+    "PROSODY_DEFER_ENABLED",
+    "PROSODY_DEFER_BASE",
+    "PROSODY_DEFER_MAX_DELAY",
+    "PROSODY_DEFER_FAILURE_THRESHOLD",
+    "PROSODY_DEFER_FAILURE_WINDOW",
+    "PROSODY_DEFER_STORE_CACHE_SIZE",
+    "PROSODY_MONOPOLIZATION_ENABLED",
+    "PROSODY_MONOPOLIZATION_THRESHOLD",
+    "PROSODY_MONOPOLIZATION_WINDOW",
+    "PROSODY_MONOPOLIZATION_CACHE_SIZE",
+    "PROSODY_FAILURE_TOPIC",
+];
+
+/// Whether bit `index` of `bits` is one.
+fn bit(bits: u16, index: usize) -> bool {
+    bits >> index & 1 == 1
+}
+
+/// Sets the builder field of each setting in [`SETTINGS`] whose bit is one.
+fn set_fields(bits: u16, c: &mut ConsumerBuilders, p: &mut ProducerConfigurationBuilder) {
+    let zero = |index| bit(bits, index).then_some(Duration::ZERO);
+    c.retry.base = zero(0);
+    c.retry.max_delay = zero(1);
+    c.retry.max_retries = bit(bits, 2).then_some(0);
+    p.send_timeout = bit(bits, 3).then_some(None);
+    c.defer.enabled = bit(bits, 4).then_some(false);
+    c.defer.base = zero(5);
+    c.defer.max_delay = zero(6);
+    c.defer.failure_threshold = bit(bits, 7).then_some(0.0_f64);
+    c.defer.failure_window = zero(8);
+    c.defer.store_cache_size = bit(bits, 9).then_some(0);
+    c.monopolization.enabled = bit(bits, 10).then_some(false);
+    c.monopolization.monopolization_threshold = bit(bits, 11).then_some(0.0_f64);
+    c.monopolization.window_duration = zero(12);
+    c.monopolization.cache_size = bit(bits, 13).then_some(0);
+    c.failure_topic.failure_topic = bit(bits, 14).then(String::new);
+}
 
 /// Whether `mode` reads the setting of `name`. The model groups the settings
 /// by mode, apart from the rows of [`ignored`].
@@ -40,76 +82,18 @@ fn reads(mode: Mode, name: &str) -> bool {
 /// builder check or the variable check in `ignored`.
 #[quickcheck]
 fn reports_exactly_the_unread_settings(mode: u8, fields: u16, variables: u16) -> Result<bool> {
-    let settings: [(&str, Set); 15] = [
-        ("PROSODY_RETRY_BASE", |c, _| {
-            c.retry.base(Duration::from_millis(5));
-        }),
-        ("PROSODY_RETRY_MAX_DELAY", |c, _| {
-            c.retry.max_delay(Duration::from_secs(5));
-        }),
-        ("PROSODY_MAX_RETRIES", |c, _| {
-            c.retry.max_retries(5_u32);
-        }),
-        ("PROSODY_SEND_TIMEOUT", |_, p| {
-            p.send_timeout(Duration::from_secs(5));
-        }),
-        ("PROSODY_DEFER_ENABLED", |c, _| {
-            c.defer.enabled(false);
-        }),
-        ("PROSODY_DEFER_BASE", |c, _| {
-            c.defer.base(Duration::from_secs(5));
-        }),
-        ("PROSODY_DEFER_MAX_DELAY", |c, _| {
-            c.defer.max_delay(Duration::from_secs(5));
-        }),
-        ("PROSODY_DEFER_FAILURE_THRESHOLD", |c, _| {
-            c.defer.failure_threshold(0.5_f64);
-        }),
-        ("PROSODY_DEFER_FAILURE_WINDOW", |c, _| {
-            c.defer.failure_window(Duration::from_secs(5));
-        }),
-        ("PROSODY_DEFER_STORE_CACHE_SIZE", |c, _| {
-            c.defer.store_cache_size(5_usize);
-        }),
-        ("PROSODY_MONOPOLIZATION_ENABLED", |c, _| {
-            c.monopolization.enabled(false);
-        }),
-        ("PROSODY_MONOPOLIZATION_THRESHOLD", |c, _| {
-            c.monopolization.monopolization_threshold(0.5);
-        }),
-        ("PROSODY_MONOPOLIZATION_WINDOW", |c, _| {
-            c.monopolization.window_duration(Duration::from_secs(5));
-        }),
-        ("PROSODY_MONOPOLIZATION_CACHE_SIZE", |c, _| {
-            c.monopolization.cache_size(5_usize);
-        }),
-        ("PROSODY_FAILURE_TOPIC", |c, _| {
-            c.failure_topic.failure_topic("failures");
-        }),
-    ];
     let mode = [Mode::Pipeline, Mode::LowLatency, Mode::BestEffort][usize::from(mode % 3)];
     let mut consumers = ConsumerBuilders::new()?;
     let mut producer = ProducerConfiguration::builder();
-    let mut variables_set = BTreeSet::new();
-    let mut expected = BTreeSet::new();
+    set_fields(fields, &mut consumers, &mut producer);
 
-    for (bit, (name, set)) in settings.iter().enumerate() {
-        let field = fields >> bit & 1 == 1;
-        let variable = variables >> bit & 1 == 1;
-        if field {
-            set(&mut consumers, &mut producer);
-        }
-        if variable {
-            variables_set.insert(*name);
-        }
-        if (field || variable) && !reads(mode, name) {
-            expected.insert(*name);
-        }
-    }
-
-    let reported: BTreeSet<_> = ignored(mode, &consumers, &producer, |name| {
-        variables_set.contains(name)
-    })
-    .collect();
+    let expected: BTreeSet<_> = (0..SETTINGS.len())
+        .filter(|&index| bit(fields, index) || bit(variables, index))
+        .map(|index| SETTINGS[index])
+        .filter(|name| !reads(mode, name))
+        .collect();
+    let variable =
+        |name: &str| (0..SETTINGS.len()).any(|i| bit(variables, i) && SETTINGS[i] == name);
+    let reported: BTreeSet<_> = ignored(mode, &consumers, &producer, variable).collect();
     Ok(reported == expected)
 }

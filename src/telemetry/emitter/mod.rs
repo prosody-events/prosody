@@ -57,7 +57,11 @@ pub struct TelemetryEmitterConfiguration {
                    DEFAULT_TELEMETRY_TOPIC.to_owned())?",
         setter(into)
     )]
-    #[validate(length(min = 1_u64, message = "set PROSODY_TELEMETRY_TOPIC to a topic name"))]
+    #[validate(length(
+        min = 1_u64,
+        message = "PROSODY_TELEMETRY_TOPIC is empty, so Prosody cannot start. Set a Kafka topic \
+                   name, or set PROSODY_TELEMETRY_ENABLED to false."
+    ))]
     pub topic: String,
 
     /// Whether the telemetry emitter is enabled.
@@ -420,7 +424,7 @@ fn client_config(
 #[non_exhaustive]
 pub enum EmitterError {
     /// The emitter configuration is invalid.
-    #[error("invalid telemetry configuration: {0:#}")]
+    #[error("a telemetry setting is invalid: {0:#}")]
     Configuration(#[from] ValidationErrors),
 
     /// Failed to resolve the machine hostname.

@@ -129,7 +129,8 @@ pub struct SchedulerConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_SCHEDULER_MAX_WAIT above zero"
+        message = "PROSODY_SCHEDULER_MAX_WAIT is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 2m."
     ))]
     pub max_wait: Duration,
 

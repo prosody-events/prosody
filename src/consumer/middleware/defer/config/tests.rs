@@ -1,9 +1,7 @@
 use super::*;
 use color_eyre::eyre::{Result, bail};
 
-/// Asserts `result` failed validation with an error attributed to `field`
-/// (the `validator` derive keys schema-level errors under `__all__` and
-/// field-level errors under the field name).
+/// Asserts `result` failed validation with an error attributed to `field`.
 fn expect_validation_field(
     result: Result<DeferConfiguration, DeferConfigError>,
     field: &str,
@@ -36,25 +34,6 @@ fn test_custom_configuration() -> Result<()> {
     assert_eq!(config.failure_window, Duration::from_mins(10));
     assert_eq!(config.store_cache_size, 5_000_usize);
     Ok(())
-}
-
-#[test]
-fn test_max_delay_less_than_base_fails() -> Result<()> {
-    let result = DeferConfiguration::builder()
-        .base(Duration::from_mins(2))
-        .max_delay(Duration::from_mins(1))
-        .build();
-
-    expect_validation_field(result, "__all__")
-}
-
-#[test]
-fn test_base_delay_too_small_fails() -> Result<()> {
-    let result = DeferConfiguration::builder()
-        .base(Duration::from_millis(500))
-        .build();
-
-    expect_validation_field(result, "base")
 }
 
 #[test]

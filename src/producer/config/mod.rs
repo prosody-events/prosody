@@ -66,7 +66,8 @@ pub struct ProducerConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_SEND_TIMEOUT above zero"
+        message = "PROSODY_SEND_TIMEOUT is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 1s, or set none for no time limit."
     ))]
     pub send_timeout: Option<Duration>,
 

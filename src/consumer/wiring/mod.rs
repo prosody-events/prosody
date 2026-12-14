@@ -63,9 +63,6 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 
 /// Validates the consumer and scheduler configurations, checks the startup
 /// rules, and builds one already-selected backend.
-///
-/// `defer_cache_size` sizes each shared defer store cache. See
-/// [`ConsumerStorageInputs`].
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
     defer_cache_size: usize,

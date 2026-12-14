@@ -6,6 +6,13 @@ use quick_cache::sync::Cache;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The source of assignment numbers. Each view takes a number that no other
+/// view in the process has.
+static NEXT_ASSIGNMENT: AtomicU64 = AtomicU64::new(0);
+
+/// The entries of every view, keyed by assignment number and message key.
+type Entries<V> = Arc<Cache<(u64, Key), V>>;
+
 /// One bounded write-through cache for the defer stores of every partition.
 ///
 /// The capacity bounds the whole consumer, so memory does not grow with the
@@ -16,9 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// entries of a revoked assignment again, so they stay only until eviction
 /// removes them.
 #[derive(Clone, Debug)]
-pub(crate) struct SharedCache<V> {
-    inner: Arc<Inner<V>>,
-}
+pub(crate) struct SharedCache<V>(Entries<V>);
 
 /// The view of one partition assignment into a [`SharedCache`].
 ///
@@ -28,32 +33,21 @@ pub(crate) struct SharedCache<V> {
 /// while the partition is away.
 #[derive(Clone)]
 pub(crate) struct AssignmentCache<V> {
-    inner: Arc<Inner<V>>,
+    entries: Entries<V>,
     assignment: u64,
-}
-
-#[derive(Debug)]
-struct Inner<V> {
-    entries: Cache<(u64, Key), V>,
-    next_assignment: AtomicU64,
 }
 
 impl<V: Clone> SharedCache<V> {
     /// Creates a cache that holds at most `capacity` entries.
     pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                entries: Cache::new(capacity),
-                next_assignment: AtomicU64::new(0),
-            }),
-        }
+        Self(Arc::new(Cache::new(capacity)))
     }
 
     /// A view for one new partition assignment.
     pub(crate) fn assignment(&self) -> AssignmentCache<V> {
         AssignmentCache {
-            inner: Arc::clone(&self.inner),
-            assignment: self.inner.next_assignment.fetch_add(1, Ordering::Relaxed),
+            entries: Arc::clone(&self.0),
+            assignment: NEXT_ASSIGNMENT.fetch_add(1, Ordering::Relaxed),
         }
     }
 }
@@ -61,13 +55,12 @@ impl<V: Clone> SharedCache<V> {
 impl<V: Clone> AssignmentCache<V> {
     /// The cached value of `key`, or `None` when the view holds no value.
     pub(crate) fn get(&self, key: &Key) -> Option<V> {
-        self.inner.entries.get(&(self.assignment, Arc::clone(key)))
+        self.entries.get(&(self.assignment, Arc::clone(key)))
     }
 
     /// Caches `value` for `key`.
     pub(crate) fn insert(&self, key: &Key, value: V) {
-        self.inner
-            .entries
+        self.entries
             .insert((self.assignment, Arc::clone(key)), value);
     }
 
@@ -75,9 +68,7 @@ impl<V: Clone> AssignmentCache<V> {
     /// Cassandra.
     #[cfg(test)]
     pub(crate) fn remove(&self, key: &Key) {
-        self.inner
-            .entries
-            .remove(&(self.assignment, Arc::clone(key)));
+        self.entries.remove(&(self.assignment, Arc::clone(key)));
     }
 }
 

@@ -575,10 +575,9 @@ impl CassandraMessageDeferStore {
 /// Factory for partition-scoped Cassandra message defer stores.
 ///
 /// Every store of one provider shares the Cassandra session, the prepared
-/// statements, and one write-through cache. Each call to
-/// [`create_store`](MessageDeferStoreProvider::create_store) gives the new
-/// store its own view of the cache, so no store reads the entries of another
-/// partition or of an earlier assignment.
+/// statements, and one write-through cache. Each
+/// [`create_store`](MessageDeferStoreProvider::create_store) call gives the
+/// new store a new view of the cache.
 #[derive(Clone, Debug)]
 pub struct CassandraMessageDeferStoreProvider {
     store: CassandraStore,

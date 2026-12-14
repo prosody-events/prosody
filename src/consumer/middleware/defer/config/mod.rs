@@ -1,6 +1,9 @@
 //! Configuration for defer middleware.
 
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, validate_at_least, validate_backoff,
+    validate_non_zero,
+};
 use derive_builder::Builder;
 use std::time::Duration;
 use thiserror::Error;
@@ -83,7 +86,8 @@ pub struct DeferConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_DEFER_FAILURE_WINDOW above zero"
+        message = "PROSODY_DEFER_FAILURE_WINDOW is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 5m."
     ))]
     pub failure_window: Duration,
 
@@ -140,23 +144,15 @@ impl DeferConfigurationBuilder {
 }
 
 fn validate_base_delay(base: &Duration) -> Result<(), validator::ValidationError> {
-    // Minimum 1 second (1000 ms)
-    if base.as_millis() < 1_000 {
-        return Err(validator::ValidationError::new(
-            "base delay must be at least 1 second",
-        ));
-    }
-    Ok(())
+    let reason = "Deferred retries count whole seconds";
+    validate_at_least("PROSODY_DEFER_BASE", *base, Duration::from_secs(1), reason)
 }
 
 fn validate_delays(config: &DeferConfiguration) -> Result<(), validator::ValidationError> {
-    // Validate max_delay >= base
-    if config.max_delay < config.base {
-        let mut error = validator::ValidationError::new("max_delay_less_than_base");
-        error.message = Some("max_delay must be greater than or equal to base".into());
-        return Err(error);
-    }
-    Ok(())
+    validate_backoff(
+        ("PROSODY_DEFER_BASE", config.base),
+        ("PROSODY_DEFER_MAX_DELAY", config.max_delay),
+    )
 }
 
 #[cfg(test)]

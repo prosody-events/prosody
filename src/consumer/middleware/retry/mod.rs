@@ -75,7 +75,9 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Keyed};
 use crate::error::RetryAlert;
 use crate::timers::{Trigger, UncommittedTimer};
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, validate_at_least, validate_backoff,
+};
 use crate::{Partition, Topic};
 
 mod engine;
@@ -100,10 +102,7 @@ pub struct RetryConfiguration {
                    Duration::from_millis(20))?",
         setter(into)
     )]
-    #[validate(custom(
-        function = "validate_base",
-        message = "set PROSODY_RETRY_BASE to 1ms or more"
-    ))]
+    #[validate(custom(function = "validate_base"))]
     base: Duration,
 
     /// Maximum number of retries.
@@ -454,19 +453,21 @@ mod event;
 
 /// Rejects a base delay that truncates to zero whole milliseconds.
 fn validate_base(base: &Duration) -> Result<(), ValidationError> {
-    if base.as_millis() == 0 {
-        return Err(ValidationError::new("below_a_millisecond"));
-    }
-    Ok(())
+    let reason = "Retry waits count whole milliseconds";
+    validate_at_least(
+        "PROSODY_RETRY_BASE",
+        *base,
+        Duration::from_millis(1),
+        reason,
+    )
 }
 
 /// Rejects a maximum delay below the base delay.
 fn validate_max_delay(config: &RetryConfiguration) -> Result<(), ValidationError> {
-    if config.max_delay < config.base {
-        return Err(ValidationError::new("max_delay_below_base")
-            .with_message("set PROSODY_RETRY_MAX_DELAY at or above PROSODY_RETRY_BASE".into()));
-    }
-    Ok(())
+    validate_backoff(
+        ("PROSODY_RETRY_BASE", config.base),
+        ("PROSODY_RETRY_MAX_DELAY", config.max_delay),
+    )
 }
 
 #[cfg(test)]

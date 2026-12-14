@@ -110,12 +110,17 @@ impl CassandraConfiguration {
 /// Rejects a rack without a datacenter. The rack selects nodes inside the
 /// preferred datacenter, so it has no meaning alone.
 fn validate_rack(config: &CassandraConfiguration) -> Result<(), validator::ValidationError> {
-    if config.rack.is_some() && config.datacenter.is_none() {
-        return Err(
-            validator::ValidationError::new("rack_without_datacenter").with_message(
-                "set PROSODY_CASSANDRA_DATACENTER, or remove PROSODY_CASSANDRA_RACK".into(),
-            ),
-        );
-    }
-    Ok(())
+    let (Some(rack), None) = (&config.rack, &config.datacenter) else {
+        return Ok(());
+    };
+    Err(
+        validator::ValidationError::new("rack_without_datacenter").with_message(
+            format!(
+                "PROSODY_CASSANDRA_RACK is {rack}, but PROSODY_CASSANDRA_DATACENTER is not set, \
+                 so Prosody cannot start. The rack chooses nodes inside the datacenter. Set \
+                 PROSODY_CASSANDRA_DATACENTER, or remove PROSODY_CASSANDRA_RACK."
+            )
+            .into(),
+        ),
+    )
 }

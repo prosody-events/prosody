@@ -13,10 +13,13 @@ Each setting has one of these units:
 A setting applies to the whole process, unless its description says "per partition".
 
 Prosody checks the settings when it starts. A value that is out of range, a zero duration, or two
-settings that conflict stop the startup with an error. The error names the environment variable
-and the fix. A valid setting that the chosen mode does not read logs one warning at startup, and has
-no other effect. Shared deploy manifests can set such settings for every mode. A value that does not
-parse stops the startup in every mode.
+settings that conflict stop the startup with an error. The error names the environment variable,
+the value that Prosody received, and the fix. A value that does not parse stops the startup in
+every mode.
+
+Shared deploy manifests often set a setting that the chosen mode does not read. Prosody then logs
+one message at `info` level at startup, and ignores the value. To stop the message, do not set
+the setting for services in that mode.
 
 ## Core
 
@@ -126,8 +129,8 @@ Pipeline mode retries a transient error without a limit. Deferral lets the other
 | Environment Variable              | Description                                       | Default |
 |-----------------------------------|---------------------------------------------------|---------|
 | `PROSODY_DEFER_ENABLED`           | Enable deferral for new messages                  | true    |
-| `PROSODY_DEFER_BASE`              | Wait this long before first deferred retry        | 1s      |
-| `PROSODY_DEFER_MAX_DELAY`         | Never wait longer than this                       | 24h     |
+| `PROSODY_DEFER_BASE`              | Wait this long before first deferred retry (at least 1s) | 1s |
+| `PROSODY_DEFER_MAX_DELAY`         | Never wait longer than this (at least `PROSODY_DEFER_BASE`) | 24h |
 | `PROSODY_DEFER_FAILURE_THRESHOLD` | Disable deferral when the failure rate reaches this fraction (0 to 1) | 0.9 |
 | `PROSODY_DEFER_FAILURE_WINDOW`    | Measure failure rate over this time window (above zero) | 5m |
 | `PROSODY_DEFER_STORE_CACHE_SIZE`  | Entries in each of the two Cassandra defer store caches of a consumer, one for messages and one for timers. All partitions of the consumer share them. | 8192 |

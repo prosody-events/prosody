@@ -10,6 +10,7 @@
 //! parsed, and a value that fails to parse is an error — never a silent
 //! substitution of the default.
 
+use humantime::format_duration;
 use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
@@ -210,13 +211,52 @@ pub(crate) fn is_set(env_var: &str) -> bool {
     env_value(env_var).is_some()
 }
 
-/// Rejects a zero duration. Give each use a message that names the
-/// environment variable and the fix.
+/// Rejects a zero duration. Each use gives a message that names the
+/// environment variable. A nonzero newtype would only move this check into
+/// every setter and parser.
 pub(crate) fn validate_non_zero(duration: &Duration) -> Result<(), ValidationError> {
     if duration.is_zero() {
         return Err(ValidationError::new("zero"));
     }
     Ok(())
+}
+
+/// Rejects a `value` of `env_var` below `min`. `reason` tells the operator
+/// why the minimum exists.
+pub(crate) fn validate_at_least(
+    env_var: &str,
+    value: Duration,
+    min: Duration,
+    reason: &str,
+) -> Result<(), ValidationError> {
+    if value >= min {
+        return Ok(());
+    }
+    let (value, min) = (format_duration(value), format_duration(min));
+    Err(ValidationError::new("too_small").with_message(
+        format!("{env_var} is {value}, so Prosody cannot start. {reason}. Set {min} or more.")
+            .into(),
+    ))
+}
+
+/// Rejects a backoff whose longest wait is below its first wait. Each pair
+/// holds an environment variable and its value.
+pub(crate) fn validate_backoff(
+    (base_var, base): (&str, Duration),
+    (max_var, max): (&str, Duration),
+) -> Result<(), ValidationError> {
+    if max >= base {
+        return Ok(());
+    }
+    let (base, max) = (format_duration(base), format_duration(max));
+    Err(ValidationError::new("max_below_base").with_message(
+        format!(
+            "{max_var} is {max}, below {base_var} ({base}), so Prosody cannot start. The longest \
+             wait cannot be shorter than the first wait. Set {max_var} to {base} or more, or \
+             lower {base_var}."
+        )
+        .into(),
+    ))
 }
 
 /// Parses a string value into the specified type, providing a formatted error

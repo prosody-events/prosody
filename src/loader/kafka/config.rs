@@ -149,7 +149,8 @@ pub struct KafkaLoaderConfiguration {
     )]
     #[validate(custom(
         function = "validate_non_zero",
-        message = "set PROSODY_LOADER_SEEK_TIMEOUT above zero"
+        message = "PROSODY_LOADER_SEEK_TIMEOUT is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 30s."
     ))]
     pub seek_timeout: Duration,
 
