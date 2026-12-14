@@ -163,16 +163,20 @@ fn swap_time(time: usize) -> usize {
     }
 }
 
-/// Every operation on `coordinates` with two tags. A pop during a row change
+/// Every operation on `coordinates` with two tags. A removal of all timers
+/// keeps no time or the time of one coordinate. A pop during a row change
 /// matters only to an insert, whose coordinate may hold an attempt.
 fn alphabet(coordinates: &[At]) -> Vec<Op> {
     const OUTCOMES: [Outcome; 3] = [Outcome::Unchanged, Outcome::Unknown, Outcome::Done];
     const LOADS: [During; 2] = [During::Nothing, During::Load];
-    let types: BTreeSet<_> = coordinates.iter().map(|at| at.1).collect();
+    let removals: BTreeSet<_> = coordinates
+        .iter()
+        .flat_map(|&At(time, ty)| [(ty, None), (ty, Some(time))])
+        .collect();
     let mut ops = Vec::new();
-    for ty in types {
+    for (ty, kept) in removals {
         for outcome in OUTCOMES {
-            ops.extend(LOADS.map(|during| Op::UnscheduleAll(ty, outcome, during)));
+            ops.extend(LOADS.map(|during| Op::UnscheduleAll(ty, kept, outcome, during)));
         }
     }
     for &at in coordinates {

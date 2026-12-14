@@ -19,8 +19,8 @@ use crate::state_reader::StateReaderDependencies;
 ///
 /// Carries the scheduler, timeout, and deduplication configurations, plus the
 /// mode-independent keyed-state configuration. Named without a "middleware"
-/// qualifier because keyed state is not middleware — its durability sequence
-/// runs at the `settle` boundary, outside the middleware stack.
+/// qualifier because keyed state is not middleware. The leaf stages it, and the
+/// `settle` boundary outside the middleware stack completes it.
 #[derive(Clone, Debug)]
 pub struct CommonConfiguration {
     /// Scheduler configuration for fair work-conserving dispatch.

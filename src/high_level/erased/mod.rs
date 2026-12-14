@@ -1,9 +1,9 @@
 //! Optional type erasure for foreign-language client wrappers.
 
+use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::codec::ErasedStateCodec;
 use crate::consumer::MockConfigurationError;
-use crate::high_level::config::ModeConfiguration;
 use crate::high_level::state::ConsumerState;
 use crate::high_level::{
     CassandraHighLevelClient, ClientHandler, ConsumerBuilders, HighLevelClient,
@@ -98,8 +98,11 @@ where
         subsystems: Vec<SubsystemName>,
         timeout: Duration,
     ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>>;
-    async fn subscribe(&self, handler: T)
-    -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
+    async fn subscribe_with(
+        &self,
+        definitions: Vec<ErasedDefinition>,
+        build: Box<dyn FnOnce(Vec<ErasedHandle>) -> T + Send>,
+    ) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn shutdown(self: Box<Self>) -> Result<(), HighLevelClientError<MessageCodecError<T>>>;
     async fn consumer_state(&self) -> ErasedConsumerState<T>;
@@ -184,7 +187,9 @@ where
         }
     }
 
-    /// Sends one event.
+    /// Sends one event. Its identity is the payload's event id, else a new
+    /// random identity, as
+    /// [`ProsodyProducer::send`](crate::producer::ProsodyProducer::send) describes.
     ///
     /// # Errors
     ///
@@ -200,7 +205,7 @@ where
         client.send(topic, key, payload).await
     }
 
-    /// Sends one excise record.
+    /// Sends one excise record with a new random identity.
     ///
     /// # Errors
     ///
@@ -269,9 +274,25 @@ where
         &self,
         handler: T,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
+        self.subscribe_with(Vec::new(), |_| handler).await
+    }
+
+    /// Starts consuming with the batch definitions of a language client.
+    /// The `build` closure receives one handle for each definition, in order.
+    /// It builds the handler before the first event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client is shut down, a definition is invalid,
+    /// or the client cannot subscribe.
+    pub async fn subscribe_with<F: FnOnce(Vec<ErasedHandle>) -> T + Send + 'static>(
+        &self,
+        definitions: Vec<ErasedDefinition>,
+        build: F,
+    ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
         let guard = self.client.read().await;
         let client = guard.as_deref().ok_or(HighLevelClientError::Closed)?;
-        client.subscribe(handler).await
+        client.subscribe_with(definitions, Box::new(build)).await
     }
 
     /// Stops consuming.
@@ -449,15 +470,6 @@ where
         Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
             CassandraHighLevelClient::new(cassandra, mode, producer, consumers).await?,
         ))))
-    }
-}
-
-fn erased_config(config: &ModeConfiguration) -> ErasedConsumerConfiguration {
-    let consumer = config.consumer_config();
-    ErasedConsumerConfiguration {
-        mode: config.mode(),
-        topics: consumer.subscribed_topics.clone(),
-        group_id: consumer.group_id.clone(),
     }
 }
 

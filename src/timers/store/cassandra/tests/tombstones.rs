@@ -10,6 +10,7 @@ use super::{collect_all_types_times, collect_key_times, collect_trigger_times, s
 use crate::Key;
 use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::cassandra::CassandraTriggerStore;
 use crate::timers::store::cassandra::state::{PeekedTrigger, TimerState};
 use crate::timers::store::operations::TriggerOperations;
@@ -326,4 +327,57 @@ fn tombstone_cells(activity: &str) -> Option<&str> {
         .strip_prefix("Read ")?
         .split_once(" live rows and ")?;
     Some(rest.split_once(" tombstone cells")?.0)
+}
+
+/// The segment read skips the deleted slabs below a live slab row.
+///
+/// The test seeds more tombstones at low `slab_id` than the default
+/// `tombstone_warn_threshold` of 1,000. Live slab rows sit above them, and
+/// the watermark sits between. The read must return no Cassandra warning and
+/// the correct static values.
+#[tokio::test]
+async fn test_segment_reads_skip_low_slab_tombstones() -> Result<()> {
+    /// About the tombstone count of one production segment partition.
+    const TOMBSTONE_COUNT: u32 = 5_000;
+
+    init_test_logging();
+
+    let segment_name = "tombstone_skip_test";
+    let (store, segment_id) = setup_test_store(segment_name).await?;
+    let slab_size = store.segment().slab_size;
+
+    for slab_id in 0..TOMBSTONE_COUNT {
+        let slab = Slab::new(slab_id, slab_size);
+        store.insert_slab(slab).await?;
+        store.delete_slab(slab_id).await?;
+    }
+
+    // Seed live rows above the sweeper's reach.
+    let live_slabs: Vec<SlabId> = (TOMBSTONE_COUNT + 1..=TOMBSTONE_COUNT + 10).collect();
+    for &slab_id in &live_slabs {
+        store.insert_slab(Slab::new(slab_id, slab_size)).await?;
+    }
+
+    let watermark = TOMBSTONE_COUNT;
+    store.set_slab_watermark(Some(watermark)).await?;
+
+    let result = store
+        .session()
+        .execute_unpaged(&store.queries().get_segment, (segment_id,))
+        .await?;
+    let warnings: Vec<&str> = result.warnings().collect();
+    assert!(warnings.is_empty(), "segment read warned: {warnings:?}");
+
+    let (segment, observed_watermark) = store
+        .get_segment()
+        .await?
+        .ok_or_else(|| color_eyre::eyre::eyre!("segment missing after insert"))?
+        .into_parts();
+    assert_eq!(segment.id, segment_id, "segment id");
+    assert_eq!(segment.name, segment_name, "segment name");
+    assert_eq!(segment.slab_size, slab_size, "segment slab size");
+    assert_eq!(observed_watermark, Some(watermark), "slab watermark");
+
+    store.delete_segment().await?;
+    Ok(())
 }

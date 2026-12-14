@@ -123,14 +123,13 @@ fn failed_lower_write_leaves_cache_serving_pre_write_value() -> Result<()> {
     })
 }
 
-/// Drop-safety (F1): `write_resolved` is the one user-droppable write path
-/// (mid-handler `commit()` / `ReadUncommitted` finalize). If the future is
-/// dropped between the durable write landing and the re-warming publish, the
-/// written cell's OLD entry must not survive as a stale warm hit (KV1) — the
-/// pre-call delete leaves it cold, so the next read falls through to the
-/// durable NEW value. Reverting the pre-call delete freezes the stale `A` warm
-/// and makes this test fail (the get would serve `A` with zero lower
-/// reads).
+/// A dropped `write_resolved` future leaves no stale cache entry.
+/// `write_resolved` is the direct write of a `ReadUncommitted` stage. The
+/// future can drop after the durable write and before the publish. The old
+/// entry for the cell must not survive (invariant KV1). The delete before the
+/// call removes it, so the next read goes to durable storage and returns the
+/// new value. The test fails if that delete is removed: the `get` then returns
+/// the stale `A` with zero lower reads.
 #[test]
 fn dropped_write_resolved_leaves_no_stale_entry() -> Result<()> {
     TEST_RUNTIME.block_on(async {

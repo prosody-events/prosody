@@ -12,8 +12,6 @@ use super::*;
 /// it.
 #[test]
 pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -35,20 +33,14 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(1_u8)).await?;
         handle.set(&2, Value::from(2_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-        .map(|b| b.to_vec()),
+        committed_bytes(&store, id, keyset_cell().as_ref())?.map(|b| b.to_vec()),
         Some(tracked_frame(&[1, 2])),
         "a TTL'd map keeps a Tracked keyset, never collapses to Overflowed"
     );
@@ -62,19 +54,13 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event2);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(1_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner()
-        .map(|b| b.to_vec()),
+        committed_bytes(&store, id, keyset_cell().as_ref())?.map(|b| b.to_vec()),
         Some(tracked_frame(&[1, 2])),
         "re-setting a tracked key on a TTL'd map keeps the Tracked frame, never Overflowed"
     );
@@ -85,9 +71,6 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
 /// errors) and is healed by the next set (which writes `Overflowed`).
 #[test]
 pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
-    use bytes::Bytes;
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -103,15 +86,15 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event1);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(1_u8)).await?;
         handle.set(&2, Value::from(2_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
 
     // Corrupt the keyset cell raw (unknown tag).
-    block_on(store.write_resolved(
+    TEST_RUNTIME.block_on(store.write_resolved(
         &collection_ref,
         &[(keyset_cell(), Some(Bytes::from(vec![9_u8])))],
         &[],
@@ -121,7 +104,7 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
     // (no error).
     let read = make_session(&cells, &dedup, &registry, &state_key, read_event(0));
     let read_handle = descriptor.bind(&read).map_err(|e| eyre!("bind: {e}"))?;
-    let items = block_on(collect_map(&read_handle, Direction::Forward))?;
+    let items = TEST_RUNTIME.block_on(collect_map(&read_handle, Direction::Forward))?;
     assert_eq!(
         items,
         vec![(1, Value::from(1_u8)), (2, Value::from(2_u8))],
@@ -134,17 +117,12 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event2);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(9_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the healing set must have written a keyset cell");
     };
     assert_eq!(
@@ -163,9 +141,6 @@ pub(super) fn map_keyset_malformed_frame_degrades_and_heals() -> Result<()> {
 /// directions of the same `is_oversized` boundary.
 #[test]
 pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<()> {
-    use bytes::Bytes;
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -195,13 +170,13 @@ pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<
             ))?)),
         ));
     }
-    block_on(store.write_resolved(&collection_ref, &seed, &[]))?;
+    TEST_RUNTIME.block_on(store.write_resolved(&collection_ref, &seed, &[]))?;
 
     // The oversized Tracked keyset degrades to the full-section scan (yields
     // all 5).
     let read = make_session(&cells, &dedup, &registry, &state_key, read_event(0));
     let read_handle = descriptor.bind(&read).map_err(|e| eyre!("bind: {e}"))?;
-    let items = block_on(collect_map(&read_handle, Direction::Forward))?;
+    let items = TEST_RUNTIME.block_on(collect_map(&read_handle, Direction::Forward))?;
     assert_eq!(
         items.len(),
         5,
@@ -215,17 +190,12 @@ pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(11_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the set must have written a keyset cell");
     };
     assert_eq!(
@@ -242,7 +212,6 @@ pub(super) fn map_keyset_oversized_frame_collapses_before_fast_path() -> Result<
 #[test]
 pub(super) fn map_keyset_byte_ceiling_overflows() -> Result<()> {
     use crate::state::order_codec::Utf8KeyCodec;
-    use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -260,18 +229,13 @@ pub(super) fn map_keyset_byte_ceiling_overflows() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&big_a, Value::from(1_u8)).await?;
         handle.set(&big_b, Value::from(2_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the sets must have written a keyset cell");
     };
     assert_eq!(
@@ -289,8 +253,6 @@ pub(super) fn map_keyset_byte_ceiling_overflows() -> Result<()> {
 /// dirty write set itself.
 #[test]
 pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -310,9 +272,9 @@ pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event1);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&7, Value::from(1_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event1), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event1), &cells, &id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
 
@@ -324,7 +286,7 @@ pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
     let session =
         make_session_with_dirty(&cells, &dedup, &registry, &state_key, event2, dirty.clone());
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&7, Value::from(2_u8)).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
@@ -333,7 +295,7 @@ pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
         !after_reset.iter().any(|(c, _)| *c == keyset_cell()),
         "a non-TTL re-set of a tracked key writes no keyset cell"
     );
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.remove(&7).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
@@ -343,7 +305,7 @@ pub(super) fn map_keyset_subtracts_on_remove() -> Result<()> {
         .find(|(c, _)| *c == keyset_cell())
         .ok_or_else(|| eyre!("remove must rewrite the keyset cell (subtracting the key)"))?;
     assert_eq!(
-        keyset_write.1.as_deref(),
+        keyset_write.1.clone().into_data().as_deref(),
         Some(&tracked_frame(&[])[..]),
         "remove subtracts the last key, leaving an empty Tracked frame"
     );

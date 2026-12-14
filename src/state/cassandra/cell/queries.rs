@@ -193,20 +193,12 @@ cassandra_queries! {
             TABLE_KEYED_STATE_CELL
         ),
 
-        /// Writes Staged with the collection TTL, frozen payload, and event.
-        /// It leaves `prev_data` untouched to avoid a needless tombstone.
+        /// Writes a Staged or a Committed marker row: its payload, event, and
+        /// later ids, with the bound TTL. It leaves `prev_data` untouched to
+        /// avoid a needless tombstone.
         marker_write: (
             "UPDATE $keyspace.{} USING TTL ? \
-             SET data = ?, encoding = ?, version = ?, event = ? \
-             WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \
-             AND kind = ? AND section = ? AND coordinate = ?",
-            TABLE_KEYED_STATE_CELL
-        ),
-
-        /// Writes the committed event and discovery payload with the evidence TTL.
-        committed_write: (
-            "UPDATE $keyspace.{} USING TTL ? \
-             SET data = ?, encoding = ?, version = ?, event = ? \
+             SET data = ?, encoding = ?, version = ?, event = ?, run_dedup_ids = ? \
              WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \
              AND kind = ? AND section = ? AND coordinate = ?",
             TABLE_KEYED_STATE_CELL
@@ -214,7 +206,7 @@ cassandra_queries! {
 
         /// Reads both rows of the marker slice.
         marker_state: (
-            "SELECT coordinate, data, encoding, version, event \
+            "SELECT coordinate, data, encoding, version, event, run_dedup_ids \
              FROM $keyspace.{} \
              WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \
              AND kind = ?",

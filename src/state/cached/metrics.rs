@@ -112,7 +112,7 @@ impl CellMetrics {
                     attributes[1].clone(),
                     attributes[2].clone(),
                     attributes[3].clone(),
-                    KeyValue::new(ERROR_CATEGORY, error.classify_error().as_str()),
+                    KeyValue::new(ERROR_CATEGORY, error.classify_error().label()),
                 ],
             ),
         }

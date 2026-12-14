@@ -7,6 +7,7 @@
 //! left to fall back to.
 
 use super::{NoResponses, Responding, ResponsePolicy};
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::config::{
     ConsumerSetup, LowLatencyMiddlewareConfiguration, TypedConsumerSetup,
 };
@@ -14,7 +15,8 @@ use crate::consumer::error::ConsumerError;
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::topic::FailureTopicMiddleware;
-use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -62,7 +64,7 @@ where
             low_latency_config,
             producer,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             NoResponses,
         )
         .await
@@ -94,7 +96,7 @@ where
             low_latency_config,
             producer,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             Responding::<R, _>::new(router, subsystem),
         )
         .await
@@ -163,7 +165,8 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats, max_uncommitted) =
+            build_typed_state(&setup).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,
@@ -185,6 +188,10 @@ where
         let providers = PartitionProviders {
             triggers: components.trigger,
             state: components.state,
+            strategy: Runs::new(
+                MaxUncommitted::new(setup.consumer, &setup.common.scheduler)
+                    .run_length(&setup.common.scheduler),
+            ),
         };
         let services = StartupServices {
             version: keyed_state.version.clone(),
@@ -192,8 +199,16 @@ where
             heartbeats,
             managers: Arc::clone(&managers),
             owned: keyed_state.owned.clone(),
+            scheduler: Some(&setup.common.scheduler),
+            max_uncommitted,
         };
-        initialize_consumer::<_, _, _, C>(setup.consumer, provider, providers, services, requests)
-            .await
+        initialize_consumer::<_, _, _, C, _>(
+            setup.consumer,
+            provider,
+            providers,
+            services,
+            requests,
+        )
+        .await
     }
 }

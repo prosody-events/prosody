@@ -25,6 +25,17 @@ fn prop_cassandra_batch_read_parity() {
         .quickcheck(ModelProperty(|trace| TEST_RUNTIME.block_on(run(trace))));
 }
 
+/// The Cassandra store and its outside reader accept only listed
+/// provisional cells.
+#[tokio::test]
+async fn cassandra_reader_lists_cells() -> Result<()> {
+    use crate::state::tests::cell_suite::run_reader_lists_cells;
+
+    let fx = fixture().await?;
+    let reader = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
+    run_reader_lists_cells(fx.bottom_store(), reader).await
+}
+
 /// Within-batch duplicate co-observation: a repeated coordinate reuses its
 /// first answer.
 #[tokio::test]

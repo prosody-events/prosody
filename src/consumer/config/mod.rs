@@ -7,7 +7,8 @@ use crate::loader::KafkaLoaderConfiguration;
 use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env, from_vec_env,
+    from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
+    from_vec_env,
 };
 use derive_builder::Builder;
 use std::env::var;
@@ -16,12 +17,14 @@ use thiserror::Error;
 use validator::{Validate, ValidationError};
 
 mod modes;
+pub(crate) mod startup;
 
 pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     PipelineMiddlewareConfiguration,
 };
+pub use startup::StartupError;
 
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";
@@ -52,8 +55,8 @@ const MIN_FETCH_MAX_BYTES: u64 = 1_000_000;
 /// 512 bytes of framing inside a 32-bit size.
 const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
 
-/// Largest `max_uncommitted`. The Kafka loader holds one resolve batch of
-/// permits for each uncommitted message, so it holds at most
+/// Largest `max_uncommitted`, set or derived. The Kafka loader holds one
+/// resolve batch of permits for each uncommitted message, so it holds at most
 /// `MAX_UNCOMMITTED * RESOLVE_FANOUT` permits.
 pub(crate) const MAX_UNCOMMITTED: usize = 1024;
 
@@ -153,7 +156,7 @@ pub struct ConsumerConfiguration {
     /// Maximum number of uncommitted messages.
     ///
     /// Environment variable: `PROSODY_MAX_UNCOMMITTED`
-    /// Default: 64
+    /// Default: derived
     ///
     /// Controls the global limit of decoded messages in flight across all
     /// partitions. A message holds its slot from decode until its offset
@@ -161,13 +164,24 @@ pub struct ConsumerConfiguration {
     /// records wait in librdkafka. See
     /// [`partition_prefetch`](Self::partition_prefetch).
     ///
-    /// The accepted range is 1 to 1,024.
+    /// When runs are on, this value must be at least two times the run
+    /// length, because a run needs room for its own messages and for the
+    /// messages behind it. If it is lower, the consumer does not start. An
+    /// unset `max_run_length` is half of this value, so only a set run length
+    /// can break this rule. A value below `max_concurrency` logs a warning at
+    /// start.
+    ///
+    /// If you do not set it, the consumer uses the largest of 64, two times
+    /// `max_concurrency`, and two times a `max_run_length` that you set. With
+    /// the default settings, the value is 64. Direct mode always uses 64.
+    ///
+    /// The value is from 1 to 1,024.
     #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MAX_UNCOMMITTED\", 64)?",
+        default = "from_option_env(\"PROSODY_MAX_UNCOMMITTED\")?",
         setter(into)
     )]
     #[validate(range(min = 1_usize, max = MAX_UNCOMMITTED))]
-    pub max_uncommitted: usize,
+    pub max_uncommitted: Option<usize>,
 
     /// The bytes that each assigned partition fetches ahead of its handlers.
     ///

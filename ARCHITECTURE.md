@@ -112,7 +112,6 @@ flowchart TD
 
     subgraph ProducerComponents["Producer Components"]
         Producer --> KafkaProducer["<a href='https://github.com/prosody-events/prosody/tree/main/src/producer/mod.rs'>Kafka Producer</a>"]
-        Producer --> ICache["<a href='https://github.com/prosody-events/prosody/tree/main/src/producer/mod.rs'>Idempotence Cache</a>"]
         Producer --> PropP["<a href='https://github.com/prosody-events/prosody/tree/main/src/propagator.rs'>OpenTelemetry Propagator</a>"]
     end
 

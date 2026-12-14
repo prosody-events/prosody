@@ -1,6 +1,8 @@
 //! A collection stores two marker rows. `Staged` lists the residue: the
-//! provisional cells that an interrupted settle leaves behind. `Committed`
-//! carries positive commit evidence. Only a promote writes evidence.
+//! provisional cells that an attempt staged and that no promote or restore
+//! resolved.
+//! `Committed` carries positive commit evidence. Only a promote writes
+//! evidence.
 //!
 //! The frozen payload lists staged coordinates, clear survivors, and touched
 //! collections. Version 2 adds touched collections, the shared evidence TTL,
@@ -26,6 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod payload;
+mod run;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -34,18 +37,27 @@ pub use payload::MarkerPayloadError;
 pub(in crate::state) use payload::{
     decode_marker_payload, encode_committed_payload, encode_marker_payload,
 };
+pub use run::{LaterIds, LaterIdsError};
 pub(crate) use stage::FrozenStage;
 pub use stage::ProvisionalStage;
 
-/// Identifies one stage across all collections of one settle.
+/// Identifies one attempt's stage across all collections of that attempt.
 /// A Committed row certifies a Staged row exactly when their stage ids match.
-/// The event and touched list do not select this decision.
+/// The event and the touched list play no part in the match. Each attempt
+/// creates its own id, so a Committed row certifies only its own attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageId(Uuid);
 
 impl StageId {
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    /// The event of a checkpoint's stage. Its id is this fresh stage id, so it
+    /// names no message, and admission never retires the current event for
+    /// it.
+    pub(crate) fn event(self) -> EventRef {
+        EventRef::Message { dedup_id: self.0 }
     }
 }
 
@@ -85,6 +97,8 @@ pub(crate) struct CommittedMarker {
     pub(crate) event: EventRef,
     pub(crate) dedup: Option<Uuid>,
     pub(crate) touched: Arc<[(StateType, StateName)]>,
+    /// The event's [`LaterIds`].
+    pub(crate) run: LaterIds,
 }
 
 impl CommittedMarker {
@@ -100,6 +114,7 @@ impl From<&EventMarker> for CommittedMarker {
             event: marker.event(),
             dedup: marker.dedup(),
             touched: marker.inner.touched.clone(),
+            run: marker.inner.run.clone(),
         }
     }
 }
@@ -116,33 +131,42 @@ pub(crate) struct ReaderEvidence {
 }
 
 impl ReaderEvidence {
-    pub(crate) fn committed(&self, event: EventRef) -> bool {
-        self.state.staged.as_ref().is_some_and(|staged| {
-            staged.event() == event
-                && (self.staged_committed
-                    || self
-                        .state
-                        .committed
-                        .as_ref()
-                        .is_some_and(|marker| marker.certifies(staged)))
+    /// Whether a reader takes the staged data of the provisional `cell` of
+    /// `event`. It does so only when a certified Staged row of the event lists
+    /// the cell. A late stage write of an earlier attempt can name the same
+    /// event. The certified Staged row does not list its cell. So the reader
+    /// projects the committed value.
+    pub(crate) fn accepts(&self, cell: CellRef<'_>, event: EventRef) -> bool {
+        self.certified()
+            .is_some_and(|staged| staged.event() == event && staged.lists(cell))
+    }
+
+    /// Whether `cell` survives the clears of the certified Staged row.
+    pub(crate) fn survives(&self, cell: CellRef<'_>) -> bool {
+        self.certified().is_none_or(|marker| {
+            marker
+                .clears()
+                .iter()
+                .filter(|clear| clear.section() == cell.section)
+                .all(|clear| {
+                    clear
+                        .survivors()
+                        .binary_search_by(|coordinate| coordinate.as_bytes().cmp(cell.coordinate))
+                        .is_ok()
+                })
         })
     }
 
-    pub(crate) fn survives(&self, cell: CellRef<'_>) -> bool {
-        self.state.staged.as_ref().is_none_or(|marker| {
-            !self.committed(marker.event())
-                || marker
-                    .clears()
-                    .iter()
-                    .filter(|clear| clear.section() == cell.section)
-                    .all(|clear| {
-                        clear
-                            .survivors()
-                            .binary_search_by(|coordinate| {
-                                coordinate.as_bytes().cmp(cell.coordinate)
-                            })
-                            .is_ok()
-                    })
+    /// The Staged row, when the Committed row of this collection, or of
+    /// another collection of the same stage, certifies it.
+    fn certified(&self) -> Option<&EventMarker> {
+        self.state.staged.as_ref().filter(|staged| {
+            self.staged_committed
+                || self
+                    .state
+                    .committed
+                    .as_ref()
+                    .is_some_and(|marker| marker.certifies(staged))
         })
     }
 }
@@ -191,8 +215,8 @@ pub struct SectionClear {
 
 impl SectionClear {
     /// Freezes the ascending coordinates of `section`'s staged cells with
-    /// present data. The session's `finalize` derives survivors from its
-    /// staged record. The stage stores them unchanged; settle and admission
+    /// present data. The session's stage derives survivors from its staged
+    /// record. The stage stores them unchanged; settle and admission
     /// replay them unchanged.
     #[must_use]
     pub(in crate::state) fn frozen(
@@ -210,7 +234,7 @@ impl SectionClear {
     }
 
     /// [`Self::frozen`]'s resolved-shape twin for the direct-apply paths
-    /// (`ReadUncommitted` finalize, the mid-handler `commit()`): survivors are
+    /// (the `ReadUncommitted` stage of an attempt stage or a checkpoint): survivors are
     /// the section's present-data resolved cells. Shares the survivor
     /// definition with `frozen` — only the input shape differs.
     #[must_use]
@@ -271,6 +295,7 @@ struct EventMarkerData {
     touched: Arc<[(StateType, StateName)]>,
     evidence_ttl: CompactDuration,
     dedup: Option<Uuid>,
+    run: LaterIds,
 }
 
 impl EventMarker {
@@ -296,6 +321,7 @@ impl EventMarker {
             touched: Arc::clone(&evidence.touched),
             evidence_ttl: evidence.evidence_ttl,
             dedup: evidence.dedup,
+            run: evidence.run.clone(),
         })
     }
 
@@ -331,6 +357,17 @@ impl EventMarker {
         self.inner.dedup
     }
 
+    /// The event's [`LaterIds`].
+    pub(crate) fn run(&self) -> &LaterIds {
+        &self.inner.run
+    }
+
+    /// This marker with the later ids that its row stores beside the payload.
+    pub(in crate::state) fn with_run(mut self, run: LaterIds) -> Self {
+        Arc::make_mut(&mut self.inner).run = run;
+        self
+    }
+
     /// The owning event.
     #[must_use]
     pub fn event(&self) -> EventRef {
@@ -341,6 +378,14 @@ impl EventMarker {
     #[must_use]
     pub fn staged(&self) -> &[CellKey] {
         &self.inner.staged
+    }
+
+    /// Whether this stage wrote `cell`.
+    pub(crate) fn lists(&self, cell: CellRef<'_>) -> bool {
+        self.inner
+            .staged
+            .binary_search_by(|staged| staged.as_ref().cmp(&cell))
+            .is_ok()
     }
 
     /// Each cleared section with its frozen survivors.
@@ -360,7 +405,7 @@ impl EventMarker {
     }
 }
 
-/// Fields shared by all collection stages of one event.
+/// Fields shared by all collection stages of one attempt.
 /// Committed evidence uses the finite dedup TTL, regardless of collection TTLs.
 /// Interrupted settlement leaves the source uncommitted, so redelivery runs
 /// admission. The dedup TTL bounds that redelivery window.
@@ -372,6 +417,7 @@ pub(crate) struct EventEvidence {
     pub(crate) touched: Arc<[(StateType, StateName)]>,
     pub(crate) evidence_ttl: CompactDuration,
     pub(crate) dedup: Option<Uuid>,
+    pub(crate) run: LaterIds,
 }
 
 /// Sorts `items` ascending and removes duplicates. A sorted input costs one

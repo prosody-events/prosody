@@ -29,10 +29,9 @@ use crate::consumer::extractor::MessageExtractor;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::otel::SpanRelation;
 use crate::peer::response::headers::{RequestHeaders, parse_result_request};
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::subsystem::SubsystemName;
-use crate::{
-    Codec, Key, Offset, Partition, SOURCE_SYSTEM_HEADER, SourceSystem, Topic, related_span,
-};
+use crate::{Codec, Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic, related_span};
 
 #[cfg(test)]
 mod tests;
@@ -190,7 +189,11 @@ fn decode_value<P>(
 
     let parent_context = propagator.extract(&MessageExtractor::new(message));
 
-    let source_system = extract_source_system(message);
+    let source_system = read_header(message, SOURCE_SYSTEM_HEADER);
+    // An empty header carries no identity. The message cache stores a record
+    // without a header as the empty value.
+    let record_id =
+        read_header::<RecordId>(message, RECORD_ID_HEADER).filter(|id| !id.as_str().is_empty());
     let request = read_request(message.headers(), responder);
     let timestamp = resolve_timestamp(message);
 
@@ -219,6 +222,7 @@ fn decode_value<P>(
 
     Some(Arc::new(ConsumerMessageValue {
         source_system,
+        record_id,
         topic,
         partition,
         offset,
@@ -230,22 +234,25 @@ fn decode_value<P>(
     }))
 }
 
-/// Extracts the source system header from a Kafka message.
+/// Reads the text header `name` of a Kafka message.
 ///
 /// Logs an error if the header value is invalid UTF-8 and treats it as absent.
-fn extract_source_system(message: &BorrowedMessage) -> Option<SourceSystem> {
+fn read_header<T: for<'a> From<&'a str>>(message: &BorrowedMessage, name: &str) -> Option<T> {
     match message
         .headers()
         .into_iter()
         .flat_map(|headers| headers.iter())
-        .find(|header| header.key == SOURCE_SYSTEM_HEADER)
+        .find(|header| header.key == name)
         .and_then(|header| header.value)
         .map(str::from_utf8)
         .transpose()
     {
-        Ok(source_system) => source_system.map(SourceSystem::from),
+        Ok(value) => value.map(T::from),
         Err(error) => {
-            error!("invalid source system encoding: {error:#}; ignoring");
+            error!(
+                header = name,
+                "invalid header encoding: {error:#}; ignoring"
+            );
             None
         }
     }

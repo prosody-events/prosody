@@ -5,9 +5,9 @@
 //! it answers with the reloaded record's own request. The defer round trip must
 //! carry the request because the answer follows the message, not the attempt.
 
-use super::super::RespondHandler;
 use super::{
-    Fixture, ResultProbeCodec, offset_tracker, requesting, requesting_under, serialize_count,
+    Fixture, Responding, ResultProbeCodec, offset_tracker, requesting, requesting_under,
+    serialize_count,
 };
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::message::ConsumerRecord;
@@ -17,7 +17,6 @@ use crate::consumer::middleware::defer::decider::TraceBasedDecider;
 use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingTimer, ScriptedHandler, create_test_trigger_with,
 };
@@ -28,7 +27,7 @@ use crate::otel::SpanRelation;
 use crate::peer::response::RequestId;
 use crate::peer::response::frame::FrameResult;
 use crate::peer::response::frame::tests::decode_frame;
-use crate::peer::router::loopback::{TestRouter, paused, peer};
+use crate::peer::router::loopback::{paused, peer};
 use crate::related_span;
 use crate::telemetry::Telemetry;
 use crate::test_util::{captured_spans, named, sampled_remote_context};
@@ -69,10 +68,10 @@ const RELOADED: &str = "load";
 #[derive(Clone)]
 struct RequestLoader;
 
-/// The composition this suite drives: defer outside respond, respond directly
-/// around the leaf.
+/// The composition this suite drives: defer outside the leaf, respond inside
+/// the leaf.
 type DeferStack = MessageDeferHandler<
-    RespondHandler<LeafHandler<ScriptedHandler>, ResultProbeCodec, TestRouter>,
+    Responding<ScriptedHandler>,
     MemoryMessageDeferStore,
     RequestLoader,
     TraceBasedDecider,
@@ -96,7 +95,7 @@ fn a_deferred_reload_answers_with_the_reloaded_request() -> Result<()> {
         let message = requesting(TARGET, REQUEST, KEY)?.into_uncommitted(tracker.take(0).await?);
         EventHandler::on_message(
             &handler,
-            MockEventContext::new().with_timer_tracking(),
+            MockEventContext::new(),
             message,
             DemandType::Normal,
         )
@@ -118,13 +117,7 @@ fn a_deferred_reload_answers_with_the_reloaded_request() -> Result<()> {
             1000,
             TimerType::DeferredMessage,
         ));
-        EventHandler::on_timer(
-            &handler,
-            MockEventContext::new().with_timer_tracking(),
-            timer,
-            DemandType::Normal,
-        )
-        .await;
+        EventHandler::on_timer(&handler, MockEventContext::new(), timer, DemandType::Normal).await;
         drop(handler);
 
         assert_eq!(leaf.call_count(), 2, "the reload re-ran the leaf");
@@ -193,7 +186,7 @@ fn reload_under_a_fresh_timer_trace() -> Result<TraceId> {
         let message = requesting(TARGET, REQUEST, KEY)?.into_uncommitted(tracker.take(0).await?);
         EventHandler::on_message(
             &handler,
-            MockEventContext::new().with_timer_tracking(),
+            MockEventContext::new(),
             message,
             DemandType::Normal,
         )
@@ -207,13 +200,8 @@ fn reload_under_a_fresh_timer_trace() -> Result<TraceId> {
             TimerType::DeferredMessage,
         ));
         async {
-            EventHandler::on_timer(
-                &handler,
-                MockEventContext::new().with_timer_tracking(),
-                timer,
-                DemandType::Normal,
-            )
-            .await;
+            EventHandler::on_timer(&handler, MockEventContext::new(), timer, DemandType::Normal)
+                .await;
         }
         .instrument(dispatch)
         .await;
@@ -239,7 +227,7 @@ fn defer_handler(
     let partition = Partition::from(super::PARTITION);
     let telemetry = Telemetry::new();
     Ok(MessageDeferHandler {
-        handler: RespondHandler::new(LeafHandler::new(leaf), Arc::clone(&fixture.responder)),
+        handler: fixture.leaf(leaf)?,
         loader: RequestLoader,
         store,
         decider: TraceBasedDecider::new(),

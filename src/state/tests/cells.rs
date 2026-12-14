@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::state::store::sorted_unique_coordinates;
+use crate::state::tests::cell_suite::run_reader_lists_cells;
 use crate::state::tests::support::listed;
 use std::collections::BTreeSet;
 
@@ -202,6 +203,17 @@ pub(super) fn prop_memory_batch_read_parity() {
         TEST_RUNTIME.block_on(run_batch_read_parity_trace(store, trace))
     }
     QuickCheck::new().quickcheck(property as fn(BatchReadTrace) -> Result<bool>);
+}
+
+/// The memory store and its outside reader accept only listed provisional
+/// cells.
+#[test]
+fn memory_reader_lists_cells() -> Result<()> {
+    let cells = MemoryCells::new();
+    TEST_RUNTIME.block_on(run_reader_lists_cells(
+        MemoryCellStore::new(cells.clone()),
+        cells,
+    ))
 }
 
 /// Raw-provisional batch parity over the memory store: `provisional_many`

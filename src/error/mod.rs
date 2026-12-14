@@ -49,12 +49,24 @@ pub enum ErrorCategory {
 }
 
 impl ErrorCategory {
-    /// The category's fixed metric label.
-    pub(crate) const fn as_str(self) -> &'static str {
+    /// The lowercase name that metric attributes carry.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Transient => "transient",
             Self::Permanent => "permanent",
             Self::Terminal => "terminal",
+        }
+    }
+
+    /// The severity rank: `Permanent`, then `Transient`, then `Terminal`.
+    /// The most severe failure of several decides how Prosody treats them.
+    #[must_use]
+    pub(crate) const fn severity(self) -> u8 {
+        match self {
+            Self::Permanent => 0,
+            Self::Transient => 1,
+            Self::Terminal => 2,
         }
     }
 }
@@ -114,10 +126,20 @@ impl TryFrom<i32> for ErrorCategory {
 impl RetryAlert {
     /// Returns the level for a failure in `category`.
     pub(crate) fn level(&self, category: ErrorCategory) -> Level {
-        if category != ErrorCategory::Transient && !self.0.swap(true, Ordering::Relaxed) {
-            Level::ERROR
-        } else {
+        if category == ErrorCategory::Transient {
             Level::WARN
+        } else {
+            self.once()
+        }
+    }
+
+    /// Returns the error level for the first call and the warn level for each
+    /// later call.
+    pub(crate) fn once(&self) -> Level {
+        if self.0.swap(true, Ordering::Relaxed) {
+            Level::WARN
+        } else {
+            Level::ERROR
         }
     }
 }

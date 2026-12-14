@@ -11,7 +11,7 @@ use super::{RetryHandler, RetryWaitResult, wait_with_cancellation};
 use crate::Offset;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::{ClassifyError, ErrorCategory, NextAttempt};
+use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt};
 use crate::error::{RetryAlert, log_at};
 use crate::timers::Trigger;
 
@@ -168,9 +168,10 @@ impl<T> RetryHandler<T> {
     ///   on the inner — the inner saw an invocation that returned, and per the
     ///   per-invocation apply-hook contract that attempt is non-final (another
     ///   invocation of the inner is coming), so `after_abort` is the matching
-    ///   hook. That hook receives the EXPIRED pre-verb context (the epoch has
-    ///   already advanced), so its keyed-state ops error `Terminated` — a
-    ///   mid-loop commit of the failed attempt's overlay cannot land.
+    ///   hook. That hook receives the EXPIRED pre-verb context (the reset has
+    ///   already opened the next attempt), so its keyed-state ops error
+    ///   `Terminated`. A mid-loop commit of the failed attempt's overlay
+    ///   cannot become durable.
     /// - For the **final** attempt (the one whose outcome populates the
     ///   returned `Resolution`), this loop does not fire any apply hook on the
     ///   inner. The outer call site is responsible for that one.
@@ -192,9 +193,10 @@ impl<T> RetryHandler<T> {
         AFut: Future<Output = ()>,
     {
         // `run` owns the current dispatch view and drives it across attempt
-        // boundaries. The returned view is the FINAL attempt's context (a fresh
-        // re-pinned Arc for any retried event), which the outer settles on —
-        // never the original the framework may invalidate.
+        // boundaries. It returns the context of the final attempt. For a
+        // retried event, that context is a new redispatched `Arc`. The outer
+        // layer settles on it, not on the original context, which the
+        // framework may invalidate.
         let mut current = context;
         let mut attempt: u32 = 0;
         loop {
@@ -243,21 +245,15 @@ impl<T> RetryHandler<T> {
                     {
                         return (Resolution::Abort(error), current);
                     }
-                    // Attempt boundary, verb-then-hook ordering: clone the stale
-                    // view, run `next_attempt` (which discards this attempt's
-                    // dirty overlay + bumps the epoch under the gate, then
-                    // returns the re-pinned N+1 view), THEN fire the
-                    // intermediate `after_abort` with the now-EXPIRED clone.
-                    // The expired clone is pinned at attempt N while the epoch
-                    // is now N+1, so it is state-dead by construction: a
-                    // mid-loop `commit()` of the failed attempt's overlay from
-                    // that hook errors `Terminated` rather than landing. Per
-                    // the per-invocation apply-hook contract this attempt was
-                    // non-final, so `after_abort` is the matching hook (message
-                    // cancellation is treated as transient — we retry either
-                    // way).
+                    // Clone the stale view. `next_attempt` then restores the
+                    // stage, discards the dirty overlay, opens the next
+                    // attempt, and returns the view of attempt N+1. The hook
+                    // gets the expired clone, so a `commit()` from it fails
+                    // `Terminated`. This attempt was not final, so
+                    // `after_abort` is the matching hook. Message cancellation
+                    // counts as transient.
                     let expired = current.clone();
-                    current = current.next_attempt().await;
+                    current = next_attempt(current).await;
                     apply_abort(expired, error).await;
                 }
                 ErrorCategory::Permanent => {

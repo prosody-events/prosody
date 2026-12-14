@@ -1,26 +1,24 @@
-//! Settled-view discard: on every settle path that did **not** successfully
-//! finalize, the boundary discards this event's uncommitted overlay under the
-//! held closed gate before the apply hook fires, so a hook read — and a leaked
-//! hook-window read — observes fully-settled committed truth with no
-//! aborted-attempt residue, while an explicit mid-handler `commit()` floor
-//! survives. Also pins the apply-hook contract (a hook mutation errors
-//! `SessionClosed`, `rollback()` is an effectless `NoOp`), teardown fencing
-//! (post-`terminate` operations return `Terminated`), and hook-window reads.
+//! When a settle path does not stage successfully, the boundary discards the
+//! uncommitted overlay of the event before the apply hook fires. The closed
+//! gate stays held. A hook read then sees the settled committed state, with
+//! no residue of the failed attempt. A value that a checkpoint (`commit()`)
+//! made durable stays.
+//!
+//! These tests also check the apply-hook contract, the fence after
+//! `terminate`, and hook reads. A hook mutation fails `SessionClosed`.
+//! `rollback()` is a `NoOp`. An operation after `terminate` returns
+//! `Terminated`.
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
-use crate::consumer::middleware::tests::test_support::TestLifecycleAccess;
+use crate::consumer::middleware::tests::test_support::{TestLifecycleAccess, committed_value};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
-use crate::state::cell::Committed;
-use crate::state::cell::Values;
 use crate::state::descriptor::tests::{TestSession, test_session_parts};
 use crate::state::descriptor::{CellStateError, Registered, ValueHandle, value_state};
 use crate::state::memory::MemoryCellStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::store::CellRead;
-use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, EventRef, StateKey, StateName, StateType, StoreOutcome};
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
@@ -213,7 +211,7 @@ async fn two_collections() -> Result<(Ctx, MemoryCellStore, CollectionId, Collec
     assert_eq!(
         floor.commit().await?,
         StoreOutcome::Applied,
-        "the floor commit() must land a durable write",
+        "the floor commit() must make a write durable",
     );
     let pending: Handle = handle(&context, PENDING)?;
     pending.set(json!("pending")).await?;
@@ -229,17 +227,6 @@ async fn two_collections() -> Result<(Ctx, MemoryCellStore, CollectionId, Collec
         StateName::try_new(PENDING)?,
     );
     Ok((context, cell_store, floor_id, pending_id))
-}
-
-/// Whether a collection's Value cell holds any committed bytes on the
-/// durable store — read through a foreign probe event, so a still-buffered
-/// write is invisible.
-async fn durably_present(cell_store: &MemoryCellStore, id: &CollectionId) -> Result<bool> {
-    CellRead::<Values>::read(cell_store, id, value_cell().as_ref())
-        .await
-        .map(|(committed, _)| committed)
-        .map(|c| Committed::into_inner(c).is_some())
-        .map_err(|e| eyre!("committed read: {e}"))
 }
 
 fn guard() -> (RecordingGuard, Arc<AtomicUsize>, Arc<AtomicUsize>) {
@@ -258,11 +245,14 @@ async fn run_and_observe<M: Classify>(
     g: RecordingGuard,
     result: Result<u64, TestError>,
 ) -> Result<HookObservation> {
-    settle(probe, context, g, result).await;
+    if result.is_ok() {
+        let _ = end_attempt(&context, LaterIds::default()).await;
+    }
+    settle(probe, context, One(g, result)).await;
     probe.observation().ok_or_else(|| eyre!("a hook must fire"))
 }
 
-/// Drives one non-finalized arm end to end: buffers the floor+pending,
+/// Drives one unstaged arm end to end: buffers the floor+pending,
 /// settles the probe with `result`, and asserts the settled-view discard,
 /// the commit-now floor, and the apply-hook contract.
 async fn run_arm<M: Classify>(
@@ -277,11 +267,11 @@ async fn run_arm<M: Classify>(
     assert_arm(arm, &obs, &committed, &aborted, commits)?;
     // Durable truth: the floor is committed, the discarded pending is not.
     assert!(
-        durably_present(&cell_store, &floor_id).await?,
+        committed_value(&cell_store, &floor_id).await?.is_some(),
         "{arm}: the commit-now floor is durable",
     );
     assert!(
-        !durably_present(&cell_store, &pending_id).await?,
+        committed_value(&cell_store, &pending_id).await?.is_none(),
         "{arm}: the discarded pending write never became durable",
     );
     Ok(())
@@ -325,17 +315,19 @@ fn assert_arm(
     Ok(())
 }
 
-/// Non-finalized arms — no aborted-overlay residue and the apply-hook
-/// contract, over final Permanent, final Transient,
-/// `Bypassed`, and the direct `abandon` (Terminal). Each fires its hook
-/// after the boundary discards the uncommitted overlay, so the hook sees
-/// `pending == None` (base, residue gone) and `floor == "floor"`
-/// (commit-now floor survived); a hook mutation is fenced `SessionClosed`
-/// and `rollback()` is a `NoOp`; and `pending` is not durable while `floor`
-/// is. Falsify by deleting the `discard_uncommitted` line on the arm under
-/// test in `settle.rs`: `pending` then reads the buffered `"pending"`.
+/// The arms that settle without a promote: final Permanent, final Transient,
+/// and the direct `abandon` (Terminal). The bypassed arm stages first, so it
+/// covers the restore of a staged result.
+///
+/// Each arm fires its hook after the boundary discards the uncommitted
+/// overlay. So the hook sees `pending == None` and `floor == "floor"`, the
+/// checkpointed value. A hook mutation fails `SessionClosed`, and `rollback()`
+/// is a `NoOp`. `pending` is not durable, and `floor` is. Falsify the final
+/// Permanent, final Transient, and terminal arms by deleting the
+/// `discard_dirty` line in `settle` or in `abandon_closed`. Then `pending`
+/// reads the buffered `"pending"`.
 #[tokio::test]
-async fn non_finalized_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
+async fn unstaged_arms_discard_overlay_keeping_commit_floor() -> Result<()> {
     // Final Permanent, final Transient, and Bypassed all commit the guard;
     // the direct abandon (Terminal) aborts it. Each fires a hook.
     run_arm::<AsFinal>(
@@ -360,16 +352,16 @@ async fn non_finalized_arms_discard_overlay_keeping_commit_floor() -> Result<()>
     Ok(())
 }
 
-/// The permanent finalize-**failure** arm (settled-view cleanup plus the
-/// commit-now floor): a Permanent stage
-/// failure hits `StepOutcome::Skip`, which commits defensively but is NOT a
-/// successful finalize — so `finalize` never drained the buffer and the
-/// boundary must discard it under the held permit before the hook. The hook
-/// then sees `pending == None` (residue gone) and the commit-now `floor`
-/// survives. Falsify by deleting the `discard_uncommitted` line in the Skip
-/// arm of `settle_committed`: `pending` reads the buffered `"pending"`.
+/// The rejected-stage arm. A Permanent stage rejection produces a rejected
+/// stage result. Settle restores it and commits, but the attempt stage never drained
+/// the buffer. So the boundary must discard the buffer under the held permit
+/// before the hook. The hook then sees `pending == None`, and the
+/// checkpointed `floor` stays.
+///
+/// Falsify by deleting the `discard_dirty` line in `settle`: `pending` reads
+/// the buffered `"pending"`.
 #[tokio::test]
-async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<()> {
+async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
     use crate::consumer::middleware::tests::test_support::RecordingDedup;
     use crate::consumer::partition::ShutdownPhase;
     use crate::state::MemoryBackend;
@@ -380,17 +372,17 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
     use crate::timers::duration::CompactDuration;
     use tokio::sync::watch;
 
-    type SkipStore = FailingCellStore<MemoryCellStore>;
-    type SkipBackend = MemoryBackend<RecordingDedup, SkipStore>;
-    type SkipSession = KeyedStateSession<SkipBackend, MemoryLoader<Value>>;
+    type RejectingStore = FailingCellStore<MemoryCellStore>;
+    type RejectingBackend = MemoryBackend<RecordingDedup, RejectingStore>;
+    type RejectingSession = KeyedStateSession<RejectingBackend, MemoryLoader<Value>>;
 
     let mut registry = CollectionDefRegistry::default();
     registry.register(&value_state::<JsonCodec>(FLOOR), CollectionDef::new(None))?;
     registry.register(&value_state::<JsonCodec>(PENDING), CollectionDef::new(None))?;
     let registry = Arc::new(registry);
     let dedup = RecordingDedup::new();
-    // Poison PENDING's stage so `settle`'s own `finalize` hits Skip; FLOOR's
-    // mid-handler `commit()` uses `write_resolved` and is untouched.
+    // Poison PENDING's stage so the attempt stage produces a rejected stage. FLOOR's
+    // checkpoint stages under its own name, so the poison misses it.
     let cell_store = FailingCellStore::failing_write_provisional(
         MemoryCellStore::new(MemoryCells::new()),
         StateName::try_new(PENDING)?,
@@ -398,7 +390,7 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
     );
     let (_s, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let (_c, cancel_rx) = watch::channel(false);
-    let session: SkipSession = KeyedStateSession::new(SessionParts {
+    let session: RejectingSession = KeyedStateSession::new(SessionParts {
         cell: cell_store,
         dirty: Arc::new(DirtyStore::new()),
         dedup,
@@ -413,12 +405,10 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
         routes: TopicRoutes::Unpublished,
         termination: TerminationWatch::new(shutdown_rx, cancel_rx),
     });
-    let context = MockEventContext::new()
-        .with_session(session)
-        .with_timer_tracking();
+    let context = MockEventContext::new().with_session(session);
 
     // FLOOR: durable commit-now floor. PENDING: buffered, to be discarded.
-    let floor: ValueHandle<SkipSession, JsonCodec> = context
+    let floor: ValueHandle<RejectingSession, JsonCodec> = context
         .state(Registered::new(value_state::<JsonCodec>(FLOOR)))
         .map_err(|e| eyre!("bind floor: {e}"))?;
     floor.set(json!("floor")).await?;
@@ -431,24 +421,19 @@ async fn permanent_finalize_failure_discards_overlay_keeping_floor() -> Result<(
 
     let (g, committed, aborted) = guard();
     let probe = ViewProbe::<AsFinal>::new();
-    settle(&probe, context, g, Ok(0)).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
+    settle(&probe, context, One(g, Ok(0))).await;
 
     let obs = probe.observation().ok_or_else(|| eyre!("hook fires"))?;
-    // The permanent-skip arm commits defensively.
-    assert_arm(
-        "permanent-finalize-failure",
-        &obs,
-        &committed,
-        &aborted,
-        true,
-    )?;
+    // The rejected-stage arm restores and commits.
+    assert_arm("rejected-stage", &obs, &committed, &aborted, true)?;
     Ok(())
 }
 
-/// Teardown fence plus graceful hook-window read: a current-pin handle
-/// captured before settle reads committed data during the hook window (the
-/// gate is Closed, reads allowed — graceful completion), then errors
-/// `Terminated` once the session is torn down (`terminate`, the sync half
-/// the scope's `Drop` runs). Falsify by dropping the `is_terminated()` term
-/// in `ensure_live`: the post-teardown read returns `Ok` instead.
+/// A hook read works before teardown, and the same read fails after it. A
+/// middleware handle captured before settle reads committed data in the hook
+/// window, because a closed state still allows its reads. It then errors
+/// `Terminated` once the session is torn down (`terminate`, the sync half the
+/// scope's `Drop` runs). Falsify by dropping the `is_terminated()` term in
+/// `ensure_live`: the post-teardown read returns `Ok` instead.
 mod teardown;

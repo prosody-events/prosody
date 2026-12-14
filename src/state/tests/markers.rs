@@ -65,13 +65,9 @@ pub(super) fn prop_resolve_reads_each_marker_once() {
             for direction in [None, Some(Direction::Forward), Some(Direction::Backward)] {
                 store.reset();
                 let lookup = EvidenceLookup::new(&store, &id);
-                assert_eq!(
-                    lookup
-                        .resolve(Cell::Resolved(Committed::<Values>::new(None)))
-                        .await?
-                        .into_inner(),
-                    None
-                );
+                let resolved = Cell::Resolved(Committed::<Values>::new(None));
+                let resolved = lookup.resolve(cell_in(0, 0).as_ref(), resolved).await?;
+                assert_eq!(resolved.into_inner(), None);
                 assert_eq!(store.marker_reads(), 0, "resolved cells need no evidence");
                 let mut keys: Vec<_> = writes.iter().map(|(cell, _)| cell.clone()).collect();
                 if direction == Some(Direction::Backward) {
@@ -84,12 +80,15 @@ pub(super) fn prop_resolve_reads_each_marker_once() {
                 pin_mut!(rows);
                 while let Some(cell) = rows.next().await {
                     let actual = lookup
-                        .resolve(Cell::Provisional(
-                            store
-                                .provisional_cell_at(&id, &cell)
-                                .await?
-                                .ok_or_else(|| eyre!("provisional cell missing"))?,
-                        ))
+                        .resolve(
+                            cell.as_ref(),
+                            Cell::Provisional(
+                                store
+                                    .provisional_cell_at(&id, &cell)
+                                    .await?
+                                    .ok_or_else(|| eyre!("provisional cell missing"))?,
+                            ),
+                        )
                         .await?
                         .into_inner();
                     assert_eq!(actual, expected);

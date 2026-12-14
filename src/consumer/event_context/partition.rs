@@ -1,12 +1,15 @@
 //! Event context state owned by the assigned partition.
 
 use super::{
-    Arc, ArcSwapOption, AsyncFnOnce, CompactDateTime, Educe, Empty, EventContext, EventSession,
-    Future, FutureExt, Instrument, Key, MessageLoader, Registered, RepinProof, ShutdownPhase, Span,
-    StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
+    Arc, ArcSwapOption, AsyncFnOnce, CompactDateTime, DispatchProof, Educe, Empty, EventContext,
+    EventSession, Future, FutureExt, Instrument, Key, MessageLoader, Registered, ShutdownPhase,
+    Span, StateAccessError, StateDescriptor, TerminationSignals, TimerManager, TimerManagerError,
     TimerRequest, TimerType, TriggerStore, display, ready, select, timer_span, watch,
 };
+use crate::batch::BatchAccessError;
 use crate::otel::mark_failed;
+use crate::timers::TimerChange;
+use crate::timers::change::apply;
 
 /// Concrete leaf [`EventContext`] constructed once per event by the
 /// partition loop.
@@ -172,7 +175,7 @@ where
     /// *signal* is shared event-wide but resettable via
     /// [`uncancel`](EventContext::uncancel), so it is not an enduring fence.
     /// Cross-attempt / post-event fencing for keyed-state ops is owned by the
-    /// session (epoch pin, gate, termination), not by this method.
+    /// session (its lifecycle and termination), not by this method.
     ///
     /// Crate-internal: the partition loop is the sole caller, once per event
     /// after dispatch returns. Keeping it off the public [`EventContext`] trait
@@ -195,6 +198,7 @@ where
 {
     type Error = TimerManagerError<T::Error>;
     type Payload = <S::Loader as MessageLoader>::Payload;
+    type SendError = BatchAccessError;
     type State = S;
 
     fn state<DESC>(&self, registered: Registered<DESC>) -> Result<DESC::Handle<S>, StateAccessError>
@@ -211,27 +215,26 @@ where
         registered.descriptor().bind(&inner.session)
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
+    fn redispatch(&self, proof: DispatchProof) -> Self {
         let guard = self.inner.load();
         let Some(inner) = guard.as_ref() else {
-            // Invalidated context: nothing to re-pin, and re-pin must never
-            // resurrect it — return an equally-invalidated (stateless) clone.
+            // An invalidated context has nothing to redispatch. Return a clone
+            // that is also invalidated, so the redispatch never revives it.
             return self.clone();
         };
-        // A FRESH outer `Arc<ArcSwapOption<Inner>>`: leaked clones of the prior
-        // context share the OLD Arc (old session, old pin) and stay fenced,
-        // while the re-pinned session shares the SAME `SessionInner`
-        // (dirty/gate/oracle/epoch) — only its `pinned` epoch differs.
-        let repinned = Inner {
+        // Build a new outer `Arc`. A leaked clone of the old context keeps the
+        // old `Arc`, so it keeps the old scope. The new session shares the
+        // same `SessionInner`. Only its scope differs.
+        let rebuilt = Inner {
             key: inner.key.clone(),
             shutdown_rx: inner.shutdown_rx.clone(),
             message_cancel_tx: inner.message_cancel_tx.clone(),
             message_cancel_rx: inner.message_cancel_rx.clone(),
             timers: inner.timers.clone(),
-            session: inner.session.repin(proof),
+            session: inner.session.in_middleware(proof),
         };
         Self {
-            inner: Arc::new(ArcSwapOption::new(Some(Arc::new(repinned)))),
+            inner: Arc::new(ArcSwapOption::new(Some(Arc::new(rebuilt)))),
         }
     }
 
@@ -361,6 +364,21 @@ where
             inner.timers.unschedule_all(&inner.key, timer_type).await
         })
         .await
+    }
+
+    /// Applies the change under the shutdown watch only. The timeout cancels
+    /// an attempt whose handler call overran, and the held timers of that call
+    /// must still apply.
+    async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
+        let Some(inner) = self.inner.load_full() else {
+            return Err(TimerManagerError::InvalidContext);
+        };
+        let mut shutdown_rx = inner.shutdown_rx.clone();
+        select! {
+            biased;
+            _ = shutdown_rx.wait_for(|v| *v >= ShutdownPhase::Cancelling) => Err(TimerManagerError::Shutdown),
+            result = apply(&inner.timers, &inner.key, change) => result,
+        }
     }
 
     fn scheduled(

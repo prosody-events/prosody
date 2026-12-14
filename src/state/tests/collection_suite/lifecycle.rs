@@ -136,15 +136,17 @@ pub(super) async fn run_map_trace_inner(
     .await
 }
 
-/// Map TTL keyset-refresh (what `finalize` stages): on a collection **with a
-/// TTL**, every `set` buffers the keyset cell — even a re-set of an
-/// already-tracked key, and even once the map has overflowed — so its TTL is
-/// refreshed and the keyset outlives every entry. Runs multiple committed
-/// events over a fresh per-event dirty workspace so a later set lands over a
-/// *committed* keyset: the case a single-event snapshot cannot reach, because
-/// the first set always seeds the keyset into the dirty overlay, masking a
-/// suppressed-refresh regression on the no-write fast paths (already-tracked
-/// and `Overflowed`, both reached with pool 5 / limit 3).
+/// A Map with a TTL refreshes its keyset on every `set`. Every `set` buffers
+/// the keyset cell, also for a key that the keyset already tracks and also
+/// after the map overflowed. So the TTL of the keyset stays ahead of every
+/// entry.
+///
+/// The test runs several committed events. Each event gets a fresh dirty store,
+/// so a later `set` meets a *committed* keyset. A single-event snapshot cannot
+/// reach that case, because the first `set` always seeds the keyset into the
+/// dirty store. That seed would hide a missing refresh on the paths that write
+/// nothing: a tracked key and an `Overflowed` map. Pool 5 and limit 3 reach
+/// both paths.
 pub(crate) async fn run_map_ttl_keyset_refresh_trace(trace: MapTrace) -> Result<bool> {
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -198,7 +200,7 @@ pub(crate) async fn run_map_ttl_keyset_refresh_trace(trace: MapTrace) -> Result<
                 }
             }
         }
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, &id).await?;
     }
     Ok(true)
 }
@@ -262,7 +264,7 @@ pub(crate) async fn run_map_keyset_exact_trace(trace: MapTrace) -> Result<bool> 
                 }
             }
         }
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
 
         // The committed keyset must be exactly the live key set: a present
         // frame must equal `tracked_frame(live)`; an absent keyset is the

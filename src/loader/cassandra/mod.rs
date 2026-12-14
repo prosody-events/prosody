@@ -25,22 +25,22 @@ pub(crate) mod row;
 #[cfg(test)]
 mod tests;
 
-use row::{MessageRow, StoredRow};
+use row::{MessageRow, NO_RECORD_ID, StoredRow};
 
 cassandra_queries! {
     /// Prepared statements for the message cache table.
     pub struct MessageCacheQueries {
         /// Reads one cached record.
         select: (
-            "SELECT key, timestamp, source_system, payload, request, span \
+            "SELECT key, timestamp, source_system, payload, request, span, record_id \
              FROM $keyspace.{} WHERE topic = ? AND partition = ? AND offset = ? AND format = ?",
             TABLE_MESSAGE_CACHE
         ),
         /// Writes one cached record with a TTL.
         insert: (
             "INSERT INTO $keyspace.{} (topic, partition, offset, key, timestamp, \
-             source_system, format, payload, request, span) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+             source_system, format, payload, request, span, record_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_MESSAGE_CACHE
         ),
     }
@@ -73,7 +73,8 @@ impl<C: Codec> CassandraTier<C> {
         })
     }
 
-    /// Writes the row of `record`. An absent column binds unset.
+    /// Writes the row of `record`. An absent column binds unset, except
+    /// `record_id`, which always has a value.
     async fn write(
         &self,
         record: &DecodedRecord<C::Payload>,
@@ -95,6 +96,7 @@ impl<C: Codec> CassandraTier<C> {
                     MaybeUnset::from_option(row.payload.as_ref()),
                     MaybeUnset::from_option(row.request.as_ref()),
                     MaybeUnset::from_option(row.span.as_ref()),
+                    row.record_id.as_deref().unwrap_or(NO_RECORD_ID),
                     self.ttl.seconds(),
                 ),
             )
@@ -120,7 +122,8 @@ impl<C: Codec> CassandraTier<C> {
             .maybe_first_row::<StoredRow>()?)
     }
 
-    /// Reads and decodes the record at `coordinates`.
+    /// Reads and decodes the record at `coordinates`. A row whose identity
+    /// header is unknown reads as `None`, so the load reads Kafka.
     async fn read(
         &self,
         coordinates: Coordinates,
@@ -128,7 +131,9 @@ impl<C: Codec> CassandraTier<C> {
         let Some(row) = self.read_row(coordinates).await? else {
             return Ok(None);
         };
-        let row = MessageRow::try_from(row)?;
+        let Some(row) = MessageRow::stored(row)? else {
+            return Ok(None);
+        };
         Ok(Some(row.decode::<C>(coordinates, self.store.propagator())?))
     }
 }

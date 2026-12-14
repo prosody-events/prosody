@@ -5,12 +5,14 @@
 use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
+use crate::consumer::partition::Singles;
 use crate::consumer::storage::StoreCreationError;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};
@@ -98,6 +100,8 @@ where
             heartbeats,
             managers,
             owned: keyed_state.owned.clone(),
+            scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(consumer_config),
         };
 
         match (consumer_config.mock, trigger_store_config) {
@@ -152,12 +156,13 @@ where
         MemoryLoader::new(),
         Routes::Unpublished,
     );
-    initialize_consumer::<_, _, _, C>(
+    initialize_consumer::<_, _, _, C, _>(
         consumer,
         handler,
         PartitionProviders {
             triggers: trigger,
             state,
+            strategy: Singles,
         },
         services,
         None,

@@ -1,0 +1,200 @@
+//! Prosody's own batches: the sends and the application timer calls that a
+//! handler makes through its context, and the answers of its calls. The leaf
+//! handler holds them while the handler runs, and flushes them in phase 1
+//! beside the user's objects.
+
+mod answer;
+mod send;
+
+pub use answer::Answer;
+pub(crate) use answer::{Unsent, hold_answer};
+pub(crate) use send::Sends;
+pub use send::{EnqueueError, Outbox, Record};
+
+use super::CancelSignal;
+use super::error::PhaseFailure;
+use super::method::flush_held;
+use crate::Topic;
+use crate::consumer::event_context::EventContext;
+use crate::error::ClassifyError;
+use crate::record::Sender;
+use crate::timers::TimerChange;
+use crate::timers::datetime::CompactDateTime;
+use answer::{Answers, deliver_all};
+use futures::future::{OptionFuture, join3};
+use smallvec::SmallVec;
+use std::hash::Hasher;
+use std::mem::take;
+use uuid::Uuid;
+use xxhash_rust::xxh3::Xxh3Default;
+
+/// The held work of one attempt.
+///
+/// A commit moves the work since the last commit out as one [`Unflushed`]
+/// value, which one flush takes by value. No held call or record can flush
+/// twice, and a call during that flush joins the next value.
+///
+/// The attempt keeps all of its timer calls, because `scheduled()` reads
+/// through them. That read is exact while an [`Unflushed`] value flushes. A
+/// held timer call changes the scheduled state of its time. A clear changes
+/// the state of every time.
+#[derive(Default)]
+pub(crate) struct HeldWork {
+    unflushed: Unflushed,
+    attempt_timers: TimerChange,
+    call: CallSends,
+}
+
+/// The sends of the running handler call, which give the positions of its
+/// records. One call handles one event, so a retry or a split counts its
+/// sends from zero. An identical record at the same position then repeats its
+/// derived identity.
+#[derive(Default)]
+struct CallSends {
+    /// The send source of the call's event. See
+    /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
+    source: Uuid,
+    /// The count of records for each hash of a topic and key so far. A call
+    /// sends to few keys, so a scan finds the count. Two keys whose hashes
+    /// match share a count. Their positions still repeat on a retry, and
+    /// their identities still differ, because each identity hashes its topic
+    /// and key.
+    counts: SmallVec<[(u64, u32); 1]>,
+}
+
+/// The work that one flush applies: the records, the timer calls, and the
+/// answers since the last commit. `timers` is `None` when the handler made no
+/// timer call.
+///
+/// Do not put the work of a failed flush back: the attempt fails, and a
+/// retry holds the work again.
+#[derive(Default)]
+pub(crate) struct Unflushed {
+    sends: Sends,
+    timers: Option<TimerChange>,
+    answers: Answers,
+}
+
+impl HeldWork {
+    /// Starts the call of the event `source`.
+    pub(crate) fn start_call(&mut self, source: Uuid) {
+        self.call = CallSends {
+            source,
+            counts: SmallVec::new(),
+        };
+    }
+
+    /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
+    /// send of the call takes one, also a send whose payload has an event id.
+    pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
+        let sends = self.call.count(topic, key);
+        Sender::Handler {
+            source: self.call.source,
+            sends,
+        }
+    }
+
+    /// Holds `record` after the others.
+    pub(crate) fn push(&mut self, record: Record) {
+        self.unflushed.sends.push(record);
+    }
+
+    /// Holds the answer of a call after the others.
+    pub(crate) fn answer(&mut self, answer: Answer) {
+        self.unflushed.answers.push(answer);
+    }
+
+    /// Holds a timer call. `call` adds it to the change of the attempt and to
+    /// the change that the next flush writes. Each change keeps its own
+    /// entries. Most attempts hold one timer, so both stay inline.
+    pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
+        call(&mut self.attempt_timers);
+        call(self.unflushed.timers.get_or_insert_default());
+    }
+
+    /// Applies every held timer call of the attempt to `times`, a read of
+    /// the store.
+    pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
+        self.attempt_timers.read(times);
+    }
+
+    /// Whether no work waits for a flush.
+    pub(crate) fn is_empty(&self) -> bool {
+        let unflushed = &self.unflushed;
+        unflushed.sends.is_empty() && unflushed.timers.is_none() && unflushed.answers.is_empty()
+    }
+
+    /// Moves out the work since the last commit.
+    pub(crate) fn take_unflushed(&mut self) -> Unflushed {
+        take(&mut self.unflushed)
+    }
+}
+
+impl CallSends {
+    /// Counts a send to `topic` and `key`. Returns the count of earlier
+    /// sends of the call to them.
+    fn count(&mut self, topic: Topic, key: &str) -> u32 {
+        let mut hasher = Xxh3Default::new();
+        for part in [topic.as_bytes(), key.as_bytes()] {
+            hasher.write_u32(part.len() as u32);
+            hasher.write(part);
+        }
+        let hash = hasher.finish();
+        if let Some((_, sends)) = self.counts.iter_mut().find(|(held, _)| *held == hash) {
+            *sends += 1;
+            return *sends - 1;
+        }
+        self.counts.push((hash, 1));
+        0
+    }
+}
+
+impl Unflushed {
+    /// Delivers only the answers, and drops the other work. An attempt whose
+    /// commit failed after an `Ok` call calls it, so that call still answers.
+    pub(crate) async fn answer<P, O>(self, outbox: &O, cancel: CancelSignal<'_>)
+    where
+        O: Outbox<P>,
+    {
+        if !self.answers.is_empty() {
+            deliver_all(self.answers, outbox, cancel).await;
+        }
+    }
+
+    /// Flushes the sends, the timer calls, and the answers concurrently. A
+    /// part with no work does not run. Returns the more severe failure. An
+    /// answer that does not arrive is no failure of the flush.
+    pub(crate) async fn flush<C, O, F>(
+        self,
+        context: &C,
+        outbox: &O,
+        cancel: CancelSignal<'_>,
+    ) -> Option<PhaseFailure<F>>
+    where
+        C: EventContext,
+        O: Outbox<C::Payload>,
+    {
+        let Self {
+            sends,
+            timers,
+            answers,
+        } = self;
+        let sends = (!sends.is_empty())
+            .then(|| flush_held("prosody::send", cancel, sends.flush(outbox, cancel)));
+        let timers = timers
+            .as_ref()
+            .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));
+        let answers = (!answers.is_empty()).then(|| deliver_all(answers, outbox, cancel));
+        let (sends, timers, _answers) = join3(
+            OptionFuture::from(sends),
+            OptionFuture::from(timers),
+            OptionFuture::from(answers),
+        )
+        .await;
+        sends
+            .flatten()
+            .into_iter()
+            .chain(timers.flatten())
+            .max_by_key(|failure| failure.classify_error().severity())
+    }
+}

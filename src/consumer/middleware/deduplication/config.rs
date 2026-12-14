@@ -6,9 +6,7 @@ use std::time::Duration;
 use validator::Validate;
 
 use crate::cassandra::validate_ttl;
-use crate::util::{
-    DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_duration_env_with_fallback, from_env_with_fallback,
-};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
 
 /// Environment variable controlling the deduplication hash version.
 ///
@@ -21,14 +19,12 @@ pub const IDEMPOTENCE_VERSION_ENV: &str = "PROSODY_IDEMPOTENCE_VERSION";
 /// unset.
 pub const DEFAULT_IDEMPOTENCE_VERSION: &str = "1";
 
-/// Default dedup cache capacity as a non-zero value, derived from the shared
-/// [`DEFAULT_IDEMPOTENCE_CACHE_SIZE`]. Deduplication is mandatory in every
-/// mode. The cache cannot be disabled by setting the capacity to zero.
-const DEFAULT_DEDUP_CACHE_CAPACITY: NonZeroUsize =
-    match NonZeroUsize::new(DEFAULT_IDEMPOTENCE_CACHE_SIZE) {
-        Some(capacity) => capacity,
-        None => NonZeroUsize::MIN,
-    };
+/// Default dedup cache capacity. Deduplication is mandatory in every mode.
+/// The cache cannot be disabled by setting the capacity to zero.
+const DEFAULT_DEDUP_CACHE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(8192) {
+    Some(capacity) => capacity,
+    None => NonZeroUsize::MIN,
+};
 
 /// Configuration for the deduplication middleware.
 #[derive(Builder, Clone, Debug, Validate)]

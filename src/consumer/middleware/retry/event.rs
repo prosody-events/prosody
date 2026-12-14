@@ -5,6 +5,9 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::{One, abort};
+use crate::error::RetryAlert;
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -43,17 +46,44 @@ async fn finish<T, C, G>(
     G: Uncommitted + Send,
     T: SettlementHandler,
 {
-    // Settle on the FINAL dispatch context (a fresh re-pinned Arc for a
+    // Settle on the FINAL dispatch context (a fresh redispatched Arc for a
     // retried event), not the original `context`: a leaked attempt-1 clone
     // could have invalidated the original's shared Arc, which would strand
     // the real attempt's dirty overlay at settle.
     match resolution {
-        Resolution::Commit(result) => settle(handler, final_ctx, uncommitted, result).await,
-        Resolution::Abort(error) => {
-            // Terminal abort: nothing staged (the receipt never minted),
-            // and abandon touches no state.
-            abandon(handler, final_ctx, uncommitted, Err(error)).await;
+        Resolution::Commit(result) => {
+            settle(handler, final_ctx, One(uncommitted, result)).await;
         }
+        Resolution::Abort(error) => {
+            // Abort, from a terminal error or shutdown: abandon leaves any
+            // stage result to admission.
+            abandon(handler, final_ctx, abort([uncommitted], [Err(error)])).await;
+        }
+    }
+}
+
+/// A run is one attempt. A failed run splits, and each message then gets its
+/// own retries alone. The dispatch of the run logs a run that a terminal
+/// error abandons, because the layers of a stack can nest. It logs through
+/// the abort alert of this layer. This layer is the outermost retry layer,
+/// because it does not delegate.
+impl<T> RunHandler for RetryHandler<T>
+where
+    T: RunHandler,
+{
+    fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_run(context, run)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.message)
     }
 }
 

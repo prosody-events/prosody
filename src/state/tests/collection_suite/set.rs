@@ -108,7 +108,7 @@ async fn assert_batch(input: &MapGetManyInput, constraints: StreamConstraints) -
         model.insert(member);
     }
     if input.commit {
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &dedup,
             event_dedup(event),

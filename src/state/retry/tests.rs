@@ -39,7 +39,7 @@ async fn retry_step_alerts_once_for_a_failure_that_does_not_heal() {
                 },
             )
             .await;
-            let skipped = matches!(outcome, StepOutcome::Skip);
+            let skipped = matches!(outcome, StepOutcome::Skip(_));
             assert_eq!(
                 skipped,
                 category == ErrorCategory::Permanent,

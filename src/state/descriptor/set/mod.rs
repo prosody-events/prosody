@@ -202,9 +202,7 @@ where
 
     /// Reports whether the set has no live members.
     ///
-    /// This reads the member section, not the keyset. After a split commit
-    /// leaves keyset residue, it can report a live member that `keys` does not
-    /// list.
+    /// This reads the member section, not the keyset.
     ///
     /// # Errors
     ///

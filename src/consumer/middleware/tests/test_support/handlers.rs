@@ -1,5 +1,9 @@
 use super::*;
+use crate::state::session::MarkerAccessExt;
+use quanta::Mock;
 use std::future::ready;
+use std::marker::PhantomData;
+use std::time::Duration;
 use tokio::sync::TryAcquireError;
 
 /// Test error carrying its classification. Display matches the per-file
@@ -76,10 +80,10 @@ pub enum ScriptedHook {
     AfterAbort(Result<(), ErrorCategory>),
 }
 
-/// Scripted `FallibleHandler` double: succeeds, fails a fixed sequence then
-/// succeeds, or fails every call; counts calls, records demand types and hook
-/// firings, and can request shutdown on invocation (simulating shutdown
-/// mid-handler).
+/// A scripted `FallibleHandler` double. It succeeds, fails a fixed sequence
+/// then succeeds, or fails every call. It counts calls, records demand types
+/// and hooks, and can request shutdown or advance a mock clock on each
+/// invocation.
 #[derive(Clone)]
 pub struct ScriptedHandler {
     /// Remaining scripted failures, consumed front-first; empty ⇒ succeed.
@@ -91,8 +95,12 @@ pub struct ScriptedHandler {
     excisions: Arc<AtomicUsize>,
     demand_types: Arc<Mutex<Vec<DemandType>>>,
     hooks: Arc<Mutex<Vec<ScriptedHook>>>,
+    /// The send source of each timer call whose context has a session.
+    send_sources: Arc<Mutex<Vec<Uuid>>>,
     /// When set, `request_shutdown()` fires on every invocation.
     shutdown_on_call: Option<MockEventContext>,
+    /// When set, every invocation advances the mock clock by the duration.
+    advance: Option<(Arc<Mock>, Duration)>,
 }
 
 impl ScriptedHandler {
@@ -106,7 +114,9 @@ impl ScriptedHandler {
             excisions: Arc::default(),
             demand_types: Arc::default(),
             hooks: Arc::default(),
+            send_sources: Arc::default(),
             shutdown_on_call: None,
+            advance: None,
         }
     }
 
@@ -135,6 +145,13 @@ impl ScriptedHandler {
         self
     }
 
+    /// Advance `mock` by `elapsed` at every invocation.
+    #[must_use]
+    pub fn with_clock_advance(mut self, mock: Arc<Mock>, elapsed: Duration) -> Self {
+        self.advance = Some((mock, elapsed));
+        self
+    }
+
     /// How many times the handler was invoked.
     #[must_use]
     pub fn call_count(&self) -> usize {
@@ -153,6 +170,13 @@ impl ScriptedHandler {
         self.demand_types.lock().clone()
     }
 
+    /// The send source of each timer call, in order. See
+    /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
+    #[must_use]
+    pub fn send_sources(&self) -> Vec<Uuid> {
+        self.send_sources.lock().clone()
+    }
+
     /// The hook firings recorded so far, in order.
     #[must_use]
     pub fn hook_events(&self) -> Vec<ScriptedHook> {
@@ -167,6 +191,9 @@ impl ScriptedHandler {
         self.hooks.lock().push(ScriptedHook::Invoke(demand_type));
         if let Some(ctx) = &self.shutdown_on_call {
             ctx.request_shutdown();
+        }
+        if let Some((mock, elapsed)) = &self.advance {
+            mock.increment(*elapsed);
         }
         if let Some(category) = self.sticky {
             return Err(TestError(category));
@@ -199,13 +226,16 @@ impl FallibleHandler for ScriptedHandler {
 
     fn on_timer<C>(
         &self,
-        _context: C,
+        context: C,
         _trigger: Trigger,
         demand_type: DemandType,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>>
     where
         C: EventContext<Payload = Self::Payload>,
     {
+        if let Ok(marker) = context.marker_identity() {
+            self.send_sources.lock().push(marker.send_source());
+        }
         ready(self.dispatch(demand_type))
     }
 
@@ -249,15 +279,21 @@ impl SettlementHandler for ScriptedHandler {
     }
 }
 
-/// Probe leaf whose settlement classification is `Bypassed` for every
-/// result, so a wrapper's delegating rows are provably delegating in the
-/// classification tables — a wrapper hardcoding `Final` fails against it.
-#[derive(Clone)]
-pub struct BypassedHandler;
+/// A probe leaf that classifies every result `Bypassed`. A wrapper that
+/// delegates keeps `Bypassed` in the classification tables. A wrapper that
+/// hardcodes `Final` fails against it. `O` is its output, so a wrapper that
+/// needs a leaf output can probe it too.
+pub struct BypassedHandler<O = ()>(PhantomData<fn() -> O>);
 
-impl FallibleHandler for BypassedHandler {
+impl<O> Clone for BypassedHandler<O> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<O: Default + Send + 'static> FallibleHandler for BypassedHandler<O> {
     type Error = TestError;
-    type Output = ();
+    type Output = O;
     type Payload = Value;
 
     fn on_excise<C>(
@@ -269,7 +305,7 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     fn on_message<C>(
@@ -281,7 +317,7 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     fn on_timer<C>(
@@ -293,193 +329,14 @@ impl FallibleHandler for BypassedHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(Ok(()))
+        ready(Ok(O::default()))
     }
 
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for BypassedHandler {
+impl<O: Default + Send + 'static> SettlementHandler for BypassedHandler<O> {
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
         Settlement::Bypassed
-    }
-}
-
-/// Wraps `value` in a `ConsumerMessage` holding a fresh capacity permit.
-///
-/// Surfaces the (never-in-practice) permit-acquisition failure rather than
-/// swallowing it, per the testing rules.
-pub fn create_test_message_from<P>(
-    value: ConsumerMessageValue<P>,
-) -> color_eyre::Result<ConsumerMessage<P>> {
-    let semaphore = Arc::new(Semaphore::new(10));
-    let permit = semaphore.try_acquire_owned()?;
-    Ok(ConsumerMessage::new(value, Span::current(), permit))
-}
-
-/// [`create_test_message_from`] over the default value (topic `test-topic`,
-/// partition 0, offset 0, key `test-key`).
-pub fn create_test_message() -> color_eyre::Result<ConsumerMessage<Value>> {
-    create_test_message_from(ConsumerMessageValue::default())
-}
-
-/// A trigger with the given key, fire time (seconds), and type.
-#[must_use]
-pub fn create_test_trigger_with(key: &str, time: u32, timer_type: TimerType) -> Trigger {
-    Trigger::for_testing(Arc::from(key), CompactDateTime::from(time), timer_type)
-}
-
-/// Guard recording whether the trigger committed or aborted.
-pub struct RecordingTimerGuard {
-    committed: Arc<AtomicUsize>,
-    aborted: Arc<AtomicUsize>,
-}
-
-impl Uncommitted for RecordingTimerGuard {
-    async fn commit(self) {
-        self.committed.fetch_add(1, Ordering::SeqCst);
-    }
-
-    async fn abort(self) {
-        self.aborted.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Minimal [`UncommittedTimer`](crate::timers::UncommittedTimer) over a fixed
-/// trigger, so a timer dispatch can run through `EventHandler::on_timer` and
-/// its settle sequence. Returns `(timer, committed, aborted)` counters.
-pub struct RecordingTimer {
-    trigger: Trigger,
-    committed: Arc<AtomicUsize>,
-    aborted: Arc<AtomicUsize>,
-}
-
-impl RecordingTimer {
-    /// A timer over `trigger` plus its shared commit/abort counters.
-    #[must_use]
-    pub fn new(trigger: Trigger) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let committed = Arc::new(AtomicUsize::new(0));
-        let aborted = Arc::new(AtomicUsize::new(0));
-        (
-            Self {
-                trigger,
-                committed: committed.clone(),
-                aborted: aborted.clone(),
-            },
-            committed,
-            aborted,
-        )
-    }
-}
-
-impl Keyed for RecordingTimer {
-    type Key = Key;
-
-    fn key(&self) -> &Self::Key {
-        &self.trigger.key
-    }
-}
-
-impl Uncommitted for RecordingTimer {
-    async fn commit(self) {
-        self.committed.fetch_add(1, Ordering::SeqCst);
-    }
-
-    async fn abort(self) {
-        self.aborted.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl UncommittedTimer for RecordingTimer {
-    type CommitGuard = RecordingTimerGuard;
-
-    fn time(&self) -> CompactDateTime {
-        self.trigger.time
-    }
-
-    fn timer_type(&self) -> TimerType {
-        self.trigger.timer_type
-    }
-
-    fn span(&self) -> Span {
-        Span::current()
-    }
-
-    fn into_inner(self) -> (Trigger, Self::CommitGuard) {
-        let guard = RecordingTimerGuard {
-            committed: self.committed.clone(),
-            aborted: self.aborted.clone(),
-        };
-        (self.trigger, guard)
-    }
-}
-
-/// [`create_test_trigger_with`] over defaults: `test-key`, t=1000, default
-/// type.
-#[must_use]
-pub fn create_test_trigger() -> Trigger {
-    create_test_trigger_with("test-key", 1000, TimerType::default())
-}
-
-/// Outcome a scripted defer `OutcomeHandler` returns for its next dispatch.
-#[derive(Clone, Copy, Debug)]
-pub enum HandlerOutcome {
-    /// Handler succeeds.
-    Success,
-    /// Handler fails with a permanent error.
-    Permanent,
-    /// Handler fails with a transient error.
-    Transient,
-}
-
-impl HandlerOutcome {
-    /// The `FallibleHandler` result this outcome dictates.
-    pub fn into_result(self) -> Result<(), OutcomeError> {
-        match self {
-            Self::Success => Ok(()),
-            Self::Permanent => Err(OutcomeError::Permanent),
-            Self::Transient => Err(OutcomeError::Transient),
-        }
-    }
-}
-
-/// Error a scripted [`HandlerOutcome`] dictates. Two variants only: the defer
-/// suites never script a Terminal failure (the old struct's dead Terminal arm
-/// was unreachable on both sides).
-#[derive(Clone, Copy, Debug, Error)]
-pub enum OutcomeError {
-    /// A permanent handler failure.
-    #[error("permanent test error")]
-    Permanent,
-    /// A transient handler failure.
-    #[error("transient test error")]
-    Transient,
-}
-
-impl ClassifyError for OutcomeError {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Permanent => ErrorCategory::Permanent,
-            Self::Transient => ErrorCategory::Transient,
-        }
-    }
-}
-
-/// One-shot outcome slot shared by the defer `OutcomeHandler`s: the harness
-/// sets the next outcome before each dispatch; taking it defaults to
-/// [`HandlerOutcome::Success`].
-#[derive(Clone, Debug, Default)]
-pub struct OutcomeSlot(Arc<Mutex<Option<HandlerOutcome>>>);
-
-impl OutcomeSlot {
-    /// Queues the outcome for the next dispatch.
-    pub fn set(&self, outcome: HandlerOutcome) {
-        *self.0.lock() = Some(outcome);
-    }
-
-    /// Takes the queued outcome, defaulting to Success when none was set.
-    #[must_use]
-    pub fn take(&self) -> HandlerOutcome {
-        self.0.lock().take().unwrap_or(HandlerOutcome::Success)
     }
 }

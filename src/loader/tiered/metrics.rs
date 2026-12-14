@@ -35,7 +35,7 @@ pub(super) fn load<T, E: ClassifyError>(
 ) {
     let outcome = match result {
         Ok(_) => "ok",
-        Err(error) => error.classify_error().as_str(),
+        Err(error) => error.classify_error().label(),
     };
     LOAD_DURATION.record(
         started.elapsed().as_secs_f64(),

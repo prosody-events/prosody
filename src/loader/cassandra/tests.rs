@@ -22,7 +22,7 @@ use crate::test_util::{
 use bytes::Bytes;
 use chrono::DateTime;
 use color_eyre::Result;
-use color_eyre::eyre::{ensure, eyre};
+use color_eyre::eyre::{bail, ensure, eyre};
 use quickcheck::QuickCheck;
 use serde_json::json;
 use std::collections::HashMap;
@@ -48,6 +48,7 @@ fn a_record_row_is_frozen() -> Result<()> {
     ];
     let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
         source_system: Some("orders-service".into()),
+        record_id: Some("event-1".into()),
         topic: Topic::from("orders"),
         partition: 3,
         offset: 42,
@@ -65,6 +66,7 @@ fn a_record_row_is_frozen() -> Result<()> {
         timestamp: DateTime::from_timestamp_millis(1_700_000_000_123)
             .ok_or_else(|| eyre!("time"))?,
         source_system: Some("orders-service".to_owned()),
+        record_id: Some("event-1".to_owned()),
         payload: Some((Encoding::Raw, Bytes::from_static(br#"{"id":1}"#))),
         request: Some(StoredRequest {
             awaited: vec!["billing".to_owned(), "ledger".to_owned()],
@@ -160,7 +162,8 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
                 format!(
                     "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET \
                      source_system = 'seed', payload = (1, 0x00), request = {{awaited: [], id: \
-                     {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}} \
+                     {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}}, \
+                     record_id = 'seed' \
                      WHERE topic = ? AND partition = ? AND offset = ? AND format = ?"
                 ),
                 (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
@@ -173,13 +176,60 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
         }));
         tier.put(&record).await;
 
-        let (_, _, source_system, payload, request, span) = tier
+        let (_, _, source_system, payload, request, span, record_id) = tier
             .read_row((topic, 0_i32, 0_i64))
             .await?
             .ok_or_else(|| eyre!("the row is missing"))?;
         ensure!(
-            source_system.is_some() && payload.is_some() && request.is_some() && span.is_some(),
+            source_system.is_some()
+                && payload.is_some()
+                && request.is_some()
+                && span.is_some()
+                && record_id.is_some(),
             "the write deleted a seeded cell"
+        );
+        Ok(())
+    })
+}
+
+/// A row without a `record_id` value comes from a release without the
+/// column, or its cell expired. Its identity header is unknown, so a read of
+/// the row is a miss, and the load reads Kafka. The same row with the empty
+/// value loads as a record without the header.
+#[test]
+fn a_row_without_a_record_id_is_a_miss() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let store = test_cassandra_store().await?;
+        let tier =
+            CassandraTier::<JsonCodec>::new(store.clone(), Ttl::try_from(Duration::from_hours(1))?)
+                .await?;
+        let topic = Topic::from(format!("loader-{}", Uuid::new_v4()).as_str());
+        let seed = async |record_id: &str| {
+            store
+                .session()
+                .query_unpaged(
+                    format!(
+                        "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET key = \
+                         'key', timestamp = 0, payload = (1, 0x7b7d){record_id} WHERE topic = ? \
+                         AND partition = ? AND offset = ? AND format = ?"
+                    ),
+                    (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
+                )
+                .await
+        };
+
+        seed("").await?;
+        let loaded = tier.get((topic, 0_i32, 0_i64)).await;
+        ensure!(loaded.is_none(), "the tier loaded {loaded:?}");
+
+        seed(", record_id = ''").await?;
+        let Some(DecodedRecord::Message(loaded)) = tier.get((topic, 0_i32, 0_i64)).await else {
+            bail!("the row with an empty record id did not load");
+        };
+        ensure!(
+            loaded.record_id.is_none(),
+            "the tier loaded {:?}",
+            loaded.record_id
         );
         Ok(())
     })

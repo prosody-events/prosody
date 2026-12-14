@@ -15,8 +15,9 @@ use crate::state::order_codec::{KeyCodecError, OrderedKeyCodec, Utf8KeyCodec};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CELL_BATCH;
 use crate::state_reader::StateReader;
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::Result;
-use futures::{TryStreamExt, executor::block_on, try_join};
+use futures::{TryStreamExt, try_join};
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -97,7 +98,7 @@ fn prop_borrowed_utf8_keys_address_maps_and_sets() -> Result<()> {
         // Reuse keys to test overwrites, removals, and duplicate batch
         // positions.
         let keys: Vec<_> = keys.iter().cycle().take(MAX_KEYS).cloned().collect();
-        block_on(async {
+        TEST_RUNTIME.block_on(async {
             for limit in [0, 128] {
                 Box::pin(check(&operations, &keys, limit)).await?;
             }

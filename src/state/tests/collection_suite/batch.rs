@@ -92,7 +92,7 @@ pub(crate) async fn run_map_get_many_parity_trace(input: MapGetManyInput) -> Res
     let mut point = Vec::with_capacity(input.queries.len());
     let mut point_presence = Vec::with_capacity(input.queries.len());
     if input.commit {
-        finalize_and_promote(&session0, &dedup, event_dedup(ev0), &cells, id).await?;
+        stage_and_promote(&session0, &dedup, event_dedup(ev0), &cells, id).await?;
         let ev1 = EventRef::Message {
             dedup_id: Uuid::from_u128(1),
         };

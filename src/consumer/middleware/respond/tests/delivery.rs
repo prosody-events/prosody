@@ -1,4 +1,4 @@
-//! What the hook does when the transport cannot take a response.
+//! What a dispatch does when the transport cannot take a response.
 //!
 //! A barrier holds the transport, or the directory does not contain the
 //! destination.
@@ -13,9 +13,10 @@ use color_eyre::Result;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-/// The apply hook waits for response delivery.
+/// A slow peer holds the flush at the end of the attempt. The answer leaves
+/// before the commit hook of the handler, and the dispatch waits for it.
 #[test]
-fn the_hook_applies_network_backpressure() -> Result<()> {
+fn a_slow_peer_holds_the_flush() -> Result<()> {
     paused()?.block_on(async {
         let mut fixture = Fixture::<ResultProbeCodec>::new()?;
         let barrier = Arc::new(Semaphore::new(0));
@@ -35,17 +36,23 @@ fn the_hook_applies_network_backpressure() -> Result<()> {
         ));
         tokio::select! {
             () = &mut dispatch => return Err(color_eyre::eyre::eyre!(
-                "the apply hook returned before response delivery"
+                "the dispatch returned before response delivery"
             )),
             delivery = fixture.deliveries.recv() => assert!(delivery.is_some()),
         }
         assert!(
-            leaf.hook_events()
+            !leaf
+                .hook_events()
                 .contains(&ScriptedHook::AfterCommit(Ok(()))),
-            "response delivery started before the handler's commit hook"
+            "the handler's commit hook fired before the answer left"
         );
         barrier.add_permits(1);
         dispatch.await;
+        assert!(
+            leaf.hook_events()
+                .contains(&ScriptedHook::AfterCommit(Ok(()))),
+            "the handler's commit hook did not fire"
+        );
         drop(handler);
         assert!(fixture.drain().await?.is_empty());
         Ok(())

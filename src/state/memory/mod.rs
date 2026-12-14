@@ -114,7 +114,9 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
         let raw = self.read_raw(collection, cell).await;
-        let committed = EvidenceLookup::new(self, collection).resolve(raw).await?;
+        let committed = EvidenceLookup::new(self, collection)
+            .resolve(cell, raw)
+            .await?;
         Ok((
             Committed::new(committed.into_inner().map(P::from_value)),
             None,
@@ -136,7 +138,7 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
                         coordinate,
                     };
                     let raw = self.read_raw(collection, cell).await;
-                    let committed = lookup.resolve(raw).await?;
+                    let committed = lookup.resolve(cell, raw).await?;
                     Ok((
                         Committed::new(committed.into_inner().map(P::from_value)),
                         None,
@@ -158,7 +160,7 @@ impl<P: Projection> CellRead<P> for MemoryCellStore {
             let lookup = EvidenceLookup::new(self, collection);
             for (cell, stored) in self.cells.snapshot(collection, scan).await {
                 let committed =
-                    cooperative(lookup.resolve(stored)).await?;
+                    cooperative(lookup.resolve(cell.as_ref(), stored)).await?;
                 if let Some(bytes) = committed.into_inner() {
                     yield (cell, P::from_value(bytes));
                 }

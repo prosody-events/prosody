@@ -1,6 +1,6 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
-use super::sealed::{MarkerIdentity, MessageMarker};
+use super::sealed::{MarkerIdentity, MessageMarker, Reload};
 use crate::consumer::event_context::EventContext;
 use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
@@ -9,6 +9,7 @@ use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
 /// [`EventContext::state`] method — the sole state surface wrapper contexts
@@ -16,13 +17,12 @@ use crate::state::registry::CollectionDef;
 /// settlement boundary drives the full sealed [`StateLifecycle`] on it.
 ///
 /// This is the **settlement surface**: the sealed [`StateLifecycle`] verbs.
-/// It stays `pub(crate)` because the settle-module-private
-/// [`SettlementAccess`](crate::consumer::middleware::settle) extension must
-/// name it. No crate-wide accessor exists. Code outside settle must write
+/// It is `pub(crate)` so that framework code in other modules can name it.
+/// No crate-wide accessor exists. Code outside settle must write
 /// `context.state(Registered::new(LifecycleAccess))` and
-/// `use sealed::StateLifecycle` by hand, so each use stays easy to find. Dedup
-/// / defer-reload reach only the marker identity, through the narrow
-/// [`MarkerHandle`].
+/// `use sealed::StateLifecycle` by hand, so each use stays easy to find. The
+/// batch module, the event contexts, and the fold of dedup ids over a run also
+/// bind it.
 ///
 /// [`EventContext::state`]: crate::consumer::event_context::EventContext::state
 #[derive(Clone, Copy, Debug)]
@@ -69,20 +69,17 @@ impl StateDescriptor for LifecycleAccess {
     }
 }
 
-/// The narrow marker-identity handle handed to the three
-/// [`MarkerIdentity`] audiences (defer-reload set,
-/// dedup read, settle read). Wraps a session clone but exposes **only** the
-/// two marker methods — never the raw session, so it cannot reach the
-/// settlement surface. This is the tunnel-narrowing enforcement: dedup and
-/// defer-reload bind [`MarkerAccess`] and get one of these, so they cannot
-/// import `sealed::StateLifecycle` and call `close_gate` / `finalize`.
+/// The marker-identity handle of the defer reload, the dedup filter, and the
+/// failure topic. It wraps a session clone but exposes only the
+/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
+/// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
     /// Sets the deferred-reload identity override — see
-    /// [`MarkerIdentity::set_reload_marker`].
-    pub(crate) fn set_reload_marker(&self, marker: MessageMarker) {
-        self.0.set_reload_marker(marker);
+    /// [`MarkerIdentity::set_reload`].
+    pub(crate) fn set_reload(&self, reload: Reload) {
+        self.0.set_reload(reload);
     }
 
     /// The message commit-marker identity — see
@@ -90,12 +87,18 @@ impl<S: MarkerIdentity> MarkerHandle<S> {
     pub(crate) fn message_marker(&self) -> Option<MessageMarker> {
         self.0.message_marker()
     }
+
+    /// The source of the handler's sends — see
+    /// [`MarkerIdentity::send_source`].
+    pub(crate) fn send_source(&self) -> Uuid {
+        self.0.send_source()
+    }
 }
 
 /// Crate-private descriptor binding a session's marker-identity surface,
 /// forwarded through the one public [`EventContext::state`] method exactly as
 /// [`LifecycleAccess`] is. Binding yields a [`MarkerHandle`], never the raw
-/// session, so the audience reaches only `set_reload_marker`/`message_marker`.
+/// session, so the audience reaches only the [`MarkerIdentity`] methods.
 ///
 /// Deliberately a full sibling of `LifecycleAccess` rather than a shared
 /// generic descriptor — the two distinct bound `Handle` types are the tunnel
@@ -140,8 +143,8 @@ impl StateDescriptor for MarkerAccess {
     }
 }
 
-/// Crate-private extension giving the marker-identity audiences (defer-reload,
-/// dedup, and settle) one-call access to their event's [`MarkerHandle`]
+/// Crate-private extension giving the defer reload and the dedup filter
+/// one-call access to their event's [`MarkerHandle`]
 /// through the public [`EventContext::state`] method.
 pub(crate) trait MarkerAccessExt: EventContext {
     /// Binds the event's marker-identity handle. Fails with

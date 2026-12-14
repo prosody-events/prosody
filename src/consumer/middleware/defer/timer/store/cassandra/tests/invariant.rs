@@ -135,12 +135,16 @@ async fn apply_op(
         TimerDeferOperation::IsDeferred(i) => {
             store.is_deferred(&kcs[*i].key).await?;
         }
-        TimerDeferOperation::DeferFirst { key_index, time } => {
+        TimerDeferOperation::DeferFirst {
+            key_index, time, ..
+        } => {
             store
                 .defer_first_timer(&trigger_for(kcs, *key_index, *time))
                 .await?;
         }
-        TimerDeferOperation::DeferAdditional { key_index, time } => {
+        TimerDeferOperation::DeferAdditional {
+            key_index, time, ..
+        } => {
             store
                 .defer_additional_timer(&trigger_for(kcs, *key_index, *time))
                 .await?;
@@ -158,7 +162,9 @@ async fn apply_op(
                 .increment_retry_count(&kcs[*key_index].key, *current_retry_count)
                 .await?;
         }
-        TimerDeferOperation::Append { key_index, time } => {
+        TimerDeferOperation::Append {
+            key_index, time, ..
+        } => {
             store
                 .append_deferred_timer(&trigger_for(kcs, *key_index, *time))
                 .await?;

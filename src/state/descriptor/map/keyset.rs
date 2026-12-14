@@ -82,10 +82,8 @@ impl Codec for MapKeysetKey {
 ///
 /// Each insertion stages a member and its keyset in the same scoped operation.
 /// The keyset must outlive every member, so TTL insertions refresh it even when
-/// membership does not change. An absent keyset permits an empty point plan. A
-/// split mid-handler commit can temporarily violate this assumption.
-/// The handler retry repairs that residue. The `is_empty` operation scans the
-/// member family directly.
+/// membership does not change. An absent keyset permits an empty point plan.
+/// The `is_empty` operation scans the member family directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Keyset {
     /// The distinct-key coordinates currently tracked, strictly ascending.

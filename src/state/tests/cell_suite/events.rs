@@ -100,8 +100,7 @@ impl Arbitrary for Outcome {
 pub(super) struct TraceEvent {
     pub(super) writes: Vec<(u8, u8, u8, Mutation)>,
     /// Blind resolved writes issued at the TOP of the event, before any stage —
-    /// modelling the mid-handler `commit()` / `ReadUncommitted` direct apply
-    /// (`write_resolved`). Deliberately **cells-only** (no clears): a
+    /// modelling a `ReadUncommitted` direct apply (`write_resolved`). Deliberately **cells-only** (no clears): a
     /// blind-clears dimension would need gap-trim modelling, and
     /// `write_resolved`'s clears leg keeps its coverage through the stage path.
     /// Their whole purpose is to land into a section whose PRIOR event's

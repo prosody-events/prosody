@@ -2,18 +2,14 @@
 
 use super::{
     Event, EventLog, RecordingDirectory, common_config, consumer_config, peer_config,
-    recording_memory_deps,
+    pipeline_config, recording_memory_deps,
 };
 use crate::JsonCodec;
 use crate::codec::Codec;
-use crate::consumer::middleware::defer::DeferConfiguration;
-use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
-use crate::consumer::middleware::retry::RetryConfiguration;
+use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
 use crate::consumer::wiring::memory_deps;
-use crate::consumer::{
-    ConsumerSetup, PipelineMiddlewareConfiguration, ProsodyConsumer, Responding, TypedConsumerSetup,
-};
+use crate::consumer::{ConsumerSetup, ProsodyConsumer, Responding, TypedConsumerSetup};
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::peer::Router;
 use crate::peer::runtime::prepare_router;
@@ -89,15 +85,14 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
         deps,
     };
     let router = prepare_router(&peer, typed.deps.backend().as_ref()).await?;
-    let consumer =
-        ProsodyConsumer::<JsonCodec>::pipeline_consumer_with_policy::<ScriptedHandler, _, _>(
-            typed,
-            pipeline_config()?,
-            Telemetry::new(),
-            ScriptedHandler::success(),
-            Responding::<SomeResponseCodec, _>::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
-        )
-        .await?;
+    let consumer = ProsodyConsumer::<JsonCodec>::pipeline_consumer_with_policy::<_, _, _>(
+        typed,
+        pipeline_config()?,
+        Telemetry::new(),
+        LeafHandler::new(ScriptedHandler::success()),
+        Responding::<SomeResponseCodec, _>::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
+    )
+    .await?;
     let outcome: Result<()> = async {
         ensure!(
             log.lock()
@@ -111,14 +106,6 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
     consumer.shutdown().await;
     router.shutdown().await?;
     outcome
-}
-
-fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
-    Ok(PipelineMiddlewareConfiguration {
-        retry: RetryConfiguration::builder().build()?,
-        monopolization: MonopolizationConfiguration::builder().build()?,
-        defer: DeferConfiguration::builder().build()?,
-    })
 }
 
 #[derive(Debug, Error)]

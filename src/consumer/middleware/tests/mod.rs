@@ -25,19 +25,25 @@ use std::time::Duration;
 
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use super::*;
 use crate::consumer::EventHandler;
 use crate::consumer::Uncommitted;
+use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_message_from,
 };
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::error::ErrorCategory;
+use crate::state::marker::LaterIds;
+use crate::state::tests::support::UnavailableState;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::test_support::setup_timer_manager;
 
 /// Test error with a fixed classification and a tag naming the raising site,
 /// so expected hook logs stay distinguishable.
@@ -59,6 +65,9 @@ impl ClassifyError for TestError {
 }
 
 impl FallibleEventHandler for ProbeHandler {}
+
+/// A probe behind the leaf handler stages keyed state like a production leaf.
+impl FallibleEventHandler for LeafHandler<ProbeHandler> {}
 
 impl SettlementHandler for ProbeHandler {
     fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
@@ -203,11 +212,10 @@ fn make_offset_tracker() -> OffsetTracker {
 
 #[tokio::test]
 async fn after_commit_or_abort_fires_with_expected_log_per_outcome() -> color_eyre::Result<()> {
-    // One row per `on_message` outcome category the blanket impl
-    // distinguishes; each row's exact-log assertion also proves the
-    // 1:1 invariant (exactly one apply hook fires per dispatch) for
-    // that category, since the expected log contains exactly one
-    // `AfterCommit`/`AfterAbort` entry.
+    // One row for each outcome category of `on_message`. Each row checks the
+    // exact log, which holds one `AfterCommit` or `AfterAbort` entry. Each row
+    // also runs through the pass-through middleware, which must forward the
+    // typed result unchanged.
     let permanent = TestError(ErrorCategory::Permanent, "permanent");
     let transient = TestError(ErrorCategory::Transient, "transient");
     let terminal = TestError(ErrorCategory::Terminal, "terminal");
@@ -238,14 +246,25 @@ async fn after_commit_or_abort_fires_with_expected_log_per_outcome() -> color_ey
 
     for (handler, expected_log, description) in cases {
         let log = handler.log.clone();
-        let context = MockEventContext::new();
-        let tracker = make_offset_tracker();
-        let uncommitted_offset = tracker.take(0).await?;
-        let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-        EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
-
-        assert_eq!(log.lock().clone(), expected_log, "{description}");
+        let wrapped = PassThroughMiddleware {
+            inner: handler.clone(),
+        };
+        for wrap in [false, true] {
+            log.lock().clear();
+            let context = MockEventContext::new();
+            let tracker = make_offset_tracker();
+            let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
+            if wrap {
+                EventHandler::on_message(&wrapped, context, message, DemandType::Normal).await;
+            } else {
+                EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
+            }
+            assert_eq!(
+                log.lock().clone(),
+                expected_log,
+                "{description}, wrapped: {wrap}"
+            );
+        }
     }
     Ok(())
 }
@@ -330,6 +349,34 @@ async fn after_commit_for_timer_path_with_ok_output() {
     );
 }
 
+/// A context that the partition invalidated has no session, so it has no
+/// state to settle. Settle commits its source and fires the commit hook.
+#[tokio::test]
+async fn invalidated_context_commits_its_source() -> color_eyre::Result<()> {
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
+    let context = PartitionEventContext::new(
+        "key".into(),
+        shutdown.subscribe(),
+        watch::channel(false),
+        timers,
+        UnavailableState::<serde_json::Value>::new(),
+    );
+    context.clone().invalidate();
+    let handler = ProbeHandler::ok(7);
+    let (guard, committed, aborted) = RecordingGuard::new();
+
+    settle(&handler, context, One(guard, Ok(7))).await;
+
+    let ends = (
+        committed.load(Ordering::SeqCst),
+        aborted.load(Ordering::SeqCst),
+    );
+    assert_eq!(ends, (1, 0), "the source commits once");
+    assert_eq!(*handler.log.lock(), vec![HookEvent::AfterCommit(Ok(7))]);
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
+}
+
 /// Minimal pass-through middleware to verify the composition contract.
 /// Stands in for any real `FallibleHandler` middleware that wraps an
 /// inner with `type Output = Inner::Output` and forwards apply hooks.
@@ -411,64 +458,18 @@ where
     }
 }
 
-#[tokio::test]
-async fn pass_through_middleware_forwards_output_to_inner_after_commit() -> color_eyre::Result<()> {
-    let inner = ProbeHandler::ok(7);
-    let log = inner.log.clone();
-    let middleware = PassThroughMiddleware { inner };
-    let context = MockEventContext::new();
-    let tracker = make_offset_tracker();
-    let uncommitted_offset = tracker.take(0).await?;
-    let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-    EventHandler::on_message(&middleware, context, message, DemandType::Normal).await;
-
-    // The inner handler observes both Handler (it ran) and AfterCommit
-    // (the middleware forwarded with Ok(7)).
-    assert_eq!(
-        log.lock().clone(),
-        vec![HookEvent::Handler, HookEvent::AfterCommit(Ok(7))],
-        "pass-through middleware forwards typed output unchanged",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn pass_through_middleware_forwards_after_abort_on_terminal() -> color_eyre::Result<()> {
-    let err = TestError(ErrorCategory::Terminal, "terminal");
-    let inner = ProbeHandler::err(0, err.clone());
-    let log = inner.log.clone();
-    let middleware = PassThroughMiddleware { inner };
-    let context = MockEventContext::new();
-    let tracker = make_offset_tracker();
-    let uncommitted_offset = tracker.take(0).await?;
-    let message = create_test_message()?.into_uncommitted(uncommitted_offset);
-
-    EventHandler::on_message(&middleware, context, message, DemandType::Normal).await;
-
-    assert_eq!(
-        log.lock().clone(),
-        vec![HookEvent::Handler, HookEvent::AfterAbort(Err(err))],
-        "pass-through middleware forwards after_abort on terminal",
-    );
-    Ok(())
-}
-
 /// A permanent stage failure preserves committed state for the apply hook.
-mod staged_rollback;
+mod staged_restore;
 
-/// Post-settle hook visibility: `finalize` drains the event's dirty overlay
-/// on success, so the apply hooks read the **lower store** — the per-cell
-/// committed projection, where an own-event provisional cell answers its
-/// committed base `prev` — never the event's pre-settle overlay. One pin per
-/// ruled-on window: the arm-shutdown rollback's `after_abort` reads the
-/// restored committed base; the ambiguous marker-record shutdown's
-/// `after_abort` reads `prev` (staged cells deliberately left provisional);
-/// the `Incomplete`-promote `after_commit` reads the mixed per-cell view
-/// (promoted cells the new values, un-promoted cells `prev`).
+/// Post-settle hook visibility. The apply hooks read the durable store. There,
+/// a provisional cell of the same event returns its committed base `prev`. They
+/// never read the dirty overlay of the event. One test covers each window:
+/// a dedup record that shutdown stops, and a rejected promote that repeats
+/// until it completes.
 mod hook_visibility;
 mod marker_record_must_succeed;
 mod settled_view;
 mod settlement_classification;
 
+mod attempts;
 mod boundary_crash;

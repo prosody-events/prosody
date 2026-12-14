@@ -127,29 +127,32 @@ impl Timers {
         Some(self.removal(key, time, timer_type))
     }
 
-    /// Starts the removal of every timer of a key and type. Returns the change
-    /// that deletes their rows, and the times whose delivery runs: those keep
-    /// their rows, and only their waiting attempts go.
+    /// Starts the removal of every timer of a key and type, except the
+    /// timers at `kept`. Returns the change that deletes their rows, and the
+    /// times that keep their rows: `kept` and each time whose delivery runs.
+    /// A running delivery outside `kept` loses only its waiting attempt.
     pub(crate) fn start_unschedule_all(
         &mut self,
         key: Key,
         timer_type: TimerType,
+        kept: SmallVec<[CompactDateTime; 1]>,
     ) -> (Change, SmallVec<[CompactDateTime; 1]>) {
-        let firing: SmallVec<_> = self
-            .entries
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .filter(|&&(_, ty, ref entry)| ty == timer_type && entry.firing.is_some())
-            .map(|&(time, ..)| time)
-            .collect();
+        let mut spared = kept.clone();
+        spared.extend(
+            self.entries
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .filter(|&&(_, ty, ref entry)| ty == timer_type && entry.firing.is_some())
+                .map(|&(time, ..)| time),
+        );
         let change = Change {
-            restore: self.take_all(&key, timer_type, |_| true),
+            restore: self.take_all(&key, timer_type, |time| !kept.contains(&time)),
             key,
             timer_type,
-            rows: Rows::RemoveAll,
+            rows: Rows::RemoveAll(kept),
         };
-        (change, firing)
+        (change, spared)
     }
 
     /// Starts the commit of the delivery of the attempt with `tag`. Returns
@@ -224,9 +227,9 @@ impl Timers {
                     }
                     self.drop_rows(&key, timer_type, |time, _| time == *at);
                 }
-                Rows::RemoveAll => {
-                    self.drop_rows(&key, timer_type, |_, entry| entry.firing.is_none());
-                }
+                Rows::RemoveAll(kept) => self.drop_rows(&key, timer_type, |time, entry| {
+                    entry.firing.is_none() && !kept.contains(&time)
+                }),
             }
         } else {
             for trigger in restore {

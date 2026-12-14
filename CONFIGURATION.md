@@ -27,11 +27,11 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 | Environment Variable             | Description                                          | Default                |
 |----------------------------------|------------------------------------------------------|------------------------|
 | `PROSODY_MAX_CONCURRENCY`        | Max messages being processed simultaneously          | 32                     |
-| `PROSODY_MAX_UNCOMMITTED`        | Max decoded messages in flight across all partitions (1 to 1,024) | 64        |
+| `PROSODY_MAX_UNCOMMITTED`        | Max decoded messages in flight across all partitions (1 to 1,024) | derived (see below) |
 | `PROSODY_PARTITION_PREFETCH`     | Bytes each partition fetches ahead of its handlers; also the fetch size of one partition (1 KiB to 1 GB) | 128 KiB |
 | `PROSODY_FETCH_MAX_BYTES`        | Size limit of one fetch response from one broker (1 MB to 2 GiB less 512 bytes) | 50 MiB |
 | `PROSODY_FETCH_WAIT`             | Longest time a broker holds a fetch request that finds no new records (1ms to 59s) | 500ms |
-| `PROSODY_TIMEOUT`                | Cancel handler if it runs longer than this           | 80% of stall threshold |
+| `PROSODY_TIMEOUT`                | Cancel handler if it runs longer than this; must be above zero and below `PROSODY_STALL_THRESHOLD` | 80% of stall threshold |
 | `PROSODY_COMMIT_INTERVAL`        | How often to save progress to Kafka; must be between 1ms and 24h | 1s |
 | `PROSODY_POLL_INTERVAL`          | How often to serve Kafka events and store offsets    | 100ms                  |
 | `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget; handlers complete freely before cancellation fires near the deadline | 30s |
@@ -51,6 +51,15 @@ Three settings bound the memory of records that wait for handlers:
   records.
 - Decoded messages number at most `PROSODY_MAX_UNCOMMITTED`.
 
+If you do not set `PROSODY_MAX_UNCOMMITTED`, Prosody uses the largest of these three numbers, up to 1,024:
+
+- 64
+- Two times `PROSODY_MAX_CONCURRENCY`
+- Two times `PROSODY_MAX_RUN_LENGTH`, if you set it (see [Key runs](#key-runs))
+
+With the default settings, the value is 64. If you set a value below `PROSODY_MAX_CONCURRENCY`, the consumer logs a
+warning when it starts.
+
 A partition that is behind can wait up to `PROSODY_FETCH_WAIT` for its next fetch. So it fetches
 `PROSODY_PARTITION_PREFETCH` at least once per wait. A shorter wait shortens this delay, but an idle consumer sends
 more fetch requests.
@@ -60,7 +69,6 @@ more fetch requests.
 | Environment Variable                | Description                                          | Default |
 |-------------------------------------|------------------------------------------------------|---------|
 | `PROSODY_SEND_TIMEOUT`              | Give up sending after this long                      | 1s      |
-| `PROSODY_IDEMPOTENCE_CACHE_SIZE`    | Producer dedup cache capacity (0 to disable)         | 8192    |
 
 ## Requests
 
@@ -228,7 +236,7 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 
 | Environment Variable                | Description                            | Default |
 |-------------------------------------|----------------------------------------|---------|
-| `PROSODY_MONOPOLIZATION_ENABLED`    | Enable hot key protection              | true    |
+| `PROSODY_MONOPOLIZATION_ENABLED`    | Enable hot key protection              | false   |
 | `PROSODY_MONOPOLIZATION_THRESHOLD`  | Max handler time as fraction of window | 0.9     |
 | `PROSODY_MONOPOLIZATION_WINDOW`     | Measurement window                     | 5m      |
 | `PROSODY_MONOPOLIZATION_CACHE_SIZE` | Max distinct keys to track             | 8192    |
@@ -241,6 +249,51 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 | `PROSODY_SCHEDULER_MAX_WAIT`       | Messages waiting this long get maximum priority                  | 2m      |
 | `PROSODY_SCHEDULER_WAIT_WEIGHT`    | Priority boost for waiting messages (higher = more aggressive)   | 200.0   |
 | `PROSODY_SCHEDULER_CACHE_SIZE`     | Max distinct keys to track                                       | 8192    |
+
+## Key runs
+
+While a handler processes a message, later messages with the same key wait in a queue. A run is a set of queued
+messages with the same key that Prosody processes together. Prosody still calls the handler once for each message, in
+order. Prosody saves the keyed-state changes and the offsets of the whole run together.
+
+A batch object holds the work that a handler gives to another system, such as rows to insert. Its flush covers the whole
+run. When a call fails, or the work of the run fails to save, Prosody processes each message of the run again, one at a
+time.
+
+Use runs when one key gets a backlog and each message costs a fixed amount of I/O.
+
+| Environment Variable     | Description                            | Default |
+|--------------------------|----------------------------------------|---------|
+| `PROSODY_MAX_RUN_LENGTH` | Max records in one run, from 1 to 512  | Half of `PROSODY_MAX_UNCOMMITTED` |
+
+A run takes only the records that already wait, up to `PROSODY_MAX_RUN_LENGTH`. For example, with a value of 32 and
+80 messages queued for one key, Prosody processes runs of 32, 32, and 16. A record that deletes the key (an excise
+record) joins a run as a message does. A run ends before a timer. A message that requests a response can be at any
+position in a run. Prosody holds its response, and sends it with the other held sends of the run, at least once. The
+response therefore leaves at the end of the run or at a `commit()`, not when its own call returns. A requester that
+waits for a response in a long run waits longer. A run also ends after a call that brings a batch object to its
+`max_size` or its `max_messages`. A run also ends when the next call could take the run past half of
+`PROSODY_TIMEOUT`.
+
+If you do not set `PROSODY_MAX_RUN_LENGTH`, the run length is half of `PROSODY_MAX_UNCOMMITTED`, and at least 1. With
+the default settings, this is 32. If you set it, `PROSODY_MAX_UNCOMMITTED` must be at least two times the run length, or
+the consumer does not start.
+
+The value 1 turns runs off. A larger value lowers the cost of saving and flushing for each message of a key with a
+backlog. A failure then makes Prosody process more messages a second time.
+
+`PROSODY_MAX_UNCOMMITTED` is the most messages that a consumer can hold before it commits them. A run needs room for its
+own messages and for the messages that wait behind it. So `PROSODY_MAX_UNCOMMITTED` must be at least two times the run
+length. If it is lower, the consumer does not start. If you do not set it, Prosody chooses a value that obeys this rule.
+`PROSODY_MAX_UNCOMMITTED` is never more than 1,024, so a run length above 512 does not start.
+
+This release migrates each partition to timer segment version V5 when a consumer takes the partition. An older release
+cannot process a V5 partition. During a rolling deploy, an older consumer that gets such a partition retries until the
+deploy replaces it.
+
+In pipeline mode, monopolization detection checks each run once, before its first call. When the key is over the
+threshold, Prosody splits the run and processes each message alone. Prosody then checks each message. Direct mode always
+processes each message alone.
 
 ## Topic Creation
 

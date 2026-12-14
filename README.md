@@ -33,7 +33,7 @@ chain. Handler timeouts cancel handlers that exceed their deadline, preventing a
 - **Timer System**: Persistent scheduled execution backed by Cassandra or in-memory store.
 - **Keyed State**: Durable Value, Map, Set, and Deque collections scoped to each Kafka message key.
 - **Quality of Service**: Fair scheduling limits concurrency and prevents failures from starving fresh traffic. Pipeline
-  mode adds deferred retry and monopolization detection.
+  mode adds deferred retry and optional monopolization detection.
 - **Deferred Retry**: Moves transiently-failing keys to timer-based retry, unblocking the partition to continue
   processing other keys (Pipeline mode).
 - **Message Deduplication**: Two-tier cache (in-memory + Cassandra) reduces duplicate processing on a best-effort basis. Source-system headers
@@ -276,6 +276,8 @@ count.set(json!(current + 1)).await?;
 # Ok(()) } }
 ```
 
+A state handle works only during the handler call that got it. Await all state work before the handler returns. A task that keeps a handle after the handler returns gets `Terminated`.
+
 Keyed-state cache settings are listed in [CONFIGURATION.md](CONFIGURATION.md#keyed-state).
 
 ### Query collection state
@@ -423,10 +425,36 @@ because a `^` pattern has no fixed topic set. Never increase the partition
 count of a subscribed topic. The routing rows would then send readers to the
 wrong partition.
 
+## Batch objects and key runs
+
+A batch object collects the writes that a handler gives to another system, such as bulk index lines or rows for one
+transaction. Prosody flushes the object once, before it commits the source. Use one when each event needs a write to
+another system, and that system takes many writes in one request.
+
+Define each batch with `batch` or `batch_async`, and register the definitions with `subscribe_with`. The handler gets
+one handle for each definition. In the handler, `context.batch(&handle, |object| ...)` runs a closure on the object of
+the current attempt. `context.batch_async(&handle, async |object| ...)` does the same for a factory with I/O, such as a
+database transaction. The object never leaves the closure.
+
+A definition can have up to three bounds. The first bound that an object reaches decides:
+
+- `max_size` is the largest size of one object, in the unit of `Measure::size`, such as bytes.
+- `max_messages` is the most messages in one object.
+- `max_wait` is the longest time that an attempt waits for other keys to join a group flush. It needs a batch that
+  implements `Merge`.
+
+A `commit()` flushes the current objects, and they retire. The next access makes a fresh object. In an attempt that
+succeeds, Prosody flushes each object once. A flush can run again after a failure, so make it idempotent and take the
+ids of the work from the messages.
+
+A key run lets one batch object collect the work of several queued messages of one key. Runs are off by default. See
+[Key runs](CONFIGURATION.md#key-runs) to turn them on. The `batch` module documentation has three examples: a bulk
+indexer, a database transaction for each attempt, and a transaction that stays open between the two phases.
+
 ## Quality of Service
 
 All modes use **fair scheduling** to limit concurrency and distribute execution time. Pipeline mode adds **deferred
-retry** and **monopolization detection**.
+retry** and optional **monopolization detection**.
 
 ### Fair Scheduling (All Modes)
 
@@ -457,7 +485,9 @@ partition, applying backpressure.
 
 ### Monopolization Detection (Pipeline Mode)
 
-Rejects keys that consume too much execution time.
+Rejects keys that consume too much execution time. It is off by default. A key with a steady backlog uses most of the
+window, so detection would defer the keys that runs process fastest. Turn it on with `PROSODY_MONOPOLIZATION_ENABLED`
+when a slow handler on one key must not hold the slots of its partition.
 
 The middleware tracks per-key execution time in 5-minute rolling windows. Keys exceeding 90% of window time are rejected
 with a transient error, routing them through defer.
@@ -466,7 +496,7 @@ with a transient error, routing them through defer.
 
 ### Pipeline Mode
 
-All messages must be processed. Retries indefinitely. Uses defer and monopolization detection.
+All messages must be processed. Retries indefinitely. Uses defer, and monopolization detection when you turn it on.
 
 ```text
 Kafka → Retry → Defer → Monopolization → Deduplication → Cancellation → Scheduler → Timeout → Telemetry → Handler
@@ -597,9 +627,10 @@ Every consumer mode includes a deduplication middleware that filters duplicate m
 2. **Persistent store**: A Cassandra-backed store that survives restarts and rebalances.
 
 When a message arrives, the middleware computes a deterministic UUID by hashing the version, consumer group, topic,
-partition, key, and either the message's `id` field or its Kafka offset. It checks the local cache first, then
-Cassandra. If found in either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in
-both tiers. Other messages can arrive between duplicates.
+partition, key, and the identity of the message. The identity is the `record-id` header. A message without the header
+uses its `id` field, or its Kafka offset without one. It checks the local cache first, then Cassandra. If found in
+either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in both tiers. Other
+messages can arrive between duplicates.
 
 - **Store errors**: A failed Cassandra deduplication read returns a transient error before the handler runs.
   Successful settlement retries deduplication writes before it commits the source offset. Shutdown can stop these retries.
@@ -608,9 +639,16 @@ both tiers. Other messages can arrive between duplicates.
 - **TTL expiry**: Dedup records in Cassandra expire after `PROSODY_IDEMPOTENCE_TTL` (default: 7 days).
 - **Always on**: Deduplication cannot be disabled; `PROSODY_IDEMPOTENCE_CACHE_SIZE` must be at least 1.
 
-The producer also maintains a separate local deduplication cache to avoid sending duplicate messages. It hashes the
-`(topic, key, id)` triple into a 128-bit key and stores it in a bounded in-memory set. Messages without an `id` field
-bypass the cache entirely. Once a triple is seen, it stays in the cache until evicted by capacity.
+Each record that Prosody sends carries a `record-id` header. Its value is the payload's `id` field. For a payload
+without one, and for an excise, the value depends on the send:
+
+- **Handler sends**: Prosody derives the value from the message or timer that the handler processes. When a failure
+  makes Prosody process that event again, the handler sends each record again, in order, with the same values. A
+  consumer then skips all of the repeated records, and each key keeps its last state.
+- **Failure topic**: A failed message goes to the failure topic with a value that Prosody derives from that message.
+- **Requests**: The value is the request id.
+- **Client sends and excises**: Prosody makes a new random value for each call. Each retry inside the call keeps
+  that value.
 
 ## Liveness and Readiness Probes
 

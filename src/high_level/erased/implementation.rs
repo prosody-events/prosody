@@ -5,12 +5,16 @@ use async_trait::async_trait;
 use opentelemetry::propagation::TextMapCompositePropagator;
 
 use super::{
-    ConsumerReaderBackend, ConsumerState, ErasedConsumerState, ErasedHighLevelClient,
-    ErasedReadCache, ErasedReaderBuildError, ErasedStateCodec, EventIdentity, EventType,
-    HighLevelClient, HighLevelClientError, MessageCodec, MessageCodecError, ProducerConfiguration,
-    RequestError, SharedDequeReader, SharedMapReader, SharedSetReader, SharedValueReader,
-    SubsystemName, SubsystemOutcomes, Topic, deque, erased_config, map, set, value,
+    ConsumerReaderBackend, ConsumerState, ErasedConsumerConfiguration, ErasedConsumerState,
+    ErasedHighLevelClient, ErasedReadCache, ErasedReaderBuildError, ErasedStateCodec,
+    EventIdentity, EventType, HighLevelClient, HighLevelClientError, MessageCodec,
+    MessageCodecError, ProducerConfiguration, RequestError, SharedDequeReader, SharedMapReader,
+    SharedSetReader, SharedValueReader, SubsystemName, SubsystemOutcomes, Topic, deque, map, set,
+    value,
 };
+use crate::batch::erased::{ErasedDefinition, ErasedHandle};
+use crate::batch::{erased_handles, erased_set};
+use crate::high_level::config::ModeConfiguration;
 use crate::high_level::{ClientBackend, ClientHandler};
 
 pub(super) struct ErasedClient<T, B>(pub(super) HighLevelClient<T, B>)
@@ -73,11 +77,15 @@ where
             .await
     }
 
-    async fn subscribe(
+    async fn subscribe_with(
         &self,
-        handler: T,
+        definitions: Vec<ErasedDefinition>,
+        build: Box<dyn FnOnce(Vec<ErasedHandle>) -> T + Send>,
     ) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
-        self.0.subscribe_inner(handler).await
+        let definitions = erased_set(definitions)?;
+        (self.0)
+            .subscribe_inner(definitions, |handles| build(erased_handles(handles)))
+            .await
     }
 
     async fn unsubscribe(&self) -> Result<(), HighLevelClientError<MessageCodecError<T>>> {
@@ -168,5 +176,14 @@ where
 
     fn propagator(&self) -> &Arc<TextMapCompositePropagator> {
         &self.0.propagator
+    }
+}
+
+fn erased_config(config: &ModeConfiguration) -> ErasedConsumerConfiguration {
+    let consumer = config.consumer_config();
+    ErasedConsumerConfiguration {
+        mode: config.mode(),
+        topics: consumer.subscribed_topics.clone(),
+        group_id: consumer.group_id.clone(),
     }
 }

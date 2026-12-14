@@ -90,7 +90,7 @@ pub(super) async fn run_map_stream_prefix_lazy(n: usize, k: usize, dir: Directio
             .await
             .map_err(|e| eyre!("{e}"))?;
     }
-    finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+    stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
     // Fresh cold session, zeroed counters; drain only the k-prefix.
     counting.reset();
@@ -182,7 +182,7 @@ pub(super) async fn run_deque_stream_prefix_lazy(n: usize, k: usize, dir: Direct
             .await
             .map_err(|e| eyre!("{e}"))?;
     }
-    finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+    stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
     counting.reset();
     let resolves = ResolveCounter::default();
@@ -278,9 +278,10 @@ pub(super) fn deque_bounded_eviction_does_not_resolve() -> Result<()> {
             .push_back(Value::from(1_u8))
             .await
             .map_err(|e| eyre!("{e}"))?;
-        finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
-        // Fresh event: push a second value, evicting the front (the capacity is 1).
+        // Fresh event: push a second value, evicting the front (the capacity is
+        // 1).
         let resolves = ResolveCounter::default();
         let event = EventRef::Message {
             dedup_id: Uuid::from_u128(2),

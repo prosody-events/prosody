@@ -1,6 +1,15 @@
-//! Attempt resets fence stale handles and preserve current writes.
+//! Attempt resets and call returns fence stale handles and preserve current
+//! writes.
 
 use super::*;
+use crate::batch::attempt;
+use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::state::descriptor::Registered;
+use crate::state::session::StageResult;
+use color_eyre::eyre::{Report, ensure};
+use tokio::sync::oneshot;
+use tokio::{join, spawn};
 
 /// The closure pin (the mutator fence): after the settle boundary closes the
 /// gate, a detached mutator errors [`StateAccessError::SessionClosed`] while
@@ -19,7 +28,7 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
             .set(Value::from(7_i64))
             .await
             .map_err(|e| eyre!("set: {e}"))?;
-        finalize_and_promote(
+        stage_and_promote(
             &session,
             &fx.dedup,
             Uuid::from_u128(1),
@@ -30,7 +39,7 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 
         // The settle boundary's close: acquire once, mark Closed, drop the
         // permit before the hooks fire.
-        let permit = session.close_gate().await;
+        let permit = session.close_state().await;
         drop(permit);
 
         // A detached mutator errors SessionClosed.
@@ -56,15 +65,15 @@ pub(super) fn closed_session_fences_mutators_but_serves_hook_reads() -> Result<(
 }
 
 // ==========================================================================
-// Attempt-epoch fence pins
+// Scope checks
 // ==========================================================================
 //
-// The mechanics of the per-event attempt epoch (`AttemptEpoch`): a handle,
-// stream, or session clone pins the epoch that was live when it was minted, and
-// every cell op fails `Terminated` once a later attempt boundary (`reset`)
-// bumped it. These pins drive `reset`/`repin` directly through
-// `RepinProof::for_test()` at the typed layer — no retry loop — so each fence
-// rule is isolated.
+// A handle, stream, or session clone keeps the scope it got when it was made.
+// Every cell op fails `Terminated` once a reset started a later attempt.
+// These tests drive `reset` and `in_middleware` directly through
+// `DispatchProof::for_test()` at the typed layer, so each rule is isolated.
+// The property `prop_handles_work_only_in_their_scope` covers a plain op of
+// a stale handle.
 
 /// Whether a fenced cell op returned the `Terminated` access error.
 pub(super) fn is_terminated(err: &CellStateError<JsonCodecError>) -> bool {
@@ -93,7 +102,7 @@ pub(super) async fn settle_and_verify(
     expected: Option<Value>,
     msg: &str,
 ) -> Result<()> {
-    finalize_and_promote(
+    stage_and_promote(
         session,
         &fx.dedup,
         Uuid::from_u128(1),
@@ -112,53 +121,11 @@ pub(super) async fn settle_and_verify(
     Ok(())
 }
 
-/// A typed handle op after `reset()` errors `Terminated`, with zero store
-/// effect — the fenced `set` never reaches the committed cell. Red-proven by
-/// deleting the `!session.attempt_current()` pin compare in `ensure_live`: the
-/// stale-pinned `get`/`set` then answer live instead of `Terminated`.
-#[test]
-pub(super) fn handle_op_after_reset_is_terminated() -> Result<()> {
-    runtime()?.block_on(async {
-        let fx = GateFixture::new("fence_reset_op")?;
-        seed_committed_v(&fx, &Value::from("A")).await?;
-        let session = fx.session(1);
-        let handle = value_state::<JsonCodec>("v")
-            .bind(&session)
-            .map_err(|e| eyre!("bind: {e}"))?;
-
-        // Attempt boundary: discard + bump. `handle` keeps the stale pin.
-        session.reset(RepinProof::for_test()).await;
-
-        match handle.get().await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("get after reset must be Terminated, got {other:?}"),
-        }
-        match handle.set(Value::from("B")).await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("set after reset must be Terminated, got {other:?}"),
-        }
-
-        // Zero store effect: settle the (now attempt-N+1) session — the fenced
-        // set never buffered, so nothing stages — and a fresh event still reads
-        // the seeded "A".
-        settle_and_verify(
-            &fx,
-            &session,
-            Some(Value::from("A")),
-            "the fenced set left the committed cell unchanged",
-        )
-        .await?;
-        Ok(())
-    })
-}
-
-/// `Map::get_many` after a `reset()` epoch bump errors `Terminated` as a whole
-/// — never a partial `Vec`. The batch twin of
-/// `handle_op_after_reset_is_terminated`: `ensure_live` fences at the first
-/// `raw_get_many` before any cell is read, and the `Result<Vec<_>>` shape makes
-/// a partial answer unrepresentable. Red-proven by deleting the
-/// `!session.attempt_current()` pin compare in `ensure_live`: the stale-pinned
-/// `get_many` then answers live.
+/// `Map::get_many` after a `reset()` errors `Terminated` as a whole, never a
+/// partial `Vec`. `ensure_live` fences at the first `raw_get_many` before any
+/// cell is read, and the `Result<Vec<_>>` shape makes a partial answer
+/// unrepresentable. Red-proven by deleting the scope term of
+/// `KeyedStateSession::is_terminated`: the stale `get_many` then answers live.
 #[test]
 pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
     runtime()?.block_on(async {
@@ -168,8 +135,8 @@ pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Attempt boundary: discard + bump. `map` keeps the stale pin.
-        session.reset(RepinProof::for_test()).await;
+        // Attempt boundary: discard and reset. `map` keeps the stale scope.
+        session.reset(DispatchProof::for_test()).await;
 
         match Box::pin(map.get_many(&[0, 1, 2])).await {
             Err(ref e) if map_item_terminated(e) => {}
@@ -179,85 +146,10 @@ pub(super) fn map_get_many_after_reset_is_terminated() -> Result<()> {
     })
 }
 
-/// A leaked attempt-N session clone (and a clone of a clone) stays fenced after
-/// `reset()`, while a `repin`-ed clone is live. Red-proven by deleting the
-/// `!session.attempt_current()` pin compare in `ensure_live`: the leaked
-/// clones' reads then answer live instead of `Terminated`.
-#[test]
-pub(super) fn leaked_clone_is_fenced_repin_is_live() -> Result<()> {
-    runtime()?.block_on(async {
-        let fx = GateFixture::new("fence_leaked_clone")?;
-        let session = fx.session(1);
-        session.reset(RepinProof::for_test()).await; // epoch N -> N+1
-
-        // A leaked attempt-N clone vends a previously-unbound collection; its
-        // first op errors.
-        let leaked = session.clone();
-        let leaked_handle = value_state::<JsonCodec>("v")
-            .bind(&leaked)
-            .map_err(|e| eyre!("bind: {e}"))?;
-        match leaked_handle.get().await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("a leaked attempt-N clone op must be Terminated, got {other:?}"),
-        }
-
-        // A clone of a clone carries the same stale pin.
-        let leaked2 = session.clone().clone();
-        let handle2 = value_state::<JsonCodec>("v")
-            .bind(&leaked2)
-            .map_err(|e| eyre!("bind: {e}"))?;
-        match handle2.get().await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("a clone-of-a-clone op must be Terminated, got {other:?}"),
-        }
-
-        // A `repin`-ed clone is pinned to the live epoch and reads normally.
-        let live = session.repin(RepinProof::for_test());
-        let live_handle = value_state::<JsonCodec>("v")
-            .bind(&live)
-            .map_err(|e| eyre!("bind: {e}"))?;
-        assert_eq!(
-            live_handle
-                .get()
-                .await
-                .map_err(|e| eyre!("live get: {e}"))?,
-            None,
-            "the live attempt reads normally"
-        );
-        Ok(())
-    })
-}
-
-/// The epoch bump sticks even with NOTHING vended before the boundary — the
-/// first handle bound from a stale-pinned clone after `reset()` errors on its
-/// first op. Red-proven by deleting the `!session.attempt_current()` pin
-/// compare in `ensure_live`: the first op then answers live instead of
-/// `Terminated`.
-#[test]
-pub(super) fn reset_bump_sticks_with_nothing_vended() -> Result<()> {
-    runtime()?.block_on(async {
-        let fx = GateFixture::new("fence_bump_sticks")?;
-        let session = fx.session(1);
-        // No handle/stream vended before the boundary.
-        session.reset(RepinProof::for_test()).await;
-        // The FIRST handle, bound from a stale-pinned clone, errors on first op.
-        let stale = session.clone();
-        let handle = value_state::<JsonCodec>("v")
-            .bind(&stale)
-            .map_err(|e| eyre!("bind: {e}"))?;
-        match handle.get().await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("first op after a vend-free bump must be Terminated, got {other:?}"),
-        }
-        Ok(())
-    })
-}
-
-/// A stale `rollback()` (pinned N) after `reset()` returns `NoOp` and leaves
-/// attempt N+1's dirty buffer untouched. Red-proven by deleting the
-/// `!self.attempt_current()` pin term from the session `rollback`'s
-/// self-admission: the stale rollback then drains attempt N+1's live buffer and
-/// the fresh event reads `None`.
+/// A stale `rollback()` of attempt N after `reset()` returns `NoOp` and leaves
+/// attempt N+1's dirty buffer untouched. Red-proven by mapping
+/// `Access::Refused` to `Ok` in `check_write_admission`: the stale rollback
+/// then drains attempt N+1's live buffer and the fresh event reads `None`.
 #[test]
 pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
     runtime()?.block_on(async {
@@ -267,10 +159,10 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Attempt boundary, then seed N+1's dirty through a live (repin-ed)
+        // Attempt boundary, then seed N+1's dirty through a live (redispatched)
         // handle over the SAME collection.
-        session.reset(RepinProof::for_test()).await;
-        let live = session.repin(RepinProof::for_test());
+        session.reset(DispatchProof::for_test()).await;
+        let live = session.in_middleware(DispatchProof::for_test());
         let live_handle = value_state::<JsonCodec>("v")
             .bind(&live)
             .map_err(|e| eyre!("bind: {e}"))?;
@@ -279,7 +171,8 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
             .await
             .map_err(|e| eyre!("set: {e}"))?;
 
-        // Without the pin check the stale rollback would drain the live buffer.
+        // Without the scope check the stale rollback would drain the live
+        // buffer.
         assert_eq!(
             stale.rollback().await,
             StoreOutcome::NoOp,
@@ -298,49 +191,16 @@ pub(super) fn stale_rollback_is_noop_and_spares_next_attempt() -> Result<()> {
     })
 }
 
-/// A stale queued write (pinned N) issued after the whole one-hold reset
-/// transition errors instead of buffering, and attempt N+1 settles with no
-/// residue of it — the `mutate_permit` pin fence, distinct from the queued-set
-/// interleaving race (`racing_set_never_joins_next_attempt`). Red-proven only
-/// by deleting BOTH `mutate_permit`'s pin check AND `ensure_live`'s pin
-/// compare: either alone leaves the other to fence this stale `set`, so both
-/// must go for the write to buffer and its residue to surface.
-#[test]
-pub(super) fn stale_write_after_reset_errors_and_leaves_no_residue() -> Result<()> {
-    runtime()?.block_on(async {
-        let fx = GateFixture::new("fence_stale_write")?;
-        let session = fx.session(1);
-        let stale = value_state::<JsonCodec>("v")
-            .bind(&session)
-            .map_err(|e| eyre!("bind: {e}"))?;
-
-        session.reset(RepinProof::for_test()).await; // discard + bump, one hold
-
-        match stale.set(Value::from("leak")).await {
-            Err(ref e) if is_terminated(e) => {}
-            other => bail!("a stale write after reset must be Terminated, got {other:?}"),
-        }
-
-        // Settle N+1: nothing staged from the fenced write.
-        settle_and_verify(
-            &fx,
-            &session,
-            None,
-            "the fenced stale write left no committed residue",
-        )
-        .await?;
-        Ok(())
-    })
-}
-
-/// A `set` forced to queue on the gate behind the reset transition never joins
-/// attempt N+1's committed transaction (paused-time-free but deterministic via
-/// FIFO gate ordering). A parked fill holds the gate; reset queues first, the
-/// stale set second; releasing lets reset bump, then the set's admission pin
-/// check fences it — the interleaving case where the check-then-mint race is
-/// resolved by the held permit. Red-proven only by deleting BOTH
-/// `mutate_permit`'s pin check AND `ensure_live`'s pin compare: either alone
-/// still fences the racing set, so both must go for it to join attempt N+1.
+/// A `set` that queues on the gate behind the reset never joins the
+/// committed transaction of attempt N+1. The FIFO order of the gate makes the
+/// test deterministic without paused time. A parked fill holds the gate. The
+/// reset queues first, and the stale set queues second. The release lets the
+/// reset finish, and then the scope check of the set's admission refuses it.
+///
+/// The held permit decides this race between the check and the write.
+/// Red-proven by mapping `Access::Refused` to `Ok` in `check_write_admission`.
+/// A delete of the scope term of `is_terminated` alone still refuses the
+/// racing set.
 #[test]
 pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
     runtime()?.block_on(async {
@@ -352,10 +212,10 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Park a fill holding the gate (epoch still N, so its own `ensure_live`
-        // admitted it before the bump).
+        // Park a fill holding the gate (still attempt N, so its own
+        // `ensure_live` admitted it before the reset).
         fx.holds.read().arm(1);
-        let get_task = tokio::spawn({
+        let get_task = spawn({
             let stale = stale.clone();
             async move { stale.get().await }
         });
@@ -364,19 +224,19 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
             .map_err(|_| eyre!("the fill never parked on the gate"))?;
 
         // Reset queues on the gate FIRST (behind the parked fill).
-        let reset_task = tokio::spawn({
+        let reset_task = spawn({
             let session = session.clone();
-            async move { session.reset(RepinProof::for_test()).await }
+            async move { session.reset(DispatchProof::for_test()).await }
         });
         let_task_park().await;
         // The stale set queues on the gate SECOND (behind reset).
-        let set_task = tokio::spawn({
+        let set_task = spawn({
             let stale = stale.clone();
             async move { stale.set(Value::from("B")).await }
         });
         let_task_park().await;
 
-        // Release the fill: reset acquires (discard+bump), then the set.
+        // Release the fill: reset acquires the gate and resets, then the set.
         fx.holds.read().release();
         timeout(HANG_GUARD, get_task)
             .await
@@ -401,6 +261,71 @@ pub(super) fn racing_set_never_joins_next_attempt() -> Result<()> {
             "the racing set never joined attempt N+1's transaction",
         )
         .await?;
+        Ok(())
+    })
+}
+
+/// A handler's `set` that queues on the gate before its call returns fails
+/// `Terminated` after the return. The attempt stages no trace of it. A
+/// parked fill holds the gate while the handler queues the `set` and
+/// returns. The release then lets the `set` take the gate after the return
+/// and before the stage.
+///
+/// The leaf of a single attempt ends the call before it stages, so a
+/// property over attempt points cannot reach this case. The other such case
+/// is `a_return_during_a_serve_ends_the_call_at_once` in the batch gate
+/// tests. Red-proven by an empty `Drop` of `LiveCall`: the `set` then joins
+/// the attempt, and the stage is `Staged`.
+#[test]
+pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()> {
+    runtime()?.block_on(async {
+        let fx = GateFixture::new("fence_returned_set")?;
+        seed_committed_v(&fx, &Value::from("A")).await?;
+        let session = fx.session(1);
+        let context = MockEventContext::new().with_session(session.clone());
+        let (returned_tx, returned_rx) = oneshot::channel();
+
+        fx.holds.read().arm(1);
+        let leaf = attempt(&(), &(), Duration::ZERO, false, context, |holding| {
+            let fx = &fx;
+            async move {
+                let handle = holding.state(Registered::new(value_state::<JsonCodec>("v")))?;
+                let get = spawn({
+                    let handle = handle.clone();
+                    async move { handle.get().await }
+                });
+                timeout(HANG_GUARD, fx.holds.read().entered()).await?;
+                let set = spawn(async move { handle.set(Value::from("B")).await });
+                let_task_park().await;
+                returned_tx
+                    .send(())
+                    .map_err(|()| eyre!("the release future dropped"))?;
+                Ok::<_, Report>((get, set))
+            }
+        });
+        let release = async {
+            returned_rx.await?;
+            fx.holds.read().release();
+            Ok::<_, Report>(())
+        };
+        let (ended, released) = join!(leaf, release);
+        released?;
+        let ended = ended.map_err(|e| eyre!("the attempt failed: {e:?}"))?;
+        let (get, set) = ended.into_parts().0;
+        timeout(HANG_GUARD, get)
+            .await??
+            .map_err(|e| eyre!("get: {e}"))?;
+        match timeout(HANG_GUARD, set).await?? {
+            Err(ref e) if is_terminated(e) => {}
+            other => bail!("a set that waited past its return must be Terminated, got {other:?}"),
+        }
+
+        let permit = session.close_state().await;
+        let stage = session.take_stage(&permit);
+        ensure!(
+            matches!(stage, Some(StageResult::Clean(_))),
+            "the attempt staged the set that waited past its return"
+        );
         Ok(())
     })
 }

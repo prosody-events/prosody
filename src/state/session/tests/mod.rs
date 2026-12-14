@@ -1,18 +1,17 @@
 //! Session operations must match the value model.
 //!
 //! The property uses one shared dirty store across successive event scopes.
-//! It checks reads, collection drains, reset, finalize, and admission after
-//! failed promotion. Mid-handler commits form an irreversible committed base.
-//! A successful finalize drains the overlay and returns one frozen stage.
+//! It checks reads, collection drains, the attempt stage, reset, and admission.
+//! Checkpoints form an irreversible committed base. A successful
+//! attempt stage drains the overlay and stores one frozen stage.
 //!
-//! Focused tests cover collection isolation, terminated handles, stage retry,
-//! and the durable marker. Middleware tests exercise the settlement boundary.
+//! Focused tests cover collection isolation, stage retry, and the durable
+//! marker. The `scopes` property covers the lifetime of each handle.
+//! Middleware tests exercise the settlement boundary.
 
 use super::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::codec::JsonCodec;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::ErrorCategory;
-use crate::error::RetryAlert;
 use crate::state::StateAccessError;
 use crate::state::StateBackend;
 use crate::state::cell::Values;
@@ -23,26 +22,32 @@ use crate::state::manager::EventStateScope;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::Promoted;
 use crate::state::store::CellRead;
 use crate::state::tests::cell_suite::{
     FailingCellStore, MemoryDeduplicationStore, Poison, PoisonHandle, value_cell,
 };
-use crate::state::tests::support::{assert_no_settlement_residue, probe};
+pub(super) use crate::state::tests::support::stage_one_attempt as stage_one;
+use crate::state::tests::support::{
+    admit_collection, assert_no_settlement_residue, probe, promote_fully,
+};
 use crate::state::{
-    CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType, StoreOutcome,
+    CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
+    StoreOutcome,
 };
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use std::sync::Arc;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+mod attempts;
+mod checkpoint;
 mod counts;
 mod lifecycle;
 mod multi;
 mod retry;
+mod scopes;
 mod stage;
 
 const VALUE_NAME: &str = "cart";
@@ -129,26 +134,13 @@ impl Fixture {
     /// Mints the per-event scope for `event` over clones of the shared store,
     /// dedup store, and the one partition-shared dirty workspace.
     fn session(&self, event: EventRef) -> EventStateScope<Session> {
-        EventStateScope::new(KeyedStateSession::new(SessionParts {
-            cell: self.cell_store(),
-            dirty: self.dirty.clone(),
-            dedup: self.dedup.clone(),
-            loader: (),
-            registry: self.registry.clone(),
-            state_key: self.state_key.clone(),
-            event,
-            dedup_ttl: CompactDuration::new(30),
-            checks: (),
-            routes: TopicRoutes::Unpublished,
-            termination: TerminationWatch::new(self.shutdown_rx.clone(), self.cancel_rx.clone()),
-        }))
+        self.session_with_cancel(event, self.cancel_rx.clone())
     }
 
-    /// Mints a session for `event` over a caller-owned cancel watch (sharing
-    /// the fixture's store, dedup store, dirty workspace, and key). Production
-    /// gives each event its own per-event cancel signal; the fixture's
-    /// shared channel cannot terminate one event alone, which the
-    /// stale-clone containment test needs.
+    /// Creates a session for `event` over a caller-owned cancel watch. Production
+    /// gives each event its own cancel signal. The fixture's shared channel
+    /// cannot terminate one event alone, which the stale-clone containment
+    /// test needs.
     fn session_with_cancel(
         &self,
         event: EventRef,
@@ -169,12 +161,12 @@ impl Fixture {
         }))
     }
 
-    /// The Value bytes a fresh session reads **through its overlay** — the
-    /// dirty short-circuit then the committed fall-through — minted over the
-    /// shared dirty workspace. Unlike
-    /// [`committed_value`](Self::committed_value), a dirty cell left behind
-    /// by a prior event surfaces here, so this is what catches the
-    /// read-of-uncommitted corruption.
+    /// The Value bytes that a fresh session reads **through its overlay**. The
+    /// dirty store answers first, then the committed store. The session is
+    /// created over the shared dirty store. Unlike
+    /// [`committed`](Self::committed), a dirty cell that an earlier event left
+    /// behind shows here. So this read catches a read that returns uncommitted
+    /// data.
     async fn overlay_value(&self) -> Result<Option<Bytes>> {
         let probe = EventRef::Message {
             dedup_id: Uuid::from_u128(u128::MAX - 1),
@@ -190,86 +182,34 @@ impl Fixture {
             .await?)
     }
 
-    fn value_id(&self) -> CollectionId {
-        CollectionId::new(
-            self.state_key.clone(),
-            StateType::Application,
-            self.value_name.clone(),
-        )
+    /// The id of the application collection `name` of the fixture's key.
+    fn id(&self, name: &StateName) -> CollectionId {
+        CollectionId::new(self.state_key.clone(), StateType::Application, name.clone())
     }
 
-    /// Returns the durable committed Value bytes.
-    async fn committed_value(&self) -> Result<Option<Bytes>> {
-        Ok(
-            CellRead::<Values>::read(&self.cell_store(), &self.value_id(), value_cell().as_ref())
-                .await?
-                .0
-                .into_inner(),
-        )
+    fn value_id(&self) -> CollectionId {
+        self.id(&self.value_name)
+    }
+
+    /// The durable committed bytes of `cell` in the collection `id`.
+    async fn committed(&self, id: &CollectionId, cell: &CellKey) -> Result<Option<Bytes>> {
+        let read = CellRead::<Values>::read(&self.cell_store(), id, cell.as_ref()).await?;
+        Ok(read.0.into_inner())
+    }
+
+    /// Admits the Value collection. Fails when admission does not finish, or
+    /// leaves a provisional cell or an unsettled marker.
+    async fn admit_value(&self) -> Result<()> {
+        let collection = CollectionRef::new(self.value_id(), None);
+        let admitted = admit_collection(&self.cell_store(), &self.dedup, &collection).await?;
+        ensure!(admitted, "admission did not finish");
+        assert_no_settlement_residue(&self.cells, &self.value_id()).await
     }
 }
 
 /// `probe(n)` plus its dedup id, for asserting against the marker store.
 fn message(n: u128) -> (EventRef, Uuid) {
     (probe(n), Uuid::from_u128(n))
-}
-
-/// A mid-handler `commit()` drains only its own collection: the
-/// `commit()`-landed write is durable while the sibling's stays buffered
-/// and unwritten — the drain is collection-scoped, never key-scoped. An example
-/// because the lifecycle property drives a single collection, so it cannot
-/// observe sibling-collection isolation on a `commit()`.
-#[tokio::test]
-async fn commit_drains_only_its_collection() -> Result<()> {
-    let fx = Fixture::with_collections(&["cart", "wishlist"])?;
-    let (event, _dedup) = message(1);
-    // The scope stays alive so its `Drop` clear does not race the dirty probe.
-    let scope = fx.session(event);
-    let session = scope.handle();
-
-    let cart = StateName::try_new("cart")?;
-    let wishlist = StateName::try_new("wishlist")?;
-    session
-        .seed(StateType::Application, &cart, &value_cell(), Some(b"a"))
-        .await;
-    session
-        .seed(StateType::Application, &wishlist, &value_cell(), Some(b"b"))
-        .await;
-
-    let outcome = {
-        let permit = session.permit().await;
-        session
-            .commit(&permit, StateType::Application, &cart)
-            .await?
-    };
-    assert_eq!(outcome, StoreOutcome::Applied);
-
-    // Cart's write is committed durably; wishlist's is still only buffered.
-    let cart_id = CollectionId::new(fx.state_key.clone(), StateType::Application, cart);
-    assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &cart_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
-        Some(Bytes::from_static(b"a")),
-    );
-    let wishlist_id = CollectionId::new(
-        fx.state_key.clone(),
-        StateType::Application,
-        wishlist.clone(),
-    );
-    assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &wishlist_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
-        None,
-        "the sibling collection's buffered op must not be written through",
-    );
-    let touched = fx.dirty.touched(&fx.state_key.key);
-    assert_eq!(touched.len(), 1, "only the un-drained sibling stays dirty");
-    assert_eq!(touched[0].0.1, wishlist);
-    Ok(())
 }
 
 /// A mid-handler `rollback()` reverts reads to the `commit()` floor and issues
@@ -281,7 +221,7 @@ async fn commit_drains_only_its_collection() -> Result<()> {
 async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<()> {
     let fx = Fixture::with_collections(&["cart", "wishlist"])?;
     let (event, _dedup) = message(1);
-    // The scope stays alive so its `Drop` clear does not race the dirty probe.
+    // The scope stays alive so its `Drop` does not terminate the session.
     let scope = fx.session(event);
     let session = scope.handle();
 
@@ -292,12 +232,7 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
     session
         .seed(StateType::Application, &cart, &value_cell(), Some(b"V"))
         .await;
-    let outcome = {
-        let permit = session.permit().await;
-        session
-            .commit(&permit, StateType::Application, &cart)
-            .await?
-    };
+    let outcome = session.commit(StateType::Application, &cart).await?;
     assert_eq!(outcome, StoreOutcome::Applied);
 
     // Buffer W over cart, and X over the sibling.
@@ -324,21 +259,18 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
 
     // Zero durable writes by the rollback: the committed row is still V, and
     // no provisional cell or event marker was created.
-    let cart_id = CollectionId::new(fx.state_key.clone(), StateType::Application, cart);
+    let cart_id = fx.id(&cart);
     assert_eq!(
-        CellRead::<Values>::read(&fx.cell_store(), &cart_id, value_cell().as_ref())
-            .await?
-            .0
-            .into_inner(),
+        fx.committed(&cart_id, &value_cell()).await?,
         Some(Bytes::from_static(b"V")),
     );
     assert_eq!(fx.cells.provisional_coordinates(&cart_id).await, []);
     assert!(fx.cells.unsettled_marker_of(&cart_id).await.is_none());
 
     // Sibling isolation: the rollback drained only cart; wishlist stands.
-    let touched = fx.dirty.touched(&fx.state_key.key);
+    let touched = fx.dirty.touched_collections(&fx.state_key.key);
     assert_eq!(touched.len(), 1, "the rollback drained only its collection");
-    assert_eq!(touched[0].0.1, wishlist);
+    assert_eq!(touched[0].1, wishlist);
     Ok(())
 }
 
@@ -355,18 +287,27 @@ async fn rollback_restores_the_commit_floor_without_durable_writes() -> Result<(
 async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     let fx = Fixture::new()?;
 
-    // Event 1 over its own cancel watch; leak a stale clone (the handle a
-    // handler could move into a spawned task).
+    // Event 1 over its own cancel watch buffers V; leak a stale clone (the
+    // handle a handler could move into a spawned task).
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let scope1 = fx.session_with_cancel(message(1).0, cancel_rx);
     let stale = scope1.handle();
+    stale
+        .seed(
+            StateType::Application,
+            &fx.value_name,
+            &value_cell(),
+            Some(b"V"),
+        )
+        .await;
 
     // Event 1 completes: its context is invalidated (cancel latched, exactly
     // what `PartitionEventContext::invalidate` does after every dispatch) and its
-    // scope drops, clearing event 1's dirty range.
+    // scope ends, clearing the dirty cells of event 1.
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
-    drop(scope1);
+    scope1.end().await;
+    assert!(fx.dirty.touched_collections(&fx.state_key.key).is_empty());
 
     // Event 2 for the same key on a fresh, live cancel watch buffers W.
     let (_cancel_tx2, cancel_rx2) = watch::channel(false);
@@ -389,7 +330,7 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
 
     // Event 2's buffer is intact: the key is still dirty and event 2 reads its
     // own W.
-    assert!(!fx.dirty.touched(&fx.state_key.key).is_empty());
+    assert!(!fx.dirty.touched_collections(&fx.state_key.key).is_empty());
     assert_eq!(
         session
             .get::<Values>(
@@ -403,29 +344,10 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
     Ok(())
 }
 
-/// A permanent promote failure restores the committed base.
-async fn promote_receipt(
-    fx: &Fixture,
-    staged: super::sealed::Staged<TestStore, ()>,
-    fail_promote: bool,
-) -> Result<()> {
-    if fail_promote {
-        fx.set_poison(Some(Poison::Collection(
-            fx.value_name.clone(),
-            ErrorCategory::Permanent,
-        )));
-    }
-    match staged.promote(&RetryAlert::default(), || false).await {
-        Promoted::Complete => assert!(!fail_promote),
-        Promoted::Rejected(rejected) => {
-            assert!(fail_promote);
-            assert!(rejected.abort(&RetryAlert::default(), || false).await);
-        }
-        _ => bail!("unexpected promote result"),
-    }
-    fx.set_poison(None);
-    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
-    Ok(())
+/// Promotes a stage on a healthy store. No settlement residue may remain.
+async fn promote_staged(fx: &Fixture, staged: super::sealed::Staged<TestStore, ()>) -> Result<()> {
+    promote_fully(staged).await?;
+    assert_no_settlement_residue(&fx.cells, &fx.value_id()).await
 }
 
 /// Seeding and inspection seams for the suites, so a test can arrange overlay
@@ -434,7 +356,7 @@ async fn promote_receipt(
 /// The seams **arrange** state; they never model a mutation. Each seeding seam
 /// takes the operation gate — so a seed serializes against a concurrent scoped
 /// operation rather than tearing one — but skips the mutator admission order
-/// (stale pin, closed session, termination), which is what the real handles
+/// (ended scope, closed session, termination), which is what the real handles
 /// exercise in the gate suite. A seed therefore succeeds on a session a handle
 /// would refuse, which is the point: a test can seed the state a refusal is
 /// asserted against. Consecutive seeds are not one atomic unit; each releases

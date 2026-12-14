@@ -1,39 +1,38 @@
-//! Unit tests for the `KeyManager` struct in the consumer partition keyed
-//! module.
-//!
-//! This module contains QuickCheck-based property tests to verify the correct
-//! functioning of the `KeyManager`, focusing on concurrent execution prevention
-//! and complete message processing.
+//! Tests of the `KeyManager` in the consumer partition keyed module.
 
+use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::consumer::Keyed;
-use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::keyed::KeyManager;
-use crate::heartbeat::Heartbeat;
-use crate::test_util::TEST_RUNTIME;
-use ahash::HashMapExt;
 use async_stream::stream;
-use futures::StreamExt;
-use futures::stream::iter;
-use futures::stream::pending;
-use quickcheck::{Arbitrary, Gen, TestResult};
+use color_eyre::eyre::{Result, WrapErr, ensure};
+use futures::stream::{iter, once, pending};
+use futures::{Stream, StreamExt};
+use parking_lot::Mutex;
 use quickcheck_macros::quickcheck;
-use scc::{HashMap, HashSet};
+use tokio::runtime::Builder;
 use tokio::spawn;
 use tokio::sync::watch;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
-/// A sequence of messages with keys and values for testing.
-#[derive(Clone, Debug)]
-struct Messages(Vec<(u8, u16)>);
+use crate::consumer::Keyed;
+use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::keyed::{KeyManager, Singles};
+use crate::heartbeat::Heartbeat;
 
-/// A wrapper for a vector of u8 values used in `QuickCheck` tests.
-#[derive(Clone, Debug)]
-struct SimpleMessages(Vec<u8>);
+/// The count of keys in a stream. A key often repeats, so a key often has a
+/// backlog.
+const KEYS: u8 = 4;
+
+/// A step of a handler: it started or ended the message at an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Start(usize),
+    End(usize),
+}
 
 /// A keyed message that holds an in-flight permit.
 #[derive(Debug)]
@@ -42,104 +41,85 @@ struct Held {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Verifies that `KeyManager` prevents concurrent execution of messages with
-/// the same key.
+/// Under `Singles`, a key manager runs every message once. It runs one
+/// message of a key at a time, in the arrival order of the key.
+///
+/// Every handler waits until the stream gives all its messages. So every later
+/// message of a key waits in its queue, and starts only at a completion.
 #[quickcheck]
-fn prevents_concurrent_key_execution(messages: SimpleMessages) -> TestResult {
-    TEST_RUNTIME.block_on(prevents_concurrent_key_execution_impl(messages))
+fn runs_each_key_in_order(keys: Vec<u8>) -> Result<()> {
+    let keys = keys.into_iter().map(|key| key % KEYS).collect();
+    Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()?
+        .block_on(run_each_key_in_order(keys))
 }
 
-/// Verifies that `KeyManager` processes messages for each key in order.
-#[quickcheck]
-fn processes_messages_in_order(messages: Messages) -> TestResult {
-    TEST_RUNTIME.block_on(processes_messages_in_order_impl(messages))
-}
-
-/// Implements the test for preventing concurrent execution of messages with the
-/// same key.
-async fn prevents_concurrent_key_execution_impl(
-    SimpleMessages(messages): SimpleMessages,
-) -> TestResult {
-    let failed = Arc::new(AtomicBool::new(false));
-    let active_keys = Arc::new(HashSet::with_capacity(messages.len()));
+async fn run_each_key_in_order(keys: Vec<u8>) -> Result<()> {
+    let total = keys.len();
+    let (open_rx, done_tx, end) = held(total);
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
+    let trace = Arc::new(Mutex::new(Vec::with_capacity(2 * total)));
 
-    // Define the message processing function
-    let process_fn = |key: u8| {
-        let failed = failed.clone();
-        let active_keys = active_keys.clone();
-
+    let manager = KeyManager::new(Singles, |(_, index): (u8, usize)| {
+        let (trace, mut open, done) = (trace.clone(), open_rx.clone(), done_tx.clone());
         async move {
-            // Attempt to insert the key into the active set
-            if active_keys.insert_async(key).await.is_ok() {
-                // Simulate processing time
-                sleep(Duration::from_micros(key.saturating_mul(100).into())).await;
-                active_keys.remove_async(&key).await;
-            } else {
-                // If insertion fails, it means the key is already being
-                // processed
-                failed.store(true, Ordering::Release);
-            }
+            trace.lock().push(Step::Start(index));
+            open.wait_for(|open| *open).await?;
+            // Two handlers of one key must not run together.
+            yield_now().await;
+            trace.lock().push(Step::End(index));
+            done.send_modify(|done| *done += 1);
+            Ok::<_, watch::error::RecvError>(())
         }
-    };
-
-    // Process all messages using the KeyManager
-    KeyManager::new(process_fn)
-        .process_messages(
-            iter(messages),
-            Heartbeat::new("test", Duration::from_secs(30)),
-            shutdown_rx,
-        )
-        .await;
-
-    // Check if any concurrent execution was detected
-    if failed.load(Ordering::Acquire) {
-        TestResult::failed()
-    } else {
-        TestResult::passed()
-    }
-}
-
-/// Implements the test for verifying that messages for each key are processed
-/// in order.
-async fn processes_messages_in_order_impl(Messages(messages): Messages) -> TestResult {
-    let processed: Arc<HashMap<u8, Vec<u16>>> = Arc::new(HashMap::new());
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-
-    KeyManager::new(|(key, value)| {
-        let processed = processed.clone();
-        async move {
-            processed.entry_async(key).await.or_default().push(value);
-        }
-    })
-    .process_messages(
-        iter(messages.clone()),
+    });
+    let processed = manager.process_messages(
+        iter(keys.iter().copied().zip(0..)).chain(end),
         Heartbeat::new("test", Duration::from_secs(30)),
         shutdown_rx,
-    )
-    .await;
+    );
+    timeout(Duration::from_secs(60), processed)
+        .await
+        .wrap_err_with(|| format!("a message never ended: {:?}", trace.lock()))?;
 
-    let mut expected = ahash::HashMap::with_capacity(messages.len());
-    for (key, value) in messages {
-        expected.entry(key).or_insert_with(Vec::new).push(value);
+    let trace = trace.lock();
+    for key in 0..KEYS {
+        let actual = trace.iter().filter(|step| {
+            let (Step::Start(index) | Step::End(index)) = **step;
+            keys[index] == key
+        });
+        let expected = (0..total)
+            .filter(|index| keys[*index] == key)
+            .flat_map(|index| [Step::Start(index), Step::End(index)]);
+        ensure!(
+            actual.copied().eq(expected),
+            "key {key}: steps {trace:?} are not one message at a time in arrival order"
+        );
     }
+    Ok(())
+}
 
-    for (key, expected_values) in expected {
-        let Some(processed_values) = processed.get_sync(&key) else {
-            return TestResult::error(format!(
-                "key {key} was never processed (expected {expected_values:?})"
-            ));
-        };
-
-        let actual = processed_values.get();
-        if actual != &expected_values {
-            return TestResult::error(format!(
-                "key {key} processed values mismatch: expected {expected_values:?}, got {actual:?}"
-            ));
-        }
-    }
-
-    TestResult::passed()
+/// Holds each handler until the stream gives all its messages, so each later
+/// message of a key waits in its queue. Returns the open signal, the count of
+/// ended messages, and the stream end, which waits until `total` ended. The
+/// manager stops at the end of its stream. A message that never ends leaves
+/// the count short, and the hang guard then fails the test.
+pub(super) fn held<T>(
+    total: usize,
+) -> (
+    watch::Receiver<bool>,
+    watch::Sender<usize>,
+    impl Stream<Item = T>,
+) {
+    let (open_tx, open_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = watch::channel(0_usize);
+    let end = once(async move {
+        open_tx.send_replace(true);
+        done_rx.wait_for(|done| *done == total).await.map(drop)
+    })
+    .filter_map(|_| ready(None));
+    (open_rx, done_tx, end)
 }
 
 /// Verifies that in-flight handlers are allowed to complete during the grace
@@ -153,7 +133,7 @@ async fn grace_period_allows_inflight_to_complete() {
     let started_clone = started.clone();
     let completed_clone = completed.clone();
 
-    let manager = KeyManager::new(move |_key: u8| {
+    let manager = KeyManager::new(Singles, move |_key: u8| {
         let started = started_clone.clone();
         let completed = completed_clone.clone();
         async move {
@@ -199,7 +179,7 @@ async fn drain_prevents_queued_work_from_starting() {
     let started_clone = started.clone();
     let count_clone = count.clone();
 
-    let manager = KeyManager::new(move |_key: u8| {
+    let manager = KeyManager::new(Singles, move |_key: u8| {
         let started = started_clone.clone();
         let count = count_clone.clone();
         async move {
@@ -264,7 +244,7 @@ async fn drain_releases_unstarted_permits() {
     };
 
     let finish = Arc::clone(&release);
-    let manager = KeyManager::new(move |held: Held| {
+    let manager = KeyManager::new(Singles, move |held: Held| {
         let release = Arc::clone(&finish);
         async move {
             release.notified().await;
@@ -286,29 +266,7 @@ async fn drain_releases_unstarted_permits() {
     assert!(processed.await.is_ok());
 }
 
-impl Arbitrary for Messages {
-    /// Generates an arbitrary `Messages` instance for `QuickCheck` tests.
-    fn arbitrary(g: &mut Gen) -> Self {
-        let count = g.size();
-        let messages = (0..count)
-            .map(|_| (u8::arbitrary(g), u16::arbitrary(g)))
-            .collect();
-        Self(messages)
-    }
-}
-
-impl Arbitrary for SimpleMessages {
-    /// Generates an arbitrary `SimpleMessages` instance for `QuickCheck` tests.
-    fn arbitrary(g: &mut Gen) -> Self {
-        let mut messages: Vec<u8> = Vec::arbitrary(g);
-        for message in &mut messages {
-            *message = *g.choose(&[1, 2, 3, 4]).unwrap_or(&1);
-        }
-        Self(messages)
-    }
-}
-
-impl Keyed for (u8, u16) {
+impl Keyed for (u8, usize) {
     type Key = u8;
 
     fn key(&self) -> &Self::Key {

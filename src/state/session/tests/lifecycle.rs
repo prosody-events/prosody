@@ -1,21 +1,22 @@
 //! The value lifecycle property: session operations across successive
 //! events match an independent value model.
 
-use super::{Fixture, Session, TestStore, message, promote_receipt};
+use super::{Fixture, Session, TestStore, message, promote_staged, stage_one};
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::state::cell::Values;
 use crate::state::cell_key::Section;
-use crate::state::marker::{EventEvidence, EventMarker};
-use crate::state::session::Finalized;
+use crate::state::marker::{EventEvidence, EventMarker, LaterIds};
+use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::cell_suite::value_cell;
-use crate::state::tests::support::{admit_collection, assert_no_settlement_residue};
-use crate::state::{CollectionRef, EventRef, StateName, StateType, StoreOutcome};
+use crate::state::tests::support::assert_no_settlement_residue;
+use crate::state::{EventRef, StateName, StateType, StoreOutcome};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use color_eyre::eyre::{Result, bail, ensure};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
 
 /// Cap on ops per event: enough for commit/rollback/mutate interleavings,
 /// small enough that a failing trace stays readable.
@@ -37,7 +38,7 @@ enum ValueOp {
     /// section, so the stage carries a durable marker with clears — a lone
     /// `ClearSection` produces a clears-only stage with an empty write set.
     ClearSection,
-    /// The mid-handler write-through: everything buffered so far becomes
+    /// The checkpoint: everything buffered so far becomes
     /// durable immediately and survives every non-commit outcome.
     Commit,
     /// The mid-handler discard: everything buffered since the last `Commit`
@@ -47,19 +48,15 @@ enum ValueOp {
 
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
-    /// The success path. `fail_promote` schedules a transient promote failure
-    /// for the event's settle, so it yields [`false`] and
-    /// durable recovery must converge through the loop-tail resolving reads.
-    Commit {
-        fail_promote: bool,
-    },
+    /// The success path: stage, record, and promote.
+    Commit,
     Abort,
-    /// The attempt-boundary discard (retry between attempts): the receipt is
-    /// dropped and `discard_dirty` clears the buffer.
+    /// The attempt boundary (retry between attempts): the attempt stage stages, and
+    /// `reset` restores the stage and discards the buffer.
     Reset,
-    /// The final-error path: the event ends with no `finalize` and no
-    /// discard (settle's error arms never finalize). The buffered write must
-    /// neither commit nor linger — only the scope's `Drop` clears it.
+    /// The handler-error path: the event ends with no attempt stage and no discard.
+    /// The buffered write must neither commit nor linger. Only the end of
+    /// the scope clears it.
     Failed,
 }
 
@@ -102,28 +99,14 @@ impl Arbitrary for ValueEvent {
             0 => Outcome::Reset,
             1 => Outcome::Abort,
             2 => Outcome::Failed,
-            _ => Outcome::Commit {
-                fail_promote: u8::arbitrary(g) % 4 == 0,
-            },
+            _ => Outcome::Commit,
         };
         Self { ops, outcome }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let outcome = self.outcome;
-        // A scheduled promote failure shrinks toward the calmer schedule
-        // first, then the op list shrinks as usual.
-        let calmed = matches!(outcome, Outcome::Commit { fail_promote: true }).then(|| Self {
-            ops: self.ops.clone(),
-            outcome: Outcome::Commit {
-                fail_promote: false,
-            },
-        });
-        Box::new(
-            calmed
-                .into_iter()
-                .chain(self.ops.shrink().map(move |ops| Self { ops, outcome })),
-        )
+        Box::new(self.ops.shrink().map(move |ops| Self { ops, outcome }))
     }
 }
 
@@ -148,7 +131,7 @@ impl Arbitrary for Trace {
     }
 }
 
-/// The scratch as of the last mid-handler `commit()` this event — durable
+/// The scratch as of the last checkpoint (`commit()`) this event. It is durable
 /// regardless of the event's outcome.
 #[derive(Clone)]
 enum Floor {
@@ -171,16 +154,16 @@ impl Floor {
 }
 
 /// The per-event projection the property tracks in lockstep with the session:
-/// the running read (`scratch`), the last `commit()` snapshot (`floor`), and
-/// whether anything is buffered since the last drain.
+/// the running read (`scratch`), the last checkpoint snapshot (`floor`), and
+/// whether anything is buffered since the last checkpoint or rollback.
 struct EventModel {
     scratch: Option<Bytes>,
     floor: Floor,
     buffered: bool,
 }
 
-/// The mid-handler drain's `Applied`/`NoOp` contract: `Applied` iff the buffer
-/// held anything since the last drain.
+/// The `Applied`/`NoOp` contract of a checkpoint and a rollback: `Applied`
+/// iff the buffer held anything since the last of either.
 fn expected_outcome(buffered: bool) -> StoreOutcome {
     if buffered {
         StoreOutcome::Applied
@@ -225,12 +208,7 @@ async fn apply_value_op(
             model.buffered = true;
         }
         ValueOp::Commit => {
-            let outcome = {
-                let permit = session.permit().await;
-                session
-                    .commit(&permit, StateType::Application, name)
-                    .await?
-            };
+            let outcome = session.commit(StateType::Application, name).await?;
             if outcome != expected_outcome(model.buffered) {
                 return Ok(false);
             }
@@ -257,23 +235,24 @@ async fn apply_value_op(
     Ok(read == model.scratch)
 }
 
-/// Clause of the central property: `finalize` returns `Clean` iff nothing was
-/// buffered since the event's last drain, and a `Staged` receipt's frozen
-/// records equal the durable event marker the stage wrote. This is
-/// receipt/durable-marker CONSISTENCY (both sides freeze through
-/// [`EventMarker::frozen`]); survivor semantics are owned by the
-/// crash-equivalence suite's clears dimension in `state::tests::cell_suite`.
-async fn finalize_matches_model(
+/// Clause of the central property. The attempt stage stores `Clean` if and only if
+/// nothing was buffered since the last drain of the event. A `Staged` result
+/// holds frozen records that equal the durable event marker of the stage. Both
+/// sides freeze through [`EventMarker::frozen`]. The crash-equivalence suite
+/// in `state::tests::cell_suite` owns the semantics of survivors.
+async fn stage_matches_model(
     fx: &Fixture,
     event: EventRef,
-    finalized: &Finalized<TestStore, ()>,
+    stage: &StageResult<TestStore, ()>,
     buffered: bool,
 ) -> Option<&'static str> {
-    match finalized {
-        Finalized::Clean if buffered => Some("finalize returned Clean over a buffered op"),
-        Finalized::Staged(_) if !buffered => Some("finalize staged a receipt for a drained buffer"),
-        Finalized::Clean => None,
-        Finalized::Staged(staged) => {
+    match stage {
+        StageResult::Clean(_) if buffered => {
+            Some("the attempt stage stored Clean over a buffered op")
+        }
+        StageResult::Staged(_) if !buffered => Some("the attempt stage staged a drained buffer"),
+        StageResult::Clean(_) => None,
+        StageResult::Staged(staged) => {
             let [collection] = staged.collections.as_slice() else {
                 return Some("the single-collection trace staged more than one record");
             };
@@ -285,50 +264,65 @@ async fn finalize_matches_model(
                     touched: vec![(StateType::Application, fx.value_id().name().clone())].into(),
                     evidence_ttl: CompactDuration::new(30),
                     dedup: collection.stage.marker().dedup(),
+                    run: LaterIds::default(),
                     stage: collection.stage.marker().stage(),
                 },
             );
-            (fx.cells.unsettled_marker_of(&fx.value_id()).await != Some(expected))
-                .then_some("the receipt's frozen records diverge from the durable event marker")
+            (fx.cells.unsettled_marker_of(&fx.value_id()).await != Some(expected)).then_some(
+                "the stage result's frozen records diverge from the durable event marker",
+            )
+        }
+        StageResult::Rejected(_) | StageResult::Abandoned => {
+            Some("the attempt stage failed on a healthy store")
         }
     }
 }
 
-/// Finalizes the event and checks the Clean-iff / receipt-consistency clause
-/// ([`finalize_matches_model`]) plus drain-on-success — the stage consumed the
-/// receipt's mint source, so a second finalize finds an empty buffer and
-/// returns `Clean`. Yields the receipt; a divergence is an error.
-async fn checked_finalize(
+/// Stages the event and checks that the attempt stage stores `Clean` only when nothing
+/// was buffered, and that the result matches the durable marker
+/// ([`stage_matches_model`]). The take empties the slot, so a second take finds
+/// nothing. Yields the stage result. A divergence is an error.
+async fn checked_stage(
     fx: &Fixture,
     session: &Session,
     event: EventRef,
     buffered: bool,
-) -> Result<Finalized<TestStore, ()>> {
-    let finalized = session.finalize().await?;
-    if let Some(reason) = finalize_matches_model(fx, event, &finalized, buffered).await {
+) -> Result<StageResult<TestStore, ()>> {
+    let stage = stage_one(session).await?;
+    if let Some(reason) = stage_matches_model(fx, event, &stage, buffered).await {
         bail!("{reason}");
     }
-    if !matches!(session.finalize().await?, Finalized::Clean) {
-        bail!("a second finalize after success was not Clean");
-    }
-    Ok(finalized)
+    let permit = session.close_state().await;
+    ensure!(
+        session.take_stage(&permit).is_none(),
+        "the slot kept a stage result after `take_stage`"
+    );
+    drop(permit);
+    Ok(stage)
 }
 
-/// Drives the trace through the real session lifecycle, checking the central
-/// property's clauses (the module doc lists them): the session's own read
-/// equals a plain `Option<Bytes>` model after every operation, `finalize`
-/// answers `Clean` iff nothing was buffered (with the receipt's frozen records
-/// matching the durable marker, and a second finalize `Clean`), the consumed
-/// receipt converges, and the overlay + committed projections equal the model
-/// after every event. Errors carry the divergence reason; `Ok(())` means the
-/// trace upholds the property.
+/// Drives the trace through the real session lifecycle. The module doc lists
+/// the clauses of the central property.
 ///
-/// A mid-event `commit()` snapshots the scratch model as immediately durable:
-/// on a commit the full scratch wins, on every other outcome the durable state
-/// must equal the last `commit()`-landed snapshot (post-commit ops roll back;
-/// `commit()`-landed ops survive) — the at-least-once `commit()` contract. A
-/// `Rollback` reverts the scratch to the commit floor (or the pre-event
-/// committed value) and must report `Applied` iff anything was buffered.
+/// - The read of the session equals a plain `Option<Bytes>` model after every
+///   operation.
+/// - The attempt stage stores `Clean` only when nothing was buffered.
+/// - The frozen records of the result match the durable marker.
+/// - The slot is empty after `take_stage`.
+/// - The overlay and committed projections equal the model after every event.
+///
+/// An error carries the reason of the divergence. `Ok(())` means the trace
+/// upholds the property.
+///
+/// A mid-event `commit()` snapshots the scratch model as durable. On a commit,
+/// the full scratch model wins.
+///
+/// On every other outcome, the durable state must equal the last checkpoint
+/// snapshot. Ops after the checkpoint roll back, and
+/// ops that the checkpoint made durable survive. This is the at-least-once
+/// contract of `commit()`. A `Rollback` reverts the scratch model to the last
+/// checkpoint, or to the pre-event committed value. It must report `Applied`
+/// if and only if anything was buffered.
 async fn run(trace: Trace) -> Result<()> {
     let fx = Fixture::new()?;
     let mut model: Option<Bytes> = None;
@@ -342,102 +336,82 @@ async fn run(trace: Trace) -> Result<()> {
             floor: Floor::Unset,
             buffered: false,
         };
-        // The scope drops at the end of this block — the production per-event
-        // lifetime that clears the shared dirty buffer.
-        {
-            let scope = fx.session(event);
-            let session = scope.handle();
+        let scope = fx.session(event);
+        let session = scope.handle();
 
-            for op in &ev.ops {
-                if !apply_value_op(&session, &fx.value_name, *op, model.clone(), &mut ev_model)
-                    .await?
+        for op in &ev.ops {
+            if !apply_value_op(&session, &fx.value_name, *op, model.clone(), &mut ev_model).await? {
+                bail!("an op outcome or read diverged from the model");
+            }
+        }
+
+        match ev.outcome {
+            Outcome::Commit => {
+                let stage = checked_stage(&fx, &session, event, ev_model.buffered).await?;
+                // The driver simulates the marker record of the settle
+                // boundary with a direct dedup write after the stage. The
+                // session exposes no marker write, because the real one is
+                // private to the settlement module.
+                fx.dedup.insert(dedup_id).await?;
+                if let StageResult::Staged(staged) = stage {
+                    promote_staged(&fx, staged).await?;
+                }
+                // Commit advances the model (last-writer-wins).
+                model = ev_model.scratch;
+            }
+            Outcome::Abort => {
+                if let StageResult::Staged(staged) =
+                    checked_stage(&fx, &session, event, ev_model.buffered).await?
                 {
-                    bail!("an op outcome or read diverged from the model");
+                    drop(staged);
+                    // Admission probes the raw cells. The reads at the end of
+                    // the loop would hide a rollback that skipped its store
+                    // call.
+                    fx.admit_value().await?;
                 }
+                // Ops after the checkpoint roll back to their `prev`. The
+                // stage captured `prev` after the `commit()` was durable.
+                // That is the checkpoint snapshot.
+                model = ev_model.floor.resolve(model);
             }
-
-            match ev.outcome {
-                Outcome::Commit { fail_promote } => {
-                    let finalized =
-                        checked_finalize(&fx, &session, event, ev_model.buffered).await?;
-                    // The driver simulates the settle boundary's marker
-                    // record — a direct dedup write, strictly after the
-                    // stage (the session exposes no marker write; the real
-                    // one is settlement-module-private).
-                    fx.dedup.insert(dedup_id).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        promote_receipt(&fx, staged, fail_promote).await?;
-                    }
-                    // Commit advances the model (last-writer-wins).
-                    model = if fail_promote {
-                        ev_model.floor.resolve(model)
-                    } else {
-                        ev_model.scratch
-                    };
-                }
-                Outcome::Abort => {
-                    let finalized =
-                        checked_finalize(&fx, &session, event, ev_model.buffered).await?;
-                    if let Finalized::Staged(staged) = finalized {
-                        drop(staged);
-                        admit_collection(
-                            &fx.cell_store(),
-                            &fx.dedup,
-                            &CollectionRef::new(fx.value_id(), None),
-                        )
-                        .await?;
-                        // Same raw probe as `promote_receipt`'s healthy arm: a
-                        // rollback that skipped its store call would be healed
-                        // to identical bytes by the loop-tail resolving reads
-                        // and masked.
-                        assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
-                    }
-                    // Post-commit ops roll back to their `prev`, which
-                    // finalize captured *after* the `commit()` landed — the
-                    // `commit()`-landed snapshot.
-                    model = ev_model.floor.resolve(model);
-                }
-                Outcome::Reset => {
-                    let finalized =
-                        checked_finalize(&fx, &session, event, ev_model.buffered).await?;
-                    // Dropping the receipt leaves any provisional written by
-                    // `finalize` unsettled, projecting its `prev` (the
-                    // `commit()`-landed snapshot, or the unchanged committed
-                    // base) — exactly the discarded-stage behavior the
-                    // attempt-boundary `discard_dirty` pairs with.
-                    drop(finalized);
-                    session.discard_dirty();
-                    model = ev_model.floor.resolve(model);
-                }
-                // Final-error path: no `finalize`, no `reset`. Only the
-                // scope's `Drop` clears the buffered write — but a `commit()`
-                // already wrote its snapshot through, and it must survive.
-                Outcome::Failed => {
-                    model = ev_model.floor.resolve(model);
-                }
+            Outcome::Reset => {
+                let _ = session.stage_attempt(LaterIds::default()).await;
+                // Reset restores the stage. Probe the raw cells before the
+                // admission at the end of the loop, which would repair a
+                // skipped restore.
+                session.reset(DispatchProof::for_test()).await;
+                assert_no_settlement_residue(&fx.cells, &fx.value_id()).await?;
+                model = ev_model.floor.resolve(model);
+            }
+            // Handler-error path: no attempt stage, no `reset`. Only the end of
+            // the scope clears the buffered write. A `commit()` already
+            // wrote its snapshot through, and it must survive.
+            Outcome::Failed => {
+                model = ev_model.floor.resolve(model);
             }
         }
+        // The scope ends after the outcome, as in production. Its end clears
+        // the shared dirty store.
+        scope.end().await;
 
-        admit_collection(
-            &fx.cell_store(),
-            &fx.dedup,
-            &CollectionRef::new(fx.value_id(), None),
-        )
-        .await?;
+        fx.admit_value().await?;
 
-        // The shared dirty buffer is empty for the key — no per-event leak.
-        if !fx.dirty.touched(&key).is_empty() {
-            bail!("the shared dirty buffer leaked past the event");
-        }
+        // The shared dirty store holds no cell of the key after the event.
+        ensure!(
+            fx.dirty.touched_collections(&key).is_empty(),
+            "the shared dirty store kept cells after the event"
+        );
         // A fresh overlay read (the dirty short-circuit path) tracks the model:
-        // a leaked dirty cell would surface here as a read of uncommitted state.
-        if fx.overlay_value().await? != model {
-            bail!("the overlay read diverged from the model");
-        }
+        // a dirty cell left behind would surface here as an uncommitted read.
+        ensure!(
+            fx.overlay_value().await? == model,
+            "the overlay read diverged from the model"
+        );
         // The committed projection still tracks the model.
-        if fx.committed_value().await? != model {
-            bail!("the committed projection diverged from the model");
-        }
+        ensure!(
+            fx.committed(&fx.value_id(), &value_cell()).await? == model,
+            "the committed projection diverged from the model"
+        );
     }
     Ok(())
 }
@@ -446,11 +420,8 @@ async fn run(trace: Trace) -> Result<()> {
 /// random mixed-outcome traces — the module doc lists the clauses.
 #[test]
 fn prop_value_lifecycle_equivalence() {
-    fn prop(trace: Trace) -> TestResult {
-        match TEST_RUNTIME.block_on(run(trace)) {
-            Ok(()) => TestResult::passed(),
-            Err(error) => TestResult::error(format!("{error:#}")),
-        }
+    fn prop(trace: Trace) -> Result<()> {
+        TEST_RUNTIME.block_on(run(trace))
     }
-    QuickCheck::new().quickcheck(prop as fn(Trace) -> TestResult);
+    QuickCheck::new().quickcheck(prop as fn(Trace) -> Result<()>);
 }

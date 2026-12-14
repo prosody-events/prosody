@@ -58,8 +58,9 @@ pub mod tests;
 
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
-/// Unknown versions prevent acquisition. The V4 fence keeps one commit rule
-/// per partition.
+/// Unknown versions prevent acquisition. Acquisition migrates every older
+/// version to V5, and new segments start at V5, so a partition holds one
+/// layout and one commit rule.
 /// - V1: Legacy schema without `timer_type` field
 /// - V2: Schema with `timer_type` field; `state` MAP may be absent for
 ///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
@@ -76,6 +77,10 @@ pub enum SegmentVersion {
     V3 = 3,
     /// Collection promotes commit events. No operation arms `StateRecovery`.
     V4 = 4,
+    /// A keyed-state Committed or Staged row can name every message of a
+    /// run. A release that does not know V5 refuses the partition, because
+    /// it would see only the first message of a run as saved.
+    V5 = 5,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -93,6 +98,7 @@ impl TryFrom<i8> for SegmentVersion {
             2 => Ok(Self::V2),
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
+            5 => Ok(Self::V5),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -107,7 +113,9 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Invalid segment version: {}. Expected 1 (V1), 2 (V2), 3 (V3), or 4 (V4)",
+            "the partition has timer segment version {}, and this release knows versions 1 to \
+             5. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
+             consumer to the release that the other consumers of its group run",
             self.0
         )
     }
@@ -117,8 +125,8 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // Invalid segment version value (not 1, 2, or 3). Indicates data corruption or
-        // incompatible schema version in database. Not recoverable by retry.
+        // A value outside 1 to 5 comes from corrupt data or from a newer
+        // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }
 }
@@ -185,9 +193,10 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// Canonical per-Kafka-partition segment, layout V4. The name is
+    /// Canonical per-Kafka-partition segment, layout V5. The name is
     /// `{group}:{topic}/{partition}`, and the id is `UUIDv5(NAMESPACE_URL,
-    /// name)`. Both are frozen on-disk contracts, checked by `segment_ids_frozen`.
+    /// name)`. Both are frozen on-disk contracts, checked by
+    /// `segment_ids_frozen`.
     ///
     /// The partition loop creates this segment once at acquisition.
     /// State admission receives the resulting trigger store.
@@ -203,7 +212,7 @@ impl Segment {
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()),
             name,
             slab_size,
-            version: SegmentVersion::V4,
+            version: SegmentVersion::V5,
         }
     }
 }
@@ -430,8 +439,7 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Atomically clears existing timers for a key/type and schedules a new
-    /// one.
+    /// Clears existing timers for a key/type and schedules a new one.
     ///
     /// This is the core primitive for tombstone-free singleton timer
     /// overwrites. Reads existing trigger times from the key index, writes

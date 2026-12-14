@@ -479,17 +479,16 @@ async fn shutdown_during_sleep_does_not_double_fire_apply_hook() -> Result<()> {
 // Attempt-boundary fencing over a real keyed-state session
 // =========================================================================
 //
-// The retry loop's attempt boundary runs the `next_attempt` verb, whose
-// `reset` transition discards the failed attempt's buffered dirty ops (under
-// the session gate) and bumps the attempt epoch before the next attempt runs.
-// Two things follow, both pinned here over a **real** session end to end
-// through `settle` (every other retry test drives the inert `UnavailableState`
-// session, whose `finalize` is always `Clean`):
+// The retry loop runs `next_attempt` at each attempt boundary. Its `reset`
+// transition discards the buffered dirty ops of the failed attempt under the
+// session gate. It also opens the next attempt before that attempt runs. Two
+// things follow. The tests check both over a real keyed-state session, through
+// the leaf stage and `settle`. Other retry tests use the
+// inert `UnavailableState` session, whose stage result is always `Clean`.
 //
-//  * a later successful attempt stages only its own writes, and the boundary
-//    records the event's marker exactly once, for the final attempt (the
-//    isolation the discard once owned, now the reset's);
-//  * the epoch fence: a hook that reads state after a (possibly nested) retry
-//    sees the settled state via the settle stamp, while the intermediate
-//    `after_abort` fired between attempts holds the EXPIRED pre-verb context
-//    and its state ops error `Terminated`.
+//  * A later successful attempt stages only its own writes. The boundary
+//    records the marker of the event once, for the final attempt.
+//  * A hook that reads state after a nested retry sees the settled state,
+//    because `settle` gives it a current context. The `after_abort` hook that
+//    fires between attempts has an expired context, and its state ops fail
+//    `Terminated`.

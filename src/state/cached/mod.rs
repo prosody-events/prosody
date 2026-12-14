@@ -202,10 +202,10 @@ async fn publish_written<T>(
     project: impl Fn(&T) -> Committed,
 ) {
     let expiry = expiry_at(stamped_at, collection.ttl());
-    // Project each touched cell and publish atomically, streaming the batch
-    // input straight into `put_batch` (no intermediate collect): a multi-cell
-    // update is never torn, and the whole settle is one blocking thread-hop
-    // instead of N.
+    // Project each touched cell and publish the cells in one batch. A reader
+    // never sees part of a multi-cell update. The batch makes one
+    // blocking-thread call, not N. The input streams into `put_batch` with no
+    // intermediate collect.
     let projected = cells
         .iter()
         .map(|(cell, value)| (cell.as_ref(), project(value), expiry));
@@ -224,14 +224,11 @@ async fn publish_written<T>(
 /// and never stalls settlement. Every failure class ends here, because a
 /// disabled cache sends all reads to durable storage.
 ///
-/// A dropped **boundary-owned** settle/admission future abandons the retry
-/// harmlessly: the drop coincides with assignment revocation (the keyspace and
-/// any stale entry die with it) or with an idempotent admission that
-/// re-attempts the repair. The one **user-droppable** caller — mid-handler
-/// `commit()` / `ReadUncommitted` finalize via [`Cached::write_resolved`] — is
-/// not covered by that argument (nothing re-runs a marker-free direct write);
-/// it is made drop-safe instead by `write_resolved`'s pre-call delete of the
-/// written cells, so a drop leaves them cold rather than stale.
+/// A dropped settle or admission future abandons the retry. This is safe. The
+/// drop happens at assignment revocation, which removes the keyspace and every
+/// stale entry. Otherwise an idempotent admission repeats the repair.
+/// [`Cached::write_resolved`] deletes the written cells before the write, so a
+/// write that a drop or a failure stops leaves them cold, not stale.
 async fn retry_delete<F, Fut>(fjall: &FjallCellCache, op: &str, mut delete: F)
 where
     F: FnMut() -> Fut,

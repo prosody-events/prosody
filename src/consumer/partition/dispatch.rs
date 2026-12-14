@@ -1,8 +1,8 @@
 use std::future::{Future, Ready, ready};
-use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use aho_corasick::{AhoCorasick, Anchored, Input};
 use async_stream::stream;
+use educe::Educe;
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
 use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, error, info_span};
@@ -17,20 +17,68 @@ use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
-use crate::state::manager::{Admission, EventStateScope, PartitionStateManager};
+use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
-use crate::{EventIdentity, EventType, ProcessScope};
+use crate::{EventIdentity, EventType, Key, ProcessScope};
+
+/// The shutdown signal, the timer manager, and the state manager of one
+/// partition, which each event's dispatch borrows.
+#[derive(Educe)]
+#[educe(Clone, Copy)]
+pub(crate) struct Services<'a, S: TriggerStore, M> {
+    pub(crate) shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
+    pub(crate) timer_manager: &'a TimerManager<S>,
+    pub(crate) state_manager: &'a M,
+}
+
+impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
+    /// on its context through
+    /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
+    /// and then invalidates the context.
+    ///
+    /// The run ends the scope under the gate, while per-key serialization
+    /// still holds the key. So the next event for this key reads no dirty
+    /// state of this one.
+    pub(super) async fn dispatch<F, Fut>(
+        self,
+        key: Key,
+        event: EventRef,
+        dispatch: F,
+    ) -> Fut::Output
+    where
+        M::Session: EventSession<Loader: MessageLoader>,
+        F: FnOnce(PartitionEventContext<S, M::Session>) -> Fut,
+        Fut: Future,
+    {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
+        let scope = self.state_manager.session(key.clone(), event, watch);
+        let (context, output) = scope
+            .run(|session| {
+                let context = PartitionEventContext::new(
+                    key,
+                    self.shutdown_rx.clone(),
+                    (cancel_tx, cancel_rx),
+                    self.timer_manager.clone(),
+                    session,
+                );
+                dispatch(context.clone()).map(|output| (context, output))
+            })
+            .await;
+        context.invalidate();
+        output
+    }
+}
 
 /// Processes one event in a fresh keyed-state session.
 pub(crate) async fn process_event<T, S, M, P>(
     event: UncommittedEvent<S, P>,
     handler: &T,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     timer_spans: SpanRelation,
 ) where
@@ -39,17 +87,17 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let admission = state_manager
-        .admit(event.key().clone(), timer_manager, shutdown_rx)
+    let key = event.key().clone();
+    let admission = services
+        .state_manager
+        .admit(key, services.timer_manager, services.shutdown_rx)
         .await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
                 message,
                 |context, message| handler.on_message(context, message, DemandType::Normal),
-                shutdown_rx,
-                timer_manager,
-                state_manager,
+                services,
                 dedup_identity,
                 admission,
             )
@@ -59,25 +107,14 @@ pub(crate) async fn process_event<T, S, M, P>(
             process_record(
                 message,
                 |context, message| handler.on_excise(context, message, DemandType::Normal),
-                shutdown_rx,
-                timer_manager,
-                state_manager,
+                services,
                 dedup_identity,
                 admission,
             )
             .await;
         }
         UncommittedEvent::Timer(timer) => {
-            process_timer(
-                timer,
-                handler,
-                shutdown_rx,
-                timer_manager,
-                state_manager,
-                timer_spans,
-                admission,
-            )
-            .await;
+            process_timer(timer, handler, services, timer_spans, admission).await;
         }
     }
 }
@@ -85,9 +122,7 @@ pub(crate) async fn process_event<T, S, M, P>(
 async fn process_record<S, M, Q, F, Fut>(
     message: UncommittedMessage<Q>,
     dispatch: F,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
     admission: Admission,
 ) where
@@ -101,44 +136,27 @@ async fn process_record<S, M, Q, F, Fut>(
         message.abort().await;
         return;
     }
-    let (cancel_tx, cancel_rx) = watch::channel(false);
     // Derive the dedup id for every message — even when no descriptors are
     // registered — because the EventRef must exist before state access. This
     // derivation matches the marker that the settle boundary records.
     // Recovery resolves the message with this exact recorded ID.
-    let msg = message.message();
-    let dedup_id = dedup_uuid_for_message(dedup_identity, msg);
-    // The scope owns the event's state lifetime. Its `Drop` clears the dirty
-    // buffer. Keep it bound, and never use `let _`. It must drop after dispatch
-    // and `invalidate`, while per-key serialization still holds the key. Thus,
-    // the next event for this key cannot observe stale dirty state.
-    let scope = state_manager.session(
-        msg.key().clone(),
-        EventRef::Message { dedup_id },
-        TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
-    );
-    let context = PartitionEventContext::new(
-        message.key().clone(),
-        shutdown_rx.clone(),
-        (cancel_tx, cancel_rx),
-        timer_manager.clone(),
-        scope.handle(),
-    );
-    let cloned_context = context.clone();
+    let dedup_id = dedup_uuid_for_message(dedup_identity, message.message());
+    let event = EventRef::Message { dedup_id };
     let _guard = message.process_scope();
     // Use the receive span so handler spans and `Span::current()` captures nest
     // below it.
     let receive_span = message.span();
-    guarded_dispatch(&scope, dispatch(context, message).instrument(receive_span)).await;
-    cloned_context.invalidate();
+    services
+        .dispatch(message.key().clone(), event, |context| {
+            dispatch(context, message).instrument(receive_span)
+        })
+        .await;
 }
 
 async fn process_timer<T, S, M, P>(
     timer: PendingTimer<S>,
     handler: &T,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
-    timer_manager: &TimerManager<S>,
-    state_manager: &M,
+    services: Services<'_, S, M>,
     timer_spans: SpanRelation,
     admission: Admission,
 ) where
@@ -161,72 +179,21 @@ async fn process_timer<T, S, M, P>(
         return;
     }
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
     let trigger = firing.trigger();
     let event = EventRef::Timer(TimerEventRef::new(
         trigger.timer_type,
         trigger.time,
         trigger.tag,
     ));
-    let scope = state_manager.session(
-        firing.key().clone(),
-        event,
-        TerminationWatch::new(shutdown_rx.clone(), cancel_rx.clone()),
-    );
-    let context = PartitionEventContext::new(
-        firing.key().clone(),
-        shutdown_rx.clone(),
-        (cancel_tx, cancel_rx),
-        timer_manager.clone(),
-        scope.handle(),
-    );
-    let cloned_context = context.clone();
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
-    guarded_dispatch(
-        &scope,
-        handler
-            .on_timer(context, firing, DemandType::Normal)
-            .instrument(dispatch_span),
-    )
-    .await;
-    cloned_context.invalidate();
-}
-
-/// Runs one event's dispatch under a panic-unwind guard — the single catch
-/// site above every [`EventHandler`] impl (the
-/// blanket durability-boundary impl *and*
-/// [`RetryHandler`](crate::consumer::middleware::retry::RetryHandler), since
-/// retry is outermost and its own `on_message`/`on_timer` is `dispatch` here).
-///
-/// On the normal path this returns without action: the event's teardown
-/// (`invalidate`) is hoisted to the two `process_event` call sites, run after
-/// this returns. On an unwind it runs the gate-held terminal
-/// transition on the scope's own session — acquire the closed-gate permit
-/// (which FIFO-serializes *after* any already-admitted mutator, so a detached
-/// op in flight lands fully before the discard), discard the uncommitted
-/// overlay, flip the session terminated, release — then resumes the unwind so
-/// a panic still kills the partition task. It writes **no** epoch: a leaked
-/// current-pin handle is fenced for reads by termination and for mutations
-/// (including `commit()`) by the closed gate, and a genuinely-stale clone stays
-/// fenced by its old pin.
-///
-/// `process_event` legitimately owns the scope, so reaching the sealed
-/// lifecycle through [`EventStateScope::handle`] here is not the tunnel the
-/// settlement/marker split restricts — no `context` accessor is used.
-pub(super) async fn guarded_dispatch<S, F>(scope: &EventStateScope<S>, dispatch: F)
-where
-    S: EventSession,
-    F: Future<Output = ()>,
-{
-    if let Err(panic) = AssertUnwindSafe(dispatch).catch_unwind().await {
-        let session = scope.handle();
-        let permit = session.close_gate().await;
-        session.discard_dirty();
-        session.terminate();
-        drop(permit);
-        resume_unwind(panic);
-    }
+    services
+        .dispatch(firing.key().clone(), event, |context| {
+            handler
+                .on_timer(context, firing, DemandType::Normal)
+                .instrument(dispatch_span)
+        })
+        .await;
 }
 
 /// Builds a message processing stream with filtering over `records`, which

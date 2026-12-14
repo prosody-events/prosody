@@ -10,19 +10,6 @@ impl ClassifyError for MockTimerError {
     }
 }
 
-/// Records timer operations for verification in tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimerOperation {
-    /// Timer scheduled at given time with given type.
-    Schedule(CompactDateTime, TimerType),
-    /// All timers cleared and new one scheduled.
-    ClearAndSchedule(CompactDateTime, TimerType),
-    /// Single timer unscheduled.
-    Unschedule(CompactDateTime, TimerType),
-    /// All timers of given type cleared.
-    ClearScheduled(TimerType),
-}
-
 /// Unified mock context for middleware tests.
 ///
 /// Uses `tokio::sync::watch` channels (matching production `TimerContext`)
@@ -39,9 +26,6 @@ pub struct MockEventContext<P = Value, S = UnavailableState<P>> {
     cancel_tx: Arc<watch::Sender<bool>>,
     /// Message-level cancellation signal (receiver for queries).
     cancel_rx: watch::Receiver<bool>,
-
-    /// Timer operation tracking (None = disabled).
-    timer_operations: Option<Arc<Mutex<Vec<TimerOperation>>>>,
 
     /// Durable timer rows the mock's timer ops maintain, so `scheduled`
     /// Shares the timer state that schedule and clear operations change.
@@ -89,12 +73,23 @@ where
             shutdown_rx,
             cancel_tx: Arc::new(cancel_tx),
             cancel_rx,
-            timer_operations: None,
             durable_timers: Arc::new(Mutex::new(Vec::new())),
             timer_fail_count: Arc::new(AtomicUsize::new(0)),
             timer_fail_category: ErrorCategory::Permanent,
             session: UnavailableState::new(),
             _payload: PhantomData,
+        }
+    }
+
+    /// A context of another event on the same partition: it shares this
+    /// context's shutdown signal, and has its own cancel signal, timers, and
+    /// session.
+    #[must_use]
+    pub fn sibling(&self) -> Self {
+        Self {
+            shutdown_tx: self.shutdown_tx.clone(),
+            shutdown_rx: self.shutdown_rx.clone(),
+            ..Self::new()
         }
     }
 }
@@ -108,7 +103,6 @@ impl<P, S> MockEventContext<P, S> {
             shutdown_rx: self.shutdown_rx,
             cancel_tx: self.cancel_tx,
             cancel_rx: self.cancel_rx,
-            timer_operations: self.timer_operations,
             durable_timers: self.durable_timers,
             timer_fail_count: self.timer_fail_count,
             timer_fail_category: self.timer_fail_category,
@@ -150,17 +144,6 @@ impl<P, S> MockEventContext<P, S> {
         self
     }
 
-    /// Enable timer operation tracking.
-    ///
-    /// Use `timer_operations()` to retrieve recorded operations.
-    #[must_use]
-    pub fn with_timer_tracking(self) -> Self {
-        Self {
-            timer_operations: Some(Arc::new(Mutex::new(Vec::new()))),
-            ..self
-        }
-    }
-
     /// Trigger partition/consumer shutdown signal.
     pub fn request_shutdown(&self) {
         self.shutdown_tx.send_replace(ShutdownPhase::Cancelling);
@@ -169,41 +152,6 @@ impl<P, S> MockEventContext<P, S> {
     /// Trigger message-level cancellation signal.
     pub fn request_cancellation(&self) {
         self.cancel_tx.send_replace(true);
-    }
-
-    /// Get all recorded timer operations.
-    ///
-    /// Returns empty vec if timer tracking is not enabled.
-    #[must_use]
-    pub fn timer_operations(&self) -> Vec<TimerOperation> {
-        self.timer_operations
-            .as_ref()
-            .map_or_default(|ops| ops.lock().clone())
-    }
-
-    /// Count scheduled timers of a specific type.
-    ///
-    /// Returns 0 if timer tracking is not enabled.
-    #[must_use]
-    pub fn count_scheduled(&self, timer_type: TimerType) -> usize {
-        self.timer_operations.as_ref().map_or(0, |ops| {
-            ops.lock()
-                .iter()
-                .filter(|op| match op {
-                    TimerOperation::Schedule(_, t) | TimerOperation::ClearAndSchedule(_, t) => {
-                        *t == timer_type
-                    }
-                    _ => false,
-                })
-                .count()
-        })
-    }
-
-    /// Record a timer operation (internal helper).
-    fn record(&self, op: TimerOperation) {
-        if let Some(ops) = &self.timer_operations {
-            ops.lock().push(op);
-        }
     }
 
     /// The result a schedule returns: a `with_timer_failures` failure (of the
@@ -253,6 +201,7 @@ where
 {
     type Error = MockTimerError;
     type Payload = P;
+    type SendError = BatchAccessError;
     type State = S;
 
     fn state<DESC>(&self, registered: Registered<DESC>) -> Result<DESC::Handle<S>, StateAccessError>
@@ -262,20 +211,19 @@ where
         registered.descriptor().bind(&self.session)
     }
 
-    fn redispatch(&self, proof: RepinProof) -> Self {
-        // Field-wise rebuild (mirrors `with_session`) re-pinning the session:
-        // a `recording_session`-backed mock re-pins the real
-        // `KeyedStateSession`; the default `UnavailableState` re-pin is a clone.
+    fn redispatch(&self, proof: DispatchProof) -> Self {
+        // Copy each field, as `with_session` does, and redispatch the session.
+        // A mock over `recording_session` redispatches the real
+        // `KeyedStateSession`. The default `UnavailableState` makes a clone.
         Self {
             shutdown_tx: self.shutdown_tx.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
             cancel_tx: self.cancel_tx.clone(),
             cancel_rx: self.cancel_rx.clone(),
-            timer_operations: self.timer_operations.clone(),
             durable_timers: self.durable_timers.clone(),
             timer_fail_count: self.timer_fail_count.clone(),
             timer_fail_category: self.timer_fail_category,
-            session: self.session.repin(proof),
+            session: self.session.in_middleware(proof),
             _payload: PhantomData,
         }
     }
@@ -308,7 +256,6 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.record(TimerOperation::Schedule(time, timer_type));
         let result = self.timer_result();
         if result.is_ok() {
             self.durable_timers.lock().push((time, timer_type));
@@ -321,7 +268,6 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.record(TimerOperation::ClearAndSchedule(time, timer_type));
         let result = self.timer_result();
         if result.is_ok() {
             // Type-scoped singleton overwrite, like the real store.
@@ -337,7 +283,6 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.record(TimerOperation::Unschedule(time, timer_type));
         self.durable_timers
             .lock()
             .retain(|entry| *entry != (time, timer_type));
@@ -348,7 +293,6 @@ where
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.record(TimerOperation::ClearScheduled(timer_type));
         self.durable_timers.lock().retain(|(_, t)| *t != timer_type);
         future::ready(Ok(()))
     }
@@ -361,13 +305,8 @@ where
     }
 }
 
-/// Test-only convenience accessor to the full settlement session, standing in
-/// for the deleted crate-wide `lifecycle()`. Production enforcement holds — the
-/// settlement surface is reachable in shipping code only through settle's own
-/// private `SettlementAccess` — while tests that legitimately drive
-/// `finalize` and `get` through the event's own session
-/// keep a one-call binder. The North Star is production leak-fencing; tests are
-/// allowed broad access.
+/// Test-only access to the full settlement session of an event. Tests that
+/// drive `stage_attempt` and `get` through the event's own session use this binder.
 pub trait TestLifecycleAccess: EventContext {
     /// Binds the event's session through [`LifecycleAccess`], returning it so
     /// the test drives the sealed lifecycle. Fails only when the context is

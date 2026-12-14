@@ -157,7 +157,7 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
         .session()
         .execute_unpaged(
             &store.queries.insert_deferred_timer_without_retry_count,
-            (&segment_id, k.as_ref(), t, &span_map, ttl),
+            (&segment_id, k.as_ref(), t, &span_map, None::<i32>, ttl),
         )
         .await?;
     // Orphan retry_count to produce the ambiguous state.

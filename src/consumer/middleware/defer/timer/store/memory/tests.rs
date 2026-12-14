@@ -19,6 +19,7 @@ fn to_trigger_links_reconstructed_span_to_stored_context() -> Result<()> {
         let stored = StoredTimer {
             key: Key::from("defer-load"),
             time: CompactDateTime::from(1_500_000_u32),
+            tag: 0,
             context: stored_context.clone(),
         };
 

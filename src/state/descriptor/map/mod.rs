@@ -297,7 +297,7 @@ where
     /// Planning and point fetches hold session admission. Resolution and yields
     /// hold no admission; range scans run without admission after planning.
     /// The handler can mutate this map between items. Every completion checks
-    /// the attempt fence, including errors and exhaustion.
+    /// the scope check, including errors and exhaustion.
     pub fn entries<'a>(
         &'a self,
     ) -> KeyRead<
@@ -339,9 +339,7 @@ where
 
     /// Reports whether the map holds no live entries.
     ///
-    /// This reads the entries section, not the keyset. After a split commit
-    /// leaves keyset residue, it can report a live entry that `keys` does not
-    /// list.
+    /// This reads the entries section, not the keyset.
     ///
     /// # Errors
     ///
@@ -353,8 +351,7 @@ where
 
     /// Durably commits this map's buffered ops mid-handler — entries and keyset
     /// together. At-least-once; the mid-handler durability section of the
-    /// [`collection`](crate::state::collection) module states the contract,
-    /// including the over-budget batch split.
+    /// [`collection`](crate::state::collection) module states the contract.
     ///
     /// # Errors
     ///
@@ -372,11 +369,9 @@ where
         Ok(self.cells.commit().await?)
     }
 
-    /// Discards this map's buffered uncommitted ops — entries and keyset
-    /// together — reverting reads to the last [`commit`](Self::commit), or the
-    /// pre-event committed state if none. Infallible; the mid-handler
-    /// durability section of the [`collection`](crate::state::collection)
-    /// module states the contract.
+    /// Discards this map's buffered ops of the current call, entries and keyset
+    /// together. Infallible; the mid-handler durability section of the
+    /// [`collection`](crate::state::collection) module states the contract.
     #[instrument(
         name = "map.rollback",
         skip_all,

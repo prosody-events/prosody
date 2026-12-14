@@ -195,9 +195,8 @@ where
         Ok(self.cells.commit().await?)
     }
 
-    /// Discards the staged uncommitted write, reverting reads to the last
-    /// [`commit`](Self::commit) — or the pre-event committed value if none.
-    /// Infallible; the mid-handler durability section of the
+    /// Discards this value's buffered ops of the current call. Infallible; the
+    /// mid-handler durability section of the
     /// [`collection`](crate::state::collection) module states the contract.
     #[instrument(name = "value.rollback", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn rollback(&self) -> StoreOutcome

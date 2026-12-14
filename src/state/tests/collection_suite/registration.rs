@@ -17,7 +17,6 @@ use super::*;
 #[test]
 pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
     use crate::state::cell_key::{CellKey, Coordinate};
-    use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -34,9 +33,9 @@ pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event1);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&7, Value::from(1_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
 
@@ -51,9 +50,9 @@ pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
         .collect();
     let seeded: Vec<_> = legacy
         .iter()
-        .map(|cell| (cell.clone(), Some(bytes::Bytes::from_static(&[0xAB]))))
+        .map(|cell| (cell.clone(), Some(Bytes::from_static(&[0xAB]))))
         .collect();
-    block_on(store.write_resolved(&collection_ref, &seeded, &[]))?;
+    TEST_RUNTIME.block_on(store.write_resolved(&collection_ref, &seeded, &[]))?;
 
     // Event 2: committed clear — one whole-layout reset over both sections.
     let event2 = EventRef::Message {
@@ -61,29 +60,19 @@ pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event2);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.clear().await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner(),
+        committed_bytes(&store, id, keyset_cell().as_ref())?,
         None,
         "the committed clear must erase the keyset cell"
     );
     for cell in &legacy {
         assert_eq!(
-            block_on(async {
-                CellRead::<Values>::read(&store, id, cell.as_ref())
-                    .await
-                    .map(|(committed, _)| committed)
-            })?
-            .into_inner(),
+            committed_bytes(&store, id, cell.as_ref())?,
             None,
             "the whole-layout reset must erase every retired meta coordinate too"
         );
@@ -97,19 +86,14 @@ pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event3);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&7, Value::from(1_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event3), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event3), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner(),
-        Some(bytes::Bytes::from(tracked_frame(&[7]))),
+        committed_bytes(&store, id, keyset_cell().as_ref())?,
+        Some(Bytes::from(tracked_frame(&[7]))),
         "a set after clear writes a fresh single-key Tracked keyset"
     );
     Ok(())
@@ -119,8 +103,6 @@ pub(super) fn map_clear_erases_keyset_and_repopulates() -> Result<()> {
 /// A fresh collection prevents an earlier keyset from satisfying the check.
 #[test]
 pub(super) fn map_first_set_writes_keyset() -> Result<()> {
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -134,20 +116,22 @@ pub(super) fn map_first_set_writes_keyset() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&7, Value::from(1_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
     assert!(
-        block_on(cells.stored_coordinates(id)).contains(&keyset_cell()),
+        TEST_RUNTIME
+            .block_on(cells.stored_coordinates(id))
+            .contains(&keyset_cell()),
         "the first committed set writes a physical keyset cell"
     );
 
     let read = make_session(&cells, &dedup, &registry, &state_key, read_event(0));
     let read_handle = descriptor.bind(&read).map_err(|e| eyre!("bind: {e}"))?;
     assert_eq!(
-        block_on(read_handle.get(&7))?,
+        TEST_RUNTIME.block_on(read_handle.get(&7))?,
         Some(Value::from(1_u8)),
         "the entry is live"
     );
@@ -158,9 +142,6 @@ pub(super) fn map_first_set_writes_keyset() -> Result<()> {
 /// The direct emptiness check still finds the entry.
 #[test]
 pub(super) fn map_missing_keyset_hides_a_live_entry() -> Result<()> {
-    use bytes::Bytes;
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -170,7 +151,7 @@ pub(super) fn map_missing_keyset_hides_a_live_entry() -> Result<()> {
     let store = MemoryCellStore::new(cells.clone());
     let coordinate = I64KeyCodec::encode(&7);
     let value = Bytes::from(serde_json::to_vec(&Value::from(1_u8))?);
-    block_on(store.write_resolved(
+    TEST_RUNTIME.block_on(store.write_resolved(
         &collection_ref,
         &[(entry_cell_for(&coordinate), Some(value))],
         &[],
@@ -178,7 +159,7 @@ pub(super) fn map_missing_keyset_hides_a_live_entry() -> Result<()> {
 
     let session = make_session(&cells, &dedup, &registry, &state_key, read_event(0));
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         assert!(!handle.is_empty().await?);
         assert_eq!(
             collect_map_keys(&handle, Direction::Forward).await?,
@@ -217,8 +198,6 @@ pub(super) const OVERFLOWED_FRAME: [u8; 1] = [1];
 /// `Overflowed` sentinel.
 #[test]
 pub(super) fn map_keyset_cell_bytes_are_frozen() -> Result<()> {
-    use futures::executor::block_on;
-
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("key"));
@@ -241,18 +220,13 @@ pub(super) fn map_keyset_cell_bytes_are_frozen() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event1);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&1, Value::from(1_u8)).await?;
         handle.set(&2, Value::from(2_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the committed sets must have written a keyset cell");
     };
     // Golden literal on purpose — independent of `tracked_frame`, so a helper
@@ -272,17 +246,12 @@ pub(super) fn map_keyset_cell_bytes_are_frozen() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event2);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.set(&3, Value::from(3_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, keyset_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, keyset_cell().as_ref())? else {
         bail!("the overflowing set must have written a keyset cell");
     };
     assert_eq!(

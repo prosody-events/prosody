@@ -24,6 +24,7 @@ use opentelemetry::Value;
 use opentelemetry::trace::{TraceContextExt as _, TraceId};
 use opentelemetry_sdk::trace::SpanData;
 use std::convert::Infallible;
+use std::future::pending;
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -294,6 +295,7 @@ async fn crossing(pair: &Pair) -> Result<()> {
         prepared,
         Context::current(),
         RequestDeadline::from_unix_micros(4_102_444_800_000_000),
+        pending(),
     )
     .await;
     receiver

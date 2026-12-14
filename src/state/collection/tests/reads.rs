@@ -95,10 +95,10 @@ fn batch_reads_stay_aligned_across_the_store_batch_boundary() -> Result<()> {
     })
 }
 
-/// A managed stream leaked past its attempt fences on **exhaustion**: an empty
-/// coordinate plan errors `Terminated` at its first pull rather than reporting
-/// a clean end. The plan is captured before the bump, so the error can only
-/// come from the driver's per-emission fence.
+/// A managed stream leaked past its attempt fails on **exhaustion**. An empty
+/// coordinate plan errors `Terminated` at its first pull and does not report a
+/// clean end. The plan is captured before the reset, so the error can only
+/// come from the scope check of the driver at each emission.
 #[test]
 fn empty_coordinate_plan_fences_on_exhaustion() -> Result<()> {
     TEST_RUNTIME.block_on(async {
@@ -111,7 +111,7 @@ fn empty_coordinate_plan_fences_on_exhaustion() -> Result<()> {
             .cells
             .read(async |op| op.coordinates::<_, &[u8]>(PairLayout::LEFT, Vec::new()))
             .await;
-        session.reset(RepinProof::for_test()).await;
+        session.reset(DispatchProof::for_test()).await;
 
         let stream = plan.projected::<Values>();
         futures::pin_mut!(stream);

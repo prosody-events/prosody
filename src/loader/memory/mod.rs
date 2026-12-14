@@ -104,6 +104,7 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
     ) {
         let record = DecodedRecord::Message(Arc::new(ConsumerMessageValue {
             source_system: None,
+            record_id: None,
             topic,
             partition,
             offset,

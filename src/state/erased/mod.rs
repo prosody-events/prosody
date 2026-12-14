@@ -1,7 +1,7 @@
 //! Type-erased collection handles for the four language bindings.
 //!
 //! Each adapter delegates to a typed collection handle. Cursors preserve
-//! demand-driven reads and attempt fences. Only this FFI layer uses trait
+//! demand-driven reads and scope checks. Only this FFI layer uses trait
 //! objects.
 //!
 //! Maps expose `entries()` and `keys()`. Sets expose `keys()`.

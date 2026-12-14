@@ -9,6 +9,7 @@
 use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::consumer::config::TypedConsumerSetup;
+use crate::consumer::config::startup::{self, MaxUncommitted};
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
 use crate::consumer::error::ConsumerError;
 use crate::consumer::middleware::cancellation::CancellationMiddleware;
@@ -60,16 +61,27 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
     P,
 >;
 
-/// Validates shared configuration and builds one already-selected backend.
+/// Validates the consumer and scheduler configurations, checks the startup
+/// rules, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
-) -> Result<(ComponentsOf<C, B>, KeyedStateInputs, HeartbeatRegistry), ConsumerError>
+) -> Result<
+    (
+        ComponentsOf<C, B>,
+        KeyedStateInputs,
+        HeartbeatRegistry,
+        MaxUncommitted,
+    ),
+    ConsumerError,
+>
 where
     C: Codec,
     C::Payload: Clone + EventIdentity + crate::EventType + Send + Sync + 'static,
     B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
 {
     setup.consumer.validate()?;
+    setup.common.scheduler.validate()?;
+    let (_, max_uncommitted) = startup::check(setup.consumer, setup.common)?;
     let keyed_state_config = setup.common.keyed_state.clone();
     keyed_state_config.validate()?;
     let dedup = setup.common.dedup.clone();
@@ -92,7 +104,7 @@ where
             &keyed_state,
         )
         .await?;
-    Ok((components, keyed_state, heartbeats))
+    Ok((components, keyed_state, heartbeats, max_uncommitted))
 }
 
 /// Builds the in-memory reader dependencies.
@@ -126,7 +138,11 @@ where
 {
     Ok(StateReaderDependencies::cassandra_with_loader_config(
         config,
-        LoaderConfiguration::for_consumer(setup.consumer, responder),
+        LoaderConfiguration::for_consumer(
+            setup.consumer,
+            MaxUncommitted::new(setup.consumer, &setup.common.scheduler),
+            responder,
+        ),
         setup.common.keyed_state.reader_cache_size(),
         setup.consumer.stall_threshold,
     )

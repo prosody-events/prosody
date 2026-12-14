@@ -1,10 +1,10 @@
 use super::*;
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::event_context::StateAccessError;
+use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     RecordingSession, committed_json_value, recording_session,
 };
-use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::state::descriptor::{CellStateError, Registered, ValueDescriptor, value_state};
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
@@ -26,7 +26,7 @@ enum ReadObs {
     Other(String),
 }
 
-/// What a mid-handler `commit()` observed inside an apply hook.
+/// What a checkpoint (`commit()`) observed inside an apply hook.
 #[derive(Debug, Clone, PartialEq)]
 enum CommitObs {
     /// The commit ran, carrying its outcome.
@@ -149,24 +149,17 @@ impl FallibleHandler for AttemptAwareHandler {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for AttemptAwareHandler {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
-/// Retry over a real session: attempt 1 stages `cart` then fails
-/// Transient; the `next_attempt` verb's `reset` discards it (and bumps the
-/// epoch); attempt 2 stages `wishlist` and succeeds; `settle` then
-/// certifies only attempt 2's work and records the event's marker
-/// **exactly once** (a retried event yields one marker — the final
-/// attempt's). The committed state must show `wishlist` present and
-/// `cart` **absent**.
+/// Retry over a real session. Attempt 1 buffers `cart` and fails `Transient`.
+/// `next_attempt` calls `reset`, which discards the write and opens the next
+/// attempt.
 ///
-/// Removing the reset's discard fails this: attempt 1's `cart` write would
-/// survive in the dirty overlay, `finalize` would stage it alongside
-/// `wishlist`, and the read-back would find `cart` committed to attempt 1's
-/// value — precisely the leak the reset exists to prevent.
+/// Attempt 2 stages `wishlist` and succeeds. The leaf stages only the
+/// work of attempt 2. `settle` promotes it and records the marker of the final
+/// attempt once. The committed state shows `wishlist` and no `cart`.
+///
+/// Removing the discard of the reset fails this test. The `cart` write of
+/// attempt 1 would stay in the dirty overlay. The attempt stage would stage it
+/// beside `wishlist`. The read-back would then find `cart` committed.
 #[tokio::test]
 async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Result<()> {
     let mut registry = CollectionDefRegistry::default();
@@ -184,7 +177,7 @@ async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Resul
     let handler = AttemptAwareHandler {
         calls: calls.clone(),
     };
-    let retry_handler = create_retry_handler(handler, 10);
+    let retry_handler = create_retry_handler(LeafHandler::new(handler), 10);
     let context = MockEventContext::new().with_session(session);
 
     let tracker = create_offset_tracker();
@@ -228,12 +221,12 @@ async fn retry_isolates_dirty_between_attempts_and_records_one_marker() -> Resul
     Ok(())
 }
 
-// --- the settle-stamp hook-view arms: the final stamp and the expired
-// intermediate ---
+// --- the hook-view arms of the redispatch step: the final hook and the
+// expired intermediate ---
 
 /// Fails attempt 1 (`Normal`) Transient; on attempt 2 (`Failure`) stages
 /// `wishlist = {attempt:2}` and succeeds. Its `after_commit` re-reads
-/// `wishlist` through the (stamped) hook context and records the outcome.
+/// `wishlist` through the (redispatched) hook context and records the outcome.
 #[derive(Clone)]
 struct FinalHookReadHandler {
     read: Arc<Mutex<Option<ReadObs>>>,
@@ -315,12 +308,6 @@ impl FallibleHandler for FinalHookReadHandler {
     async fn shutdown(self) {}
 }
 
-impl SettlementHandler for FinalHookReadHandler {
-    fn settlement(_result: Result<&Self::Output, &Self::Error>) -> Settlement {
-        Settlement::Final
-    }
-}
-
 /// Builds the recording-session fixture and mock context the hook-view
 /// pins share; returns the pieces they assert on.
 fn hook_fixture(
@@ -350,13 +337,13 @@ fn hook_fixture(
 /// Final hook reads settled state — simple: after one retry the final
 /// `after_commit` reads attempt 2's `wishlist` — the post-settle read
 /// contract survives a retry. (The final context is already current here,
-/// so this arm is the green baseline; the stamp's load-bearing case is
+/// so this arm is the green baseline; the redispatch step matters in
 /// the nested arm.)
 #[tokio::test]
 async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
     let handler = FinalHookReadHandler { read: read.clone() };
-    let retry_handler = create_retry_handler(handler, 10);
+    let retry_handler = create_retry_handler(LeafHandler::new(handler), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;
 
@@ -378,21 +365,19 @@ async fn final_hook_reads_settled_state_after_retry() -> Result<()> {
     Ok(())
 }
 
-/// Final hook reads settled state — nested: an inner retry bumps the epoch
-/// during the outer attempt, leaving the outer's final context pinned
-/// stale; the settle
-/// stamp re-pins it current so `after_commit`'s read still sees the
-/// settled `wishlist`. Dropping the `redispatch` stamp in `fire_apply_hook`
-/// makes this read `Terminated` (the stale pin no longer matches the
-/// inner-bumped epoch).
+/// The final hook reads the settled state. A nested inner retry opens new
+/// attempts during the outer attempt, so the final context of the outer
+/// attempt is stale. The settle step gives the hook a current context, so the
+/// read of `after_commit` still sees the settled `wishlist`. Without the
+/// `redispatch` step in `fire_apply_hooks`, the read fails `Terminated`.
 #[tokio::test]
 async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     let read = Arc::new(Mutex::new(None));
     let handler = FinalHookReadHandler { read: read.clone() };
-    // Inner retry (FallibleHandler) drives the attempts and bumps the
-    // shared epoch; the outer retry (EventHandler) settles on its own
-    // attempt-1 context, now stale relative to the inner's bumps.
-    let nested = create_retry_handler(create_retry_handler(handler, 10), 10);
+    // The inner retry drives the attempts and resets the session. The outer
+    // retry settles on its own context of attempt 1. That context is stale
+    // after the resets of the inner retry.
+    let nested = create_retry_handler(create_retry_handler(LeafHandler::new(handler), 10), 10);
     let (context, cell_store, state_key) =
         hook_fixture(|r| Ok(r.register(&wishlist(), CollectionDef::new(None))?))?;
 
@@ -403,8 +388,8 @@ async fn final_hook_reads_settled_state_under_nested_retry() -> Result<()> {
     assert_eq!(
         read.lock().clone(),
         Some(ReadObs::Value(Some(json!({ "attempt": 2_i32 })))),
-        "the stamp re-pins the final hook current, so its read sees the settled wishlist despite \
-         the inner retry's epoch bump",
+        "the redispatch step gives the final hook the current scope, so its read sees the settled \
+         wishlist despite the inner retry's resets",
     );
     assert_eq!(
         committed_json_value(&cell_store, state_key, "wishlist").await?,

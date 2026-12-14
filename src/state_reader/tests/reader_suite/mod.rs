@@ -7,8 +7,7 @@
 //!
 //! [`collection_suite`](crate::state::tests::collection_suite) owns the
 //! collection traces. [`ValueOp`] supplies operations for value cells.
-//! The runner ignores mid-handler commits and reads because it commits every
-//! event.
+//! The runner ignores checkpoints and reads because it commits every event.
 //!
 //! Every query compares its results with the model, including empty results.
 //! Trace generators favor inserts. Trace shrinking preserves event structure.

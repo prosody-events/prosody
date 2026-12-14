@@ -1,7 +1,7 @@
 use super::{
     BatchUnit, CassandraCellStoreError, CassandraStore, CellAddr, CellBatchRow, CellStoreError,
-    CollectionRef, MAX_BATCH_BYTES, MAX_BATCH_STATEMENTS, MarkerWriteRow, PER_STATEMENT_OVERHEAD,
-    Pk, ResolveCellError, RowShape, StageRow, bind_ttl, blob_weight, encode_cell_blobs, smallvec,
+    CollectionRef, MAX_BATCH_BYTES, MAX_BATCH_STATEMENTS, MarkerWriteRow, Pk, ResolveCellError,
+    RowShape, StageRow, bind_ttl, blob_weight, encode_cell_blobs, smallvec,
 };
 use crate::state::SHARD_FANOUT_CONCURRENCY;
 use crate::state::marker::{MarkerRow, ProvisionalStage};
@@ -29,19 +29,15 @@ pub(super) async fn write_provisional(
     let ttl = bind_ttl(collection.ttl());
     // The marker unit joins every chunk; each cell unit is one row. `units`
     // stays a `Vec` (not a `CellBuffer`) — see the `run_batches` ruling.
-    let marker = BatchUnit::new(
-        marker_blob.payload.as_ref().len() as u64 + PER_STATEMENT_OVERHEAD,
-        smallvec![CellBatchRow {
-            statement: &store.queries.cells.marker_write,
-            row: RowShape::MarkerWrite(MarkerWriteRow {
-                ttl,
-                payload: marker_blob.payload.as_ref(),
-                encoding: marker_blob.payload.encoding(),
-                event: marker_blob.event,
-                addr: CellAddr::marker(pk, MarkerRow::Staged),
-            }),
-        }],
-    );
+    let staged = MarkerWriteRow {
+        ttl,
+        payload: marker_blob.payload.as_ref(),
+        encoding: marker_blob.payload.encoding(),
+        event: marker_blob.event,
+        run: marker.run(),
+        addr: CellAddr::marker(pk, MarkerRow::Staged),
+    }
+    .unit(&store.queries.cells.marker_write);
     let mut units: Vec<BatchUnit<CellBatchRow>> = Vec::with_capacity(writes.len());
     units.extend(blobs.iter().zip(writes).map(|(blob, (cell, write))| {
         let addr = CellAddr::new(pk, cell);
@@ -63,10 +59,10 @@ pub(super) async fn write_provisional(
     }));
 
     let chunks =
-        super::batch::stage_batches(&marker, &units, MAX_BATCH_BYTES, MAX_BATCH_STATEMENTS);
+        super::batch::stage_batches(&staged, &units, MAX_BATCH_BYTES, MAX_BATCH_STATEMENTS);
     stream::iter(chunks)
         .map(|range| {
-            let rows = super::batch::stage_chunk(&marker, &units, range);
+            let rows = super::batch::stage_chunk(&staged, &units, range);
             store.session.execute_unlogged_batch(rows)
         })
         .buffer_unordered(SHARD_FANOUT_CONCURRENCY)

@@ -1,19 +1,19 @@
 use super::*;
+use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingTimer, ScriptedHandler, ScriptedHook, TestError,
-    create_test_message, create_test_trigger,
+    create_test_message, create_test_trigger, paused,
 };
 use crate::error::ErrorCategory;
 use crate::test_util::{CapturedEvents, capture_events};
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
-use color_eyre::eyre::{Result, bail};
-use quickcheck::{QuickCheck, TestResult};
+use color_eyre::eyre::{Result, bail, ensure};
+use quickcheck::QuickCheck;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tokio::time::{sleep as tokio_sleep, timeout};
 use tracing::{Level, Span};
 
@@ -63,7 +63,7 @@ fn prop_retry_classification_arithmetic() {
         }
     }
 
-    fn property(raw_failures: Vec<u8>, max_retries_raw: u8, demand: DemandType) -> TestResult {
+    fn property(raw_failures: Vec<u8>, max_retries_raw: u8, demand: DemandType) -> Result<()> {
         // Bound both axes so each iteration's paused-clock retry loop stays
         // fast while still crossing the zero/non-zero and
         // exhausted/not-exhausted boundaries.
@@ -80,48 +80,38 @@ fn prop_retry_classification_arithmetic() {
         let (expected_calls, expected_err, expected_demand_types) =
             expected_outcome(&failures, max_retries, demand);
 
-        let runtime = Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build();
-        let Ok(runtime) = runtime else {
-            return TestResult::error("failed to build paused runtime");
-        };
-        runtime.block_on(async move {
+        paused(async move {
             let handler = ScriptedHandler::failing_then_success(failures);
             let retry_handler = create_retry_handler(handler.clone(), max_retries);
-            let context = MockEventContext::new();
-            let message = match create_test_message() {
-                Ok(message) => message,
-                Err(error) => return TestResult::error(format!("create_test_message: {error}")),
-            };
+            let message = create_test_message()?;
+            let result = FallibleHandler::on_message(
+                &retry_handler,
+                MockEventContext::new(),
+                message,
+                demand,
+            )
+            .await;
 
-            let result =
-                FallibleHandler::on_message(&retry_handler, context, message, demand).await;
-
-            if result.is_err() != expected_err {
-                return TestResult::error(format!(
-                    "result.is_err()={} expected={expected_err}",
-                    result.is_err(),
-                ));
-            }
-            if handler.call_count() != expected_calls {
-                return TestResult::error(format!(
-                    "call_count={} expected={expected_calls}",
-                    handler.call_count(),
-                ));
-            }
+            ensure!(
+                result.is_err() == expected_err,
+                "result.is_err()={} expected={expected_err}",
+                result.is_err(),
+            );
+            let calls = handler.call_count();
+            ensure!(
+                calls == expected_calls,
+                "call_count={calls} expected={expected_calls}"
+            );
             let demand_types = handler.recorded_demand_types();
-            if demand_types != expected_demand_types {
-                return TestResult::error(format!(
-                    "demand_types={demand_types:?} expected={expected_demand_types:?}",
-                ));
-            }
-            TestResult::passed()
+            ensure!(
+                demand_types == expected_demand_types,
+                "demand_types={demand_types:?} expected={expected_demand_types:?}",
+            );
+            Ok(())
         })
     }
 
-    QuickCheck::new().quickcheck(property as fn(Vec<u8>, u8, DemandType) -> TestResult);
+    QuickCheck::new().quickcheck(property as fn(Vec<u8>, u8, DemandType) -> Result<()>);
 }
 
 /// Named anchor: pins the exact "1 + `max_retries`" call count as a literal,

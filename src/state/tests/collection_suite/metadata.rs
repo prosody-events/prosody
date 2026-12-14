@@ -13,7 +13,6 @@ use super::*;
 #[test]
 pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
     use crate::state::descriptor::deque::meta_cell;
-    use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -26,7 +25,7 @@ pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
 
     // `push_back` then `push_front`: the window becomes `head = -1, tail = 1`,
     // so the frame crosses the sign boundary the plain-BE encoding must keep.
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.push_back(Value::from(7_u8)).await?;
         handle.push_front(Value::from(9_u8)).await?;
         handle.commit().await?;
@@ -39,12 +38,7 @@ pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
         StateType::Application,
         StateName::try_new("dq")?,
     );
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, &id, meta_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, &id, meta_cell().as_ref())? else {
         bail!("bounds cell missing at the frozen address");
     };
     assert_eq!(
@@ -72,8 +66,6 @@ pub(super) fn deque_meta_cell_bytes_are_frozen() -> Result<()> {
 #[test]
 pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     use crate::state::descriptor::deque::{entry_cell_for, meta_cell};
-    use bytes::Bytes;
-    use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -89,10 +81,10 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event1);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.push_back(Value::from(1_u8)).await?;
         handle.push_back(Value::from(2_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event1), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
 
@@ -102,20 +94,15 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     };
     let session = make_session(&cells, &dedup, &registry, &state_key, event2);
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         handle.clear().await?;
         handle.push_back(Value::from(9_u8)).await?;
-        finalize_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
+        stage_and_promote(&session, &dedup, event_dedup(event2), &cells, id).await?;
         Ok::<_, color_eyre::Report>(())
     })?;
 
     let store = MemoryCellStore::new(cells.clone());
-    let Some(bytes) = block_on(async {
-        CellRead::<Values>::read(&store, id, meta_cell().as_ref())
-            .await
-            .map(|(committed, _)| committed)
-    })?
-    .into_inner() else {
+    let Some(bytes) = committed_bytes(&store, id, meta_cell().as_ref())? else {
         bail!("bounds cell missing after the committed clear-then-push");
     };
     assert_eq!(
@@ -129,23 +116,13 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
     // the leak the API can never surface.
     let stale = entry_cell_for(&I64KeyCodec::encode(&1));
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, stale.as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner(),
+        committed_bytes(&store, id, stale.as_ref())?,
         None,
         "the committed clear must physically erase the out-of-window row"
     );
     let reused = entry_cell_for(&I64KeyCodec::encode(&0));
     assert_eq!(
-        block_on(async {
-            CellRead::<Values>::read(&store, id, reused.as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner(),
+        committed_bytes(&store, id, reused.as_ref())?,
         Some(Bytes::from(serde_json::to_vec(&Value::from(9_u8))?)),
         "the reused index holds exactly the post-clear push"
     );
@@ -161,8 +138,6 @@ pub(super) fn deque_clear_resets_the_index_space() -> Result<()> {
 #[test]
 pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
     use crate::state::descriptor::deque::{DequeStateError, MetaDecodeError, meta_cell};
-    use bytes::Bytes;
-    use futures::executor::block_on;
 
     let dedup = MemoryDeduplicationStore::default();
     let cells = MemoryCells::new();
@@ -171,7 +146,7 @@ pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
     let (registry, collection_ref) =
         registry_and_ref(&descriptor, "dq", &state_key, CollectionDef::new(None))?;
     let store = MemoryCellStore::new(cells.clone());
-    block_on(store.write_resolved(
+    TEST_RUNTIME.block_on(store.write_resolved(
         &collection_ref,
         &[(
             meta_cell(),
@@ -189,7 +164,7 @@ pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
             Err(DequeStateError::Meta(MetaDecodeError::IndexOverflow))
         )
     };
-    block_on(async {
+    TEST_RUNTIME.block_on(async {
         assert!(overflows(handle.get(0).await), "get(0) must overflow");
         assert!(
             overflows(handle.peek_front().await),
@@ -221,8 +196,6 @@ pub(super) fn deque_peeks_match_get_on_an_over_wide_window() -> Result<()> {
 #[test]
 pub(super) fn deque_push_on_an_over_wide_window_succeeds() -> Result<()> {
     use crate::state::descriptor::deque::meta_cell;
-    use bytes::Bytes;
-    use futures::executor::block_on;
 
     /// Seeds `[i64::MIN, 0)`, runs one `push_back` under `cap`, commits, and
     /// asserts the committed bounds are exactly `(want_head, want_tail)`.
@@ -246,7 +219,7 @@ pub(super) fn deque_push_on_an_over_wide_window_succeeds() -> Result<()> {
         )?;
         let store = MemoryCellStore::new(cells.clone());
         let id = collection_ref.id();
-        block_on(store.write_resolved(
+        TEST_RUNTIME.block_on(store.write_resolved(
             &collection_ref,
             &[(
                 meta_cell(),
@@ -258,18 +231,13 @@ pub(super) fn deque_push_on_an_over_wide_window_succeeds() -> Result<()> {
         let event = read_event(0);
         let session = make_session(&cells, &dedup, &registry, &state_key, event);
         let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
-        block_on(async {
+        TEST_RUNTIME.block_on(async {
             handle.push_back(Value::from(1_u8)).await?;
             handle.commit().await?;
             Ok::<_, color_eyre::Report>(())
         })?;
 
-        let Some(bounds) = block_on(async {
-            CellRead::<Values>::read(&store, id, meta_cell().as_ref())
-                .await
-                .map(|(committed, _)| committed)
-        })?
-        .into_inner() else {
+        let Some(bounds) = committed_bytes(&store, id, meta_cell().as_ref())? else {
             bail!("bounds cell missing after the over-wide push");
         };
         let head = i64::from_be_bytes(bounds[0..8].try_into()?);

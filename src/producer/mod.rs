@@ -7,33 +7,31 @@
 use crate::kafka::LogContext;
 use educe::Educe;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use quick_cache::sync::Cache;
 use rdkafka::client::Client;
 use rdkafka::message::{Header, OwnedHeaders};
+use rdkafka::producer::future_producer::Delivery;
 use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
-use std::hash::Hasher;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{Span, info_span, instrument};
+use tracing::{Span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use validator::Validate;
-use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::codec::{JsonCodec, SerializeBufGuard};
 use crate::producer::injector::RecordInjector;
 use crate::propagator::new_propagator;
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::telemetry::sender::TelemetrySender;
 use crate::{Codec, EventIdentity, Key, SOURCE_SYSTEM_HEADER, Topic};
 use std::marker::PhantomData;
 use tracing::field::debug;
-use tracing::info;
 
 mod config;
 mod error;
 mod injector;
+mod outbox;
 
 use config::client_config;
 pub use config::{
@@ -43,9 +41,15 @@ pub use error::ProducerError;
 
 /// High-level Kafka producer implementation.
 ///
-/// `ProsodyProducer` handles message serialization, OpenTelemetry context
-/// propagation, and provides idempotent delivery semantics through an optional
-/// cache.
+/// `ProsodyProducer` handles message serialization and OpenTelemetry context
+/// propagation.
+///
+/// The producer sends every record that a caller gives it. It enqueues the
+/// records of one caller in call order, and the idempotent Kafka producer
+/// keeps that order in each topic-partition. So the last record of a key on
+/// the topic is the last record that its caller sent. Do not add a filter
+/// that skips a record here: a skip can leave an earlier record as the last
+/// record of its key.
 ///
 /// The producer can be configured in three operational modes:
 /// - Pipeline: Focuses on reliable delivery with indefinite retries
@@ -63,9 +67,6 @@ pub struct ProsodyProducer<C: Codec = JsonCodec> {
     /// Underlying Kafka producer.
     #[educe(Debug(ignore))]
     producer: FutureProducer<LogContext>,
-
-    /// Idempotence cache for deduplicating messages.
-    idempotence_cache: Option<Arc<Cache<u128, ()>>>,
 
     /// OpenTelemetry context propagator.
     #[educe(Debug(ignore))]
@@ -85,7 +86,6 @@ impl<C: Codec> Clone for ProsodyProducer<C> {
             send_timeout: self.send_timeout,
             source_system: self.source_system.clone(),
             producer: self.producer.clone(),
-            idempotence_cache: self.idempotence_cache.clone(),
             propagator: new_propagator(),
             telemetry: self.telemetry.clone(),
             _codec: PhantomData,
@@ -110,14 +110,10 @@ impl<C: Codec> ProsodyProducer<C> {
 
         let send_timeout = config.send_timeout.map_or(Timeout::Never, Timeout::After);
 
-        let idempotence_cache = NonZeroUsize::new(config.idempotence_cache_size)
-            .map(|size| Arc::new(Cache::new(size.into())));
-
         Ok(Self {
             send_timeout,
             source_system: config.source_system.clone().into_boxed_str(),
             producer: client_config(config)?.create_with_context(LogContext)?,
-            idempotence_cache,
             propagator: new_propagator(),
             telemetry,
             _codec: PhantomData,
@@ -168,6 +164,10 @@ impl<C: Codec> ProsodyProducer<C> {
 
     /// Sends a message to a Kafka topic.
     ///
+    /// The record's identity is the payload's event id. A payload without one
+    /// takes a new random identity. Each retry inside this call keeps the
+    /// identity, but each call sends a new record.
+    ///
     /// # Errors
     ///
     /// Returns a `ProducerError` if:
@@ -185,21 +185,17 @@ impl<C: Codec> ProsodyProducer<C> {
         H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
         C::Payload: EventIdentity,
     {
-        let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 1);
-        for (key, value) in headers {
-            owned = owned.insert(Header {
-                key,
-                value: Some(value.as_bytes()),
-            });
-        }
-        self.send_owned(owned, topic, key, payload).await
+        let headers = owned_headers(headers);
+        self.send_owned(headers, topic, key, |_| RecordId::fresh(), payload)
+            .await
     }
 
-    /// Sends a message with headers that the caller already owns.
+    /// Sends a message with headers that the caller already owns. Its
+    /// identity is the payload's event id, else `id` of the serialized
+    /// payload. See [`RecordId::of`].
     #[instrument(
         name = "send",
-        skip(self, topic, headers, payload),
+        skip(self, topic, headers, id, payload),
         fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, payload_size, partition, offset, timestamp),
         err(level = "warn")
     )]
@@ -208,36 +204,19 @@ impl<C: Codec> ProsodyProducer<C> {
         headers: OwnedHeaders,
         topic: Topic,
         key: &str,
+        id: impl FnOnce(&[u8]) -> RecordId + Send,
         payload: C::Payload,
     ) -> Result<(), ProducerError<C::Error>>
     where
         C::Payload: EventIdentity,
     {
-        let maybe_event_id = payload.event_id();
         let key: Key = key.into();
-
-        // Handle idempotence cache logic if enabled
-        let dedup_hash = match (&self.idempotence_cache, maybe_event_id) {
-            (Some(cache), Some(event_id)) => {
-                let hash = compute_dedup_hash(&topic, key.as_ref(), event_id);
-                if cache.get(&hash).is_some() {
-                    let span =
-                        info_span!("message.filtered", reason = "duplicate-event-id", event_id);
-                    span.in_scope(|| {
-                        info!("message with id {event_id} already produced; skipping");
-                    });
-                    return Ok(());
-                }
-                Some(hash)
-            }
-            _ => None,
-        };
 
         // Serialize the payload using a thread-local cached codec into a
         // thread-local buffer. The guard returns the buffer to the TLS slot on
         // drop, preserving its capacity across calls.
         let mut serialized = SerializeBufGuard::acquire();
-        C::with_cached_local(|codec| codec.serialize(payload, &mut serialized))
+        let id = RecordId::of::<C>(payload, &mut serialized, id)
             .map_err(ProducerError::Serialization)?;
 
         // Recorded as i64: the OTel layer exports signed ints as typed Int
@@ -248,26 +227,16 @@ impl<C: Codec> ProsodyProducer<C> {
             Span::current().record("payload_size", payload_size);
         }
 
-        self.send_record(headers, topic, key, Some(serialized.as_slice()))
-            .await?;
-
-        // Update the idempotence cache if needed
-        if let (Some(cache), Some(hash)) = (&self.idempotence_cache, dedup_hash) {
-            cache.insert(hash, ());
-        }
-        Ok(())
+        self.send_record(headers, topic, key, &id, Some(serialized.as_slice()))
+            .await
     }
 
-    /// Sends an excise record with the specified key and no payload.
+    /// Sends an excise record with the specified key and no payload. It takes
+    /// a new random identity, as [`Self::send`] describes.
     ///
     /// # Errors
     ///
     /// Returns a `ProducerError` if the system clock or Kafka send fails.
-    #[instrument(
-        skip(self, topic, headers),
-        fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, partition, offset, timestamp),
-        err(level = "warn")
-    )]
     pub async fn excise<'a, H>(
         &'a self,
         headers: H,
@@ -277,69 +246,88 @@ impl<C: Codec> ProsodyProducer<C> {
     where
         H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
     {
-        let headers = headers.into_iter();
-        let mut owned = OwnedHeaders::new_with_capacity(headers.len() + 1);
-        for (key, value) in headers {
-            owned = owned.insert(Header {
-                key,
-                value: Some(value.as_bytes()),
-            });
-        }
-        self.excise_owned(owned, topic, key).await
+        let headers = owned_headers(headers);
+        self.excise_owned(headers, topic, key, RecordId::fresh())
+            .await
     }
 
-    /// Sends an excise record with headers that the caller already owns.
+    /// Sends an excise record with identity `id` and headers that the caller
+    /// already owns.
+    #[instrument(
+        name = "excise",
+        skip(self, topic, headers, id),
+        fields(otel.kind = "producer", messaging.system = "kafka", topic = topic.as_ref(), key = %key, partition, offset, timestamp),
+        err(level = "warn")
+    )]
     pub(crate) async fn excise_owned(
         &self,
         headers: OwnedHeaders,
         topic: Topic,
         key: &str,
+        id: RecordId,
     ) -> Result<(), ProducerError<C::Error>> {
-        self.send_record(headers, topic, key.into(), None).await
+        self.send_record(headers, topic, key.into(), &id, None)
+            .await
     }
 
     async fn send_record(
         &self,
-        mut headers: OwnedHeaders,
+        headers: OwnedHeaders,
         topic: Topic,
         key: Key,
+        id: &RecordId,
         payload: Option<&[u8]>,
     ) -> Result<(), ProducerError<C::Error>> {
-        // Build the Kafka record
-        let mut record = FutureRecord::to(&topic)
+        let span = Span::current();
+        let record = self.record(headers, &topic, &key, id, payload, &span)?;
+        let delivery = self
+            .producer
+            .send(record, self.send_timeout)
+            .await
+            .map_err(|(error, _)| ProducerError::Kafka(error))?;
+        self.delivered(&span, topic, key, &delivery);
+        Ok(())
+    }
+
+    /// Builds a Kafka record with the source system header, the identity
+    /// header of `id`, and the trace context of `span`.
+    fn record<'a>(
+        &self,
+        mut headers: OwnedHeaders,
+        topic: &'a Topic,
+        key: &'a Key,
+        id: &RecordId,
+        payload: Option<&'a [u8]>,
+        span: &Span,
+    ) -> Result<FutureRecord<'a, str, [u8]>, ProducerError<C::Error>> {
+        let mut record = FutureRecord::to(topic)
             .key(key.as_ref())
             .timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64);
         if let Some(payload) = payload {
             record = record.payload(payload);
         }
 
-        // Add source system header
-        headers = headers.insert(Header {
-            key: SOURCE_SYSTEM_HEADER,
-            value: Some(self.source_system.as_bytes()),
-        });
+        headers = headers
+            .insert(Header {
+                key: SOURCE_SYSTEM_HEADER,
+                value: Some(self.source_system.as_bytes()),
+            })
+            .insert(Header {
+                key: RECORD_ID_HEADER,
+                value: Some(id.as_str()),
+            });
         record.headers = Some(headers);
+        self.propagator
+            .inject_context(&span.context(), &mut RecordInjector::new(&mut record));
+        Ok(record)
+    }
 
-        // Inject OpenTelemetry context
-        self.propagator.inject_context(
-            &Span::current().context(),
-            &mut RecordInjector::new(&mut record),
-        );
-
-        // Send the message to Kafka
-        let delivery = self
-            .producer
-            .send(record, self.send_timeout)
-            .await
-            .map_err(|(error, _)| ProducerError::Kafka(error))?;
-
-        // Record partition, offset, and timestamp in the current span
-        Span::current()
-            .record("partition", delivery.partition)
+    /// Records a confirmed delivery on `span`, and emits the producer's
+    /// telemetry event.
+    fn delivered(&self, span: &Span, topic: Topic, key: Key, delivery: &Delivery) {
+        span.record("partition", delivery.partition)
             .record("offset", delivery.offset)
             .record("timestamp", debug(delivery.timestamp));
-
-        // Emit producer telemetry event
         self.telemetry.message_sent(
             topic,
             delivery.partition,
@@ -347,8 +335,11 @@ impl<C: Codec> ProsodyProducer<C> {
             key,
             Arc::from(self.source_system.as_ref()),
         );
+    }
 
-        Ok(())
+    /// The outbox of a leaf's held sends. It shares this producer's queue.
+    pub(crate) fn outbox(&self) -> Arc<Self> {
+        Arc::new(self.clone())
     }
 
     /// Retrieves the underlying Kafka client.
@@ -360,13 +351,18 @@ impl<C: Codec> ProsodyProducer<C> {
     }
 }
 
-fn compute_dedup_hash(topic: &Topic, key: &str, event_id: &str) -> u128 {
-    let mut hasher = Xxh3Default::new();
-    hasher.write_u32(topic.len() as u32);
-    hasher.write(topic.as_bytes());
-    hasher.write_u32(key.len() as u32);
-    hasher.write(key.as_bytes());
-    hasher.write_u32(event_id.len() as u32);
-    hasher.write(event_id.as_bytes());
-    hasher.digest128()
+/// The owned form of `headers`, with room for the two headers that each record
+/// adds.
+pub(crate) fn owned_headers<'a, H>(headers: H) -> OwnedHeaders
+where
+    H: IntoIterator<Item = (&'static str, &'a str), IntoIter: ExactSizeIterator>,
+{
+    let headers = headers.into_iter();
+    let owned = OwnedHeaders::new_with_capacity(headers.len() + 2);
+    headers.fold(owned, |owned, (key, value)| {
+        owned.insert(Header {
+            key,
+            value: Some(value.as_bytes()),
+        })
+    })
 }

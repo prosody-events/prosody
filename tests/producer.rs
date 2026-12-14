@@ -1,17 +1,27 @@
-//! Tests for the producer deduplication functionality in Prosody.
+//! Tests of record identity from the producer to the consumer.
 //!
-//! This module verifies that the Prosody messaging system correctly handles
-//! message deduplication based on event IDs within message payloads.
+//! The producer sends every record with its identity. The dedup filter of a
+//! pipeline consumer skips a record whose identity it already processed for
+//! the same key. A record's identity is its event id, else a new random
+//! identity for each send.
 
 #![recursion_limit = "512"]
 
 use color_eyre::eyre::{self, ensure};
 use eyre::Result;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
-use prosody::consumer::KeyedStateConfiguration;
-use prosody::consumer::middleware::CloneProvider;
-use prosody::consumer::{ConsumerConfiguration, ProsodyConsumer};
+use prosody::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
+use prosody::consumer::middleware::defer::DeferConfigurationBuilder;
+use prosody::consumer::middleware::monopolization::MonopolizationConfigurationBuilder;
+use prosody::consumer::middleware::retry::RetryConfigurationBuilder;
+use prosody::consumer::middleware::scheduler::SchedulerConfigurationBuilder;
+use prosody::consumer::middleware::timeout::TimeoutConfigurationBuilder;
+use prosody::consumer::{
+    CommonConfiguration, ConsumerConfiguration, ConsumerSetup, KeyedStateConfiguration,
+    PipelineMiddlewareConfiguration, ProsodyConsumer,
+};
 use prosody::producer::{ProducerConfiguration, ProsodyProducer};
+
 use prosody::telemetry::Telemetry;
 use prosody::tracing::init_test_logging;
 use prosody::{JsonCodec, Topic};
@@ -67,8 +77,8 @@ async fn case_duplicate_id_same_key(
     producer.send([], *topic, key, second).await?;
     producer.send([], *topic, key, eof).await?;
 
-    // Only the first should be emitted; second is deduped; EOF proves it was
-    // skipped
+    // The consumer skips the second, which repeats the event id. EOF proves
+    // that it skipped it.
     expect_message(
         rx,
         receive_timeout,
@@ -145,8 +155,8 @@ async fn case_distinct_ids_same_key(
 }
 
 /// Tests that a no-ID message does not clear dedup state.
-/// Sending id=X, no-id, id=X delivers only the first two; the third is
-/// deduplicated because the hash of (topic, key, X) is still in the cache.
+/// Sending id=X, no-id, id=X delivers only the first two. The consumer skips
+/// the third, because it already processed id X for the key.
 async fn case_reset_after_none(
     producer: &ProsodyProducer<JsonCodec>,
     topic: &Topic,
@@ -173,7 +183,7 @@ async fn case_reset_after_none(
         &json!({"id": event_id, "value": "first"}),
     )
     .await?;
-    // No-ID message delivered (skips cache entirely)
+    // No-ID message delivered
     expect_message(rx, receive_timeout, key, &json!({"value": "second"})).await?;
     // Third message (same id=X) is deduplicated; EOF proves it was skipped
     expect_message(rx, receive_timeout, key, &json!({"eof": true})).await?;
@@ -181,8 +191,8 @@ async fn case_reset_after_none(
 }
 
 /// Tests that sending id1→id2→id1 on the same key deduplicates the third
-/// message, because the hash-based cache remembers all seen (topic, key, id)
-/// triples — not just the most recent.
+/// message. The consumer remembers each processed id of a key, not only the
+/// most recent one.
 async fn case_return_to_original_id(
     producer: &ProsodyProducer<JsonCodec>,
     topic: &Topic,
@@ -222,7 +232,28 @@ async fn case_return_to_original_id(
     Ok(())
 }
 
-/// Tests the message deduplication behavior of the Prosody producer.
+/// Tests that each send of a payload without an event id is a new record. The
+/// consumer processes both sends of the same payload, so each send has its own
+/// identity.
+async fn case_fresh_record_ids(
+    producer: &ProsodyProducer<JsonCodec>,
+    topic: &Topic,
+    rx: &mut Receiver<(String, Value)>,
+    receive_timeout: Duration,
+) -> Result<()> {
+    let key = "fresh-key";
+    let payload = Payload::from(json!({"value": "same"}));
+
+    producer.send([], *topic, key, payload.clone()).await?;
+    producer.send([], *topic, key, payload.clone()).await?;
+
+    expect_message(rx, receive_timeout, key, &payload).await?;
+    expect_message(rx, receive_timeout, key, &payload).await?;
+    Ok(())
+}
+
+/// Tests deduplication by record identity from the producer to a pipeline
+/// consumer.
 #[tokio::test]
 async fn test_producer_deduplication() -> Result<()> {
     init_test_logging();
@@ -240,35 +271,46 @@ async fn test_producer_deduplication() -> Result<()> {
         )
         .await?;
 
+    let telemetry = Telemetry::new();
     let producer = ProsodyProducer::<JsonCodec>::new(
         &ProducerConfiguration::builder()
             .bootstrap_servers(brokers.clone())
             .source_system("test-producer")
-            .idempotence_cache_size(20usize)
             .build()?,
-        Telemetry::new().sender(),
+        telemetry.sender(),
     )?;
 
-    let (consumer_client, mut rx) = {
-        let cfg = ConsumerConfiguration::builder()
-            .bootstrap_servers(brokers.clone())
-            .group_id("test-dedup-consumer")
-            .subscribed_topics(&[topic.to_string()])
-            .commit_interval(Duration::from_secs(1))
-            .stall_threshold(Duration::from_mins(1))
-            .probe_port(None)
-            .build()?;
-        let (tx, rx) = channel(16);
-        let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
-            &cfg,
-            &common::create_cassandra_trigger_store_config(),
-            KeyedStateConfiguration::builder().build()?,
-            CloneProvider::new(common::handler::ChannelHandler::new(tx)),
-            Telemetry::new(),
-        )
-        .await?;
-        (consumer, rx)
-    };
+    // The direct consumer has no dedup filter, so this test needs the
+    // pipeline consumer.
+    let consumer_config = ConsumerConfiguration::builder()
+        .bootstrap_servers(brokers.clone())
+        .group_id(Uuid::new_v4().to_string())
+        .subscribed_topics(&[topic.to_string()])
+        .commit_interval(Duration::from_secs(1))
+        .stall_threshold(Duration::from_mins(1))
+        .probe_port(None)
+        .build()?;
+    let (messages_tx, mut rx) = channel(16);
+    let consumer_client = ProsodyConsumer::<JsonCodec>::pipeline_consumer(
+        ConsumerSetup {
+            consumer: &consumer_config,
+            trigger_store: &common::create_cassandra_trigger_store_config(),
+            common: &CommonConfiguration {
+                scheduler: SchedulerConfigurationBuilder::default().build()?,
+                timeout: TimeoutConfigurationBuilder::default().build()?,
+                dedup: DeduplicationConfigurationBuilder::default().build()?,
+                keyed_state: KeyedStateConfiguration::builder().build()?,
+            },
+        },
+        PipelineMiddlewareConfiguration {
+            retry: RetryConfigurationBuilder::default().build()?,
+            monopolization: MonopolizationConfigurationBuilder::default().build()?,
+            defer: DeferConfigurationBuilder::default().build()?,
+        },
+        telemetry,
+        common::handler::FallibleTestHandler { messages_tx },
+    )
+    .await?;
 
     // Per-receive hang-guard: each case awaits a message that will arrive; the
     // bound only catches a genuine hang, so it is generous and load-insensitive.
@@ -285,6 +327,7 @@ async fn test_producer_deduplication() -> Result<()> {
         case_distinct_ids_same_key(&producer, &topic, &mut rx, receive_timeout).await?;
         case_reset_after_none(&producer, &topic, &mut rx, receive_timeout).await?;
         case_return_to_original_id(&producer, &topic, &mut rx, receive_timeout).await?;
+        case_fresh_record_ids(&producer, &topic, &mut rx, receive_timeout).await?;
         Ok::<(), eyre::Report>(())
     })
     .await
