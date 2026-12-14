@@ -54,7 +54,8 @@ pub struct ProducerConfiguration {
     /// Environment variable: `PROSODY_SEND_TIMEOUT`
     /// Default: 1 second
     ///
-    /// If set to `None`, the sender will retry indefinitely.
+    /// If set to `None`, the sender will retry indefinitely, and the Kafka
+    /// producer never expires a queued record.
     #[builder(
         default = "from_option_duration_env_with_fallback(\"PROSODY_SEND_TIMEOUT\", \
                    Duration::from_secs(1))?",
@@ -102,6 +103,12 @@ impl ProducerConfiguration {
 /// The producer's librdkafka configuration: the base settings, the hostname
 /// as `client.id`, LZ4 compression, and idempotent delivery.
 ///
+/// With no send timeout, `message.timeout.ms` is 0, so a queued record never
+/// expires. An expiry during a broker stall can drop an earlier record of a
+/// key and deliver a later one. A retry then sends both again, and the
+/// consumer applies the earlier record and skips the later one, so the key
+/// ends on the earlier record.
+///
 /// # Errors
 ///
 /// Returns an error if the hostname cannot be retrieved.
@@ -122,5 +129,8 @@ pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConf
         // Setting it here keeps produced messages on the same partition even if a
         // future librdkafka release changes its default partitioner.
         .set("partitioner", "consistent_random");
+    if config.send_timeout.is_none() {
+        client_config.set("message.timeout.ms", "0");
+    }
     Ok(client_config)
 }

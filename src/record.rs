@@ -34,8 +34,10 @@ pub(crate) const RECORD_ID_HEADER: &str = "record-id";
 /// applies a changed or moved record, possibly twice, and loses none.
 ///
 /// The skip is correct only when the delivered records of a failed flush are
-/// a prefix of its records. A record that expires in the producer queue
-/// during a long broker stall can leave a consumer on an older record.
+/// a prefix of its records. A producer with no send timeout, as in pipeline
+/// mode, never expires a record, so this holds. With a send timeout, a record
+/// that expires in the producer queue during a long broker stall can leave a
+/// consumer on an older record.
 ///
 /// The type is `pub` only because the `pub` trait [`Outbox`] names it. This
 /// module is private, so the type is not part of the public API.
