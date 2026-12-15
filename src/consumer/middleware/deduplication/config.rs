@@ -40,11 +40,10 @@ pub struct DeduplicationConfiguration {
                          DEFAULT_IDEMPOTENCE_VERSION.to_owned())?")]
     pub version: String,
 
-    /// Global shared cache capacity across all partitions. Deduplication is
-    /// mandatory in every mode, so the capacity is
-    /// `NonZeroUsize`: a zero capacity is unrepresentable rather than
-    /// validated away. Setting `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` is rejected
-    /// when the configuration is built.
+    /// Capacity of the dedup cache, in entries. One cache serves every
+    /// partition of the process. The capacity cannot be zero, so
+    /// `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` fails when the configuration is
+    /// built.
     ///
     /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
     /// Default: 8192

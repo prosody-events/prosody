@@ -319,6 +319,7 @@ impl DeferTestEnvironment {
                 cassandra_store.clone(),
                 message_queries,
                 segment_store,
+                defer_config.store_cache_size,
             );
 
             let telemetry = Telemetry::new();

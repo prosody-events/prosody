@@ -99,7 +99,6 @@ where
             ConsumerStorageInputs {
                 dedup_ttl,
                 dedup_cache_capacity: dedup.cache_capacity,
-                timer_spans: setup.consumer.timer_spans,
             },
             &keyed_state,
         )

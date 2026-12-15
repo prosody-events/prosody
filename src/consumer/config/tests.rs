@@ -1,8 +1,8 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
+use super::{ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
 use crate::ByteSize;
-use crate::test_util::kafka::near_bound;
+use crate::test_util::kafka::{consumer, near_bound};
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
 use std::num::NonZeroU64;
@@ -17,7 +17,7 @@ type Setter = fn(&mut ConsumerConfigurationBuilder, Duration) -> &mut ConsumerCo
 /// Falsify: require one subscribed topic in [`ConsumerConfiguration`].
 #[test]
 fn consumer_configuration_allows_no_topic_subscription() {
-    let config = required().build();
+    let config = consumer().build();
     assert!(matches!(config, Ok(config) if config.subscribed_topics.is_empty()));
 }
 
@@ -26,15 +26,6 @@ fn consumer_configuration_allows_no_topic_subscription() {
 fn byte_count(exponent: u8, offset: u32) -> ByteSize {
     let bytes = (1_u64 << (exponent % 63)).saturating_add(u64::from(offset));
     ByteSize::new(NonZeroU64::MIN.saturating_add(bytes - 1))
-}
-
-/// A consumer configuration with only its required fields set.
-fn required() -> ConsumerConfigurationBuilder {
-    let mut builder = ConsumerConfiguration::builder();
-    builder
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
-        .group_id("configuration");
-    builder
 }
 
 /// A partition prefetch is accepted exactly when librdkafka can carry it as a
@@ -47,7 +38,7 @@ fn prop_partition_prefetch_accepts_only_what_librdkafka_carries(
     offset: u32,
 ) -> Result<bool> {
     let prefetch = byte_count(exponent, offset);
-    let config = required().partition_prefetch(prefetch).build()?;
+    let config = consumer().partition_prefetch(prefetch).build()?;
     let carried = (1 << 10_u32..=1_000_000_000).contains(&prefetch.get());
     Ok(config.validate().is_ok() == carried)
 }
@@ -63,7 +54,7 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
     offset: u32,
 ) -> Result<bool> {
     let limit = byte_count(exponent, offset);
-    let config = required().fetch_max_bytes(limit).build()?;
+    let config = consumer().fetch_max_bytes(limit).build()?;
     let carried = (1_000_000..=u64::from(i32::MAX.unsigned_abs()) - 512).contains(&limit.get());
     Ok(config.validate().is_ok() == carried)
 }
@@ -89,7 +80,7 @@ fn prop_millisecond_settings_accept_only_their_range(
     ];
     for (set, max) in settings {
         let value = near_bound(Duration::from_millis(1), max, anchor, below, exponent);
-        let config = set(&mut required(), value).build()?;
+        let config = set(&mut consumer(), value).build()?;
         let carried = value.as_millis() >= 1 && value <= max;
         if config.validate().is_ok() != carried {
             return Ok(false);
@@ -105,7 +96,7 @@ fn prop_millisecond_settings_accept_only_their_range(
 fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result<bool> {
     let bound = if upper { MAX_UNCOMMITTED } else { 1 };
     let value = bound.saturating_add_signed(isize::from(delta % 3));
-    let config = required().max_uncommitted(value).build()?;
+    let config = consumer().max_uncommitted(value).build()?;
     Ok(config.validate().is_ok() == (1..=MAX_UNCOMMITTED).contains(&value))
 }
 
@@ -113,6 +104,6 @@ fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result
 /// nothing builds.
 #[test]
 fn the_defaults_validate() -> Result<()> {
-    required().build()?.validate()?;
+    consumer().build()?.validate()?;
     Ok(())
 }

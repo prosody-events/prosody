@@ -1,6 +1,7 @@
 //! Kafka fixtures and checks for unit tests.
 
 use crate::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
+use crate::consumer::{ConsumerConfiguration, ConsumerConfigurationBuilder};
 use crate::kafka::base_config;
 use color_eyre::Result;
 use rdkafka::ClientConfig;
@@ -23,6 +24,15 @@ pub(crate) fn extends_base(config: &ClientConfig, connections_max_idle: Option<D
         .into_iter()
         .all(|(key, value)| config.get(key) == Some(value));
     keeps_base && config.get(CONNECTIONS_MAX_IDLE) == base.get(CONNECTIONS_MAX_IDLE)
+}
+
+/// A consumer configuration with only its required fields set.
+pub(crate) fn consumer() -> ConsumerConfigurationBuilder {
+    let mut builder = ConsumerConfiguration::builder();
+    builder
+        .bootstrap_servers(vec!["kafka:9092".to_owned()])
+        .group_id("configuration");
+    builder
 }
 
 /// A duration near one bound of a duration setting: zero, `min`, or `max`. It

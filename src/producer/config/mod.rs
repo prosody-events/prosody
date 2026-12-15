@@ -11,7 +11,7 @@ use crate::kafka::{base_config, validate_connections_max_idle};
 use crate::mock_cluster_bootstrap;
 use crate::util::{
     from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_duration_env_with_fallback, from_vec_env,
+    from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
 };
 
 #[cfg(test)]
@@ -26,6 +26,7 @@ const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
 /// Kafka producer. It uses the Builder pattern for flexible initialization and
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct ProducerConfiguration {
     /// List of Kafka bootstrap servers.
     ///
@@ -55,12 +56,19 @@ pub struct ProducerConfiguration {
     /// Default: 1 second
     ///
     /// If set to `None`, the sender will retry indefinitely, and the Kafka
-    /// producer never expires a queued record.
+    /// producer never expires a queued record. A set value must be above
+    /// zero. Pipeline mode always sends without a time limit and ignores
+    /// this value.
     #[builder(
         default = "from_option_duration_env_with_fallback(\"PROSODY_SEND_TIMEOUT\", \
                    Duration::from_secs(1))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_SEND_TIMEOUT is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 1s, or set none for no time limit."
+    ))]
     pub send_timeout: Option<Duration>,
 
     /// Name of producing system.

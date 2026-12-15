@@ -3,6 +3,23 @@
 Configure Prosody via environment variables or the builder pattern. Builders fall back to
 environment variables for unset fields, so you can mix both approaches.
 
+Each setting has one of these units:
+
+- A duration takes a human-readable value such as `100ms`, `30s`, or `5m`.
+- A byte size takes a value such as `128 KiB` or `50 MiB`. A bare number is bytes.
+- A fraction takes a number from 0 to 1. For example, `0.9` is 90 percent.
+- A count is a whole number of items, such as cache entries or retries.
+
+A setting applies to the whole process, unless its description says "per partition".
+
+Prosody checks the settings when it starts. A value that is out of range, a zero duration, or two
+settings that conflict stop the startup with an error. A value that does not parse stops the
+startup in every mode.
+
+Shared deploy manifests often set a setting that the chosen mode does not read. Prosody then logs
+one message at `info` level at startup, and ignores the value. To stop the message, do not set
+the setting for services in that mode.
+
 ## Core
 
 | Environment Variable        | Description                                        | Default      | Consumer | Producer |
@@ -33,13 +50,13 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 | `PROSODY_FETCH_WAIT`             | Longest time a broker holds a fetch request that finds no new records (1ms to 59s) | 500ms |
 | `PROSODY_TIMEOUT`                | Cancel handler if it runs longer than this; must be above zero and below `PROSODY_STALL_THRESHOLD` | 80% of stall threshold |
 | `PROSODY_COMMIT_INTERVAL`        | How often to save progress to Kafka; must be between 1ms and 24h | 1s |
-| `PROSODY_POLL_INTERVAL`          | How often to serve Kafka events and store offsets    | 100ms                  |
-| `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget; handlers complete freely before cancellation fires near the deadline | 30s |
-| `PROSODY_STALL_THRESHOLD`        | Report unhealthy if no progress for this long (1ms to 24h) | 5m               |
+| `PROSODY_POLL_INTERVAL`          | How often to serve Kafka events and store offsets (above zero) | 100ms        |
+| `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget per partition; handlers complete freely before cancellation fires near the deadline (above zero) | 30s |
+| `PROSODY_STALL_THRESHOLD`        | Report unhealthy if a partition makes no progress for this long (1ms to 24h) | 5m |
 | `PROSODY_STATISTICS_INTERVAL`    | How often librdkafka reports client statistics; must be between 1ms and 24h | 5s |
 | `PROSODY_PROBE_PORT`             | HTTP port for health checks ('none' to disable)      | 8000                   |
-| `PROSODY_FAILURE_TOPIC`          | Send unprocessable messages here (dead letter queue) | -                      |
-| `PROSODY_SLAB_SIZE`              | Timer storage granularity (rarely needs changing)    | 1h                     |
+| `PROSODY_FAILURE_TOPIC`          | Send unprocessable messages here (dead letter queue); low-latency mode only | - |
+| `PROSODY_SLAB_SIZE`              | Timer storage granularity (at least 1s; rarely needs changing) | 1h           |
 | `PROSODY_MESSAGE_SPANS`          | Span linking for message execution: `child` (child-of) or `follows_from`         | `child`       |
 | `PROSODY_TIMER_SPANS`            | Span linking for timer execution: `child` (child-of) or `follows_from`           | `follows_from` |
 
@@ -68,7 +85,7 @@ more fetch requests.
 
 | Environment Variable                | Description                                          | Default |
 |-------------------------------------|------------------------------------------------------|---------|
-| `PROSODY_SEND_TIMEOUT`              | Give up sending after this long                      | 1s      |
+| `PROSODY_SEND_TIMEOUT`              | Give up sending after this duration (above zero, or `none`); pipeline mode ignores it and sends without a time limit | 1s |
 
 ## Requests
 
@@ -94,24 +111,28 @@ advertised URI.
 
 ## Retry
 
-Retry backoff applies in pipeline and low-latency modes. `PROSODY_MAX_RETRIES` controls how many retries low-latency mode performs before routing the failure to `PROSODY_FAILURE_TOPIC`. Pipeline mode uses deferral and does not use this limit.
+Retry backoff applies in pipeline and low-latency modes. Best-effort mode does not retry.
+
+`PROSODY_MAX_RETRIES` applies only in low-latency mode. It is the count of retries before Prosody sends the message to `PROSODY_FAILURE_TOPIC`.
+
+Pipeline mode retries a transient error without a limit. Deferral lets the other keys of the partition continue while a key waits for its next retry. To give up on a message, return a permanent error from the handler.
 
 | Environment Variable      | Description                      | Default |
 |---------------------------|----------------------------------|---------|
-| `PROSODY_MAX_RETRIES`     | Low-latency retries before routing to the failure topic | 3       |
-| `PROSODY_RETRY_BASE`      | Wait this long before first retry | 20ms    |
-| `PROSODY_RETRY_MAX_DELAY` | Never wait longer than this      | 5m      |
+| `PROSODY_MAX_RETRIES`     | Low-latency retries before routing to the failure topic (count) | 3 |
+| `PROSODY_RETRY_BASE`      | Wait this long before first retry (at least 1ms) | 20ms |
+| `PROSODY_RETRY_MAX_DELAY` | Never wait longer than this (at least `PROSODY_RETRY_BASE`) | 5m |
 
 ## Deferral (Pipeline Mode)
 
 | Environment Variable              | Description                                       | Default |
 |-----------------------------------|---------------------------------------------------|---------|
 | `PROSODY_DEFER_ENABLED`           | Enable deferral for new messages                  | true    |
-| `PROSODY_DEFER_BASE`              | Wait this long before first deferred retry        | 1s      |
-| `PROSODY_DEFER_MAX_DELAY`         | Never wait longer than this                       | 24h     |
-| `PROSODY_DEFER_FAILURE_THRESHOLD` | Disable deferral when failure rate exceeds this   | 0.9     |
-| `PROSODY_DEFER_FAILURE_WINDOW`    | Measure failure rate over this time window        | 5m      |
-| `PROSODY_DEFER_STORE_CACHE_SIZE`  | `(key → next_offset/next_timer, retry_count)` entries cached per Cassandra defer store | 8192    |
+| `PROSODY_DEFER_BASE`              | Wait this long before first deferred retry (at least 1s) | 1s |
+| `PROSODY_DEFER_MAX_DELAY`         | Never wait longer than this (at least `PROSODY_DEFER_BASE`) | 24h |
+| `PROSODY_DEFER_FAILURE_THRESHOLD` | Disable deferral when the failure rate reaches this fraction (0 to 1) | 0.9 |
+| `PROSODY_DEFER_FAILURE_WINDOW`    | Measure failure rate over this time window (above zero) | 5m |
+| `PROSODY_DEFER_STORE_CACHE_SIZE`  | Entries in each of the two Cassandra defer store caches of a consumer, one for messages and one for timers. All partitions of the consumer share them. | 8192 |
 
 ## Kafka Message Loader (All Modes)
 
@@ -125,7 +146,7 @@ message in both caches.
 |------------------------------------|---------------------------------------------------------------------|---------|
 | `PROSODY_LOADER_CACHE_SIZE`        | Decoded Kafka messages in the in-memory cache                       | 1024    |
 | `PROSODY_LOADER_CASSANDRA_TTL`     | How long the Cassandra cache keeps a message. At least 1 minute.    | 7d      |
-| `PROSODY_LOADER_SEEK_TIMEOUT`      | Timeout for Kafka seek operations when loading                      | 30s     |
+| `PROSODY_LOADER_SEEK_TIMEOUT`      | Timeout for Kafka seek operations when loading (above zero)         | 30s     |
 | `PROSODY_LOADER_DISCARD_THRESHOLD` | Sequential reads before seeking (rarely needs changing)             | 100     |
 
 ## Keyed State
@@ -152,7 +173,7 @@ stale routing information, so readers may continue to discover the collection.
 
 | Environment Variable             | Description                                         | Default |
 |----------------------------------|-----------------------------------------------------|---------|
-| `PROSODY_IDEMPOTENCE_CACHE_SIZE` | Global shared cache capacity (must be at least 1)   | 8192    |
+| `PROSODY_IDEMPOTENCE_CACHE_SIZE` | Dedup cache capacity, in entries, shared by all partitions (at least 1) | 8192 |
 | `PROSODY_IDEMPOTENCE_VERSION`    | Version string for cache-busting dedup hashes       | 1       |
 | `PROSODY_IDEMPOTENCE_TTL`        | TTL for dedup records in Cassandra. At least 1 minute. | 7d |
 
@@ -167,7 +188,7 @@ Persistent storage for timers, deferral, deduplication, and keyed state. It is n
 | `PROSODY_CASSANDRA_USER`       | Username                           | -       |
 | `PROSODY_CASSANDRA_PASSWORD`   | Password                           | -       |
 | `PROSODY_CASSANDRA_DATACENTER` | Prefer this datacenter for queries | -       |
-| `PROSODY_CASSANDRA_RACK`       | Prefer this rack for queries (see [Rack affinity](#rack-affinity)) | - |
+| `PROSODY_CASSANDRA_RACK`       | Prefer this rack for queries; needs `PROSODY_CASSANDRA_DATACENTER` (see [Rack affinity](#rack-affinity)) | - |
 | `PROSODY_CASSANDRA_RETENTION`  | Delete data older than this. At least 1 minute. | 1y |
 
 ## Rack affinity
@@ -179,8 +200,8 @@ in the consumer's own rack:
   then fetch from a replica whose `broker.rack` has the same value (KIP-392). The brokers must
   set `replica.selector.class` to `org.apache.kafka.common.replica.RackAwareReplicaSelector`.
 - `PROSODY_CASSANDRA_RACK` sends queries to nodes in this rack of
-  `PROSODY_CASSANDRA_DATACENTER`. Set the datacenter too, because the rack has no effect
-  without it.
+  `PROSODY_CASSANDRA_DATACENTER`. Set the datacenter too. A rack without a datacenter stops
+  the startup with an error.
 
 A value must equal the rack name that the brokers or the Cassandra nodes use. Kafka and
 Cassandra can name the same zone differently, so the two settings are separate. Some cloud
@@ -227,7 +248,7 @@ Publishes message, timer, and producer lifecycle events to a Kafka topic:
 | Environment Variable        | Description                                | Default                  |
 |-----------------------------|--------------------------------------------|--------------------------|
 | `PROSODY_TELEMETRY_ENABLED` | Enable the telemetry event emitter         | true                     |
-| `PROSODY_TELEMETRY_TOPIC`   | Kafka topic to publish telemetry events to | prosody.telemetry-events |
+| `PROSODY_TELEMETRY_TOPIC`   | Kafka topic to publish telemetry events to (not empty) | prosody.telemetry-events |
 
 The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 `PROSODY_TELEMETRY_ENABLED` — mock mode opens no real broker connection.
@@ -237,18 +258,18 @@ The emitter is disabled automatically when `PROSODY_MOCK=true`, regardless of
 | Environment Variable                | Description                            | Default |
 |-------------------------------------|----------------------------------------|---------|
 | `PROSODY_MONOPOLIZATION_ENABLED`    | Enable hot key protection              | false   |
-| `PROSODY_MONOPOLIZATION_THRESHOLD`  | Max handler time as fraction of window | 0.9     |
-| `PROSODY_MONOPOLIZATION_WINDOW`     | Measurement window                     | 5m      |
-| `PROSODY_MONOPOLIZATION_CACHE_SIZE` | Max distinct keys to track             | 8192    |
+| `PROSODY_MONOPOLIZATION_THRESHOLD`  | Max handler time as a fraction of the window (0 to 1) | 0.9 |
+| `PROSODY_MONOPOLIZATION_WINDOW`     | Measurement window (above zero)        | 5m      |
+| `PROSODY_MONOPOLIZATION_CACHE_SIZE` | Max distinct keys to track (count)     | 8192    |
 
 ## Fair Scheduling (All Modes)
 
 | Environment Variable               | Description                                                      | Default |
 |------------------------------------|------------------------------------------------------------------|---------|
-| `PROSODY_SCHEDULER_FAILURE_WEIGHT` | Fraction of processing time reserved for retries                 | 0.3     |
-| `PROSODY_SCHEDULER_MAX_WAIT`       | Messages waiting this long get maximum priority                  | 2m      |
+| `PROSODY_SCHEDULER_FAILURE_WEIGHT` | Fraction of processing time reserved for retries (0 to 1)        | 0.3     |
+| `PROSODY_SCHEDULER_MAX_WAIT`       | Messages waiting this long get maximum priority (above zero)     | 2m      |
 | `PROSODY_SCHEDULER_WAIT_WEIGHT`    | Priority boost for waiting messages (higher = more aggressive)   | 200.0   |
-| `PROSODY_SCHEDULER_CACHE_SIZE`     | Max distinct keys to track                                       | 8192    |
+| `PROSODY_SCHEDULER_CACHE_SIZE`     | Max distinct keys to track (count)                               | 8192    |
 
 ## Key runs
 

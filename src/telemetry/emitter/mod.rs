@@ -28,7 +28,7 @@ use thiserror::Error;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::warn;
-use validator::Validate;
+use validator::{Validate, ValidationErrors};
 use whoami::hostname;
 
 use crate::codec::{SerializeBufGuard, serialize_to_json};
@@ -48,7 +48,7 @@ const PRODUCE_CONCURRENCY: usize = TELEMETRY_CHANNEL_CAPACITY;
 /// Configuration for the telemetry Kafka emitter.
 #[derive(Builder, Clone, Debug, Validate)]
 pub struct TelemetryEmitterConfiguration {
-    /// Kafka topic to produce telemetry events to.
+    /// Kafka topic to produce telemetry events to. The name must not be empty.
     ///
     /// Environment variable: `PROSODY_TELEMETRY_TOPIC`
     /// Default: `prosody.telemetry-events`
@@ -57,6 +57,11 @@ pub struct TelemetryEmitterConfiguration {
                    DEFAULT_TELEMETRY_TOPIC.to_owned())?",
         setter(into)
     )]
+    #[validate(length(
+        min = 1_u64,
+        message = "PROSODY_TELEMETRY_TOPIC is empty, so Prosody cannot start. Set a Kafka topic \
+                   name, or set PROSODY_TELEMETRY_ENABLED to false."
+    ))]
     pub topic: String,
 
     /// Whether the telemetry emitter is enabled.
@@ -323,8 +328,8 @@ fn event_key(data: &Data) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// Returns [`EmitterError`] if the Kafka producer cannot be created or the
-/// hostname cannot be resolved.
+/// Returns [`EmitterError`] if the configuration is invalid, the Kafka
+/// producer cannot be created, or the hostname cannot be resolved.
 pub fn spawn_telemetry_emitter(
     config: &TelemetryEmitterConfiguration,
     bootstrap_servers: &[String],
@@ -335,6 +340,7 @@ pub fn spawn_telemetry_emitter(
     if mock || !config.enabled {
         return Ok(false);
     }
+    config.validate()?;
 
     let hostname: Arc<str> = hostname()?.into();
     let producer: FutureProducer<LogContext> =
@@ -415,7 +421,12 @@ fn client_config(
 
 /// Errors that can occur when creating the telemetry emitter.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EmitterError {
+    /// The emitter configuration is invalid.
+    #[error("a telemetry setting is invalid: {0:#}")]
+    Configuration(#[from] ValidationErrors),
+
     /// Failed to resolve the machine hostname.
     #[error("failed to resolve hostname: {0}")]
     Hostname(#[from] whoami::Error),

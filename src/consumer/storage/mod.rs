@@ -14,13 +14,11 @@ pub(crate) mod components;
 pub(crate) use components::{ComponentsOf, ConsumerStorageBackend};
 
 use crate::cassandra::{Ttl, TtlError};
-use crate::otel::SpanRelation;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ConsumerStorageInputs {
     pub(crate) dedup_ttl: Ttl,
     pub(crate) dedup_cache_capacity: NonZeroUsize,
-    pub(crate) timer_spans: SpanRelation,
 }
 
 /// Errors that can occur during consumer storage creation.

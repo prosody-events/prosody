@@ -8,7 +8,7 @@ use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
-    from_vec_env,
+    from_vec_env, validate_at_least, validate_non_zero,
 };
 use derive_builder::Builder;
 use std::env::var;
@@ -278,12 +278,18 @@ pub struct ConsumerConfiguration {
     ///
     /// Determines how long to wait for in-flight tasks to complete during
     /// partition shutdown. After this threshold is reached, any remaining
-    /// tasks will be aborted.
+    /// tasks will be aborted. Each partition has its own budget. The value
+    /// must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_SHUTDOWN_TIMEOUT\", \
                    Duration::from_secs(30))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_SHUTDOWN_TIMEOUT is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 30s."
+    ))]
     pub shutdown_timeout: Duration,
 
     /// Interval between poll operations.
@@ -293,12 +299,17 @@ pub struct ConsumerConfiguration {
     ///
     /// Controls how often the consumer serves Kafka events, such as
     /// rebalances, and stores the offsets of finished messages. Each partition
-    /// reads its records as soon as they arrive.
+    /// reads its records as soon as they arrive. The value must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_POLL_INTERVAL\", \
                    Duration::from_millis(100))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_POLL_INTERVAL is 0s, so Prosody cannot start. Set a duration above \
+                   zero, such as 100ms."
+    ))]
     pub poll_interval: Duration,
 
     /// Interval between commit operations.
@@ -382,8 +393,9 @@ pub struct ConsumerConfiguration {
     ///
     /// # Default
     ///
-    /// Defaults to 1 hour if not specified or if parsing from environment
-    /// fails.
+    /// Defaults to 1 hour. The value must be at least 1 second, because a slab
+    /// counts whole seconds.
+    #[validate(custom(function = "validate_slab_size"))]
     pub slab_size: Duration,
 
     /// Span relation for message execution spans.
@@ -463,6 +475,12 @@ fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
 /// requests without a pause.
 fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
     validate_millis(*wait, MAX_FETCH_WAIT)
+}
+
+/// Rejects a slab size below one second.
+fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
+    let reason = "Timer storage counts whole seconds";
+    validate_at_least("PROSODY_SLAB_SIZE", *size, Duration::from_secs(1), reason)
 }
 
 /// The `PROSODY_MOCK` environment value is not a boolean.

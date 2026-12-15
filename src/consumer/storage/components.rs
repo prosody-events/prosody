@@ -2,28 +2,26 @@
 
 use super::{ConsumerStorageInputs, StoreCreationError};
 use crate::Codec;
+use crate::cassandra::CassandraStore;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::consumer::middleware::deduplication::cassandra::CassandraDeduplicationStoreProvider;
 use crate::consumer::middleware::deduplication::memory::MemoryDeduplicationStoreProvider;
 use crate::consumer::middleware::deduplication::queries::DeduplicationQueries;
+use crate::consumer::middleware::defer::message::store::CassandraMessageDeferStoreProvider;
 use crate::consumer::middleware::defer::message::store::MessageDeferStoreProvider;
 use crate::consumer::middleware::defer::message::store::cassandra::MessageQueries;
-use crate::consumer::middleware::defer::message::store::{
-    CassandraMessageDeferStoreProvider, MemoryMessageDeferStoreProvider,
-};
 use crate::consumer::middleware::defer::segment::CassandraSegmentStore;
+use crate::consumer::middleware::defer::timer::store::CassandraTimerDeferStoreProvider;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStoreProvider;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::Queries as TimerQueries;
-use crate::consumer::middleware::defer::timer::store::{
-    CassandraTimerDeferStoreProvider, MemoryTimerDeferStoreProvider,
-};
 use crate::consumer::wiring::state::{
     CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, cassandra_state_provider,
     memory_state_provider,
 };
 use crate::loader::MessageLoader;
 use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::otel::SpanRelation;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -39,10 +37,8 @@ use tokio::try_join;
 use tracing::debug;
 
 /// Providers and state wiring selected by one concrete backend.
-pub(crate) struct ConsumerComponents<T, M, R, D, S, L> {
+pub(crate) struct ConsumerComponents<T, D, S, L> {
     pub(crate) trigger: T,
-    pub(crate) messages: M,
-    pub(crate) timers: R,
     pub(crate) dedup: D,
     pub(crate) state: S,
     pub(crate) loader: L,
@@ -50,8 +46,6 @@ pub(crate) struct ConsumerComponents<T, M, R, D, S, L> {
 
 pub(crate) type ComponentsOf<C, B> = ConsumerComponents<
     <B as ConsumerStorageBackend<C>>::Trigger,
-    <B as ConsumerStorageBackend<C>>::Messages,
-    <B as ConsumerStorageBackend<C>>::Timers,
     <B as ConsumerStorageBackend<C>>::Dedup,
     <B as ConsumerStorageBackend<C>>::State,
     <B as ConsumerStorageBackend<C>>::EventLoader,
@@ -77,10 +71,17 @@ where
         inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
     ) -> impl Future<Output = Result<ComponentsOf<C, Self>, ConsumerError>> + Send;
+
+    /// Builds the defer store providers. Only pipeline mode defers, so only it
+    /// sets the capacity of their shared cache.
+    fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send;
 }
 
 pub(crate) async fn memory<C>(
-    inputs: ConsumerStorageInputs,
     keyed_state: &KeyedStateInputs,
     cells: MemoryCells,
     publications: MemoryPublicationStore,
@@ -89,8 +90,6 @@ pub(crate) async fn memory<C>(
 ) -> Result<
     ConsumerComponents<
         InMemoryTriggerStoreProvider,
-        MemoryMessageDeferStoreProvider,
-        MemoryTimerDeferStoreProvider,
         MemoryDeduplicationStoreProvider,
         MemoryStateProvider<C::Payload>,
         MemoryLoader<C::Payload>,
@@ -113,8 +112,6 @@ where
     );
     Ok(ConsumerComponents {
         trigger: InMemoryTriggerStoreProvider::new(),
-        messages: MemoryMessageDeferStoreProvider::new(),
-        timers: MemoryTimerDeferStoreProvider::with_linking(inputs.timer_spans),
         dedup,
         state,
         loader,
@@ -131,8 +128,6 @@ pub(crate) async fn cassandra<C>(
 ) -> Result<
     ConsumerComponents<
         CassandraTriggerStoreProvider,
-        CassandraMessageDeferStoreProvider,
-        CassandraTimerDeferStoreProvider,
         CassandraDeduplicationStoreProvider,
         CassandraStateProvider<C>,
         KafkaLoader<C>,
@@ -151,27 +146,13 @@ where
     let store = cells.session.clone();
     let keyspace = store.keyspace();
     let session = store.session();
-    let (trigger, segment, message_queries, timer_queries, dedup_queries, routes, cache) = try_join!(
+    let (trigger, dedup_queries, routes, cache) = try_join!(
         CassandraTriggerStoreProvider::with_store(store.clone(), keyspace).err_into(),
-        CassandraSegmentStore::new(store.clone(), keyspace).map_err(creation_error),
-        MessageQueries::new(session, keyspace).map_err(creation_error),
-        TimerQueries::new(session, keyspace).map_err(creation_error),
         DeduplicationQueries::new(session, keyspace).map_err(creation_error),
         keyed_state.cassandra_routes(publications),
         keyed_state.open_cache(),
     )?;
 
-    let messages = CassandraMessageDeferStoreProvider::new(
-        store.clone(),
-        Arc::new(message_queries),
-        segment.clone(),
-    );
-    let timers = CassandraTimerDeferStoreProvider::new(
-        store.clone(),
-        Arc::new(timer_queries),
-        segment,
-        inputs.timer_spans,
-    );
     let dedup = CassandraDeduplicationStoreProvider::new(
         store,
         Arc::new(dedup_queries),
@@ -189,12 +170,47 @@ where
     );
     Ok(ConsumerComponents {
         trigger,
-        messages,
-        timers,
         dedup,
         state,
         loader,
     })
+}
+
+/// Builds the Cassandra defer store providers over `store`. Both providers
+/// share one segment store.
+pub(crate) async fn cassandra_defer(
+    store: &CassandraStore,
+    cache_size: usize,
+    timer_spans: SpanRelation,
+) -> Result<
+    (
+        CassandraMessageDeferStoreProvider,
+        CassandraTimerDeferStoreProvider,
+    ),
+    ConsumerError,
+> {
+    let keyspace = store.keyspace();
+    let session = store.session();
+    let (segment, message_queries, timer_queries) = try_join!(
+        CassandraSegmentStore::new(store.clone(), keyspace).map_err(creation_error),
+        MessageQueries::new(session, keyspace).map_err(creation_error),
+        TimerQueries::new(session, keyspace).map_err(creation_error),
+    )?;
+
+    let messages = CassandraMessageDeferStoreProvider::new(
+        store.clone(),
+        Arc::new(message_queries),
+        segment.clone(),
+        cache_size,
+    );
+    let timers = CassandraTimerDeferStoreProvider::new(
+        store.clone(),
+        Arc::new(timer_queries),
+        segment,
+        timer_spans,
+        cache_size,
+    );
+    Ok((messages, timers))
 }
 
 /// Converts a store preparation failure into a consumer construction error.

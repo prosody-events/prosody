@@ -41,7 +41,9 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, from_option_env};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, from_option_env, validate_non_zero,
+};
 use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
@@ -90,8 +92,10 @@ pub struct SchedulerConfiguration {
     /// than Normal tasks, Failure will get ~10x fewer executions but still
     /// achieve 30% of total execution time.
     ///
+    /// The value is a fraction from 0 to 1.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_FAILURE_WEIGHT`
-    /// Default: 0.3 (30% of execution time for failures)
+    /// Default: 0.3
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_FAILURE_WEIGHT\", 0.3)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub failure_weight: f64,
@@ -114,6 +118,8 @@ pub struct SchedulerConfiguration {
     /// virtual time fairness. This improves long-term fairness but may allow
     /// longer wait times before intervention.
     ///
+    /// The value must be above zero.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_MAX_WAIT`
     /// Default: 2 minutes
     #[builder(
@@ -121,6 +127,11 @@ pub struct SchedulerConfiguration {
                    Duration::from_mins(2))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_SCHEDULER_MAX_WAIT is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 2m."
+    ))]
     pub max_wait: Duration,
 
     /// Maximum urgency boost (in seconds of virtual time) for waiting tasks.

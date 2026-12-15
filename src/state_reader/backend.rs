@@ -10,13 +10,14 @@ use crate::consumer::middleware::defer::message::store::{
 use crate::consumer::middleware::defer::timer::store::{
     CassandraTimerDeferStoreProvider, MemoryTimerDeferStoreProvider,
 };
-use crate::consumer::storage::components::{cassandra, memory};
+use crate::consumer::storage::components::{cassandra, cassandra_defer, memory};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
     CassandraStateProvider, ConsumerError, KeyedStateInputs, MemoryStateProvider,
 };
 use crate::error::ClassifyError;
 use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::otel::SpanRelation;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -32,6 +33,7 @@ use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use futures::{Stream, TryStreamExt};
 use std::convert::Infallible;
 use std::error::Error;
+use std::future::ready;
 use std::marker::PhantomData;
 
 #[cfg(test)]
@@ -297,6 +299,14 @@ where
         )
         .await
     }
+
+    async fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> Result<(Self::Messages, Self::Timers), ConsumerError> {
+        cassandra_defer(&self.cells().session, cache_size, timer_spans).await
+    }
 }
 
 impl<C> ConsumerStorageBackend<C> for MemoryReaderBackend<C>
@@ -313,11 +323,10 @@ where
 
     async fn build_consumer_components(
         &self,
-        inputs: ConsumerStorageInputs,
+        _inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
     ) -> Result<ComponentsOf<C, Self>, ConsumerError> {
         memory::<C>(
-            inputs,
             keyed_state,
             self.cells().clone(),
             self.publications().clone(),
@@ -325,6 +334,17 @@ where
             self.loader().clone(),
         )
         .await
+    }
+
+    fn defer_providers(
+        &self,
+        _cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send {
+        ready(Ok((
+            MemoryMessageDeferStoreProvider::new(),
+            MemoryTimerDeferStoreProvider::with_linking(timer_spans),
+        )))
     }
 }
 

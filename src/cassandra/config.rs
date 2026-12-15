@@ -8,11 +8,12 @@ use crate::util::{
 use derive_builder::Builder;
 use educe::Educe;
 use std::time::Duration;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 /// Configuration for Cassandra connectivity across all Prosody components.
 #[derive(Builder, Clone, Educe, Validate)]
 #[educe(Debug)]
+#[validate(schema(function = "validate_rack"))]
 pub struct CassandraConfiguration {
     /// List of Cassandra contact nodes (hostnames or IPs).
     ///
@@ -52,8 +53,9 @@ pub struct CassandraConfiguration {
     /// `PROSODY_CASSANDRA_RACK_FILE` to name a file that holds the value
     /// Default: None
     ///
-    /// The rack applies only together with `datacenter`. When no node in the
-    /// datacenter is in the rack, queries go to any node in the datacenter.
+    /// The rack applies only together with `datacenter`, so a rack without a
+    /// datacenter fails at startup. When no node in the datacenter is in the
+    /// rack, queries go to any node in the datacenter.
     #[builder(
         default = "from_option_env_or_file(\"PROSODY_CASSANDRA_RACK\")?",
         setter(into)
@@ -103,4 +105,22 @@ impl CassandraConfiguration {
     pub fn builder() -> CassandraConfigurationBuilder {
         CassandraConfigurationBuilder::default()
     }
+}
+
+/// Rejects a rack without a datacenter. The rack selects nodes inside the
+/// preferred datacenter, so it has no meaning alone.
+fn validate_rack(config: &CassandraConfiguration) -> Result<(), ValidationError> {
+    let (Some(rack), None) = (&config.rack, &config.datacenter) else {
+        return Ok(());
+    };
+    Err(
+        ValidationError::new("rack_without_datacenter").with_message(
+            format!(
+                "PROSODY_CASSANDRA_RACK is {rack}, but PROSODY_CASSANDRA_DATACENTER is not set, \
+                 so Prosody cannot start. The rack chooses nodes inside the datacenter. Set \
+                 PROSODY_CASSANDRA_DATACENTER, or remove PROSODY_CASSANDRA_RACK."
+            )
+            .into(),
+        ),
+    )
 }

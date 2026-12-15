@@ -5,6 +5,7 @@
 use super::CassandraTimerDeferStore;
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::consumer::middleware::defer::cache::Cached;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::DeferredNextTimer;
 use crate::consumer::middleware::defer::timer::store::{
@@ -14,7 +15,6 @@ use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
 use futures::TryStreamExt;
 use std::future::Future;
-use std::sync::Arc;
 use tracing::{debug, instrument};
 
 impl TimerDeferStore for CassandraTimerDeferStore {
@@ -26,7 +26,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         // "fresh key" precondition is violated: the new row must not raise
         // `next_timer` above a lower live time that already exists.
         let (segment_id, cached) = self.resolve_cache_or_read(&trigger.key).await?;
-        self.defer_first_timer_resolved(&segment_id, trigger, cached)
+        self.defer_first_timer_resolved(&segment_id, trigger, &cached)
             .await?;
 
         debug!(key = %trigger.key, time = %trigger.time, "Prosody stored the first deferred timer for the key");
@@ -40,8 +40,8 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     ) -> Result<Option<(Trigger, u32)>, Self::Error> {
         // Cache hit — a fresh span is created from the cached Context and
         // attributed as cached
-        if let Some(cached) = self.cache.get(key.as_ref()) {
-            return Ok(cached.map(|entry| {
+        if let Some(cached) = self.cache.get(key) {
+            return Ok(cached.value.map(|entry| {
                 let trigger = self.reconstruct_trigger(key, &entry, true);
                 (trigger, entry.retry_count)
             }));
@@ -49,9 +49,11 @@ impl TimerDeferStore for CassandraTimerDeferStore {
 
         // Cache miss: single static-column + UDT read, reverse-scan skips
         // the FIFO tombstone graveyard at low `original_time`.
-        let segment_id = self.segment_id().await?;
-        let entry_opt = self.read_next_static(&segment_id, key).await?;
-        self.cache.insert(Arc::clone(key), entry_opt.clone());
+        let read = async {
+            let segment_id = self.segment_id().await?;
+            self.read_next_static(&segment_id, key).await
+        };
+        let entry_opt = self.cache.read(key, read).await?.value;
 
         Ok(entry_opt.map(|entry| {
             let trigger = self.reconstruct_trigger(key, &entry, false);
@@ -97,7 +99,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
 
         // Empty partition: precondition violation. delete_key wipes any
         // orphan static (matching message store) and reports Completed.
-        let Some(entry) = cached else {
+        let Some(entry) = cached.value.clone() else {
             self.delete_key(key).await?;
             return Ok(TimerRetryCompletionResult::Completed);
         };
@@ -111,27 +113,25 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 // Match next_timer's TTL to the referenced successor row so the
                 // static hint cannot expire before the row it points to.
                 let ttl = self.store.calculate_ttl(next_udt.time);
-                self.session()
-                    .execute_unpaged(
-                        &self.queries.batch_complete_retry,
-                        (
-                            &segment_id,
-                            key.as_ref(),
-                            time,
-                            ttl,
-                            &next_udt,
-                            &segment_id,
-                            key.as_ref(),
-                        ),
-                    )
+                let next = cached.then(Some(self.udt_to_cache_entry(&next_udt)), ttl);
+                let write = self.session().execute_unpaged(
+                    &self.queries.batch_complete_retry,
+                    (
+                        &segment_id,
+                        key.as_ref(),
+                        time,
+                        ttl,
+                        &next_udt,
+                        &segment_id,
+                        key.as_ref(),
+                    ),
+                );
+                self.cache
+                    .write(key, next, write)
                     .await
                     .map_err(CassandraStoreError::from)?;
 
-                let entry = self.udt_to_cache_entry(&next_udt);
-                let next_time = entry.time;
-                self.cache.insert(Arc::clone(key), Some(entry));
-
-                debug!(key = %key, time = %time, next_time = %next_time, "A deferred timer finished, so Prosody moves to the next deferred timer of the key");
+                debug!(key = %key, time = %time, next_time = %next_udt.time, "A deferred timer finished, so Prosody moves to the next deferred timer of the key");
                 Ok(TimerRetryCompletionResult::MoreTimers)
             } else {
                 self.delete_key(key).await?;
@@ -144,27 +144,27 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             // (read_next_static defaults retry_opt = None to 0, matching the
             // value being written).
             let ttl = self.store.base_ttl();
-            self.session()
-                .execute_unpaged(
-                    &self.queries.batch_complete_retry_no_advance,
-                    (
-                        &segment_id,
-                        key.as_ref(),
-                        time, // DELETE params
-                        ttl,
-                        &segment_id,
-                        key.as_ref(), // UPDATE retry_count=0 params
-                    ),
-                )
-                .await
-                .map_err(CassandraStoreError::from)?;
-
             // cur_next is unchanged; retry_count reset to 0
             let entry = CachedTimerEntry {
                 retry_count: 0,
                 ..entry
             };
-            self.cache.insert(Arc::clone(key), Some(entry));
+            let next = cached.then(Some(entry), ttl.into());
+            let write = self.session().execute_unpaged(
+                &self.queries.batch_complete_retry_no_advance,
+                (
+                    &segment_id,
+                    key.as_ref(),
+                    time, // DELETE params
+                    ttl,
+                    &segment_id,
+                    key.as_ref(), // UPDATE retry_count=0 params
+                ),
+            );
+            self.cache
+                .write(key, next, write)
+                .await
+                .map_err(CassandraStoreError::from)?;
             Ok(TimerRetryCompletionResult::MoreTimers)
         }
     }
@@ -175,13 +175,13 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         let ttl = self.store.calculate_ttl(trigger.time);
         let span_map = self.inject_span_context(trigger);
 
-        match &cached {
+        match &cached.value {
             None => {
                 // Empty partition: precondition violation (caller should have
                 // used defer_first_timer). Recover via the shared
                 // first-deferral INSERT, which writes retry_count = 0 and so
                 // wipes any orphan static left by a prior set_retry_count.
-                self.defer_first_timer_resolved(&segment_id, trigger, None)
+                self.defer_first_timer_resolved(&segment_id, trigger, &cached)
                     .await?;
             }
             Some(entry) if trigger.time <= entry.time => {
@@ -193,30 +193,30 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                     span: span_map.clone(),
                     tag: Some(trigger.tag),
                 };
-                self.session()
-                    .execute_unpaged(
-                        &self.queries.batch_append_with_next,
-                        (
-                            &segment_id,
-                            trigger.key.as_ref(),
-                            trigger.time,
-                            &span_map,
-                            trigger.tag,
-                            ttl, // INSERT params
-                            ttl,
-                            &new_udt,
-                            &segment_id,
-                            trigger.key.as_ref(), // UPDATE params
-                        ),
-                    )
-                    .await
-                    .map_err(CassandraStoreError::from)?;
-
                 let entry = CachedTimerEntry {
                     retry_count: entry.retry_count,
                     ..self.udt_to_cache_entry(&new_udt)
                 };
-                self.cache.insert(Arc::clone(&trigger.key), Some(entry));
+                let next = cached.then(Some(entry), ttl);
+                let write = self.session().execute_unpaged(
+                    &self.queries.batch_append_with_next,
+                    (
+                        &segment_id,
+                        trigger.key.as_ref(),
+                        trigger.time,
+                        &span_map,
+                        trigger.tag,
+                        ttl, // INSERT params
+                        ttl,
+                        &new_udt,
+                        &segment_id,
+                        trigger.key.as_ref(), // UPDATE params
+                    ),
+                );
+                self.cache
+                    .write(&trigger.key, next, write)
+                    .await
+                    .map_err(CassandraStoreError::from)?;
             }
             Some(_) => {
                 // Monotonic append: current next_timer remains the minimum,
@@ -250,7 +250,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     ) -> Result<(), Self::Error> {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
 
-        let cur_next_time = cached.as_ref().map(|e| e.time);
+        let cur_next_time = cached.value.as_ref().map(|e| e.time);
 
         if cur_next_time == Some(time) {
             // Min-removal: must repair next_timer in the same BATCH
@@ -261,27 +261,27 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                     // the static hint cannot expire before the row it points
                     // to.
                     let ttl = self.store.calculate_ttl(next_udt.time);
-                    self.session()
-                        .execute_unpaged(
-                            &self.queries.batch_remove_and_repair_next,
-                            (
-                                &segment_id,
-                                key.as_ref(),
-                                time, // DELETE params
-                                ttl,
-                                &next_udt,
-                                &segment_id,
-                                key.as_ref(), // UPDATE params
-                            ),
-                        )
-                        .await
-                        .map_err(CassandraStoreError::from)?;
-
                     let entry = CachedTimerEntry {
-                        retry_count: cached.as_ref().map_or(0, |e| e.retry_count),
+                        retry_count: cached.value.as_ref().map_or(0, |e| e.retry_count),
                         ..self.udt_to_cache_entry(&next_udt)
                     };
-                    self.cache.insert(Arc::clone(key), Some(entry));
+                    let next = cached.then(Some(entry), ttl);
+                    let write = self.session().execute_unpaged(
+                        &self.queries.batch_remove_and_repair_next,
+                        (
+                            &segment_id,
+                            key.as_ref(),
+                            time, // DELETE params
+                            ttl,
+                            &next_udt,
+                            &segment_id,
+                            key.as_ref(), // UPDATE params
+                        ),
+                    );
+                    self.cache
+                        .write(key, next, write)
+                        .await
+                        .map_err(CassandraStoreError::from)?;
                 }
                 None => {
                     self.delete_key(key).await?;
@@ -310,7 +310,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         // legacy repair, so a partition with clustering rows but a NULL
         // next_timer still resolves as Some(_) here.
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let Some(entry) = cached else {
+        let Some(entry) = cached.value.clone() else {
             debug!(key = %key, "The key has no deferred timers, so Prosody does not change the retry count");
             return Ok(());
         };
@@ -318,21 +318,21 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         let ttl = self.store.base_ttl();
         let retry_count_i32: i32 = retry_count.try_into().unwrap_or(i32::MAX);
 
-        self.session()
-            .execute_unpaged(
-                &self.queries.update_retry_count,
-                (ttl, retry_count_i32, &segment_id, key.as_ref()),
-            )
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        self.cache.insert(
-            Arc::clone(key),
+        let next = cached.then(
             Some(CachedTimerEntry {
                 retry_count,
                 ..entry
             }),
+            ttl.into(),
         );
+        let write = self.session().execute_unpaged(
+            &self.queries.update_retry_count,
+            (ttl, retry_count_i32, &segment_id, key.as_ref()),
+        );
+        self.cache
+            .write(key, next, write)
+            .await
+            .map_err(CassandraStoreError::from)?;
 
         debug!(key = %key, retry_count, "Prosody updated the retry count");
         Ok(())
@@ -342,12 +342,13 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
         let segment_id = self.segment_id().await?;
 
-        self.session()
-            .execute_unpaged(&self.queries.delete_key, (&segment_id, key.as_ref()))
+        let write = self
+            .session()
+            .execute_unpaged(&self.queries.delete_key, (&segment_id, key.as_ref()));
+        self.cache
+            .write(key, Cached::lasting(None), write)
             .await
             .map_err(CassandraStoreError::from)?;
-
-        self.cache.insert(Arc::clone(key), None);
 
         debug!(key = %key, "Prosody deleted the deferred timers of the key");
         Ok(())
