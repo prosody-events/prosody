@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-v0.9.0...prosody-v0.10.0) (2026-12-15)
+
+
+### Features
+
+* **consumer:** process a backlog of one key as a run, and add batch objects ([#154](https://github.com/prosody-events/prosody/issues/154)) ([18887a5](https://github.com/prosody-events/prosody/commit/18887a54aa1acefd7d51c4168bd71c753cdd8849))
+* **consumer:** settle the earlier calls of a run when a later call fails ([#158](https://github.com/prosody-events/prosody/issues/158)) ([e83d125](https://github.com/prosody-events/prosody/commit/e83d1258e6716ee27431d1ac758ef7b20666304d))
+* keep Kafka broker connections alive ([#147](https://github.com/prosody-events/prosody/issues/147)) ([9186361](https://github.com/prosody-events/prosody/commit/918636135e8a9b78671e960303d58b321c6830f4))
+* **loader:** read deferred and stateful messages through memory, Cassandra, and Kafka tiers ([#151](https://github.com/prosody-events/prosody/issues/151)) ([31104d3](https://github.com/prosody-events/prosody/commit/31104d331830a87c7db55b5187111b2fe2bbf542))
+* **state_reader:** build Cassandra readers without a Kafka loader ([#149](https://github.com/prosody-events/prosody/issues/149)) ([508d382](https://github.com/prosody-events/prosody/commit/508d382f577350cd0870bc8dcd53c95c5cb96e2c))
+* **state:** make the memtable size a budget for all partitions ([#145](https://github.com/prosody-events/prosody/issues/145)) ([4a80b3f](https://github.com/prosody-events/prosody/commit/4a80b3f3c52badec46ee22611a830da1cd627f5e))
+
+
+### Bug Fixes
+
+* **config:** reject degenerate settings at startup and share the defer store cache ([#157](https://github.com/prosody-events/prosody/issues/157)) ([eaf316a](https://github.com/prosody-events/prosody/commit/eaf316a81e8a8f797f4677c8d8a1742b21bb6281))
+* **consumer:** mark the defer outputs and errors non-exhaustive ([#156](https://github.com/prosody-events/prosody/issues/156)) ([e4e48e7](https://github.com/prosody-events/prosody/commit/e4e48e77f4c80d015b07d7f9242724a56049f3bb))
+* **deps:** update dependencies to their latest versions ([#155](https://github.com/prosody-events/prosody/issues/155)) ([e38bb5a](https://github.com/prosody-events/prosody/commit/e38bb5a3c1d83e2171da5c3d2e726264034baf69))
+* **loader:** run the Kafka loader on a plain thread that ends with its last handle ([#148](https://github.com/prosody-events/prosody/issues/148)) ([5c863ac](https://github.com/prosody-events/prosody/commit/5c863ac5fe02f0c299cd0769aa65f07c9712aea9))
+* **peer:** recover from a held or unspecified peer bind address ([#141](https://github.com/prosody-events/prosody/issues/141)) ([bd5c4ca](https://github.com/prosody-events/prosody/commit/bd5c4caeaff3273c7b604f820cdfb780147dcaa9))
+* **state:** use only async scc calls in the in-memory cell store ([#146](https://github.com/prosody-events/prosody/issues/146)) ([05798c8](https://github.com/prosody-events/prosody/commit/05798c868e8b49334e086a1e76005ead179bbd34))
+* **test:** delete the shared fjall test database when the process ends ([#153](https://github.com/prosody-events/prosody/issues/153)) ([cf51293](https://github.com/prosody-events/prosody/commit/cf51293a688a13aa2176816774857cfed91eee62))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.9.0 to 0.10.0
+
 ## [0.9.0](https://github.com/prosody-events/prosody/compare/prosody-v0.8.0...prosody-v0.9.0) (2026-11-17)
 
 
