@@ -33,8 +33,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::batch::{
-    AttemptError, Flushed, HoldingContext, Outbox, Tables, abort_run, attempt, clear_run, end_run,
-    may_join, run_call,
+    AttemptError, CallDiscarded, Flushed, HoldingContext, Outbox, Tables, abort_run, attempt,
+    clear_run, discard_call, end_run, may_join, run_call,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
@@ -292,6 +292,13 @@ where
             output,
         )
         .await
+    }
+
+    async fn discard<C>(&self, context: C) -> Option<CallDiscarded>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        discard_call(&context).await
     }
 
     async fn abort<C>(&self, context: C)

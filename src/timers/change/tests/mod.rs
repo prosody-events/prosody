@@ -48,6 +48,8 @@ use tokio::time::timeout;
 use tracing::Span;
 use uuid::Uuid;
 
+mod merge;
+
 /// The number of distinct times that the calls use.
 pub(crate) const TIMES: usize = 4;
 
@@ -158,7 +160,7 @@ where
                 Call::Replace(_) => false,
                 Call::Schedule(_) | Call::Unschedule(_) | Call::Clear => firing_row,
             };
-            hold(&mut change, &instants, call);
+            hold(&mut change, &instants, call, &Context::new());
             let expected = scheduled(manager, &immediate).await?;
             let mut read = manager.scheduled_times(&held, APPLICATION).await?;
             change.read(&mut read);
@@ -355,14 +357,19 @@ pub(crate) async fn issue<C: EventContext>(
     result.map_err(|error| eyre!("{error}"))
 }
 
-/// Holds `call` in `change`.
-pub(crate) fn hold(change: &mut TimerChange, instants: &[CompactDateTime; TIMES], call: Call) {
+/// Holds `call` in `change`. A schedule keeps the trace context `context`.
+pub(crate) fn hold(
+    change: &mut TimerChange,
+    instants: &[CompactDateTime; TIMES],
+    call: Call,
+    context: &Context,
+) {
     let time = |index: u8| instants[usize::from(index)];
     match call {
-        Call::Schedule(index) => change.schedule(time(index), Context::new()),
+        Call::Schedule(index) => change.schedule(time(index), context.clone()),
         Call::Unschedule(index) => change.unschedule(time(index)),
         Call::Clear => change.clear(),
-        Call::Replace(index) => change.clear_and_schedule(time(index), Context::new()),
+        Call::Replace(index) => change.clear_and_schedule(time(index), context.clone()),
     }
 }
 

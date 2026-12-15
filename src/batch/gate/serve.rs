@@ -38,7 +38,8 @@ pub(in crate::batch) struct ServeView<'a>(pub(super) &'a AttemptGate);
 impl ServeView<'_> {
     /// Waits for a ticket that no serve answered. Then, under the gate
     /// mutex, reads the used slots of the open row, and moves the held work
-    /// and the access locks of the commit out. Returns the last ticket, which
+    /// and the access locks of the commit out. The running call then holds
+    /// work in no current object. Returns the last ticket, which
     /// the serve answers. The serve takes the objects after the gate mutex
     /// ends, and then releases the access locks.
     pub(in crate::batch) async fn asked(self) -> (Option<Used>, Unflushed, Ticket, Accesses) {
@@ -48,11 +49,14 @@ impl ServeView<'_> {
             {
                 let mut guard = self.0.state.lock();
                 let state = &mut *guard;
-                if let AttemptStatus::Open(open) = &state.status
+                if let AttemptStatus::Open(open) = &mut state.status
                     && open.failed.is_none()
                     && let Lifecycle::InCall(tickets) = &state.lifecycle
                     && tickets.done < tickets.asked
                 {
+                    // The serve retires each current object, so no object
+                    // holds work of the call after it.
+                    open.call_used = 0;
                     let ticket = Ticket(tickets.asked);
                     let (_, access) = take(&mut state.access);
                     return (open.used(), state.held.take_unflushed(), ticket, access);

@@ -199,8 +199,12 @@ pub struct SchedulerConfiguration {
     /// that Prosody processes together. Prosody still calls the handler once
     /// for each message, in order. Prosody saves the keyed-state changes and
     /// the offsets of the whole run together. A batch object collects the work
-    /// of the whole run. When a call fails, or the work of the run fails to
-    /// save, Prosody processes each message of the run again, one at a time.
+    /// of the whole run. When the first call fails, or the work of the run
+    /// fails to save, Prosody processes each message of the run again, one at
+    /// a time. When a later call fails, Prosody saves the work of the calls
+    /// before it, and then processes the failed message alone. If a batch
+    /// object can hold work of the failed call, Prosody first processes the
+    /// messages before it again, as a shorter run.
     ///
     /// This value is the most messages in one run. A run takes only the
     /// messages that already wait, and it can end early. For example, with a

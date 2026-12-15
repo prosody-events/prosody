@@ -1,11 +1,14 @@
-//! Dispatch of a run: one session for the run, and the replay of its
+//! Dispatch of a run: one session for each run attempt, and the replay of its
 //! records.
 //!
-//! A run gets one keyed-state session under the head's dedup id, and one
-//! context for all of its calls. A cut starts the rest of the run as a new
-//! run, or as a single record. A split replays each record alone, in offset
-//! order, through the single-event path. A drain drops the rest of a cut and
-//! the replays of a split, as the key manager drops its queue.
+//! A run attempt gets one keyed-state session under the head's dedup id, and
+//! one context for all of its calls. A cut starts the rest of the run as a
+//! new run, or as a single record. A failed call k, for k of 2 or more, makes
+//! its record process alone after the records before it settle. The fold
+//! discards the call and settles calls 1 to k − 1, or the dispatch runs those
+//! records again as a shorter run. A split replays each record alone, in
+//! offset order, through the single-event path. A drain drops the rest of a
+//! run and the replays of a split, as the key manager drops its queue.
 
 use std::error::Error;
 use std::sync::LazyLock;
@@ -19,11 +22,12 @@ use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
 use super::keyed::{Rest, Run, RunBuf};
 use crate::EventIdentity;
+use crate::Offset;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, abandons,
+    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, abandons,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -36,7 +40,8 @@ use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
 
 /// The length of each run, by how the run ended. The `end` attribute names
-/// the cut or the split cause.
+/// the cut or the split cause, or is `complete`, `discarded`, `rerun`, or
+/// `abandoned`.
 static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_histogram("prosody.run.length")
@@ -44,10 +49,23 @@ static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
+/// How the sources of one run attempt resolved.
+enum Resolved<P> {
+    /// The sources of the calls committed. A stop leaves the rest.
+    Committed(usize, Option<(Stop, Rest<UncommittedRecord<P>>)>),
+    /// Each record processes again, alone.
+    Split(SplitCause, RunBuf<UncommittedRecord<P>>),
+    /// The records run again. The record at the offset processes alone.
+    Rerun(Run<UncommittedRecord<P>>, Offset),
+    /// The sources aborted. The rest of a stop aborts too.
+    Abandoned(Option<(Stop, Rest<UncommittedRecord<P>>)>),
+}
+
 /// What the dispatch of a run does after one run attempt.
 enum Next<P> {
-    /// The rest of the run after a cut.
-    Rest(Rest<UncommittedRecord<P>>),
+    /// The records that remain. The record at the offset, if any, failed its
+    /// call, so it processes alone after the records before it.
+    Rest(Rest<UncommittedRecord<P>>, Option<Offset>),
     /// Each record processes again, alone.
     Replay(RunBuf<UncommittedRecord<P>>),
 }
@@ -68,11 +86,16 @@ impl<P> Drop for Release<P> {
     }
 }
 
-/// Processes a run of one key, and then the records that its cuts and
-/// splits leave. `alert` belongs to the partition assignment, per
-/// [`log_abandoned`].
+/// Processes a run of one key, and then the records that its stops and
+/// splits leave, in offset order. `alert` belongs to the partition
+/// assignment, per [`log_abandoned`].
+///
+/// The dispatch keeps the offset of the last record whose call failed. That
+/// record processes alone, and each run attempt before it ends before it. A
+/// later failure replaces the offset, so the earlier record can join a run
+/// again.
 pub(crate) async fn process_run<T, S, M, P>(
-    mut run: Run<UncommittedRecord<P>>,
+    run: Run<UncommittedRecord<P>>,
     handler: &T,
     services: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
@@ -84,22 +107,48 @@ pub(crate) async fn process_run<T, S, M, P>(
     P: Send + Sync + 'static + EventIdentity,
 {
     let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
-    let replays = loop {
-        match process_run_attempt(run, handler, services, identity, alert).await {
-            None => return,
-            Some(_) if draining() => return,
-            Some(Next::Rest(Rest::Run(rest))) => run = rest,
-            Some(Next::Rest(Rest::One(record))) => {
-                return replay(record, handler, services, identity).await;
+    let (mut pending, mut failed) = (Some(Rest::Run(run)), None);
+    while let Some(rest) = pending {
+        let run = match rest {
+            Rest::One(record) => return replay(record, handler, services, identity).await,
+            Rest::Run(run) => run,
+        };
+        let records = run.records();
+        let before = failed.map_or(records.len(), |failed| {
+            let earlier = |source: &&UncommittedRecord<P>| source.record().offset() < failed;
+            records.iter().take_while(earlier).count()
+        });
+        pending = if before < 2 {
+            // The head processes alone: it failed its call, or it is the only
+            // record before the record that did.
+            if before == 0 {
+                failed = None;
             }
-            Some(Next::Replay(records)) => break records,
-        }
-    };
-    for record in replays {
+            let (head, rest) = run.split_first();
+            replay(head, handler, services, identity).await;
+            rest
+        } else {
+            let next = process_run_attempt(run, before, handler, services, identity, alert);
+            match next.await {
+                None => return,
+                Some(Next::Rest(rest, failure)) => {
+                    failed = failure.or(failed);
+                    Some(rest)
+                }
+                Some(Next::Replay(records)) => {
+                    for record in records {
+                        if draining() {
+                            return;
+                        }
+                        replay(record, handler, services, identity).await;
+                    }
+                    return;
+                }
+            }
+        };
         if draining() {
             return;
         }
-        replay(record, handler, services, identity).await;
     }
 }
 
@@ -125,9 +174,11 @@ async fn replay<T, S, M, P>(
     .await;
 }
 
-/// Processes one run attempt, and returns what the dispatch does next.
+/// Processes one run attempt of at most `calls` calls, and returns what the
+/// dispatch does next.
 async fn process_run_attempt<T, S, M, P>(
     run: Run<UncommittedRecord<P>>,
+    calls: usize,
     handler: &T,
     services: Services<'_, S, M>,
     identity: DedupIdentity<'_>,
@@ -139,7 +190,7 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let calls = RunRecords::new(run, identity, services.shutdown_rx.clone());
+    let calls = RunRecords::new(run, calls, identity, services.shutdown_rx.clone());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
         let end = <&str>::from(SplitCause::RepeatedId);
@@ -175,72 +226,120 @@ where
     let event = EventRef::Message {
         dedup_id: calls.ids().head(),
     };
-    let (outcome, ended, rest) = services
+    let resolved = services
         .dispatch(key.clone(), event, |context| {
             async {
                 let ran = RunHandler::on_run(handler, context.clone(), calls).await;
                 if !context.is_shutdown() {
                     log_abandoned(alert, handler.abort_alert(), &ran);
                 }
-                // Clear a stale cancel flag before the sources resolve, as
-                // settle does.
-                context.uncancel();
-                match ran {
-                    // A run that ended settles one source for each call. The
-                    // records after the calls start a new attempt.
-                    RunOutcome::Ended(sources, rest) => {
-                        let ended = sources.calls();
-                        let settled = settle(handler, context, sources).await;
-                        (settled, ended, rest)
-                    }
-                    RunOutcome::Split(cause, sources, results) => {
-                        let settled = split(handler, context, cause, sources, results).await;
-                        (settled, 0, None)
-                    }
-                    RunOutcome::Abandoned(sources, results) => {
-                        abandon(handler, context, abort(sources, results)).await;
-                        (Settled::Abandoned, 0, None)
-                    }
-                }
+                resolve(handler, context, ran).await
             }
             .instrument(span)
         })
         .await;
 
-    let (released, end) = match (&outcome, &rest) {
-        (Settled::Committed, None) => (ended, "complete"),
-        (Settled::Committed, Some((cut, _))) => (ended, <&str>::from(cut)),
-        (Settled::Split((cause, _)), _) => (0, <&str>::from(cause)),
-        (Settled::Abandoned, _) => (length, "abandoned"),
+    let (released, end) = match &resolved {
+        Resolved::Committed(ended, None) => (*ended, "complete"),
+        Resolved::Committed(ended, Some((stop, _))) => (*ended, stop.label()),
+        Resolved::Split(cause, _) => (0, <&str>::from(cause)),
+        Resolved::Rerun(..) => (0, "rerun"),
+        Resolved::Abandoned(_) => (length, "abandoned"),
     };
     kept.released = released;
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
     debug!(length, released, "Prosody processed a run of records");
     let head = &kept.records[0];
-    match outcome {
-        Settled::Committed => {
-            let (cut, rest) = rest?;
+    match resolved {
+        Resolved::Committed(_, rest) => {
+            let (stop, rest) = rest?;
             debug!(
-                cut = <&str>::from(cut),
+                stop = stop.label(),
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),
                 "Prosody starts the remaining records of a run as a new attempt"
             );
-            Some(Next::Rest(rest))
+            let failed = match stop {
+                Stop::Failed(_) => Some(first_offset(&rest)),
+                Stop::Cut(_) => None,
+            };
+            Some(Next::Rest(rest, failed))
         }
-        Settled::Split((cause, mut records)) => {
+        Resolved::Split(cause, records) => {
             log_split(cause, head);
-            let rest = rest.into_iter().flat_map(|(_, rest)| rest.into_records());
-            records.extend(rest);
             Some(Next::Replay(records))
         }
-        Settled::Abandoned => {
+        Resolved::Rerun(run, failed) => {
+            debug!(
+                %key,
+                topic = %head.topic(),
+                partition = head.partition(),
+                offset = failed,
+                "Prosody runs the records before a failed call of a run again, and then that \
+                 record alone"
+            );
+            Some(Next::Rest(Rest::Run(run), Some(failed)))
+        }
+        Resolved::Abandoned(rest) => {
             for source in rest.into_iter().flat_map(|(_, rest)| rest.into_records()) {
                 source.abort().await;
             }
             None
         }
+    }
+}
+
+/// Settles, splits, or abandons the sources of the run attempt `ran`.
+async fn resolve<T, C, P>(
+    handler: &T,
+    context: C,
+    ran: RunOutcome<P, T::Output, T::Error>,
+) -> Resolved<P>
+where
+    T: RunHandler<Payload = P>,
+    C: EventContext<Payload = P>,
+    P: Send + Sync + 'static,
+{
+    // Clear a stale cancel flag before the sources resolve, as settle does.
+    context.uncancel();
+    match ran {
+        // A run that ended settles one source for each call. The records
+        // after the calls start a new attempt.
+        RunOutcome::Ended(sources, rest) => {
+            let ended = sources.calls();
+            match settle(handler, context, sources).await {
+                Settled::Committed => Resolved::Committed(ended, rest),
+                Settled::Abandoned => Resolved::Abandoned(rest),
+            }
+        }
+        RunOutcome::Split(cause, sources, results) => {
+            match split(handler, context, sources, results).await {
+                Some(sources) => Resolved::Split(cause, sources),
+                None => Resolved::Abandoned(None),
+            }
+        }
+        // The last call failed. Its record processes alone after the records
+        // before it run again.
+        RunOutcome::Rerun(run, results) => {
+            let failed = run.records()[results.len() - 1].record().offset();
+            match split(handler, context, run, results).await {
+                Some(run) => Resolved::Rerun(run, failed),
+                None => Resolved::Abandoned(None),
+            }
+        }
+        RunOutcome::Abandoned(sources, results) => {
+            abandon(handler, context, abort(sources, results)).await;
+            Resolved::Abandoned(None)
+        }
+    }
+}
+
+/// The offset of the first record of `rest`.
+fn first_offset<P>(rest: &Rest<UncommittedRecord<P>>) -> Offset {
+    match rest {
+        Rest::One(source) => source.record().offset(),
+        Rest::Run(run) => run.records()[0].record().offset(),
     }
 }
 

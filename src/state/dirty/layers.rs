@@ -130,6 +130,12 @@ impl DirtyStore {
         self.call.remove_collection(collection);
     }
 
+    /// Discards the call layer's changes of `key`: the discard of a failed
+    /// call of a run. The base keeps the changes of the earlier calls.
+    pub fn discard_call(&self, key: &Key) {
+        self.call.clear_event(key);
+    }
+
     /// Discards one collection's changes from both layers: the drain after a
     /// checkpoint promotes.
     pub fn remove_collection(&self, collection: &CollectionId) {

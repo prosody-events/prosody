@@ -128,7 +128,7 @@ async fn checkpoint(
         };
         ensure!(lands, "{name}: a Committed row without a checkpoint");
         ensure!(row.dedup.is_none(), "{name}: the row names a dedup id");
-        ensure!(row.run.len() == 0, "{name}: the row names a run");
+        ensure!(row.run.is_empty(), "{name}: the row names a run");
         ensure!(
             matches!(row.event, EventRef::Message { .. }) && row.event != event,
             "{name}: the row names the event {:?}",

@@ -41,7 +41,9 @@ pub struct Record {
 /// the order within each topic-partition. The last record of a key on the
 /// topic is then the last record that the handler sent for it. Do not drop
 /// a held record: a replay must send each record again, so that the topic
-/// and each consumer end on the same record.
+/// and each consumer end on the same record. The discard of a failed call
+/// drops the records of that call only, and the replay of its message sends
+/// them again.
 #[derive(Default)]
 pub(crate) struct Sends(SmallVec<[Record; 1]>);
 
@@ -166,6 +168,16 @@ impl Sends {
     /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
         self.0.push(record);
+    }
+
+    /// The count of held records.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Drops each held record after the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
     }
 
     /// Sends the held records.

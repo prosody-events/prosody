@@ -98,7 +98,7 @@ impl<F: AsyncFactory> AsyncHandle<F> {
         let _access = slot.access.lock().await;
         let current = {
             let mut objects = slot.objects.lock();
-            view.check()?;
+            view.check(table.bit())?;
             objects.current.take()
         };
         let (object, made_at) = match current {
@@ -144,7 +144,7 @@ pub(super) fn with_objects<K, B: Batch, R>(
     let (slot, calls) = view.claim(table.subscription(), table.bit(), |row| table.slot(row))?;
     let mask = enter(table)?;
     let mut objects = slot.objects.lock();
-    view.check()?;
+    view.check(table.bit())?;
     Ok(access(&mut objects, calls, mask))
 }
 

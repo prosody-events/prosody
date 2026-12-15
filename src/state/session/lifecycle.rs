@@ -78,7 +78,7 @@ where
             .dirty()
             .touched_collections(&inner.state_key.key);
         if names.is_empty() {
-            return store(self, StageResult::Clean(Clean(())));
+            return store(self, StageResult::Clean(Clean(run)));
         }
         let evidence = new_evidence(inner, &names, self.message_marker(), run);
         let result = stage(
@@ -162,6 +162,12 @@ where
         for (state_type, name) in dirty.call().touched_collections(&state_key.key) {
             dirty.merge_call_layer(&CollectionId::new(state_key.clone(), state_type, name));
         }
+    }
+
+    async fn discard_call(&self) {
+        let _permit = self.permit().await;
+        let key = &self.inner.state_key.key;
+        self.inner.overlay.dirty().discard_call(key);
     }
 
     fn in_middleware(&self, proof: DispatchProof) -> Self {

@@ -31,7 +31,7 @@ use crate::consumer::middleware::monopolization::MonopolizationError;
 use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
-use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause};
+use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause, Stop};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_trigger_with, paused,
 };
@@ -210,7 +210,11 @@ async fn check_cut(
     let first = (1..=messages).find(|&ran| reached(ran));
     let (calls, model) = (many.calls(), first.unwrap_or(messages));
     ensure!(calls == model, "the run ran {calls} calls, model {model}");
-    let cut = cut.map(|(cut, _)| cut);
+    let cut = match cut {
+        None => None,
+        Some((Stop::Cut(cut), _)) => Some(cut),
+        Some((Stop::Failed(_), _)) => bail!("a run of passing calls discarded a call"),
+    };
     let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);
     ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
     Ok(())

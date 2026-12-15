@@ -4,6 +4,7 @@ use std::future::Future;
 
 use super::{SchedulerError, SchedulerHandler};
 use crate::TopicPartitionKey;
+use crate::batch::CallDiscarded;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
@@ -49,6 +50,13 @@ where
             .end(context, run, ran, first)
             .await
             .map_err(SchedulerError::Handler)
+    }
+
+    fn discard<C>(&self, context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.discard(context)
     }
 
     fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send

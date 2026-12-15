@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use super::{Many, SettlementHandler};
+use crate::batch::CallDiscarded;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerRecord, UncommittedRecord};
@@ -34,8 +35,13 @@ use crate::{EventIdentity, Key};
 /// every record has the head's key. The ids match the records one to one.
 /// The stack takes it by value, so the fold can pair each record with the
 /// output of its own call.
+///
+/// The fold calls at most the first `calls` records, and always the head. A
+/// record whose call failed in an earlier attempt of the run ends that
+/// prefix, because it processes alone.
 pub(crate) struct RunRecords<P> {
     run: Run<UncommittedRecord<P>>,
+    calls: usize,
     ids: RunIds,
     shutdown: watch::Receiver<ShutdownPhase>,
 }
@@ -57,14 +63,29 @@ pub(crate) struct RunIds {
 /// flushed objects of the run, and a measured output was 112 bytes. An
 /// inline array would copy each output at each layer that maps it.
 pub(crate) enum RunOutcome<P, O, E> {
-    /// Every call that ran returned an output that settles its event, and
-    /// the calls ended their attempt. Each source holds the output of its own
-    /// call. A cut leaves the records after the calls for a new attempt.
-    Ended(Many<Source<P>, O>, Option<(Cut, Rest<Source<P>>)>),
-    /// Every record of the run processes again, alone.
+    /// Calls 1 to m returned outputs that settle their events, and they
+    /// ended their attempt. Each source holds the output of its own call. A
+    /// stop leaves the records after the calls for a new attempt. After a
+    /// discarded call, the sources also hold its error.
+    Ended(Many<Source<P>, O, E>, Option<(Stop, Rest<Source<P>>)>),
+    /// No call is at fault, or call 1 is. Every record of the run processes
+    /// again, alone.
     Split(SplitCause, RunBuf<Source<P>>, Vec<Result<O, E>>),
+    /// Call k did not settle its event, for k of 2 or more, and the leaf did
+    /// not discard it. Nothing settles. Records 1 to k − 1 run again as a
+    /// shorter run, and record k then processes alone.
+    Rerun(Run<Source<P>>, Vec<Result<O, E>>),
     /// A terminal error or shutdown stopped the run. Every source aborts.
     Abandoned(RunBuf<Source<P>>, Vec<Result<O, E>>),
+}
+
+/// Why the calls of a run that ended stopped before its last record.
+pub(crate) enum Stop {
+    /// The fold cut the run before the next call.
+    Cut(Cut),
+    /// The next call failed, and the leaf discarded it. Its record
+    /// processes alone.
+    Failed(CallDiscarded),
 }
 
 /// The source of a record of a run: the record and its offset guard.
@@ -82,6 +103,9 @@ pub(crate) enum Cut {
     Limit,
     /// The partition drains, so the rest of the run waits for a new owner.
     Draining,
+    /// The call of the next record failed in an earlier attempt of the run,
+    /// so that record processes alone.
+    Failed,
 }
 
 /// Why a run processes each of its records again, alone. The variant name
@@ -90,8 +114,10 @@ pub(crate) enum Cut {
 /// A cause only labels the split: every split settles its sources and the
 /// results of its calls the same way. So the causes before a call and the
 /// causes after a call share one enum. A cause before a call holds no call.
-/// The stack splits through [`RunOutcome::split`], and the partition splits a
-/// repeated run before the stack.
+/// A failed call k, for k of 2 or more, does not split: the fold discards
+/// it, or the run runs again shorter. See [`RunOutcome`]. The stack splits
+/// through [`RunOutcome::split`], and the partition splits a repeated run
+/// before the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
@@ -103,14 +129,13 @@ pub(crate) enum SplitCause {
     /// session. Every dispatch opens a session, also when the handler uses no
     /// keyed state.
     NoSession,
-    /// A call failed.
+    /// Call 1 failed.
     CallFailed,
-    /// A call returned an output that does not settle the event.
+    /// Call 1 returned an output that does not settle its event.
     Bypassed,
-    /// The end of the attempt failed.
+    /// The end of the attempt failed. A rejected stage fails the end of a
+    /// run of two or more calls.
     EndFailed,
-    /// The store rejected the run's stage.
-    StageRejected,
     /// The key was over the monopolization threshold when the run started.
     Monopolized,
     /// Two records of the run have the same dedup id.
@@ -168,6 +193,15 @@ pub(crate) trait CallHandler: SettlementHandler {
     where
         C: EventContext<Payload = Self::Payload>;
 
+    /// Discards the call that returned last, after it failed. The leaf
+    /// drops the call's held work and keyed-state call layer, and keeps the
+    /// work of the calls before it. Returns `None`, and discards nothing,
+    /// when a current batch object can hold work of the call or a commit
+    /// failed. Each layer between the fold and the leaf forwards it.
+    fn discard<C>(&self, context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>;
+
     /// Aborts each batch object of a run that splits before its end.
     fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
     where
@@ -178,9 +212,11 @@ pub(crate) trait CallHandler: SettlementHandler {
 }
 
 impl<P: EventIdentity> RunRecords<P> {
-    /// The records of `run`, with the ids that `identity` derives.
+    /// The records of `run`, with the ids that `identity` derives. The fold
+    /// calls at most the first `calls` records, and always the head.
     pub(crate) fn new(
         run: Run<UncommittedRecord<P>>,
+        calls: usize,
         identity: DedupIdentity<'_>,
         shutdown: watch::Receiver<ShutdownPhase>,
     ) -> Self {
@@ -190,7 +226,13 @@ impl<P: EventIdentity> RunRecords<P> {
             head: id(&records[0]),
             list: LaterIds::new(records[1..].iter().map(id)),
         };
-        Self { run, ids, shutdown }
+        let calls = calls.clamp(1, records.len());
+        Self {
+            run,
+            calls,
+            ids,
+            shutdown,
+        }
     }
 }
 
@@ -208,6 +250,11 @@ impl<P> RunRecords<P> {
     /// The records, in offset order.
     pub(crate) fn records(&self) -> &[Source<P>] {
         self.run.records()
+    }
+
+    /// The most calls of the run.
+    pub(crate) fn calls(&self) -> usize {
+        self.calls
     }
 
     /// The dedup ids, in offset order.
@@ -236,13 +283,48 @@ impl<P> RunRecords<P> {
         rest: Vec<O>,
         cut: Option<Cut>,
     ) -> RunOutcome<P, O, E> {
-        let calls = rest.len() + 1;
-        let later = self.ids.list(calls);
-        let (mut sources, after) = self.run.cut(calls);
+        self.settles(first, rest, cut.map(Stop::Cut), None)
+    }
+
+    /// The run whose calls after the head returned `rest`, and whose next
+    /// call failed with `error`. The leaf discarded that call, so the calls
+    /// before it ended, as [`Self::ended`] says. The record of the failed
+    /// call starts the rest.
+    pub(crate) fn discarded<O, E>(
+        self,
+        first: O,
+        rest: Vec<O>,
+        error: E,
+        discarded: CallDiscarded,
+    ) -> RunOutcome<P, O, E> {
+        self.settles(first, rest, Some(Stop::Failed(discarded)), Some(error))
+    }
+
+    /// The run whose last call of `results` did not settle its event, and
+    /// whose leaf did not discard that call. The records before that call run
+    /// again as a shorter run, and its record then processes alone.
+    pub(crate) fn rerun<O, E>(self, results: Vec<Result<O, E>>) -> RunOutcome<P, O, E> {
+        RunOutcome::Rerun(self.run, results)
+    }
+
+    /// The outcome of the calls that settle, per [`Self::ended`].
+    fn settles<O, E>(
+        self,
+        first: O,
+        rest: Vec<O>,
+        stop: Option<Stop>,
+        discarded: Option<E>,
+    ) -> RunOutcome<P, O, E> {
+        let (mut sources, after) = self.run.cut(rest.len() + 1);
         // A run is never empty, so the cut keeps its head.
         let first = (sources.remove(0), first);
         let rest = sources.into_iter().zip(rest).collect();
-        RunOutcome::Ended(Many { first, rest, later }, cut.zip(after))
+        let many = Many {
+            first,
+            rest,
+            discarded,
+        };
+        RunOutcome::Ended(many, stop.zip(after))
     }
 }
 
@@ -311,15 +393,35 @@ impl<P, O, E> RunOutcome<P, O, E> {
         };
         let pair = |(source, output)| (source, ok(output));
         match self {
-            Self::Ended(Many { first, rest, later }, cut) => {
-                let first = pair(first);
-                let rest = rest.into_iter().map(&pair).collect();
-                RunOutcome::Ended(Many { first, rest, later }, cut)
+            Self::Ended(many, stop) => {
+                let Many {
+                    first,
+                    rest,
+                    discarded,
+                } = many;
+                let many = Many {
+                    first: pair(first),
+                    rest: rest.into_iter().map(&pair).collect(),
+                    discarded: discarded.map(&err),
+                };
+                RunOutcome::Ended(many, stop)
             }
             Self::Split(cause, sources, results) => {
                 RunOutcome::Split(cause, sources, calls(results))
             }
+            Self::Rerun(run, results) => RunOutcome::Rerun(run, calls(results)),
             Self::Abandoned(sources, results) => RunOutcome::Abandoned(sources, calls(results)),
+        }
+    }
+}
+
+impl Stop {
+    /// The `end` attribute of the run length metric: the name of the cut in
+    /// snake case, or `discarded`.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Cut(cut) => cut.into(),
+            Self::Failed(_) => "discarded",
         }
     }
 }

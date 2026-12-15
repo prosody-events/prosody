@@ -34,6 +34,12 @@ use xxhash_rust::xxh3::Xxh3Default;
 /// value, which one flush takes by value. No held call or record can flush
 /// twice, and a call during that flush joins the next value.
 ///
+/// The work of the running handler call is a layer apart from the work of
+/// the earlier calls, so a discard can drop the work of one failed call
+/// whole. The layer closes into the attempt when a call of a run returns
+/// `Ok` or a flush takes the work. So a call that fails before it starts
+/// finds an empty layer.
+///
 /// The attempt keeps all of its timer calls, because `scheduled()` reads
 /// through them. That read is exact while an [`Unflushed`] value flushes. A
 /// held timer call changes the scheduled state of its time. A clear changes
@@ -43,6 +49,17 @@ pub(crate) struct HeldWork {
     unflushed: Unflushed,
     attempt_timers: TimerChange,
     call: CallSends,
+    layer: CallLayer,
+}
+
+/// The work of the running handler call that a discard drops: the records
+/// and the answers of `unflushed` from these positions, and the call's own
+/// timer calls. `timers` is `None` when the call made no timer call.
+#[derive(Default)]
+struct CallLayer {
+    sends: usize,
+    answers: usize,
+    timers: Option<TimerChange>,
 }
 
 /// The sends of the running handler call, which give the positions of its
@@ -104,29 +121,61 @@ impl HeldWork {
         self.unflushed.answers.push(answer);
     }
 
-    /// Holds a timer call. `call` adds it to the change of the attempt and to
-    /// the change that the next flush writes. Each change keeps its own
-    /// entries. Most attempts hold one timer, so both stay inline.
-    pub(crate) fn hold_timer<F: Fn(&mut TimerChange)>(&mut self, call: F) {
-        call(&mut self.attempt_timers);
-        call(self.unflushed.timers.get_or_insert_default());
+    /// Holds a timer call in the layer of the running call. Most calls hold
+    /// one timer, so the change stays inline.
+    pub(crate) fn hold_timer<F: FnOnce(&mut TimerChange)>(&mut self, call: F) {
+        call(self.layer.timers.get_or_insert_default());
     }
 
     /// Applies every held timer call of the attempt to `times`, a read of
     /// the store.
     pub(crate) fn read(&self, times: &mut Vec<CompactDateTime>) {
         self.attempt_timers.read(times);
+        if let Some(timers) = &self.layer.timers {
+            timers.read(times);
+        }
     }
 
     /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
         let unflushed = &self.unflushed;
-        unflushed.sends.is_empty() && unflushed.timers.is_none() && unflushed.answers.is_empty()
+        unflushed.sends.is_empty()
+            && unflushed.timers.is_none()
+            && unflushed.answers.is_empty()
+            && self.layer.timers.is_none()
     }
 
-    /// Moves out the work since the last commit.
+    /// Moves out the work since the last commit, with the work of the
+    /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
+        self.close_call();
+        self.layer = CallLayer::default();
         take(&mut self.unflushed)
+    }
+
+    /// Drops the work that the running call held since it started or since
+    /// the last flush. The work of the earlier calls stays.
+    pub(crate) fn discard_call(&mut self) {
+        let CallLayer {
+            sends,
+            answers,
+            timers,
+        } = &mut self.layer;
+        self.unflushed.sends.truncate(*sends);
+        self.unflushed.answers.truncate(*answers);
+        *timers = None;
+    }
+
+    /// Closes the layer of the running call: its timer calls join the
+    /// change of the attempt and the change of the next flush, and the next
+    /// layer starts after its records and answers.
+    pub(crate) fn close_call(&mut self) {
+        if let Some(timers) = self.layer.timers.take() {
+            self.attempt_timers.merge(&timers);
+            (self.unflushed.timers.get_or_insert_default()).merge(&timers);
+        }
+        self.layer.sends = self.unflushed.sends.len();
+        self.layer.answers = self.unflushed.answers.len();
     }
 }
 

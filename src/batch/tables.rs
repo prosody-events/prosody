@@ -17,6 +17,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The keyed-state stage at the end of an attempt, which runs beside phase 1.
+pub(super) struct Stage<S> {
+    /// Starts the stage.
+    pub(super) start: S,
+    /// Whether the stage names later ids, so the attempt is a run of two or
+    /// more calls.
+    pub(super) run: bool,
+}
+
 /// The tables of one subscription's definitions, as a list: `()`, or a
 /// [`Head`] and the rest of the list. Each step visits only the definitions
 /// that the attempt used. It joins the steps of all objects, so they run
@@ -320,15 +329,17 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 /// reports `ready`. Phase 2 runs once each such merger approved its group. An
 /// object that a merger returned runs its pre-flush alone again first.
 ///
-/// Returns the most severe failure. A rejected stage is a failure only when
-/// an object of the attempt has a pre-flush. The stage starts inside this
-/// function. The caller pins the flush of the held work. Each future then takes
-/// space in the attempt's future once.
+/// Returns the most severe failure. A rejected stage is a failure when an
+/// object of the attempt has a pre-flush, or when the attempt is a run of two
+/// or more calls. The run then splits, so the rejection reaches only the
+/// message that causes it. The stage starts inside this function. The caller
+/// pins the flush of the held work. Each future then takes space in the
+/// attempt's future once.
 pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Entries,
     facts: JoinFacts,
     cancel: CancelSignal<'_>,
-    stage: S,
+    stage: Stage<S>,
     held_flush: Pin<&mut X>,
 ) -> Option<PhaseFailure<T::Error>>
 where
@@ -337,8 +348,12 @@ where
     F: Future<Output = StageStatus>,
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
-    let (status, tally, held_failure) =
-        join3(stage(), T::phase_one(held, facts, cancel), held_flush).await;
+    let (status, tally, held_failure) = join3(
+        (stage.start)(),
+        T::phase_one(held, facts, cancel),
+        held_flush,
+    )
+    .await;
     // The result of `decide` repeats the phase-1 check. This check comes first
     // so that an attempt with a failed step reports `ready` to no merger.
     if status == StageStatus::Ready
@@ -350,7 +365,9 @@ where
     }
     let stage = match status {
         StageStatus::Ready => None,
-        StageStatus::Rejected => tally.pre_flushed.then_some(PhaseFailure::StageRejected),
+        StageStatus::Rejected => {
+            (tally.pre_flushed || stage.run).then_some(PhaseFailure::StageRejected)
+        }
         StageStatus::Abandoned => Some(PhaseFailure::StageAbandoned),
     };
 

@@ -8,7 +8,7 @@ use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
 use super::held::{Outbox, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
-use super::tables::{Tables, phases};
+use super::tables::{Stage, Tables, phases};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
@@ -142,7 +142,8 @@ where
 }
 
 /// Ends an attempt whose calls returned `output`: takes the attempt out of the
-/// gate, runs both phases, and stages keyed state with `list`. A failed end
+/// gate, runs both phases, and stages keyed state with `list`. A `list` that
+/// is not empty makes the attempt a run of two or more calls. A failed end
 /// aborts each object that did not flush, and drops the retired ones. The
 /// phases metric records the time from the call to `take_attempt` to the end
 /// of phase 2.
@@ -163,7 +164,10 @@ where
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
     let facts = facts.only_if(join);
-    let stage = || end_attempt(context, list);
+    let stage = Stage {
+        run: !list.is_empty(),
+        start: || end_attempt(context, list),
+    };
     let failure =
         flush_all::<T, _, _, _, _>(&mut held, unflushed, facts, context, outbox, floor, stage)
             .await;
@@ -214,7 +218,10 @@ where
             drop(access);
             // The commit stages keyed state after the serve, so the stage
             // result is `Ready`.
-            let stage = || ready(StageStatus::Ready);
+            let stage = Stage {
+                start: || ready(StageStatus::Ready),
+                run: false,
+            };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);
             let failure = flush_all::<T, _, _, _, _>(
                 &mut held, unflushed, facts, context, outbox, floor, stage,
@@ -252,7 +259,7 @@ async fn flush_all<T, C, O, S, F>(
     context: &C,
     outbox: &O,
     floor: Duration,
-    stage: S,
+    stage: Stage<S>,
 ) -> Option<PhaseFailure<T::Error>>
 where
     T: Tables,

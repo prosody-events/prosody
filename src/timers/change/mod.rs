@@ -130,6 +130,41 @@ impl TimerChange {
         };
     }
 
+    /// Adds the calls of `later` after the calls of this change. The result
+    /// equals the change of both call sequences in order.
+    pub(crate) fn merge(&mut self, later: &Self) {
+        match &later.0 {
+            Change::NoClear(entries) => {
+                for (time, entry) in entries {
+                    match entry {
+                        Entry::Schedule(context) => self.schedule(*time, context.clone()),
+                        Entry::Unschedule => self.unschedule(*time),
+                    }
+                }
+            }
+            Change::ClearScheduled(others) => {
+                self.clear();
+                for (time, context) in others {
+                    self.schedule(*time, context.clone());
+                }
+            }
+            Change::ClearAndSchedule {
+                time,
+                context,
+                unscheduled,
+                others,
+            } => {
+                self.clear_and_schedule(*time, context.clone());
+                for (time, context) in others {
+                    self.schedule(*time, context.clone());
+                }
+                if *unscheduled {
+                    self.unschedule(*time);
+                }
+            }
+        }
+    }
+
     /// The calls at each time, or `None` when the change clears the timers.
     pub(crate) fn entries(&self) -> Option<&[(CompactDateTime, Entry)]> {
         match &self.0 {
