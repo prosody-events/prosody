@@ -3,7 +3,7 @@
 use super::config::ConsumerBuilders;
 use super::mode::Mode;
 use crate::producer::ProducerConfigurationBuilder;
-use crate::util::is_set;
+use crate::util::env_value;
 use tracing::info;
 
 /// Logs one message for each set setting that `mode` does not read.
@@ -16,7 +16,7 @@ pub(crate) fn log_ignored(
     consumers: &ConsumerBuilders,
     producer: &ProducerConfigurationBuilder,
 ) {
-    for setting in ignored(mode, consumers, producer, is_set) {
+    for setting in ignored(mode, consumers, producer, |name| env_value(name).is_some()) {
         info!(
             setting,
             %mode,

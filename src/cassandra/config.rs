@@ -8,7 +8,7 @@ use crate::util::{
 use derive_builder::Builder;
 use educe::Educe;
 use std::time::Duration;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 /// Configuration for Cassandra connectivity across all Prosody components.
 #[derive(Builder, Clone, Educe, Validate)]
@@ -109,12 +109,12 @@ impl CassandraConfiguration {
 
 /// Rejects a rack without a datacenter. The rack selects nodes inside the
 /// preferred datacenter, so it has no meaning alone.
-fn validate_rack(config: &CassandraConfiguration) -> Result<(), validator::ValidationError> {
+fn validate_rack(config: &CassandraConfiguration) -> Result<(), ValidationError> {
     let (Some(rack), None) = (&config.rack, &config.datacenter) else {
         return Ok(());
     };
     Err(
-        validator::ValidationError::new("rack_without_datacenter").with_message(
+        ValidationError::new("rack_without_datacenter").with_message(
             format!(
                 "PROSODY_CASSANDRA_RACK is {rack}, but PROSODY_CASSANDRA_DATACENTER is not set, \
                  so Prosody cannot start. The rack chooses nodes inside the datacenter. Set \

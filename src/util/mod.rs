@@ -206,11 +206,6 @@ pub fn from_option_duration_env_with_fallback(
     parse_duration_with_error(env_var, &value_str).map(Some)
 }
 
-/// Whether `env_var` holds a value. A blank value counts as unset.
-pub(crate) fn is_set(env_var: &str) -> bool {
-    env_value(env_var).is_some()
-}
-
 /// Rejects a zero duration. Each use gives a message that names the
 /// environment variable. A nonzero newtype would only move this check into
 /// every setter and parser.
@@ -277,7 +272,7 @@ where
 /// configured". It takes the same path as an unset variable, so the caller
 /// applies its default. The alternative is to hand `""` to the parser, which
 /// rejects a value the operator never set.
-fn env_value(env_var: &str) -> Option<String> {
+pub(crate) fn env_value(env_var: &str) -> Option<String> {
     env::var(env_var)
         .ok()
         .filter(|value| !value.trim().is_empty())
