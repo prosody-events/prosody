@@ -13,9 +13,8 @@ Each setting has one of these units:
 A setting applies to the whole process, unless its description says "per partition".
 
 Prosody checks the settings when it starts. A value that is out of range, a zero duration, or two
-settings that conflict stop the startup with an error. The error names the environment variable,
-the value that Prosody received, and the fix. A value that does not parse stops the startup in
-every mode.
+settings that conflict stop the startup with an error. A value that does not parse stops the
+startup in every mode.
 
 Shared deploy manifests often set a setting that the chosen mode does not read. Prosody then logs
 one message at `info` level at startup, and ignores the value. To stop the message, do not set
