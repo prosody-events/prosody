@@ -7,11 +7,10 @@ use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
 use crate::consumer::middleware::retry::RetryConfiguration;
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
-use crate::consumer::{ConsumerConfiguration, ConsumerConfigurationBuilder};
 use crate::loader::KafkaLoaderConfiguration;
 use crate::producer::ProducerConfiguration;
 use crate::telemetry::TelemetryEmitterConfiguration;
-use crate::test_util::kafka::near_bound;
+use crate::test_util::kafka::{consumer, near_bound};
 use color_eyre::Result;
 use humantime::format_duration;
 use quickcheck_macros::quickcheck;
@@ -34,15 +33,6 @@ fn rejects(rejection: Option<String>, rejected: bool, names: &[&str]) -> bool {
         Some(text) => rejected && names.iter().all(|name| text.contains(name)),
         None => !rejected,
     }
-}
-
-/// A consumer configuration with only its required fields set.
-fn consumer() -> ConsumerConfigurationBuilder {
-    let mut builder = ConsumerConfiguration::builder();
-    builder
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
-        .group_id("configuration");
-    builder
 }
 
 /// Each duration setting with a lower bound rejects exactly the values below

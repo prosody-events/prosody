@@ -10,48 +10,35 @@ use quickcheck_macros::quickcheck;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// The settings, in the bit order of [`set_fields`].
-const SETTINGS: [&str; 15] = [
-    "PROSODY_RETRY_BASE",
-    "PROSODY_RETRY_MAX_DELAY",
-    "PROSODY_MAX_RETRIES",
-    "PROSODY_SEND_TIMEOUT",
-    "PROSODY_DEFER_ENABLED",
-    "PROSODY_DEFER_BASE",
-    "PROSODY_DEFER_MAX_DELAY",
-    "PROSODY_DEFER_FAILURE_THRESHOLD",
-    "PROSODY_DEFER_FAILURE_WINDOW",
-    "PROSODY_DEFER_STORE_CACHE_SIZE",
-    "PROSODY_MONOPOLIZATION_ENABLED",
-    "PROSODY_MONOPOLIZATION_THRESHOLD",
-    "PROSODY_MONOPOLIZATION_WINDOW",
-    "PROSODY_MONOPOLIZATION_CACHE_SIZE",
-    "PROSODY_FAILURE_TOPIC",
+/// Sets the builder field of one setting.
+type Set = fn(&mut ConsumerBuilders, &mut ProducerConfigurationBuilder);
+
+/// Each setting and a setter of its builder field.
+#[rustfmt::skip]
+const SETTINGS: [(&str, Set); 15] = [
+    ("PROSODY_RETRY_BASE", |c, _| c.retry.base = Some(Duration::ZERO)),
+    ("PROSODY_RETRY_MAX_DELAY", |c, _| c.retry.max_delay = Some(Duration::ZERO)),
+    ("PROSODY_MAX_RETRIES", |c, _| c.retry.max_retries = Some(0)),
+    ("PROSODY_SEND_TIMEOUT", |_, p| p.send_timeout = Some(None)),
+    ("PROSODY_DEFER_ENABLED", |c, _| c.defer.enabled = Some(false)),
+    ("PROSODY_DEFER_BASE", |c, _| c.defer.base = Some(Duration::ZERO)),
+    ("PROSODY_DEFER_MAX_DELAY", |c, _| c.defer.max_delay = Some(Duration::ZERO)),
+    ("PROSODY_DEFER_FAILURE_THRESHOLD", |c, _| c.defer.failure_threshold = Some(0.0_f64)),
+    ("PROSODY_DEFER_FAILURE_WINDOW", |c, _| c.defer.failure_window = Some(Duration::ZERO)),
+    ("PROSODY_DEFER_STORE_CACHE_SIZE", |c, _| c.defer.store_cache_size = Some(0)),
+    ("PROSODY_MONOPOLIZATION_ENABLED", |c, _| c.monopolization.enabled = Some(false)),
+    ("PROSODY_MONOPOLIZATION_THRESHOLD", |c, _| c.monopolization.monopolization_threshold = Some(0.0_f64)),
+    ("PROSODY_MONOPOLIZATION_WINDOW", |c, _| c.monopolization.window_duration = Some(Duration::ZERO)),
+    ("PROSODY_MONOPOLIZATION_CACHE_SIZE", |c, _| c.monopolization.cache_size = Some(0)),
+    ("PROSODY_FAILURE_TOPIC", |c, _| c.failure_topic.failure_topic = Some(String::new())),
 ];
 
-/// Whether bit `index` of `bits` is one.
-fn bit(bits: u16, index: usize) -> bool {
-    bits >> index & 1 == 1
-}
-
-/// Sets the builder field of each setting in [`SETTINGS`] whose bit is one.
-fn set_fields(bits: u16, c: &mut ConsumerBuilders, p: &mut ProducerConfigurationBuilder) {
-    let zero = |index| bit(bits, index).then_some(Duration::ZERO);
-    c.retry.base = zero(0);
-    c.retry.max_delay = zero(1);
-    c.retry.max_retries = bit(bits, 2).then_some(0);
-    p.send_timeout = bit(bits, 3).then_some(None);
-    c.defer.enabled = bit(bits, 4).then_some(false);
-    c.defer.base = zero(5);
-    c.defer.max_delay = zero(6);
-    c.defer.failure_threshold = bit(bits, 7).then_some(0.0_f64);
-    c.defer.failure_window = zero(8);
-    c.defer.store_cache_size = bit(bits, 9).then_some(0);
-    c.monopolization.enabled = bit(bits, 10).then_some(false);
-    c.monopolization.monopolization_threshold = bit(bits, 11).then_some(0.0_f64);
-    c.monopolization.window_duration = zero(12);
-    c.monopolization.cache_size = bit(bits, 13).then_some(0);
-    c.failure_topic.failure_topic = bit(bits, 14).then(String::new);
+/// The settings whose bit in `bits` is one.
+fn chosen(bits: u16) -> impl Iterator<Item = (&'static str, Set)> {
+    let indexed = SETTINGS.into_iter().enumerate();
+    indexed
+        .filter(move |&(index, _)| bits >> index & 1 == 1)
+        .map(|(_, setting)| setting)
 }
 
 /// Whether `mode` reads the setting of `name`. The model groups the settings
@@ -85,15 +72,16 @@ fn reports_exactly_the_unread_settings(mode: u8, fields: u16, variables: u16) ->
     let mode = [Mode::Pipeline, Mode::LowLatency, Mode::BestEffort][usize::from(mode % 3)];
     let mut consumers = ConsumerBuilders::new()?;
     let mut producer = ProducerConfiguration::builder();
-    set_fields(fields, &mut consumers, &mut producer);
+    for (_, set) in chosen(fields) {
+        set(&mut consumers, &mut producer);
+    }
 
-    let expected: BTreeSet<_> = (0..SETTINGS.len())
-        .filter(|&index| bit(fields, index) || bit(variables, index))
-        .map(|index| SETTINGS[index])
+    let set_variables: BTreeSet<_> = chosen(variables).map(|(name, _)| name).collect();
+    let expected: BTreeSet<_> = chosen(fields | variables)
+        .map(|(name, _)| name)
         .filter(|name| !reads(mode, name))
         .collect();
-    let variable =
-        |name: &str| (0..SETTINGS.len()).any(|i| bit(variables, i) && SETTINGS[i] == name);
+    let variable = |name: &str| set_variables.contains(name);
     let reported: BTreeSet<_> = ignored(mode, &consumers, &producer, variable).collect();
     Ok(reported == expected)
 }
