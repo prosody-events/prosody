@@ -97,8 +97,9 @@ impl RunView<'_> {
     /// a later call. Returns the used slots of the open attempt, and the
     /// calls of the run so far, or zero outside a run.
     ///
-    /// No layer between the fold and the leaf turns an `Ok` call into an
-    /// error, so the fold keeps each call that reached this point.
+    /// The fold discards only a call that returned an error, and no layer
+    /// between the fold and the leaf turns an `Ok` call into an error. So
+    /// the fold keeps each call that reached this point.
     pub(in crate::batch) fn end_call(self) -> (Option<Used>, usize) {
         let mut guard = self.0.state.lock();
         let state = &mut *guard;

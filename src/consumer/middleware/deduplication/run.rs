@@ -14,8 +14,9 @@
 //! - A failed call 1, or a call 1 output that does not settle the event, splits
 //!   the run.
 //! - Such a call k, for k of 2 or more, stops the run before it. The fold asks
-//!   the leaf to discard the call, and then ends the attempt of calls 1 to k −
-//!   1. When the leaf cannot discard the call, the run runs again, shorter.
+//!   the leaf to discard a failed call, and then ends the attempt of calls 1 to
+//!   k − 1. When the leaf cannot discard the call, or the call returned an
+//!   output, the run runs again, shorter.
 //! - Before the next call, the fold cuts the run in four cases. These are a
 //!   record whose call failed in an earlier attempt, a drain, a batch object at
 //!   its limit, and a next call that could exceed half the handler timeout. The
@@ -59,7 +60,8 @@ enum Halt {
     Abandon,
     /// The run splits.
     Split(SplitCause),
-    /// A later call failed, and the leaf could not discard it.
+    /// A later call did not settle its event, and the leaf did not discard
+    /// it.
     Rerun,
 }
 
@@ -145,6 +147,9 @@ where
                     continue;
                 }
                 AfterCall::Abandon(result) => (Halt::Abandon, result),
+                // An `Ok` call closed its held work into the attempt, so no
+                // discard can drop it.
+                AfterCall::Failed(_, result @ Ok(_)) => (Halt::Rerun, result),
                 AfterCall::Failed(_, result) => match self.inner.discard(context.clone()).await {
                     Some(discarded) => {
                         failed = Some((result, discarded));

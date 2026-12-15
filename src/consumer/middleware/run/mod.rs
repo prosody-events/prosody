@@ -71,9 +71,9 @@ pub(crate) enum RunOutcome<P, O, E> {
     /// No call is at fault, or call 1 is. Every record of the run processes
     /// again, alone.
     Split(SplitCause, RunBuf<Source<P>>, Vec<Result<O, E>>),
-    /// Call k failed, for k of 2 or more, and the leaf could not discard it.
-    /// Nothing settles. Records 1 to k − 1 run again as a shorter run, and
-    /// record k then processes alone.
+    /// Call k did not settle its event, for k of 2 or more, and the leaf did
+    /// not discard it. Nothing settles. Records 1 to k − 1 run again as a
+    /// shorter run, and record k then processes alone.
     Rerun(Run<Source<P>>, Vec<Result<O, E>>),
     /// A terminal error or shutdown stopped the run. Every source aborts.
     Abandoned(RunBuf<Source<P>>, Vec<Result<O, E>>),
@@ -83,8 +83,8 @@ pub(crate) enum RunOutcome<P, O, E> {
 pub(crate) enum Stop {
     /// The fold cut the run before the next call.
     Cut(Cut),
-    /// The next call did not settle its event, and the leaf discarded it.
-    /// Its record processes alone.
+    /// The next call failed, and the leaf discarded it. Its record
+    /// processes alone.
     Failed(CallDiscarded),
 }
 
@@ -300,9 +300,9 @@ impl<P> RunRecords<P> {
         self.settles(first, rest, Some(Stop::Failed(discarded)), Some(failed))
     }
 
-    /// The run whose last call of `results` failed, and whose leaf could not
-    /// discard that call. The records before that call run again as a
-    /// shorter run, and its record then processes alone.
+    /// The run whose last call of `results` did not settle its event, and
+    /// whose leaf did not discard that call. The records before that call run
+    /// again as a shorter run, and its record then processes alone.
     pub(crate) fn rerun<O, E>(self, results: Vec<Result<O, E>>) -> RunOutcome<P, O, E> {
         RunOutcome::Rerun(self.run, results)
     }
