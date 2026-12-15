@@ -104,13 +104,7 @@ pub enum CassandraStoreError {
 
     /// The Cassandra configuration is invalid.
     #[error("a Cassandra setting is invalid: {0:#}")]
-    Configuration(Box<ValidationErrors>),
-}
-
-impl From<ValidationErrors> for CassandraStoreError {
-    fn from(error: ValidationErrors) -> Self {
-        Self::Configuration(Box::new(error))
-    }
+    Configuration(#[from] ValidationErrors),
 }
 
 impl From<NewSessionError> for CassandraStoreError {
