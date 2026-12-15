@@ -496,7 +496,8 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
-A rejected stage fails the attempt as `Permanent` only after a batch object ran its pre-flush. A stage that shutdown stops fails it as `Terminal`.
+A rejected stage fails the attempt as `Permanent` when a batch object ran its pre-flush, or when the attempt is a run of two or more calls. A stage that shutdown stops fails it as `Terminal`.
+Settle records the session's dedup id and the later ids that the stage names, so it records the same ids as admission.
 Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
 **Checkpoints.** "Checkpoint" is the internal name of one `commit()` call. User text says "commit". The call is `collection.commit()` for one collection, or `context.commit()` for the whole attempt.
@@ -510,6 +511,7 @@ Every path takes locks in one order: the access lock of a batch object first, th
 
 **Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.
 A failed checkpoint still delivers the answers of `Ok` calls. A split run drops its held answers, counts each as `stopped`, and its replay answers again.
+The discard of a failed call drops only the answers of that call. The answers of the earlier calls of the run stay.
 
 **Group flushes.** A definition whose batch implements `Merge` can have a `max_wait`. Its objects from different keys join one group, which a merger forms.
 The merger merges each object into one group object, and flushes the group once. A typed object merges at its join. A client object merges in the first step of the group.
@@ -562,6 +564,13 @@ A partition that can run writes timer segment version V5. The segment bootstrap 
 
 **Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
 Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+
+A failed call 1 splits the run. For a failed call k of 2 or more, the fold asks the leaf to discard call k.
+The discard drops the held sends, answers, and timer calls of call k since its last commit, and the call layer of its keyed state.
+The leaf refuses when a current batch object can hold work of call k, or when a commit of the attempt failed. A batch object has no undo for one call.
+After a discard, calls 1 to k − 1 end the attempt and settle (`Stop::Failed`). Without one, nothing settles (`RunOutcome::Rerun`), and messages 1 to k − 1 run again as a shorter run.
+Either way, message k then processes alone, and the rest starts as a new run. A terminal error or shutdown abandons the run, and settles no prefix.
+The result of a discarded call gets `after_abort` after the commit hooks of the calls that settle.
 
 Monopolization detection checks a run once, at its start. A key over the threshold splits the run, and Prosody then checks each message alone.
 The dispatch of the run, not the retry layer, logs a run that a terminal error abandons.

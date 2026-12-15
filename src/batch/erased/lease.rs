@@ -63,7 +63,7 @@ impl ErasedHandle {
             let access = Arc::clone(&slot.access).lock_owned().await;
             let object = {
                 let mut objects = slot.objects.lock();
-                view.check()?;
+                view.check(table.bit())?;
                 if objects.current.is_none()
                     && let Some(fresh) = fresh.take()
                 {

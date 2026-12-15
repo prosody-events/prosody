@@ -111,14 +111,16 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// the timers of a run that split, because the work of a failed attempt can
 /// persist.
 ///
-/// Stage rejections inside runs and failed calls split a run, and the split
-/// loses no message's writes. Checkpoints of both forms and rollbacks run
+/// Stage rejections inside runs split a run. A failed call splits a run, or
+/// the run ends before it, and the failed message processes alone. Neither
+/// loses a message's writes. Checkpoints of both forms and rollbacks run
 /// inside runs. A split after a checkpoint processes the messages that it
 /// did not complete again, on the committed writes, so those can count
-/// twice. The store can fail the first promotes of the count collection with
-/// any error category, and each promote repeats until it succeeds. A batch
-/// object at its size limit cuts a run, and the rest of the run settles as a
-/// new attempt.
+/// twice. A rerun before that split can count them a third time. The store
+/// can fail the first promotes of the count collection with any error
+/// category, and each promote repeats until it succeeds. A batch object at
+/// its size limit cuts a run, and the rest of the run settles as a new
+/// attempt.
 ///
 /// Timer steps schedule, and cancel steps unschedule a timer of an earlier
 /// message of the key or clear them all. The calls of a run apply these in
@@ -130,9 +132,10 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// and every checkpoint and run end sends the records that it holds. So a
 /// record arrives a second time only when a run sends it and then splits, and
 /// its message then processes again. `model::resends` names the steps that
-/// cause this. A record with an event id arrives once, because the producer
-/// drops a record whose event id it sent. A checkpoint returns only after the
-/// records of the key's earlier messages arrived.
+/// cause this. A rerun before the split can send it once more. A record with
+/// an event id arrives once, because the producer drops a record whose event
+/// id it sent. A checkpoint returns only after the records of the key's
+/// earlier messages arrived.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new()
@@ -202,6 +205,23 @@ fn an_excise_joins_a_run() -> Result<()> {
     ensure!(records == 3, "the run took {records} records");
     let steps = [Step::Count, Step::Count, Step::Excise, Step::Count];
     paused(run(Script::one_key(&steps, 3))).map(drop)
+}
+
+/// A message whose call commits its count can count three times when a later
+/// call of its run fails and the leaf cannot discard it. The head settles
+/// alone. The run of the poison, the commit, and the heal fails at the heal,
+/// whose call used the batch object. So the poison and the commit run again
+/// as a shorter run, and the commit counts a second time. The stage of the
+/// poison then fails the end of the shorter run, so both messages process
+/// again alone, and the commit counts a third time.
+#[test]
+fn a_rerun_can_count_a_committed_message_again() -> Result<()> {
+    let steps = [Step::Count, Step::Poison, Step::Commit, Step::Heals(2)];
+    let script = Script {
+        batch: Some(PLAIN),
+        ..Script::one_key(&steps, 4)
+    };
+    paused(run(script)).map(drop)
 }
 
 /// Runs `script` through the harness, checks it against the model, and returns
@@ -402,6 +422,7 @@ impl Codec for IndexCodec {
 }
 
 mod crash;
+mod failure;
 mod gates;
 mod leaf;
 mod model;

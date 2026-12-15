@@ -23,6 +23,7 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerType, Trigger};
 use color_eyre::eyre::{Result, ensure};
+use opentelemetry::Context;
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use tokio::sync::watch;
@@ -81,7 +82,7 @@ async fn held_apply_after_cancel(deferred: bool, calls: Vec<Call>) -> Result<()>
     let mut change = TimerChange::default();
     for call in calls {
         issue(&immediate, &instants, call).await?;
-        hold(&mut change, &instants, call);
+        hold(&mut change, &instants, call, &Context::new());
     }
     held.cancel();
     held.apply_timers(&change).await?;

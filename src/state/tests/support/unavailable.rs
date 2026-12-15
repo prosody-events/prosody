@@ -334,7 +334,7 @@ where
 
     fn take_stage(&self, _permit: &OpPermit<'_>) -> Option<StageResult<Self::Cell, ()>> {
         // Stateless: every attempt is clean, so settle records and commits.
-        Some(StageResult::Clean(Clean(())))
+        Some(StageResult::Clean(Clean(LaterIds::default())))
     }
 
     fn record_marker(
@@ -361,6 +361,8 @@ where
     }
 
     async fn next_call(&self) {}
+
+    async fn discard_call(&self) {}
 
     fn in_middleware(&self, proof: DispatchProof) -> Self {
         Self {

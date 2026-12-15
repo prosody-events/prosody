@@ -27,11 +27,13 @@ pub(super) struct Model {
     /// records it.
     pub(super) recorded: HashMap<Uuid, usize>,
     /// The indices that a split can process again on their committed
-    /// writes, so they can count twice. A commit of the count commits the
-    /// writes of its message and of the earlier calls of its run. A whole
-    /// checkpoint completes the earlier calls, so only its own message can
-    /// count again.
-    pub(super) replayable: BTreeSet<usize>,
+    /// writes, each with the most times that it can count. A commit of the
+    /// count commits the writes of its message and of the earlier calls of
+    /// its run. A whole checkpoint completes the earlier calls, so only its
+    /// own message can count again. Such a message counts twice at most. A
+    /// rerun adds one more attempt before the split, so it can count three
+    /// times. See [`reruns`].
+    pub(super) replayable: BTreeMap<usize, usize>,
     /// The index of each sending message, with how many times the producer
     /// can confirm its record.
     pub(super) sends: BTreeMap<usize, usize>,
@@ -48,19 +50,22 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
         settled: Vec::with_capacity(total),
         visible: Vec::with_capacity(total),
         recorded: HashMap::with_capacity(total),
-        replayable: BTreeSet::new(),
+        replayable: BTreeMap::new(),
         sends: BTreeMap::new(),
     };
     for (index, &(key, step)) in script.messages.iter().enumerate() {
         let key = usize::from(key);
         model.settled.push(model.lists[key].clone());
         model.visible.push(model.scheduled[key].clone());
+        let allowed = |earlier| 2 + usize::from(reruns(script, earlier));
         match step {
             Step::Commit => model.replayable.extend(
-                (0..=index).filter(|&earlier| usize::from(script.messages[earlier].0) == key),
+                (0..=index)
+                    .filter(|&earlier| usize::from(script.messages[earlier].0) == key)
+                    .map(|earlier| (earlier, allowed(earlier))),
             ),
             Step::Checkpoint => {
-                model.replayable.insert(index);
+                model.replayable.insert(index, allowed(index));
             }
             _ => {}
         }
@@ -87,12 +92,27 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
             }
             Step::Send { .. } => {
                 let again = resends(script, index, poisoned);
-                model.sends.insert(index, if again { 2 } else { 1 });
+                let rerun = again && reruns(script, index);
+                model
+                    .sends
+                    .insert(index, 1 + usize::from(again) + usize::from(rerun));
             }
             _ => {}
         }
     }
     model
+}
+
+/// Whether a rerun can run message `index` again before a split. A later
+/// call of the key can fail, and the leaf cannot discard it when the call
+/// used the batch object. Then the earlier messages of the run run again as
+/// a shorter run, which can still split.
+fn reruns(script: &Script, index: usize) -> bool {
+    let key = script.messages[index].0;
+    script.batch.is_some()
+        && script.messages[index + 1..]
+            .iter()
+            .any(|&(by, step)| by == key && matches!(step, Step::Permanent | Step::Heals(_)))
 }
 
 /// Whether the record of the sending message at `index` can arrive a second
@@ -108,7 +128,8 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
 /// then fail. A poison step rejects the stage of a run after its flush. A
 /// whole checkpoint is no cause: it records the ids of the earlier calls,
 /// and its promote repeats until it succeeds. A replay flushes once, so a
-/// record arrives at most two times.
+/// record arrives at most two times. A rerun before the split can flush it
+/// once more.
 fn resends(script: &Script, index: usize, poisoned: bool) -> bool {
     let key = script.messages[index].0;
     script
@@ -170,12 +191,13 @@ pub(super) fn check_sends(script: &Script, model: &Model, producer: &Producer) -
 }
 
 /// Checks the stored count of `key` against the model: each index of the
-/// model once, a `replayable` index at most twice, and no other index.
+/// model once, a `replayable` index at most as often as it allows, and no
+/// other index.
 pub(super) fn check_count(
     key: usize,
     stored: Option<Value>,
     list: &BTreeSet<usize>,
-    replayable: &BTreeSet<usize>,
+    replayable: &BTreeMap<usize, usize>,
 ) -> Result<()> {
     let stored: Read = stored.map(from_value).transpose()?.unwrap_or_default();
     let mut counts = BTreeMap::<usize, usize>::new();
@@ -187,7 +209,7 @@ pub(super) fn check_count(
         "key {key}: count {stored:?}, model {list:?}"
     );
     for (index, count) in counts {
-        let allowed = if replayable.contains(&index) { 2 } else { 1 };
+        let allowed = replayable.get(&index).copied().unwrap_or(1);
         ensure!(
             count <= allowed,
             "key {key}: message {index} counted {count} times in {stored:?}"

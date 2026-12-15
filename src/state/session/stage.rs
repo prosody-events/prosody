@@ -289,6 +289,7 @@ async fn stage_event<B: StateBackend, L>(
         collections,
         checks: checks.clone(),
         key: state_key.key.clone(),
+        later: evidence.run.clone(),
     }))
 }
 
@@ -314,7 +315,7 @@ pub(super) async fn stage<B: StateBackend, L>(
     .await;
     match outcome {
         StepOutcome::Done(Some(staged)) => StageResult::Staged(staged),
-        StepOutcome::Done(None) => StageResult::Clean(Clean(())),
+        StepOutcome::Done(None) => StageResult::Clean(Clean(evidence.run)),
         StepOutcome::Skip(error) => {
             StageResult::Rejected(Rejection::new(session, evidence.touched, error))
         }

@@ -70,11 +70,12 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             None,
         ),
     };
-    if names.is_empty() {
-        return Ok(returned.map(|returned| (Persisted::Clean(Clean(())), returned)));
-    }
     let (head, run) = returned.as_ref().map(EarlierCalls::evidence).unzip();
-    let evidence = new_evidence(inner, &names, head, run.unwrap_or_default());
+    let run = run.unwrap_or_default();
+    if names.is_empty() {
+        return Ok(returned.map(|returned| (Persisted::Clean(Clean(run)), returned)));
+    }
+    let evidence = new_evidence(inner, &names, head, run);
     let event = evidence.stage.event();
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();

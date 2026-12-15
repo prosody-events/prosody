@@ -63,16 +63,19 @@ pub struct StagedCollection {
 }
 
 /// Shows that a promote finished, so a Committed row names the messages of
-/// the attempt. Only `Staged::promote` creates this value.
-pub struct Promoted(());
+/// the attempt. It holds the later ids of its stage. Only `Staged::promote`
+/// creates this value.
+pub struct Promoted(LaterIds);
 
 /// Shows that an attempt buffered no change that needs a promote, so no
-/// Committed row names its messages. Only keyed state creates this value.
-pub struct Clean(pub(in crate::state) ());
+/// Committed row names its messages. It holds the later ids of its stage.
+/// Only keyed state creates this value.
+pub struct Clean(pub(in crate::state) LaterIds);
 
 /// Shows that the keyed state of an attempt is durable. Settle records the
-/// dedup id of a successful attempt only when it holds this value. The value
-/// also decides the order of the records.
+/// dedup ids of a successful attempt only when it holds this value: the
+/// session's id and the later ids of the stage. The value also decides the
+/// order of the records.
 pub enum Persisted {
     /// A promote finished.
     Promoted(Promoted),
@@ -148,6 +151,8 @@ pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(super) collections: Vec<StagedCollection>,
     pub(super) checks: K,
     pub(super) key: Key,
+    /// The later ids of the stage, for the [`Promoted`] proof.
+    pub(super) later: LaterIds,
 }
 
 /// The touched collections of a stage that the store rejected, with the
@@ -232,10 +237,20 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
         shutdown: impl Fn() -> bool + Sync,
     ) -> Option<Persisted> {
         if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
-            return Some(Persisted::Promoted(Promoted(())));
+            return Some(Persisted::Promoted(Promoted(self.later)));
         }
         unmark(&self.checks, &self.key).await;
         None
+    }
+}
+
+impl Persisted {
+    /// The dedup ids of the later messages of a run that the stage names.
+    /// A single event has none.
+    pub(crate) fn later(&self) -> &LaterIds {
+        match self {
+            Self::Promoted(Promoted(later)) | Self::Clean(Clean(later)) => later,
+        }
     }
 }
 
@@ -387,6 +402,12 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// k discards only the writes of call k. Its permit also makes each
     /// commit of the earlier call end before the next call starts.
     fn next_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
+
+    /// Drops the call layer of a run, under one session-gate permit: the
+    /// writes of the call that failed. The base keeps the writes of the
+    /// earlier calls. The permit makes each state operation of the failed
+    /// call end before the drop.
+    fn discard_call(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
 
     /// A clone of this session with the middleware scope of the current
     /// attempt. A [`DispatchProof`] value gates it.

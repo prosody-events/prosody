@@ -3,6 +3,7 @@
 //! against the mock timer store, and a probe object.
 
 mod delivery;
+mod discard;
 pub(crate) mod model;
 mod script;
 

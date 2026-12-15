@@ -43,7 +43,7 @@
 
 use tracing::debug;
 
-use crate::batch::phase_start;
+use crate::batch::{CallDiscarded, phase_start};
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
@@ -248,6 +248,13 @@ where
         }
         self.handler_ended(key, demand_type, &context, &result);
         result
+    }
+
+    fn discard<C>(&self, context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.discard(context)
     }
 
     fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send

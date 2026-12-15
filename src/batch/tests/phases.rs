@@ -9,20 +9,30 @@ use super::{
     paused, status, within,
 };
 use crate::batch::tables::Tables;
-use crate::batch::{AttemptError, BatchFailure, PhaseFailure};
+use crate::batch::{
+    AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, abort_run, end_run, run_call,
+};
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::next_call;
+use crate::consumer::middleware::run::RunIds;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::StageStatus;
+use crate::state::descriptor::Registered;
+use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, StageStatus};
 use crate::test_util::capture_events;
 use color_eyre::eyre::{OptionExt, WrapErr, ensure};
 use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+use std::time::Duration;
 use tracing::Level;
+use uuid::Uuid;
 
 /// One scripted attempt. It names which objects have a pre-flush and the fault
 /// of each object. It also names the definitions that the handler uses, the
 /// handler result, and the stage result of keyed state. When a used fault is
-/// late, the handler cancels the attempt before it returns.
+/// late, the handler cancels the attempt before it returns. With `run`, the
+/// attempt is a run of two calls: the scripted call, and a call that does
+/// nothing.
 #[derive(Clone, Copy, Debug)]
 struct Attempt {
     pre_flushes: [bool; OBJECTS],
@@ -30,6 +40,7 @@ struct Attempt {
     used: [bool; OBJECTS],
     handler: Option<ErrorCategory>,
     status: StageStatus,
+    run: bool,
 }
 
 /// How an attempt ended.
@@ -103,7 +114,7 @@ impl Attempt {
         let pre_flushed = used().any(|id| self.pre_flushes[id]);
         let stage = match self.status {
             StageStatus::Ready => None,
-            StageStatus::Rejected => pre_flushed.then_some(Outcome::StageRejected),
+            StageStatus::Rejected => (pre_flushed || self.run).then_some(Outcome::StageRejected),
             StageStatus::Abandoned => Some(Outcome::StageAbandoned),
         };
         if stage.is_none() && failures.is_empty() {
@@ -147,6 +158,7 @@ impl Arbitrary for Attempt {
             used: [(); OBJECTS].map(|()| bool::arbitrary(g)),
             handler: outcome(g),
             status: status(g),
+            run: bool::arbitrary(g),
         }
     }
 }
@@ -176,10 +188,11 @@ impl Arbitrary for Attempts {
 
 /// The attempt's outcome matches the model, and each object gets the calls
 /// that the model gives it. A pre-flushed object flushes only after every step
-/// of phase 1 returns. The most severe failure decides the category, and the
-/// error of the attempt classifies as the category of the model. An error
-/// after the cancel signal has fired classifies `Transient`. No `abort` or
-/// `post_flush` fails.
+/// of phase 1 returns. A rejected stage fails the attempt when an object has
+/// a pre-flush or the attempt is a run of two calls. The most severe failure
+/// decides the category, and the error of the attempt classifies as the
+/// category of the model. An error after the cancel signal has fired
+/// classifies `Transient`. No `abort` or `post_flush` fails.
 ///
 /// Do not fold this into `prop_attempt_stage_equivalence`: this harness has no
 /// keyed state, dedup records, or hooks.
@@ -194,6 +207,23 @@ fn prop_batch_attempt_equivalence() {
 #[test]
 fn prop_erased_batch_attempt_equivalence() {
     QuickCheck::new().quickcheck(equivalence::<Erased> as fn(Attempt) -> TestResult);
+}
+
+/// [`prop_batch_attempt_equivalence`] for a run of two calls that succeed and
+/// whose stage the store rejects. The end fails with or without a pre-flush.
+/// A random attempt reaches this case too seldom to catch a change of the
+/// rule.
+#[test]
+fn prop_rejected_stage_fails_a_run() {
+    let rejected = |script: Attempt| {
+        equivalence::<Typed>(Attempt {
+            handler: None,
+            status: StageStatus::Rejected,
+            run: true,
+            ..script
+        })
+    };
+    QuickCheck::new().quickcheck(rejected as fn(Attempt) -> TestResult);
 }
 
 /// In every attempt, including one whose future drops, Prosody makes each
@@ -271,9 +301,12 @@ fn lifecycle<S: Subject>(attempts: Attempts) -> TestResult {
         let first = attempts.0.first().ok_or_eyre("no attempt")?.0;
         let (handles, tables) = S::subscribe(first.scripts(), &log)?;
         for (index, (script, polls)) in attempts.0.into_iter().enumerate() {
-            // The definitions have a pre-flush as the first attempt says.
+            // The definitions have a pre-flush as the first attempt says. A
+            // run whose future drops leaves its gate to the dispatch, so
+            // each attempt here is a single call.
             let script = Attempt {
                 pre_flushes: first.pre_flushes,
+                run: false,
                 ..script
             };
             log.clear();
@@ -337,7 +370,7 @@ async fn attempt<S: Subject>(
     context: Context,
     script: &Attempt,
 ) -> (Outcome, Option<ErrorCategory>) {
-    let result = super::attempt(tables, context, |context| async move {
+    let call = |context: HoldingContext<Context, ()>| async move {
         for id in (0..OBJECTS).filter(|&id| script.used[id]) {
             S::hold(&context, handles, id, 0, script.faults[id]).await?;
         }
@@ -347,8 +380,12 @@ async fn attempt<S: Subject>(
         script
             .handler
             .map_or(Ok(()), |category| Err(ProbeError(category)))
-    })
-    .await;
+    };
+    let result = if script.run {
+        two_calls(tables, context, call).await
+    } else {
+        super::attempt(tables, context, call).await
+    };
     let classified = result.as_ref().err().map(ClassifyError::classify_error);
     let outcome = match result {
         Ok(flushed) => {
@@ -364,6 +401,36 @@ async fn attempt<S: Subject>(
         },
     };
     (outcome, classified)
+}
+
+/// Runs `call` and then a call that does nothing as one run, and ends the run.
+/// Its stage names the dedup id of the second call. A failed call aborts the
+/// run, as the fold does.
+async fn two_calls<T, E, F, K>(
+    tables: &T,
+    context: Context,
+    call: K,
+) -> Result<Flushed<(), T::Objects>, AttemptError<E, (), T::Error>>
+where
+    T: Tables,
+    F: Future<Output = Result<(), E>>,
+    K: FnOnce(HoldingContext<Context, ()>) -> F,
+{
+    let ids = RunIds::of(Uuid::new_v4(), &[Uuid::new_v4()]);
+    if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
+        session.attempt_view().run_view().open_run(&ids);
+    }
+    if let Err(error) = run_call(tables, &(), context.clone(), call).await {
+        abort_run(tables, &context).await;
+        return Err(error);
+    }
+    next_call(&context).await;
+    let nothing = |_| async { Ok(()) };
+    if let Err(error) = run_call(tables, &(), context.clone(), nothing).await {
+        abort_run(tables, &context).await;
+        return Err(error);
+    }
+    end_run(tables, &(), Duration::ZERO, false, context, ids.list(2), ()).await
 }
 
 /// The model calls that subject `S` makes. The result omits calls to absent

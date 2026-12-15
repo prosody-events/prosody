@@ -12,8 +12,9 @@
 //! `RetryHandler`, and the dispatch of a run use this same boundary.
 //!
 //! One `settle` resolves a single event or a run that ended, through the
-//! shapes in [`sources`]. A rejected stage records no dedup id. The sources
-//! commit only after state resolution.
+//! shapes in [`sources`]. It records the dedup ids that the stage names. A
+//! rejected stage records no dedup id. The sources commit only after state
+//! resolution.
 //!
 //! A whole checkpoint in a run also records the dedup ids of the messages
 //! that it completed, through [`checkpoint`].
@@ -23,8 +24,6 @@ use tracing::{error, instrument};
 use super::FallibleHandler;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::SplitCause;
-use crate::consumer::partition::RunBuf;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
@@ -38,7 +37,7 @@ use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageStatus,
 mod sources;
 
 pub(crate) use sources::{Many, One, RecordedAll};
-use sources::{Recorded, Sources, record_all, settle_lifecycle};
+use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -74,11 +73,9 @@ pub(crate) enum Settlement {
 }
 
 /// How one settle ended.
-pub(crate) enum Settled<S> {
+pub(crate) enum Settled {
     /// Every source committed.
     Committed,
-    /// Every source processes again, alone. A single event never splits.
-    Split(S),
     /// Every source aborted.
     Abandoned,
 }
@@ -162,7 +159,7 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         // Each durability sequence has its own alert, as each settle does.
         let alert = RetryAlert::default();
         let shutdown = || context.is_shutdown();
-        let recorded_all = record_all(&steps, markers, count, persisted, &alert, shutdown).await;
+        let recorded_all = record_all(&steps, markers, count, &persisted, &alert, shutdown).await;
         let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
         steps
             .attempt_view()
@@ -185,12 +182,14 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 }
 
 /// Settles the final result of each source, and calls one apply hook for
-/// each result.
+/// each result. The result of a discarded call of a run gets `after_abort`
+/// after the commit hooks.
 ///
-/// A final success promotes the attempt's stage, records the dedup ids, and
-/// commits the sources. A rejected stage restores, and the sources commit
-/// with no record. A run of two or more calls splits instead, so the
-/// rejection reaches only the message that causes it.
+/// A final success promotes the attempt's stage, records the session's dedup
+/// id and the later ids that the stage names, and commits the sources. A
+/// rejected stage restores, and the sources commit with no record. Only a
+/// single call can reach settle with a rejected stage: the end of a run of
+/// two or more calls fails on it, so the run splits before settle.
 ///
 /// Every other result restores the stage first. A permanent failure then
 /// records dedup best-effort. A bypassed or transient result commits the
@@ -200,7 +199,7 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 /// A final success without a complete stage breaks an invariant. The leaf
 /// stages every successful attempt, and it fails an attempt whose stage
 /// shutdown stopped. Settle logs the defect and abandons the sources.
-pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled<S::Split>
+pub(crate) async fn settle<T, C, S>(handler: &T, context: C, sources: S) -> Settled
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
@@ -227,8 +226,8 @@ where
     let lifecycle = match settle_lifecycle(&context) {
         Ok(lifecycle) => lifecycle,
         Err(recorded) => {
-            let results = sources.commit(recorded).await;
-            fire_apply_hooks(handler, &context, true, results).await;
+            let (results, discarded) = sources.commit(recorded).await;
+            fire_apply_hooks(handler, &context, results, discarded).await;
             return Settled::Committed;
         }
     };
@@ -242,14 +241,12 @@ where
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
             match staged.promote(&alert, shutdown).await {
-                Some(proof) => sources.record(&lifecycle, proof, &alert, shutdown).await,
+                Some(proof) => record(&lifecycle, proof, &alert, shutdown).await,
                 None => None,
             }
         }
         (Settlement::Final, None, Some(StageResult::Clean(proof))) => {
-            sources
-                .record(&lifecycle, Persisted::Clean(proof), &alert, shutdown)
-                .await
+            record(&lifecycle, Persisted::Clean(proof), &alert, shutdown).await
         }
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
@@ -258,24 +255,6 @@ where
                  Prosody maintainers."
             );
             None
-        }
-        // A rejected stage restores. A run of two or more calls then splits.
-        (Settlement::Final, None, stage @ Some(StageResult::Rejected(_))) => {
-            match restore(stage, &alert, shutdown).await {
-                None => None,
-                Some(restored) => match sources.into_split() {
-                    Ok((split, results)) => {
-                        lifecycle.discard_dirty(&permit);
-                        drop(permit);
-                        fire_apply_hooks(handler, &context, false, results).await;
-                        return Settled::Split(split);
-                    }
-                    Err(whole) => {
-                        sources = whole;
-                        Some(restored.into())
-                    }
-                },
-            }
         }
         // A failure or a bypassed result: restore first. A permanent failure
         // then records best-effort: a rejection or shutdown leaves the failed
@@ -291,6 +270,8 @@ where
             }
             restored.map(Recorded::from)
         }
+        // A rejected stage, or a bypassed or transient result: restore, and
+        // record nothing.
         (_, _, stage) => restore(stage, &alert, shutdown).await.map(Recorded::from),
     };
 
@@ -299,27 +280,27 @@ where
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     };
-    let results = sources.commit(recorded).await;
+    let (results, discarded) = sources.commit(recorded).await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
-    fire_apply_hooks(handler, &context, true, results).await;
+    fire_apply_hooks(handler, &context, results, discarded).await;
     Settled::Committed
 }
 
-/// Restores the stage of a run that split before its end, and discards its
-/// overlay, so each message can process again, alone. The batch objects of
-/// the run already aborted. A restore that shutdown stopped abandons the run.
+/// Restores the stage of a run that split or runs again, and discards its
+/// overlay, so its messages can process again. The batch objects of the run
+/// already aborted. Returns the guards of the messages. A restore that
+/// shutdown stopped abandons the run and returns `None`.
 pub(crate) async fn split<T, C, G>(
     handler: &T,
     context: C,
-    cause: SplitCause,
-    guards: RunBuf<G>,
+    guards: G,
     results: Vec<Result<T::Output, T::Error>>,
-) -> Settled<(SplitCause, RunBuf<G>)>
+) -> Option<G>
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
-    G: Uncommitted + Send,
+    G: IntoIterator<Item: Uncommitted + Send>,
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_state().await;
@@ -330,12 +311,12 @@ where
         {
             let aborted = abort(guards, results);
             abandon_closed(handler, context, aborted, &lifecycle, permit).await;
-            return Settled::Abandoned;
+            return None;
         }
         lifecycle.discard_dirty(&permit);
     }
-    fire_apply_hooks(handler, &context, false, results).await;
-    Settled::Split((cause, guards))
+    fire_apply_hooks(handler, &context, None, results).await;
+    Some(guards)
 }
 
 /// Abandons the sources that `aborted` aborts, and calls `after_abort` for
@@ -358,7 +339,7 @@ where
         let permit = lifecycle.close_state().await;
         abandon_closed(handler, context, aborted, &lifecycle, permit).await;
     } else {
-        fire_apply_hooks(handler, &context, false, aborted.await).await;
+        fire_apply_hooks(handler, &context, None, aborted.await).await;
     }
 }
 
@@ -384,7 +365,7 @@ async fn abandon_closed<'a, T, C, R>(
     let results = aborted.await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
-    fire_apply_hooks(handler, &context, false, results).await;
+    fire_apply_hooks(handler, &context, None, results).await;
 }
 
 /// Aborts each of `guards`, and returns `results`.
@@ -407,9 +388,10 @@ fn record_required<L: StateLifecycle>(
     retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
 }
 
-/// Calls the apply hook of each result. `results` are in offset order.
-/// Commit hooks fire in offset order, and abort hooks fire newest first. This
-/// is the only site that fires an apply hook.
+/// Calls `after_commit` for each of `committed`, and then `after_abort` for
+/// each of `aborted`. Both are in offset order. Commit hooks fire in offset
+/// order, and abort hooks fire newest first. This is the only site that
+/// fires an apply hook.
 ///
 /// Each hook gets the context with the middleware scope of the current
 /// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
@@ -418,20 +400,17 @@ fn record_required<L: StateLifecycle>(
 async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,
-    commit: bool,
-    results: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
+    committed: impl IntoIterator<Item = Result<T::Output, T::Error>>,
+    aborted: impl IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 ) where
     T: FallibleHandler,
     C: EventContext<Payload = T::Payload>,
 {
     let redispatched = || context.redispatch(DispatchProof(()));
-    if commit {
-        for result in results {
-            handler.after_commit(redispatched(), result).await;
-        }
-    } else {
-        for result in results.into_iter().rev() {
-            handler.after_abort(redispatched(), result).await;
-        }
+    for result in committed {
+        handler.after_commit(redispatched(), result).await;
+    }
+    for result in aborted.into_iter().rev() {
+        handler.after_abort(redispatched(), result).await;
     }
 }

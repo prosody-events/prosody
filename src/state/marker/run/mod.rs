@@ -54,6 +54,11 @@ impl LaterIds {
         self.0.len() / ID
     }
 
+    /// Whether the list holds no id.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The first `count` ids, or the whole list when it holds fewer. It
     /// copies nothing.
     pub(crate) fn prefix(&self, count: usize) -> Self {

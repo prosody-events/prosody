@@ -1,4 +1,5 @@
 use super::*;
+use crate::batch::CallDiscarded;
 use crate::batch::tests::in_phases;
 use crate::batch::tests::signal::spin;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
@@ -178,6 +179,13 @@ impl CallHandler for MockHandler {
         C: EventContext<Payload = Value>,
     {
         self.run(context).await
+    }
+
+    fn discard<C>(&self, _context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        ready(None)
     }
 
     async fn abort<C>(&self, _context: C)
