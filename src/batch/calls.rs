@@ -75,7 +75,9 @@ where
 /// no commit of the attempt failed. A batch object has no undo for one call.
 /// Returns `None`, and discards nothing, when it cannot.
 pub(crate) async fn discard_call<C: EventContext>(context: &C) -> Option<CallDiscarded> {
-    let session = context.state(Registered::new(LifecycleAccess)).ok()?;
+    let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
+        return None;
+    };
     if !session.attempt_view().gate().discard_call() {
         return None;
     }

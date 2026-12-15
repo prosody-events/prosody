@@ -132,9 +132,10 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
 /// and every checkpoint and run end sends the records that it holds. So a
 /// record arrives a second time only when a run sends it and then splits, and
 /// its message then processes again. `model::resends` names the steps that
-/// cause this. A rerun before the split can send it once more. A record with an event id arrives once, because the producer
-/// drops a record whose event id it sent. A checkpoint returns only after the
-/// records of the key's earlier messages arrived.
+/// cause this. A rerun before the split can send it once more. A record with
+/// an event id arrives once, because the producer drops a record whose event
+/// id it sent. A checkpoint returns only after the records of the key's
+/// earlier messages arrived.
 #[test]
 fn prop_run_settles_as_singles() {
     QuickCheck::new()
