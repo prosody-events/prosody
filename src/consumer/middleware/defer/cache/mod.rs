@@ -131,8 +131,9 @@ impl<V> Cached<V> {
         }
     }
 
-    /// A value from a read that started at `start`. `ttls` holds the
-    /// remaining TTL, in seconds, of each cell that the read returned.
+    /// A value from a read that started at `start`. `ttls` holds, in
+    /// seconds, a lower bound on the TTL that each mirrored cell has at
+    /// `start`.
     pub(crate) fn read(
         value: V,
         start: Instant,
@@ -145,14 +146,6 @@ impl<V> Cached<V> {
         Self {
             value,
             expires: expires.min(),
-        }
-    }
-
-    /// `value` with the expiry of `self`.
-    pub(crate) fn with<U>(&self, value: U) -> Cached<U> {
-        Cached {
-            value,
-            expires: self.expires,
         }
     }
 

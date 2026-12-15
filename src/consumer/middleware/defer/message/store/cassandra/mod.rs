@@ -117,13 +117,13 @@ impl CassandraMessageDeferStore {
                 Ok(Cached::read(value, start, [next_ttl, retry_ttl]))
             }
             Some((None, Some(rc_raw), _, retry_ttl)) => {
-                // The repair writes `next_offset`; `retry_count` keeps its TTL.
-                let cells = Cached::read((), start, [retry_ttl]);
-                let cells = cells.then((), i32::from(self.store.base_ttl()));
+                // The repair writes `next_offset` with the base TTL after
+                // `start`; `retry_count` keeps its TTL.
                 let repaired = self
                     .repair_legacy_partition(segment_id, key, rc_raw)
                     .await?;
-                Ok(cells.with(repaired))
+                let base_ttl = Some(i32::from(self.store.base_ttl()));
+                Ok(Cached::read(repaired, start, [retry_ttl, base_ttl]))
             }
         }
     }

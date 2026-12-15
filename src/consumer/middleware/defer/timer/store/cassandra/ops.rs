@@ -131,9 +131,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
 
-                let next_time = next_udt.time;
-
-                debug!(key = %key, time = %time, next_time = %next_time, "A deferred timer finished, so Prosody moves to the next deferred timer of the key");
+                debug!(key = %key, time = %time, next_time = %next_udt.time, "A deferred timer finished, so Prosody moves to the next deferred timer of the key");
                 Ok(TimerRetryCompletionResult::MoreTimers)
             } else {
                 self.delete_key(key).await?;
