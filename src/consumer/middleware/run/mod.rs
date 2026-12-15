@@ -66,7 +66,7 @@ pub(crate) enum RunOutcome<P, O, E> {
     /// Calls 1 to m returned outputs that settle their events, and they
     /// ended their attempt. Each source holds the output of its own call. A
     /// stop leaves the records after the calls for a new attempt. After a
-    /// discarded call, the sources also hold its result.
+    /// discarded call, the sources also hold its error.
     Ended(Many<Source<P>, O, E>, Option<(Stop, Rest<Source<P>>)>),
     /// No call is at fault, or call 1 is. Every record of the run processes
     /// again, alone.
@@ -287,17 +287,17 @@ impl<P> RunRecords<P> {
     }
 
     /// The run whose calls after the head returned `rest`, and whose next
-    /// call failed with `failed`. The leaf discarded that call, so the calls
+    /// call failed with `error`. The leaf discarded that call, so the calls
     /// before it ended, as [`Self::ended`] says. The record of the failed
     /// call starts the rest.
     pub(crate) fn discarded<O, E>(
         self,
         first: O,
         rest: Vec<O>,
-        failed: Result<O, E>,
+        error: E,
         discarded: CallDiscarded,
     ) -> RunOutcome<P, O, E> {
-        self.settles(first, rest, Some(Stop::Failed(discarded)), Some(failed))
+        self.settles(first, rest, Some(Stop::Failed(discarded)), Some(error))
     }
 
     /// The run whose last call of `results` did not settle its event, and
@@ -313,7 +313,7 @@ impl<P> RunRecords<P> {
         first: O,
         rest: Vec<O>,
         stop: Option<Stop>,
-        discarded: Option<Result<O, E>>,
+        discarded: Option<E>,
     ) -> RunOutcome<P, O, E> {
         let (mut sources, after) = self.run.cut(rest.len() + 1);
         // A run is never empty, so the cut keeps its head.
@@ -402,7 +402,7 @@ impl<P, O, E> RunOutcome<P, O, E> {
                 let many = Many {
                     first: pair(first),
                     rest: rest.into_iter().map(&pair).collect(),
-                    discarded: discarded.map(|result| result.map(&ok).map_err(&err)),
+                    discarded: discarded.map(&err),
                 };
                 RunOutcome::Ended(many, stop)
             }

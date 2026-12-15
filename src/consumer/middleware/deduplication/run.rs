@@ -14,8 +14,8 @@
 //! - A failed call 1, or a call 1 output that does not settle the event, splits
 //!   the run.
 //! - Such a call k, for k of 2 or more, stops the run before it. The fold asks
-//!   the leaf to discard a failed call, and then ends the attempt of calls 1 to
-//!   k − 1. When the leaf cannot discard the call, or the call returned an
+//!   the leaf to discard a call that failed, and then ends the attempt of calls
+//!   1 to k − 1. When the leaf cannot discard the call, or the call returned an
 //!   output, the run runs again, shorter.
 //! - Before the next call, the fold cuts the run in four cases. These are a
 //!   record whose call failed in an earlier attempt, a drain, a batch object at
@@ -71,8 +71,11 @@ enum AfterCall<O, E> {
     Next(O),
     /// A terminal error abandons the run.
     Abandon(Result<O, E>),
-    /// The call failed, or its output does not settle its event.
-    Failed(SplitCause, Result<O, E>),
+    /// The call failed. The leaf can discard a later call that failed.
+    Errored(E),
+    /// The call's output does not settle its event. The leaf closed the
+    /// call's work into the attempt, so no discard can drop it.
+    Unsettled(O),
 }
 
 /// The results of a run's calls, in offset order.
@@ -127,9 +130,13 @@ where
                 )
                 .await;
             }
-            AfterCall::Failed(cause, result) => {
-                let halt = Halt::Split(cause);
-                return halted(&self.inner, context.clone(), halt, run, vec![result]).await;
+            AfterCall::Errored(error) => {
+                let halt = Halt::Split(SplitCause::CallFailed);
+                return halted(&self.inner, context.clone(), halt, run, vec![Err(error)]).await;
+            }
+            AfterCall::Unsettled(output) => {
+                let halt = Halt::Split(SplitCause::Bypassed);
+                return halted(&self.inner, context.clone(), halt, run, vec![Ok(output)]).await;
             }
         };
         let mut rest = Vec::with_capacity(run.calls() - 1);
@@ -147,15 +154,13 @@ where
                     continue;
                 }
                 AfterCall::Abandon(result) => (Halt::Abandon, result),
-                // An `Ok` call closed its held work into the attempt, so no
-                // discard can drop it.
-                AfterCall::Failed(_, result @ Ok(_)) => (Halt::Rerun, result),
-                AfterCall::Failed(_, result) => match self.inner.discard(context.clone()).await {
+                AfterCall::Unsettled(output) => (Halt::Rerun, Ok(output)),
+                AfterCall::Errored(error) => match self.inner.discard(context.clone()).await {
                     Some(discarded) => {
-                        failed = Some((result, discarded));
+                        failed = Some((error, discarded));
                         break;
                     }
-                    None => (Halt::Rerun, result),
+                    None => (Halt::Rerun, Err(error)),
                 },
             };
             let calls = once(Ok(first))
@@ -170,7 +175,7 @@ where
             Ok(first) => {
                 let ended = match failed {
                     None => run.ended(first, rest, cut),
-                    Some((result, discarded)) => run.discarded(first, rest, result, discarded),
+                    Some((error, discarded)) => run.discarded(first, rest, error, discarded),
                 };
                 RunOutcome::map(ended, Some, DeduplicationError::Inner)
             }
@@ -180,7 +185,7 @@ where
                 } else {
                     Halt::Split(SplitCause::EndFailed)
                 };
-                let failed = failed.map(|(result, _)| result);
+                let failed = failed.map(|(error, _)| Err(error));
                 let calls = once(ended)
                     .chain(rest.into_iter().map(Ok))
                     .chain(failed)
@@ -244,7 +249,7 @@ fn step<T: CallHandler>(result: Result<T::Output, T::Error>) -> AfterCall<T::Out
     match result {
         result if abandons(&result) => AfterCall::Abandon(result),
         Ok(output) if T::settlement(Ok(&output)) == Settlement::Final => AfterCall::Next(output),
-        Ok(output) => AfterCall::Failed(SplitCause::Bypassed, Ok(output)),
-        Err(error) => AfterCall::Failed(SplitCause::CallFailed, Err(error)),
+        Ok(output) => AfterCall::Unsettled(output),
+        Err(error) => AfterCall::Errored(error),
     }
 }

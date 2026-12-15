@@ -58,7 +58,7 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 
 /// The sources of a run that ended, each with the output of its own call, in
 /// offset order. The head holds the output of the end, which carries the
-/// run's flushed objects. `discarded` holds the result of the call after
+/// run's flushed objects. `discarded` holds the error of the call after
 /// them that the leaf discarded. That call settles no event, so it gets
 /// `after_abort`.
 ///
@@ -70,7 +70,7 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 pub(crate) struct Many<G, O, E> {
     pub(in crate::consumer::middleware) first: (G, O),
     pub(in crate::consumer::middleware) rest: Vec<(G, O)>,
-    pub(in crate::consumer::middleware) discarded: Option<Result<O, E>>,
+    pub(in crate::consumer::middleware) discarded: Option<E>,
 }
 
 impl From<Restored> for Recorded {
@@ -108,7 +108,7 @@ impl<G, O, E> Many<G, O, E> {
     }
 
     /// Ends each source with `end`, in offset order. Returns the result of
-    /// each call that settles, and the result of the discarded call. The
+    /// each call that settles, and the error of the discarded call. The
     /// results take one allocation, because each source leaves its pair.
     async fn end<F>(self, end: impl Fn(G) -> F) -> (Vec<Result<O, E>>, Option<Result<O, E>>)
     where
@@ -120,7 +120,7 @@ impl<G, O, E> Many<G, O, E> {
             end(source).await;
             results.push(Ok(output));
         }
-        (results, self.discarded)
+        (results, self.discarded.map(Err))
     }
 }
 
