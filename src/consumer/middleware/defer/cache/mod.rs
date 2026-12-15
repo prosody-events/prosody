@@ -35,6 +35,7 @@ pub(crate) struct SharedCache<V>(Entries<V>);
 ///   change while the partition is away.
 /// - [`Self::write`] keeps no entry while the write runs, and sets the new
 ///   value only after the write succeeds.
+/// - [`Self::read`] keeps no value that it read while a write ran.
 /// - [`Cached`] expires an entry no later than its cells.
 ///
 /// Only [`Self::read`] and [`Self::write`] set an entry.
@@ -70,26 +71,33 @@ impl<V: Clone> SharedCache<V> {
 impl<V: Clone> AssignmentCache<V> {
     /// The cached value of `key`. An expired entry counts as a miss.
     pub(crate) fn get(&self, key: &Key) -> Option<Cached<V>> {
-        let cached = self.entries.get(&self.slot(key))?;
-        let live = cached
-            .expires
-            .is_none_or(|expires| Instant::now() < expires);
-        live.then_some(cached)
+        self.entries.get(&self.slot(key)).filter(Cached::is_live)
     }
 
     /// The value of `key` from the cache. On a miss, `read` gives the value
-    /// from Cassandra, and the cache keeps it.
+    /// from Cassandra. The cache keeps that value unless a write of `key` ran
+    /// at the same time, so a slow read never replaces a newer entry.
     pub(crate) async fn read<E>(
         &self,
         key: &Key,
         read: impl Future<Output = Result<Cached<V>, E>>,
     ) -> Result<Cached<V>, E> {
-        if let Some(cached) = self.get(key) {
-            return Ok(cached);
+        let slot = self.slot(key);
+        loop {
+            match self.entries.get_value_or_guard_async(&slot).await {
+                Ok(cached) if cached.is_live() => return Ok(cached),
+                Ok(_) => {
+                    self.entries.remove_if(&slot, |cached| !cached.is_live());
+                }
+                Err(placeholder) => {
+                    let cached = read.await?;
+                    // A write removes or replaces the placeholder, and then
+                    // this insert fails.
+                    let _ = placeholder.insert(cached.clone());
+                    return Ok(cached);
+                }
+            }
         }
-        let cached = read.await?;
-        self.entries.insert(self.slot(key), cached.clone());
-        Ok(cached)
     }
 
     /// Runs `write`, which changes the cells of `key` to `next`.
@@ -123,6 +131,11 @@ impl<V: Clone> AssignmentCache<V> {
 }
 
 impl<V> Cached<V> {
+    /// Whether every mirrored cell is still live.
+    fn is_live(&self) -> bool {
+        self.expires.is_none_or(|expires| Instant::now() < expires)
+    }
+
     /// A value whose cells never expire, such as the value of a deleted key.
     pub(crate) fn lasting(value: V) -> Self {
         Self {
@@ -161,13 +174,12 @@ impl<V> Cached<V> {
     }
 }
 
-/// The expiry of a cell with `ttl` seconds left at `start`. A TTL of zero or
-/// less never expires.
+/// The expiry of a cell with `ttl` seconds left at `start`. Cassandra counts
+/// whole seconds, so the cell can expire up to one second before `start` plus
+/// `ttl`. A TTL of zero or less never expires.
 fn expiry(start: Instant, ttl: i32) -> Option<Instant> {
-    let seconds = u64::try_from(ttl).unwrap_or(0);
-    start
-        .checked_add(Duration::from_secs(seconds))
-        .filter(|_| seconds > 0)
+    let seconds = u64::try_from(ttl).unwrap_or(0).checked_sub(1)?;
+    start.checked_add(Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
