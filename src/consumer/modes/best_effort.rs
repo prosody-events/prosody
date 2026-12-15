@@ -35,7 +35,7 @@ where
         RP: ResponsePolicy<T>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, 0).await?;
+            build_typed_state(&setup).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,

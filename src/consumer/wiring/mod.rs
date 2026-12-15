@@ -65,7 +65,6 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 /// rules, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
-    defer_cache_size: usize,
 ) -> Result<
     (
         ComponentsOf<C, B>,
@@ -100,8 +99,6 @@ where
             ConsumerStorageInputs {
                 dedup_ttl,
                 dedup_cache_capacity: dedup.cache_capacity,
-                defer_cache_size,
-                timer_spans: setup.consumer.timer_spans,
             },
             &keyed_state,
         )

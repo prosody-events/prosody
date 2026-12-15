@@ -239,6 +239,14 @@ impl ConsumerStorageBackend<JsonCodec> for RecordingMemoryBackend {
     ) -> impl Future<Output = Result<ComponentsOf<JsonCodec, Self>, ConsumerError>> + Send {
         self.inner.build_consumer_components(inputs, keyed_state)
     }
+
+    fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send {
+        self.inner.defer_providers(cache_size, timer_spans)
+    }
 }
 
 impl PeerBackend for RecordingMemoryBackend {

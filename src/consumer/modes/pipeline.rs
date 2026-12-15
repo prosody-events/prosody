@@ -265,7 +265,12 @@ where
             defer,
         } = pipeline_config;
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, defer.store_cache_size).await?;
+            build_typed_state(&setup).await?;
+        let (messages, timers) = setup
+            .deps
+            .backend()
+            .defer_providers(defer.store_cache_size, setup.consumer.timer_spans)
+            .await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,
@@ -287,7 +292,7 @@ where
         let message_defer = MessageDeferMiddleware::new(
             defer,
             setup.consumer,
-            components.messages,
+            messages,
             failure_tracker,
             components.loader,
             &setup.common.dedup.version,
@@ -296,7 +301,7 @@ where
         stack
             .into_consumer::<_, _, _, _, _, _, _, C, _>(
                 message_defer,
-                components.timers,
+                timers,
                 components.dedup,
                 PartitionProviders {
                     triggers: components.trigger,
