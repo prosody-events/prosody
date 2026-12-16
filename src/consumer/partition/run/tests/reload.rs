@@ -94,6 +94,8 @@ enum Crash {
     Never,
     /// The read of the queue head stalls, before the call.
     Read(usize),
+    /// Every stage write of the count fails `Terminal`, during the call.
+    Stage,
     /// Every promote of the count fails `Terminal`, after the retry timer.
     Promote,
     /// The dedup record of an entry's message stalls, after its promote.
@@ -135,12 +137,13 @@ impl Arbitrary for ReloadTrace {
             .map(|_| Entry::arbitrary(g))
             .collect();
         let at = usize::arbitrary(g) % (2 * entries.len()) + 1;
-        let crash = match u8::arbitrary(g) % 6 {
+        let crash = match u8::arbitrary(g) % 7 {
             0 => Crash::Never,
             1 => Crash::Read(at),
-            2 => Crash::Promote,
-            3 => Crash::Record(at % entries.len()),
-            4 => Crash::Remove {
+            2 => Crash::Stage,
+            3 => Crash::Promote,
+            4 => Crash::Record(at % entries.len()),
+            5 => Crash::Remove {
                 at,
                 after: bool::arbitrary(g),
             },
@@ -231,9 +234,9 @@ impl MessageDeferStore for Crashing {
 /// After the new owner, the count lists each loaded message that succeeds,
 /// once and in offset order. No queue entry and no retry timer remain. This
 /// holds for a crash at each step of a reload: before the read of the head,
-/// between the retry timer and the promote, between the promote and the
-/// dedup record, before the removal, and between the removal and the timer
-/// clear. It holds for a shutdown during any call too.
+/// during the stage, between the retry timer and the promote, between the
+/// promote and the dedup record, before the removal, and between the removal
+/// and the timer clear. It holds for a shutdown during any call too.
 #[test]
 fn prop_crashed_reload_applies_each_message_once() {
     QuickCheck::new().quickcheck((|trace| paused(crash(trace))) as fn(ReloadTrace) -> Result<()>);
@@ -256,11 +259,13 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     let count = StateName::try_new(COUNT)?;
-    cell.set_poison(Some(if trace.crash == Crash::Promote {
-        Poison::Collection(count, ErrorCategory::Terminal)
-    } else {
-        let flaky = Poison::Collection(count, ErrorCategory::Transient);
-        Poison::Limited(Box::new(flaky), trace.flaky.into())
+    cell.set_poison(Some(match trace.crash {
+        Crash::Stage => Poison::WriteProvisional(count, ErrorCategory::Terminal),
+        Crash::Promote => Poison::Collection(count, ErrorCategory::Terminal),
+        _ => {
+            let flaky = Poison::Collection(count, ErrorCategory::Transient);
+            Poison::Limited(Box::new(flaky), trace.flaky.into())
+        }
     }));
     let dedup = MemoryDeduplicationStore::new();
     let blocked = match trace.crash {

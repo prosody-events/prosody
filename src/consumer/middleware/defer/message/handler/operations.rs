@@ -124,10 +124,10 @@ where
 
         match error_category {
             ErrorCategory::Transient => {
-                // Always re-defer: message is committed to queue, dropping
-                // would violate ordering for messages queued behind it. The
-                // inner ran and returned `error`; we capture it in `Deferred`
-                // so the inner sees `after_abort(Err(error))` (its attempt is
+                // Always re-defer: message is committed to queue, dropping would
+                // violate ordering for messages queued behind it. The inner
+                // ran and returned `error`; we capture it in `Deferred` so
+                // the inner sees `after_abort(Err(error))` (its attempt is
                 // being rolled back; a retry is coming via the rescheduled
                 // timer).
                 let new_retry_count = self.re_defer(context, message_key, retry_count).await?;

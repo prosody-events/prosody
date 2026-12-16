@@ -219,8 +219,7 @@ where
             resolutions.push((collection.clone(), marker.clone(), decision));
         }
 
-        // Owned shared handles avoid higher-ranked closures and large future
-        // buffers.
+        // Owned shared handles avoid higher-ranked closures and large future buffers.
         stream::iter(resolutions)
             .map(|(collection, marker, decision)| {
                 cooperative(async move {
@@ -269,7 +268,7 @@ where
                 admission_step(
                     scope,
                     key,
-                    "legacy marker abort",
+                    "abort a legacy stage during keyed-state admission",
                     Some(collection.id().name()),
                     || self.inner.cell.abort_provisional(collection, &[]),
                 )
@@ -327,7 +326,7 @@ where
                         admission_step(
                             scope,
                             key,
-                            "dedup read rejected; redelivery can reach the handler",
+                            "read the deduplication record during keyed-state admission",
                             None,
                             || self.inner.dedup.exists(dedup_id),
                         )
@@ -338,7 +337,7 @@ where
                     admission_step(
                         scope,
                         key,
-                        "dedup write rejected; redelivery can reach the handler",
+                        "record the message ID for deduplication during keyed-state admission",
                         None,
                         || self.inner.dedup.insert(dedup_id),
                     )
@@ -346,8 +345,7 @@ where
                 }
             }
             EventRef::Timer(_) => {
-                // Attempts at one coordinate share durable rows. Retire them in
-                // order.
+                // Attempts at one coordinate share durable rows. Retire them in order.
                 for &other in sources {
                     if let EventRef::Timer(timer) = other
                         && same_timer_coordinate(source, other)
@@ -382,7 +380,7 @@ where
                 admission_step(
                     scope,
                     key,
-                    "legacy dedup read; redelivery can reach the handler",
+                    "read the old commit point of a legacy stage during keyed-state admission",
                     None,
                     || self.inner.dedup.exists(dedup_id),
                 )

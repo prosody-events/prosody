@@ -33,10 +33,20 @@ enum Fault {
     Timer(ErrorCategory),
 }
 
+/// The hook that ends a fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+    Commit,
+    Abort,
+    /// The commit hook on a context in shutdown. Settle calls the hook this
+    /// way for an invalidated context, which has no promote and no record.
+    CommitInShutdown,
+}
+
 /// One fire of the key's retry timer: the hook that ends it, and its fault.
 #[derive(Clone, Copy, Debug)]
 struct Fire {
-    commits: bool,
+    hook: Hook,
     fault: Option<Fault>,
 }
 
@@ -83,8 +93,13 @@ impl Arbitrary for Fault {
 
 impl Arbitrary for Fire {
     fn arbitrary(g: &mut Gen) -> Self {
+        let hook = match u8::arbitrary(g) % 8 {
+            0 | 1 => Hook::Abort,
+            2 => Hook::CommitInShutdown,
+            _ => Hook::Commit,
+        };
         Self {
-            commits: u8::arbitrary(g) % 4 != 0,
+            hook,
             fault: (u8::arbitrary(g) % 3 == 0).then(|| Fault::arbitrary(g)),
         }
     }
@@ -120,10 +135,10 @@ impl Arbitrary for HookTrace {
 }
 
 /// A message leaves the queue only in the commit hook of a fire whose result
-/// completes it, and a rejected removal keeps it. `on_timer` and the abort
-/// hook never change the queue head. Each completing result has a retry
-/// timer when `on_timer` returns. The fires drain the queue, and no retry
-/// timer outlives it.
+/// completes it, and a rejected removal keeps it. `on_timer`, the abort hook,
+/// and a commit hook in shutdown never change the queue head. Each completing
+/// result has a retry timer when `on_timer` returns. The fires drain the
+/// queue, and no retry timer outlives it.
 #[test]
 fn prop_reload_removes_only_in_the_commit_hook() {
     QuickCheck::new().quickcheck((|trace| paused(drive(trace))) as fn(HookTrace) -> Result<()>);
@@ -145,7 +160,7 @@ async fn drive(trace: HookTrace) -> Result<()> {
             break;
         };
         let fire = trace.fires.get(index).copied().unwrap_or(Fire {
-            commits: true,
+            hook: Hook::Commit,
             fault: None,
         });
         let position = usize::try_from(offset)?;
@@ -201,16 +216,19 @@ async fn drive(trace: HookTrace) -> Result<()> {
             "fire {index} ({fire:?}) completes {entry:?} with no retry timer"
         );
 
-        if fire.commits {
-            fx.handler.after_commit(context, result).await;
-        } else {
-            fx.handler.after_abort(context, result).await;
+        match fire.hook {
+            Hook::Commit => fx.handler.after_commit(context, result).await,
+            Hook::Abort => fx.handler.after_abort(context, result).await,
+            Hook::CommitInShutdown => {
+                let context = context.in_shutdown();
+                fx.handler.after_commit(context, result).await;
+            }
         }
         let rejected = matches!(
             fire.fault,
             Some(Fault::Store(StoreOp::Complete, FaultKind::Permanent))
         );
-        if fire.commits && completes && !rejected {
+        if fire.hook == Hook::Commit && completes && !rejected {
             queue.pop_front();
         }
         fx.defer_store.next_fault.set(None);

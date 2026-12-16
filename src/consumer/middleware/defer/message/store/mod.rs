@@ -7,7 +7,9 @@
 //! # Key Concepts
 //!
 //! - **Offset queue**: Each key maintains a FIFO queue of Kafka offsets
-//! - **Retry count**: Shared counter per key, reset on successful processing
+//! - **Retry count**: Shared counter per key for the queue head.
+//!   [`complete_through`](MessageDeferStore::complete_through) sets it for the
+//!   new head
 //! - **Segment isolation**: Stores are scoped to
 //!   `{topic}/{partition}:{consumer_group}`
 

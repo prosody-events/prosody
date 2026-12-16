@@ -30,8 +30,8 @@ const REMOVE: Step<'static> = Step {
     action: "remove completed messages from the deferral queue",
     key: None,
     collection: None,
-    on_rejection: "The store rejected the removal. The retry timer of the key fires again, and \
-                   that fire removes the messages.",
+    on_rejection: "The store rejected the removal. The retry timer of the key fires again and \
+                   repeats the removal.",
 };
 
 /// The entries of one key's defer queue, up to one offset, that a fire
@@ -46,7 +46,8 @@ pub struct Completed {
 }
 
 /// Shows that the key has a retry timer at delay 0. Only
-/// [`MessageDeferHandler::cover`] makes it.
+/// [`MessageDeferHandler::cover`] makes it. It is a type and not a comment, so
+/// each place that makes a token names its timer write.
 #[derive(Debug)]
 struct Covered(());
 
@@ -126,8 +127,8 @@ where
     ///
     /// The removal repeats until it succeeds or shutdown starts. A rejection
     /// or shutdown leaves the entries to the retry timer of the key. That
-    /// fire meets the head again, and its own hook removes it. An empty
-    /// queue clears the retry timer.
+    /// fire meets the head again, and its own hook repeats the removal. An
+    /// empty queue clears the retry timer.
     pub(super) async fn complete<C: EventContext>(&self, context: &C, completed: Completed) {
         let Completed {
             key,
