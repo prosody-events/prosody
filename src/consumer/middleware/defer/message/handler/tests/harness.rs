@@ -275,24 +275,22 @@ impl TestHarness {
 
         let trigger = Trigger::for_testing(key.clone(), trigger_time, TimerType::DeferredMessage);
 
-        let result = self.handler.on_timer(key_context, trigger, demand).await;
+        let result = self
+            .handler
+            .on_timer(key_context.clone(), trigger, demand)
+            .await;
 
-        match &event.outcome {
-            TimerOutcome::Success
-            | TimerOutcome::Transient { .. }
-            | TimerOutcome::LoaderPermanent
-            | TimerOutcome::LoaderTransient { .. } => {
-                if let Err(e) = result {
-                    return Err(eyre!("Timer failed unexpectedly: {e}"));
-                }
+        match (&event.outcome, &result) {
+            (TimerOutcome::Permanent, Ok(_)) => {
+                return Err(eyre!("Expected error for Permanent timer but got Ok"));
             }
-            TimerOutcome::Permanent => {
-                if result.is_ok() {
-                    return Err(eyre!("Expected error for Permanent timer but got Ok"));
-                }
-            }
+            (TimerOutcome::Permanent, Err(_)) | (_, Ok(_)) => {}
+            (_, Err(e)) => return Err(eyre!("Timer failed unexpectedly: {e}")),
         }
 
+        // Settle commits the fire, then fires the commit hook, which removes
+        // the completed message.
+        self.handler.after_commit(key_context, result).await;
         Ok(())
     }
 

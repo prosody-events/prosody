@@ -13,46 +13,20 @@ const TOMBSTONE_COUNT: i64 = 5_000;
 async fn test_get_next_skips_low_offset_tombstones() -> color_eyre::Result<()> {
     let store = build_store().await?;
     let k = key("tombstone-msg");
-    let segment_id = store.segment_id().await?;
-    let ttl = store.store.base_ttl();
 
-    // Seed the graveyard: INSERT + raw DELETE at low offsets, leaving
-    // tombstones without touching `next_offset`.
-    for offset in 0..TOMBSTONE_COUNT {
-        let offset = Offset::from(offset);
+    // Seed the graveyard as a drained queue leaves it: defer every offset,
+    // then complete each one below the live offset. Each completion writes
+    // one prefix range tombstone.
+    store.defer_first_message(&k, Offset::from(0_i64)).await?;
+    for offset in 1..=TOMBSTONE_COUNT {
         store
-            .session()
-            .execute_unpaged(
-                &store.queries.insert_deferred_message_without_retry_count,
-                (&segment_id, k.as_ref(), offset, ttl),
-            )
-            .await?;
-        store
-            .session()
-            .execute_unpaged(
-                &store.queries.remove_deferred_message,
-                (&segment_id, k.as_ref(), offset),
-            )
+            .append_deferred_message(&k, Offset::from(offset))
             .await?;
     }
-
-    // Live row + `next_offset` above the tombstone band — the
-    // post-FIFO-completion shape that triggers the bug.
+    for offset in 0..TOMBSTONE_COUNT {
+        store.complete_through(&k, Offset::from(offset), 0).await?;
+    }
     let live_offset = Offset::from(TOMBSTONE_COUNT);
-    store
-        .session()
-        .execute_unpaged(
-            &store.queries.insert_deferred_message_with_retry_count,
-            (
-                &segment_id,
-                k.as_ref(),
-                live_offset,
-                0_i32,
-                live_offset,
-                ttl,
-            ),
-        )
-        .await?;
     store.cache.remove(&k);
 
     // Forward `LIMIT 1` walked the graveyard; reverse `LIMIT 1`

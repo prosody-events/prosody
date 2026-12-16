@@ -57,20 +57,13 @@ cassandra_queries! {
             TABLE_DEFERRED_OFFSETS
         ),
 
-        /// UNLOGGED BATCH — FIFO `complete_retry_success`: DELETE + advance `next_offset` + reset `retry_count = 0`.
-        batch_complete_retry: (
+        /// UNLOGGED BATCH — `complete_through`: one range delete of the
+        /// offsets up to the bound, and the successor as `next_offset` with its
+        /// `retry_count`.
+        batch_complete_through: (
             "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_offset = ?, retry_count = 0 WHERE segment_id = ? AND key = ?; \
-             APPLY BATCH",
-            TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
-        /// UNLOGGED BATCH — non-FIFO `complete_retry_success`: DELETE + reset `retry_count = 0`, `next_offset` unchanged.
-        batch_complete_retry_no_advance: (
-            "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET retry_count = 0 WHERE segment_id = ? AND key = ?; \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset <= ?; \
+             UPDATE $keyspace.{} USING TTL ? SET next_offset = ?, retry_count = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
         ),
@@ -82,21 +75,6 @@ cassandra_queries! {
              UPDATE $keyspace.{} USING TTL ? SET next_offset = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
-        /// UNLOGGED BATCH — min-removal repair: DELETE + update `next_offset` to successor.
-        batch_remove_and_repair_next: (
-            "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_offset = ? WHERE segment_id = ? AND key = ?; \
-             APPLY BATCH",
-            TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
-        /// Removes a specific clustering row (primitive, non-min removal).
-        remove_deferred_message: (
-            "DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?",
-            TABLE_DEFERRED_OFFSETS
         ),
 
         /// Deletes the entire partition including static columns.

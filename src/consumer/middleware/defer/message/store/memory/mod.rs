@@ -2,8 +2,8 @@
 //!
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
-use super::MessageDeferStore;
 use super::provider::MessageDeferStoreProvider;
+use super::{MessageDeferStore, MessageRetryCompletionResult};
 use crate::{Key, Offset, Partition, Topic};
 
 #[cfg(test)]
@@ -113,21 +113,30 @@ impl MessageDeferStore for MemoryMessageDeferStore {
         Ok(())
     }
 
-    async fn remove_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
-        // Drop the entry when its last offset is removed. Once all deferred
-        // messages for a key are processed, the entry is dead state
-        // (retry_count = 0 ≡ retry_count absent), matching Cassandra's
-        // delete_key on min-only-row removal. Atomic via remove_if_async.
-        let _ = self
-            .inner
+    async fn complete_through(
+        &self,
+        key: &Key,
+        through: Offset,
+        retry_count: u32,
+    ) -> Result<MessageRetryCompletionResult, Self::Error> {
+        // An entry without offsets is dead state, as Cassandra's `delete_key`
+        // leaves it. `remove_if_async` drops it atomically.
+        let mut remains = false;
+        self.inner
             .deferred
-            .remove_if_async(key.as_ref(), |(offsets, _)| {
-                offsets.remove(&offset);
-                offsets.is_empty()
+            .remove_if_async(key.as_ref(), |(offsets, count)| {
+                offsets.retain(|&offset| offset > through);
+                *count = retry_count;
+                remains = !offsets.is_empty();
+                !remains
             })
             .await;
 
-        Ok(())
+        Ok(if remains {
+            MessageRetryCompletionResult::MoreMessages
+        } else {
+            MessageRetryCompletionResult::Completed
+        })
     }
 
     async fn set_retry_count(&self, key: &Key, retry_count: u32) -> Result<(), Self::Error> {

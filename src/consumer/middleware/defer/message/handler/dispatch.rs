@@ -1,6 +1,8 @@
+use std::ops::ControlFlow;
+
 use tracing::debug;
 
-use super::{MessageDeferHandler, MessageDeferOutput};
+use super::{Completed, HandlerResult, MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
@@ -29,7 +31,7 @@ where
         context: C,
         message: ConsumerMessage<H::MessagePayload>,
         demand_type: DemandType,
-    ) -> Result<MessageDeferOutput<T::Output, T::Error>, DeferError<M::Error, T::Error, L::Error>>
+    ) -> HandlerResult<MessageDeferOutput<T::Output, T::Error>, T, M, L>
     where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
@@ -47,7 +49,8 @@ where
                 .await;
         }
 
-        // Not deferred: call the handler. Defer a transient failure when enabled.
+        // Not deferred: call the handler. Defer a transient failure when
+        // enabled.
         let record = H::decoded(&message);
         let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
             Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
@@ -58,7 +61,8 @@ where
             return Err(DeferError::Handler(error));
         }
 
-        // Gate only the initial deferral. Always defer later transient failures again.
+        // Gate only the initial deferral. Always defer later transient failures
+        // again.
         if !self.config.enabled {
             debug!(
                 key = %record.meta().key,
@@ -93,7 +97,7 @@ where
     D: DeferralDecider,
     L::Payload: crate::EventIdentity,
 {
-    type Error = DeferError<M::Error, T::Error, L::Error>;
+    type Error = DeferError<M::Error, T::Error, L::Error, Completed>;
     /// Encodes the inner's outcome; drives apply-hook routing. See
     /// [`MessageDeferOutput`] and the module-level apply-hooks section.
     type Output = MessageDeferOutput<T::Output, T::Error>;
@@ -178,23 +182,24 @@ where
             return Ok(MessageDeferOutput::NoInner);
         };
 
-        let Some(message) = self
+        let message = match self
             .load_deferred_message(&context, message_key, offset, retry_count)
             .await?
-        else {
-            // Loader handled the failure (retry rescheduled, queue advanced
-            // past a permanent skip, or key-mismatch skip) — inner did not
+        {
+            ControlFlow::Continue(message) => message,
+            // The loader handled the failure: it rescheduled a retry, or it
+            // skips a permanent failure or a key mismatch. The inner did not
             // run for this dispatch.
-            return Ok(MessageDeferOutput::NoInner);
+            ControlFlow::Break(output) => return Ok(output),
         };
 
         // The exactly-one set site of the reload identity override:
         // immediately after the load succeeds and before the inner dispatch,
         // so the dedup filter inside this dispatch and the settle boundary's
         // marker record both read the RELOADED message's id while the
-        // session stages under the timer's EventRef. Last-wins by design: a
-        // retry re-dispatch of this same timer after a durable queue advance
-        // loads the next head and re-points the override at it.
+        // session stages under the timer's EventRef. Each load sets it, so a
+        // retry re-dispatch of this timer records the head that its final
+        // attempt loaded.
         if let Ok(marker) = context.marker_identity() {
             let identity = DedupIdentity {
                 version: &self.dedup_version,
@@ -248,25 +253,43 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         // Apply-hook routing (see module docs):
-        // - Inner(o):    inner ran and succeeded           -> after_commit(Ok)
-        // - NoInner:     no inner dispatch happened        -> suppress
-        // - Deferred(e): inner ran, transient err deferred -> after_abort(Err(e))
-        //   (retry coming)
-        // - Handler(e):  inner ran and surfaced an error   -> after_commit(Err)
-        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner hook
-        //   regardless of whether the inner ran on this dispatch. These errors classify
-        //   as Transient (see `DeferError::classify_error`) so the outer retry layer
-        //   will redrive the whole stack; consistency lives in the failed Result, not
-        //   in the hook. Apply hooks are best-effort — see
-        //   `FallibleHandler::after_commit` docs.
+        // - Inner(o):       inner ran and succeeded          ->
+        //   after_commit(Ok)
+        // - Reloaded(o, c): remove the message, then         ->
+        //   after_commit(Ok)
+        // - Skipped(c):     remove the message, suppress the inner hook
+        // - NoInner:        no inner dispatch happened       -> suppress
+        // - Deferred(e):    inner ran, transient err deferred ->
+        //   after_abort(Err(e)) (retry coming)
+        // - Handler(e):     inner ran and surfaced an error  ->
+        //   after_commit(Err)
+        // - Rejected(e, c): remove the message, then         ->
+        //   after_commit(Err)
+        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner
+        //   hook regardless of whether the inner ran on this dispatch. These
+        //   errors classify as Transient (see `DeferError::classify_error`) so
+        //   the outer retry layer will redrive the whole stack; consistency
+        //   lives in the failed Result, not in the hook. Apply hooks are
+        //   best-effort — see `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
+            }
+            Ok(MessageDeferOutput::Reloaded(output, completed)) => {
+                self.complete(&context, completed).await;
+                self.handler.after_commit(context, Ok(output)).await;
+            }
+            Ok(MessageDeferOutput::Skipped(completed)) => {
+                self.complete(&context, completed).await;
             }
             Ok(MessageDeferOutput::Deferred(error)) => {
                 self.handler.after_abort(context, Err(error)).await;
             }
             Err(DeferError::Handler(error)) => {
+                self.handler.after_commit(context, Err(error)).await;
+            }
+            Err(DeferError::Rejected(error, completed)) => {
+                self.complete(&context, completed).await;
                 self.handler.after_commit(context, Err(error)).await;
             }
             Ok(MessageDeferOutput::NoInner) | Err(_) => {}
@@ -277,19 +300,23 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Symmetric to after_commit. Two notes:
-        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the outer
-        //     commit/abort decision (a retry is coming via the deferred timer).
-        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
-        //     purpose; the outer retry redrives the stack. See after_commit.
+        // Symmetric to after_commit. Three notes:
+        //   - An aborted fire drops its `Completed` token, so its messages stay
+        //     in the queue and run again.
+        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the
+        //     outer commit/abort decision (a retry is coming via the deferred
+        //     timer).
+        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook
+        //     on purpose; the outer retry redrives the stack. See after_commit.
         match result {
-            Ok(MessageDeferOutput::Inner(output)) => {
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
                 self.handler.after_abort(context, Ok(output)).await;
             }
-            Ok(MessageDeferOutput::Deferred(error)) | Err(DeferError::Handler(error)) => {
+            Ok(MessageDeferOutput::Deferred(error))
+            | Err(DeferError::Handler(error) | DeferError::Rejected(error, _)) => {
                 self.handler.after_abort(context, Err(error)).await;
             }
-            Ok(MessageDeferOutput::NoInner) | Err(_) => {}
+            Ok(MessageDeferOutput::NoInner | MessageDeferOutput::Skipped(_)) | Err(_) => {}
         }
     }
 

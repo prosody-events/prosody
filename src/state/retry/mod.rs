@@ -22,7 +22,7 @@ pub(crate) enum StepOutcome<R, E> {
 #[derive(Clone, Copy)]
 pub(crate) struct Step<'a> {
     /// What the step does, as a verb phrase such as `commit the staged
-    /// changes`.
+    /// keyed-state changes`.
     pub(crate) action: &'static str,
     /// The key, for a step that runs outside the event's span.
     pub(crate) key: Option<&'a Key>,
@@ -69,7 +69,7 @@ where
             alert.level(category),
             key = step.key.map(display),
             collection = step.collection,
-            "Prosody cannot {} for keyed state: {error:#}. {next}",
+            "Prosody cannot {}: {error:#}. {next}",
             step.action,
         );
         if category == ErrorCategory::Permanent {

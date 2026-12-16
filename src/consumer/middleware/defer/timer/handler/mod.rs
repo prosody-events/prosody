@@ -191,8 +191,8 @@ where
         // - Deferred(e):  inner ran, transient err swallowed by defer ->
         //   after_abort(Err(e)) (a retry is coming)
         // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no inner apply
-        //   work to forward -> suppress.
+        // - Store/Timer/...: defer-layer error before/after inner work; no
+        //   inner apply work to forward -> suppress.
         match result {
             Ok(TimerDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
@@ -278,6 +278,7 @@ where
             Ok(TimerDeferOutput::Inner(output)) => T::settlement(Ok(output)),
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
+            Err(DeferError::Rejected(_, never)) => match *never {},
             // `Deferred`/`NoInner` — parked for retry / queued behind /
             // orphan cleanup: the outcome lives in the defer queue, so
             // nothing here may stage or record. The error rows are the defer

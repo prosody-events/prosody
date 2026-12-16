@@ -98,7 +98,7 @@ where
                         let state = admission_step(
                             scope,
                             key,
-                            "read a collection marker during admission",
+                            "read a collection marker during keyed-state admission",
                             Some(id.name()),
                             || self.inner.cell.marker_state(&id),
                         )
@@ -219,7 +219,8 @@ where
             resolutions.push((collection.clone(), marker.clone(), decision));
         }
 
-        // Owned shared handles avoid higher-ranked closures and large future buffers.
+        // Owned shared handles avoid higher-ranked closures and large future
+        // buffers.
         stream::iter(resolutions)
             .map(|(collection, marker, decision)| {
                 cooperative(async move {
@@ -282,7 +283,7 @@ where
         let resolved = admission_step(
             scope,
             key,
-            "resolve a collection marker during admission",
+            "resolve a collection marker during keyed-state admission",
             name,
             || resolve_event_marker(&self.inner.cell, collection, &marker, decision),
         )
@@ -292,7 +293,7 @@ where
             admission_step(
                 scope,
                 key,
-                "roll back a partial commit during admission",
+                "roll back a partial commit during keyed-state admission",
                 name,
                 || {
                     resolve_event_marker(
@@ -345,7 +346,8 @@ where
                 }
             }
             EventRef::Timer(_) => {
-                // Attempts at one coordinate share durable rows. Retire them in order.
+                // Attempts at one coordinate share durable rows. Retire them in
+                // order.
                 for &other in sources {
                     if let EventRef::Timer(timer) = other
                         && same_timer_coordinate(source, other)
@@ -353,7 +355,7 @@ where
                         admission_step(
                             scope,
                             key,
-                            "retire a finished timer during admission",
+                            "retire a finished timer during keyed-state admission",
                             None,
                             || timers.retire_committed(key, timer),
                         )
@@ -390,7 +392,7 @@ where
                 let tag = admission_step(
                     scope,
                     key,
-                    "read a timer in the legacy format during admission",
+                    "read a timer in the legacy format during keyed-state admission",
                     None,
                     || timers.current_timer_tag(key, timer.time, timer.timer_type),
                 )

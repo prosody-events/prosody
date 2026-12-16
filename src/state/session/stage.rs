@@ -104,17 +104,17 @@ async fn stage_collection<B: StateBackend, L>(
             let id = &id;
             // Read each surviving cell's committed base in per-section batches.
             // `lower` is the pre-overlay store.
-            // The committed projection of a cell this event staged is its `prev`.
-            // Thus, a retry re-stages over the same base (idempotent).
-            // A `Set` cell in a cleared section keeps its committed pre-clear `prev` this
-            // way.
+            // The committed projection of a cell this event staged is its
+            // `prev`. Thus, a retry re-stages over the same base (idempotent).
+            // A `Set` cell in a cleared section keeps its committed pre-clear
+            // `prev` this way.
 
-            // `cooperative` adds a yield point per batch. `buffered` preserves order and
-            // bounds concurrency; order is inert here because marker and clear
-            // freezing sort internally and settle is row-disjoint. Drop cells that a
-            // section clear subsumes first, so the batch stays row-disjoint.
-            // Size the buffer once from the pre-filter snapshot; the filter can only
-            // shrink it.
+            // `cooperative` adds a yield point per batch. `buffered` preserves
+            // order and bounds concurrency; order is inert here because marker
+            // and clear freezing sort internally and settle is row-disjoint.
+            // Drop cells that a section clear subsumes first, so the batch
+            // stays row-disjoint. Size the buffer once from the pre-filter
+            // snapshot; the filter can only shrink it.
             let capacity = cells.len();
             let survivors = cells
                 .into_iter()
@@ -237,8 +237,8 @@ pub(super) fn new_evidence<B: StateBackend, L>(
 ///
 /// Every collection stages concurrently, and each stage call returns before
 /// this function returns. A chunk write that failed or timed out can still
-/// reach the store after a restore reads the markers. Such a write carries this stage
-/// id, which no `Committed` row certifies. It returns `None` when no
+/// reach the store after a restore reads the markers. Such a write carries this
+/// stage id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
 async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
@@ -342,7 +342,7 @@ pub(super) async fn abort_stages<S: CellStore>(
                     registry.ttl_for(*kind, name),
                 );
                 let step = Step {
-                    action: "restore the collections of a rejected stage",
+                    action: "restore the keyed-state collections of a rejected stage",
                     key: None,
                     collection: Some(name.as_str()),
                     on_rejection: STAGED_CELLS_STAY,
@@ -382,7 +382,7 @@ pub(super) async fn resolve_collections<S: CellStore>(
             let staged = &collections[index];
             cooperative(async move {
                 let step = Step {
-                    action: "commit the staged changes",
+                    action: "commit the staged keyed-state changes",
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: "The store rejected the changes. The event cannot finish until \
@@ -418,7 +418,7 @@ pub(super) async fn abort_collections<S: CellStore>(
             let staged = &collections[index];
             cooperative(async move {
                 let step = Step {
-                    action: "restore the staged changes",
+                    action: "restore the staged keyed-state changes",
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: STAGED_CELLS_STAY,

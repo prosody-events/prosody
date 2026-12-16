@@ -17,7 +17,7 @@ use tracing::Instrument;
 
 /// The stage step of a checkpoint.
 const STAGE: Step<'static> = Step {
-    action: "stage the changes of a checkpoint",
+    action: "stage the keyed-state changes of a checkpoint",
     key: None,
     collection: None,
     on_rejection: "The store rejected the changes. Prosody restores the touched collections and \

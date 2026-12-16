@@ -52,8 +52,9 @@ fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
 
                 // Legacy partitions seeded with clustering rows but no
                 // `next_offset` only get repaired lazily, the first time an op
-                // reaches the read path. Until then I1 cannot hold (`next_offset`
-                // is still NULL), so we hold the key pending and skip its checks.
+                // reaches the read path. Until then I1 cannot hold
+                // (`next_offset` is still NULL), so we hold the key pending and
+                // skip its checks.
                 if matches!(op, DeferOperation::SeedLegacy { .. }) {
                     pending_legacy.insert(key);
                     continue;
@@ -112,10 +113,9 @@ fn key_index_of(op: &DeferOperation) -> usize {
         | DeferOperation::DeleteKey(i) => *i,
         DeferOperation::DeferFirst { key_index, .. }
         | DeferOperation::DeferAdditional { key_index, .. }
-        | DeferOperation::CompleteRetrySuccess { key_index, .. }
+        | DeferOperation::CompleteThrough { key_index, .. }
         | DeferOperation::IncrementRetryCount { key_index, .. }
         | DeferOperation::Append { key_index, .. }
-        | DeferOperation::Remove { key_index, .. }
         | DeferOperation::SetRetryCount { key_index, .. }
         | DeferOperation::SeedLegacy { key_index, .. } => *key_index,
     }
@@ -143,9 +143,13 @@ async fn apply_op(
                 .defer_additional_message(&kcs[*key_index].key, *offset)
                 .await?;
         }
-        DeferOperation::CompleteRetrySuccess { key_index, offset } => {
+        DeferOperation::CompleteThrough {
+            key_index,
+            through,
+            retry_count,
+        } => {
             store
-                .complete_retry_success(&kcs[*key_index].key, *offset)
+                .complete_through(&kcs[*key_index].key, *through, *retry_count)
                 .await?;
         }
         DeferOperation::IncrementRetryCount {
@@ -159,11 +163,6 @@ async fn apply_op(
         DeferOperation::Append { key_index, offset } => {
             store
                 .append_deferred_message(&kcs[*key_index].key, *offset)
-                .await?;
-        }
-        DeferOperation::Remove { key_index, offset } => {
-            store
-                .remove_deferred_message(&kcs[*key_index].key, *offset)
                 .await?;
         }
         DeferOperation::SetRetryCount {

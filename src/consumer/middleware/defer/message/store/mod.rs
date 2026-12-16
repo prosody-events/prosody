@@ -27,11 +27,10 @@ pub use cassandra::{CassandraMessageDeferStore, CassandraMessageDeferStoreProvid
 pub use memory::{MemoryMessageDeferStore, MemoryMessageDeferStoreProvider};
 pub use provider::MessageDeferStoreProvider;
 
-/// Outcome of completing a successful retry.
+/// Outcome of [`complete_through`](MessageDeferStore::complete_through).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRetryCompletionResult {
-    /// The queue keeps more messages and the retry count is 0. Read the new
-    /// head with
+    /// The queue keeps more messages. Read the new head with
     /// [`get_next_deferred_message`](MessageDeferStore::get_next_deferred_message).
     MoreMessages,
 
@@ -51,8 +50,9 @@ pub enum MessageRetryCompletionResult {
 ///   [`defer_additional_message`](Self::defer_additional_message) for
 ///   subsequent
 /// - Messages retry in offset order; retry count applies to queue head
-/// - [`complete_retry_success`](Self::complete_retry_success) advances queue or
-///   deletes key
+/// - The stored head is the minimum live offset after every write
+/// - [`complete_through`](Self::complete_through) removes a prefix of the
+///   queue, or deletes the key when no offset remains
 pub trait MessageDeferStore: Clone + Send + Sync + 'static {
     /// Error type. Must implement [`ClassifyError`] for retry decisions.
     type Error: Error + ClassifyError + Send + Sync + 'static;
@@ -81,25 +81,15 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
         async move { self.append_deferred_message(key, offset).await }
     }
 
-    /// Removes offset after successful processing; resets retry count or
-    /// deletes key.
-    fn complete_retry_success(
+    /// Removes each offset up to `through`, sets the retry count of the
+    /// entry after them to `retry_count`, and deletes the key when no offset
+    /// remains.
+    fn complete_through(
         &self,
         key: &Key,
-        offset: Offset,
-    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
-        async move {
-            self.remove_deferred_message(key, offset).await?;
-
-            if self.get_next_deferred_message(key).await?.is_some() {
-                self.set_retry_count(key, 0).await?;
-                Ok(MessageRetryCompletionResult::MoreMessages)
-            } else {
-                self.delete_key(key).await?;
-                Ok(MessageRetryCompletionResult::Completed)
-            }
-        }
-    }
+        through: Offset,
+        retry_count: u32,
+    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send;
 
     /// Increments retry count after failed attempt; returns new count.
     fn increment_retry_count(
@@ -136,13 +126,6 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
 
     /// Low-level: appends offset without touching retry count.
     fn append_deferred_message(
-        &self,
-        key: &Key,
-        offset: Offset,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Low-level: removes offset without cleanup.
-    fn remove_deferred_message(
         &self,
         key: &Key,
         offset: Offset,

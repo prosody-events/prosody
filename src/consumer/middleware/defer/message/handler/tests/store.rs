@@ -1,6 +1,6 @@
 //! Store faults for deferred-message traces.
 
-use super::super::super::store::MessageDeferStore;
+use super::super::super::store::{MessageDeferStore, MessageRetryCompletionResult};
 use super::context::TimerCapture;
 use crate::{Key, Offset};
 use std::future::Future;
@@ -23,8 +23,8 @@ pub enum StoreOp {
     IncrementRetryCount,
     /// Reads the queue head.
     GetNext,
-    /// Removes one message.
-    Remove,
+    /// Removes the completed messages.
+    Complete,
     /// Deletes the key.
     DeleteKey,
 }
@@ -37,7 +37,7 @@ impl Arbitrary for StoreOp {
             Self::DeferAdditional,
             Self::IncrementRetryCount,
             Self::GetNext,
-            Self::Remove,
+            Self::Complete,
             Self::DeleteKey,
         ];
         ops[usize::arbitrary(g) % ops.len()]
@@ -172,11 +172,16 @@ impl<S: MessageDeferStore> MessageDeferStore for FailableStore<S> {
         .await
     }
 
-    async fn remove_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
+    async fn complete_through(
+        &self,
+        key: &Key,
+        through: Offset,
+        retry_count: u32,
+    ) -> Result<MessageRetryCompletionResult, Self::Error> {
         self.write(
-            StoreOp::Remove,
+            StoreOp::Complete,
             key,
-            self.inner.remove_deferred_message(key, offset),
+            self.inner.complete_through(key, through, retry_count),
         )
         .await
     }

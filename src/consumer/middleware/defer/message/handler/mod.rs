@@ -7,12 +7,20 @@
 //!
 //! 1. **Ordering**: Messages for a key are processed in offset order.
 //!
-//! 2. **Completion**: A key with a non-empty deferred queue has a scheduled
-//!    retry timer. Every queue write follows the timer write that covers it. A
-//!    failed timer write leaves the queue unchanged, and the redelivery repeats
-//!    the step.
+//! 2. **Coverage**: A key with a non-empty deferred queue has a scheduled retry
+//!    timer. Every queue write follows the timer write that covers it. A failed
+//!    timer write leaves the queue unchanged, and the redelivery repeats the
+//!    step.
 //!
-//! 3. **Deferral**: When enabled, all transient errors are deferred. Once
+//! 3. **Completion**: A queue entry leaves the queue only after settle recorded
+//!    the dedup id of its fire, when it could, and tried the trigger commit. A
+//!    [`Completed`] token enforces this: the fire moves it into its result, and
+//!    only the commit hook spends it. A crash or shutdown before the removal
+//!    leaves the entry. The next fire meets it again, and the dedup filter
+//!    skips it when its id has a record. So a discard is final only after the
+//!    removal, and its log and its `message_failed` event can repeat.
+//!
+//! 4. **Deferral**: When enabled, all transient errors are deferred. Once
 //!    deferred, transient errors always re-defer (config/decider only gate
 //!    initial deferral).
 //!
@@ -23,18 +31,28 @@
 //! [`MessageDeferOutput`] encodes the routing:
 //!
 //! * `Inner` — inner ran; forward the framework's chosen hook.
+//! * `Reloaded` — inner ran on a deferred message. `after_commit` removes the
+//!   message from the queue, then forwards `after_commit(Ok(..))`.
+//!   `after_abort` keeps the message and forwards `after_abort(Ok(..))`.
 //! * `Deferred` — inner ran and returned a transient error that we captured for
 //!   retry. Both hooks route to `after_abort(Err(..))`: a retry is coming even
 //!   though the dispatch's offset itself commits.
-//! * `NoInner` — inner did not run (queue-append, orphan-timer, loader failure,
-//!   key-mismatch); suppress both hooks.
+//! * `Skipped` — inner did not run, because a deferred message cannot load or
+//!   belongs to another key. `after_commit` removes it from the queue. Both
+//!   inner hooks stay suppressed.
+//! * `NoInner` — inner did not run (queue-append, orphan-timer, transient
+//!   loader failure); suppress both hooks.
+//!
+//! The error [`DeferError::Rejected`] is the permanent error of a deferred
+//! message. `after_commit` removes the message, then forwards
+//! `after_commit(Err(..))`. `after_abort` keeps the message.
 
 use super::store::{MessageDeferStore, MessageDeferStoreProvider};
 use crate::JsonCodec;
 use crate::consumer::ConsumerConfiguration;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::{DeferralDecider, FailureTracker};
-use crate::consumer::middleware::defer::error::{DeferError, DeferInitError};
+use crate::consumer::middleware::defer::error::{DeferError, DeferInitError, DeferResult};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -44,12 +62,24 @@ use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::{ConsumerGroup, Partition, Topic};
 use std::sync::Arc;
 
+mod complete;
 mod dispatch;
 mod operations;
+
+pub use complete::Completed;
 
 /// Property-based tests for defer handler invariants.
 #[cfg(test)]
 pub mod tests;
+
+/// The result of a [`MessageDeferHandler`] operation.
+type HandlerResult<X, T, M, L> = DeferResult<
+    X,
+    <M as MessageDeferStore>::Error,
+    <T as FallibleHandler>::Error,
+    <L as MessageLoader>::Error,
+    Completed,
+>;
 
 /// Output of [`MessageDeferHandler`] dispatches; drives apply-hook routing.
 ///
@@ -60,8 +90,14 @@ pub mod tests;
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
-    /// Inner did not run (queue-append, orphan-timer, loader failure,
-    /// key-mismatch) — suppress both apply hooks.
+    /// Inner ran on a deferred message and produced an output. The commit
+    /// hook removes the message from the queue.
+    Reloaded(O, Completed),
+    /// Inner did not run, because a deferred message cannot load or belongs
+    /// to another key. The commit hook removes it from the queue.
+    Skipped(Completed),
+    /// Inner did not run (queue-append, orphan-timer, transient loader
+    /// failure) — suppress both apply hooks.
     NoInner,
     /// Inner ran and returned a transient error captured for retry. Both
     /// apply hooks fire `after_abort(Err(E))`: the retry will re-dispatch
@@ -259,16 +295,24 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(MessageDeferOutput::Inner(output)) => T::settlement(Ok(output)),
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
+                T::settlement(Ok(output))
+            }
             // Inner ran and its error surfaced.
-            Err(DeferError::Handler(error)) => T::settlement(Err(error)),
-            // `Deferred`/`NoInner` — parked for retry / queued behind /
-            // handled at the load layer: the outcome lives in the defer
+            Err(DeferError::Handler(error) | DeferError::Rejected(error, _)) => {
+                T::settlement(Err(error))
+            }
+            // `Deferred`/`Skipped`/`NoInner` — parked for retry / handled at
+            // the load layer / queued behind: the outcome lives in the defer
             // queue, so nothing here may stage or record — the reload must
             // re-run unfiltered. The error rows are the defer layer's own
             // rescue failing (store/timer/loader/backoff computation) — a
             // layer failure, never the event's outcome.
-            Ok(MessageDeferOutput::Deferred(_) | MessageDeferOutput::NoInner)
+            Ok(
+                MessageDeferOutput::Deferred(_)
+                | MessageDeferOutput::Skipped(_)
+                | MessageDeferOutput::NoInner,
+            )
             | Err(
                 DeferError::Store(_)
                 | DeferError::Timer(_)
