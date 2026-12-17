@@ -50,7 +50,9 @@ impl DeferModel {
     pub fn apply(&mut self, op: &DeferOperation, key_components: &[TestKeyComponents]) {
         match op {
             // Queries don't modify state
-            DeferOperation::GetNext(_) | DeferOperation::IsDeferred(_) => {}
+            DeferOperation::GetNext(_)
+            | DeferOperation::IsDeferred(_)
+            | DeferOperation::OffsetsAfter { .. } => {}
 
             // Compound operations
             DeferOperation::DeferFirst { key_index, offset } => {
@@ -175,6 +177,18 @@ impl DeferModel {
                     .next()
                     .map(|&offset| (offset, retry_count.unwrap_or(0)))
             })
+    }
+
+    /// The live offsets of a key above `after`, in order, at most `limit`.
+    #[must_use]
+    pub fn offsets_after(&self, key: &Key, after: Offset, limit: usize) -> Vec<Offset> {
+        self.offsets(key)
+            .into_iter()
+            .flatten()
+            .filter(|&&offset| offset > after)
+            .take(limit)
+            .copied()
+            .collect()
     }
 
     /// Checks if a key is deferred.

@@ -82,6 +82,12 @@ impl<P: Send + Sync + 'static> MemoryLoader<P> {
         Self::with_capacity_and_spans(capacity, SpanRelation::default())
     }
 
+    /// The count of permits that no loaded record holds.
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
     fn with_capacity_and_spans(capacity: usize, message_spans: SpanRelation) -> Self {
         Self {
             messages: Arc::new(RwLock::new(HashMap::default())),

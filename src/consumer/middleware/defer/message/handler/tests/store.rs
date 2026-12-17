@@ -23,6 +23,8 @@ pub enum StoreOp {
     IncrementRetryCount,
     /// Reads the queue head.
     GetNext,
+    /// Reads the offsets after the queue head.
+    OffsetsAfter,
     /// Removes the completed messages.
     Complete,
     /// Deletes the key.
@@ -151,6 +153,20 @@ impl<S: MessageDeferStore> MessageDeferStore for FailableStore<S> {
         self.check(StoreOp::GetNext)?;
         self.inner
             .get_next_deferred_message(key)
+            .await
+            .map_err(FailableStoreError::Inner)
+    }
+
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        after: Offset,
+        limit: usize,
+        into: &mut (impl Extend<Offset> + Send),
+    ) -> Result<(), Self::Error> {
+        self.check(StoreOp::OffsetsAfter)?;
+        self.inner
+            .offsets_after(key, after, limit, into)
             .await
             .map_err(FailableStoreError::Inner)
     }

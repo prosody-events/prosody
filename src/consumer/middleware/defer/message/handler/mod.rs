@@ -24,16 +24,28 @@
 //!    deferred, transient errors always re-defer (config/decider only gate
 //!    initial deferral).
 //!
+//! # Reload runs
+//!
+//! A fire of a key's retry timer reloads the head of its queue. In pipeline
+//! mode, the partition sends the fire through `on_fire`, and the fire
+//! processes up to `max_run_length` queued messages as one run. Each other
+//! mode reloads the head alone, through `on_timer`. A call k of a run, for k
+//! of 2 or more, that fails with a transient error gets a failure record at
+//! once: the removal makes its message the head with retry count 1, and the
+//! retry timer waits for its first backoff.
+//!
 //! # Apply hooks
 //!
-//! The inner is invoked at most once per dispatch; retries arrive as new
-//! `on_timer` dispatches, each with their own apply-hook pairing.
-//! [`MessageDeferOutput`] encodes the routing:
+//! The inner is invoked at most once per dispatch, or once for each call of
+//! a reload run; retries arrive as new dispatches, each with their own
+//! apply-hook pairing. [`MessageDeferOutput`] encodes the routing:
 //!
 //! * `Inner` — inner ran; forward the framework's chosen hook.
-//! * `Reloaded` — inner ran on a deferred message. `after_commit` removes the
-//!   message from the queue, then forwards `after_commit(Ok(..))`.
-//!   `after_abort` keeps the message and forwards `after_abort(Ok(..))`.
+//! * `Reloaded` — inner ran on one or more deferred messages. `after_commit`
+//!   removes the messages from the queue, forwards `after_commit(Ok(..))` for
+//!   each call in offset order, and then `after_abort(Err(..))` for a
+//!   discarded call. `after_abort` keeps the messages and forwards
+//!   `after_abort` for each result, newest first.
 //! * `Deferred` — inner ran and returned a transient error that we captured for
 //!   retry. Both hooks route to `after_abort(Err(..))`: a retry is coming even
 //!   though the dispatch's offset itself commits.
@@ -53,6 +65,7 @@ use crate::consumer::ConsumerConfiguration;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::{DeferralDecider, FailureTracker};
 use crate::consumer::middleware::defer::error::{DeferError, DeferInitError, DeferResult};
+use crate::consumer::middleware::run::Outputs;
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -64,9 +77,12 @@ use std::sync::Arc;
 
 mod complete;
 mod dispatch;
+mod fire;
 mod operations;
+mod reload;
 
 pub use complete::Completed;
+pub(crate) use reload::Before;
 
 /// Property-based tests for defer handler invariants.
 #[cfg(test)]
@@ -90,9 +106,9 @@ type HandlerResult<X, T, M, L> = DeferResult<
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
-    /// Inner ran on a deferred message and produced an output. The commit
-    /// hook removes the message from the queue.
-    Reloaded(O, Completed),
+    /// Inner ran on one or more deferred messages, and each call settles.
+    /// The commit hook removes the messages from the queue.
+    Reloaded(Reload<O, E>),
     /// Inner did not run, because a deferred message cannot load or belongs
     /// to another key. The commit hook removes it from the queue.
     Skipped(Completed),
@@ -103,6 +119,33 @@ pub enum MessageDeferOutput<O, E> {
     /// apply hooks fire `after_abort(Err(E))`: the retry will re-dispatch
     /// the same logical message.
     Deferred(E),
+}
+
+/// The calls of one fire of a deferred key that settle, and the queue
+/// entries that they complete.
+///
+/// A single reload has one output. A reload run has one output for each call
+/// that ran, in offset order, and the error of a later call that the leaf
+/// discarded. That call settles nothing, so it gets `after_abort`.
+#[derive(Debug)]
+pub struct Reload<O, E> {
+    outputs: Outputs<O>,
+    discarded: Option<E>,
+    completed: Completed,
+}
+
+impl<O, E> Reload<O, E> {
+    /// The result of a single reload: one call, and no discarded call.
+    fn single(output: O, completed: Completed) -> Self {
+        Self {
+            outputs: Outputs {
+                first: output,
+                rest: Vec::new(),
+            },
+            discarded: None,
+            completed,
+        }
+    }
 }
 
 /// Middleware that defers transiently-failed messages for timer-based retry.
@@ -295,9 +338,10 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
-                T::settlement(Ok(output))
-            }
+            Ok(MessageDeferOutput::Inner(output)) => T::settlement(Ok(output)),
+            // The first output carries the flushed objects of a run, so it
+            // settles every call.
+            Ok(MessageDeferOutput::Reloaded(reload)) => T::settlement(Ok(&reload.outputs.first)),
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error) | DeferError::Rejected(error, _)) => {
                 T::settlement(Err(error))

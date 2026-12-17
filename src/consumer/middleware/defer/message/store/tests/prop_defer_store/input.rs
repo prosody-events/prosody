@@ -37,6 +37,15 @@ pub enum DeferOperation {
     GetNext(usize),
     /// Check if a key is deferred.
     IsDeferred(usize),
+    /// Read the live offsets after one offset.
+    OffsetsAfter {
+        /// Index into `key_components`.
+        key_index: usize,
+        /// The offset before the first offset read.
+        after: Offset,
+        /// The most offsets to read.
+        limit: usize,
+    },
     /// Defer first message for a key (compound operation).
     DeferFirst {
         /// Index into `key_components`.
@@ -190,9 +199,18 @@ impl Arbitrary for DeferTestInput {
                 }
 
                 // Queries (20%)
-                60..=69 => {
-                    // GetNext (10%)
+                60..=64 => {
+                    // GetNext (5%)
                     DeferOperation::GetNext(key_index)
+                }
+                65..=69 => {
+                    // OffsetsAfter (5%), from a live offset as a fire reads
+                    let live = model.offsets(&key_components[key_index].key);
+                    DeferOperation::OffsetsAfter {
+                        key_index,
+                        after: through(g, live, offset),
+                        limit: usize::arbitrary(g) % 5,
+                    }
                 }
                 70..=79 => {
                     // IsDeferred (10%)
@@ -230,8 +248,9 @@ impl Arbitrary for DeferTestInput {
     }
 }
 
-/// The bound of a prefix removal: one of the `live` offsets, or an offset
-/// past the last. A key with no live offset takes `fallback`.
+/// One of the `live` offsets, or an offset past the last: the bound of a
+/// prefix removal, or the start of an offset read. A key with no live
+/// offset takes `fallback`.
 fn through(g: &mut Gen, live: Option<&BTreeSet<Offset>>, fallback: Offset) -> Offset {
     let Some(offsets) = live else {
         return fallback;

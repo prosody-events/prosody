@@ -5,7 +5,9 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource};
+use crate::consumer::middleware::run::{
+    Fire, FireHandler, Fired, RunHandler, RunOutcome, RunSource,
+};
 use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
 
@@ -86,6 +88,28 @@ where
 
     fn abort_alert(&self) -> Option<&RetryAlert> {
         Some(&self.aborts.message)
+    }
+}
+
+/// A fire is one run attempt. A failure that settles nothing runs the fire
+/// again, and the single reload after it gets its own retries.
+impl<T> FireHandler for RetryHandler<T>
+where
+    T: FireHandler,
+{
+    fn on_fire<C>(
+        &self,
+        context: C,
+        fire: Fire<'_>,
+    ) -> impl Future<Output = Fired<Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_fire(context, fire)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.timer)
     }
 }
 

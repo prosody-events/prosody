@@ -6,9 +6,16 @@
 //! removes the entries with the token, after settle committed the fire. An
 //! abandoned fire drops the token, so the entries stay, and the retry timer
 //! runs them again.
+//!
+//! The timer is at delay 0, or at the first backoff when the call of the
+//! entry after the completed entries failed with a transient error. The
+//! removal then sets the retry count of that entry to 1. A key has one retry
+//! timer, so one write covers the completed entries and backs off the failed
+//! one.
 
 use tracing::{debug, warn};
 
+use super::reload::FailedCall;
 use super::{HandlerResult, MessageDeferHandler};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::FallibleHandler;
@@ -35,21 +42,37 @@ const REMOVE: Step<'static> = Step {
 };
 
 /// The entries of one key's defer queue, up to one offset, that a fire
-/// completed. Only a fire that wrote the key's retry timer makes it. The fire
+/// completed, and the retry timer that the fire wrote for the entry after
+/// them. Only a fire that wrote the key's retry timer makes it. The fire
 /// moves it into its result, and the commit hook spends it on the removal. It
 /// is not `Clone`, so a fire removes its entries at most once.
 #[derive(Debug)]
 pub struct Completed {
     key: Key,
     through: Offset,
-    covered: Covered,
+    next: Next,
+}
+
+/// The retry timer that a fire wrote. It gives the retry count that the
+/// removal sets for the entry after the completed entries.
+#[derive(Debug)]
+enum Next {
+    /// The entry did not fail in this fire. Its retry count is 0.
+    Fresh(Covered),
+    /// The call of the entry failed in this fire. Its retry count is 1.
+    Failed(BackedOff),
 }
 
 /// Shows that the key has a retry timer at delay 0. Only
-/// [`MessageDeferHandler::cover`] makes it. It is a type and not a comment, so
-/// each place that makes a token names its timer write.
+/// [`MessageDeferHandler::cover`] makes it.
 #[derive(Debug)]
 struct Covered(());
+
+/// Shows that the key has a retry timer at the first backoff of a failed
+/// call. Only [`MessageDeferHandler::back_off`] makes it, and it consumes the
+/// [`FailedCall`].
+#[derive(Debug)]
+struct BackedOff(());
 
 #[cfg(test)]
 impl Completed {
@@ -58,7 +81,17 @@ impl Completed {
         Self {
             key,
             through,
-            covered: Covered(()),
+            next: Next::Fresh(Covered(())),
+        }
+    }
+}
+
+impl Next {
+    /// The retry count of the entry after the completed entries.
+    fn retry_count(&self) -> u32 {
+        match self {
+            Self::Fresh(Covered(())) => 0,
+            Self::Failed(BackedOff(())) => 1,
         }
     }
 }
@@ -117,7 +150,34 @@ where
         Ok(Completed {
             key: key.clone(),
             through,
-            covered: Covered(()),
+            next: Next::Fresh(Covered(())),
+        })
+    }
+
+    /// Writes the retry timer of `key` at the first backoff of the call that
+    /// `failed`, the call after the entries up to `through`. Returns the token
+    /// that completes those entries and gives the failed entry the retry
+    /// count of a single reload that failed once.
+    pub(super) async fn back_off<C: EventContext>(
+        &self,
+        context: &C,
+        key: &Key,
+        through: Offset,
+        failed: FailedCall,
+    ) -> HandlerResult<Completed, T, M, L> {
+        self.schedule_retry_timer(context, 1).await?;
+        debug!(
+            key = %key,
+            offset = failed.offset(),
+            topic = %self.topic,
+            partition = self.partition,
+            "The call of a deferred message failed in a run, so the message waits for its first \
+             backoff"
+        );
+        Ok(Completed {
+            key: key.clone(),
+            through,
+            next: Next::Failed(BackedOff(())),
         })
     }
 
@@ -130,11 +190,7 @@ where
     /// fire meets the head again, and its own hook repeats the removal. An
     /// empty queue clears the retry timer.
     pub(super) async fn complete<C: EventContext>(&self, context: &C, completed: Completed) {
-        let Completed {
-            key,
-            through,
-            covered: Covered(()),
-        } = completed;
+        let Completed { key, through, next } = completed;
         let step = Step {
             key: Some(&key),
             ..REMOVE
@@ -147,7 +203,10 @@ where
             &RetryAlert::default(),
             || context.is_shutdown(),
             step,
-            || self.store.complete_through(&key, through, 0),
+            || {
+                self.store
+                    .complete_through(&key, through, next.retry_count())
+            },
         )
         .await;
         if !matches!(

@@ -11,11 +11,7 @@
 //! run and the replays of a split, as the key manager drops its queue.
 
 use std::error::Error;
-use std::sync::LazyLock;
 
-use opentelemetry::KeyValue;
-use opentelemetry::global::meter;
-use opentelemetry::metrics::Histogram;
 use tracing::{Instrument, debug, debug_span};
 use uuid::Uuid;
 
@@ -28,7 +24,8 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    Remaining, RunHandler, RunOutcome, RunRecords, RunSource, SplitCause, abandons,
+    Origin, Remaining, RunHandler, RunOutcome, RunRecords, RunSource, SplitCause, abandons,
+    record_length,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -39,16 +36,6 @@ use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
-
-/// The length of each run, by how the run ended. The `end` attribute names
-/// the cut or the split cause, or is `complete`, `discarded`, `rerun`, or
-/// `abandoned`.
-static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
-    meter("prosody")
-        .u64_histogram("prosody.run.length")
-        .with_description("Records in each run of one key, by how the run ended")
-        .build()
-});
 
 /// How the sources of one run attempt resolved.
 enum Resolved<P> {
@@ -195,7 +182,7 @@ where
     let key = calls.key().clone();
     if repeats(calls.ids()) {
         let end = <&str>::from(SplitCause::RepeatedId);
-        LENGTH.record(calls.records().len() as u64, &[KeyValue::new("end", end)]);
+        record_length(calls.records().len(), end, Origin::Live);
         log_split(SplitCause::RepeatedId, calls.records()[0].record());
         return Some(Next::Replay(calls.into_sources()));
     }
@@ -248,7 +235,7 @@ where
         Resolved::Abandoned(_) => (length, "abandoned"),
     };
     kept.released = released;
-    LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
+    record_length(length, end, Origin::Live);
     debug!(length, released, "Prosody processed a run of records");
     let head = &kept.records[0];
     match resolved {

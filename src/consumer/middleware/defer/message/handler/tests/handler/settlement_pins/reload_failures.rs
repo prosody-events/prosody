@@ -1,8 +1,9 @@
 use super::*;
 use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::deduplication::DeduplicationError;
-use crate::consumer::middleware::defer::message::handler::Completed;
+use crate::consumer::middleware::defer::message::handler::{Completed, Reload};
 use crate::consumer::middleware::defer::message::store::MessageRetryCompletionResult;
+use crate::consumer::middleware::run::Outputs;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::timers::datetime::CompactDateTimeError;
 use std::convert::Infallible;
@@ -125,6 +126,16 @@ impl MessageDeferStore for TableStore {
         ready(Ok(()))
     }
 
+    fn offsets_after(
+        &self,
+        _key: &Key,
+        _after: Offset,
+        _limit: usize,
+        _into: &mut (impl Extend<Offset> + Send),
+    ) -> impl Future<Output = Result<(), StagingError>> {
+        ready(Ok(()))
+    }
+
     fn complete_through(
         &self,
         _key: &Key,
@@ -164,15 +175,36 @@ type Out = MessageDeferOutput<Option<Flushed<(), ()>>, DeduplicationError<LeafEr
 /// The error of [`Subject`].
 type TableErr = DeferError<StagingError, DeduplicationError<LeafErr>, MemoryLoaderError, Completed>;
 
+/// A row of the classification table: a label, a result, and its settlement.
+type Row = (&'static str, Result<Out, TableErr>, Settlement);
+
 /// The settlement classification table for the message-defer wrapper:
 /// every Output and error variant. The delegating rows are proven to
 /// delegate by routing through the dedup wrapper's own table (`Inner
 /// None` reaches dedup's `Bypassed`, never a hardcoded `Final`).
 #[test]
 fn settlement_classification_table() {
-    let token = || Completed::for_test(Key::from(KEY), 0);
+    for (label, result, expected) in output_rows().into_iter().chain(error_rows()) {
+        assert_eq!(Subject::settlement(result.as_ref()), expected, "{label}");
+    }
+}
 
-    let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
+/// A completion token of the table's key.
+fn token() -> Completed {
+    Completed::for_test(Key::from(KEY), 0)
+}
+
+/// The rows of each output variant.
+fn output_rows() -> Vec<Row> {
+    let reloaded = |first, rest| {
+        let outputs = Outputs { first, rest };
+        Ok(MessageDeferOutput::Reloaded(Reload {
+            outputs,
+            discarded: None,
+            completed: token(),
+        }))
+    };
+    vec![
         (
             "Inner(Some) delegates through dedup to the leaf's Final",
             Ok(MessageDeferOutput::Inner(Some(Flushed::default()))),
@@ -185,15 +217,22 @@ fn settlement_classification_table() {
         ),
         (
             "Reloaded(Some) delegates through dedup to the leaf's Final",
-            Ok(MessageDeferOutput::Reloaded(
-                Some(Flushed::default()),
-                token(),
-            )),
+            reloaded(Some(Flushed::default()), Vec::new()),
             Settlement::Final,
         ),
         (
             "Reloaded(None) delegates to dedup's Bypassed (dedup hit)",
-            Ok(MessageDeferOutput::Reloaded(None, token())),
+            reloaded(None, Vec::new()),
+            Settlement::Bypassed,
+        ),
+        (
+            "A reload run classifies its first output, which carries the flush",
+            reloaded(Some(Flushed::default()), vec![None]),
+            Settlement::Final,
+        ),
+        (
+            "A reload run whose first output is a dedup hit is Bypassed",
+            reloaded(None, vec![Some(Flushed::default())]),
             Settlement::Bypassed,
         ),
         (
@@ -213,6 +252,12 @@ fn settlement_classification_table() {
             Ok(MessageDeferOutput::NoInner),
             Settlement::Bypassed,
         ),
+    ]
+}
+
+/// The rows of each error variant.
+fn error_rows() -> Vec<Row> {
+    vec![
         (
             "Handler(Inner leaf error) delegates to Final",
             Err(DeferError::Handler(DeduplicationError::Inner(
@@ -267,8 +312,5 @@ fn settlement_classification_table() {
             Err(DeferError::CompactTime(CompactDateTimeError::OutOfRange)),
             Settlement::Bypassed,
         ),
-    ];
-    for (label, result, expected) in rows {
-        assert_eq!(Subject::settlement(result.as_ref()), expected, "{label}");
-    }
+    ]
 }

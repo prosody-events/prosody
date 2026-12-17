@@ -8,8 +8,8 @@ use crate::{Key, Offset};
 use color_eyre::eyre::{Report, bail};
 use std::error::Error;
 
-/// Handles query operations (`GetNext`, `IsDeferred`) by verifying against
-/// model.
+/// Handles query operations (`GetNext`, `IsDeferred`, `OffsetsAfter`) by
+/// verifying against model.
 async fn apply_query_operation<S>(
     store: &S,
     model: &DeferModel,
@@ -52,6 +52,28 @@ where
                 return Err(color_eyre::eyre::eyre!(
                     "Op #{op_idx} IsDeferred mismatch for key={key}: expected {expected:?}, got \
                      {actual:?}"
+                ));
+            }
+            Ok(())
+        }
+        &DeferOperation::OffsetsAfter {
+            key_index,
+            after,
+            limit,
+        } => {
+            let key = &key_components[key_index].key;
+
+            let expected = model.offsets_after(key, after, limit);
+            let mut actual = Vec::new();
+            store
+                .offsets_after(key, after, limit, &mut actual)
+                .await
+                .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} OffsetsAfter failed: {e:?}"))?;
+
+            if expected != actual {
+                return Err(color_eyre::eyre::eyre!(
+                    "Op #{op_idx} OffsetsAfter mismatch for key={key} after {after}: expected \
+                     {expected:?}, got {actual:?}"
                 ));
             }
             Ok(())
@@ -331,7 +353,9 @@ where
     S::Error: Error + Send + Sync + 'static,
 {
     match op {
-        DeferOperation::GetNext(_) | DeferOperation::IsDeferred(_) => {
+        DeferOperation::GetNext(_)
+        | DeferOperation::IsDeferred(_)
+        | DeferOperation::OffsetsAfter { .. } => {
             apply_query_operation(store, model, op, op_idx, key_components).await
         }
         _ => apply_mutation_operation(store, model, op, op_idx, key_components).await,

@@ -83,6 +83,38 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         Ok(MessageRetryCompletionResult::MoreMessages)
     }
 
+    /// Reads one slice of clustering rows. It does not use the cache, which
+    /// holds only the head.
+    #[instrument(level = "debug", skip(self, into), err(level = "warn"))]
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        after: Offset,
+        limit: usize,
+        into: &mut (impl Extend<Offset> + Send),
+    ) -> Result<(), Self::Error> {
+        let segment_id = self.segment_id().await?;
+        let limit = i32::try_from(limit).unwrap_or(i32::MAX);
+        let result = self
+            .session()
+            .execute_unpaged(
+                &self.queries.offsets_after,
+                (&segment_id, key.as_ref(), after, limit),
+            )
+            .await
+            .map_err(CassandraStoreError::from)?;
+        let rows = result
+            .into_rows_result()
+            .map_err(CassandraStoreError::from)?;
+        for row in rows
+            .rows::<(Offset,)>()
+            .map_err(CassandraStoreError::from)?
+        {
+            into.extend([row.map_err(CassandraStoreError::from)?.0]);
+        }
+        Ok(())
+    }
+
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn append_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;

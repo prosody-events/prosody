@@ -1,0 +1,392 @@
+//! One run attempt of a fire of a deferred key's retry timer.
+//!
+//! The layer reads and loads the head as a single reload does. Then it gives
+//! its inner run handler a [`ReloadRun`], and turns the outcome into one
+//! result for the fire, or the reason that nothing settles.
+//!
+//! A run whose calls ended settles every call that ran. A later call that
+//! failed with a transient error gets its failure record at once, through
+//! the backoff timer of the fire. A failed head, after its one call, takes
+//! the failure path of a single reload. Each other outcome that settles
+//! nothing runs the fire again: alone through `on_timer`, or as a shorter
+//! run that ends before the message whose call failed.
+
+use std::error::Error as StdError;
+use std::future::Future;
+use std::ops::ControlFlow;
+
+use tracing::{debug, info};
+
+use super::reload::{FailedCall, Head, ReloadRun};
+use super::{Completed, MessageDeferHandler, MessageDeferOutput, Reload};
+use crate::consumer::DemandType;
+use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::defer::decider::DeferralDecider;
+use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::defer::message::store::MessageDeferStore;
+use crate::consumer::middleware::run::{
+    Again, Fire, FireHandler, Fired, Origin, Outputs, RunHandler, RunOutcome, RunSource,
+    SplitCause, Stop, record_length,
+};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::loader::MessageLoader;
+use crate::telemetry::event::TimerEventType;
+use crate::timers::Trigger;
+use crate::{EventIdentity, Key, Offset};
+
+/// The outcome of the inner run handler for a reload run.
+type Ran<'a, T, M, P, F, Fut> = RunOutcome<
+    ReloadRun<'a, M, P, F, Fut>,
+    <T as FallibleHandler>::Output,
+    <T as FallibleHandler>::Error,
+>;
+
+/// The results of the calls of a run, in the shape of this layer.
+type Calls<O, E, S, L> = Vec<Result<MessageDeferOutput<O, E>, DeferError<S, E, L, Completed>>>;
+
+/// The answer of one run attempt of a fire of a [`MessageDeferHandler`].
+type FiredBy<T, M, L> = Fired<
+    MessageDeferOutput<<T as FallibleHandler>::Output, <T as FallibleHandler>::Error>,
+    DeferError<
+        <M as MessageDeferStore>::Error,
+        <T as FallibleHandler>::Error,
+        <L as MessageLoader>::Error,
+        Completed,
+    >,
+>;
+
+/// The message defer layer drives each fire as a reload run over its inner
+/// run handler.
+impl<T, M, L, D> FireHandler for MessageDeferHandler<T, M, L, D>
+where
+    T: RunHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: EventIdentity,
+{
+    async fn on_fire<C>(&self, context: C, fire: Fire<'_>) -> Fired<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let trigger = fire.trigger;
+        let key = &trigger.key;
+        debug!(
+            key = %key,
+            scheduled_time = %trigger.time,
+            topic = %self.topic,
+            partition = self.partition,
+            "The retry timer of a deferred key fired"
+        );
+
+        let (offset, retry_count) = match self.store.get_next_deferred_message(key).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return self.orphan(key).await,
+            Err(_) => return Fired::Again(Vec::new(), Again::Alone),
+        };
+        let record = match self
+            .load_deferred_message(&context, key, offset, retry_count)
+            .await
+        {
+            Ok(ControlFlow::Continue(record)) => record,
+            Ok(ControlFlow::Break(output)) => return Fired::Settle(Ok(output)),
+            Err(error @ DeferError::Loader(_)) => return Fired::Abandoned(vec![Err(error)]),
+            Err(_) => return Fired::Again(Vec::new(), Again::Alone),
+        };
+        let id = self.set_reload(&context, &record);
+        let head = Head {
+            record,
+            id,
+            retry_count,
+        };
+
+        let load = |offset| {
+            self.loader
+                .try_load_message(self.topic, self.partition, offset)
+        };
+        let run = ReloadRun::new(fire, head, &self.store, self.identity(), load);
+        let demand = run.demand(0);
+        let ran = self.handler.on_run(context.clone(), run).await;
+        record_length(ran.run().given(), end(&ran), Origin::Reload);
+
+        let fired = self
+            .resolve(&context, key, (offset, retry_count), ran)
+            .await;
+        self.report(trigger, demand, &fired);
+        fired
+    }
+
+    /// The outermost retry layer owns the alert.
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        None
+    }
+}
+
+impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
+where
+    T: FallibleHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: EventIdentity,
+{
+    /// Deletes the key of a retry timer whose queue is empty.
+    async fn orphan(&self, key: &Key) -> FiredBy<T, M, L> {
+        debug!(
+            key = %key,
+            topic = %self.topic,
+            partition = self.partition,
+            "Prosody deletes a retry timer that has no deferred message"
+        );
+        match self.store.delete_key(key).await {
+            Ok(()) => Fired::Settle(Ok(MessageDeferOutput::NoInner)),
+            Err(_) => Fired::Again(Vec::new(), Again::Alone),
+        }
+    }
+
+    /// Turns the outcome of the run of the head at `head`, an offset and its
+    /// retry count, into the answer of the run attempt.
+    async fn resolve<C, F, Fut>(
+        &self,
+        context: &C,
+        key: &Key,
+        head: (Offset, u32),
+        ran: Ran<'_, T, M, L::Payload, F, Fut>,
+    ) -> FiredBy<T, M, L>
+    where
+        C: EventContext<Payload = L::Payload>,
+        Fut: Future,
+    {
+        match ran {
+            RunOutcome::Ended {
+                run,
+                outputs,
+                stop: None | Some(Stop::Cut(_)),
+            } => {
+                let (through, failed) = run.finish(&outputs);
+                self.settle_run(context, key, through, failed, outputs, None)
+                    .await
+            }
+            RunOutcome::Ended {
+                run,
+                outputs,
+                stop: Some(Stop::Failed(error, discarded)),
+            } => {
+                let offset = run.call_offset(outputs.rest.len() + 1);
+                let (through, failed) = run.finish_failed(&outputs, &error, &discarded);
+                let category = error.classify_error();
+                let exception = format!("{error:?}").into_boxed_str();
+                let fired = self
+                    .settle_run(context, key, through, failed, outputs, Some(error))
+                    .await;
+                if matches!(fired, Fired::Settle(_)) {
+                    self.discarded(key, offset, category, exception);
+                }
+                fired
+            }
+            RunOutcome::Split {
+                cause: SplitCause::CallFailed,
+                results,
+                ..
+            } => match <[_; 1]>::try_from(results) {
+                Ok([Err(error)]) => self.head_failed(context, key, head, error).await,
+                Ok(results) => Fired::Again(inner(Vec::from(results)), Again::Alone),
+                Err(results) => Fired::Again(inner(results), Again::Alone),
+            },
+            RunOutcome::Split { results, .. } => Fired::Again(inner(results), Again::Alone),
+            RunOutcome::Rerun { run, results } => {
+                let before = run.rerun(&results);
+                Fired::Again(inner(results), Again::Shorter(before))
+            }
+            RunOutcome::Abandoned { results, .. } => Fired::Abandoned(inner(results)),
+        }
+    }
+
+    /// Writes the retry timer for the run whose calls `outputs` completed the
+    /// entries up to `through`, and returns the result that settles them. A
+    /// `failed` call after them gets its backoff. A failed timer write
+    /// settles nothing, and the head runs alone.
+    async fn settle_run<C: EventContext>(
+        &self,
+        context: &C,
+        key: &Key,
+        through: Offset,
+        failed: Option<FailedCall>,
+        outputs: Outputs<T::Output>,
+        discarded: Option<T::Error>,
+    ) -> FiredBy<T, M, L> {
+        let completed = match failed {
+            Some(failed) => self.back_off(context, key, through, failed).await,
+            None => self.cover(context, key, through).await,
+        };
+        match completed {
+            Ok(completed) => Fired::Settle(Ok(MessageDeferOutput::Reloaded(Reload {
+                outputs,
+                discarded,
+                completed,
+            }))),
+            Err(error) => {
+                debug!(
+                    key = %key,
+                    topic = %self.topic,
+                    partition = self.partition,
+                    "Prosody cannot write the retry timer of a reload run: {error:#}. Prosody \
+                     processes the head alone."
+                );
+                let Outputs { first, rest } = outputs;
+                let calls = [first].into_iter().chain(rest).map(Ok);
+                let results = calls.chain(discarded.map(Err)).collect();
+                Fired::Again(inner(results), Again::Alone)
+            }
+        }
+    }
+
+    /// The failure path of a single reload for a head whose one call failed
+    /// with `error`. A failed defer write settles nothing, and the head runs
+    /// alone.
+    async fn head_failed<C>(
+        &self,
+        context: &C,
+        key: &Key,
+        (offset, retry_count): (Offset, u32),
+        error: T::Error,
+    ) -> FiredBy<T, M, L>
+    where
+        C: EventContext<Payload = L::Payload>,
+    {
+        let demand = DemandType::Normal.retried(retry_count.saturating_add(1));
+        let failed = self
+            .handle_retry_failure(context, key, offset, retry_count, demand, error)
+            .await;
+        match failed {
+            Ok(output) => Fired::Settle(Ok(output)),
+            Err(error @ DeferError::Rejected(..)) => Fired::Settle(Err(error)),
+            Err(error) => Fired::Again(vec![Err(error)], Again::Alone),
+        }
+    }
+
+    /// Reports the call at `offset` that the leaf discarded. A transient
+    /// error gave it a failure record, and a permanent error runs it again as
+    /// the head of a later fire.
+    fn discarded(&self, key: &Key, offset: Offset, category: ErrorCategory, exception: Box<str>) {
+        let demand = DemandType::Normal.retried(1);
+        self.sender.message_failed(
+            key.clone(),
+            offset,
+            demand,
+            self.source.clone(),
+            category,
+            exception,
+        );
+        if category == ErrorCategory::Transient {
+            info!(
+                key = %key,
+                offset = offset,
+                topic = %self.topic,
+                partition = self.partition,
+                "A deferred message failed with a transient error in a run, so Prosody retries it \
+                 later"
+            );
+        } else {
+            debug!(
+                key = %key,
+                offset = offset,
+                topic = %self.topic,
+                partition = self.partition,
+                "A deferred message failed in a run, so Prosody runs it again as the head of the \
+                 queue"
+            );
+        }
+    }
+
+    /// Emits the timer events of a run attempt that resolves its firing: a
+    /// result that settles after a call, or an abandoned attempt with call
+    /// results. An attempt that settles nothing emits none, because the
+    /// attempt after it resolves the firing.
+    fn report(&self, trigger: &Trigger, demand: DemandType, fired: &FiredBy<T, M, L>) {
+        let failure = |error: &T::Error| Some((error.classify_error(), format!("{error:?}")));
+        let failure = match fired {
+            Fired::Settle(Ok(MessageDeferOutput::Reloaded(_))) => None,
+            Fired::Settle(
+                Ok(MessageDeferOutput::Deferred(error)) | Err(DeferError::Rejected(error, _)),
+            ) => failure(error),
+            Fired::Abandoned(results) => {
+                let Some(error) = results.iter().find_map(|result| match result {
+                    Err(DeferError::Handler(error))
+                        if error.classify_error() == ErrorCategory::Terminal =>
+                    {
+                        Some(error)
+                    }
+                    _ => None,
+                }) else {
+                    return;
+                };
+                failure(error)
+            }
+            Fired::Settle(_) | Fired::Again(..) => return,
+        };
+
+        let (key, source) = (trigger.key.clone(), self.source.clone());
+        self.sender.timer_dispatched(
+            key.clone(),
+            trigger.time,
+            trigger.timer_type,
+            demand,
+            source.clone(),
+        );
+        match failure {
+            None => {
+                let time = trigger.time;
+                self.sender
+                    .timer_succeeded(key, time, trigger.timer_type, demand, source);
+            }
+            Some((error_category, exception)) => self.sender.emit_timer(
+                TimerEventType::Failed {
+                    demand_type: demand,
+                    error_category,
+                    exception: exception.into_boxed_str(),
+                },
+                key,
+                trigger.time,
+                trigger.timer_type,
+                source,
+            ),
+        }
+    }
+}
+
+/// The `end` attribute of the run length metric for a reload run.
+fn end<R, O, E>(ran: &RunOutcome<R, O, E>) -> &'static str {
+    match ran {
+        RunOutcome::Ended { stop: None, .. } => "complete",
+        RunOutcome::Ended {
+            stop: Some(Stop::Cut(cut)),
+            ..
+        } => cut.into(),
+        RunOutcome::Ended {
+            stop: Some(Stop::Failed(..)),
+            ..
+        } => "discarded",
+        RunOutcome::Split { cause, .. } => cause.into(),
+        RunOutcome::Rerun { .. } => "rerun",
+        RunOutcome::Abandoned { .. } => "abandoned",
+    }
+}
+
+/// The results of the inner calls, in the shape of this layer.
+fn inner<O, E, S, L>(results: Vec<Result<O, E>>) -> Calls<O, E, S, L>
+where
+    S: StdError + ClassifyError + Send + Sync + 'static,
+    E: StdError + ClassifyError + Send,
+    L: StdError + ClassifyError + Send + Sync + 'static,
+{
+    results
+        .into_iter()
+        .map(|result| {
+            result
+                .map(MessageDeferOutput::Inner)
+                .map_err(DeferError::Handler)
+        })
+        .collect()
+}

@@ -112,6 +112,16 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
         key: &Key,
     ) -> impl Future<Output = Result<Option<(Offset, u32)>, Self::Error>> + Send;
 
+    /// Appends to `into` the live offsets above `after`, in order, at most
+    /// `limit` of them. The caller owns the buffer.
+    fn offsets_after(
+        &self,
+        key: &Key,
+        after: Offset,
+        limit: usize,
+        into: &mut (impl Extend<Offset> + Send),
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Returns retry count if deferred, `None` otherwise. Cheaper than
     /// [`get_next_deferred_message`](Self::get_next_deferred_message).
     fn is_deferred(

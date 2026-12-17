@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use tokio::join;
 use tracing::{Instrument, debug, error, info, warn};
 
-use super::{HandlerResult, MessageDeferHandler, MessageDeferOutput};
+use super::{HandlerResult, MessageDeferHandler, MessageDeferOutput, Reload};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
@@ -405,7 +405,9 @@ where
                     partition = self.partition,
                     "A deferred message succeeded on retry"
                 );
-                Ok(MessageDeferOutput::Reloaded(output, completed))
+                Ok(MessageDeferOutput::Reloaded(Reload::single(
+                    output, completed,
+                )))
             }
             Err(error) => {
                 let error_category = error.classify_error();
@@ -425,5 +427,68 @@ where
                     .await
             }
         }
+    }
+
+    /// Calls the inner handler on a live `message`, or appends it to the
+    /// queue of a deferred key. Defers a transient failure when the policy
+    /// selects it.
+    pub(super) async fn handle<H, C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<H::MessagePayload>,
+        demand_type: DemandType,
+    ) -> HandlerResult<MessageDeferOutput<T::Output, T::Error>, T, M, L>
+    where
+        H: HandlerMethod<T>,
+        C: EventContext<Payload = T::Payload>,
+    {
+        // Already deferred: queue after existing messages to preserve order.
+        // The inner handler does not run, so return `NoInner`.
+        if let Some(retry_count) = self
+            .store
+            .is_deferred(message.key())
+            .await
+            .map_err(DeferError::Store)?
+        {
+            return self
+                .append_to_deferred_queue(&context, H::decoded(&message), retry_count)
+                .await;
+        }
+
+        // Not deferred: call the handler. Defer a transient failure when enabled.
+        let record = H::decoded(&message);
+        let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
+            Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
+            Err(error) => error,
+        };
+
+        if !matches!(error.classify_error(), ErrorCategory::Transient) {
+            return Err(DeferError::Handler(error));
+        }
+
+        // Gate only the initial deferral. Always defer later transient failures again.
+        if !self.config.enabled {
+            debug!(
+                key = %record.meta().key,
+                offset = record.meta().offset,
+                topic = %self.topic,
+                partition = self.partition,
+                "Prosody does not defer the message, because deferral is off"
+            );
+            return Err(DeferError::Handler(error));
+        }
+
+        if !self.decider.should_defer() {
+            debug!(
+                key = %record.meta().key,
+                offset = record.meta().offset,
+                topic = %self.topic,
+                partition = self.partition,
+                "Prosody does not defer the message, because the deferral policy did not select it"
+            );
+            return Err(DeferError::Handler(error));
+        }
+
+        self.defer_message(context, record, error).await
     }
 }

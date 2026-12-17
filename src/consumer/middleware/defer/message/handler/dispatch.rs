@@ -1,8 +1,12 @@
+use std::iter::once;
 use std::ops::ControlFlow;
 
 use tracing::debug;
+use uuid::Uuid;
 
-use super::{Completed, HandlerResult, MessageDeferHandler, MessageDeferOutput};
+use super::{Completed, MessageDeferHandler, MessageDeferOutput, Reload};
+use crate::EventIdentity;
+use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
@@ -10,80 +14,45 @@ use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_r
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
-use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource, SplitCause};
-use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::consumer::middleware::handler::{OnExcise, OnMessage};
+use crate::consumer::middleware::run::{Outputs, RunHandler, RunOutcome, RunSource, SplitCause};
+use crate::error::RetryAlert;
 use crate::loader::MessageLoader;
-use crate::state::session::{MarkerAccessExt, MessageMarker, Reload};
+use crate::state::session::{self, MarkerAccessExt, MessageMarker};
 use crate::timers::{TimerType, Trigger};
 
 impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
 where
-    T: FallibleHandler<Payload = L::Payload>,
     M: MessageDeferStore,
-    L: MessageLoader + 'static,
+    L: MessageLoader,
     D: DeferralDecider,
-    L::Payload: crate::EventIdentity,
 {
-    async fn handle<H, C>(
-        &self,
-        context: C,
-        message: ConsumerMessage<H::MessagePayload>,
-        demand_type: DemandType,
-    ) -> HandlerResult<MessageDeferOutput<T::Output, T::Error>, T, M, L>
+    /// The dedup identity of the partition, with which the reload path
+    /// derives the dedup id of each reloaded message.
+    pub(super) fn identity(&self) -> DedupIdentity<'_> {
+        DedupIdentity {
+            version: &self.dedup_version,
+            group_id: &self.source,
+            topic: self.topic.as_ref(),
+            partition: self.partition,
+        }
+    }
+
+    /// Sets the dedup id of the loaded head `record` as the reload identity
+    /// of the session, and returns it. Each load of a head sets it, after the
+    /// load and before the inner dispatch. So the dedup filter and the record
+    /// of settle read the id of the head while the session stages under the
+    /// timer's event. A context with no session sets nothing.
+    pub(super) fn set_reload<C, P>(&self, context: &C, record: &ConsumerRecord<P>) -> Uuid
     where
-        H: HandlerMethod<T>,
-        C: EventContext<Payload = T::Payload>,
+        C: EventContext,
+        P: EventIdentity,
     {
-        // Already deferred: queue after existing messages to preserve order.
-        // The inner handler does not run, so return `NoInner`.
-        if let Some(retry_count) = self
-            .store
-            .is_deferred(message.key())
-            .await
-            .map_err(DeferError::Store)?
-        {
-            return self
-                .append_to_deferred_queue(&context, H::decoded(&message), retry_count)
-                .await;
+        let id = dedup_uuid_for_record(self.identity(), record);
+        if let Ok(marker) = context.marker_identity() {
+            marker.set_reload(session::Reload::Message(MessageMarker::new(id)));
         }
-
-        // Not deferred: call the handler. Defer a transient failure when enabled.
-        let record = H::decoded(&message);
-        let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
-            Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
-            Err(error) => error,
-        };
-
-        if !matches!(error.classify_error(), ErrorCategory::Transient) {
-            return Err(DeferError::Handler(error));
-        }
-
-        // Gate only the initial deferral. Always defer later transient failures again.
-        if !self.config.enabled {
-            debug!(
-                key = %record.meta().key,
-                offset = record.meta().offset,
-                topic = %self.topic,
-                partition = self.partition,
-                "Prosody does not defer the message, because deferral is off"
-            );
-            return Err(DeferError::Handler(error));
-        }
-
-        if !self.decider.should_defer() {
-            debug!(
-                key = %record.meta().key,
-                offset = record.meta().offset,
-                topic = %self.topic,
-                partition = self.partition,
-                "Prosody does not defer the message, because the deferral policy did not select it"
-            );
-            return Err(DeferError::Handler(error));
-        }
-
-        self.defer_message(context, record, error).await
+        id
     }
 }
 
@@ -93,7 +62,7 @@ where
     M: MessageDeferStore,
     L: MessageLoader + 'static,
     D: DeferralDecider,
-    L::Payload: crate::EventIdentity,
+    L::Payload: EventIdentity,
 {
     type Error = DeferError<M::Error, T::Error, L::Error, Completed>;
     /// Encodes the inner's outcome; drives apply-hook routing. See
@@ -191,23 +160,7 @@ where
             ControlFlow::Break(output) => return Ok(output),
         };
 
-        // The exactly-one set site of the reload identity override:
-        // immediately after the load succeeds and before the inner dispatch,
-        // so the dedup filter inside this dispatch and the settle boundary's
-        // marker record both read the RELOADED message's id while the
-        // session stages under the timer's EventRef. Each load sets it, so a
-        // retry re-dispatch of this timer records the head that its final
-        // attempt loaded.
-        if let Ok(marker) = context.marker_identity() {
-            let identity = DedupIdentity {
-                version: &self.dedup_version,
-                group_id: &self.source,
-                topic: self.topic.as_ref(),
-                partition: self.partition,
-            };
-            let dedup_id = dedup_uuid_for_record(identity, &message);
-            marker.set_reload(Reload::Message(MessageMarker::new(dedup_id)));
-        }
+        self.set_reload(&context, &message);
 
         debug!(
             key = %message_key,
@@ -252,7 +205,8 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):       inner ran and succeeded            -> after_commit(Ok)
-        // - Reloaded(o, c): remove the message, then           -> after_commit(Ok)
+        // - Reloaded(r):    remove the messages, then for each -> after_commit(Ok),
+        //   then for a discarded call                          -> after_abort(Err)
         // - Skipped(c):     remove the message                 -> suppress
         // - NoInner:        no inner dispatch happened         -> suppress
         // - Deferred(e):    inner ran, transient err deferred  -> after_abort(Err(e))
@@ -269,9 +223,19 @@ where
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
             }
-            Ok(MessageDeferOutput::Reloaded(output, completed)) => {
+            Ok(MessageDeferOutput::Reloaded(reload)) => {
+                let Reload {
+                    outputs: Outputs { first, rest },
+                    discarded,
+                    completed,
+                } = reload;
                 self.complete(&context, completed).await;
-                self.handler.after_commit(context, Ok(output)).await;
+                for output in once(first).chain(rest) {
+                    self.handler.after_commit(context.clone(), Ok(output)).await;
+                }
+                if let Some(error) = discarded {
+                    self.handler.after_abort(context, Err(error)).await;
+                }
             }
             Ok(MessageDeferOutput::Skipped(completed)) => {
                 self.complete(&context, completed).await;
@@ -302,8 +266,21 @@ where
         //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
         //     purpose; the outer retry redrives the stack. See after_commit.
         match result {
-            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
+            Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_abort(context, Ok(output)).await;
+            }
+            Ok(MessageDeferOutput::Reloaded(reload)) => {
+                let Reload {
+                    outputs: Outputs { first, rest },
+                    discarded,
+                    ..
+                } = reload;
+                if let Some(error) = discarded {
+                    self.handler.after_abort(context.clone(), Err(error)).await;
+                }
+                for output in rest.into_iter().rev().chain(once(first)) {
+                    self.handler.after_abort(context.clone(), Ok(output)).await;
+                }
             }
             Ok(MessageDeferOutput::Deferred(error))
             | Err(DeferError::Handler(error) | DeferError::Rejected(error, _)) => {
@@ -326,7 +303,7 @@ where
     M: MessageDeferStore,
     L: MessageLoader + 'static,
     D: DeferralDecider,
-    L::Payload: crate::EventIdentity,
+    L::Payload: EventIdentity,
 {
     async fn on_run<C, R>(&self, context: C, run: R) -> RunOutcome<R, Self::Output, Self::Error>
     where

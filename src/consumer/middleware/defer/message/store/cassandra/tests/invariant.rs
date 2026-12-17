@@ -113,6 +113,7 @@ fn key_index_of(op: &DeferOperation) -> usize {
         DeferOperation::DeferFirst { key_index, .. }
         | DeferOperation::DeferAdditional { key_index, .. }
         | DeferOperation::CompleteThrough { key_index, .. }
+        | DeferOperation::OffsetsAfter { key_index, .. }
         | DeferOperation::IncrementRetryCount { key_index, .. }
         | DeferOperation::Append { key_index, .. }
         | DeferOperation::SetRetryCount { key_index, .. }
@@ -131,6 +132,16 @@ async fn apply_op(
         }
         DeferOperation::IsDeferred(i) => {
             store.is_deferred(&kcs[*i].key).await?;
+        }
+        DeferOperation::OffsetsAfter {
+            key_index,
+            after,
+            limit,
+        } => {
+            let mut offsets = Vec::new();
+            store
+                .offsets_after(&kcs[*key_index].key, *after, *limit, &mut offsets)
+                .await?;
         }
         DeferOperation::DeferFirst { key_index, offset } => {
             store

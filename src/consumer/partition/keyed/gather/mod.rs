@@ -89,6 +89,11 @@ impl Runs {
             limit: max_run_length,
         })
     }
+
+    /// The most records of a run.
+    pub(crate) fn limit(self) -> usize {
+        self.limit
+    }
 }
 
 impl<M: QueueEntry> Gather<M> for Runs {

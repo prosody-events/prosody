@@ -14,8 +14,18 @@
 //! implements [`CallHandler`], which carries each call and the one end. The
 //! stack returns the source in its [`RunOutcome`], and the dispatch that made
 //! the source settles its records.
+//!
+//! The partition takes a live run from its key's queue. The retry timer of a
+//! deferred key forms a reload run through [`FireHandler`].
 
 use std::future::Future;
+use std::sync::LazyLock;
+
+use opentelemetry::KeyValue;
+use opentelemetry::global::meter;
+use opentelemetry::metrics::Histogram;
+use strum::IntoStaticStr;
+use uuid::Uuid;
 
 use crate::batch::CallDiscarded;
 use crate::consumer::DemandType;
@@ -23,13 +33,35 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::SettlementHandler;
 use crate::error::RetryAlert;
-use uuid::Uuid;
 
+pub(crate) use fire::{Again, Fire, FireHandler, Fired};
 pub(crate) use outcome::{Cut, Outputs, RunOutcome, SplitCause, Stop, abandons};
 pub(crate) use source::{Remaining, RunRecords, RunSource};
 
+mod fire;
 mod outcome;
 mod source;
+
+/// The length of each run, by how the run ended and where its records came
+/// from. The `end` attribute names the cut or the split cause, or is
+/// `complete`, `discarded`, `rerun`, or `abandoned`.
+static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    meter("prosody")
+        .u64_histogram("prosody.run.length")
+        .with_description("Records in each run of one key, by how the run ended")
+        .build()
+});
+
+/// Where the records of a run came from. The name in snake case is the
+/// `source` attribute of the run length metric.
+#[derive(Clone, Copy, Debug, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum Origin {
+    /// The key's queue of live records.
+    Live,
+    /// The key's defer queue, through a fire of its retry timer.
+    Reload,
+}
 
 /// A layer at or above the dedup filter on the run path.
 ///
@@ -104,4 +136,13 @@ pub(crate) trait CallHandler: SettlementHandler {
 
     /// Empties the run's slots when the run's future drops. It never blocks.
     fn clear<C: EventContext>(&self, context: &C);
+}
+
+/// Records the `length` of a run from `origin` that ended as `end` names.
+pub(crate) fn record_length(length: usize, end: &'static str, origin: Origin) {
+    let attributes = [
+        KeyValue::new("end", end),
+        KeyValue::new("source", <&str>::from(origin)),
+    ];
+    LENGTH.record(length as u64, &attributes);
 }

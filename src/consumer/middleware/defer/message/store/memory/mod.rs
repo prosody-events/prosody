@@ -12,6 +12,7 @@ use ahash::RandomState;
 use scc::HashMap;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
 /// In-memory message defer store.
@@ -92,6 +93,23 @@ impl MessageDeferStore for MemoryMessageDeferStore {
             });
 
         Ok(result)
+    }
+
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        after: Offset,
+        limit: usize,
+        into: &mut (impl Extend<Offset> + Send),
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .deferred
+            .read_async(key.as_ref(), |_, (offsets, _)| {
+                let after = offsets.range((Excluded(after), Unbounded)).take(limit);
+                into.extend(after.copied());
+            })
+            .await;
+        Ok(())
     }
 
     async fn append_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {

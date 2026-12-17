@@ -27,6 +27,14 @@ cassandra_queries! {
             TABLE_DEFERRED_OFFSETS
         ),
 
+        /// Offset slice: the live offsets after a live offset, in order. It
+        /// starts at a live row, so it crosses no tombstone of a removed
+        /// prefix.
+        offsets_after: (
+            "SELECT offset FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset > ? LIMIT ?",
+            TABLE_DEFERRED_OFFSETS
+        ),
+
         /// Minimum-row probe for legacy on-read repair: lowest clustering row in the partition.
         probe_min: (
             "SELECT offset FROM $keyspace.{} WHERE segment_id = ? AND key = ? LIMIT 1",

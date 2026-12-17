@@ -40,6 +40,7 @@ pub(crate) enum RunOutcome<R, O, E> {
 
 /// The output of each call of a run that ended, in offset order. It is never
 /// empty, because `first` is required. Only the middleware makes it.
+#[derive(Debug)]
 pub(crate) struct Outputs<O> {
     /// The output of the end, which carries the flushed objects of the run.
     pub(in crate::consumer::middleware) first: O,
@@ -120,6 +121,16 @@ impl<R, O, E> RunOutcome<R, O, E> {
             run,
             cause,
             results: Vec::new(),
+        }
+    }
+
+    /// The source of the run.
+    pub(crate) fn run(&self) -> &R {
+        match self {
+            Self::Ended { run, .. }
+            | Self::Split { run, .. }
+            | Self::Rerun { run, .. }
+            | Self::Abandoned { run, .. } => run,
         }
     }
 
