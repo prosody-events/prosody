@@ -17,6 +17,9 @@ pub(super) type Coordinates = SmallVec<[(CompactDateTime, TimerType, Entry); 1]>
 ///
 /// An entry without an attempt and without a delivery fires nothing. It stands
 /// for a row that may exist: an aborted delivery, or a row change in progress.
+///
+/// A tag names one attempt, so the waiting attempt never has the tag of the
+/// running delivery. Otherwise one attempt delivers twice.
 #[derive(Debug, Default)]
 pub(super) struct Entry {
     /// The attempt that fires next.

@@ -358,6 +358,9 @@ impl Timers {
 
     /// Queues the attempt that an insert wrote. In an unowned slab, an entry
     /// that holds nothing else goes instead, and a load reads the row later.
+    /// An insert of the attempt whose delivery runs queues nothing, because
+    /// memory holds that attempt already. A repair during the delivery does
+    /// this.
     fn queue(&mut self, trigger: Trigger, owned: bool) {
         let Self { entries, queue } = self;
         let (_, entry) = get_or_insert(entries, &trigger.key, trigger.time, trigger.timer_type);
@@ -373,7 +376,12 @@ impl Timers {
             }
             _ => {
                 entry.take_next(queue);
-                entry.next = Some(Next::queue(queue, trigger));
+                if entry
+                    .firing
+                    .is_none_or(|delivery| delivery.tag != trigger.tag)
+                {
+                    entry.next = Some(Next::queue(queue, trigger));
+                }
             }
         }
     }

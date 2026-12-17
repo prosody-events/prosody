@@ -94,6 +94,19 @@ fn prop_timers_cover_every_row() {
     QuickCheck::new().quickcheck(property as fn(Vec<Op>) -> Result<()>);
 }
 
+/// A repair of the row of a running delivery queues no second attempt with
+/// its tag. Admission repairs that row when it runs again during a fire.
+#[test]
+fn repair_of_a_running_delivery_queues_nothing() -> Result<()> {
+    let at = At(0, 1);
+    replay([
+        Op::Insert(at, Insert::Schedule, 0, Outcome::Done, During::Nothing),
+        Op::Pop(at),
+        Op::Fire(at, 0),
+        Op::Insert(at, Insert::Repair, 0, Outcome::Done, During::Nothing),
+    ])
+}
+
 /// Applies `ops` to empty memory, and checks after each one.
 fn replay(ops: impl IntoIterator<Item = Op>) -> Result<()> {
     let runtime = runtime()?;
@@ -249,6 +262,14 @@ impl Trace {
                         .firing
                         .is_none_or(|delivery| delivery.row != Row::Deleted),
                 "a delivery marks its row deleted, but the row may exist"
+            );
+            ensure!(
+                entry
+                    .next
+                    .as_ref()
+                    .zip(entry.firing)
+                    .is_none_or(|(next, delivery)| next.trigger.tag != delivery.tag),
+                "the waiting attempt has the tag of the delivery that runs"
             );
             if let Stored::Present(tag) = row {
                 ensure!(
