@@ -62,6 +62,7 @@ use crate::consumer::middleware::{
 };
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
+use uuid::Uuid;
 
 /// Middleware that checks cancellation state before invoking the handler.
 #[derive(Clone, Copy, Debug, Default)]
@@ -269,6 +270,7 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
@@ -276,7 +278,7 @@ where
     {
         check(&context)?;
         self.handler
-            .call(context.clone(), record, demand)
+            .call(context.clone(), record, id, demand)
             .await
             .map_err(|error| wrap(&context, error))
     }

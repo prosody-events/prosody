@@ -165,6 +165,7 @@ impl CallHandler for MockHandler {
         &self,
         context: C,
         _record: ConsumerRecord<Value>,
+        _id: Uuid,
         _demand: DemandType,
     ) -> Result<(), TestError>
     where
@@ -214,13 +215,13 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
         .run_view()
-        .open_run(Uuid::nil());
+        .open_run();
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
         timeout,
     };
     let record = ConsumerRecord::Message(create_test_message()?);
-    call.call(context.clone(), record, DemandType::Normal)
+    call.call(context.clone(), record, Uuid::nil(), DemandType::Normal)
         .await?;
 
     let handler = MockHandler::with_delay(timeout * 100);

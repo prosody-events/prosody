@@ -61,6 +61,7 @@ use crate::{Key, Offset, Partition, Topic};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Middleware that records telemetry events during message processing.
 #[derive(Clone, Debug)]
@@ -206,6 +207,7 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
@@ -217,7 +219,7 @@ where
         let source = self.source.clone();
         self.sender
             .message_dispatched(key.clone(), offset, demand, source);
-        let result = self.handler.call(context.clone(), record, demand).await;
+        let result = self.handler.call(context.clone(), record, id, demand).await;
         self.handler_ended(key, demand, &context, &result);
         result
     }

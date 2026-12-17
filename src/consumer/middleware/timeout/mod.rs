@@ -45,6 +45,7 @@ use crate::consumer::middleware::{
 use crate::timers::Trigger;
 use crate::util::from_option_duration_env;
 use crate::{Partition, Topic};
+use uuid::Uuid;
 
 /// Configuration for fixed timeout policy.
 #[derive(Builder, Clone, Debug, Validate)]
@@ -275,6 +276,7 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
@@ -287,7 +289,7 @@ where
             ConsumerRecord::Excise(_) => "excise",
         };
         let start = Instant::now();
-        let call = self.handler.call(context.clone(), record, demand);
+        let call = self.handler.call(context.clone(), record, id, demand);
         let result = run_with_timeout(allowance, context.clone(), call, kind).await;
         with_run_view(&context, |gate| gate.record_call(start.elapsed()));
         result

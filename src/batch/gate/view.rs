@@ -53,7 +53,7 @@ impl<'a> AttemptView<'a> {
             return Err(BatchAccessError::Terminated);
         }
         let live = state.writes_in_call(self.scope);
-        let calls = state.run.as_ref().map_or(0, |run| run.calls);
+        let calls = state.run.as_ref().map_or(0, RunState::calls);
         let open = match &mut state.status {
             AttemptStatus::NotStarted => return Err(BatchAccessError::Unregistered),
             AttemptStatus::Phases { .. } => return Err(BatchAccessError::Terminated),

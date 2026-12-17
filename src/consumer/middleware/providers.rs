@@ -44,6 +44,7 @@ use crate::timers::Trigger;
 
 use super::run::{CallHandler, RunSource};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
+use uuid::Uuid;
 
 /// The last layer of the chain. [`into_provider`] creates it around the user's
 /// handler. It contains the batch tables of the subscription and the outbox of
@@ -252,21 +253,28 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run_call(&self.tables, &self.outbox, context, |context| async move {
-            match record {
-                ConsumerRecord::Message(message) => {
-                    self.handler.on_message(context, message, demand).await
+        run_call(
+            &self.tables,
+            &self.outbox,
+            context,
+            id,
+            |context| async move {
+                match record {
+                    ConsumerRecord::Message(message) => {
+                        self.handler.on_message(context, message, demand).await
+                    }
+                    ConsumerRecord::Excise(excise) => {
+                        self.handler.on_excise(context, excise, demand).await
+                    }
                 }
-                ConsumerRecord::Excise(excise) => {
-                    self.handler.on_excise(context, excise, demand).await
-                }
-            }
-        })
+            },
+        )
         .await
     }
 

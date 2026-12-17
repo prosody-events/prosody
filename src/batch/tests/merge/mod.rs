@@ -338,7 +338,7 @@ impl<S: Subject> Harness<'_, S> {
         K: FnOnce(HoldingContext<Context, ()>) -> F,
     {
         with_run_view(&context, |gate: RunView<'_>| {
-            gate.open_run(Uuid::nil());
+            gate.open_run();
         });
         for index in 0..calls {
             if index > 0 {
@@ -346,7 +346,8 @@ impl<S: Subject> Harness<'_, S> {
             }
             let limit = with_run_view(&context, |gate| gate.call_allowance(TIMEOUT));
             let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
-            let called = run_call(self.tables, &(), context.clone(), handler(index));
+            let id = Uuid::from_u128(index as u128);
+            let called = run_call(self.tables, &(), context.clone(), id, handler(index));
             let called = run_with_timeout(limit, context.clone(), called, "message").await;
             with_run_view(&context, |gate| gate.record_call(start.elapsed()));
             if let Err(error) = called {

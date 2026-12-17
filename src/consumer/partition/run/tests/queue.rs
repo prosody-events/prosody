@@ -116,14 +116,14 @@ pub(super) fn one_run(
 ///
 /// Returns an error when the messages form no run.
 pub(crate) async fn run_records(count: usize) -> Result<RunRecords<Value>> {
-    script_run(&Script::one_key(&vec![Step::Count; count], count)).await
+    script_run(&Script::one_key(&vec![Step::Count; count], count), count).await
 }
 
-/// The messages of the run that the messages of `script` form.
-pub(super) async fn script_run(script: &Script) -> Result<RunRecords<Value>> {
-    let count = script.messages.len();
-    let ([queue, ..], _ids) = events(script, &tracker(count)).await?;
+/// The messages of the run that the messages of `script` form. The source
+/// gives at most `calls` of them, as after a failed earlier attempt.
+pub(super) async fn script_run(script: &Script, calls: usize) -> Result<RunRecords<Value>> {
+    let ([queue, ..], _ids) = events(script, &tracker(script.messages.len())).await?;
     let run = one_run(queue, script.limit)?;
     let (_phase, shutdown) = watch::channel(ShutdownPhase::Running);
-    Ok(RunRecords::new(run, count, IDENTITY, shutdown))
+    Ok(RunRecords::new(run, calls, IDENTITY, shutdown))
 }

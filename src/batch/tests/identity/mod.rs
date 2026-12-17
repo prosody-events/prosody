@@ -254,22 +254,19 @@ async fn run(
     let context: Context = MockEventContext::new().with_session(UnavailableState::new());
     let session = context.state(Registered::new(LifecycleAccess))?;
     let gate = session.attempt_view().run_view();
-    gate.open_run(ids[0]);
+    gate.open_run();
 
     let mut completed = 0;
     for (index, sent) in payloads.iter().enumerate() {
         if index > 0 {
-            ensure!(
-                gate.add(ids[index]),
-                "the run repeats the id of call {index}"
-            );
             next_call(&context).await;
         }
         let commits = (case.commit)
             .filter(|&(at, _)| at == index)
             .map(|(_, before)| usize::from(before).min(sent.len()));
         let fails = case.fails == Some(index);
-        let called = run_call(&(), broker, context.clone(), |holding| async move {
+        let id = ids[index];
+        let called = run_call(&(), broker, context.clone(), id, |holding| async move {
             let (before, after) = sent.split_at(commits.unwrap_or(sent.len()));
             send_all(&holding, before)?;
             if commits.is_some() {

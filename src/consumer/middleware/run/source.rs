@@ -39,8 +39,9 @@ pub(crate) trait RunSource: Send + Sync {
     /// The offset of call `call`, from zero, which ran.
     fn offset(&self, call: usize) -> Offset;
 
-    /// The dedup ids that the source knows before its first call, in offset
-    /// order from the head. The filter reads them in one wave.
+    /// The dedup ids of later records that the source knows before its
+    /// first call. The filter reads them and the head's id in one wave, and
+    /// reads each other id when the source gives its record.
     fn known_ids(&self) -> impl Iterator<Item = Uuid> + Send + '_;
 
     /// Whether the partition drains.
@@ -76,13 +77,24 @@ pub(crate) struct RunRecords<P> {
 /// The records after the calls of a live run that ended before its last
 /// record.
 pub(crate) struct Remaining<P> {
-    /// Why the calls stopped: the `end` attribute of the run length metric.
-    pub(crate) label: &'static str,
-    /// The offset of the first record when the leaf discarded its call. That
-    /// record then processes alone.
-    pub(crate) failed: Option<Offset>,
+    /// Why the calls stopped.
+    pub(crate) cause: StopCause,
     /// The records, which start a new attempt.
     pub(crate) rest: Rest<Source<P>>,
+}
+
+/// Why the calls of a live run stopped before its last record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopCause {
+    /// The fold cut the run.
+    Cut(Cut),
+    /// The run reached its limit of calls. The call of the next record
+    /// failed in an earlier attempt of the run, so that record processes
+    /// alone.
+    Failed,
+    /// The call of the next record failed, and the leaf discarded it. That
+    /// record processes alone.
+    Discarded,
 }
 
 /// The source of a record of a run: the record and its offset guard.
@@ -110,9 +122,9 @@ where
         self.run.records()[call].record().offset()
     }
 
-    /// Every id of the run.
+    /// Every id of the run after the head.
     fn known_ids(&self) -> impl Iterator<Item = Uuid> + Send + '_ {
-        self.ids.iter().copied()
+        self.ids.iter().skip(1).copied()
     }
 
     fn draining(&self) -> bool {
@@ -184,8 +196,7 @@ impl<P> RunRecords<P> {
     /// The sources that settle after the run ended with `outputs` and
     /// `stop`, and the records after them. Pairs the head with the first
     /// output, and each later output with the next record. A run with fewer
-    /// outputs than records and no stop reached its limit of calls, so its
-    /// rest has the label of [`Cut::Failed`].
+    /// outputs than records and no stop reached its limit of calls.
     pub(crate) fn settle<O, E>(
         self,
         outputs: Outputs<O>,
@@ -196,16 +207,12 @@ impl<P> RunRecords<P> {
         // A run is never empty, so the cut keeps its head.
         let first = (sources.remove(0), first);
         let rest = sources.into_iter().zip(rest).collect();
-        let (label, discarded) = match stop {
-            None => (Cut::Failed.into(), None),
-            Some(Stop::Cut(cut)) => (cut.into(), None),
-            Some(Stop::Failed(error, _)) => ("discarded", Some(error)),
+        let (cause, discarded) = match stop {
+            None => (StopCause::Failed, None),
+            Some(Stop::Cut(cut)) => (StopCause::Cut(cut), None),
+            Some(Stop::Failed(error, _)) => (StopCause::Discarded, Some(error)),
         };
-        let remaining = after.map(|records| Remaining {
-            label,
-            failed: discarded.is_some().then(|| first_offset(&records)),
-            rest: records,
-        });
+        let remaining = after.map(|rest| Remaining { cause, rest });
         let many = Many {
             first,
             rest,
@@ -215,10 +222,26 @@ impl<P> RunRecords<P> {
     }
 }
 
-/// The offset of the first record of `rest`.
-fn first_offset<P>(rest: &Rest<Source<P>>) -> Offset {
-    match rest {
-        Rest::One(source) => source.record().offset(),
-        Rest::Run(run) => run.records()[0].record().offset(),
+impl<P> Remaining<P> {
+    /// The offset of the record that processes alone, when the leaf
+    /// discarded its call: the first record of the rest.
+    pub(crate) fn discarded(&self) -> Option<Offset> {
+        let first = match &self.rest {
+            Rest::One(source) => source,
+            Rest::Run(run) => &run.records()[0],
+        };
+        (self.cause == StopCause::Discarded).then(|| first.record().offset())
+    }
+}
+
+impl StopCause {
+    /// The `end` attribute of the run length metric: the name of the cut, or
+    /// of the variant, in snake case.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cut(cut) => cut.into(),
+            Self::Failed => "failed",
+            Self::Discarded => "discarded",
+        }
     }
 }

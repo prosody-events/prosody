@@ -101,9 +101,10 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
             .state(Registered::new(LifecycleAccess))?
             .attempt_view()
             .run_view()
-            .open_run(Uuid::nil());
+            .open_run();
 
-        let called = run_call(&tables, &(), context.clone(), |holding| async move {
+        let id = Uuid::nil();
+        let called = run_call(&tables, &(), context.clone(), id, |holding| async move {
             DynEventContext::batch(&holding, &handles[0])
                 .await
                 .map(drop)

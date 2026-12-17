@@ -23,6 +23,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::SettlementHandler;
 use crate::error::RetryAlert;
+use uuid::Uuid;
 
 pub(crate) use outcome::{Cut, Outputs, RunOutcome, SplitCause, Stop, abandons};
 pub(crate) use source::{Remaining, RunRecords, RunSource};
@@ -58,12 +59,15 @@ pub(crate) trait RunHandler: SettlementHandler {
 /// into `on_message`. The leaf, timeout, and telemetry layers would then read
 /// session state, and the single-event path would contain run code.
 pub(crate) trait CallHandler: SettlementHandler {
-    /// One call of a run, with the demand that the source gives it. The leaf
-    /// calls the handler method of the record's kind.
+    /// One call of a run for `record`, whose dedup id is `id`, with the
+    /// demand that the source gives it. The leaf calls the handler method of
+    /// the record's kind. The id is the send source of the call, and the end
+    /// stages it when the call returns `Ok`.
     fn call<C>(
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
         demand: DemandType,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
     where

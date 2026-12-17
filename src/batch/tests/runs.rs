@@ -136,7 +136,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
         .run_view()
-        .open_run(Uuid::nil());
+        .open_run();
 
     let mut leaked = None;
     for (index, &(used, how)) in script.calls.iter().enumerate() {
@@ -145,7 +145,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         }
         let (earlier, mut stale) = (leaked.take(), None);
         let (handles, kept, during) = (&handles, &mut leaked, &mut stale);
-        let called = run_call(&tables, &(), context.clone(), |holding| async move {
+        let id = Uuid::from_u128(index as u128);
+        let called = run_call(&tables, &(), context.clone(), id, |holding| async move {
             *during = earlier.map(|earlier| S::refusal(&earlier, handles, 0));
             *kept = Some(holding.clone());
             for id in (0..OBJECTS).filter(|&id| used[id]) {

@@ -242,7 +242,7 @@ where
 
     let (released, end) = match &resolved {
         Resolved::Committed(ended, None) => (*ended, "complete"),
-        Resolved::Committed(ended, Some(remaining)) => (*ended, remaining.label),
+        Resolved::Committed(ended, Some(remaining)) => (*ended, remaining.cause.label()),
         Resolved::Split(cause, _) => (0, <&str>::from(cause)),
         Resolved::Rerun(..) => (0, "rerun"),
         Resolved::Abandoned(_) => (length, "abandoned"),
@@ -253,19 +253,16 @@ where
     let head = &kept.records[0];
     match resolved {
         Resolved::Committed(_, remaining) => {
-            let Remaining {
-                label,
-                failed,
-                rest,
-            } = remaining?;
+            let remaining = remaining?;
             debug!(
-                stop = label,
+                stop = remaining.cause.label(),
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),
                 "Prosody starts the remaining records of a run as a new attempt"
             );
-            Some(Next::Rest(rest, failed))
+            let discarded = remaining.discarded();
+            Some(Next::Rest(remaining.rest, discarded))
         }
         Resolved::Split(cause, records) => {
             log_split(cause, head);

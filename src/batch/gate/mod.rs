@@ -164,12 +164,13 @@ impl AttemptGate {
     /// session gate between two calls, so no commit of an earlier call still
     /// waits on a ticket.
     ///
-    /// `event` is the send source of the session's event. The call handles
-    /// that event, or in a run the record of the call.
+    /// `source` is the send source of the call: the dedup id of the record
+    /// that the call handles. In a run, it is also the id of the call, per
+    /// [`RunState`].
     pub(in crate::batch) async fn start_call<T: Tables>(
         &self,
         tables: &T,
-        event: Uuid,
+        source: Uuid,
     ) -> LiveCall<'_> {
         let open = matches!(self.state.lock().status, AttemptStatus::Open(_));
         if !open {
@@ -190,8 +191,10 @@ impl AttemptGate {
         }
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
-        let source = state.run.as_ref().and_then(RunState::current);
-        state.held.start_call(source.unwrap_or(event));
+        if let Some(run) = &mut state.run {
+            run.start_call(source);
+        }
+        state.held.start_call(source);
         if let Lifecycle::Idle = state.lifecycle {
             state.lifecycle = Lifecycle::InCall(Tickets::default());
         }
@@ -275,7 +278,7 @@ impl AttemptGate {
                     state.status = AttemptStatus::Phases {
                         start: Instant::now(),
                     };
-                    let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
+                    let messages = Some(state.run.as_ref().map_or(1, RunState::calls));
                     let locks = take(&mut state.locks);
                     (
                         Some((open, locks, unflushed, JoinFacts { messages })),

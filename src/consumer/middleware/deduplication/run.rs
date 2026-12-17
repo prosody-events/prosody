@@ -1,6 +1,6 @@
 //! The dedup filter on the run path, and the fold of the run's calls.
 //!
-//! The filter reads the ids that the source knows before the run, in one
+//! The filter reads the head's id and the known ids of the source, in one
 //! wave. A seen id splits the run, so each record meets the single-event
 //! filter alone. A store read error also splits the run, and each record then
 //! meets the single-event filter, which returns the error.
@@ -24,14 +24,13 @@
 //! - After the pull, the fold cuts the run before the record on a drain, on a
 //!   record whose id the store holds or cannot read, and on a record whose id
 //!   repeats an id of the run. The fold reads the store here only for an id
-//!   that the wave did not read.
+//!   that is not a known id.
 //!
 //! The calls that ran before a cut settle, and the rest starts a new attempt.
-//! Each cut comes before the fold gives the record's id to the gate, so the
-//! gate holds an id only for a call that started. Then the fold ends the
-//! attempt of the calls that ran, once. A failed end splits the run, or
-//! abandons it on a terminal error. Each run that stops without an end aborts
-//! its batch objects.
+//! Each call takes the dedup id of its record, and the gate stages the ids of
+//! the calls that returned. Then the fold ends the attempt of those calls,
+//! once. A failed end splits the run, or abandons it on a terminal error.
+//! Each run that stops without an end aborts its batch objects.
 //!
 //! A call can checkpoint. A whole checkpoint records the ids of the earlier
 //! calls, so a later split filters those records at their replay.
@@ -100,10 +99,11 @@ where
         C: EventContext<Payload = T::Payload>,
         R: RunSource<Payload = T::Payload>,
     {
-        let known = run.known_ids().count();
-        let seen = stream::iter(run.known_ids())
+        let (head, head_id) = run.head();
+        let wave = 1 + run.known_ids().count();
+        let seen = stream::iter(once(head_id).chain(run.known_ids()))
             .map(|id| cooperative(self.store.exists(id)))
-            .buffer_unordered(known)
+            .buffer_unordered(wave)
             .any(|exists| ready(!matches!(exists, Ok(false))))
             .await;
         if seen {
@@ -113,19 +113,18 @@ where
             return RunOutcome::split(SplitCause::NoSession, run);
         };
         let gate = session.attempt_view().run_view();
-        let (head, id) = run.head();
-        gate.open_run(id);
+        gate.open_run();
         let _clear = ClearOnDrop {
             handler: &self.inner,
             context: &context,
         };
 
-        let call = |record: ConsumerRecord<T::Payload>, demand| {
+        let call = |record: ConsumerRecord<T::Payload>, id, demand| {
             let span = record.span();
-            let call = self.inner.call(context.clone(), record, demand);
+            let call = self.inner.call(context.clone(), record, id, demand);
             call.instrument(span)
         };
-        let first = match step::<T>(call(head, run.demand(0)).await) {
+        let first = match step::<T>(call(head, head_id, run.demand(0)).await) {
             AfterCall::Next(output) => output,
             AfterCall::Abandon(result) => {
                 return halted(
@@ -154,12 +153,12 @@ where
             let Some((record, id)) = run.next().await else {
                 break None;
             };
-            let index = rest.len() + 1;
-            if let Some(cut) = cut_at(&self.store, &run, index, id, known, gate).await {
+            if let Some(cut) = cut_at(&self.store, &run, id, gate).await {
                 break Some(Stop::Cut(cut));
             }
             next_call(&context).await;
-            let (halt, result) = match step::<T>(call(record, run.demand(index)).await) {
+            let index = rest.len() + 1;
+            let (halt, result) = match step::<T>(call(record, id, run.demand(index)).await) {
                 AfterCall::Next(output) => {
                     rest.push(output);
                     continue;
@@ -178,8 +177,7 @@ where
             return halted(&self.inner, context.clone(), halt, run, calls).await;
         };
 
-        let outputs = Outputs { first, rest };
-        ended(&self.inner, context.clone(), run, outputs, stop).await
+        ended(&self.inner, context.clone(), run, first, rest, stop).await
     }
 
     /// No retry layer sits below the filter on the run path.
@@ -194,13 +192,14 @@ impl<T: CallHandler, C: EventContext> Drop for ClearOnDrop<'_, T, C> {
     }
 }
 
-/// Ends the attempt of the calls of `run` that returned `outputs`, once. A
-/// failed end splits the run, or abandons it on a terminal error.
+/// Ends the attempt of the calls of `run` that returned `first` and `rest`,
+/// once. A failed end splits the run, or abandons it on a terminal error.
 async fn ended<T, C, R>(
     inner: &T,
     context: C,
     run: R,
-    outputs: Outputs<T::Output>,
+    first: T::Output,
+    rest: Vec<T::Output>,
     stop: Option<Stop<T::Error>>,
 ) -> RunOutcome<R, Option<T::Output>, DeduplicationError<T::Error>>
 where
@@ -208,7 +207,6 @@ where
     C: EventContext<Payload = T::Payload>,
     R: RunSource,
 {
-    let Outputs { first, rest } = outputs;
     match inner
         .end(context.clone(), &run, rest.len() + 1, first)
         .await
@@ -276,22 +274,21 @@ fn cut_before<R: RunSource>(run: &R, gate: RunView<'_>) -> Option<Cut> {
     }
 }
 
-/// The cut before call `index` of `run`, after the fold pulled its record
-/// with the dedup id `id`. The wave read the first `known` ids, so `store`
-/// reads only an id after them. Gives the id to `gate` when no cut applies.
+/// The cut before the call of the record of `run` with the dedup id `id`,
+/// after the fold pulled it. `store` reads the id only when it is not one of
+/// the known ids, which the wave read.
 async fn cut_at<S: DeduplicationStore, R: RunSource>(
     store: &S,
     run: &R,
-    index: usize,
     id: Uuid,
-    known: usize,
     gate: RunView<'_>,
 ) -> Option<Cut> {
+    let read = || run.known_ids().all(|known| known != id);
     if run.draining() {
         Some(Cut::Draining)
-    } else if index >= known && !matches!(cooperative(store.exists(id)).await, Ok(false)) {
-        Some(Cut::Dedup)
-    } else if !gate.add(id) {
+    } else if read() && !matches!(cooperative(store.exists(id)).await, Ok(false)) {
+        Some(Cut::DedupCheck)
+    } else if gate.holds(id) {
         Some(Cut::Repeated)
     } else {
         None

@@ -39,7 +39,7 @@ pub(crate) enum RunOutcome<R, O, E> {
 }
 
 /// The output of each call of a run that ended, in offset order. It is never
-/// empty. Only the fold makes it.
+/// empty, because `first` is required. Only the middleware makes it.
 pub(crate) struct Outputs<O> {
     /// The output of the end, which carries the flushed objects of the run.
     pub(in crate::consumer::middleware) first: O,
@@ -47,7 +47,8 @@ pub(crate) struct Outputs<O> {
     pub(in crate::consumer::middleware) rest: Vec<O>,
 }
 
-/// Why the calls of a run that ended stopped before its source did.
+/// Why the fold stopped the calls of a run that ended. A cut can come after
+/// the last record of the source, and then no record remains.
 pub(crate) enum Stop<E> {
     /// The fold cut the run before the next call.
     Cut(Cut),
@@ -60,6 +61,7 @@ pub(crate) enum Stop<E> {
 /// The variant name in snake case is the `end` attribute of the run length
 /// metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Cut {
     /// The next call could exceed half of the handler timeout.
@@ -68,12 +70,10 @@ pub(crate) enum Cut {
     Limit,
     /// The partition drains, so the rest of the run waits for a new owner.
     Draining,
-    /// The call of the next record failed in an earlier attempt of the run,
-    /// so that record processes alone.
-    Failed,
     /// The dedup store holds the id of the next record, or its read failed.
-    /// The record then meets the dedup filter alone.
-    Dedup,
+    /// The record then meets the dedup filter alone. The name differs from
+    /// [`SplitCause::Dedup`], so the two ends have distinct labels.
+    DedupCheck,
     /// The next record has the dedup id of an earlier record of the run.
     Repeated,
 }
@@ -89,6 +89,7 @@ pub(crate) enum Cut {
 /// through [`RunOutcome::split`], and the partition splits a repeated run
 /// before the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
     /// The key has deferred messages or deferred timers.

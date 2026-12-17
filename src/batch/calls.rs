@@ -11,18 +11,20 @@ use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::StateLifecycle;
 use std::pin::pin;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Shows that the leaf removed all work of a failed call of a run, and kept
 /// the work of the calls before it. Only [`discard_call`] makes it.
 pub(crate) struct CallDiscarded(());
 
-/// One call of a run. The first call opens the attempt gate. Every call leaves
-/// it open. The batch work, sends, and timer changes of each call then wait
-/// for the end of the run. A failed call leaves its objects for the run's
-/// abort.
+/// One call of a run, for the record with the dedup id `id`. The id is the
+/// send source of the call, and the gate collects it for the stage. The first
+/// call opens the attempt gate. Every call leaves it open. The batch work,
+/// sends, and timer changes of each call then wait for the end of the run. A
+/// failed call leaves its objects for the run's abort.
 ///
 /// A commit in the call flushes as in a single attempt, and retires the
 /// objects that it flushed. A failed flush fails the call.
@@ -33,6 +35,7 @@ pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     context: C,
+    id: Uuid,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -49,7 +52,7 @@ where
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    let live = view.gate().start_call(tables, session.send_source()).await;
+    let live = view.gate().start_call(tables, id).await;
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;

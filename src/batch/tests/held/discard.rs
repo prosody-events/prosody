@@ -216,7 +216,7 @@ impl Run {
         (context.state(Registered::new(LifecycleAccess))?)
             .attempt_view()
             .run_view()
-            .open_run(Uuid::nil());
+            .open_run();
         Ok(Self {
             instants,
             log,
@@ -249,7 +249,8 @@ impl Run {
                 None => &[],
             };
             let call = |holding| self.call(holding, index, ops, fails);
-            let called = run_call(&self.tables, &self.model, self.context.clone(), call).await;
+            let id = Uuid::from_u128(index as u128);
+            let called = run_call(&self.tables, &self.model, self.context.clone(), id, call).await;
             if called.is_err() {
                 return Ok(Some(index));
             }

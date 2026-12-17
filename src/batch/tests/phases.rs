@@ -10,7 +10,7 @@ use super::{
 };
 use crate::batch::tables::Tables;
 use crate::batch::{
-    AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, abort_run, end_run,
+    AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, RunView, abort_run, end_run,
     run_call, with_run_view,
 };
 use crate::consumer::event_context::EventContext;
@@ -414,16 +414,16 @@ where
     F: Future<Output = Result<(), E>>,
     K: FnOnce(HoldingContext<Context, ()>) -> F,
 {
-    let second = Uuid::new_v4();
-    with_run_view(&context, |run| run.open_run(Uuid::new_v4()));
-    if let Err(error) = run_call(tables, &(), context.clone(), call).await {
+    with_run_view(&context, |run: RunView<'_>| {
+        run.open_run();
+    });
+    if let Err(error) = run_call(tables, &(), context.clone(), Uuid::new_v4(), call).await {
         abort_run(tables, &context).await;
         return Err(error);
     }
-    with_run_view(&context, |run| run.add(second));
     next_call(&context).await;
     let nothing = |_| async { Ok(()) };
-    if let Err(error) = run_call(tables, &(), context.clone(), nothing).await {
+    if let Err(error) = run_call(tables, &(), context.clone(), Uuid::new_v4(), nothing).await {
         abort_run(tables, &context).await;
         return Err(error);
     }

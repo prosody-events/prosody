@@ -12,6 +12,7 @@ use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
 use quickcheck::QuickCheck;
+use strum::VariantArray;
 use tokio::runtime::Builder;
 use tokio::time::{Instant, timeout};
 
@@ -41,6 +42,7 @@ use crate::peer::router::loopback::TestRouter;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
+use crate::test_util::assert_distinct_labels;
 use crate::timers::TimerType;
 
 /// A run of a key with a deferred timer splits before any call. A run of a
@@ -186,22 +188,27 @@ fn failed_end_stops_the_run() -> Result<()> {
 
 /// The dedup fold cuts a run after the first call that leaves its object at
 /// a limit, and names the cut. A run in which no call reaches a limit runs
-/// every call. A `max_messages` counts the calls of the run. With both
-/// limits, the first limit that a call reaches cuts the run.
+/// every call that its source gives. A `max_messages` counts the calls of the
+/// run. With both limits, the first limit that a call reaches cuts the run.
+/// A source that gives fewer calls than records, as after a failed earlier
+/// attempt, ends the run with the label `failed`, unless a limit cut it
+/// first.
 #[test]
 fn prop_run_cuts_at_the_limit() -> Result<()> {
     let limits = || (0..7).map(NonZeroUsize::new);
-    for (messages, max_size, max_messages) in iproduct!(2..7, limits(), limits()) {
-        TEST_RUNTIME.block_on(check_cut(messages, max_size, max_messages))?;
+    let runs = (2..7).flat_map(|messages| (2..=messages).map(move |calls| (messages, calls)));
+    for ((messages, calls), max_size, max_messages) in iproduct!(runs, limits(), limits()) {
+        TEST_RUNTIME.block_on(check_cut(messages, calls, max_size, max_messages))?;
     }
     Ok(())
 }
 
 /// Runs `messages` messages of one key that each hold their index in an
-/// object with `max_size` and `max_messages`, and checks where the fold cut
-/// the run.
+/// object with `max_size` and `max_messages`, from a source that gives at
+/// most `calls` of them, and checks where the fold cut the run.
 async fn check_cut(
     messages: usize,
+    calls: usize,
     max_size: Option<NonZeroUsize>,
     max_messages: Option<NonZeroUsize>,
 ) -> Result<()> {
@@ -214,9 +221,10 @@ async fn check_cut(
         batch: Some(batch),
         ..Script::one_key(&vec![Step::Pass; messages], messages)
     };
+    let records = Script::one_key(&vec![Step::Count; messages], messages);
     let context = MockEventContext::new().with_session(UnavailableState::new());
     let ran = fold(script)?
-        .on_run(context, run_records(messages).await?)
+        .on_run(context, script_run(&records, calls).await?)
         .await;
     let RunOutcome::Ended { run, outputs, stop } = ran else {
         bail!("a run of {messages} did not end");
@@ -229,13 +237,14 @@ async fn check_cut(
 
     let at = |limit: Option<NonZeroUsize>, load: usize| limit.is_some_and(|l| load >= l.get());
     let reached = |ran: usize| at(max_size, (0..ran).map(weight).sum()) || at(max_messages, ran);
-    let first = (1..=messages).find(|&ran| reached(ran));
-    let (calls, model) = (many.calls(), first.unwrap_or(messages));
-    ensure!(calls == model, "the run ran {calls} calls, model {model}");
-    let cut = remaining.map(|remaining| remaining.label);
-    let model = first
-        .filter(|&calls| calls < messages)
-        .map(|_| Cut::Limit.into());
+    let first = (1..=calls).find(|&ran| reached(ran));
+    let (ran, model) = (many.calls(), first.unwrap_or(calls));
+    ensure!(ran == model, "the run ran {ran} calls, model {model}");
+    let cut = remaining.map(|remaining| remaining.cause.label());
+    let model = (model < messages).then(|| match first {
+        Some(_) => Cut::Limit.into(),
+        None => "failed",
+    });
     ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
     Ok(())
 }
@@ -273,7 +282,7 @@ fn an_answer_never_waits_for_the_group() -> Result<()> {
                 let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await?;
                 Ok::<_, Report>(answer.map(|_| begun.elapsed()))
             };
-            let run = handler.on_run(context, script_run(&script).await?);
+            let run = handler.on_run(context, script_run(&script, 3).await?);
             let (ran, answered) = join(run, answered).await;
             let answered = answered?;
             let took = begun.elapsed();
@@ -301,4 +310,16 @@ fn fold(script: Script) -> Result<DeduplicationHandler<Adapted, MemoryDeduplicat
         inner: adapt(Leaf::new(Arc::new(script), None))?,
         store: MemoryDeduplicationStore::new(),
     })
+}
+
+/// Each end of a run has its own `end` label on the run length metric, so an
+/// operator can tell a cut, which settles the calls before it, from a split.
+#[test]
+fn each_run_end_has_its_own_label() -> Result<()> {
+    let cuts = Cut::VARIANTS.iter().map(|&cut| <&str>::from(cut));
+    let splits = SplitCause::VARIANTS
+        .iter()
+        .map(|&cause| <&str>::from(cause));
+    let ends = ["complete", "failed", "discarded", "rerun", "abandoned"];
+    assert_distinct_labels(cuts.chain(splits).chain(ends))
 }

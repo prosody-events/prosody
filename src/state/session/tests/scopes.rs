@@ -325,13 +325,14 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
         ensure!(result.is_ok(), "the last attempt failed");
     } else {
         let session = context.state(Registered::new(LifecycleAccess))?;
-        session.attempt_view().run_view().open_run(Uuid::nil());
+        session.attempt_view().run_view().open_run();
         for k in 0..usize::from(trace.calls) {
             if k > 0 {
                 next_call(&context).await;
             }
             let calling = &mut model;
-            let result = run_call(&(), &(), context.clone(), |holding| async move {
+            let id = Uuid::from_u128(k as u128);
+            let result = run_call(&(), &(), context.clone(), id, |holding| async move {
                 calling.call((last, k), &holding, false).await
             })
             .await;
