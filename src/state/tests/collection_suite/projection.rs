@@ -148,9 +148,9 @@ pub(super) fn map_presence_survives_an_undecodable_value() -> Result<()> {
             counting.reset();
             let entries = handle.entries().limit(NonZeroUsize::MIN).stream();
             assert!(drain(entries).await.is_err());
-            // Four keys: the second chunk `[key, key + 1]` satisfies the limit
-            // while `key + 2` remains unread, so `[1, 2]` proves the schedule
-            // stops at the limit and not at exhaustion.
+            // Four keys: the second chunk `[key, key + 1]` satisfies the limit while
+            // `key + 2` remains unread, so `[1, 2]` proves the schedule stops at the
+            // limit and not at exhaustion.
             assert_limited_fetch(&counting, tracked_route, &[1, 2], 1);
 
             for dir in [Direction::Forward, Direction::Backward] {

@@ -61,8 +61,7 @@ mod test_runner {
 
         init_test_logging();
 
-        // Return an active span guard to ensure Span::current() works during
-        // test
+        // Return an active span guard to ensure Span::current() works during test
         info_span!("test").entered()
     }
 

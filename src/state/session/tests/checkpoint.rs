@@ -17,13 +17,13 @@ use quickcheck::QuickCheck;
 /// the event wrote. Each `(to_b, byte)` write sets `a` or `b` to `byte`.
 ///
 /// After the checkpoint, the buffer holds each written collection that did
-/// not commit, and only those. Then the session drops without an attempt stage,
-/// as at a crash. Each written collection in the scope holds its last write,
-/// and its Committed row names no dedup id, no run, and not the session's
-/// event. The event is a timer with `timer`. With `reject`, the store rejects
-/// the stage of `a`, or of `b` when `reject` holds `true`. A checkpoint that
-/// writes the rejected collection in its scope then fails, commits nothing, and
-/// keeps the buffer.
+/// not commit, and only those. Then the session drops without an attempt stage, as at
+/// a crash. Each written collection in the scope holds its last write, and its
+/// Committed row names no dedup id, no run, and not the session's event. The
+/// event is a timer with `timer`. With `reject`, the store rejects the stage
+/// of `a`, or of `b` when `reject` holds `true`. A checkpoint that writes the
+/// rejected collection in its scope then fails, commits nothing, and keeps
+/// the buffer.
 #[test]
 fn prop_checkpoint_marker_names_no_source() {
     fn property(

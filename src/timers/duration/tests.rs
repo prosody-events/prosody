@@ -366,8 +366,8 @@ fn prop_checked_sub_consistent_with_saturating(a: CompactDuration, b: CompactDur
 
 #[quickcheck]
 fn prop_add_sub_inverse_when_possible(a: CompactDuration, b: CompactDuration) -> bool {
-    // If we can add b to a and subtract b from the result, we should get back
-    // to a This only holds when there's no overflow/underflow
+    // If we can add b to a and subtract b from the result, we should get back to a
+    // This only holds when there's no overflow/underflow
     if let (Ok(_sum), Ok(diff)) = (a.checked_add(b), a.saturating_add(b).checked_sub(b)) {
         diff == a
     } else {

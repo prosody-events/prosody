@@ -174,8 +174,8 @@ pub(super) fn map_get_many_holds_gate_across_sub_batches() -> Result<()> {
             .map_err(|e| eyre!("bind: {e}"))?;
         let keys: Vec<i64> = (0..N).collect();
 
-        // Park get_many in sub-batch 1's cold cache-fill (its first lower
-        // read), holding the gate.
+        // Park get_many in sub-batch 1's cold cache-fill (its first lower read),
+        // holding the gate.
         fx.holds.read().arm(1);
         let reader = tokio::spawn({
             let map = map.clone();
@@ -186,8 +186,7 @@ pub(super) fn map_get_many_holds_gate_across_sub_batches() -> Result<()> {
             .await
             .map_err(|_| eyre!("get_many never reached the sub-batch-1 hold"))?;
 
-        // A set on the sub-batch-2 target parks on the gate (get_many holds
-        // it).
+        // A set on the sub-batch-2 target parks on the gate (get_many holds it).
         let writer = tokio::spawn({
             let map = map.clone();
             async move { map.set(&TARGET, Value::from(999_i64)).await }

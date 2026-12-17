@@ -2,10 +2,10 @@
 //!
 //! [`DirtyStore`] is the in-memory write buffer that the [`Overlay`] reads and
 //! writes. A handler `set` or `clear` stores the latest outcome per cell here.
-//! The attempt stage reads the cells back when it stages provisional cells.
-//! Each cell holds only [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`].
-//! One handler owns a key at a time, so every cell is last-writer-wins. There
-//! is no op algebra and no compaction.
+//! The attempt stage reads the cells back when it stages provisional cells. Each cell
+//! holds only [`DirtyVal::Set`]`(bytes)` or [`DirtyVal::Cleared`]. One handler
+//! owns a key at a time, so every cell is last-writer-wins. There is no op
+//! algebra and no compaction.
 //!
 //! # Two layers
 //!
@@ -149,9 +149,9 @@ impl Layer {
     ///
     /// Discarding buffered `Cleared` cells is safe. Under the marker they read
     /// as absent. The gap erase of the durable clear removes every outcome that
-    /// came before the marker. For the same reason, the attempt stage skips a
-    /// `Cleared` cell in a cleared section. One writer per key makes this call
-    /// safe for the same reason as [`Self::clear_event`].
+    /// came before the marker. For the same reason, the attempt stage skips a `Cleared`
+    /// cell in a cleared section. One writer per key makes this call safe for
+    /// the same reason as [`Self::clear_event`].
     pub fn clear_section(&self, collection: &CollectionId, section: Section) {
         self.markers
             .upsert_sync(marker_key(collection, section), ());

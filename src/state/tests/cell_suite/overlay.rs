@@ -175,8 +175,8 @@ where
             OverlayOp::Scan(req) => {
                 let expected = scan_oracle(&model, req);
                 if let Some(k) = req.partial {
-                    // Early stop: the k-prefix matches the oracle prefix, then
-                    // a follow-up full scan still yields the complete result
+                    // Early stop: the k-prefix matches the oracle prefix, then a
+                    // follow-up full scan still yields the complete result
                     // (dropping a scan mid-stream corrupts nothing).
                     let k = (k as usize).min(expected.len());
                     if collect_scan(&overlay, &id, &req, Some(k)).await? != expected[..k] {
@@ -268,8 +268,7 @@ pub(crate) async fn run_overlay_precedence_pin<S: CellStore>(
         .write_resolved(&collection_ref, &[(cell_in(0, 5), Some(bytes(42)))], &[])
         .await?;
     counting.reset();
-    // An unsettled dirty section-clear, then a dirty `Set` repopulating coord
-    // 5.
+    // An unsettled dirty section-clear, then a dirty `Set` repopulating coord 5.
     let base = overlay.dirty().base();
     base.clear_section(&id, SECTIONS[0]);
     base.set_owned(&id, &cell_in(0, 5), bytes(7));

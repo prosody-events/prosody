@@ -67,10 +67,10 @@ pub(super) fn map_stream_error_yield_releases_the_gate() -> Result<()> {
             "the failing chunk must emit only the error from key 7"
         );
 
-        // The stream is still alive (held in scope, not dropped). A follow-up
-        // op on the same session must not be starved by a gate the suspended
-        // stream holds: post-fix the permit was released before the Err yield,
-        // so this completes; pre-fix it parks forever and the guard trips.
+        // The stream is still alive (held in scope, not dropped). A follow-up op
+        // on the same session must not be starved by a gate the suspended stream
+        // holds: post-fix the permit was released before the Err yield, so this
+        // completes; pre-fix it parks forever and the guard trips.
         let absent = timeout(HANG_GUARD, handle.get(&999))
             .await
             .map_err(|_| {
@@ -259,8 +259,8 @@ pub(super) fn dropped_stream_chunk_fetch_releases_the_gate() -> Result<()> {
         let handle = deque_state::<JsonCodec>("d")
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
-        // Warm the bounds cell so the armed hold lands on the first ENTRY read
-        // — i.e. inside a chunk fetch, holding the gate.
+        // Warm the bounds cell so the armed hold lands on the first ENTRY read —
+        // i.e. inside a chunk fetch, holding the gate.
         assert_eq!(handle.len().await.map_err(|e| eyre!("{e}"))?, 3);
 
         // Drop a HOLDING stream: its chunk fetch parks in the withheld entry

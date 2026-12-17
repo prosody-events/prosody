@@ -68,8 +68,7 @@ impl V1Operations {
     ) -> Result<(), CassandraTriggerStoreError> {
         // Insert segment with version=NULL by only setting static columns
         // CQL: INSERT INTO segments (id, name, slab_size) VALUES (?, ?, ?)
-        // Note: This requires a prepared statement that omits the version
-        // column
+        // Note: This requires a prepared statement that omits the version column
         self.store
             .session()
             .execute_unpaged(

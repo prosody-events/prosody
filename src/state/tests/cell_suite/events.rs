@@ -100,13 +100,13 @@ impl Arbitrary for Outcome {
 pub(super) struct TraceEvent {
     pub(super) writes: Vec<(u8, u8, u8, Mutation)>,
     /// Blind resolved writes issued at the TOP of the event, before any stage —
-    /// modelling a `ReadUncommitted` direct apply (`write_resolved`).
-    /// Deliberately **cells-only** (no clears): a blind-clears dimension would
-    /// need gap-trim modelling, and `write_resolved`'s clears leg keeps its
-    /// coverage through the stage path. Their whole purpose is to land into a
-    /// section whose PRIOR event's marker with clears remains unsettled, so the
-    /// write-side boundary (`resolve_unsettled_clear_before_write`) is
-    /// exercised over generated traces.
+    /// modelling a `ReadUncommitted` direct apply (`write_resolved`). Deliberately **cells-only** (no clears): a
+    /// blind-clears dimension would need gap-trim modelling, and
+    /// `write_resolved`'s clears leg keeps its coverage through the stage path.
+    /// Their whole purpose is to land into a section whose PRIOR event's
+    /// marker with clears remains unsettled, so the write-side boundary
+    /// (`resolve_unsettled_clear_before_write`) is exercised over generated
+    /// traces.
     pub(super) blind: Vec<(u8, u8, u8, Mutation)>,
     /// Durable section clears as `(collection, section idx)`. Deduped; the
     /// clear's collection is drawn independently of the writes', so

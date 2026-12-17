@@ -191,13 +191,13 @@ impl Arbitrary for Case {
 /// each replay makes the same sends, it also applies each record once.
 ///
 /// The checks:
-/// - The consumer skips a record only when it applied an identical record of
-///   the same key before.
-/// - When each replay makes the same sends, the last record of each key on the
-///   topic is the last record that the handlers sent for it.
+/// - The consumer skips a record only when it applied an identical record
+///   of the same key before.
+/// - When each replay makes the same sends, the last record of each key on
+///   the topic is the last record that the handlers sent for it.
 /// - When each replay makes the same sends, the records of each key that a
-///   consumer applies are the records that the handlers sent for it, once each,
-///   in send order.
+///   consumer applies are the records that the handlers sent for it, once
+///   each, in send order.
 #[test]
 fn prop_replays_keep_the_last_record() {
     QuickCheck::new().quickcheck((|case| paused(replay(case))) as fn(Case) -> TestResult);

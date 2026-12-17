@@ -199,8 +199,8 @@ async fn test_timer_scheduled_time_accuracy() -> Result<()> {
             timer_event.time
         );
 
-        // Additional verification: timer should have triggered at the right
-        // wall-clock time
+        // Additional verification: timer should have triggered at the right wall-clock
+        // time
         let actual_trigger_time = CompactDateTime::now()?;
         let time_diff = actual_trigger_time
             .epoch_seconds()

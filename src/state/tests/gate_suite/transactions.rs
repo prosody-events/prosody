@@ -295,8 +295,7 @@ pub(super) fn gate_serializes_set_against_clear() -> Result<()> {
         let cref = CollectionRef::new(id.clone(), None);
 
         // Seed a valid, cold, non-TTL map: entries {0,1,2} and a three-key
-        // Tracked keyset. Cold so the event's meta read lands on the armed
-        // hold.
+        // Tracked keyset. Cold so the event's meta read lands on the armed hold.
         fx.counting
             .write_resolved(
                 &cref,
@@ -327,9 +326,9 @@ pub(super) fn gate_serializes_set_against_clear() -> Result<()> {
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // set(1) parks at its cold keyset read (a held lower read) while
-        // HOLDING the gate. 1 is already tracked, so once it resumes its only
-        // write is the entry.
+        // set(1) parks at its cold keyset read (a held lower read) while HOLDING
+        // the gate. 1 is already tracked, so once it resumes its only write is
+        // the entry.
         fx.holds.read().arm(1);
         let set_task = tokio::spawn({
             let handle = handle.clone();

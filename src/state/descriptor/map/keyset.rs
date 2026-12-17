@@ -198,8 +198,7 @@ fn decode_tracked(bytes: &Bytes) -> Result<Keyset, KeysetFrameError> {
         .try_into()
         .map_err(|_| KeysetFrameError::Truncated)?;
     let count = u32::from_be_bytes(count_bytes) as usize;
-    // Reject impossible counts before allocation. Each coordinate needs a
-    // length.
+    // Reject impossible counts before allocation. Each coordinate needs a length.
     if count > buf.len().saturating_sub(5) / 4 {
         return Err(KeysetFrameError::Truncated);
     }

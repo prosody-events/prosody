@@ -112,9 +112,9 @@ fn receives_all_in_key_order() -> Result<()> {
     // Start tracing for logging and debugging.
     init_test_logging();
 
-    // Use QuickCheck to run property-based tests that validate message
-    // ordering. One iteration costs about 14 seconds of live multi-consumer
-    // rebalances. CI sets INTEGRATION_TESTS to increase the count.
+    // Use QuickCheck to run property-based tests that validate message ordering.
+    // One iteration costs about 14 seconds of live multi-consumer rebalances.
+    // CI sets INTEGRATION_TESTS to increase the count.
     let result = QuickCheck::new()
         .tests(common::integration_test_count_or(1))
         .quicktest(prop as fn(TestInput) -> TestResult);
@@ -162,8 +162,7 @@ fn receives_all_in_key_order() -> Result<()> {
 /// * `TestResult::error()` with an error message if the test fails.
 /// * `TestResult::discard()` if the input is invalid.
 fn prop(input: TestInput) -> TestResult {
-    // Discard test cases that have invalid configurations, such as empty
-    // messages.
+    // Discard test cases that have invalid configurations, such as empty messages.
     if input.messages.is_empty() || input.messages.values().any(BTreeSet::is_empty) {
         return TestResult::discard();
     }

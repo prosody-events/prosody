@@ -97,8 +97,7 @@ fn prop_marker_slice_decodes_by_coordinate() {
             state.committed.as_ref().map(|marker| marker.run.as_bytes()),
             Some(run.as_slice())
         );
-        // Prefix every generated coordinate with 2, outside both valid marker
-        // coordinates.
+        // Prefix every generated coordinate with 2, outside both valid marker coordinates.
         let invalid: Vec<_> = [2_u8].into_iter().chain(coordinate).collect();
         Ok(matches!(
             decode_marker_row(

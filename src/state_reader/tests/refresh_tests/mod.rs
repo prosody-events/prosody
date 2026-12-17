@@ -110,8 +110,7 @@ async fn identity_mismatch_sticky() -> Result<()> {
 
     // A: matching identity → admitted.
     env.publish(GROUP_A, tp_a).await;
-    // B: advertised, but its identity is perturbed to disagree with the
-    // descriptor.
+    // B: advertised, but its identity is perturbed to disagree with the descriptor.
     env.publications
         .seed(
             &env.sub,
@@ -136,8 +135,7 @@ async fn identity_mismatch_sticky() -> Result<()> {
     // A non-zero interval so op 2 takes the cached-snapshot fast path.
     let reader = env.reader_with_interval(cache, Duration::from_mins(1))?;
 
-    // Op 1, at t=0: the initial refresh detects B's mismatch. A is still
-    // admitted.
+    // Op 1, at t=0: the initial refresh detects B's mismatch. A is still admitted.
     match reader.get(key.clone()).await {
         Err(StateReaderError::IdentityMismatch { .. }) => {}
         other => bail!("op 1 expected IdentityMismatch, got {other:?}"),

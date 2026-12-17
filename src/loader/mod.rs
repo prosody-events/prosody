@@ -5,8 +5,9 @@
 //!
 //! # Implementations
 //!
-//! - **[`KafkaLoader`]**: Production loader. It reads a record through a memory
-//!   tier, a Cassandra tier, and then Kafka, which is the source of truth.
+//! - **[`KafkaLoader`]**: Production loader. It reads a record through a
+//!   memory tier, a Cassandra tier, and then Kafka, which is the source of
+//!   truth.
 //! - **[`MemoryLoader`]**: Loads messages from an in-memory map.
 //!
 //! # Architecture

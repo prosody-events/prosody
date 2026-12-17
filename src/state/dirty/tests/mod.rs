@@ -85,12 +85,11 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
     );
 
     // Entry cells in the upper section spanning the i64 sign boundary, inserted
-    // out of order (a deque's interleaved push-front/push-back). The
-    // sign-flipped encoding keeps byte order equal to signed order, so the
-    // negatives sort first — exactly the cells the buggy seek dropped. The
-    // population spans many scc leaf nodes (capacity 15), so a mid-span seek
-    // lands well inside the section and drops a prefix — the fat-bound
-    // regression fails loudly.
+    // out of order (a deque's interleaved push-front/push-back). The sign-flipped
+    // encoding keeps byte order equal to signed order, so the negatives sort
+    // first — exactly the cells the buggy seek dropped. The population spans
+    // many scc leaf nodes (capacity 15), so a mid-span seek lands well inside
+    // the section and drops a prefix — the fat-bound regression fails loudly.
     let mut indices: Vec<i64> = Vec::new();
     for step in 0..60_i64 {
         indices.push(step);
@@ -128,9 +127,9 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
 /// answer a `range` seek through the strict-separator bounds of [`Edge`] with
 /// nothing, for the surviving section. Then `section_snapshot` and the stage
 /// reads missed all seven cells, although point `lookup`s found them. The
-/// attempt stage staged nothing, so a write was lost. [`remove_span`] takes a
-/// snapshot and removes each key by point. This test replays the shrunk trace
-/// of `prop_memory_cached_overlay_view`.
+/// attempt stage staged nothing, so a write was lost. [`remove_span`] takes a snapshot and
+/// removes each key by point. This test replays the shrunk trace of
+/// `prop_memory_cached_overlay_view`.
 #[test]
 fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     let store = Layer::default();

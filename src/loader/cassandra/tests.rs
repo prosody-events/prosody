@@ -163,8 +163,8 @@ fn an_absent_column_writes_no_tombstone() -> Result<()> {
                     "UPDATE {TEST_KEYSPACE}.{TABLE_MESSAGE_CACHE} USING TTL 3600 SET \
                      source_system = 'seed', payload = (1, 0x00), request = {{awaited: [], id: \
                      {SEED_ID}, peer: {SEED_ID}, deadline: 0}}, span = {{'traceparent': 'seed'}}, \
-                     record_id = 'seed' WHERE topic = ? AND partition = ? AND offset = ? AND \
-                     format = ?"
+                     record_id = 'seed' \
+                     WHERE topic = ? AND partition = ? AND offset = ? AND format = ?"
                 ),
                 (topic.as_ref(), 0_i32, 0_i64, JsonCodec::FORMAT_ID),
             )

@@ -177,8 +177,7 @@ impl TraceBuilder {
             }
             TimerOutcomeType::LoaderTransient => {
                 // Increment retry count first - same as handler behavior
-                // (loader transient failures also increment to prevent retry
-                // storms)
+                // (loader transient failures also increment to prevent retry storms)
                 let new_retry_count =
                     if let Some(count) = self.retry_counts.get_mut(&(key_idx, offset)) {
                         *count += 1;
@@ -215,8 +214,7 @@ impl TraceBuilder {
                 // Key is deferred - can only queue
                 MessageOutcome::Queued
             } else {
-                // Key not deferred - can succeed, fail permanently, or fail
-                // transiently
+                // Key not deferred - can succeed, fail permanently, or fail transiently
                 match u8::arbitrary(g) % 4 {
                     0 => MessageOutcome::Success,
                     1 => MessageOutcome::Permanent,
@@ -285,8 +283,8 @@ impl Arbitrary for Trace {
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        // Shrink by removing events from the end (preserves validity for
-        // prefix) This works because our generator builds valid prefixes
+        // Shrink by removing events from the end (preserves validity for prefix)
+        // This works because our generator builds valid prefixes
         let events = self.events.clone();
         let key_count = self.key_count;
 

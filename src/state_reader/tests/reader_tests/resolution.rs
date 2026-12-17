@@ -31,8 +31,7 @@ async fn kafka_ref_reader_resolves_through_loader() -> Result<()> {
     let state_key = source_state_key(tp, GROUP_A, &key, count)?;
     let registry = registry_of(&owner_descriptor, CollectionDef::new(None))?;
 
-    // The Kafka coordinates the ref points at, independent of the state
-    // segment.
+    // The Kafka coordinates the ref points at, independent of the state segment.
     let msg_topic = topic("orders.v1");
     let msg_partition = 3_i32;
     let msg_offset = 42_i64;

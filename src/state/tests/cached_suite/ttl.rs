@@ -46,9 +46,8 @@ impl Arbitrary for TtlMutTrace {
         for _ in 0..len {
             // A quarter of ops advance the clock; the rest mutate one key.
             if u8::arbitrary(g) % 4 == 0 {
-                // Arbitrary millisecond advances (0–~12 s) cover both
-                // sub-second remainders and multi-second gaps relative to the
-                // 1–8 s TTL.
+                // Arbitrary millisecond advances (0–~12 s) cover both sub-second
+                // remainders and multi-second gaps relative to the 1–8 s TTL.
                 ops.push(TtlMut::Advance(u16::arbitrary(g) % 12_000));
                 continue;
             }
@@ -73,8 +72,8 @@ impl Arbitrary for TtlMutTrace {
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let ttl = self.ttl;
         let ops = self.ops.clone();
-        // A prefix of a clean-lifecycle trace is itself clean, so truncation is
-        // a safe shrink; also try dropping the TTL entirely.
+        // A prefix of a clean-lifecycle trace is itself clean, so truncation is a
+        // safe shrink; also try dropping the TTL entirely.
         let prefixes = (0..ops.len()).map(move |n| Self {
             ttl,
             ops: ops[..n].to_vec(),

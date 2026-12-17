@@ -19,9 +19,8 @@ use super::*;
 /// generator.
 #[test]
 fn expired_entry_reads_as_miss_and_refills() -> Result<()> {
-    // A sub-second instant past the floor expiry (6_000), so the re-stamp's
-    // floor sheds the 500 ms remainder; the lower row dies at 30_000
-    // (`TTL(data)`).
+    // A sub-second instant past the floor expiry (6_000), so the re-stamp's floor
+    // sheds the 500 ms remainder; the lower row dies at 30_000 (`TTL(data)`).
     const NOW_EXPIRED: u64 = 6_500;
     const ROW_DEATH: u64 = 30_000;
 
@@ -78,9 +77,8 @@ fn expired_entry_reads_as_miss_and_refills() -> Result<()> {
             "the expired get must read the lower store"
         );
 
-        // The fall-through re-stamped the fjall entry to `floor(now) +
-        // remaining`, flooring the sub-second remainder so it never overhangs
-        // the row death.
+        // The fall-through re-stamped the fjall entry to `floor(now) + remaining`,
+        // flooring the sub-second remainder so it never overhangs the row death.
         let remaining_ms = ((ROW_DEATH - NOW_EXPIRED) / 1_000) * 1_000;
         let want_expiry = NOW_EXPIRED - NOW_EXPIRED % 1_000 + remaining_ms;
         let stamped = cached.stored_expiry(&id, &cell_at(7)).await?;

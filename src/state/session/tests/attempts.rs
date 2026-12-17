@@ -2,8 +2,8 @@
 //!
 //! Attempt 1 stages and its reset restores the stage. A late write of attempt
 //! 1 then reaches the store. It carries the unchanged attempt-1 Staged row and
-//! some of its cells. Attempt 2 stages with a new stage id. Readers, owner
-//! reads, and admission must then project each late cell to its committed base.
+//! some of its cells. Attempt 2 stages with a new stage id. Readers, owner reads, and
+//! admission must then project each late cell to its committed base.
 
 use super::{Fixture, Session, message, promote_staged, stage_one};
 use crate::consumer::middleware::DispatchProof;
@@ -249,8 +249,8 @@ async fn run(trace: LateTrace) -> Result<()> {
     Ok(())
 }
 
-/// A second attempt stage without a reset is a defect. It abandons the first
-/// stage and stores `Abandoned`, so the first stage never commits and admission
+/// A second attempt stage without a reset is a defect. It abandons the first stage
+/// and stores `Abandoned`, so the first stage never commits and admission
 /// restores the base.
 #[tokio::test(start_paused = true)]
 async fn second_stage_abandons_the_event() -> Result<()> {

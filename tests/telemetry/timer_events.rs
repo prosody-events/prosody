@@ -178,8 +178,8 @@ async fn deferred_message_timer_three_event_invariant() -> Result<()> {
         // Wait for the retry to succeed
         let _ = timeout(RECEIVE_TIMEOUT, done_rx.recv()).await?;
 
-        // Collect all timer events — there must be a full scheduled →
-        // dispatched → succeeded lifecycle for the deferredMessage timer.
+        // Collect all timer events — there must be a full scheduled → dispatched
+        // → succeeded lifecycle for the deferredMessage timer.
         let events = collect_events_for_key(
             &telemetry_consumer,
             "defer-msg-key",
@@ -390,8 +390,7 @@ async fn clear_and_schedule_emits_cancelled_and_scheduled() -> Result<()> {
             .filter_map(|e| e.get("type").and_then(Value::as_str))
             .collect();
 
-        // Should have: scheduled (first), cancelled (from clear), scheduled
-        // (new)
+        // Should have: scheduled (first), cancelled (from clear), scheduled (new)
         let scheduled_count = types
             .iter()
             .filter(|&&t| t == "prosody.timer.scheduled")

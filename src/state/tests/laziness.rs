@@ -16,8 +16,8 @@ pub(super) struct StreamPrefix {
 impl Arbitrary for StreamPrefix {
     fn arbitrary(g: &mut Gen) -> Self {
         // 48..=127: dense, ≤ DEQUE_POINT_ITERATION_MAX (128) so the deque stays
-        // on the chunked point-get arm, and always > k + one chunk width (16)
-        // so the "materialize everything" defect is observable.
+        // on the chunked point-get arm, and always > k + one chunk width (16) so the
+        // "materialize everything" defect is observable.
         let n = 48 + usize::arbitrary(g) % 80;
         // 1..=12: well under one chunk width and far under n.
         let k = 1 + usize::arbitrary(g) % 12;
@@ -261,8 +261,7 @@ pub(super) fn deque_bounded_eviction_does_not_resolve() -> Result<()> {
             StateName::try_new("cap")?,
         );
 
-        // Seed a committed one-element window (a blind `push_back` never
-        // resolves).
+        // Seed a committed one-element window (a blind `push_back` never resolves).
         let seed_event = EventRef::Message {
             dedup_id: Uuid::from_u128(1),
         };

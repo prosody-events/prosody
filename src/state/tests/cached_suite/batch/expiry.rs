@@ -93,8 +93,8 @@ fn batch_get_expiry_boundary_degrade_never_serves_stale() -> Result<()> {
         cached
             .write_resolved(&cref, &[(cell_at(0), Some(bytes(1)))], &[])
             .await?;
-        // Rewrite durable truth to V2 through the lower store ONLY, so a
-        // refetch resolves V2 while fjall still holds the stale warm V1.
+        // Rewrite durable truth to V2 through the lower store ONLY, so a refetch
+        // resolves V2 while fjall still holds the stale warm V1.
         lower
             .write_resolved(&cref, &[(cell_at(0), Some(bytes(2)))], &[])
             .await?;
@@ -106,9 +106,9 @@ fn batch_get_expiry_boundary_degrade_never_serves_stale() -> Result<()> {
             fjall.faults().fail_reads().store(true, Ordering::Relaxed);
         }
 
-        // Park the refetch's fill after the target's durable read lands,
-        // advance the clock past the entry's floor expiry while parked, then
-        // resume: the warm entry expires DURING the delayed lower read.
+        // Park the refetch's fill after the target's durable read lands, advance
+        // the clock past the entry's floor expiry while parked, then resume: the
+        // warm entry expires DURING the delayed lower read.
         holds.read().arm(1);
         let batch = batch_of(coords.iter().copied())?;
         let task = tokio::spawn({
@@ -139,8 +139,7 @@ fn batch_get_expiry_boundary_degrade_never_serves_stale() -> Result<()> {
         // Heal the faults, then assert before any further write that the failed
         // publish neither deleted nor re-stamped the surviving entry: it is
         // still V1's original floor stamp (6_000), independent of its payload.
-        // A degrade that re-stamped it live, or deleted it, makes this test
-        // fail here.
+        // A degrade that re-stamped it live, or deleted it, makes this test fail here.
         fjall.faults().fail_puts().store(false, Ordering::Relaxed);
         fjall.faults().fail_reads().store(false, Ordering::Relaxed);
         assert_eq!(
@@ -223,8 +222,8 @@ fn batch_get_publishes_absence_only_from_successful_batch() -> Result<()> {
         let cached_b = Cached::new(test_db::cache("batch-neg-err")?, failing.clone());
         let id_b = collection("batch-neg-err")?;
 
-        // A (coord 0) is absent; B (coord 1) is poisoned. The default fill
-        // loops read, reads A, then errors on B — so put_batch never runs.
+        // A (coord 0) is absent; B (coord 1) is poisoned. The default fill loops
+        // read, reads A, then errors on B — so put_batch never runs.
         let err =
             CellRead::<Values>::read_many(&cached_b, &id_b, SECTION, &batch_of([0, 1])?.as_ref())
                 .await
@@ -342,14 +341,12 @@ fn prop_batch_fill_expiry_never_overhangs() {
                 }
             });
             holds.read().entered().await;
-            // Advance the clock while the fill's response is parked, then
-            // resume.
+            // Advance the clock while the fill's response is parked, then resume.
             now.store(t0 + delay, Ordering::Relaxed);
             holds.read().release();
             task.await??;
 
-            // The remaining computed at T0, floored to Cassandra's second
-            // grain.
+            // The remaining computed at T0, floored to Cassandra's second grain.
             let remaining_ms = ((DEATH - t0) / 1_000) * 1_000;
             let want = (t0 - t0 % 1_000) + remaining_ms;
             let got = cached.stored_expiry(&id, &cell_at(7)).await?;

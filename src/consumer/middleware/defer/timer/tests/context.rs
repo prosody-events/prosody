@@ -134,8 +134,8 @@ fn schedule_when_deferred_appends_to_store() -> color_eyre::Result<()> {
             "Timer should NOT be in active store when key is deferred"
         );
 
-        // CLIENT INVARIANT: Timer must appear in scheduled() regardless of
-        // internal storage
+        // CLIENT INVARIANT: Timer must appear in scheduled() regardless of internal
+        // storage
         let scheduled: Vec<CompactDateTime> = context.scheduled(TimerType::Application).await?;
         assert!(
             scheduled.contains(&time),
