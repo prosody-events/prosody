@@ -7,16 +7,24 @@ use super::{AttemptGate, AttemptStatus};
 use crate::batch::table::Used;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::RecordedAll;
-use crate::consumer::middleware::run::RunIds;
+use crate::consumer::partition::RunBuf;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use smallvec::smallvec;
+use std::iter::once;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use uuid::Uuid;
 
 /// The state of the session's run.
+///
+/// The run collects one dedup id for each call that started: the head's id
+/// when it opens, and the id of each later record just before its call. A
+/// discarded call never counts in `calls`. So the first `calls` ids name
+/// exactly the calls that returned `Ok`, and the stage and each checkpoint
+/// name only those ids.
 ///
 /// The calls of a run leave at least half of the handler timeout to the end.
 /// A call after the first starts only while the time of the earlier calls plus
@@ -24,11 +32,12 @@ use uuid::Uuid;
 ///
 /// The run state lives on the attempt gate, because every handle and the
 /// timeout layer reach that gate. A session writes the call layer of the
-/// buffer when [`RunView::writes_call_layer`] returns `true`. Only a run makes
-/// [`RunIds`], so only a session in a run writes the call layer.
+/// buffer when [`RunView::writes_call_layer`] returns `true`. Only the dedup
+/// fold opens a run, so only a session in a run writes the call layer.
 pub(super) struct RunState {
-    /// The dedup ids of the run's records.
-    ids: RunIds,
+    /// The dedup ids of the head and of each later record whose call
+    /// started, in offset order.
+    ids: RunBuf<Uuid>,
     /// The records, from the head, whose dedup ids a commit recorded.
     recorded: usize,
     /// Whether an object with work has reached its limit.
@@ -50,26 +59,36 @@ pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 impl RunState {
     /// The dedup id of the record of the running call.
     pub(super) fn current(&self) -> Option<Uuid> {
-        self.ids.get(self.calls)
+        self.ids.get(self.calls).copied()
     }
 
     /// The [`EarlierCalls`] records of this run. `None` in the first call.
+    /// The copy stays inline for a run of 16 records or fewer.
     pub(super) fn returned(&self) -> Option<EarlierCalls> {
-        (self.calls > 0).then(|| EarlierCalls {
-            ids: self.ids.clone(),
-            calls: self.calls,
+        let (&head, later) = self.returned_ids().split_first()?;
+        Some(EarlierCalls {
+            head,
+            later: later.into(),
             recorded: self.recorded,
         })
+    }
+
+    /// The ids of the calls that returned `Ok`, per [`RunState`]. When the
+    /// gate holds fewer ids than calls, it gives every id that it holds.
+    fn returned_ids(&self) -> &[Uuid] {
+        &self.ids[..self.calls.min(self.ids.len())]
     }
 }
 
 impl RunView<'_> {
-    /// Puts the session in the run whose records have the dedup ids `ids`.
-    /// The dedup filter of a run calls it once, before the first call of the
-    /// run.
-    pub(crate) fn open_run(self, ids: &RunIds) {
+    /// Puts the session in a run whose head has the dedup id `head`. The
+    /// dedup filter of a run calls it once, before the first call of the run.
+    ///
+    /// It reserves no room for later ids. A reserve of the run limit would
+    /// move the ids of every run to the heap.
+    pub(crate) fn open_run(self, head: Uuid) {
         self.0.state.lock().run = Some(RunState {
-            ids: ids.clone(),
+            ids: smallvec![head],
             recorded: 0,
             at_limit: false,
             calls: 0,
@@ -77,6 +96,29 @@ impl RunView<'_> {
             spent: Duration::ZERO,
             longest: Duration::ZERO,
         });
+    }
+
+    /// Adds the dedup id of the record whose call starts next. The fold calls
+    /// it after every cut, just before the call. Returns `false`, and adds
+    /// nothing, when the run already holds `id`. Outside a run, it adds
+    /// nothing and returns `true`.
+    pub(crate) fn add(self, id: Uuid) -> bool {
+        self.with_run(|run| {
+            let fresh = !run.ids.contains(&id);
+            if fresh {
+                run.ids.push(id);
+            }
+            fresh
+        })
+        .unwrap_or(true)
+    }
+
+    /// The dedup ids of calls 2 to m of the run, for the stage of its end.
+    /// Only the end calls it, so a run builds this list once. Empty outside a
+    /// run.
+    pub(crate) fn later(self) -> LaterIds {
+        self.with_run(|run| LaterIds::new(run.returned_ids().iter().skip(1).copied()))
+            .unwrap_or_default()
     }
 
     /// Whether the session writes the call layer of the buffer: in a run,
@@ -88,8 +130,8 @@ impl RunView<'_> {
     /// Notes that Prosody recorded the dedup ids of `returned`, so a later
     /// commit of the run records only the ids after them. The [`RecordedAll`]
     /// proof shows that a record call succeeded.
-    pub(crate) fn recorded(self, EarlierCalls { calls, .. }: EarlierCalls, _: RecordedAll) {
-        self.with_run(|run| run.recorded = calls);
+    pub(crate) fn recorded(self, returned: &EarlierCalls, _: RecordedAll) {
+        self.with_run(|run| run.recorded = returned.calls());
     }
 
     /// Counts one call of the run that returned `Ok`, and closes its held
@@ -180,20 +222,28 @@ impl RunView<'_> {
 /// [`Emptied`](super::Emptied) proof, so the head and the later ids always
 /// come from one run.
 pub struct EarlierCalls {
-    ids: RunIds,
-    calls: usize,
+    /// The head's dedup id.
+    head: Uuid,
+    /// The dedup ids of records 2 to `calls`.
+    later: RunBuf<Uuid>,
     /// The records, from the head, whose dedup ids an earlier commit
     /// recorded. It is at most `calls`.
     recorded: usize,
 }
 
 impl EarlierCalls {
+    /// The count of records, the head included.
+    fn calls(&self) -> usize {
+        self.later.len() + 1
+    }
+
     /// The head's dedup id, and the dedup ids of records 2 to `calls`.
+    ///
+    /// The later ids allocate once. Only a whole checkpoint calls it, and a
+    /// checkpoint is a durable write that the handler asks for.
     pub(crate) fn evidence(&self) -> (MessageMarker, LaterIds) {
-        (
-            MessageMarker::new(self.ids.head()),
-            self.ids.list(self.calls),
-        )
+        let later = LaterIds::new(self.later.iter().copied());
+        (MessageMarker::new(self.head), later)
     }
 
     /// The dedup ids that no earlier commit recorded, in offset order,
@@ -204,9 +254,9 @@ impl EarlierCalls {
         impl Iterator<Item = MessageMarker> + Send + '_,
         NonZeroUsize,
     )> {
-        let count = NonZeroUsize::new(self.calls - self.recorded)?;
-        let ids = self.ids.iter().take(self.calls).skip(self.recorded);
-        Some((ids.map(MessageMarker::new), count))
+        let count = NonZeroUsize::new(self.calls() - self.recorded)?;
+        let ids = once(self.head).chain(self.later.iter().copied());
+        Some((ids.skip(self.recorded).map(MessageMarker::new), count))
     }
 }
 

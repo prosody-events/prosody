@@ -42,7 +42,7 @@ use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Partition, Topic};
 use crate::timers::Trigger;
 
-use super::run::{CallHandler, RunRecords};
+use super::run::{CallHandler, RunSource};
 use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHandler};
 
 /// The last layer of the chain. [`into_provider`] creates it around the user's
@@ -252,43 +252,43 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let demand_type = DemandType::Normal;
         run_call(&self.tables, &self.outbox, context, |context| async move {
             match record {
                 ConsumerRecord::Message(message) => {
-                    self.handler.on_message(context, message, demand_type).await
+                    self.handler.on_message(context, message, demand).await
                 }
                 ConsumerRecord::Excise(excise) => {
-                    self.handler.on_excise(context, excise, demand_type).await
+                    self.handler.on_excise(context, excise, demand).await
                 }
             }
         })
         .await
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        run: &RunRecords<Self::Payload>,
-        ran: usize,
+        run: &R,
+        _ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource,
     {
         let (output, _objects) = first.into_parts();
-        let list = run.ids().list(ran);
+        let join = may_join(run.demand(0));
         end_run(
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(DemandType::Normal),
+            join,
             context,
-            list,
             output,
         )
         .await

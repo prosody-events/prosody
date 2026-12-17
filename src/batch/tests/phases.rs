@@ -10,15 +10,13 @@ use super::{
 };
 use crate::batch::tables::Tables;
 use crate::batch::{
-    AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, abort_run, end_run, run_call,
+    AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, abort_run, end_run,
+    run_call, with_run_view,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::descriptor::Registered;
-use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{LifecycleAccess, StageStatus};
+use crate::state::session::StageStatus;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{OptionExt, WrapErr, ensure};
 use futures::FutureExt;
@@ -416,21 +414,20 @@ where
     F: Future<Output = Result<(), E>>,
     K: FnOnce(HoldingContext<Context, ()>) -> F,
 {
-    let ids = RunIds::of(Uuid::new_v4(), &[Uuid::new_v4()]);
-    if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
-        session.attempt_view().run_view().open_run(&ids);
-    }
+    let second = Uuid::new_v4();
+    with_run_view(&context, |run| run.open_run(Uuid::new_v4()));
     if let Err(error) = run_call(tables, &(), context.clone(), call).await {
         abort_run(tables, &context).await;
         return Err(error);
     }
+    with_run_view(&context, |run| run.add(second));
     next_call(&context).await;
     let nothing = |_| async { Ok(()) };
     if let Err(error) = run_call(tables, &(), context.clone(), nothing).await {
         abort_run(tables, &context).await;
         return Err(error);
     }
-    end_run(tables, &(), Duration::ZERO, false, context, ids.list(2), ()).await
+    end_run(tables, &(), Duration::ZERO, false, context, ()).await
 }
 
 /// The model calls that subject `S` makes. The result omits calls to absent

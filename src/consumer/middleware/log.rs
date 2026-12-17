@@ -47,7 +47,7 @@ use crate::consumer::DemandType;
 use crate::consumer::HandlerProvider;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
@@ -201,13 +201,14 @@ impl<T> RunHandler for LogHandler<T>
 where
     T: RunHandler,
 {
-    fn on_run<C>(
+    fn on_run<C, R>(
         &self,
         context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
+        run: R,
+    ) -> impl Future<Output = RunOutcome<R, Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource<Payload = Self::Payload>,
     {
         self.handler.on_run(context, run)
     }

@@ -11,7 +11,7 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource, SplitCause};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
@@ -328,13 +328,10 @@ where
     D: DeferralDecider,
     L::Payload: crate::EventIdentity,
 {
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    async fn on_run<C, R>(&self, context: C, run: R) -> RunOutcome<R, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource<Payload = Self::Payload>,
     {
         match self.store.is_deferred(run.key()).await {
             Ok(None) => {

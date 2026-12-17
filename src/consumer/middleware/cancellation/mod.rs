@@ -55,7 +55,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunRecords};
+use crate::consumer::middleware::run::{CallHandler, RunSource};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
@@ -269,26 +269,28 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         check(&context)?;
         self.handler
-            .call(context.clone(), record)
+            .call(context.clone(), record, demand)
             .await
             .map_err(|error| wrap(&context, error))
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        run: &RunRecords<Self::Payload>,
+        run: &R,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource,
     {
         self.handler
             .end(context.clone(), run, ran, first)

@@ -164,7 +164,7 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         steps
             .attempt_view()
             .run_view()
-            .recorded(returned, recorded_all);
+            .recorded(&returned, recorded_all);
         Ok(())
     })
     .await

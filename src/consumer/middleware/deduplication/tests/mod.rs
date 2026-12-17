@@ -6,6 +6,7 @@
 
 mod handler;
 pub mod prop_dedup_store;
+mod run;
 
 /// Generate a comprehensive test suite for a `DeduplicationStore`
 /// implementation.

@@ -10,7 +10,6 @@ use crate::batch::{
     run_call,
 };
 use crate::consumer::event_context::{DynEventContext, EventContext};
-use crate::consumer::middleware::run::RunIds;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
@@ -22,6 +21,7 @@ use parking_lot::Mutex as SyncMutex;
 use std::any::Any;
 use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
+use uuid::Uuid;
 
 /// A failed flush of a client object names the definition, not the Rust
 /// type that wraps every client object. The definition and the message of a
@@ -101,7 +101,7 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
             .state(Registered::new(LifecycleAccess))?
             .attempt_view()
             .run_view()
-            .open_run(&RunIds::for_test());
+            .open_run(Uuid::nil());
 
         let called = run_call(&tables, &(), context.clone(), |holding| async move {
             DynEventContext::batch(&holding, &handles[0])

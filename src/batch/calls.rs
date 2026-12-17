@@ -10,7 +10,6 @@ use super::held::Outbox;
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use std::pin::pin;
@@ -86,15 +85,15 @@ pub(crate) async fn discard_call<C: EventContext>(context: &C) -> Option<CallDis
 }
 
 /// Ends a run whose first call returned `output`: flushes the held work of
-/// every call once, and stages keyed state with `list`. The end never opens
-/// the gate. `join` is whether its objects may join groups.
+/// every call once, and stages keyed state with the later ids that the gate
+/// collected. The end never opens the gate. `join` is whether its objects may
+/// join groups.
 pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
     floor: Duration,
     join: bool,
     context: C,
-    list: LaterIds,
     output: Out,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -105,7 +104,9 @@ where
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return Ok(Flushed::new(output, T::Objects::default()));
     };
-    let cleanup = AttemptCleanup::new(session.attempt_view().gate(), tables);
+    let view = session.attempt_view();
+    let list = view.run_view().later();
+    let cleanup = AttemptCleanup::new(view.gate(), tables);
     finish(cleanup, output, join, &context, outbox, floor, list).await
 }
 

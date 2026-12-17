@@ -69,14 +69,23 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
 
         let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
         ensure!(
-            !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
+            !matches!(
+                ran,
+                RunOutcome::Split {
+                    cause: SplitCause::Deferred,
+                    ..
+                }
+            ),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
         store.defer_first_timer(&trigger).await?;
         let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
         ensure!(
-            matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
+            matches!(
+                &ran,
+                RunOutcome::Split { cause: SplitCause::Deferred, results, .. } if results.is_empty()
+            ),
             "a run of a key with a deferred timer did not split before its calls"
         );
         Ok(())
@@ -109,12 +118,16 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
                 let ran =
                     Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
                 match ran {
-                    RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
+                    RunOutcome::Split {
+                        run,
+                        cause: SplitCause::Monopolized,
+                        results,
+                    } => {
                         ensure!(
-                            monopolized && calls.is_empty(),
+                            monopolized && results.is_empty(),
                             "the gate split a run of a key under the threshold, or after a call"
                         );
-                        for source in sources {
+                        for source in run.into_sources() {
                             let ConsumerRecord::Message(message) = source.record().clone() else {
                                 bail!("a run of counting messages holds an excise");
                             };
@@ -154,8 +167,12 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
             let stopped = match handler.on_run(context, run_records(2).await?).await {
-                RunOutcome::Split(SplitCause::EndFailed, _, calls) => !terminal && calls.len() == 2,
-                RunOutcome::Abandoned(_, calls) => terminal && calls.len() == 2,
+                RunOutcome::Split {
+                    cause: SplitCause::EndFailed,
+                    results,
+                    ..
+                } => !terminal && results.len() == 2,
+                RunOutcome::Abandoned { results, .. } => terminal && results.len() == 2,
                 _ => false,
             };
             ensure!(
@@ -201,21 +218,24 @@ async fn check_cut(
     let ran = fold(script)?
         .on_run(context, run_records(messages).await?)
         .await;
-    let RunOutcome::Ended(many, cut) = ran else {
+    let RunOutcome::Ended { run, outputs, stop } = ran else {
         bail!("a run of {messages} did not end");
     };
+    ensure!(
+        !matches!(stop, Some(Stop::Failed(..))),
+        "a run of passing calls discarded a call"
+    );
+    let (many, remaining) = run.settle(outputs, stop);
 
     let at = |limit: Option<NonZeroUsize>, load: usize| limit.is_some_and(|l| load >= l.get());
     let reached = |ran: usize| at(max_size, (0..ran).map(weight).sum()) || at(max_messages, ran);
     let first = (1..=messages).find(|&ran| reached(ran));
     let (calls, model) = (many.calls(), first.unwrap_or(messages));
     ensure!(calls == model, "the run ran {calls} calls, model {model}");
-    let cut = match cut {
-        None => None,
-        Some((Stop::Cut(cut), _)) => Some(cut),
-        Some((Stop::Failed(_), _)) => bail!("a run of passing calls discarded a call"),
-    };
-    let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);
+    let cut = remaining.map(|remaining| remaining.label);
+    let model = first
+        .filter(|&calls| calls < messages)
+        .map(|_| Cut::Limit.into());
     ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
     Ok(())
 }
@@ -259,7 +279,7 @@ fn an_answer_never_waits_for_the_group() -> Result<()> {
             let took = begun.elapsed();
             mergers.close().await;
             ensure!(
-                matches!(ran, RunOutcome::Ended(_, None)),
+                matches!(ran, RunOutcome::Ended { stop: None, .. }),
                 "the run with a request at {request} did not end"
             );
             ensure!(

@@ -3,13 +3,11 @@
 use crate::batch::{AttemptError, attempt, end_run, run_call};
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{MockEventContext, committed_value, paused};
 use crate::consumer::middleware::{next_attempt, next_call};
 use crate::loader::MemoryLoader;
 use crate::state::descriptor::tests::{TestSession, test_session_parts};
 use crate::state::descriptor::{CellStateError, Registered, ValueHandle, value_state};
-use crate::state::marker::LaterIds;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::StateLifecycle;
@@ -327,10 +325,7 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
         ensure!(result.is_ok(), "the last attempt failed");
     } else {
         let session = context.state(Registered::new(LifecycleAccess))?;
-        session
-            .attempt_view()
-            .run_view()
-            .open_run(&RunIds::for_test());
+        session.attempt_view().run_view().open_run(Uuid::nil());
         for k in 0..usize::from(trace.calls) {
             if k > 0 {
                 next_call(&context).await;
@@ -349,7 +344,6 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
             Duration::ZERO,
             false,
             context.clone(),
-            LaterIds::default(),
             (),
         )
         .await;

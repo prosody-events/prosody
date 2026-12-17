@@ -17,10 +17,8 @@ use crate::batch::tables::Tables as _;
 use crate::batch::{abort_run, discard_call, end_run, hold_answer, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::tests::support::UnavailableState;
@@ -34,6 +32,7 @@ use std::cell::Cell;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// The error of the scripted failure of the last call.
 const SCRIPTED: &str = "scripted failure";
@@ -217,7 +216,7 @@ impl Run {
         (context.state(Registered::new(LifecycleAccess))?)
             .attempt_view()
             .run_view()
-            .open_run(&RunIds::for_test());
+            .open_run(Uuid::nil());
         Ok(Self {
             instants,
             log,
@@ -308,7 +307,6 @@ impl Run {
             Duration::ZERO,
             false,
             self.context.clone(),
-            LaterIds::default(),
             (),
         )
         .await;

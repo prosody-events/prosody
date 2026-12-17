@@ -38,7 +38,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunRecords};
+use crate::consumer::middleware::run::{CallHandler, RunSource};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -275,6 +275,7 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
@@ -286,21 +287,22 @@ where
             ConsumerRecord::Excise(_) => "excise",
         };
         let start = Instant::now();
-        let call = self.handler.call(context.clone(), record);
+        let call = self.handler.call(context.clone(), record, demand);
         let result = run_with_timeout(allowance, context.clone(), call, kind).await;
         with_run_view(&context, |gate| gate.record_call(start.elapsed()));
         result
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        run: &RunRecords<Self::Payload>,
+        run: &R,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource,
     {
         let allowance = with_run_view(&context, |gate| gate.end_allowance(self.timeout))
             .unwrap_or(self.timeout);

@@ -62,11 +62,9 @@ pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 /// them that the leaf discarded. That call settles no event, so it gets
 /// `after_abort`.
 ///
-/// Only the constructors of
-/// [`RunRecords`](crate::consumer::middleware::run::RunRecords) make it, in
-/// the fold that ran the calls, and only
-/// [`RunOutcome::map`](crate::consumer::middleware::run::RunOutcome::map)
-/// changes it.
+/// Only the live conversion makes it:
+/// [`RunRecords::settle`](crate::consumer::middleware::run::RunRecords::settle)
+/// pairs each output of the fold with the record of its own call.
 pub(crate) struct Many<G, O, E> {
     pub(in crate::consumer::middleware) first: (G, O),
     pub(in crate::consumer::middleware) rest: Vec<(G, O)>,

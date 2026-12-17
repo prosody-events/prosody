@@ -24,10 +24,8 @@ use crate::batch::tables::Tables;
 use crate::batch::{BatchAccessError, abort_run, clear_run, end_run, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::StageStatus;
 use crate::state::session::sealed::StateLifecycle;
@@ -38,6 +36,7 @@ use std::array::from_fn;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// How a run of calls closes.
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +136,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
         .run_view()
-        .open_run(&RunIds::for_test());
+        .open_run(Uuid::nil());
 
     let mut leaked = None;
     for (index, &(used, how)) in script.calls.iter().enumerate() {
@@ -198,7 +197,6 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
                 Duration::ZERO,
                 false,
                 context,
-                LaterIds::default(),
                 (),
             )
             .await;

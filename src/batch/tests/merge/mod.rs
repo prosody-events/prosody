@@ -24,12 +24,10 @@ use super::probe::{Fault, HANDLER, Log, ProbeError};
 use super::{no_failed_end, paused};
 use crate::batch::attempt as batch_attempt;
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::FlushBudget;
 use crate::error::ErrorCategory;
-use crate::state::marker::LaterIds;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
@@ -42,6 +40,7 @@ use subject::{Subject, Typed};
 use tokio::select;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::Level;
+use uuid::Uuid;
 
 /// The handler timeout.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -339,7 +338,7 @@ impl<S: Subject> Harness<'_, S> {
         K: FnOnce(HoldingContext<Context, ()>) -> F,
     {
         with_run_view(&context, |gate: RunView<'_>| {
-            gate.open_run(&RunIds::for_test());
+            gate.open_run(Uuid::nil());
         });
         for index in 0..calls {
             if index > 0 {
@@ -356,8 +355,8 @@ impl<S: Subject> Harness<'_, S> {
             }
         }
         let limit = with_run_view(&context, |gate| gate.end_allowance(TIMEOUT));
-        let (floor, list) = (self.settings.flush_budget.get(), LaterIds::default());
-        let work = end_run(self.tables, &(), floor, join, context.clone(), list, ());
+        let floor = self.settings.flush_budget.get();
+        let work = end_run(self.tables, &(), floor, join, context.clone(), ());
         run_with_timeout(limit.unwrap_or(TIMEOUT), context, work, "run").await
     }
 }

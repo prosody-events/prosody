@@ -3,7 +3,6 @@ use crate::batch::CallDiscarded;
 use crate::batch::tests::in_phases;
 use crate::batch::tests::signal::spin;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_trigger, paused,
 };
@@ -23,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::Level;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 struct TestError(&'static str);
@@ -161,22 +161,28 @@ impl SettlementHandler for MockHandler {
 }
 
 impl CallHandler for MockHandler {
-    async fn call<C>(&self, context: C, _record: ConsumerRecord<Value>) -> Result<(), TestError>
+    async fn call<C>(
+        &self,
+        context: C,
+        _record: ConsumerRecord<Value>,
+        _demand: DemandType,
+    ) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
     {
         self.run(context).await
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        _run: &RunRecords<Value>,
+        _run: &R,
         _ran: usize,
         _first: (),
     ) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
+        R: RunSource,
     {
         self.run(context).await
     }
@@ -208,16 +214,14 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
         .run_view()
-        .open_run(&RunIds::for_test());
+        .open_run(Uuid::nil());
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
         timeout,
     };
-    call.call(
-        context.clone(),
-        ConsumerRecord::Message(create_test_message()?),
-    )
-    .await?;
+    let record = ConsumerRecord::Message(create_test_message()?);
+    call.call(context.clone(), record, DemandType::Normal)
+        .await?;
 
     let handler = MockHandler::with_delay(timeout * 100);
     let end = TimeoutHandler {
