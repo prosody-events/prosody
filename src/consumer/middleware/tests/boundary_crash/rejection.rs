@@ -71,8 +71,8 @@ async fn check_outcome(
 /// Mode 3 rejects the promote until shutdown, beside a healthy sibling.
 ///
 /// The key is admitted before the event, so admission after the event runs
-/// only if settle removed the proof. Each case runs on its own paused runtime, so each one-second
-/// retry delay costs nothing.
+/// only if settle removed the proof. Each case runs on its own paused runtime,
+/// so each one-second retry delay costs nothing.
 #[test]
 fn prop_boundary_permanent_rejection() {
     async fn run(mode: u8, value: u8) -> Result<()> {

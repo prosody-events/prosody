@@ -113,9 +113,9 @@ impl CartEnv {
                 true
             }
         };
-        // `cart`'s token is the only way the handler can bind it. `last_seen` and
-        // `receipt` are reached through the erased seam by name, so their tokens
-        // exist only to register the collections' identities.
+        // `cart`'s token is the only way the handler can bind it. `last_seen`
+        // and `receipt` are reached through the erased seam by name, so their
+        // tokens exist only to register the collections' identities.
         let cart = keyed_state.register(cart().published(published));
         let _last_seen = keyed_state.register(last_seen());
         let _receipt = keyed_state

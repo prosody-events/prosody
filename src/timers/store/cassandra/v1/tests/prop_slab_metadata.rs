@@ -49,8 +49,8 @@ pub struct V1SlabMetadataTestInput {
 impl Arbitrary for V1SlabMetadataTestInput {
     fn arbitrary(g: &mut Gen) -> Self {
         // Generate 3 random v4 UUIDs unique to this trial
-        // v4 UUIDs have a structure that prevents QuickCheck from shrinking them
-        // into colliding values
+        // v4 UUIDs have a structure that prevents QuickCheck from shrinking
+        // them into colliding values
         let segment_ids = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
 
         // Generate 10-50 operations using these segments
@@ -170,10 +170,11 @@ pub async fn prop_v1_slab_metadata_model_equivalence(
     input: V1SlabMetadataTestInput,
 ) -> color_eyre::Result<()> {
     // Clean up slabs from this trial to ensure isolation
-    // Even with unique v4 UUIDs, cleanup prevents test pollution if trials fail and
-    // rerun
+    // Even with unique v4 UUIDs, cleanup prevents test pollution if trials fail
+    // and rerun
     for segment_id in &input.segment_ids {
-        // Delete all possible slab IDs from segments table (match range in Arbitrary)
+        // Delete all possible slab IDs from segments table (match range in
+        // Arbitrary)
         for slab_id in 0..10 {
             operations
                 .delete_slab_metadata(segment_id, slab_id)
@@ -188,7 +189,8 @@ pub async fn prop_v1_slab_metadata_model_equivalence(
 
     let mut model = V1SlabMetadataModel::new();
 
-    // Apply all operations to both operations and model, verifying queries inline
+    // Apply all operations to both operations and model, verifying queries
+    // inline
     for (op_idx, op) in input.operations.iter().enumerate() {
         match op {
             V1SlabMetadataOperation::InsertSlab {
@@ -248,8 +250,8 @@ pub async fn prop_v1_slab_metadata_model_equivalence(
         }
     }
 
-    // Final sanity check: verify model-operations equivalence for all segment IDs
-    // (queries were already verified inline, this catches any missed state)
+    // Final sanity check: verify model-operations equivalence for all segment
+    // IDs (queries were already verified inline, this catches any missed state)
     let all_segment_ids: Vec<SegmentId> = model.all_segment_ids();
 
     for segment_id in &all_segment_ids {

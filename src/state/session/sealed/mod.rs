@@ -98,8 +98,8 @@ pub struct Checkpoint<'a> {
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
 /// the attempt never staged. Only this module creates this value. Settle
-/// records each other message of an ended attempt only with it. A checkpoint records
-/// with its [`Checkpoint`].
+/// records each other message of an ended attempt only with it. A checkpoint
+/// records with its [`Checkpoint`].
 pub struct Restored(());
 
 /// The result of one attempt's stage.
@@ -297,9 +297,9 @@ pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
     }
 }
 
-/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes a
-/// checkpoint, takes the stage result, records the message dedup id, and moves
-/// between attempts, calls, and teardown.
+/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes
+/// a checkpoint, takes the stage result, records the message dedup id, and
+/// moves between attempts, calls, and teardown.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -431,9 +431,9 @@ pub trait MarkerIdentity {
     ///
     /// The last call wins, and nothing clears the override. An unclear queue
     /// advance can happen. Then a retry of the same defer timer can load the
-    /// next queued message, so the override must move to that id. A clear is not
-    /// necessary. Each settle path that reads [`Self::message_marker`] ran the
-    /// inner handler of the final attempt. That attempt's reload set the
+    /// next queued message, so the override must move to that id. A clear is
+    /// not necessary. Each settle path that reads [`Self::message_marker`] ran
+    /// the inner handler of the final attempt. That attempt's reload set the
     /// override.
     fn set_reload(&self, reload: Reload);
 

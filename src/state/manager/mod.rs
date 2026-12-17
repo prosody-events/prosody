@@ -160,9 +160,9 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// An interrupted event can leave a Staged row and provisional cells in a
     /// collection. This happens when a stage of the event touched the
     /// collection and no promote or restore resolved it. Admission reads the
-    /// marker rows of every discovered collection and decides each Staged row. A Committed
-    /// row with the same stage id certifies a version 2 row. The old commit
-    /// point certifies a version 1 row.
+    /// marker rows of every discovered collection and decides each Staged row.
+    /// A Committed row with the same stage id certifies a version 2 row. The
+    /// old commit point certifies a version 1 row.
     ///
     /// - A certified row promotes, registered or not.
     /// - An uncertified row in a registered collection aborts with the registry

@@ -137,10 +137,10 @@ impl Fixture {
         self.session_with_cancel(event, self.cancel_rx.clone())
     }
 
-    /// Creates a session for `event` over a caller-owned cancel watch. Production
-    /// gives each event its own cancel signal. The fixture's shared channel
-    /// cannot terminate one event alone, which the stale-clone containment
-    /// test needs.
+    /// Creates a session for `event` over a caller-owned cancel watch.
+    /// Production gives each event its own cancel signal. The fixture's shared
+    /// channel cannot terminate one event alone, which the stale-clone
+    /// containment test needs.
     fn session_with_cancel(
         &self,
         event: EventRef,
@@ -302,8 +302,8 @@ async fn rollback_on_a_terminated_session_is_noop() -> Result<()> {
         .await;
 
     // Event 1 completes: its context is invalidated (cancel latched, exactly
-    // what `PartitionEventContext::invalidate` does after every dispatch) and its
-    // scope ends, clearing the dirty cells of event 1.
+    // what `PartitionEventContext::invalidate` does after every dispatch) and
+    // its scope ends, clearing the dirty cells of event 1.
     cancel_tx.send(true)?;
     assert!(stale.is_terminated());
     scope1.end().await;

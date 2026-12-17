@@ -94,8 +94,8 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
         .await??;
         assert_eq!(msg1.offset(), offsets[50]);
 
-        // Load offset 55 - partition was unassigned after 50, position is Invalid.
-        // We seek to min_offset (55) in this state.
+        // Load offset 55 - partition was unassigned after 50, position is
+        // Invalid. We seek to min_offset (55) in this state.
         let msg2 = timeout(
             Duration::from_mins(1),
             loader.load_message(topic, 0, offsets[55]),
@@ -103,8 +103,8 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
         .await??;
         assert_eq!(msg2.offset(), offsets[55]);
 
-        // Load offset 70 - partition was unassigned after 55, position is Invalid.
-        // We seek to min_offset (70) in this state.
+        // Load offset 70 - partition was unassigned after 55, position is
+        // Invalid. We seek to min_offset (70) in this state.
         let msg3 = timeout(
             Duration::from_mins(1),
             loader.load_message(topic, 0, offsets[70]),
@@ -382,7 +382,8 @@ async fn test_cross_partition_lso_contamination() -> color_eyre::Result<()> {
         let offsets_p0 = produce_messages_to_partition(topic_name, 0, 20).await?;
         let offsets_p1 = produce_messages_to_partition(topic_name, 1, 20).await?;
 
-        // Delete all of partition 1 except the last offset (lso = offsets_p1[19])
+        // Delete all of partition 1 except the last offset (lso =
+        // offsets_p1[19])
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(1_i32, offsets_p1[19])]).await?;
 

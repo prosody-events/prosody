@@ -117,8 +117,8 @@ pub(crate) async fn assert_no_settlement_residue(
     Ok(())
 }
 
-/// Stages the session and returns the stage result that the attempt stage stored. The
-/// status of the attempt stage must match the stored result.
+/// Stages the session and returns the stage result that the attempt stage
+/// stored. The status of the attempt stage must match the stored result.
 pub(crate) async fn stage_one_attempt<L: StateLifecycle>(
     session: &L,
 ) -> Result<StageResult<L::Cell, L::Checks>> {

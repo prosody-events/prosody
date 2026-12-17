@@ -313,7 +313,8 @@ async fn test_producer_deduplication() -> Result<()> {
     .await?;
 
     // Per-receive hang-guard: each case awaits a message that will arrive; the
-    // bound only catches a genuine hang, so it is generous and load-insensitive.
+    // bound only catches a genuine hang, so it is generous and
+    // load-insensitive.
     let receive_timeout = Duration::from_secs(30);
 
     // Capture result so consumer is always shut down, even on failure.

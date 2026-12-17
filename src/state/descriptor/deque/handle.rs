@@ -190,9 +190,9 @@ where
                 )
                 .with_limit(Some(limit)));
         }
-        // Both endpoints are valid, so interior index arithmetic cannot overflow.
-        // One buffer holds the at most 128 selected coordinates, and each
-        // coordinate shares it.
+        // Both endpoints are valid, so interior index arithmetic cannot
+        // overflow. One buffer holds the at most 128 selected coordinates, and
+        // each coordinate shares it.
         let mut bytes = BytesMut::with_capacity(len * size_of::<i64>());
         for offset in 0..len {
             bytes.extend_from_slice(&order_preserving_i64(first + offset as i64));

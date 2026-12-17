@@ -180,7 +180,8 @@ impl CellStore for CassandraStore {
         // and one another positionally, while a cell delete inside a gap is a
         // harmless delete/delete tie.
         let pk = Pk::of(collection.id());
-        // `units` stays a `Vec` (not a `CellBuffer`) — see the `run_batches` ruling.
+        // `units` stays a `Vec` (not a `CellBuffer`) — see the `run_batches`
+        // ruling.
         let mut units: Vec<BatchUnit<CellBatchRow>> =
             Vec::with_capacity(writes.len() + gap_count(clears) + 2);
         units.extend(writes.iter().map(|(cell, write)| {
@@ -225,10 +226,11 @@ impl CellStore for CassandraStore {
         // resolved natively (`prev = None` restores exact row absence), then
         // delete the marker.
         let pk = Pk::of(collection.id());
-        // Synthesized (cell, prev) pairs for the shared `resolved_units` helper;
-        // kept a `Vec` (the clones are O(1) `Arc`/`Bytes` refcount bumps) —
-        // deleting it would force `resolved_units` onto a less-clear iterator
-        // signature on the common `write_resolved` path, for the rare rollback.
+        // Synthesized (cell, prev) pairs for the shared `resolved_units`
+        // helper; kept a `Vec` (the clones are O(1) `Arc`/`Bytes` refcount
+        // bumps) — deleting it would force `resolved_units` onto a less-clear
+        // iterator signature on the common `write_resolved` path, for the rare
+        // rollback.
         let cells: Vec<(CellKey, Option<Bytes>)> = writes
             .iter()
             .map(|(cell, write)| (cell.clone(), write.prev().cloned()))

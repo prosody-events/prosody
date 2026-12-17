@@ -94,7 +94,8 @@ async fn run_scenario(
         producer.send([], topic, key, payload.clone()).await?;
         producer.send([], topic, key, Value::Null).await?;
 
-        // Check whether the messages are received or not, based on `expect_messages`.
+        // Check whether the messages are received or not, based on
+        // `expect_messages`.
         if expect_messages {
             // Ensure that the message is received.
             let recv_result = timeout(RECEIVE_TIMEOUT, rx.recv()).await?;

@@ -47,8 +47,8 @@ pub(super) fn map_keyset_stays_tracked_under_ttl() -> Result<()> {
 
     // Re-set an ALREADY-tracked key on the TTL'd map: the already-tracked fast
     // path must still rewrite the keyset to refresh its TTL, and with the SAME
-    // Tracked contents — never `Overflowed`. This is the `Ok(_)` TTL arm the two
-    // fresh keys above never reach.
+    // Tracked contents — never `Overflowed`. This is the `Ok(_)` TTL arm the
+    // two fresh keys above never reach.
     let event2 = EventRef::Message {
         dedup_id: Uuid::from_u128(2),
     };

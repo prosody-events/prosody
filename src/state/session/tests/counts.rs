@@ -45,9 +45,9 @@ type CountingSession = KeyedStateSession<CountingBackend, ()>;
 /// A single-collection session over a fresh key (row isolation) whose lower
 /// store counts every read the stage issues. The fixture holds four things.
 /// The counting-store handle shares the op counters of the session. The dirty
-/// store gives the stage input before the attempt stage drains it. The dedup store
-/// records the message dedup id, so the committed projection of a promoted
-/// stage resolves. The collection id and name complete the fixture.
+/// store gives the stage input before the attempt stage drains it. The dedup
+/// store records the message dedup id, so the committed projection of a
+/// promoted stage resolves. The collection id and name complete the fixture.
 struct CountingFixture {
     session: CountingSession,
     counting: CountingCell,
@@ -123,8 +123,8 @@ impl CountingFixture {
     /// The `get_many` batches the RC stage will issue, derived the way
     /// `stage_collection` groups its input: survivors (dirty cells not subsumed
     /// by a section clear) per section, ceil-divided by `CELL_BATCH`. Zero when
-    /// nothing survives. Read from the live dirty store before the attempt stage
-    /// drains it, so it is the stage's input, never its output.
+    /// nothing survives. Read from the live dirty store before the attempt
+    /// stage drains it, so it is the stage's input, never its output.
     fn expected_batches(&self) -> usize {
         let id = CollectionId::new(
             self.state_key.clone(),

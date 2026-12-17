@@ -91,8 +91,8 @@ impl SettlementHandler for SkipReadProbe {
 /// The rejected-stage arm fires `after_commit` through `fire_apply_hooks`. A
 /// nested retry resets the session and leaves the settle context stale. The
 /// stamp makes it current before the hook reads. Without the stamp, the
-/// read of the hook fails `Terminated`. The read must also return the committed base, not the
-/// rejected write.
+/// read of the hook fails `Terminated`. The read must also return the committed
+/// base, not the rejected write.
 #[tokio::test]
 async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     use crate::consumer::middleware::tests::test_support::RecordingDedup;
@@ -141,8 +141,8 @@ async fn permanent_skip_hook_reads_through_the_stamp() -> Result<()> {
     // A nested retry resets the session. `reset` discards the empty dirty
     // overlay and opens the next attempt, so this clone is stale. Buffer
     // the poisoned write through a current clone, which shares the dirty
-    // overlay. The attempt stage then stages the write and hits the poison. The settle
-    // still receives the stale clone.
+    // overlay. The attempt stage then stages the write and hits the poison. The
+    // settle still receives the stale clone.
     session.reset(DispatchProof::for_test()).await;
     let live = session.in_middleware(DispatchProof::for_test());
     let live_ctx = MockEventContext::new().with_session(live);

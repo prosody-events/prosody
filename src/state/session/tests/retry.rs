@@ -1,5 +1,5 @@
-//! A failed stage keeps the dirty store intact, so the repeat of the attempt stage
-//! stages the same changes.
+//! A failed stage keeps the dirty store intact, so the repeat of the attempt
+//! stage stages the same changes.
 
 use super::{Fixture, message, promote_staged, stage_one};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
@@ -11,10 +11,10 @@ use bytes::Bytes;
 use color_eyre::eyre::{Result, bail};
 
 /// A collection that fails mid-stage leaves the buffer intact. The drain runs
-/// only after every collection staged, never per collection. The attempt stage repeats
-/// the transient failure and stages the same buffered ops again. It succeeds
-/// when the store recovers. A drain per collection, or a drain before the
-/// error, would leave the repeat with an empty buffer.
+/// only after every collection staged, never per collection. The attempt stage
+/// repeats the transient failure and stages the same buffered ops again. It
+/// succeeds when the store recovers. A drain per collection, or a drain before
+/// the error, would leave the repeat with an empty buffer.
 #[tokio::test(start_paused = true)]
 async fn failed_stage_repeats_with_the_buffer_whole() -> Result<()> {
     let fx = Fixture::with_collections(&["cart", "wishlist"])?;

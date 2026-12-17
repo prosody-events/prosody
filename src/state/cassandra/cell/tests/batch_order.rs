@@ -90,7 +90,8 @@ fn prop_marker_batch_phases() {
                     .iter()
                     .map(BatchUnit::weight)
                     .sum::<u64>();
-            // A single oversized cell still needs one atomic marker-and-cell mutation.
+            // A single oversized cell still needs one atomic marker-and-cell
+            // mutation.
             if chunk.len() > 1 && (count > usize::from(max_count) || bytes > u64::from(max_bytes)) {
                 return false;
             }

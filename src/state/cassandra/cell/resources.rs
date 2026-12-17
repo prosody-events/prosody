@@ -24,8 +24,8 @@ impl CassandraCellResources {
         &self,
         id: &CollectionId,
     ) -> Result<ReaderEvidence, CassandraCellStoreError> {
-        // Outside readers do not use evidence TTL; version 1 therefore decodes with
-        // None.
+        // Outside readers do not use evidence TTL; version 1 therefore decodes
+        // with None.
         let state = fetch_marker_state(&self.session, &self.queries, id, None).await?;
         let staged_committed = match &state.staged {
             Some(marker) => {

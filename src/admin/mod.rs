@@ -188,7 +188,8 @@ impl ProsodyAdminClient {
     pub fn new(config: &AdminConfiguration) -> Result<ProsodyAdminClient, ProsodyAdminClientError> {
         config.validate()?;
 
-        // Use 30s timeout for admin operations to handle concurrent test execution
+        // Use 30s timeout for admin operations to handle concurrent test
+        // execution
         let options = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
 
         let kafka = client_config(config);
@@ -253,7 +254,8 @@ impl ProsodyAdminClient {
             new_topic = new_topic.set("cleanup.policy", policy);
         }
 
-        // Set retention.ms if specified - need to handle the string lifetime issue
+        // Set retention.ms if specified - need to handle the string lifetime
+        // issue
         let retention_str;
         if let Some(retention) = config.retention {
             retention_str = retention.as_millis().to_string();

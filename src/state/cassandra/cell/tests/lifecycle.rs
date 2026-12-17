@@ -106,7 +106,8 @@ async fn committed_clear_deletes_the_row() -> Result<()> {
     );
 
     // The residue row would still be selected by its live `encoding`/`version`;
-    // its absence proves the commit deleted the row rather than nulling columns.
+    // its absence proves the commit deleted the row rather than nulling
+    // columns.
     let cql = format!(
         "SELECT encoding, version FROM {TEST_KEYSPACE}.{TABLE_KEYED_STATE_CELL} WHERE segment_id \
          = ? AND key = ? AND state_type = ? AND name = ? AND kind = 0 AND section = ? AND \

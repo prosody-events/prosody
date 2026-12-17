@@ -49,7 +49,8 @@ pub(super) fn range_scan_stream_fences_after_reset() -> Result<()> {
             Some(Ok(_)) => {}
             other => bail!("the first range item must cross before the reset, got {other:?}"),
         }
-        // Attempt boundary: the range source holds no permit, so the reset runs now.
+        // Attempt boundary: the range source holds no permit, so the reset runs
+        // now.
         session.reset(DispatchProof::for_test()).await;
         match stream.next().await {
             Some(Err(ref e)) if map_item_terminated(e) => {}
@@ -61,8 +62,8 @@ pub(super) fn range_scan_stream_fences_after_reset() -> Result<()> {
 
 /// Scan-shell fence, COORDINATE source: the map tracked arm point-gets a chunk,
 /// collects it into a bounded buffer, and releases the permit before the first
-/// yield; a buffered entry never crosses the fence after an observed reset. Both
-/// keys land in one chunk (`CELL_BATCH >= 2`), so the first entry's fence
+/// yield; a buffered entry never crosses the fence after an observed reset.
+/// Both keys land in one chunk (`CELL_BATCH >= 2`), so the first entry's fence
 /// check passes before the reset and the second's runs after the reset. Red
 /// proven by dropping the `fenced(...)` wrapper in `Plan::projected`: the
 /// buffered second entry then crosses as an `Ok`.
@@ -105,7 +106,8 @@ pub(super) fn coordinate_stream_fences_buffered_entries_after_reset() -> Result<
             Some(Ok((1, _))) => {}
             other => bail!("the first buffered entry must cross before the reset, got {other:?}"),
         }
-        // Attempt boundary: the chunk permit is already dropped, so the reset runs.
+        // Attempt boundary: the chunk permit is already dropped, so the reset
+        // runs.
         session.reset(DispatchProof::for_test()).await;
         // The SECOND buffered entry's emission check runs after the reset.
         match stream.next().await {
@@ -133,7 +135,8 @@ pub(super) fn stale_mutator_on_closed_session_is_terminated_not_closed() -> Resu
             .bind(&session)
             .map_err(|e| eyre!("bind: {e}"))?;
 
-        // Open a later attempt, then close the state as the settle boundary would.
+        // Open a later attempt, then close the state as the settle boundary
+        // would.
         session.reset(DispatchProof::for_test()).await;
         drop(session.close_state().await);
 

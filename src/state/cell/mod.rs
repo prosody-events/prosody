@@ -229,8 +229,8 @@ pub(crate) fn resolve_for_reader<'a, P: Projection>(
         // Five cases leave such cells. Two are legacy split stages and legacy
         // residue that admission orphaned. One is a late stage write of an
         // earlier attempt of the same event. Two are concurrent version 4
-        // chunks and delayed retries. Each case projects `prev` until a later write replaces the cell or
-        // its TTL ends it.
+        // chunks and delayed retries. Each case projects `prev` until a later
+        // write replaces the cell or its TTL ends it.
         _ => cell.project_committed(),
     }
 }

@@ -170,8 +170,8 @@ impl<T> RetryHandler<T> {
     ///   invocation of the inner is coming), so `after_abort` is the matching
     ///   hook. That hook receives the EXPIRED pre-verb context (the reset has
     ///   already opened the next attempt), so its keyed-state ops error
-    ///   `Terminated`. A mid-loop commit of the failed attempt's overlay
-    ///   cannot become durable.
+    ///   `Terminated`. A mid-loop commit of the failed attempt's overlay cannot
+    ///   become durable.
     /// - For the **final** attempt (the one whose outcome populates the
     ///   returned `Resolution`), this loop does not fire any apply hook on the
     ///   inner. The outer call site is responsible for that one.
@@ -208,10 +208,10 @@ impl<T> RetryHandler<T> {
                 Err(error) => error,
             };
 
-            // Only abort on shutdown. Message cancellation is treated as transient.
-            // Shutdown returns Abort *without* firing apply_abort here — the
-            // outer layer will fire the inner's after_abort exactly once for
-            // this final attempt.
+            // Only abort on shutdown. Message cancellation is treated as
+            // transient. Shutdown returns Abort *without* firing apply_abort
+            // here — the outer layer will fire the inner's after_abort exactly
+            // once for this final attempt.
             if current.is_shutdown() {
                 return (Resolution::Abort(error), current);
             }

@@ -69,8 +69,9 @@ pub(crate) async fn run_deque_capacity_convergence(shape: DequeCapacityShape) ->
     let read_session =
         |idx: usize| make_session(&store_cells, &dedup, &registry, &state_key, read_event(idx));
 
-    // Seed the (possibly over-wide, possibly holed) window directly at index 0 —
-    // the handle never produces a window wider than the cap, so it must be seeded.
+    // Seed the (possibly over-wide, possibly holed) window directly at index 0
+    // — the handle never produces a window wider than the cap, so it must be
+    // seeded.
     let span = cells.len();
     seed_deque_window(&store, &collection_ref, 0, &cells).await?;
 

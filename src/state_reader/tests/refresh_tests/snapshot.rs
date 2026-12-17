@@ -287,8 +287,8 @@ fn predict_round(
     if advertised_now.is_empty() {
         return (Expect::UnknownPublication, Vec::new(), 0);
     }
-    // Identity is read once per newly-advertised group (those not already in the
-    // prior snapshot); a prior-admitted group is never re-validated.
+    // Identity is read once per newly-advertised group (those not already in
+    // the prior snapshot); a prior-admitted group is never re-validated.
     let delta = advertised_now.iter().filter(|i| !prior.contains(i)).count();
     let mut next = Vec::new();
     let mut any_missing = false;

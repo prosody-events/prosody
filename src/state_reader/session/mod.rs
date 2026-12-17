@@ -218,7 +218,8 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
                     )
                 };
                 // `collection_id_for` runs only when the batch fill fires (a
-                // miss), never when the batch is served entirely from the cache.
+                // miss), never when the batch is served entirely from the
+                // cache.
                 self.context
                     .cache
                     .get_many_cached::<P, _, _>(batch, key, ttl, || async {
