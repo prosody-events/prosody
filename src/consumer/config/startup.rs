@@ -138,7 +138,7 @@ pub(crate) fn check(
     }
 }
 
-/// Logs the start of a consumer, once. Warns when the user set
+/// Logs the start of a consumer, once, with its resolved settings. Warns when the user set
 /// `max_uncommitted` below `max_concurrency`.
 pub(crate) fn log_start(
     consumer: &ConsumerConfiguration,
@@ -151,6 +151,8 @@ pub(crate) fn log_start(
             scheduler.map_or(1, |scheduler| max_uncommitted.run_length(scheduler)) as i64,
         max_uncommitted = max_uncommitted.0 as i64,
         max_uncommitted_derived = consumer.max_uncommitted.is_none(),
+        assignor = %consumer.assignor(),
+        assignor_derived = consumer.assignor.is_none(),
         "Prosody starts a consumer"
     );
 
