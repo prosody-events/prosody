@@ -36,15 +36,14 @@ use crate::error::RetryAlert;
 
 pub(crate) use fire::{Again, Fire, FireHandler, Fired};
 pub(crate) use outcome::{Cut, Outputs, RunOutcome, SplitCause, Stop, abandons};
-pub(crate) use source::{Remaining, RunRecords, RunSource};
+pub(crate) use source::{Remaining, RunRecords, RunSource, StopCause};
 
 mod fire;
 mod outcome;
 mod source;
 
 /// The length of each run, by how the run ended and where its records came
-/// from. The `end` attribute names the cut or the split cause, or is
-/// `complete`, `discarded`, `rerun`, or `abandoned`.
+/// from. [`RunEnd`] names the `end` attribute.
 static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_histogram("prosody.run.length")
@@ -138,10 +137,40 @@ pub(crate) trait CallHandler: SettlementHandler {
     fn clear<C: EventContext>(&self, context: &C);
 }
 
+/// How a run ended. Its label is the `end` attribute of the run length
+/// metric.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RunEnd {
+    /// Every call that the source gave settled.
+    Complete,
+    /// The calls before the stop settled.
+    Stopped(StopCause),
+    /// Each record processes again, alone.
+    Split(SplitCause),
+    /// Nothing settled, and the run runs again, shorter.
+    Rerun,
+    /// A terminal error or shutdown stopped the run.
+    Abandoned,
+}
+
+impl RunEnd {
+    /// The `end` attribute: the name of the variant, of the stop, or of the
+    /// split cause, in snake case.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Stopped(cause) => cause.label(),
+            Self::Split(cause) => cause.into(),
+            Self::Rerun => "rerun",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
 /// Records the `length` of a run from `origin` that ended as `end` names.
-pub(crate) fn record_length(length: usize, end: &'static str, origin: Origin) {
+pub(crate) fn record_length(length: usize, end: RunEnd, origin: Origin) {
     let attributes = [
-        KeyValue::new("end", end),
+        KeyValue::new("end", end.label()),
         KeyValue::new("source", <&str>::from(origin)),
     ];
     LENGTH.record(length as u64, &attributes);

@@ -5,6 +5,7 @@ use super::{DeferOperation, TestKeyComponents};
 use crate::{Key, Offset};
 use ahash::HashMap;
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Reference model for defer store behavior.
@@ -181,12 +182,12 @@ impl DeferModel {
 
     /// The live offsets of a key above `after`, in order, at most `limit`.
     #[must_use]
-    pub fn offsets_after(&self, key: &Key, after: Offset, limit: usize) -> Vec<Offset> {
+    pub fn offsets_after(&self, key: &Key, after: Offset, limit: NonZeroUsize) -> Vec<Offset> {
         self.offsets(key)
             .into_iter()
             .flatten()
             .filter(|&&offset| offset > after)
-            .take(limit)
+            .take(limit.get())
             .copied()
             .collect()
     }

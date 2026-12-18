@@ -1,6 +1,7 @@
 //! A defer store whose selected call stalls, as at a crash.
 
 use std::future::pending;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -77,7 +78,7 @@ impl MessageDeferStore for Crashing {
         &self,
         key: &Key,
         after: Offset,
-        limit: usize,
+        limit: NonZeroUsize,
         into: &mut (impl Extend<Offset> + Send),
     ) -> Result<(), Self::Error> {
         let call = self.slices.fetch_add(1, Ordering::SeqCst) + 1;

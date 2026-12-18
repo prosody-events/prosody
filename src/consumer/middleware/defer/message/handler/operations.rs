@@ -15,7 +15,6 @@ use crate::consumer::middleware::handler::HandlerMethod;
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::MessageLoader;
-use crate::telemetry::event::TimerEventType;
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Offset};
 
@@ -364,14 +363,7 @@ where
     {
         let message_key = &trigger.key;
 
-        self.sender.timer_dispatched(
-            trigger.key.clone(),
-            trigger.time,
-            trigger.timer_type,
-            demand,
-            self.source.clone(),
-        );
-
+        self.timer_dispatched(trigger, demand);
         self.sender
             .message_dispatched(message_key.clone(), offset, demand, self.source.clone());
 
@@ -383,13 +375,7 @@ where
             .await
         {
             Ok(output) => {
-                self.sender.timer_succeeded(
-                    trigger.key.clone(),
-                    trigger.time,
-                    trigger.timer_type,
-                    demand,
-                    self.source.clone(),
-                );
+                self.timer_result::<T::Error>(trigger, demand, None);
                 self.sender.message_succeeded(
                     message_key.clone(),
                     offset,
@@ -410,19 +396,7 @@ where
                 )))
             }
             Err(error) => {
-                let error_category = error.classify_error();
-                let exception = format!("{error:?}").into_boxed_str();
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type: demand,
-                        error_category,
-                        exception,
-                    },
-                    trigger.key.clone(),
-                    trigger.time,
-                    trigger.timer_type,
-                    self.source.clone(),
-                );
+                self.timer_result(trigger, demand, Some(&error));
                 self.handle_retry_failure(&context, message_key, offset, retry_count, demand, error)
                     .await
             }

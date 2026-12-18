@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures::StreamExt;
 use futures::stream::iter;
 use parking_lot::Mutex;
@@ -143,7 +143,7 @@ fn prop_gather_takes_a_valid_prefix() {
         ensure!(Singles.gather(head, &mut queue) == head && queue == original);
 
         let mut queue = original.clone();
-        let members: Vec<Entry> = match (Runs { limit: limit.0 }).gather(head, &mut queue) {
+        let members: Vec<Entry> = match runs(limit.0)?.gather(head, &mut queue) {
             Unit::One(entry) => vec![entry],
             Unit::Run(run) => {
                 let all = run.records().to_vec();
@@ -217,7 +217,7 @@ async fn drive(entries: Vec<Entry>, limit: usize) -> Result<()> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let units = Arc::new(Mutex::new(Vec::with_capacity(total)));
 
-    let manager = KeyManager::new(Runs { limit }, |unit: Unit<Entry>| {
+    let manager = KeyManager::new(runs(limit)?, |unit: Unit<Entry>| {
         let units = units.clone();
         let (mut open, done) = (open_rx.clone(), done_tx.clone());
         async move {
@@ -287,4 +287,9 @@ fn entry(g: &mut Gen, key: u8, id: u16) -> Entry {
         0 => Entry::Other { key, id },
         _ => Entry::Message(Message { key, id }),
     }
+}
+
+/// The run strategy of `limit`, which is 2 or more.
+fn runs(limit: usize) -> Result<Runs> {
+    Runs::new(limit).ok_or_eyre("a run limit below 2")
 }

@@ -145,7 +145,7 @@ where
                 return halted(&self.inner, context.clone(), halt, run, vec![Ok(output)]).await;
             }
         };
-        let mut rest = Vec::with_capacity(run.limit().saturating_sub(1));
+        let mut rest = Vec::new();
         let stop = loop {
             if let Some(cut) = cut_before(&run, gate) {
                 break Some(Stop::Cut(cut));
@@ -160,6 +160,9 @@ where
             let index = rest.len() + 1;
             let (halt, result) = match step::<T>(call(record, id, run.demand(index)).await) {
                 AfterCall::Next(output) => {
+                    if rest.capacity() == 0 {
+                        rest.reserve_exact(run.limit().saturating_sub(1));
+                    }
                     rest.push(output);
                     continue;
                 }

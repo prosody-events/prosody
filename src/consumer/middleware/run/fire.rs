@@ -7,12 +7,12 @@ use tokio::sync::watch;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::SettlementHandler;
 use crate::consumer::middleware::defer::message::handler::Before;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{Runs, ShutdownPhase};
 use crate::error::RetryAlert;
 use crate::timers::Trigger;
 
 /// A stack that can process the retry timer of a deferred key as a reload
-/// run: up to `limit` queued messages of the key as one run.
+/// run: up to the run limit of queued messages of the key as one run.
 ///
 /// Only two layers implement it. The message defer layer drives the fire over
 /// an inner [`RunHandler`](super::RunHandler), and the retry layer forwards
@@ -39,8 +39,8 @@ pub(crate) trait FireHandler: SettlementHandler {
 pub(crate) struct Fire<'a> {
     /// The fired trigger of the key's retry timer.
     pub(crate) trigger: &'a Trigger,
-    /// The most calls of the run.
-    pub(crate) limit: usize,
+    /// The run strategy of the partition, which bounds the calls of the run.
+    pub(crate) runs: Runs,
     /// The end of a shorter run: the message whose call failed in the run
     /// attempt before it. `None` for the first run attempt.
     pub(crate) before: Option<Before>,

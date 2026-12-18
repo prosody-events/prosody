@@ -115,6 +115,8 @@ pub(super) struct Leaf {
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
+    /// The commit hooks of a failed call.
+    pub(super) failed: Arc<AtomicUsize>,
     /// The count of calls before each abort hook of an `Ok` result, and the
     /// message index that the call returned. The hooks of one discarded run
     /// share the count.
@@ -156,6 +158,7 @@ impl Leaf {
             calls: Arc::default(),
             hooks: Arc::default(),
             commits: Arc::default(),
+            failed: Arc::default(),
             aborts: Arc::default(),
             committed: Arc::default(),
             dedup: RecordingDedup::new(),
@@ -371,8 +374,11 @@ impl FallibleHandler for Leaf {
         C: EventContext<Payload = Value>,
     {
         self.hooks.fetch_add(1, Ordering::SeqCst);
-        if let Ok(index) = result {
-            self.commits.lock().push(index);
+        match result {
+            Ok(index) => self.commits.lock().push(index),
+            Err(_) => {
+                self.failed.fetch_add(1, Ordering::SeqCst);
+            }
         }
         ready(())
     }

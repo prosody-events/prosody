@@ -4,6 +4,7 @@ use super::super::super::store::{MessageDeferStore, MessageRetryCompletionResult
 use super::context::TimerCapture;
 use crate::{Key, Offset};
 use std::future::Future;
+use std::num::NonZeroUsize;
 
 use crate::consumer::middleware::tests::test_support::faults::{
     FailableStoreError, FaultKind, FaultSlot,
@@ -161,7 +162,7 @@ impl<S: MessageDeferStore> MessageDeferStore for FailableStore<S> {
         &self,
         key: &Key,
         after: Offset,
-        limit: usize,
+        limit: NonZeroUsize,
         into: &mut (impl Extend<Offset> + Send),
     ) -> Result<(), Self::Error> {
         self.check(StoreOp::OffsetsAfter)?;

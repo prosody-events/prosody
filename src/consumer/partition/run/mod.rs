@@ -24,7 +24,7 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    Origin, Remaining, RunHandler, RunOutcome, RunRecords, RunSource, SplitCause, abandons,
+    Origin, Remaining, RunEnd, RunHandler, RunOutcome, RunRecords, RunSource, SplitCause, abandons,
     record_length,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
@@ -181,7 +181,7 @@ where
     let calls = RunRecords::new(run, calls, identity, services.shutdown_rx.clone());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
-        let end = <&str>::from(SplitCause::RepeatedId);
+        let end = RunEnd::Split(SplitCause::RepeatedId);
         record_length(calls.records().len(), end, Origin::Live);
         log_split(SplitCause::RepeatedId, calls.records()[0].record());
         return Some(Next::Replay(calls.into_sources()));
@@ -228,11 +228,11 @@ where
         .await;
 
     let (released, end) = match &resolved {
-        Resolved::Committed(ended, None) => (*ended, "complete"),
-        Resolved::Committed(ended, Some(remaining)) => (*ended, remaining.cause.label()),
-        Resolved::Split(cause, _) => (0, <&str>::from(cause)),
-        Resolved::Rerun(..) => (0, "rerun"),
-        Resolved::Abandoned(_) => (length, "abandoned"),
+        Resolved::Committed(ended, None) => (*ended, RunEnd::Complete),
+        Resolved::Committed(ended, Some(remaining)) => (*ended, RunEnd::Stopped(remaining.cause)),
+        Resolved::Split(cause, _) => (0, RunEnd::Split(*cause)),
+        Resolved::Rerun(..) => (0, RunEnd::Rerun),
+        Resolved::Abandoned(_) => (length, RunEnd::Abandoned),
     };
     kept.released = released;
     record_length(length, end, Origin::Live);

@@ -10,6 +10,7 @@ use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::{Key, Offset};
+use std::num::NonZeroUsize;
 use tracing::{debug, instrument};
 
 impl MessageDeferStore for CassandraMessageDeferStore {
@@ -90,11 +91,11 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         &self,
         key: &Key,
         after: Offset,
-        limit: usize,
+        limit: NonZeroUsize,
         into: &mut (impl Extend<Offset> + Send),
     ) -> Result<(), Self::Error> {
         let segment_id = self.segment_id().await?;
-        let limit = i32::try_from(limit).unwrap_or(i32::MAX);
+        let limit = i32::try_from(limit.get()).unwrap_or(i32::MAX);
         let result = self
             .session()
             .execute_unpaged(

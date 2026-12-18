@@ -1,3 +1,4 @@
+use std::fmt::Debug;
 use std::iter::once;
 use std::ops::ControlFlow;
 
@@ -16,9 +17,10 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{OnExcise, OnMessage};
 use crate::consumer::middleware::run::{Outputs, RunHandler, RunOutcome, RunSource, SplitCause};
-use crate::error::RetryAlert;
+use crate::error::{ClassifyError, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::state::session::{self, MarkerAccessExt, MessageMarker};
+use crate::telemetry::event::TimerEventType;
 use crate::timers::{TimerType, Trigger};
 
 impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
@@ -53,6 +55,48 @@ where
             marker.set_reload(session::Reload::Message(MessageMarker::new(id)));
         }
         id
+    }
+
+    /// Emits the dispatch event of the firing of `trigger`.
+    pub(super) fn timer_dispatched(&self, trigger: &Trigger, demand: DemandType) {
+        let Trigger {
+            key,
+            time,
+            timer_type,
+            ..
+        } = trigger;
+        let source = self.source.clone();
+        self.sender
+            .timer_dispatched(key.clone(), *time, *timer_type, demand, source);
+    }
+
+    /// Emits the result event of the firing of `trigger`: a success, or the
+    /// failure `error`.
+    pub(super) fn timer_result<E: ClassifyError + Debug>(
+        &self,
+        trigger: &Trigger,
+        demand: DemandType,
+        error: Option<&E>,
+    ) {
+        let Trigger {
+            key,
+            time,
+            timer_type,
+            ..
+        } = trigger;
+        let (key, source) = (key.clone(), self.source.clone());
+        let Some(error) = error else {
+            self.sender
+                .timer_succeeded(key, *time, *timer_type, demand, source);
+            return;
+        };
+        let failed = TimerEventType::Failed {
+            demand_type: demand,
+            error_category: error.classify_error(),
+            exception: format!("{error:?}").into_boxed_str(),
+        };
+        self.sender
+            .emit_timer(failed, key, *time, *timer_type, source);
     }
 }
 

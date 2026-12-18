@@ -8,15 +8,16 @@
 //! the same way. The leaf can also start the shutdown of the partition. Then a
 //! new owner takes the same cells, the same dedup records, the same defer
 //! queue, and the same timer rows, and fires the timers until none remains.
+//! With a batch object, a failed later call cannot be discarded, so its run
+//! runs again shorter.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use color_eyre::eyre::{OptionExt, Result, bail, ensure, eyre};
-use futures::{Stream, StreamExt, pin_mut};
+use color_eyre::eyre::{Result, ensure, eyre};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::{Value, json};
-use tokio::sync::broadcast::Receiver;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::Span;
@@ -25,8 +26,7 @@ use uuid::Uuid;
 use super::crash::Stalled;
 use super::shutdown::Signal;
 use super::{Adapted, Adapter, COUNT, IDENTITY, Leaf, Script, Step, adapt, registry};
-use crate::consumer::EventHandler;
-use crate::consumer::message::UncommittedEvent;
+use crate::batch::tests::probe::PLAIN;
 use crate::consumer::middleware::deduplication::{
     DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore, dedup_uuid,
 };
@@ -36,34 +36,31 @@ use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::retry::RetryHandler;
-use crate::consumer::middleware::run::FireHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::fire::process_fire;
-use crate::error::{ErrorCategory, RetryAlert};
-use crate::loader::{MemoryLoader, MessageLoader};
-use crate::otel::SpanRelation;
-use crate::state::manager::{PartitionStateManager, test_manager};
+use crate::consumer::partition::dispatch::Services;
+use crate::error::ErrorCategory;
+use crate::loader::MemoryLoader;
+use crate::state::manager::test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::session::EventSession;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::{StateKey, StateName};
 use crate::telemetry::Telemetry;
-use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
-use crate::timers::{PendingTimer, TimerManager, TimerType, Trigger};
+use crate::timers::{TimerType, Trigger};
 use crate::{Key, Offset, Topic};
+use serve::{Watch, serve};
 use store::Crashing;
 
+mod serve;
 mod store;
 
 /// The reload stack: retry, then the message defer layer over the dedup
 /// filter and the leaf handler.
-type Reload<D> = RetryHandler<
+type ReloadStack<D> = RetryHandler<
     MessageDeferHandler<
         DeduplicationHandler<Adapted, D>,
         Crashing,
@@ -83,7 +80,8 @@ const CRASH: Duration = Duration::from_secs(600);
 enum Entry {
     /// Adds its index to the count.
     Counts,
-    /// Adds its index to the count, and fails `Transient` once.
+    /// Adds its index to the count, and fails `Transient` on the first call
+    /// of each owner.
     Heals,
     /// Adds its index to the count, then fails `Permanent`.
     Rejects,
@@ -115,7 +113,8 @@ enum Crash {
 
 /// The deferred messages of the key in offset order, where the first owner
 /// stops, and how many promotes of the count fail `Transient` first. A fire
-/// runs at most `limit` calls, and the loader has `permits` permits.
+/// runs at most `limit` calls, and the loader has `permits` permits. With
+/// `batch`, each call holds its message in a batch object.
 #[derive(Clone, Debug)]
 struct ReloadTrace {
     entries: Vec<Entry>,
@@ -123,14 +122,18 @@ struct ReloadTrace {
     flaky: u8,
     limit: usize,
     permits: usize,
+    batch: bool,
 }
 
 impl Entry {
+    /// The first attempt of a healing message that succeeds.
+    const HEALS_AT: usize = 2;
+
     /// What the leaf does at the call of this entry's message.
     fn step(self) -> Step {
         match self {
             Self::Counts | Self::Missing => Step::Count,
-            Self::Heals => Step::Heals(2),
+            Self::Heals => Step::Heals(Self::HEALS_AT),
             Self::Rejects => Step::Permanent,
         }
     }
@@ -204,6 +207,7 @@ impl Arbitrary for ReloadTrace {
             flaky: u8::arbitrary(g) % 3,
             limit: usize::arbitrary(g) % 5 + 1,
             permits: *g.choose(&[1, 2, 1000]).unwrap_or(&1000),
+            batch: bool::arbitrary(g),
         }
     }
 
@@ -223,22 +227,44 @@ impl Arbitrary for ReloadTrace {
 
 /// After the new owner, the count lists each loaded message that succeeds,
 /// once and in offset order. No queue entry and no retry timer remain, and
-/// every loader permit is back. Each firing of the new owner emits one
-/// dispatch event and one result event. This holds for a crash at each step
-/// of a reload or a reload run: before the read of the head, before the read
-/// of the run's later offsets, during the stage, between the retry timer and
-/// the promote, between the promote and the dedup record, before the removal,
-/// and between the removal and the timer clear. It holds for a shutdown during
-/// any call too.
+/// every loader permit is back. No message whose commit hook got its failure
+/// runs again, so those hooks are at most one for each rejected message. Each
+/// fire of the new owner passes the checks of [`Watch`]. This holds for a
+/// crash at each step of a reload or a reload run: before the read of the
+/// head, before the read of the run's later offsets, during the stage, between
+/// the retry timer and the promote, between the promote and the dedup record,
+/// before the removal, and between the removal and the timer clear. It holds
+/// for a shutdown during any call too.
 #[test]
 fn prop_crashed_reload_applies_each_message_once() {
-    QuickCheck::new().quickcheck((|trace| paused(crash(trace))) as fn(ReloadTrace) -> Result<()>);
+    QuickCheck::new()
+        .quickcheck((|trace| paused(crash(trace)).map(drop)) as fn(ReloadTrace) -> Result<()>);
 }
 
-async fn crash(trace: ReloadTrace) -> Result<()> {
+/// With a run limit of 3, one fire processes a queue of three messages.
+#[test]
+fn a_fire_runs_the_queue_of_its_key() -> Result<()> {
+    let trace = ReloadTrace {
+        entries: vec![Entry::Counts; 3],
+        crash: Crash::Never,
+        flaky: 0,
+        limit: 3,
+        permits: 1000,
+        batch: false,
+    };
+    let fires = paused(crash(trace))?;
+    ensure!(fires == 1, "the queue took {fires} fires");
+    Ok(())
+}
+
+/// Runs `trace`, and returns the count of fires of the first owner.
+async fn crash(trace: ReloadTrace) -> Result<usize> {
     let key = Key::from(KEY);
     let steps: Vec<Step> = trace.entries.iter().copied().map(Entry::step).collect();
-    let script = Arc::new(Script::one_key(&steps, 1));
+    let script = Arc::new(Script {
+        batch: trace.batch.then_some(PLAIN),
+        ..Script::one_key(&steps, 1)
+    });
     let (loader, queue) = seed(&trace.entries, trace.permits).await?;
 
     let raw = MemoryCellStore::new(MemoryCells::new());
@@ -258,14 +284,19 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
     let (stream, first, shutdown) =
         setup_timer_manager_with_store(timers.clone(), ShutdownPhase::Running, &telemetry).await?;
     let shutdown = Arc::new(shutdown);
-    let leaf = Leaf::new(script.clone(), trace.signal(&shutdown));
+    let crashed = Leaf::new(script.clone(), trace.signal(&shutdown));
     let store = Crashing::new(queue.clone(), trace.crash);
-    let handler = reload(leaf, stalled.clone(), store, loader.clone(), &telemetry)?;
+    let handler = reload(
+        crashed.clone(),
+        stalled.clone(),
+        store,
+        loader.clone(),
+        &telemetry,
+    )?;
     let manager = test_manager(cell, stalled, registry()?, segment, (), loader.clone());
-    let now = CompactDateTime::now()?;
     let fire = Trigger::new(
         key.clone(),
-        now,
+        CompactDateTime::now()?,
         TimerType::DeferredMessage,
         Span::current(),
     );
@@ -277,17 +308,11 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
         state_manager: &manager,
     };
     let bound = 6 * trace.entries.len() + 4;
-    let serve_first = serve(
-        stream,
-        &handler,
-        services,
-        &first,
-        (bound, trace.limit),
-        None,
-    );
-    if let Ok(served) = Box::pin(timeout(CRASH, serve_first)).await {
-        served?;
-    }
+    let limits = (bound, trace.limit);
+    let serve_first = serve(stream, &handler, services, &first, limits, None);
+    let fires = Box::pin(timeout(CRASH, serve_first))
+        .await
+        .unwrap_or(Ok(bound))?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
 
     // The new owner, over the same stores.
@@ -296,8 +321,13 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
     let leaf = Leaf::new(script, None);
     let store = Crashing::new(queue.clone(), Crash::Never);
     let events = Telemetry::new();
-    let mut fired = events.subscribe();
-    let handler = reload(leaf, dedup.clone(), store, loader.clone(), &events)?;
+    let watch = Watch {
+        queue: &queue,
+        events: events.subscribe(),
+        leaf: &leaf,
+        entries: &trace.entries,
+    };
+    let handler = reload(leaf.clone(), dedup.clone(), store, loader.clone(), &events)?;
     let manager = test_manager(raw.clone(), dedup, registry()?, segment, (), loader.clone());
     let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
     let services = Services {
@@ -305,14 +335,7 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
         timer_manager: &next,
         state_manager: &manager,
     };
-    let serve_next = serve(
-        stream,
-        &handler,
-        services,
-        &next,
-        (bound, trace.limit),
-        Some(&queue),
-    );
+    let serve_next = serve(stream, &handler, services, &next, limits, Some(watch));
     Box::pin(timeout(CRASH, serve_next))
         .await
         .map_err(|_| eyre!("the new owner stalled"))??;
@@ -330,27 +353,16 @@ async fn crash(trace: ReloadTrace) -> Result<()> {
         permits == trace.permits,
         "only {permits} loader permits are back"
     );
-    one_result_per_dispatch(&mut fired)
-}
-
-/// Checks that `events` holds one timer result event for each timer dispatch
-/// event.
-fn one_result_per_dispatch(events: &mut Receiver<TelemetryEvent>) -> Result<()> {
-    let (mut dispatched, mut resolved) = (0_usize, 0_usize);
-    while let Ok(event) = events.try_recv() {
-        if let Data::Timer(timer) = &*event.data {
-            match timer.event_type {
-                TimerEventType::Dispatched { .. } => dispatched += 1,
-                TimerEventType::Succeeded { .. } | TimerEventType::Failed { .. } => resolved += 1,
-                TimerEventType::Scheduled | TimerEventType::Cancelled => {}
-            }
-        }
-    }
+    let rejected = trace
+        .entries
+        .iter()
+        .filter(|&&entry| entry == Entry::Rejects);
+    let failed = crashed.failed.load(Ordering::SeqCst) + leaf.failed.load(Ordering::SeqCst);
     ensure!(
-        dispatched == resolved,
-        "the firings emitted {dispatched} dispatch events and {resolved} result events"
+        failed <= rejected.count(),
+        "{failed} commit hooks got a failure, more than the rejected messages"
     );
-    Ok(())
+    Ok(fires)
 }
 
 /// The count after every message processed once, in offset order: each
@@ -397,7 +409,7 @@ fn reload<D: DeduplicationStore>(
     queue: Crashing,
     loader: MemoryLoader<Value>,
     telemetry: &Telemetry,
-) -> Result<Reload<D>> {
+) -> Result<ReloadStack<D>> {
     let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
     retry(MessageDeferHandler {
         handler: DeduplicationHandler {
@@ -438,59 +450,4 @@ fn id(offset: Offset) -> Uuid {
         None,
         offset,
     )
-}
-
-/// Fires the retry timers of the key until none remains or the partition
-/// shuts down. A `limit` of 1 dispatches each fire as a single reload, and a
-/// larger one as reload runs. Fails after `bound` fires.
-///
-/// With a `progress` queue, each fire after the first must complete the head
-/// or raise its retry count. The first fire is exempt, because the first
-/// admission of a new owner can retire its trigger.
-async fn serve<T, M>(
-    stream: impl Stream<Item = PendingTimer<Adapter>>,
-    handler: &T,
-    services: Services<'_, Adapter, M>,
-    timers: &TimerManager<Adapter>,
-    (bound, limit): (usize, usize),
-    progress: Option<&MemoryMessageDeferStore>,
-) -> Result<()>
-where
-    T: FireHandler<Payload = Value> + EventHandler<Payload = Value>,
-    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
-{
-    pin_mut!(stream);
-    let key = Key::from(KEY);
-    let alert = RetryAlert::default();
-    for fire in 0..bound {
-        if *services.shutdown_rx.borrow() != ShutdownPhase::Running {
-            return Ok(());
-        }
-        let scheduled = timers
-            .scheduled_times(&key, TimerType::DeferredMessage)
-            .await?;
-        if scheduled.is_empty() {
-            return Ok(());
-        }
-        let timer = stream.next().await.ok_or_eyre("the timer stream ended")?;
-        let head = match progress {
-            Some(queue) => queue.get_next_deferred_message(&key).await?,
-            None => None,
-        };
-        let spans = SpanRelation::default();
-        if limit > 1 {
-            process_fire(timer, limit, handler, services, spans, &alert).await;
-        } else {
-            let event = UncommittedEvent::Timer(timer);
-            process_event(event, handler, services, IDENTITY, spans).await;
-        }
-        if let (Some(queue), Some(before), true) = (progress, head, fire > 0) {
-            let after = queue.get_next_deferred_message(&key).await?;
-            ensure!(
-                after.is_none_or(|after| after > before),
-                "a fire left the head at {after:?}, from {before:?}"
-            );
-        }
-    }
-    bail!("the retry timers fired {bound} times and did not stop")
 }

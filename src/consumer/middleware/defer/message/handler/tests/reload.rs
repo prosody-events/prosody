@@ -1,6 +1,6 @@
 //! The source of a reload run gives the queue after the head, in order.
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -13,7 +13,7 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::run::{Fire, Outputs, RunSource};
 use crate::consumer::middleware::tests::test_support::{TestError, paused};
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{Runs, ShutdownPhase};
 use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::timers::datetime::CompactDateTime;
@@ -31,8 +31,8 @@ const IDENTITY: DedupIdentity<'static> = DedupIdentity {
     partition: 0,
 };
 
-/// A defer queue, the run limit, the loader permits, and the call whose
-/// failure starts a shorter run.
+/// A defer queue, the run limit, the loader permits, the call whose failure
+/// starts a shorter run, and the calls of the shorter run that complete.
 #[derive(Clone, Debug)]
 struct Queue {
     /// The gap to the offset before each entry, and whether its message is
@@ -41,6 +41,7 @@ struct Queue {
     limit: usize,
     permits: usize,
     failed: usize,
+    completed: usize,
 }
 
 impl Arbitrary for Queue {
@@ -55,9 +56,10 @@ impl Arbitrary for Queue {
             .collect();
         Self {
             entries,
-            limit: usize::arbitrary(g) % 6 + 1,
+            limit: usize::arbitrary(g) % 5 + 2,
             permits: *g.choose(&[1, 2, 3, 1000]).unwrap_or(&1000),
             failed: usize::arbitrary(g),
+            completed: usize::arbitrary(g),
         }
     }
 
@@ -82,8 +84,8 @@ impl Arbitrary for Queue {
 ///
 /// After a transient failure of call k, the shorter run gives only entries
 /// before call k. When it completes all of them, its end returns the failure
-/// record at the offset of call k. Every loader permit is back after each
-/// run.
+/// record at the offset of call k. When the fold stops it earlier, its end
+/// returns none. Every loader permit is back after each run.
 #[test]
 fn prop_reload_run_gives_the_queue_after_the_head() {
     QuickCheck::new().quickcheck((|queue| paused(check(queue))) as fn(Queue) -> Result<()>);
@@ -127,9 +129,10 @@ async fn check(queue: Queue) -> Result<()> {
         Span::current(),
     );
     let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
+    let runs = Runs::new(queue.limit).ok_or_eyre("a reload run needs a limit above 1")?;
     let fire = |before| Fire {
         trigger: &trigger,
-        limit: queue.limit,
+        runs,
         before,
         shutdown: shutdown.clone(),
     };
@@ -151,7 +154,11 @@ async fn check(queue: Queue) -> Result<()> {
         "with {} permits the run gave {given} of {reachable:?}",
         queue.permits
     );
-    ensure!(run.given() == given + 1, "the run counted {}", run.given());
+    let (counted, limit) = (run.given(), run.limit());
+    ensure!(
+        counted == given + 1 && (counted..=queue.limit).contains(&limit),
+        "the run counted {counted} records, with the limit {limit}"
+    );
     for (call, offset) in offsets.iter().take(given + 1).enumerate() {
         ensure!(
             run.offset(call) == *offset,
@@ -172,7 +179,8 @@ async fn check(queue: Queue) -> Result<()> {
     let bound = offsets[failed];
     let reachable: Vec<Offset> = reachable.into_iter().take(failed - 1).collect();
     let mut run = ReloadRun::new(fire(Some(before)), head().await?, &store, IDENTITY, load);
-    let completed = drain(&mut run, &reachable).await?;
+    let given = drain(&mut run, &reachable).await?;
+    let completed = queue.completed % (given + 1);
     let outputs = Outputs {
         first: (),
         rest: vec![(); completed],

@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use color_eyre::eyre::{OptionExt, Report, Result, bail, ensure, eyre};
 use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
@@ -38,12 +38,13 @@ use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::run::{
-    Again, Cut, Fire, FireHandler, Fired, RunHandler, RunOutcome, SplitCause, Stop,
+    Again, Cut, Fire, FireHandler, Fired, RunEnd, RunHandler, RunOutcome, SplitCause, Stop,
+    StopCause,
 };
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_trigger_with, paused,
 };
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{Runs, ShutdownPhase};
 use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
 use crate::otel::SpanRelation;
@@ -106,7 +107,9 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
 
 /// A fire of a key with deferred messages and a deferred timer splits at the
 /// timer defer gate, settles nothing, and processes its head alone. Without
-/// the deferred timer, the fire passes the gate to the dedup fold.
+/// the deferred timer, the fire passes the gate to the dedup fold. A run
+/// whose retry timer write fails also settles nothing: it returns the result
+/// of each call, and its head runs alone.
 #[test]
 fn timer_defer_splits_a_reload_run() -> Result<()> {
     paused(async {
@@ -120,7 +123,7 @@ fn timer_defer_splits_a_reload_run() -> Result<()> {
             .build()?;
         let sender = Telemetry::new().partition_sender(topic, partition);
         let gate = TimerDeferHandler {
-            handler: fold(Script::one_key(&[Step::Count; 2], 2))?,
+            handler: fold(Script::one_key(&[Step::Pass; 2], 2))?,
             store: timers.clone(),
             decider: AlwaysDefer,
             config: config.clone(),
@@ -152,9 +155,10 @@ fn timer_defer_splits_a_reload_run() -> Result<()> {
         let trigger = create_test_trigger_with("k0", 1000, TimerType::DeferredMessage);
         let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
         let alone = |fired: &Fired<_, _>| matches!(fired, Fired::Again(results, Again::Alone) if results.is_empty());
+        let runs = Runs::new(2).ok_or_eyre("a reload run needs a limit above 1")?;
         let fire = || Fire {
             trigger: &trigger,
-            limit: 2,
+            runs,
             before: None,
             shutdown: shutdown.clone(),
         };
@@ -171,6 +175,16 @@ fn timer_defer_splits_a_reload_run() -> Result<()> {
         ensure!(
             !alone(&fired),
             "a fire of a key without a deferred timer split at the gate"
+        );
+
+        let context = MockEventContext::new().with_timer_failures(1, ErrorCategory::Transient);
+        let fired = Box::pin(handler.on_fire(context, fire())).await;
+        ensure!(
+            matches!(
+                &fired,
+                Fired::Again(results, Again::Alone) if results.iter().filter(|r| r.is_ok()).count() == 2
+            ),
+            "a run whose retry timer write failed did not return its two calls"
         );
         Ok(())
     })
@@ -398,10 +412,14 @@ fn fold(script: Script) -> Result<DeduplicationHandler<Adapted, MemoryDeduplicat
 /// operator can tell a cut, which settles the calls before it, from a split.
 #[test]
 fn each_run_end_has_its_own_label() -> Result<()> {
-    let cuts = Cut::VARIANTS.iter().map(|&cut| <&str>::from(cut));
+    let cuts = Cut::VARIANTS
+        .iter()
+        .map(|&cut| RunEnd::Stopped(StopCause::Cut(cut)));
     let splits = SplitCause::VARIANTS
         .iter()
-        .map(|&cause| <&str>::from(cause));
-    let ends = ["complete", "failed", "discarded", "rerun", "abandoned"];
-    assert_distinct_labels(cuts.chain(splits).chain(ends))
+        .map(|&cause| RunEnd::Split(cause));
+    let stops = [StopCause::Failed, StopCause::Discarded].map(RunEnd::Stopped);
+    let ends = [RunEnd::Complete, RunEnd::Rerun, RunEnd::Abandoned];
+    let all = cuts.chain(splits).chain(stops).chain(ends);
+    assert_distinct_labels(all.map(RunEnd::label))
 }

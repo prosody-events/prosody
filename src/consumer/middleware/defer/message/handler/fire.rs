@@ -12,6 +12,7 @@
 //! run that ends before the message whose call failed.
 
 use std::error::Error as StdError;
+use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 
@@ -26,12 +27,11 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::run::{
-    Again, Fire, FireHandler, Fired, Origin, Outputs, RunHandler, RunOutcome, RunSource,
-    SplitCause, Stop, record_length,
+    Again, Fire, FireHandler, Fired, Origin, Outputs, RunEnd, RunHandler, RunOutcome, RunSource,
+    SplitCause, Stop, StopCause, record_length,
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
-use crate::telemetry::event::TimerEventType;
 use crate::timers::Trigger;
 use crate::{EventIdentity, Key, Offset};
 
@@ -83,7 +83,7 @@ where
         let (offset, retry_count) = match self.store.get_next_deferred_message(key).await {
             Ok(Some(head)) => head,
             Ok(None) => return self.orphan(key).await,
-            Err(_) => return Fired::Again(Vec::new(), Again::Alone),
+            Err(error) => return self.alone(key, error),
         };
         let record = match self
             .load_deferred_message(&context, key, offset, retry_count)
@@ -92,7 +92,7 @@ where
             Ok(ControlFlow::Continue(record)) => record,
             Ok(ControlFlow::Break(output)) => return Fired::Settle(Ok(output)),
             Err(error @ DeferError::Loader(_)) => return Fired::Abandoned(vec![Err(error)]),
-            Err(_) => return Fired::Again(Vec::new(), Again::Alone),
+            Err(error) => return self.alone(key, error),
         };
         let id = self.set_reload(&context, &record);
         let head = Head {
@@ -141,8 +141,22 @@ where
         );
         match self.store.delete_key(key).await {
             Ok(()) => Fired::Settle(Ok(MessageDeferOutput::NoInner)),
-            Err(_) => Fired::Again(Vec::new(), Again::Alone),
+            Err(error) => self.alone(key, error),
         }
+    }
+
+    /// Runs the fire of `key` as a single reload after a failed step that
+    /// `error` describes. The single reload repeats the step and owns its
+    /// error.
+    fn alone(&self, key: &Key, error: impl Display) -> FiredBy<T, M, L> {
+        debug!(
+            key = %key,
+            topic = %self.topic,
+            partition = self.partition,
+            "A step of a reload run failed: {error:#}. Prosody repeats the step in a single \
+             reload."
+        );
+        Fired::Again(Vec::new(), Again::Alone)
     }
 
     /// Turns the outcome of the run of the head at `head`, an offset and its
@@ -255,7 +269,9 @@ where
     where
         C: EventContext<Payload = L::Payload>,
     {
-        let demand = DemandType::Normal.retried(retry_count.saturating_add(1));
+        let demand = DemandType::Failure {
+            retry: retry_count.saturating_add(1),
+        };
         let failed = self
             .handle_retry_failure(context, key, offset, retry_count, demand, error)
             .await;
@@ -270,7 +286,7 @@ where
     /// error gave it a failure record, and a permanent error runs it again as
     /// the head of a later fire.
     fn discarded(&self, key: &Key, offset: Offset, category: ErrorCategory, exception: Box<str>) {
-        let demand = DemandType::Normal.retried(1);
+        let demand = DemandType::Failure { retry: 1 };
         self.sender.message_failed(
             key.clone(),
             offset,
@@ -305,12 +321,11 @@ where
     /// results. An attempt that settles nothing emits none, because the
     /// attempt after it resolves the firing.
     fn report(&self, trigger: &Trigger, demand: DemandType, fired: &FiredBy<T, M, L>) {
-        let failure = |error: &T::Error| Some((error.classify_error(), format!("{error:?}")));
-        let failure = match fired {
+        let error = match fired {
             Fired::Settle(Ok(MessageDeferOutput::Reloaded(_))) => None,
             Fired::Settle(
                 Ok(MessageDeferOutput::Deferred(error)) | Err(DeferError::Rejected(error, _)),
-            ) => failure(error),
+            ) => Some(error),
             Fired::Abandoned(results) => {
                 let Some(error) = results.iter().find_map(|result| match result {
                     Err(DeferError::Handler(error))
@@ -322,55 +337,30 @@ where
                 }) else {
                     return;
                 };
-                failure(error)
+                Some(error)
             }
             Fired::Settle(_) | Fired::Again(..) => return,
         };
-
-        let (key, source) = (trigger.key.clone(), self.source.clone());
-        self.sender.timer_dispatched(
-            key.clone(),
-            trigger.time,
-            trigger.timer_type,
-            demand,
-            source.clone(),
-        );
-        match failure {
-            None => {
-                let time = trigger.time;
-                self.sender
-                    .timer_succeeded(key, time, trigger.timer_type, demand, source);
-            }
-            Some((error_category, exception)) => self.sender.emit_timer(
-                TimerEventType::Failed {
-                    demand_type: demand,
-                    error_category,
-                    exception: exception.into_boxed_str(),
-                },
-                key,
-                trigger.time,
-                trigger.timer_type,
-                source,
-            ),
-        }
+        self.timer_dispatched(trigger, demand);
+        self.timer_result(trigger, demand, error);
     }
 }
 
-/// The `end` attribute of the run length metric for a reload run.
-fn end<R, O, E>(ran: &RunOutcome<R, O, E>) -> &'static str {
+/// How a reload run ended, for the run length metric.
+fn end<R, O, E>(ran: &RunOutcome<R, O, E>) -> RunEnd {
     match ran {
-        RunOutcome::Ended { stop: None, .. } => "complete",
+        RunOutcome::Ended { stop: None, .. } => RunEnd::Complete,
         RunOutcome::Ended {
             stop: Some(Stop::Cut(cut)),
             ..
-        } => cut.into(),
+        } => RunEnd::Stopped(StopCause::Cut(*cut)),
         RunOutcome::Ended {
             stop: Some(Stop::Failed(..)),
             ..
-        } => "discarded",
-        RunOutcome::Split { cause, .. } => cause.into(),
-        RunOutcome::Rerun { .. } => "rerun",
-        RunOutcome::Abandoned { .. } => "abandoned",
+        } => RunEnd::Stopped(StopCause::Discarded),
+        RunOutcome::Split { cause, .. } => RunEnd::Split(*cause),
+        RunOutcome::Rerun { .. } => RunEnd::Rerun,
+        RunOutcome::Abandoned { .. } => RunEnd::Abandoned,
     }
 }
 

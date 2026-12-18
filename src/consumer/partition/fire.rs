@@ -16,8 +16,8 @@ use std::error::Error;
 
 use tracing::{Instrument, debug};
 
-use super::ShutdownPhase;
 use super::dispatch::{Services, dispatch_fired, fire, timer_event};
+use super::{Runs, ShutdownPhase};
 use crate::ProcessScope;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::{Again, Fire, FireHandler, Fired, abandons};
@@ -31,12 +31,11 @@ use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
 use crate::timers::{FiringTimer, PendingTimer, Trigger};
 
-/// Processes the fire of the retry timer `timer` as reload runs of at most
-/// `limit` calls. `alert` belongs to the partition assignment, per
-/// [`log_abandoned`].
+/// Processes the fire of the retry timer `timer` as reload runs of `runs`.
+/// `alert` belongs to the partition assignment, per [`log_abandoned`].
 pub(crate) async fn process_fire<T, S, M, P>(
     timer: PendingTimer<S>,
-    limit: usize,
+    runs: Runs,
     handler: &T,
     services: Services<'_, S, M>,
     timer_spans: SpanRelation,
@@ -67,17 +66,10 @@ pub(crate) async fn process_fire<T, S, M, P>(
     let _guard = firing.process_scope();
     let trigger = firing.trigger().clone();
     let mut before = None;
-    let mut first = true;
     loop {
-        if draining() || !(first || admit().await) {
-            firing.abort().await;
-            return;
-        }
-        first = false;
-
         let fire = Fire {
             trigger: &trigger,
-            limit,
+            runs,
             before: before.take(),
             shutdown: services.shutdown_rx.clone(),
         };
@@ -91,6 +83,10 @@ pub(crate) async fn process_fire<T, S, M, P>(
             return;
         };
         firing = next;
+        if draining() || !admit().await {
+            firing.abort().await;
+            return;
+        }
         match again {
             Again::Shorter(end) => before = Some(end),
             Again::Alone => break,
@@ -101,10 +97,6 @@ pub(crate) async fn process_fire<T, S, M, P>(
         %key,
         "Prosody processes the head of a deferred key alone, because its run settled nothing"
     );
-    if draining() || !admit().await {
-        firing.abort().await;
-        return;
-    }
     dispatch_fired(firing, handler, services).await;
 }
 
@@ -125,6 +117,12 @@ where
 {
     let trigger = fire.trigger;
     match handler.on_fire(context.clone(), fire).await {
+        // An error during shutdown abandons the fire, as the retry engine
+        // abandons a single reload. The message then runs again.
+        Fired::Settle(Err(error)) if context.is_shutdown() => {
+            abandon(handler, context, abort([firing], vec![Err(error)])).await;
+            None
+        }
         Fired::Settle(result) => {
             settle(handler, context, One(firing, result)).await;
             None

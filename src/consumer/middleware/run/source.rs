@@ -29,7 +29,8 @@ pub(crate) trait RunSource: Send + Sync {
     fn key(&self) -> &Key;
 
     /// The most calls of the run, the head included. The fold sizes the
-    /// list of its outputs to it.
+    /// list of its outputs to it once, after a later call returned, so a run
+    /// of one call allocates no list.
     fn limit(&self) -> usize;
 
     /// The demand of call `call`, from zero. Every call of one source has

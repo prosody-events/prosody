@@ -6,6 +6,7 @@ use crate::{Key, Offset};
 use ahash::HashSet;
 use quickcheck::{Arbitrary, Gen};
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Test helper holding a message key.
@@ -44,7 +45,7 @@ pub enum DeferOperation {
         /// The offset before the first offset read.
         after: Offset,
         /// The most offsets to read.
-        limit: usize,
+        limit: NonZeroUsize,
     },
     /// Defer first message for a key (compound operation).
     DeferFirst {
@@ -209,7 +210,7 @@ impl Arbitrary for DeferTestInput {
                     DeferOperation::OffsetsAfter {
                         key_index,
                         after: through(g, live, offset),
-                        limit: usize::arbitrary(g) % 5,
+                        limit: NonZeroUsize::MIN.saturating_add(usize::arbitrary(g) % 4),
                     }
                 }
                 70..=79 => {

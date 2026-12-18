@@ -24,6 +24,7 @@ use crate::error::ClassifyError;
 use crate::{Key, Offset};
 use std::error::Error;
 use std::future::Future;
+use std::num::NonZeroUsize;
 
 pub use cassandra::{CassandraMessageDeferStore, CassandraMessageDeferStoreProvider};
 pub use memory::{MemoryMessageDeferStore, MemoryMessageDeferStoreProvider};
@@ -118,7 +119,7 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
         &self,
         key: &Key,
         after: Offset,
-        limit: usize,
+        limit: NonZeroUsize,
         into: &mut (impl Extend<Offset> + Send),
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 

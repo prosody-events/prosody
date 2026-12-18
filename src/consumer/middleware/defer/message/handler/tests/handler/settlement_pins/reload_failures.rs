@@ -8,6 +8,7 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::timers::datetime::CompactDateTimeError;
 use std::convert::Infallible;
 use std::future::ready;
+use std::num::NonZeroUsize;
 
 #[tokio::test]
 async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
@@ -130,7 +131,7 @@ impl MessageDeferStore for TableStore {
         &self,
         _key: &Key,
         _after: Offset,
-        _limit: usize,
+        _limit: NonZeroUsize,
         _into: &mut (impl Extend<Offset> + Send),
     ) -> impl Future<Output = Result<(), StagingError>> {
         ready(Ok(()))

@@ -10,10 +10,12 @@
 //! and every record that no call took drops with it.
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
+use smallvec::smallvec;
 use tokio::sync::watch;
 use tokio::task::coop::{Coop, cooperative};
 use tracing::debug;
@@ -62,11 +64,11 @@ pub(super) struct Head<P> {
 
 /// The records of a reload run, in queue order from the head.
 ///
-/// It gives the head first. Its first pull reads at most `limit - 1` offsets
-/// after the head, and it gives only the entries before the end of a shorter
-/// run. It gives each record with the dedup id that a single reload of the
-/// record derives. Each later load runs through `load`, which must take a
-/// loader permit only when one is free.
+/// It gives the head first. Its first pull reads the offsets after the head,
+/// at most one fewer than the run limit, and it gives only the entries before
+/// the end of a shorter run. It gives each record with the dedup id that a
+/// single reload of the record derives. Each later load runs through `load`,
+/// which must take a loader permit only when one is free.
 pub(super) struct ReloadRun<'a, M, P, F, Fut>
 where
     Fut: Future,
@@ -76,18 +78,22 @@ where
     load: F,
     identity: DedupIdentity<'a>,
     head: Head<P>,
+    /// The most offsets after the head that the first pull reads.
+    later: NonZeroUsize,
+    /// The most calls of the run. The first pull lowers it to the head and
+    /// the loads that it started.
     limit: usize,
     before: Option<Before>,
     shutdown: watch::Receiver<ShutdownPhase>,
-    /// The offsets after the head that the first pull read. `None` before
-    /// it.
-    slice: Option<RunBuf<Offset>>,
+    /// The offset of the head, and then the offsets that the first pull read.
+    /// Call `k` has offset `k`.
+    offsets: RunBuf<Offset>,
     /// The records that the source gave, the head included.
     given: usize,
-    /// The pending loads. Only `&mut self` reaches them, so the lock is never
-    /// taken. It makes the source `Sync`, because a load future is only
-    /// `Send`.
-    loads: Mutex<FuturesOrdered<Coop<Fut>>>,
+    /// The pending loads. `None` before the first pull. Only `&mut self`
+    /// reaches them, so the lock is never taken. It makes the source `Sync`,
+    /// because a load future is only `Send`.
+    loads: Mutex<Option<FuturesOrdered<Coop<Fut>>>>,
 }
 
 impl<'a, M, P, F, Fut> ReloadRun<'a, M, P, F, Fut>
@@ -104,22 +110,24 @@ where
     ) -> Self {
         let Fire {
             trigger,
-            limit,
+            runs,
             before,
             shutdown,
         } = fire;
+        let offsets = smallvec![head.record.offset()];
         Self {
             key: &trigger.key,
             store,
             load,
             identity,
             head,
-            limit,
+            later: runs.later(),
+            limit: runs.limit(),
             before,
             shutdown,
-            slice: None,
+            offsets,
             given: 1,
-            loads: Mutex::new(FuturesOrdered::new()),
+            loads: Mutex::new(None),
         }
     }
 
@@ -130,16 +138,12 @@ where
     /// a later run, and its failure record drops.
     pub(super) fn finish<O>(self, outputs: &Outputs<O>) -> (Offset, Option<FailedCall>) {
         let completed = outputs.rest.len() + 1;
-        let through = self.call_offset(completed - 1);
-        let following = self
-            .slice
-            .as_ref()
-            .and_then(|slice| slice.get(completed - 1));
+        let following = self.offsets.get(completed);
         let failed = self
             .before
             .filter(|before| following == Some(&before.offset))
             .and_then(|before| before.failed);
-        (through, failed)
+        (self.offsets[completed - 1], failed)
     }
 
     /// The offset of the last call of `outputs`, and the [`FailedCall`] of
@@ -153,16 +157,16 @@ where
     ) -> (Offset, Option<FailedCall>) {
         let completed = outputs.rest.len() + 1;
         let failed = transient(error).then(|| FailedCall {
-            offset: self.call_offset(completed),
+            offset: self.offsets[completed],
         });
-        (self.call_offset(completed - 1), failed)
+        (self.offsets[completed - 1], failed)
     }
 
     /// The end of the shorter run after a run whose last call, of `results`,
     /// did not settle its event. Only a transient error makes a failure
     /// record. An output that does not settle makes none.
     pub(super) fn rerun<O, X: ClassifyError>(self, results: &[Result<O, X>]) -> Before {
-        let offset = self.call_offset(results.len().saturating_sub(1));
+        let offset = self.offsets[results.len().saturating_sub(1)];
         let failed = results
             .last()
             .is_some_and(|result| result.as_ref().is_err_and(transient))
@@ -177,10 +181,7 @@ where
 
     /// The offset of call `call`, from zero, which the source gave.
     pub(super) fn call_offset(&self, call: usize) -> Offset {
-        match (call, &self.slice) {
-            (0, _) | (_, None) => self.head.record.offset(),
-            (_, Some(slice)) => slice[call - 1],
-        }
+        self.offsets[call]
     }
 }
 
@@ -190,16 +191,14 @@ where
     F: Fn(Offset) -> Fut,
     Fut: Future,
 {
-    /// Reads the slice after the head, and starts the load of each entry
+    /// Reads the offsets after the head, and starts the load of each entry
     /// before the end of a shorter run. A failed read starts none, so the run
     /// ends after the head.
     async fn start(&mut self) {
-        let mut slice = RunBuf::new();
-        let after = self.head.record.offset();
-        let limit = self.limit.saturating_sub(1);
+        let after = self.offsets[0];
         if let Err(error) = self
             .store
-            .offsets_after(self.key, after, limit, &mut slice)
+            .offsets_after(self.key, after, self.later, &mut self.offsets)
             .await
         {
             debug!(
@@ -208,18 +207,21 @@ where
                 "Prosody cannot read the deferred messages after the head: {error:#}. The run \
                  ends after the head."
             );
-            slice.clear();
+            self.offsets.truncate(1);
         }
 
         let bound = self
             .before
             .as_ref()
             .map_or(Offset::MAX, |before| before.offset);
-        let loads = self.loads.get_mut();
-        for &offset in slice.iter().take_while(|&&offset| offset < bound) {
-            loads.push_back(cooperative((self.load)(offset)));
-        }
-        self.slice = Some(slice);
+        let later = self.offsets[1..]
+            .iter()
+            .take_while(|&&offset| offset < bound);
+        let loads: FuturesOrdered<_> = later
+            .map(|&offset| cooperative((self.load)(offset)))
+            .collect();
+        self.limit = 1 + loads.len();
+        *self.loads.get_mut() = Some(loads);
     }
 }
 
@@ -246,11 +248,11 @@ where
     /// has the demand of a queued message that did not fail. Failure demand
     /// keeps a reload out of group flushes.
     fn demand(&self, call: usize) -> DemandType {
-        let retries = match call {
+        let retry = match call {
             0 => self.head.retry_count.saturating_add(1),
             _ => 1,
         };
-        DemandType::Normal.retried(retries)
+        DemandType::Failure { retry }
     }
 
     fn offset(&self, call: usize) -> Offset {
@@ -273,10 +275,10 @@ where
     /// The next loaded entry. A failed load, or a record of another key, ends
     /// the run and drops the loads after it.
     async fn next(&mut self) -> Option<(ConsumerRecord<P>, Uuid)> {
-        if self.slice.is_none() {
+        if self.loads.get_mut().is_none() {
             self.start().await;
         }
-        let loads = self.loads.get_mut();
+        let loads = self.loads.get_mut().as_mut()?;
         let record = match loads.next().await? {
             Ok(record) if record.key() == self.key => record,
             Ok(_) | Err(_) => {

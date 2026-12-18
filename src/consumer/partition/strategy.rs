@@ -154,8 +154,7 @@ where
                 Unit::One(UncommittedEvent::Timer(timer))
                     if timer.timer_type() == TimerType::DeferredMessage =>
                 {
-                    let limit = runs.limit();
-                    process_fire(timer, limit, handler, services, timer_spans, alert).await;
+                    process_fire(timer, runs, handler, services, timer_spans, alert).await;
                 }
                 Unit::One(event) => {
                     process_event(event, handler, services, identity, timer_spans).await;
