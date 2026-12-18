@@ -7,6 +7,29 @@ Keep design decisions in the repository. Keep assignments, blockers and
 evidence on the issues. Include the relevant instructions in each reviewer
 or release handoff. A client checkout may have no copy of this guide.
 
+## Human review
+
+The maintainer owns approval and merge for every Prosody delivery PR.
+Never submit an approving review, enable auto-merge or merge the PR.
+Passing CI and an agent review cannot replace maintainer approval.
+Include this rule in every assignment and supervisor handoff.
+
+1. Run the applicable review and check CI on the current head.
+2. When the change is ready, mark the PR ready for review.
+   Keep explicit draft holds, including validation against unreleased core.
+   Move the project item to **Code review** and send the maintainer the PR link.
+3. Leave the PR open. Check the latest reviews, inline threads and general
+   comments when feedback arrives or work resumes.
+4. Respond in each original thread. Answer questions directly. Check proposed
+   changes against the code. Explain disagreements and ask for a decision
+   when necessary.
+5. For requested fixes, move the item to **In progress**.
+   Push a new commit to the same branch. Reply with the fix and its evidence.
+   Leave approval and final resolution to the maintainer.
+6. Repeat the affected review and checks on the new head.
+   Return the item to **Code review** and notify the maintainer.
+   Keep the issue open until its completion criteria hold.
+
 ## Decomplect review
 
 Run this review whenever a change affects behavior, APIs, invariants,
@@ -57,7 +80,7 @@ Follow [the checks](AGENTS.md#definition-of-done) and [testing rules](TESTING.md
 Prove each new or changed test can fail. Restore the correct implementation.
 Check the same invariant on each affected backend and caller.
 
-Preserve the draft state. Use new commits and a normal push. Merge changes
+Preserve draft holds. Use new commits and a normal push. Update the branch
 from the base when necessary. Never force-push. Inspect failed jobs before
 a retry. Follow required checks to completion on the new head.
 Report external failures and decisions that need the owner.
