@@ -4,7 +4,8 @@ Distributed Kafka consumer framework with a timer system and pluggable storage b
 
 ## Reviews and delivery
 
-For nontrivial code reviews, follow the [decomplect review](DELIVERY.md#decomplect-review).
+For nontrivial code, complete the [Decomplect review](DELIVERY.md#decomplect-review) before you mark a PR ready for human review.
+Repeat Decomplect on nontrivial fixes before you request another review.
 Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
 
 Leave approval and merge to the maintainer. Never approve a PR, enable auto-merge or merge a PR.

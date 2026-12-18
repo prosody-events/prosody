@@ -26,8 +26,9 @@ Include this rule in each handoff. For authorized delivery work, follow
 the steps below. Update project status only for tracked work when you
 have access.
 
-1. Run the applicable review and check CI on the current head.
-2. When the change is ready, mark the PR ready for review.
+1. For nontrivial code, complete the [Decomplect review](#decomplect-review) before you request human review.
+   Resolve confirmed findings and record the reviewed commit. Check CI on the current head.
+2. Only then mark the PR ready for review.
    Keep explicit draft holds, including validation against unreleased core.
    Move the project item to **Code review** and send the maintainer the PR link.
 3. Leave the PR open. Check the latest reviews, inline threads and general
@@ -38,7 +39,8 @@ have access.
 5. For requested fixes, move the item to **In progress**.
    Push a new commit to the same branch. Reply with the fix and its evidence.
    Leave approval and final resolution to the maintainer.
-6. Repeat the affected review and checks on the new head.
+6. Repeat Decomplect on nontrivial fixes before you request another human review.
+   Resolve confirmed findings. Recheck affected tests and CI on the new head.
    Return the item to **Code review** and notify the maintainer.
    Keep the issue open until its completion criteria hold.
 
@@ -162,7 +164,7 @@ when delegation is available. Use the same instructions for each client.
    suite and required checks. Run `cargo build --all-targets`,
    `cargo clippy --all-targets`, `cargo clippy --tests` and `cargo nextest run`
    where tests exist. Use `cargo check --all-targets` if no Rust suite exists.
-   Resolve warnings. Run the [decomplect review](#decomplect-review) on nontrivial code.
+   Resolve warnings. Complete the [Decomplect review](#decomplect-review) for nontrivial code.
 
 ### Open the release PR
 
@@ -177,10 +179,11 @@ change code. List each required action. Describe telemetry renames in
 Use one line per paragraph. Verify the rendered PR. Omit test plans.
 
 Push to the client branch. Update the existing draft or open one PR.
-Remove the draft status only after you verify the registry source.
-Check CI on the final SHA. Diagnose failures from the logs. Use new
-commits for fixes. Report unresolved failures with their evidence. If the repository has no CI, record local
+Verify the registry source. Check CI on the final SHA. Diagnose failures
+from the logs. Use new commits for fixes. Report unresolved failures
+with their evidence. If the repository has no CI, record local
 checks on the final SHA. Missing required coverage blocks completion.
+Follow the [human review procedure](#human-review) to mark the PR ready.
 
 For each client, report the PR, previous and target versions, lockfile
 source, manifest changes, migration steps, CI and blockers. Distinguish
