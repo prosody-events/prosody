@@ -2,6 +2,17 @@
 
 Distributed Kafka consumer framework with a timer system and pluggable storage backends. This file documents the patterns and practices coding agents should follow when working in this repository.
 
+## Feature delivery
+
+Use [DELIVERY.md](DELIVERY.md) with the `feature-delivery` skill and in standalone reviews and releases.
+Include the applicable instructions in each handoff, including work in a client repository.
+
+- For each nontrivial code review, run `prosody-decomplect`. Record the [review result](DELIVERY.md#decomplect-review) against the reviewed commit.
+- For client promotion, run `prosody-promote-clients`. Track the [client updates](DELIVERY.md#client-promotion) in the release milestone.
+- Validate unreleased core changes only on request. Keep validation PRs in draft.
+
+If skills are unavailable, follow the linked procedures directly.
+
 ## Design Principles
 
 These come before everything else. Every change is judged against them.

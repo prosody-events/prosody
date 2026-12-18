@@ -1,0 +1,178 @@
+# Prosody delivery
+
+Use this guide for Prosody reviews and client releases. These procedures
+also apply when the delivery agent has no access to local skills.
+
+Keep design decisions in the repository. Keep assignments, blockers and
+evidence on the issues. Include the relevant instructions in each reviewer
+or release handoff. A client checkout may have no copy of this guide.
+
+## Decomplect review
+
+Run this review whenever a change affects behavior, APIs, invariants,
+data layout, concurrency, persistence or resource use. Include test logic
+that determines whether a defect can escape. A small diff can qualify.
+Skip this pass for prose, formatting and purely mechanical edits.
+Record the reason for a skip.
+
+### Review the exact change
+
+1. Record the full PR URL, base, head SHA and draft state.
+2. Read the design, issue, previous findings and owner decisions.
+3. Give each PR one review owner. Keep unrelated PRs independent.
+4. Inspect the diff and its callers at that revision. Use an isolated worktree for edits.
+5. Run one review for correctness first. Check failure paths, compatibility and the tests that enforce each invariant.
+6. Verify each finding against the code. Record a concrete failure or give the reason to reject the finding.
+
+### Simplify the code
+
+Examine the changed code and the code it directly affects.
+
+- Separate identity from state, policy from mechanism, and data from interpretation.
+- Use plain values and small functions. Use types to exclude invalid states.
+- Keep a change only if it reduces concepts or coupling and preserves clarity.
+- Check whether a shared helper needs extra flags, traits or type parameters.
+  Keep separate cases when they are easier to read.
+- Explain a rejected simplification where a maintainer might repeat it.
+  Follow the [repository rules](AGENTS.md#critical-rules) when you edit the code.
+
+### Check the cost
+
+Trace the common path and the largest supported input. Name the bound or
+measurement that justifies each performance change.
+
+- Check allocation, copies, data layout and pointer access. Keep data that the code reads together close together.
+- Use stack arrays for fixed sizes and inline storage for small variable sizes.
+  Size large buffers once. Check the removal path for every keyed cache.
+- Inspect locks and borrows across waits. Explain any guard that must protect an invariant across an await.
+- Run independent I/O concurrently within a bound. Preserve order where one result depends on another.
+
+### Return the result
+
+For a review request, report findings. A request for review alone grants
+no permission to edit, push, comment or change review state.
+
+For an authorized repair, fix confirmed defects on the PR branch.
+Follow [the checks](AGENTS.md#definition-of-done) and [testing rules](TESTING.md).
+Prove each new or changed test can fail. Restore the correct implementation.
+Check the same invariant on each affected backend and caller.
+
+Preserve the draft state. Use new commits and a normal push. Merge changes
+from the base when necessary. Never force-push. Inspect failed jobs before
+a retry. Follow required checks to completion on the new head.
+Report external failures and decisions that need the owner.
+
+Record the following in the review handoff.
+
+- Give the reviewed SHA, findings, verdicts, fixes and remaining risks.
+- State what the simplification and cost checks found, even when neither needs a change.
+- Link the commits and CI results. Separate line changes for code, tests and documentation.
+- Identify critical files for human review. If authorized, mark only tests and mechanical edits as viewed after CI passes.
+
+Recheck affected findings and checks when the head changes.
+
+## Client promotion
+
+Track client updates in the release milestone. A core feature can finish
+before a package ships. Keep core publication, client PRs and client
+publication separate. Promotion ends with open PRs for human review.
+Do not merge, enable automatic merge, push to `main` or publish a package.
+
+| Client | Repository | Core dependency in the root Cargo.toml |
+| --- | --- | --- |
+| JavaScript and TypeScript | [prosody-js](https://github.com/prosody-events/prosody-js) | `[dependencies]` |
+| Python | [prosody-py](https://github.com/prosody-events/prosody-py) | `[dependencies]` |
+| Ruby | [prosody-rb](https://github.com/prosody-events/prosody-rb) | `[workspace.dependencies]` |
+| .NET | [prosody-cs](https://github.com/prosody-events/prosody-cs) | `[workspace.dependencies]` |
+
+### Prepare one release plan
+
+1. Confirm the requested stable version on [crates.io](https://crates.io/crates/prosody).
+   Use the latest stable version if the request gives no version.
+   Verify the matching `prosody-macros` and `prosody` publications.
+2. Read the current default branch of each client. Record the manifest constraint
+   and the resolved version and source in the root `Cargo.lock`.
+   Ruby has a local package named `prosody`. Identify the core package by its source.
+3. Find open upgrade PRs and validation drafts. Reuse matching work.
+   Skip clients already on the target after you check for temporary patches.
+   Report conflicting targets before edits. Do not downgrade a client.
+4. For each distinct version gap, read every intervening core release and its PRs.
+   Start after the current version and include the target. Summarize changes
+   for each language, newest first. Omit internal changes with no user impact.
+5. Compare the APIs at both revisions. Check the [state traits](src/state/erased/mod.rs),
+   [reader traits](src/state_reader/erased/mod.rs), [event context](src/consumer/event_context/erased.rs)
+   and [queries](src/state/query/). Include builders, signatures, return types and handler inputs.
+6. List each added, removed, renamed or changed setting. Record the environment
+   variable, type, default, effect, Rust method and a similar option to search for.
+7. Make a table with one row per capability and one column per client.
+   Specify names, types, options, asynchronous calls and iteration in each language.
+   Cover both handlers and readers where applicable. Treat missing functionality as a defect.
+
+Give each client owner the target, version gap, change summary, settings,
+capability table and release constraint. Run independent clients in parallel
+when delegation is available. Use the same instructions for each client.
+
+### Update each client
+
+1. Use a fresh checkout and the public GitHub identity for the repository.
+   Verify the remote and commit identity. Read that repository's instructions.
+2. Reuse the validation branch if it exists. Remove the temporary core patch
+   and its empty table. Preserve other patches and compatibility fixes.
+   Otherwise use `chore/upgrade-prosody-<version>` from the current default branch.
+3. Change the core requirement only if it excludes the target. Keep existing
+   features and other keys. Leave unrelated manifest constraints unchanged.
+4. Run `cargo update -p prosody`. For Ruby use `cargo update -p prosody@<current-core-version>`.
+   Run `cargo update` to refresh compatible dependencies for a release.
+   Verify the exact target and registry source in the lockfile.
+   Resolve any drift before you continue.
+5. Build all targets from the root. Adapt calls to the new API.
+   Search for each similar setting or method throughout the repository.
+6. Update the Rust bridge, language wrapper, configuration, public types,
+   generated bindings, examples and documentation. Regenerate derived files.
+   Remove obsolete options. Repeat the search and explain any omissions.
+7. Test conversions and behavior at the language boundary. Run the native client
+   suite and required checks. Run `cargo build --all-targets`,
+   `cargo clippy --all-targets`, `cargo clippy --tests` and `cargo nextest run`
+   where tests exist. Use `cargo check --all-targets` if no Rust suite exists.
+   Resolve warnings. Run the [decomplect review](#decomplect-review) on nontrivial code.
+
+### Open the release PR
+
+Use `feat(deps)` for new capabilities. Use `fix(deps)` otherwise.
+Use the same conventional title for the commit and PR. Omit the breaking
+change marker and footer. State the old and new versions in the summary.
+Include the effect of the dependency refresh.
+
+Add a “Breaking changes” section after “Summary” only when users must
+change code. List each required action. Describe telemetry renames in
+“Changes in this release”. Include the user impact of each release there.
+Use one line per paragraph. Verify the rendered PR. Omit test plans.
+
+Push to the client branch. Update the existing draft or open one PR.
+Remove the draft status only after you verify the registry source.
+Check CI on the final SHA. Diagnose failures from the logs. Use new
+commits for fixes. After four unsuccessful repair cycles, report the
+blocker and the evidence. If the repository has no CI, record local
+checks on the final SHA. Missing required coverage blocks completion.
+
+For each client, report the PR, previous and target versions, lockfile
+source, manifest changes, migration steps, CI and blockers. Distinguish
+ready, skipped and blocked work. Link the results to the release issue.
+Leave the PR open for review.
+
+### Validate unreleased core on request
+
+Use the same plan with these changes.
+
+- Resolve one exact core commit. Compare it with the released source.
+  Read the intervening PRs. Stop if there are no unreleased changes.
+- Check all four clients even if the version string matches the release.
+  Reuse `chore/validate-prosody-main` and existing compatibility commits.
+  Confirm the target SHA and client base before each push.
+- Add a temporary `prosody` entry under `[patch.crates-io]` in the root manifest.
+  Use the public core Git URL and the full SHA as `rev`. Leave the macros dependency alone.
+  Adjust the core requirement only if necessary.
+- Update only the core dependency. Skip the general dependency refresh.
+  Verify the Git source and exact SHA in the lockfile. An unused patch fails validation.
+- Open or update a draft PR. State the SHA, temporary patch and merge hold at the top.
+  Report CI for the exact commit. Keep the draft open until the published release replaces the patch.
