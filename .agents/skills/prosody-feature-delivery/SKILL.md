@@ -56,15 +56,16 @@ and prove each new or changed test can fail.
 
 ## Review and verify
 
-For nontrivial code, complete the [Decomplect review](../../../DELIVERY.md#decomplect-review)
-before you mark the PR ready for human review. Resolve confirmed findings.
+Keep the PR in draft during [Automated review](../../../DELIVERY.md#automated-review).
+Run [Decomplect](../../../DELIVERY.md#decomplect-review) on nontrivial code.
 Verify CI on the exact head. Investigate failures
 before retries. Preserve the reproducer and link the defect to the first
 affected check. Set the bug label and severity.
 
-Follow the [human review procedure](../../../DELIVERY.md#human-review).
-Respond to feedback. Repeat Decomplect on nontrivial fixes before you
-return them for human review. Keep explicit draft holds. Never count a
+Move to [Human review](../../../DELIVERY.md#human-review) only after the
+review and required checks pass. Keep explicit draft holds.
+Respond to feedback. Return fixes to **In progress** and repeat Automated
+review before you request another human review. Never count a
 reviewed stack as merged. After the maintainer merges, verify inclusion,
 closure, project status and newly available work.
 

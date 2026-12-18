@@ -4,13 +4,13 @@ Distributed Kafka consumer framework with a timer system and pluggable storage b
 
 ## Reviews and delivery
 
-For nontrivial code, complete the [Decomplect review](DELIVERY.md#decomplect-review) before you mark a PR ready for human review.
-Repeat Decomplect on nontrivial fixes before you request another review.
+Keep the PR in draft during [Automated review](DELIVERY.md#automated-review).
+Complete [Decomplect](DELIVERY.md#decomplect-review) for nontrivial code, including fixes.
 Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
 
+Move to [Human review](DELIVERY.md#human-review) only after the review and required checks pass on the current commit.
+Respond to maintainer feedback. Preserve explicit draft holds.
 Leave approval and merge to the maintainer. Never approve a PR, enable auto-merge or merge a PR.
-For delivery work, follow the [human review procedure](DELIVERY.md#human-review).
-Mark finished PRs ready and respond to maintainer feedback. Preserve explicit draft holds.
 
 The [maintainer workflows](DELIVERY.md#maintainer-workflows) are optional.
 Contributors can use their own tools and do not need project access.

@@ -17,32 +17,49 @@ Use the linked instructions directly or invoke a skill in a trusted checkout.
 The review skill can also run during a code review. The other two skills
 require explicit invocation. No skill grants permission to publish changes.
 
+## Automated review
+
+For authorized delivery work, keep the PR in draft until the maintainer
+can review it. Update the existing project item when you have access.
+Use the issue if it tracks the PR. Otherwise use the standalone PR.
+
+1. Use **In progress** for implementation and fixes.
+2. Move the item to [Automated review](https://github.com/orgs/prosody-events/projects/1/views/10)
+   when the change is ready for checks. Verify the status after you link a PR.
+   A link alone never signals readiness for human review.
+3. Run [Decomplect](#decomplect-review) on nontrivial code while CI runs.
+   Record the reviewed commit. Check required jobs in GitHub Checks on the same commit.
+4. For confirmed findings or failed checks that need fixes, return to **In progress**.
+   Resolve the cause. Repeat Automated review on the new head.
+   Use **Blocked** for an external dependency that prevents progress.
+5. Proceed to [Human review](#human-review) only after the applicable review
+   and required checks pass on the current head. Preserve explicit draft holds,
+   including validation against unreleased core.
+
 ## Human review
 
 The maintainer owns approval and merge for every Prosody delivery PR.
 Never submit an approving review, enable auto-merge or merge the PR.
 Passing CI and an agent review cannot replace maintainer approval.
-Include this rule in each handoff. For authorized delivery work, follow
-the steps below. Update project status only for tracked work when you
-have access.
+Include this rule in each handoff.
 
-1. For nontrivial code, complete the [Decomplect review](#decomplect-review) before you request human review.
-   Resolve confirmed findings and record the reviewed commit. Check CI on the current head.
-2. Only then mark the PR ready for review.
-   Keep explicit draft holds, including validation against unreleased core.
-   Move the project item to **Code review** and send the maintainer the PR link.
-3. Leave the PR open. Check the latest reviews, inline threads and general
+1. After [Automated review](#automated-review), mark the PR ready for review.
+   Move the item to [Human review](https://github.com/orgs/prosody-events/projects/1/views/4)
+   and send the maintainer the PR link.
+2. Leave the PR open. Check the latest reviews, inline threads and general
    comments when feedback arrives or work resumes.
-4. Respond in each original thread. Answer questions directly. Check proposed
+3. Respond in each original thread. Answer questions directly. Check proposed
    changes against the code. Explain disagreements and ask for a decision
    when necessary.
-5. For requested fixes, move the item to **In progress**.
+4. For requested fixes, return the PR to draft and the item to **In progress**.
    Push a new commit to the same branch. Reply with the fix and its evidence.
    Leave approval and final resolution to the maintainer.
-6. Repeat Decomplect on nontrivial fixes before you request another human review.
-   Resolve confirmed findings. Recheck affected tests and CI on the new head.
-   Return the item to **Code review** and notify the maintainer.
+5. Repeat Automated review, including Decomplect on nontrivial fixes.
+   Request another human review only after the new head passes.
    Keep the issue open until its completion criteria hold.
+
+Use **Integrated** for reviewed work on a held branch. Keep it out of
+both review queues. Confirm inclusion on `main` before you mark code **Done**.
 
 ## Decomplect review
 
@@ -164,7 +181,7 @@ when delegation is available. Use the same instructions for each client.
    suite and required checks. Run `cargo build --all-targets`,
    `cargo clippy --all-targets`, `cargo clippy --tests` and `cargo nextest run`
    where tests exist. Use `cargo check --all-targets` if no Rust suite exists.
-   Resolve warnings. Complete the [Decomplect review](#decomplect-review) for nontrivial code.
+   Resolve warnings.
 
 ### Open the release PR
 
@@ -178,8 +195,9 @@ change code. List each required action. Describe telemetry renames in
 “Changes in this release”. Include the user impact of each release there.
 Use one line per paragraph. Verify the rendered PR. Omit test plans.
 
-Push to the client branch. Update the existing draft or open one PR.
-Verify the registry source. Check CI on the final SHA. Diagnose failures
+Push to the client branch. Update the existing draft or open one draft PR.
+Verify the registry source. Follow [Automated review](#automated-review).
+Check CI on the final SHA. Diagnose failures
 from the logs. Use new commits for fixes. Report unresolved failures
 with their evidence. If the repository has no CI, record local
 checks on the final SHA. Missing required coverage blocks completion.
