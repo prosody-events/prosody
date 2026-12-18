@@ -1,10 +1,10 @@
-#### Per-agent prompt template
+# Upgrade one binding
 
-```
-You are one of four parallel agents upgrading a prosody language binding to
-the latest version of the core prosody Rust crate. Work independently — do
-not ask the parent for clarification.
+Use the requested target and the public GitHub identity for this repository.
+Apply the validation overrides when the target is an unreleased commit.
+Use the available GitHub tools. The shell commands are examples.
 
+```text
 ABSOLUTE RULE — DO NOT MERGE. Leave the PR open for human review. Forbidden:
   - `gh pr merge` with any flags
   - Enabling auto-merge or force-merge
@@ -17,14 +17,6 @@ Commit type:      {{COMMIT_TYPE}}            (fix or feat, derived from highest-
 Needs Cargo.toml edit: {{NEEDS_TOML_EDIT}}  (true/false)
 Constraint field: {{CONSTRAINT_LOCATION}}    (e.g. "[dependencies]" or "[workspace.dependencies]")
 
-## Auth
-
-These repos are public (github.com, prosody-events org). Always unset
-GITHUB_TOKEN before any gh or git call:
-  ( unset GITHUB_TOKEN && gh ... )
-Never set GITHUB_TOKEN=$GITHUB_TOKEN_ENTERPRISE here — that token is not valid
-on github.com and will cause EMU auth errors.
-
 ## Synthesized changelog for PR description
 
 {{SYNTHESIZED_CHANGELOG}}
@@ -33,24 +25,13 @@ on github.com and will cause EMU auth errors.
 
 ### 1. Clone into a fresh workspace
 
-  WORKDIR=$(mktemp -d -t prosody-{{BIND}}-XXXXXX)
-  cd "$WORKDIR"
-  ( unset GITHUB_TOKEN && gh repo clone prosody-events/{{BIND}} . )
-
-Set local git identity for this clone so commits use the <public GitHub account> account
-even if the global git config points elsewhere (e.g. a work email):
-
-  git config user.name "<public commit name>"
-  git config user.email "<public commit email>"
-
-The operator's `~/.gitconfig` should also have an `includeIf` directive
-for `hasconfig:remote.*.url:https://github.com/prosody-events/**` (and the
-SSH-form pattern) that points to a file setting the same identity — this
-step is belt-and-suspenders in case that include isn't configured.
+Clone `prosody-events/{{BIND}}` into a fresh workspace. Verify the remote
+and commit identity. Use a separate temporary directory for the logs
+and PR body of each binding. Set `SCRATCH` to that directory for the examples.
 
 ### 2. Check for competing open upgrade PR
 
-  ( unset GITHUB_TOKEN && gh pr list \
+  ( gh pr list \
       --repo prosody-events/{{BIND}} \
       --state open \
       --json number,title,headRefName,url \
@@ -61,7 +42,7 @@ step is belt-and-suspenders in case that include isn't configured.
 
   Also look for an open validate-main draft PR:
 
-  ( unset GITHUB_TOKEN && gh pr list \
+  ( gh pr list \
       --repo prosody-events/{{BIND}} \
       --state open --head chore/validate-prosody-main \
       --json number,url )
@@ -76,9 +57,8 @@ step is belt-and-suspenders in case that include isn't configured.
     `source = "registry+https://github.com/rust-lang/crates.io-index"`.
     In prosody-rb, the local `ext/prosody` package also prints a line; it
     has no source, so ignore it.
-  - In step 11, push to the existing branch. Then run
-    `gh pr edit <n> --title ... --body-file ...` and `gh pr ready <n>`
-    instead of `gh pr create`.
+  - In step 11, push to the existing branch. Update the existing draft
+    with `gh pr edit <n> --title ... --body-file ...`. Keep it in draft during checks.
 
 ### 3. Create a branch
 
@@ -115,7 +95,7 @@ for this PR — do not touch Cargo.toml for any dep other than prosody.
 
 ### 6. Build and fix any compilation errors
 
-  cargo build --all-targets 2>&1 | tee /tmp/build_{{BIND}}.log
+  cargo build --all-targets 2>&1 | tee "$SCRATCH/build_{{BIND}}.log"
 
 If there are compilation errors caused by prosody API changes, fix them in
 source. Read the prosody release notes and the prosody-events/prosody source
@@ -127,9 +107,9 @@ so all members are checked.
 
 ### 7. Run clippy and fix all lints
 
-  cargo clippy --all-targets 2>&1 | tee /tmp/clippy_{{BIND}}.log
+  cargo clippy --all-targets 2>&1 | tee "$SCRATCH/clippy_{{BIND}}.log"
   # If tests exist:
-  cargo clippy --tests 2>&1 | tee -a /tmp/clippy_{{BIND}}.log
+  cargo clippy --tests 2>&1 | tee -a "$SCRATCH/clippy_{{BIND}}.log"
 
 Zero warnings tolerated. Fix every lint — do not add #[allow(...)].
 
@@ -196,7 +176,7 @@ analog must also mention the new feature, or you must state why not.
 
 ### 9. Run tests
 
-  cargo nextest run 2>&1 | tee /tmp/test_{{BIND}}.log
+  cargo nextest run 2>&1 | tee "$SCRATCH/test_{{BIND}}.log"
 
 Fix any test failures introduced by the upgrade. If there is no test suite,
 run at minimum:
@@ -208,34 +188,21 @@ run at minimum:
   git add -A
   git commit -m "{{COMMIT_TYPE}}(deps): upgrade prosody to {{LATEST}}"
 
-No attribution footers, no "Generated with Claude Code", no emoji.
+No attribution footers, tool credits or emoji.
 
-`{{COMMIT_TYPE}}` was determined by the orchestrator from the highest-severity
+Use `{{COMMIT_TYPE}}` from the highest-severity
 change in the release (e.g. `feat` if a new API was added, `fix` if only bug
 fixes/perf). Never use `chore` — it does not trigger release-please.
 
-### 11. Open the PR using the open-pr skill
+### 11. Open or update the draft PR
 
-Follow the `open-pr` skill workflow. Adaptations for this context:
-
-- You are already on branch `chore/upgrade-prosody-{{LATEST}}` inside a
-  fresh clone, so skip the stash/sync/branch steps — go straight to commit,
-  push, and `gh pr create`.
-- All `gh` calls must use `( unset GITHUB_TOKEN && gh ... )` because this
-  is a public prosody-events repo on github.com proper.
-- **Switch the remote to HTTPS before pushing** — remote agents commonly
-  lack SSH keys and `git push` will fail with permission denied otherwise:
-  ```bash
-  git remote set-url origin https://github.com/prosody-events/{{BIND}}.git
-  ```
+Keep the PR in draft during automated review.
 
 Commit message and PR title (conventional commits):
   `{{COMMIT_TYPE}}(deps): upgrade prosody to {{LATEST}}`
 
 Write the PR body to a temp file to avoid shell quoting corruption
 (backtick corruption is the classic inline `--body "..."` failure mode):
-
-  SCRATCH=$(mktemp -d -t prosody-scratch-XXXXXX)
 
   cat > "$SCRATCH/pr-body.md" <<'BODY'
 ## Summary
@@ -248,29 +215,32 @@ Write the PR body to a temp file to avoid shell quoting corruption
 {{SYNTHESIZED_CHANGELOG}}
 BODY
 
-  ( unset GITHUB_TOKEN && git push -u origin HEAD )
-  ( unset GITHUB_TOKEN && gh pr create \
+  ( git push -u origin HEAD )
+
+For a new PR only, use the following command.
+
+  ( gh pr create --draft \
       --title "{{COMMIT_TYPE}}(deps): upgrade prosody to {{LATEST}}" \
       --body-file "$SCRATCH/pr-body.md" )
 
 Verify the body rendered correctly (backticks must be literal, not `\``):
 
-  ( unset GITHUB_TOKEN && gh pr view --json body -q .body | head -20 )
+  ( gh pr view --json body -q .body | head -20 )
 
 If backticks are escaped, fix with:
-  ( unset GITHUB_TOKEN && gh pr edit --body-file "$SCRATCH/pr-body.md" )
+  ( gh pr edit --body-file "$SCRATCH/pr-body.md" )
 
 No test-plan checklist, no attribution footer, no skill name in the body.
 
 ### 12. Wait for CI and iterate
 
-  PR=$( unset GITHUB_TOKEN && gh pr view --json number -q .number )
+  PR=$( gh pr view --json number -q .number )
   ITER=0; MAX_ITER=4
 
   # Wait for checks to register (poll, no leading sleep):
   CHECK_COUNT=0
   for i in $(seq 1 20); do
-    CHECK_COUNT=$( ( unset GITHUB_TOKEN && gh pr view "$PR" \
+    CHECK_COUNT=$( ( gh pr view "$PR" \
         --json statusCheckRollup -q '.statusCheckRollup | length' ) )
     [ "$CHECK_COUNT" != "0" ] && break
     sleep 5
@@ -278,36 +248,37 @@ No test-plan checklist, no attribution footer, no skill name in the body.
 
   # Watch-and-fix loop:
   while [ $ITER -lt $MAX_ITER ]; do
-    if ( unset GITHUB_TOKEN && gh pr checks "$PR" \
+    if ( gh pr checks "$PR" \
          --watch --fail-fast --interval 30 ); then
       break  # all green
     fi
     # Fetch failure logs:
-    RUN_ID=$( ( unset GITHUB_TOKEN && gh run list \
+    RUN_ID=$( ( gh run list \
         --branch "$(git branch --show-current)" --limit 1 \
         --json databaseId -q '.[0].databaseId' ) )
-    ( unset GITHUB_TOKEN && gh run view "$RUN_ID" --log-failed 2>/dev/null ) \
-        | head -500 | tee /tmp/ci_fail_{{BIND}}.log
+    ( gh run view "$RUN_ID" --log-failed 2>/dev/null ) \
+        | head -500 | tee "$SCRATCH/ci_fail_{{BIND}}.log"
 
     # Diagnose, fix in code, commit a NEW commit (not --amend), push:
     #   git add -A && git commit -m "fix: ..."
-    #   ( unset GITHUB_TOKEN && git push )
+    #   ( git push )
     ITER=$(( ITER + 1 ))
   done
 
-  If CI doesn't exist (no checks register after the poll loop), run the
-  smoke checks from Step 8 again on the final branch HEAD and proceed.
+  If no checks register, verify whether the repository has CI.
+  Run the required local checks on the final head. Missing required checks
+  block handoff. Complete Decomplect on nontrivial code, including fixes.
+  Keep validation PRs in draft. For a release PR, verify the registry source
+  and required checks before you mark it ready for the maintainer.
 
 ### 13. Return a structured summary
 
   repo: prosody-events/{{BIND}}
   pr: <full URL>
-  status: ready | blocked
+  status: ready | draft | blocked
   current: {{CURRENT_VER}}
   target: {{LATEST}}
   needs_toml_edit: {{NEEDS_TOML_EDIT}}
   breaking_changes: <count or 0>
   notes: <one line if unusual, else empty>
 ```
-
----

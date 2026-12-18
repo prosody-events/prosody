@@ -69,9 +69,8 @@ that determines whether a defect can escape. A small diff can qualify.
 Skip this pass for prose, formatting and purely mechanical edits.
 
 Follow the [shared Decomplect skill](.agents/skills/prosody-decomplect/SKILL.md).
-It links to the original review prompt. For a review request, report
-findings. A review alone grants no permission to edit, push, comment
-or change review state.
+For a review request, report findings. A review alone grants no permission
+to edit, push, comment or change review state.
 
 ## Client promotion
 

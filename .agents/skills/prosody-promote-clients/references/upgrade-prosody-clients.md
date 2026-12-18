@@ -1,39 +1,13 @@
----
-name: upgrade-prosody-clients
-description: >
-  Upgrade the prosody language bindings (prosody-py, prosody-js, prosody-rb, prosody-cs)
-  to the latest version of the core prosody Rust crate published on crates.io.
-  Checks crates.io for the latest version, determines how far behind each binding is,
-  reads and synthesizes every release's changes from a user perspective, then fans out
-  one agent per binding to upgrade the dep, update transitive deps, fix any API
-  breaks, run clippy, open a PR with an accurate changelog-informed description, and
-  loop on CI until all checks are green.
-
-  Invoke this skill whenever the user says "upgrade prosody clients", "update the
-  prosody bindings", "bump prosody in the client libs", "update prosody-py/js/rb/cs",
-  or anything similar asking to propagate a prosody core release into the language
-  bindings. Trigger proactively when you notice prosody just shipped a new release
-  and the user asks about updating the clients.
-
-  Also has a validate-main mode: point the bindings at an unreleased commit on
-  prosody main through a `[patch.crates-io]` git patch, fix any breaks, and open
-  DRAFT PRs that prove main works before a prosody release. Use it when the user
-  says "validate main against the clients", "point the clients at prosody main",
-  "test unreleased prosody in the bindings", or similar.
----
-
 # upgrade-prosody-clients
 
 End-to-end automated upgrade of the four prosody language bindings
 (prosody-py, prosody-js, prosody-rb, prosody-cs) to the latest prosody
 core release. Reads every release between the current pin and the latest,
-synthesizes the changes from a user perspective, fans out one agent per
-binding to do the mechanical upgrade work and open a PR, then reports back
-with PR links.
+synthesizes the changes from a user perspective, upgrades each binding
+and reports back with PR links.
 
 > **This skill never merges.** Every PR it opens is left open for human
-> review. The per-agent prompt contains the same rule and the agents must
-> not violate it.
+> review. The same rule applies to every binding.
 
 ## Modes
 
@@ -46,9 +20,8 @@ Validate-main mode follows the release workflow below with the overrides in
 [Validate-main mode](#validate-main-mode). Read that section before Step 1
 when the user asks for it.
 
-After the prosody release, run release mode. Each release-mode agent finds
-the open validate-main draft PR and converts it into the real upgrade PR, so
-the API fixes carry over.
+After the prosody release, run release mode. Convert each open
+validate-main draft into the release PR so the API fixes carry over.
 
 ## Repo map
 
@@ -64,19 +37,11 @@ github.com proper):
 
 The core crate lives at `prosody-events/prosody` (also public).
 
-## Auth
+## Tools
 
-These are **public repos on github.com proper** — the <organization> EMU token
-(`$GITHUB_TOKEN_ENTERPRISE`) is **not valid here** and must not be set. Always
-unset `GITHUB_TOKEN` before any `gh` or git call targeting these repos:
-
-```bash
-( unset GITHUB_TOKEN && gh ... )
-```
-
-Never use `curl` for GitHub API calls — use `gh` with the unset pattern.
-
----
+Use the authorized public GitHub account and commit identity.
+The shell commands are examples. Use equivalent tools when necessary.
+Run the core comparison from the Prosody checkout.
 
 ## Workflow
 
@@ -99,7 +64,7 @@ resolved prosody version:
 ```bash
 for BIND in prosody-py prosody-js prosody-rb prosody-cs; do
   echo -n "$BIND: "
-  ( unset GITHUB_TOKEN && gh api \
+  ( gh api \
       /repos/prosody-events/$BIND/contents/Cargo.lock \
       -H 'Accept: application/vnd.github.raw' ) \
     | awk '/^name = "prosody"$/{getline v; print v}'
@@ -123,7 +88,7 @@ For each binding, compare `$CURRENT_VER` to `$LATEST`:
 - If behind → note how many releases behind (use the GitHub release list).
 
 ```bash
-( unset GITHUB_TOKEN && gh release list \
+( gh release list \
     --repo prosody-events/prosody --limit 20 \
     --json tagName,publishedAt,name \
     --jq '.[] | [.tagName, .publishedAt, .name] | @tsv' )
@@ -138,11 +103,11 @@ For each release in the gap, fetch its release notes and the PRs it contains:
 
 ```bash
 # Release body (contains the auto-generated changelog):
-( unset GITHUB_TOKEN && gh release view prosody-v$VER \
+( gh release view prosody-v$VER \
     --repo prosody-events/prosody --json body,name -q '.name + "\n" + .body' )
 
 # Individual PR details for any PR numbers mentioned in the changelog:
-( unset GITHUB_TOKEN && gh pr view $PR_NUM \
+( gh pr view $PR_NUM \
     --repo prosody-events/prosody \
     --json title,body,labels -q '.' )
 ```
@@ -219,7 +184,7 @@ release to propagate the prosody version to the binding's own consumers.
 - `rust_builder_method`: the Rust `DeferConfigurationBuilder` method name (e.g. `store_cache_size`)
 - `existing_analog`: the name of an existing config option that lives in the same location in the binding code (use as the search anchor — e.g. `PROSODY_DEFER_CACHE_SIZE` / `defer_cache_size`)
 
-Pass `CONFIG_CHANGES` to each per-binding agent alongside `SYNTHESIZED_CHANGELOG` and `COMMIT_TYPE`.
+Keep `CONFIG_CHANGES`, `SYNTHESIZED_CHANGELOG` and `COMMIT_TYPE` for each binding.
 
 **Inventory new features.** Users reach prosody only through the bindings,
 so a core feature that a binding does not expose does not exist for users.
@@ -228,7 +193,7 @@ changelog. Compare the trait methods of every `Dyn*State`, `Erased*Reader`,
 and `DynEventContext` trait between the last release tag and the target:
 
 ```bash
-cd ~/code/prosody && git fetch -q --tags origin && python3 - "$FROM" "$TO" <<'EOF'
+git fetch -q --tags origin && python3 - "$FROM" "$TO" <<'EOF'
 import re, subprocess, sys
 def traits(rev):
     res = {}
@@ -252,7 +217,7 @@ EOF
 Set `FROM` to the release tag (e.g. `prosody-v0.6.0`) and `TO` to the target
 tag or SHA. Also inventory new query builder settings (`src/state/query/`),
 changed return types (e.g. `StoreOutcome`), and new handler inputs such as
-`DemandType` fields. Check memory for pending client rulings on any of them.
+`DemandType` fields. Check for pending client rulings on any of them.
 
 For each item record:
 - `feature`: what a user can now do, in one sentence
@@ -267,10 +232,9 @@ row per core capability (for example, "read one keyset page after key K,
 limit N, in reverse order"), one column per client with its idiomatic
 spelling. No cell may be empty or weaker than core.
 
-The orchestrator designs the idiomatic surface for each item in each
-language before the fan-out: names, async shape, iteration idiom, option
-shape, and types. Write the design to a scratch file and pass it to each
-agent with `NEW_FEATURES`. "Not exposed yet" is never an acceptable
+Design the idiomatic surface for each item in each
+language before work starts: names, async shape, iteration idiom, option
+shape, and types. Include the design with `NEW_FEATURES` for each binding. "Not exposed yet" is never an acceptable
 changelog line. It is a defect in the upgrade.
 
 ### Step 5 — Build the work list
@@ -287,24 +251,17 @@ in Cargo.toml needs updating:
 
 Record `NEEDS_TOML_EDIT` (true/false) per binding.
 
-### Step 6 — Spawn all per-binding agents in ONE message
+### Step 6 — Upgrade each binding
 
-Emit every `Agent` tool call in a single assistant turn — that is the only
-way the runtime runs them concurrently. Do not serialize across turns. Four
-bindings = four `Agent` tool_use blocks in one message.
-
-Pass `SYNTHESIZED_CHANGELOG` and `COMMIT_TYPE` (both from Step 4) as part of
-each agent prompt so the agent doesn't need to re-derive them.
-
-Use the template below, substituting every `{{placeholder}}`:
-
----
-
-[Per-agent prompt template](agent.md)
+Run independent upgrades in parallel when possible. Follow the
+[binding procedure](agent.md) for each client. If you delegate, give
+each owner the same procedure, the applicable overrides, the capability
+matrix, `NEW_FEATURES`, `CONFIG_CHANGES`, `SYNTHESIZED_CHANGELOG` and
+`COMMIT_TYPE`. Substitute the values for that binding.
 
 ### Step 7 — Synthesize and report
 
-Once every agent returns, build the final report:
+Collect the results for every binding in the final report.
 
 ```
 # prosody client upgrade — {{CURRENT_VER}} → {{LATEST}}
@@ -313,10 +270,10 @@ Once every agent returns, build the final report:
 
 | Binding | PR | Status |
 |---------|-----|--------|
-| prosody-py | <url> | ready / blocked |
-| prosody-js | <url> | ready / blocked |
-| prosody-rb | <url> | ready / blocked |
-| prosody-cs | <url> | ready / blocked |
+| prosody-py | <url> | ready / draft / blocked |
+| prosody-js | <url> | ready / draft / blocked |
+| prosody-rb | <url> | ready / draft / blocked |
+| prosody-cs | <url> | ready / draft / blocked |
 
 ## Changes shipped in this upgrade
 
@@ -333,12 +290,11 @@ Once every agent returns, build the final report:
 
 Validate-main mode proves that one commit on prosody `main` works in all four
 bindings before a release. Each binding gets a `[patch.crates-io]` git patch
-pinned to that commit. The prosody version requirement stays as it is. Each
-agent fixes any API breaks and opens a **draft** PR that must not merge.
+pinned to that commit. The prosody version requirement stays as it is. Fix any API breaks and open a **draft** PR for each binding. Never merge it.
 
 Never merge a validate-main PR. A merge makes release-please publish a
 binding that builds from unreleased core code. The PR becomes mergeable only
-after release mode converts it (see release-mode agent step 2).
+after release mode converts it (see step 2 of the binding procedure).
 
 Run the release workflow with these overrides. Steps not named here are
 unchanged.
@@ -349,10 +305,10 @@ Use a commit SHA, never a branch name. A branch moves, so two CI runs could
 build different code.
 
 ```bash
-TARGET_SHA=$( ( unset GITHUB_TOKEN && gh api \
+TARGET_SHA=$( ( gh api \
     /repos/prosody-events/prosody/commits/main -q .sha ) )
 SHORT_SHA=${TARGET_SHA:0:8}
-MAIN_VER=$( ( unset GITHUB_TOKEN && gh api \
+MAIN_VER=$( ( gh api \
     "/repos/prosody-events/prosody/contents/Cargo.toml?ref=$TARGET_SHA" \
     -H 'Accept: application/vnd.github.raw' ) \
   | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1 )
@@ -373,7 +329,7 @@ the crates.io version. That is the normal case here.
 The gap is the commits between the last release tag and the target:
 
 ```bash
-( unset GITHUB_TOKEN && gh api --paginate \
+( gh api --paginate \
     "/repos/prosody-events/prosody/compare/prosody-v$CURRENT_VER...$TARGET_SHA" \
     --jq '.commits[] | .commit.message | split("\n")[0]' )
 ```
@@ -396,11 +352,10 @@ ignores the patch and only prints a warning. In that case set
 `NEEDS_TOML_EDIT` to true and bump the constraint as in release mode. Cargo
 accepts a patch version that is not on crates.io yet.
 
-### Step 6 — Per-agent prompt overrides
+### Step 6 — Binding procedure overrides
 
 Use the release template with `{{LATEST}}` replaced by `main@{{SHORT_SHA}}`.
-Pass `TARGET_SHA`, `SHORT_SHA`, and `MAIN_VER` too. Add these overrides to
-the prompt text:
+Include `TARGET_SHA`, `SHORT_SHA` and `MAIN_VER`. Apply these overrides.
 
 - **Opening.** State that this is validate-main mode, that the PR is a
   draft, and that a merge is forbidden.
@@ -413,10 +368,10 @@ the prompt text:
   confirm that the branch contains the latest binding `main`
   (`git merge-base --is-ancestor origin/main HEAD`) and that prosody `main`
   still points at `TARGET_SHA`.
-- **Local compatibility commits.** Before Step 6, look in `~/code/prosody-*`
-  for unpushed commits that adapt a binding to the changes on main. Tell each
-  agent to cherry-pick its commit into the fresh clone instead of writing the
-  fix again. The local checkout is read-only for the agent.
+- **Local compatibility commits.** Check available client checkouts
+  for unpushed commits that adapt a binding to the changes on main.
+  Cherry-pick applicable commits into the fresh clone. Keep the local
+  checkout read-only.
 - **Step 4.** Leave the `prosody` entry as it is unless `NEEDS_TOML_EDIT`
   is true. Add this table to the **root** `Cargo.toml`. That is the
   workspace root for prosody-rb and prosody-cs. Cargo reads `[patch]` only
