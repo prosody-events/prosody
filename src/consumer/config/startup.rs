@@ -138,8 +138,8 @@ pub(crate) fn check(
     }
 }
 
-/// Logs the start of a consumer, once, with its resolved settings. Warns when the user set
-/// `max_uncommitted` below `max_concurrency`.
+/// Logs the start of a consumer, once, with its resolved settings. Warns when
+/// the user set `max_uncommitted` below `max_concurrency`.
 pub(crate) fn log_start(
     consumer: &ConsumerConfiguration,
     scheduler: Option<&SchedulerConfiguration>,

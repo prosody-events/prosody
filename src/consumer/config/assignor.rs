@@ -1,16 +1,17 @@
 //! The partition assignor that a consumer asks the broker to use.
 
-use super::ConsumerConfiguration;
-use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
+use strum::{Display, IntoStaticStr};
 use thiserror::Error;
 
 /// A broker-side partition assignor of the consumer group protocol (KIP-848).
 ///
 /// The broker runs the assignor. Each consumer only asks for one by name, and
 /// the broker must list that name in its `group.consumer.assignors` property.
-/// Kafka lists both of these by default.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Kafka lists both of these by default. The name in snake case is the name
+/// in librdkafka and in the broker.
+#[derive(Clone, Copy, Debug, Display, Eq, IntoStaticStr, PartialEq)]
+#[strum(serialize_all = "snake_case")]
 pub enum Assignor {
     /// Gives each consumer an equal share of the partitions of each topic.
     /// When a consumer joins or leaves, many partitions can move.
@@ -22,22 +23,29 @@ pub enum Assignor {
 }
 
 impl Assignor {
-    /// The name of the assignor in librdkafka and in the broker.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Range => "range",
-            Self::Uniform => "uniform",
+    /// The assignor for these subscribed topics when the user sets none:
+    /// `range` for two or more distinct topics or for any pattern, and
+    /// `uniform` otherwise. librdkafka reads a topic that starts with `^` as
+    /// a pattern, which can match many topics.
+    ///
+    /// With one topic, both assignors give each consumer an equal share, and
+    /// `uniform` moves fewer partitions. With more topics, only `range` gives
+    /// each consumer an equal share of each topic.
+    pub(crate) fn for_topics(topics: &[String]) -> Self {
+        let pattern = topics.iter().any(|topic| topic.starts_with('^'));
+        let distinct = topics
+            .split_first()
+            .is_some_and(|(first, rest)| rest.iter().any(|topic| topic != first));
+        if pattern || distinct {
+            Self::Range
+        } else {
+            Self::Uniform
         }
     }
 }
 
-impl Display for Assignor {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
+/// Parses the exact name. Do not derive strum's `EnumString` here: its error
+/// does not name the valid values.
 impl FromStr for Assignor {
     type Err = ParseAssignorError;
 
@@ -47,26 +55,6 @@ impl FromStr for Assignor {
             "uniform" => Ok(Self::Uniform),
             _ => Err(ParseAssignorError(s.to_owned())),
         }
-    }
-}
-
-impl ConsumerConfiguration {
-    /// The assignor of this consumer: the one that the user set, or else a
-    /// derived one. The derived assignor is `uniform` for one subscribed
-    /// topic and `range` for two or more.
-    ///
-    /// With one topic, both assignors give each consumer an equal share, and
-    /// `uniform` moves fewer partitions. With more topics, only `range` gives
-    /// each consumer an equal share of each topic.
-    pub(crate) fn assignor(&self) -> Assignor {
-        self.assignor.unwrap_or_else(|| {
-            let topics = self.subscribed_topics.split_first();
-            if topics.is_some_and(|(first, rest)| rest.iter().any(|topic| topic != first)) {
-                Assignor::Range
-            } else {
-                Assignor::Uniform
-            }
-        })
     }
 }
 

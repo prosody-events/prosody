@@ -245,7 +245,7 @@ sets no limit.
 ## Partition assignor
 
 The broker assigns partitions to the consumers of a group (KIP-848). Each consumer asks for an
-assignor by name, and every consumer of a group must ask for the same one:
+assignor by name:
 
 - `uniform` gives each consumer an equal count of partitions, and moves few partitions when a
   consumer joins or leaves. It ignores topics, so one consumer can get most of the partitions of
@@ -255,10 +255,15 @@ assignor by name, and every consumer of a group must ask for the same one:
   new consumer process gets a new member id. Each moved partition loads its state again on the
   new consumer.
 
-If you do not set `PROSODY_PARTITION_ASSIGNOR`, a consumer of one topic uses `uniform`, and a
-consumer of two or more topics uses `range`. With one topic, both give the same balance, so
-`uniform` is better. The start log of each consumer states the assignor, and whether Prosody
-chose it.
+If you do not set `PROSODY_PARTITION_ASSIGNOR`, a consumer of two or more topics uses `range`.
+A consumer that subscribes to a pattern also uses `range`, because the pattern can match many
+topics. A topic that starts with `^` is a pattern. A consumer of one topic uses `uniform`. With
+one topic, both give the same balance, so `uniform` is better. The start log of each consumer
+states the assignor, and whether Prosody chose it.
+
+When the consumers of a group ask for different assignors, the broker uses the one that most of
+them ask for. So a deploy that changes the topic count of a group changes its assignor when
+most consumers run the new version. That change moves partitions once.
 
 The broker must list the assignor in its `group.consumer.assignors` property. Kafka lists both
 by default.

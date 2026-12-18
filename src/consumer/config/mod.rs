@@ -147,9 +147,10 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_PARTITION_ASSIGNOR`
     /// Default: derived
     ///
-    /// If you do not set it, the consumer uses `uniform` for one subscribed
-    /// topic and `range` for two or more. Every consumer of a group must use
-    /// the same assignor. See [`Assignor`].
+    /// If you do not set it, the consumer uses `range` for two or more
+    /// distinct subscribed topics or for a pattern, and `uniform` otherwise.
+    /// When the consumers of a group ask for different assignors, the broker
+    /// uses the one that most of them ask for. See [`Assignor`].
     #[builder(
         default = "from_option_env(\"PROSODY_PARTITION_ASSIGNOR\")?",
         setter(into)
@@ -456,6 +457,13 @@ impl ConsumerConfiguration {
     #[must_use]
     pub fn builder() -> ConsumerConfigurationBuilder {
         ConsumerConfigurationBuilder::default()
+    }
+
+    /// The assignor that the user set, or else the one that
+    /// [`Assignor::for_topics`] derives from the subscribed topics.
+    pub(crate) fn assignor(&self) -> Assignor {
+        self.assignor
+            .unwrap_or_else(|| Assignor::for_topics(&self.subscribed_topics))
     }
 }
 

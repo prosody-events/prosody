@@ -287,7 +287,10 @@ pub(super) fn client_config(
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")
         .set("group.protocol", "consumer")
-        .set("group.remote.assignor", consumer_config.assignor().as_str())
+        .set(
+            "group.remote.assignor",
+            <&str>::from(consumer_config.assignor()),
+        )
         .set(
             "queued.max.messages.kbytes",
             prefetch.div_ceil(1 << 10).to_string(),
