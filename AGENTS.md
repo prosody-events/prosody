@@ -2,19 +2,17 @@
 
 Distributed Kafka consumer framework with a timer system and pluggable storage backends. This file documents the patterns and practices coding agents should follow when working in this repository.
 
-## Feature delivery
+## Reviews and delivery
 
-Use [prosody-feature-delivery](.agents/skills/prosody-feature-delivery/SKILL.md) for work across multiple PRs.
-Apply [DELIVERY.md](DELIVERY.md) even when you use a personal `feature-delivery` skill or work on one PR.
-Include the applicable instructions in each handoff, including work in a client repository.
+For nontrivial code reviews, follow the [decomplect review](DELIVERY.md#decomplect-review).
+Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
 
-- Reserve approval and merge for the maintainer. Never submit an approval, enable auto-merge or merge a PR.
-- [Request human review](DELIVERY.md#human-review) when the change is ready. Respond to each maintainer comment and return the updated PR for review.
-- For each nontrivial code review, run `prosody-decomplect`. Record the [review result](DELIVERY.md#decomplect-review) against the reviewed commit.
-- For client promotion, run `prosody-promote-clients`. Track the [client updates](DELIVERY.md#client-promotion) in the release milestone.
-- Validate unreleased core changes only on request. Keep validation PRs in draft.
+Leave approval and merge to the maintainer. Never approve a PR, enable auto-merge or merge a PR.
+For delivery work, follow the [human review procedure](DELIVERY.md#human-review).
+Mark finished PRs ready and respond to maintainer feedback. Preserve explicit draft holds.
 
-If skills are unavailable, follow the linked procedures directly.
+The [maintainer workflows](DELIVERY.md#maintainer-workflows) are optional.
+Contributors can use their own tools and do not need project access.
 
 ## Design Principles
 

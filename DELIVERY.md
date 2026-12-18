@@ -1,18 +1,30 @@
 # Prosody delivery
 
-Use this guide for Prosody reviews and client releases. These procedures
-also apply when the delivery agent has no access to local skills.
+The review standards apply to Prosody code. Contributors can use their
+own tools. No skill installation or project access is necessary.
 
-Keep design decisions in the repository. Keep assignments, blockers and
-evidence on the issues. Include the relevant instructions in each reviewer
-or release handoff. A client checkout may have no copy of this guide.
+## Maintainer workflows
+
+Choose a workflow explicitly when you want help with a feature or release.
+Use the linked instructions directly or invoke a skill in a trusted checkout.
+
+| Task | Claude Code | Codex |
+| --- | --- | --- |
+| [Plan or coordinate a feature](.agents/skills/prosody-feature-delivery/SKILL.md) | `/prosody-feature-delivery` | `$prosody-feature-delivery` |
+| [Promote a core release to clients](#client-promotion) | `/prosody-promote-clients` | `$prosody-promote-clients` |
+| [Review nontrivial code](#decomplect-review) | `/prosody-decomplect` | `$prosody-decomplect` |
+
+The review skill can also run during a code review. The other two skills
+require explicit invocation. No skill grants permission to publish changes.
 
 ## Human review
 
 The maintainer owns approval and merge for every Prosody delivery PR.
 Never submit an approving review, enable auto-merge or merge the PR.
 Passing CI and an agent review cannot replace maintainer approval.
-Include this rule in every assignment and supervisor handoff.
+Include this rule in each handoff. For authorized delivery work, follow
+the steps below. Update project status only for tracked work when you
+have access.
 
 1. Run the applicable review and check CI on the current head.
 2. When the change is ready, mark the PR ready for review.
@@ -36,16 +48,13 @@ Run this review whenever a change affects behavior, APIs, invariants,
 data layout, concurrency, persistence or resource use. Include test logic
 that determines whether a defect can escape. A small diff can qualify.
 Skip this pass for prose, formatting and purely mechanical edits.
-Record the reason for a skip.
 
 ### Review the exact change
 
-1. Record the full PR URL, base, head SHA and draft state.
-2. Read the design, issue, previous findings and owner decisions.
-3. Give each PR one review owner. Keep unrelated PRs independent.
-4. Inspect the diff and its callers at that revision. Use an isolated worktree for edits.
-5. Run one review for correctness first. Check failure paths, compatibility and the tests that enforce each invariant.
-6. Verify each finding against the code. Record a concrete failure or give the reason to reject the finding.
+1. Identify the revision and the intended behavior.
+2. Read the design, issue and previous findings when available.
+3. Inspect the diff and its callers. Check failure paths, compatibility and tests for each invariant.
+4. Verify each finding against the code. Explain the failure and its effect.
 
 ### Simplify the code
 
@@ -85,17 +94,13 @@ from the base when necessary. Never force-push. Inspect failed jobs before
 a retry. Follow required checks to completion on the new head.
 Report external failures and decisions that need the owner.
 
-Record the following in the review handoff.
-
-- Give the reviewed SHA, findings, verdicts, fixes and remaining risks.
-- State what the simplification and cost checks found, even when neither needs a change.
-- Link the commits and CI results. Separate line changes for code, tests and documentation.
-- Identify critical files for human review. If authorized, mark only tests and mechanical edits as viewed after CI passes.
-
-Recheck affected findings and checks when the head changes.
+Report the reviewed revision, confirmed findings and remaining risks.
+Summarize important cost and simplicity decisions. Link fixes and CI
+when applicable. Recheck affected findings when the head changes.
 
 ## Client promotion
 
+Use this procedure only for a requested client upgrade or validation.
 Track client updates in the release milestone. A core feature can finish
 before a package ships. Keep core publication, client PRs and client
 publication separate. Promotion ends with open PRs for human review.
@@ -174,8 +179,7 @@ Use one line per paragraph. Verify the rendered PR. Omit test plans.
 Push to the client branch. Update the existing draft or open one PR.
 Remove the draft status only after you verify the registry source.
 Check CI on the final SHA. Diagnose failures from the logs. Use new
-commits for fixes. After four unsuccessful repair cycles, report the
-blocker and the evidence. If the repository has no CI, record local
+commits for fixes. Report unresolved failures with their evidence. If the repository has no CI, record local
 checks on the final SHA. Missing required coverage blocks completion.
 
 For each client, report the PR, previous and target versions, lockfile
