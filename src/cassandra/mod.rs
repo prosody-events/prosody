@@ -245,17 +245,16 @@ impl CassandraStore {
     {
         // Collect the chunk ranges eagerly: `BatchUnit::weight` is a *function
         // item*, not a closure, so the boundary iterator is higher-ranked over
-        // `R`'s borrow, but draining it into a `SmallVec` up front (heap-free
-        // in the common single-chunk case) lets each chunk's future own its
-        // `range` without holding the lazy iterator across an await —
-        // sidestepping the "implementation of FnOnce is not general enough" the
-        // original `for` loop was shaped to avoid. Ranges are over **units**;
-        // whole cells never straddle a chunk. The chunks partition this
-        // collection's cells into disjoint sub-slices, so concurrent batches
-        // never touch the same cell; `MonotonicTimestampGenerator` keeps
-        // last-write-wins correct regardless of submission order.
-        // `session.batch().await` is a tokio I/O leaf, so the coop budget
-        // decrements naturally — no `cooperative` wrap.
+        // `R`'s borrow, but draining it into a `SmallVec` up front (heap-free in
+        // the common single-chunk case) lets each chunk's future own its `range`
+        // without holding the lazy iterator across an await — sidestepping the
+        // "implementation of FnOnce is not general enough" the original `for`
+        // loop was shaped to avoid. Ranges are over **units**; whole cells never
+        // straddle a chunk. The chunks partition this collection's cells into
+        // disjoint sub-slices, so concurrent batches never touch the same cell;
+        // `MonotonicTimestampGenerator` keeps last-write-wins correct regardless
+        // of submission order. `session.batch().await` is a tokio I/O leaf, so
+        // the coop budget decrements naturally — no `cooperative` wrap.
         let ranges: SmallVec<[Range<usize>; 1]> =
             chunk_boundaries(units.iter().map(BatchUnit::weight), max_bytes, max_count).collect();
         stream::iter(ranges)

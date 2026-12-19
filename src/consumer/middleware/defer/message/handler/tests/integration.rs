@@ -286,8 +286,7 @@ fn transient_errors_always_redeferred_ignoring_decider() -> color_eyre::Result<(
         let key_context = KeyedCapturingContext::new(key.clone(), harness.capture().clone());
         let trigger = Trigger::for_testing(key.clone(), trigger_time, TimerType::DeferredMessage);
 
-        // Transient failures are ALWAYS re-deferred (decider is ignored for
-        // retry path)
+        // Transient failures are ALWAYS re-deferred (decider is ignored for retry path)
         let result = harness
             .handler
             .on_timer(key_context, trigger, DemandType::Normal)
@@ -305,8 +304,8 @@ fn transient_errors_always_redeferred_ignoring_decider() -> color_eyre::Result<(
             "Timer should be rescheduled for re-deferred message"
         );
 
-        // Store should still show offset 1 (NOT advanced to 2) with incremented
-        // retry count
+        // Store should still show offset 1 (NOT advanced to 2) with incremented retry
+        // count
         let next_state = harness.store().get_next_deferred_message(&key).await?;
         assert_eq!(
             next_state,

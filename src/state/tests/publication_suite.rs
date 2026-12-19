@@ -244,9 +244,9 @@ where
         }
 
         // Re-reads every pool (subsystem, state_type, name) triple and compares
-        // against the oracle as sorted sets, not in read order.
-        // `PublicationStore` makes no clustering-order guarantee. Both backends
-        // currently return rows sorted by group and topic anyway.
+        // against the oracle as sorted sets, not in read order. `PublicationStore`
+        // makes no clustering-order guarantee. Both backends currently return
+        // rows sorted by group and topic anyway.
         for s in 0..u8::try_from(SUBSYSTEMS)? {
             for t in 0..u8::try_from(STATE_TYPES.len())? {
                 for n in 0..u8::try_from(NAMES.len())? {

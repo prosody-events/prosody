@@ -71,8 +71,8 @@ impl StateDescriptor for LifecycleAccess {
 
 /// The marker-identity handle of the defer reload, the dedup filter, and the
 /// failure topic. It wraps a session clone but exposes only the
-/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot
-/// call the settlement methods.
+/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
+/// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {

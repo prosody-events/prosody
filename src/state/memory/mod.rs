@@ -189,9 +189,8 @@ impl CellStore for MemoryCellStore {
     ) -> impl Future<Output = Result<CellBuffer<(Coordinate, ProvisionalCell)>, Self::Error>>
     + Send
     + use<'a> {
-        // No batch query of its own — the raw point-loop reference, reading
-        // each distinct coordinate through `provisional_cell_at` in ascending
-        // order.
+        // No batch query of its own — the raw point-loop reference, reading each
+        // distinct coordinate through `provisional_cell_at` in ascending order.
         provisional_point_loop(self, collection, section, batch)
     }
 
@@ -278,11 +277,11 @@ impl CellStore for MemoryCellStore {
         // Route present-data cells to a promote (`mark_resolved`) and
         // absent-data cells to a row-deleting raw apply (the row-absence
         // invariant), then erase the clears and delete the marker. The raw
-        // `apply_resolved` never re-enters the clear resolution boundary — the
-        // marker being settled here remains unsettled, so a re-entry would
-        // recurse on it. All steps idempotent, and memory has no mid-call
-        // crash, so the ordering carries no correctness weight (survivors are
-        // excluded from the erase positionally either way).
+        // `apply_resolved` never re-enters the clear resolution boundary — the marker
+        // being settled here remains unsettled, so a re-entry would recurse on it.
+        // All steps idempotent, and memory has no mid-call crash, so the
+        // ordering carries no correctness weight (survivors are excluded from
+        // the erase positionally either way).
         let mut keeps: CellBuffer<CellKey> = SmallVec::with_capacity(writes.len());
         let mut absents: CellBuffer<(CellKey, Option<Bytes>)> =
             SmallVec::with_capacity(writes.len());
@@ -319,9 +318,9 @@ impl CellStore for MemoryCellStore {
     ) -> Result<(), Self::Error> {
         // Write each staged cell's committed base `prev` back as resolved
         // (`prev = None` restores exact absence) via the raw apply — which,
-        // unlike the trait `write_resolved`, must not re-enter the clear
-        // resolution boundary on the marker this abort is deleting — then
-        // delete the marker.
+        // unlike the trait `write_resolved`, must not re-enter the clear resolution
+        // boundary on the marker this abort is deleting — then delete the
+        // marker.
         let cells: CellBuffer<(CellKey, Option<Bytes>)> = writes
             .iter()
             .map(|(cell, write)| (cell.clone(), write.prev().cloned()))

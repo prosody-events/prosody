@@ -63,8 +63,7 @@ pub fn partition_for_key(key: &[u8], count: PartitionCount) -> Result<Partition,
     if key.is_empty() {
         return Err(EmptyKeyError);
     }
-    // 0 <= remainder < count <= i32::MAX, so the cast is lossless and
-    // non-negative.
+    // 0 <= remainder < count <= i32::MAX, so the cast is lossless and non-negative.
     Ok((crc32fast::hash(key) % count.0) as Partition)
 }
 

@@ -168,8 +168,8 @@ mod test {
     use crate::trigger_store_tests;
     use std::convert::Infallible;
 
-    // Run the full suite of TriggerStore compliance tests on this
-    // implementation. Low-level tests use InMemoryTriggerStore directly
+    // Run the full suite of TriggerStore compliance tests on this implementation.
+    // Low-level tests use InMemoryTriggerStore directly
     // High-level tests use TableAdapter<InMemoryTriggerStore>
     // Uses QuickCheck's default test count (no external systems involved)
     trigger_store_tests!(

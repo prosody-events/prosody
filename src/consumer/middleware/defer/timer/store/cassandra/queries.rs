@@ -9,8 +9,8 @@ use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
 
 /// Cassandra UDT for the minimum live timer row cached in the `next_timer`
-/// static column. Bundles `time`, `span`, and `tag` atomically so they cannot
-/// drift (invariant I4).
+/// static column. Bundles `time`, `span`, and `tag` atomically so they cannot drift
+/// (invariant I4).
 ///
 /// Mirrors the `key_timer_state` UDT pattern from
 /// `20260217_add_singleton_slots.cql`.

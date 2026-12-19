@@ -140,8 +140,7 @@ fn prop_key_query_method_order() {
         }
         keys.extend(steps.iter().flat_map(|(_, a, b, _)| [a.clone(), b.clone()]));
         for dir in [Direction::Forward, Direction::Backward] {
-            // Check every prefix of the trace so later operations cannot hide a
-            // defect.
+            // Check every prefix of the trace so later operations cannot hide a defect.
             for end in 0..=steps.len() {
                 let steps = &steps[..end];
                 let query = key_query(dir, steps);

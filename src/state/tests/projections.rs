@@ -191,8 +191,7 @@ pub(super) fn map_contains_key_presence_without_resolving() -> Result<()> {
         assert_eq!(counting.presence_reads(), 2);
         assert_eq!(counting.batch_reads(), 0);
 
-        // Contrast: the K3 cell IS resolvable, so the zero above is a real
-        // skip.
+        // Contrast: the K3 cell IS resolvable, so the zero above is a real skip.
         assert!(handle.get(&K3).await.map_err(|e| eyre!("{e}"))?.is_some());
         assert!(
             resolves.resolves() >= 1,

@@ -148,8 +148,7 @@ fn failed_batch_publish_deletes_every_batch_cell() -> Result<()> {
 
         // Force the batch commit to fail. The lower write still succeeds
         // (durable truth is `11`/`22`), but the atomic batch lands nothing →
-        // every coordinate in the batch is deleted (failed-publish cache
-        // guard).
+        // every coordinate in the batch is deleted (failed-publish cache guard).
         fail.store(true, Ordering::Relaxed);
         cached.write_resolved(&cref, &update, &[]).await?;
 

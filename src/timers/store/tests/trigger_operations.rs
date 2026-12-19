@@ -128,8 +128,8 @@ where
         ));
     }
 
-    // Slab retrieval, metadata replacement, removal, and clearing all target
-    // the first trigger, which the emptiness check above guarantees is present.
+    // Slab retrieval, metadata replacement, removal, and clearing all target the
+    // first trigger, which the emptiness check above guarantees is present.
     let trigger = &input.triggers[0];
     let slab_id = Slab::from_time(input.segment.slab_size, trigger.time).id();
 
@@ -149,8 +149,8 @@ where
         ));
     }
 
-    // A duplicate add with the same key/time/type must replace the metadata
-    // (tag) across `current_trigger` and both indices.
+    // A duplicate add with the same key/time/type must replace the metadata (tag)
+    // across `current_trigger` and both indices.
     verify_duplicate_add_replaces_metadata(store, &input.segment, trigger).await?;
 
     remove_trigger(store, &trigger.key, trigger.time, trigger.timer_type).await?;

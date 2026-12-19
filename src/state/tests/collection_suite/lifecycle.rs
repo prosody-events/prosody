@@ -90,8 +90,7 @@ pub(super) async fn run_map_trace_inner(
         trace,
         map_state::<I64KeyCodec, JsonCodec>("mp"),
         "mp",
-        // The keyset limit selects one source or permits a transition between
-        // sources.
+        // The keyset limit selects one source or permits a transition between sources.
         CollectionDef {
             commit_mode,
             keyset_limit,

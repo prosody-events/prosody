@@ -20,8 +20,7 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 impl ClassifyError for KafkaError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // === Errors with RDKafkaErrorCode - delegate to code
-            // classification ===
+            // === Errors with RDKafkaErrorCode - delegate to code classification ===
             Self::AdminOp(code)
             | Self::ConsumerCommit(code)
             | Self::ConsumerQueueClose(code)
@@ -39,65 +38,54 @@ impl ClassifyError for KafkaError {
 
             // === Terminal: Client is unusable, must shutdown ===
 
-            // Fatal consumption error - librdkafka marks errors as fatal when
-            // the client instance becomes unusable (e.g., idempotent producer
-            // guarantee violations, static consumer fencing).
-            // rd_kafka_event_error_is_fatal() returns true. There is "no way
-            // for a producer instance to recover from fatal errors" per
+            // Fatal consumption error - librdkafka marks errors as fatal when the client
+            // instance becomes unusable (e.g., idempotent producer guarantee violations,
+            // static consumer fencing). rd_kafka_event_error_is_fatal() returns true.
+            // There is "no way for a producer instance to recover from fatal errors" per
             // librdkafka docs. The client must be destroyed and recreated.
             Self::MessageConsumptionFatal(code) => match code.classify_error() {
-                // If the underlying code is permanent (message corruption),
-                // keep it permanent to preserve information about message-level
-                // issues for logging/metrics.
+                // If the underlying code is permanent (message corruption), keep it permanent
+                // to preserve information about message-level issues for logging/metrics.
                 ErrorCategory::Permanent => ErrorCategory::Permanent,
-                // Otherwise this is a fatal/terminal condition requiring client
-                // shutdown.
+                // Otherwise this is a fatal/terminal condition requiring client shutdown.
                 _ => ErrorCategory::Terminal,
             },
 
-            // Transaction errors - check using rdkafka's built-in
-            // classification methods. RDKafkaError provides is_fatal(),
-            // is_retriable(), and txn_requires_abort().
+            // Transaction errors - check using rdkafka's built-in classification methods.
+            // RDKafkaError provides is_fatal(), is_retriable(), and txn_requires_abort().
             Self::Transaction(err) => {
                 if err.is_fatal() {
-                    // Fatal transaction errors (e.g., producer fenced, invalid
-                    // producer epoch) indicate the transactional producer is
-                    // permanently unusable.
+                    // Fatal transaction errors (e.g., producer fenced, invalid producer epoch)
+                    // indicate the transactional producer is permanently unusable.
                     ErrorCategory::Terminal
                 } else if err.is_retriable() || err.txn_requires_abort() {
                     // Retriable errors can be retried directly.
-                    // Abortable errors (txn_requires_abort) mean the current
-                    // transaction failed but the producer can abort and start a
-                    // new transaction.
+                    // Abortable errors (txn_requires_abort) mean the current transaction failed
+                    // but the producer can abort and start a new transaction.
                     ErrorCategory::Transient
                 } else {
-                    // Non-retriable, non-fatal, non-abortable transaction
-                    // errors are permanent (e.g., invalid transaction state
-                    // that won't resolve).
+                    // Non-retriable, non-fatal, non-abortable transaction errors are permanent
+                    // (e.g., invalid transaction state that won't resolve).
                     ErrorCategory::Permanent
                 }
             }
 
             // === Permanent: Programming/FFI errors that indicate bugs ===
 
-            // FFI null pointer error - indicates a programming bug in string
-            // handling. The application passed a string containing an interior
-            // null byte.
+            // FFI null pointer error - indicates a programming bug in string handling.
+            // The application passed a string containing an interior null byte.
             Self::Nul(_) => ErrorCategory::Permanent,
 
-            // === Transient: Could be fixed by retry, config change, or waiting
-            // ===
+            // === Transient: Could be fixed by retry, config change, or waiting ===
             //
             // Includes:
-            // - ClientConfig/ClientCreation: config errors, fixable by changing
-            //   config
+            // - ClientConfig/ClientCreation: config errors, fixable by changing config
             // - AdminOpCreation: usually config/argument issue, fixable
             // - NoMessageReceived: normal poll timeout, not an error
             // - PartitionEOF: normal operation, partition exhausted
             // - PauseResume/Seek/Subscription: operational issues, can retry
             // - Canceled: operation canceled, can retry with new client
-            // - Unknown variants: KafkaError is #[non_exhaustive], default to
-            //   Transient
+            // - Unknown variants: KafkaError is #[non_exhaustive], default to Transient
             _ => ErrorCategory::Transient,
         }
     }
@@ -117,20 +105,17 @@ impl ClassifyError for RDKafkaErrorCode {
             // These indicate the Kafka client instance cannot recover and must
             // be destroyed. A new client instance must be created.
             //
-            // - Fatal (-150): librdkafka sets this when unrecoverable
-            //   conditions occur (e.g., idempotent producer guarantee
-            //   violations). "There is no way for a producer instance to
-            //   recover from fatal errors."
-            // - Fenced (-144): Instance permanently excluded from consumer
-            //   group. Occurs with static group membership when another
-            //   consumer joins with the same instance ID.
-            // - FencedInstanceId (82): Broker response indicating this static
-            //   member has been replaced by a newer instance.
-            // - ProducerFenced (90): Another producer with the same
-            //   transactional.id started, invalidating this producer's epoch.
-            //   Kafka's zombie fencing.
-            // - CriticalSystemResource (-194): Resource exhaustion (fd,
-            //   memory). Retrying would cause leaks; must shutdown and recover.
+            // - Fatal (-150): librdkafka sets this when unrecoverable conditions occur (e.g.,
+            //   idempotent producer guarantee violations). "There is no way for a producer instance
+            //   to recover from fatal errors."
+            // - Fenced (-144): Instance permanently excluded from consumer group. Occurs with
+            //   static group membership when another consumer joins with the same instance ID.
+            // - FencedInstanceId (82): Broker response indicating this static member has been
+            //   replaced by a newer instance.
+            // - ProducerFenced (90): Another producer with the same transactional.id started,
+            //   invalidating this producer's epoch. Kafka's zombie fencing.
+            // - CriticalSystemResource (-194): Resource exhaustion (fd, memory). Retrying would
+            //   cause leaks; must shutdown and recover.
             // =================================================================
             Self::Fatal
             | Self::Fenced
@@ -145,8 +130,7 @@ impl ClassifyError for RDKafkaErrorCode {
             //
             // Message corruption:
             // - BadMessage (-199): Client detected message is malformed
-            // - InvalidMessage (2): CRC failure, invalid size, null key on
-            //   compacted topic
+            // - InvalidMessage (2): CRC failure, invalid size, null key on compacted topic
             // - InvalidRecord (87): Broker failed to validate record
             //
             // Size violations:
@@ -164,14 +148,12 @@ impl ClassifyError for RDKafkaErrorCode {
             // - UnsupportedCompressionType (76): Client lacks codec support
             //
             // Timestamp validation:
-            // - InvalidTimestamp (32): Timestamp outside broker's acceptable
-            //   range
+            // - InvalidTimestamp (32): Timestamp outside broker's acceptable range
             //
             // Batch-level failures:
-            // - InvalidDifferentRecord (-138): Another record in batch was
-            //   invalid. This record was valid but batch rejected. By the time
-            //   this surfaces, librdkafka exhausted retries and culprit cannot
-            //   be identified.
+            // - InvalidDifferentRecord (-138): Another record in batch was invalid. This record was
+            //   valid but batch rejected. By the time this surfaces, librdkafka exhausted retries
+            //   and culprit cannot be identified.
             // =================================================================
             Self::BadMessage
             | Self::InvalidMessage

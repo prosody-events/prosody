@@ -278,8 +278,7 @@ pub enum CompactDateTimeError {
 impl ClassifyError for CompactDateTimeError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Data-dependent bad time value or ordering; dropping beats
-            // retrying forever.
+            // Data-dependent bad time value or ordering; dropping beats retrying forever.
             Self::OutOfRange | Self::PastDateTime => ErrorCategory::Permanent,
         }
     }

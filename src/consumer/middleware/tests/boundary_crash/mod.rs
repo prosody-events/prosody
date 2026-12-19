@@ -295,8 +295,8 @@ async fn redeliver<
     let context = MockEventContext::new().with_session(scope.handle());
     ensure!(context.state(Registered::new(cart()))?.get().await? == Some(json!(expected)));
     if kind != 1 {
-        // Dedup expiry permits a new delivery while an older certificate can
-        // still exist.
+        // Dedup expiry permits a new delivery while an older certificate can still
+        // exist.
         dedup.expire(id).await;
         let scope = manager.session(
             key.clone(),

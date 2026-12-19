@@ -111,8 +111,7 @@ pub(super) fn seek_to_first_active_offset<P>(
 
         // Avoid expensive seeks when close enough to read sequentially.
         // Seek (~10-100ms) vs sequential read of N messages (~1-10ms):
-        // - Don't seek: within threshold and before target (sequential read
-        //   cheaper)
+        // - Don't seek: within threshold and before target (sequential read cheaper)
         // - Seek: past target (backward), too far behind
         // - Seek: unknown position (Invalid). position() returns Invalid after
         //   incremental_assign() until the first message arrives.

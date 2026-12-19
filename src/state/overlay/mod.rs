@@ -45,8 +45,8 @@ impl<L> Overlay<L> {
     }
 
     /// The lower committed store. The session reads the committed base from it
-    /// and stages through it at the attempt stage. The stage result keeps a
-    /// clone for the promote or the restore.
+    /// and stages through it at the attempt stage. The stage result keeps a clone for
+    /// the promote or the restore.
     #[must_use]
     pub fn lower(&self) -> &L {
         &self.lower

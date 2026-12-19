@@ -251,8 +251,7 @@ async fn key_format_id_alone_is_an_identity_mismatch() -> Result<()> {
         "key_format_id alone must distinguish two identities",
     );
 
-    // The first registrant freezes `frozen`; the second sees it in the
-    // conflict.
+    // The first registrant freezes `frozen`; the second sees it in the conflict.
     assert_eq!(
         store.register_identity(&group, &frozen).await?,
         RegisterOutcome::Applied,

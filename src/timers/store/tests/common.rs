@@ -273,8 +273,7 @@ where
         // Get actual times for this key from the store
         let actual_times = get_key_triggers(store, &segment.id, key).await?;
 
-        // Verify each key's times match what we expect (compare across hasher
-        // types)
+        // Verify each key's times match what we expect (compare across hasher types)
         let times_match = actual_times.len() == expected_times.len()
             && actual_times.iter().all(|t| expected_times.contains(t));
         if !times_match {

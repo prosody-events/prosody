@@ -281,8 +281,8 @@ macro_rules! view {
 
 /// Drives a random op trace over both layers against a plain model of each.
 /// After every op it compares each layer's reads with its model, and the
-/// merged reads with [`DirtyModel::merged`]. A merge of the call layer must
-/// also leave the merged reads as they were.
+/// merged reads with [`DirtyModel::merged`]. A merge of the call layer must also
+/// leave the merged reads as they were.
 fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
     let segment = Uuid::new_v4();
     let ids: Vec<Vec<CollectionId>> = (0..OP_KEYS)

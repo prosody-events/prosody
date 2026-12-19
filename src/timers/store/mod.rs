@@ -113,9 +113,9 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the partition has timer segment version {}, and this release knows versions 1 to 5. \
-             A newer release of Prosody wrote it, or the row is corrupt. Upgrade this consumer to \
-             the release that the other consumers of its group run",
+            "the partition has timer segment version {}, and this release knows versions 1 to \
+             5. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
+             consumer to the release that the other consumers of its group run",
             self.0
         )
     }

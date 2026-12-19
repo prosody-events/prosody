@@ -155,9 +155,8 @@ where
         T: FallibleHandlerProvider,
         T::Handler: FallibleHandler<Payload = P>,
     {
-        // Apply the first middleware to the result of applying the second
-        // middleware This matches Tower's pattern where M1 (outer) wraps M2
-        // (inner)
+        // Apply the first middleware to the result of applying the second middleware
+        // This matches Tower's pattern where M1 (outer) wraps M2 (inner)
         self.0.with_provider(self.1.with_provider(provider))
     }
 }
