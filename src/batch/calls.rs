@@ -10,20 +10,21 @@ use super::held::Outbox;
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::StateLifecycle;
 use std::pin::pin;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Shows that the leaf removed all work of a failed call of a run, and kept
 /// the work of the calls before it. Only [`discard_call`] makes it.
 pub(crate) struct CallDiscarded(());
 
-/// One call of a run. The first call opens the attempt gate. Every call leaves
-/// it open. The batch work, sends, and timer changes of each call then wait
-/// for the end of the run. A failed call leaves its objects for the run's
-/// abort.
+/// One call of a run, for the record with the dedup id `id`. The id is the
+/// send source of the call, and the gate collects it for the stage. The first
+/// call opens the attempt gate. Every call leaves it open. The batch work,
+/// sends, and timer changes of each call then wait for the end of the run. A
+/// failed call leaves its objects for the run's abort.
 ///
 /// A commit in the call flushes as in a single attempt, and retires the
 /// objects that it flushed. A failed flush fails the call.
@@ -34,6 +35,7 @@ pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     context: C,
+    id: Uuid,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -50,7 +52,7 @@ where
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    let live = view.gate().start_call(tables, session.send_source()).await;
+    let live = view.gate().start_call(tables, id).await;
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
@@ -86,15 +88,15 @@ pub(crate) async fn discard_call<C: EventContext>(context: &C) -> Option<CallDis
 }
 
 /// Ends a run whose first call returned `output`: flushes the held work of
-/// every call once, and stages keyed state with `list`. The end never opens
-/// the gate. `join` is whether its objects may join groups.
+/// every call once, and stages keyed state with the later ids that the gate
+/// collected. The end never opens the gate. `join` is whether its objects may
+/// join groups.
 pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
     floor: Duration,
     join: bool,
     context: C,
-    list: LaterIds,
     output: Out,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -105,7 +107,9 @@ where
     let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
         return Ok(Flushed::new(output, T::Objects::default()));
     };
-    let cleanup = AttemptCleanup::new(session.attempt_view().gate(), tables);
+    let view = session.attempt_view();
+    let list = view.run_view().later();
+    let cleanup = AttemptCleanup::new(view.gate(), tables);
     finish(cleanup, output, join, &context, outbox, floor, list).await
 }
 

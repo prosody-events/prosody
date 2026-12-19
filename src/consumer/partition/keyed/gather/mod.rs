@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
+use std::num::NonZeroUsize;
 
 use educe::Educe;
 use smallvec::{SmallVec, smallvec};
@@ -24,10 +25,13 @@ pub(crate) trait Gather<M>: Copy {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Singles;
 
-/// Up to `limit` queued records of one key for each attempt.
+/// Up to `limit` queued records of one key for each attempt. A run holds its
+/// head and at least one later record, so the type holds a limit of 2 or
+/// more.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Runs {
-    limit: usize,
+    /// The most records of a run after its head.
+    later: NonZeroUsize,
 }
 
 /// A queue entry that can join a run: a record of a key, which is a message
@@ -85,9 +89,18 @@ impl Runs {
     /// partition dispatches singles. The configuration's range rule rejects
     /// 0, and it runs before this constructor.
     pub(crate) fn new(max_run_length: usize) -> Option<Self> {
-        (max_run_length > 1).then_some(Self {
-            limit: max_run_length,
-        })
+        let later = NonZeroUsize::new(max_run_length.saturating_sub(1))?;
+        Some(Self { later })
+    }
+
+    /// The most records of a run.
+    pub(crate) fn limit(self) -> usize {
+        self.later.get() + 1
+    }
+
+    /// The most records of a run after its head.
+    pub(crate) fn later(self) -> NonZeroUsize {
+        self.later
     }
 }
 
@@ -103,7 +116,7 @@ impl<M: QueueEntry> Gather<M> for Runs {
             return Unit::One(head.into());
         };
         let mut records: RunBuf<_> = smallvec![head, second];
-        while records.len() < self.limit
+        while records.len() < self.limit()
             && let Some(record) = next::<M>(queue, &records[0])
         {
             records.push(record);

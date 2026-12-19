@@ -40,6 +40,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, instrument};
 
 pub(crate) mod dispatch;
+mod fire;
 mod keyed;
 mod metrics;
 pub mod offsets;
@@ -53,7 +54,7 @@ pub(crate) use run::tests::run_records;
 use runtime::handle_messages;
 
 pub(crate) use keyed::{Rest, Run, RunBuf, Runs, Singles};
-pub(crate) use strategy::Strategy;
+pub(crate) use strategy::{Reloads, Strategy};
 
 #[cfg(test)]
 mod tests;

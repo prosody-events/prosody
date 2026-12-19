@@ -39,7 +39,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::RetryAlert;
@@ -242,13 +242,10 @@ where
     S: TimerDeferStore,
     D: DeferralDecider,
 {
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    async fn on_run<C, R>(&self, context: C, run: R) -> RunOutcome<R, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource<Payload = Self::Payload>,
     {
         match self.store.is_deferred(run.key()).await {
             Ok(None) => {
@@ -278,6 +275,7 @@ where
             Ok(TimerDeferOutput::Inner(output)) => T::settlement(Ok(output)),
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
+            Err(DeferError::Rejected(_, never)) => match *never {},
             // `Deferred`/`NoInner` — parked for retry / queued behind /
             // orphan cleanup: the outcome lives in the defer queue, so
             // nothing here may stage or record. The error rows are the defer

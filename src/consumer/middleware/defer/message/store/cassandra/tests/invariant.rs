@@ -112,10 +112,10 @@ fn key_index_of(op: &DeferOperation) -> usize {
         | DeferOperation::DeleteKey(i) => *i,
         DeferOperation::DeferFirst { key_index, .. }
         | DeferOperation::DeferAdditional { key_index, .. }
-        | DeferOperation::CompleteRetrySuccess { key_index, .. }
+        | DeferOperation::CompleteThrough { key_index, .. }
+        | DeferOperation::OffsetsAfter { key_index, .. }
         | DeferOperation::IncrementRetryCount { key_index, .. }
         | DeferOperation::Append { key_index, .. }
-        | DeferOperation::Remove { key_index, .. }
         | DeferOperation::SetRetryCount { key_index, .. }
         | DeferOperation::SeedLegacy { key_index, .. } => *key_index,
     }
@@ -133,6 +133,16 @@ async fn apply_op(
         DeferOperation::IsDeferred(i) => {
             store.is_deferred(&kcs[*i].key).await?;
         }
+        DeferOperation::OffsetsAfter {
+            key_index,
+            after,
+            limit,
+        } => {
+            let mut offsets = Vec::new();
+            store
+                .offsets_after(&kcs[*key_index].key, *after, *limit, &mut offsets)
+                .await?;
+        }
         DeferOperation::DeferFirst { key_index, offset } => {
             store
                 .defer_first_message(&kcs[*key_index].key, *offset)
@@ -143,9 +153,13 @@ async fn apply_op(
                 .defer_additional_message(&kcs[*key_index].key, *offset)
                 .await?;
         }
-        DeferOperation::CompleteRetrySuccess { key_index, offset } => {
+        DeferOperation::CompleteThrough {
+            key_index,
+            through,
+            retry_count,
+        } => {
             store
-                .complete_retry_success(&kcs[*key_index].key, *offset)
+                .complete_through(&kcs[*key_index].key, *through, *retry_count)
                 .await?;
         }
         DeferOperation::IncrementRetryCount {
@@ -159,11 +173,6 @@ async fn apply_op(
         DeferOperation::Append { key_index, offset } => {
             store
                 .append_deferred_message(&kcs[*key_index].key, *offset)
-                .await?;
-        }
-        DeferOperation::Remove { key_index, offset } => {
-            store
-                .remove_deferred_message(&kcs[*key_index].key, *offset)
                 .await?;
         }
         DeferOperation::SetRetryCount {

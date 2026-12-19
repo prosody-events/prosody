@@ -11,12 +11,9 @@
 //! run and the replays of a split, as the key manager drops its queue.
 
 use std::error::Error;
-use std::sync::LazyLock;
 
-use opentelemetry::KeyValue;
-use opentelemetry::global::meter;
-use opentelemetry::metrics::Histogram;
 use tracing::{Instrument, debug, debug_span};
+use uuid::Uuid;
 
 use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
@@ -27,7 +24,8 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, abandons,
+    Origin, Remaining, RunEnd, RunHandler, RunOutcome, RunRecords, RunSource, SplitCause, abandons,
+    record_length,
 };
 use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -39,26 +37,16 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
 
-/// The length of each run, by how the run ended. The `end` attribute names
-/// the cut or the split cause, or is `complete`, `discarded`, `rerun`, or
-/// `abandoned`.
-static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
-    meter("prosody")
-        .u64_histogram("prosody.run.length")
-        .with_description("Records in each run of one key, by how the run ended")
-        .build()
-});
-
 /// How the sources of one run attempt resolved.
 enum Resolved<P> {
     /// The sources of the calls committed. A stop leaves the rest.
-    Committed(usize, Option<(Stop, Rest<UncommittedRecord<P>>)>),
+    Committed(usize, Option<Remaining<P>>),
     /// Each record processes again, alone.
     Split(SplitCause, RunBuf<UncommittedRecord<P>>),
     /// The records run again. The record at the offset processes alone.
     Rerun(Run<UncommittedRecord<P>>, Offset),
     /// The sources aborted. The rest of a stop aborts too.
-    Abandoned(Option<(Stop, Rest<UncommittedRecord<P>>)>),
+    Abandoned(Option<Rest<UncommittedRecord<P>>>),
 }
 
 /// What the dispatch of a run does after one run attempt.
@@ -193,9 +181,9 @@ where
     let calls = RunRecords::new(run, calls, identity, services.shutdown_rx.clone());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
-        let end = <&str>::from(SplitCause::RepeatedId);
-        LENGTH.record(calls.records().len() as u64, &[KeyValue::new("end", end)]);
-        log_split(SplitCause::RepeatedId, calls.head().record());
+        let end = RunEnd::Split(SplitCause::RepeatedId);
+        record_length(calls.records().len(), end, Origin::Live);
+        log_split(SplitCause::RepeatedId, calls.records()[0].record());
         return Some(Next::Replay(calls.into_sources()));
     }
     let admission = services
@@ -224,7 +212,7 @@ where
         span.follows_from(record.span().id());
     }
     let event = EventRef::Message {
-        dedup_id: calls.ids().head(),
+        dedup_id: calls.ids()[0],
     };
     let resolved = services
         .dispatch(key.clone(), event, |context| {
@@ -240,31 +228,28 @@ where
         .await;
 
     let (released, end) = match &resolved {
-        Resolved::Committed(ended, None) => (*ended, "complete"),
-        Resolved::Committed(ended, Some((stop, _))) => (*ended, stop.label()),
-        Resolved::Split(cause, _) => (0, <&str>::from(cause)),
-        Resolved::Rerun(..) => (0, "rerun"),
-        Resolved::Abandoned(_) => (length, "abandoned"),
+        Resolved::Committed(ended, None) => (*ended, RunEnd::Complete),
+        Resolved::Committed(ended, Some(remaining)) => (*ended, RunEnd::Stopped(remaining.cause)),
+        Resolved::Split(cause, _) => (0, RunEnd::Split(*cause)),
+        Resolved::Rerun(..) => (0, RunEnd::Rerun),
+        Resolved::Abandoned(_) => (length, RunEnd::Abandoned),
     };
     kept.released = released;
-    LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
+    record_length(length, end, Origin::Live);
     debug!(length, released, "Prosody processed a run of records");
     let head = &kept.records[0];
     match resolved {
-        Resolved::Committed(_, rest) => {
-            let (stop, rest) = rest?;
+        Resolved::Committed(_, remaining) => {
+            let remaining = remaining?;
             debug!(
-                stop = stop.label(),
+                stop = remaining.cause.label(),
                 %key,
                 topic = %head.topic(),
                 partition = head.partition(),
                 "Prosody starts the remaining records of a run as a new attempt"
             );
-            let failed = match stop {
-                Stop::Failed(_) => Some(first_offset(&rest)),
-                Stop::Cut(_) => None,
-            };
-            Some(Next::Rest(rest, failed))
+            let discarded = remaining.discarded();
+            Some(Next::Rest(remaining.rest, discarded))
         }
         Resolved::Split(cause, records) => {
             log_split(cause, head);
@@ -282,7 +267,7 @@ where
             Some(Next::Rest(Rest::Run(run), Some(failed)))
         }
         Resolved::Abandoned(rest) => {
-            for source in rest.into_iter().flat_map(|(_, rest)| rest.into_records()) {
+            for source in rest.into_iter().flat_map(Rest::into_records) {
                 source.abort().await;
             }
             None
@@ -294,7 +279,7 @@ where
 async fn resolve<T, C, P>(
     handler: &T,
     context: C,
-    ran: RunOutcome<P, T::Output, T::Error>,
+    ran: RunOutcome<RunRecords<P>, T::Output, T::Error>,
 ) -> Resolved<P>
 where
     T: RunHandler<Payload = P>,
@@ -306,47 +291,44 @@ where
     match ran {
         // A run that ended settles one source for each call. The records
         // after the calls start a new attempt.
-        RunOutcome::Ended(sources, rest) => {
+        RunOutcome::Ended { run, outputs, stop } => {
+            let (sources, remaining) = run.settle(outputs, stop);
             let ended = sources.calls();
             match settle(handler, context, sources).await {
-                Settled::Committed => Resolved::Committed(ended, rest),
-                Settled::Abandoned => Resolved::Abandoned(rest),
+                Settled::Committed => Resolved::Committed(ended, remaining),
+                Settled::Abandoned => {
+                    Resolved::Abandoned(remaining.map(|remaining| remaining.rest))
+                }
             }
         }
-        RunOutcome::Split(cause, sources, results) => {
-            match split(handler, context, sources, results).await {
-                Some(sources) => Resolved::Split(cause, sources),
-                None => Resolved::Abandoned(None),
-            }
-        }
+        RunOutcome::Split {
+            run,
+            cause,
+            results,
+        } => match split(handler, context, run.into_sources(), results).await {
+            Some(sources) => Resolved::Split(cause, sources),
+            None => Resolved::Abandoned(None),
+        },
         // The last call failed. Its record processes alone after the records
         // before it run again.
-        RunOutcome::Rerun(run, results) => {
-            let failed = run.records()[results.len() - 1].record().offset();
-            match split(handler, context, run, results).await {
+        RunOutcome::Rerun { run, results } => {
+            let failed = run.offset(results.len() - 1);
+            match split(handler, context, run.into_run(), results).await {
                 Some(run) => Resolved::Rerun(run, failed),
                 None => Resolved::Abandoned(None),
             }
         }
-        RunOutcome::Abandoned(sources, results) => {
-            abandon(handler, context, abort(sources, results)).await;
+        RunOutcome::Abandoned { run, results } => {
+            abandon(handler, context, abort(run.into_sources(), results)).await;
             Resolved::Abandoned(None)
         }
-    }
-}
-
-/// The offset of the first record of `rest`.
-fn first_offset<P>(rest: &Rest<UncommittedRecord<P>>) -> Offset {
-    match rest {
-        Rest::One(source) => source.record().offset(),
-        Rest::Run(run) => run.records()[0].record().offset(),
     }
 }
 
 /// Whether two ids of `ids` are equal. A run holds at most half of
 /// `max_uncommitted`, which is 512 ids, so the pairwise check allocates
 /// nothing and costs at most 130,816 comparisons.
-fn repeats(ids: &RunIds) -> bool {
+fn repeats(ids: &[Uuid]) -> bool {
     ids.iter()
         .enumerate()
         .any(|(index, id)| ids.iter().skip(index + 1).any(|other| other == id))
@@ -360,12 +342,13 @@ fn repeats(ids: &RunIds) -> bool {
 fn log_abandoned<P, O, E: ClassifyError + Error>(
     fallback: &RetryAlert,
     aborts: Option<&RetryAlert>,
-    ran: &RunOutcome<P, O, E>,
+    ran: &RunOutcome<RunRecords<P>, O, E>,
 ) {
-    let RunOutcome::Abandoned(sources, results) = ran else {
+    let RunOutcome::Abandoned { run, results } = ran else {
         return;
     };
-    let Some((source, Err(error))) = sources
+    let Some((source, Err(error))) = run
+        .records()
         .iter()
         .zip(results)
         .find(|(_, result)| abandons(result))

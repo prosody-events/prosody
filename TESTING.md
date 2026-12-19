@@ -150,7 +150,7 @@ obviously correct, never a re-implementation of the production code.
 
 Exemplars: `Trace`/`Outcome` in `src/state/tests/cell_suite/events.rs` and
 `CellModel` in `src/state/tests/cell_suite/overlay.rs`; `DeferModel` in
-`src/consumer/middleware/defer/message/store/tests/prop_defer_store.rs`;
+`src/consumer/middleware/defer/message/store/tests/prop_defer_store/`;
 `HighLevelOperation` in `src/timers/store/tests/prop_high_level.rs`.
 
 ### Operation generators with stateful preconditions
@@ -163,7 +163,7 @@ re-use actually happen; operation counts are bounded; outcome variants
 get real coverage.
 
 Exemplars: `DeferTestInput` in
-`src/consumer/middleware/defer/message/store/tests/prop_defer_store.rs`;
+`src/consumer/middleware/defer/message/store/tests/prop_defer_store/`;
 the trace generator in
 `src/consumer/middleware/defer/timer/tests/properties.rs`.
 

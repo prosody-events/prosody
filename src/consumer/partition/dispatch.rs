@@ -21,7 +21,9 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
-use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
+use crate::timers::{
+    FiringTimer, PendingTimer, TimerManager, TimerType, Trigger, UncommittedTimer,
+};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
 /// The shutdown signal, the timer manager, and the state manager of one
@@ -165,26 +167,45 @@ async fn process_timer<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static,
 {
+    if let Some(firing) = fire(timer, timer_spans, admission).await {
+        dispatch_fired(firing, handler, services).await;
+    }
+}
+
+/// Fires `timer` after the admission of its key. Returns `None` when the
+/// admission was abandoned, when admission retired the trigger, or after a
+/// `StateRecovery` timer committed, because nothing dispatches then.
+pub(super) async fn fire<S: TriggerStore>(
+    timer: PendingTimer<S>,
+    timer_spans: SpanRelation,
+    admission: Admission,
+) -> Option<FiringTimer<S>> {
     if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
         timer.abandon();
-        return;
+        return None;
     }
-    let Some(firing) = timer.fire().await else {
-        return;
-    };
+    let firing = timer.fire().await?;
     firing.set_dispatch_span(timer_spans);
 
     if firing.timer_type() == TimerType::StateRecovery {
         firing.commit().await;
-        return;
+        return None;
     }
+    Some(firing)
+}
 
-    let trigger = firing.trigger();
-    let event = EventRef::Timer(TimerEventRef::new(
-        trigger.timer_type,
-        trigger.time,
-        trigger.tag,
-    ));
+/// Dispatches `firing` to `on_timer` in a new keyed-state session.
+pub(super) async fn dispatch_fired<T, S, M, P>(
+    firing: FiringTimer<S>,
+    handler: &T,
+    services: Services<'_, S, M>,
+) where
+    T: EventHandler<Payload = P>,
+    S: TriggerStore,
+    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
+    P: Send + Sync + 'static,
+{
+    let event = timer_event(firing.trigger());
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
     services
@@ -194,6 +215,15 @@ async fn process_timer<T, S, M, P>(
                 .instrument(dispatch_span)
         })
         .await;
+}
+
+/// The event of a session on the fired `trigger`.
+pub(super) fn timer_event(trigger: &Trigger) -> EventRef {
+    EventRef::Timer(TimerEventRef::new(
+        trigger.timer_type,
+        trigger.time,
+        trigger.tag,
+    ))
 }
 
 /// Builds a message processing stream with filtering over `records`, which

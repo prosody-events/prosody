@@ -98,7 +98,7 @@ where
                         let state = admission_step(
                             scope,
                             key,
-                            "read a collection marker during admission",
+                            "read a collection marker during keyed-state admission",
                             Some(id.name()),
                             || self.inner.cell.marker_state(&id),
                         )
@@ -268,7 +268,7 @@ where
                 admission_step(
                     scope,
                     key,
-                    "legacy marker abort",
+                    "abort a legacy stage during keyed-state admission",
                     Some(collection.id().name()),
                     || self.inner.cell.abort_provisional(collection, &[]),
                 )
@@ -282,7 +282,7 @@ where
         let resolved = admission_step(
             scope,
             key,
-            "resolve a collection marker during admission",
+            "resolve a collection marker during keyed-state admission",
             name,
             || resolve_event_marker(&self.inner.cell, collection, &marker, decision),
         )
@@ -292,7 +292,7 @@ where
             admission_step(
                 scope,
                 key,
-                "roll back a partial commit during admission",
+                "roll back a partial commit during keyed-state admission",
                 name,
                 || {
                     resolve_event_marker(
@@ -326,7 +326,7 @@ where
                         admission_step(
                             scope,
                             key,
-                            "dedup read rejected; redelivery can reach the handler",
+                            "read the deduplication record during keyed-state admission",
                             None,
                             || self.inner.dedup.exists(dedup_id),
                         )
@@ -337,7 +337,7 @@ where
                     admission_step(
                         scope,
                         key,
-                        "dedup write rejected; redelivery can reach the handler",
+                        "record the message ID for deduplication during keyed-state admission",
                         None,
                         || self.inner.dedup.insert(dedup_id),
                     )
@@ -353,7 +353,7 @@ where
                         admission_step(
                             scope,
                             key,
-                            "retire a finished timer during admission",
+                            "retire a finished timer during keyed-state admission",
                             None,
                             || timers.retire_committed(key, timer),
                         )
@@ -380,7 +380,7 @@ where
                 admission_step(
                     scope,
                     key,
-                    "legacy dedup read; redelivery can reach the handler",
+                    "read the old commit point of a legacy stage during keyed-state admission",
                     None,
                     || self.inner.dedup.exists(dedup_id),
                 )
@@ -390,7 +390,7 @@ where
                 let tag = admission_step(
                     scope,
                     key,
-                    "read a timer in the legacy format during admission",
+                    "read a timer in the legacy format during keyed-state admission",
                     None,
                     || timers.current_timer_tag(key, timer.time, timer.timer_type),
                 )

@@ -5,28 +5,31 @@ use super::erased::Erased;
 use super::subject::{Subject, Typed};
 use super::{
     Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, SCRIPTS, attempt, context,
-    guarded, output, subscribe,
+    guarded, output, paused, subscribe,
 };
 use crate::batch::{
-    AttemptError, AttemptGate, BatchAccessError, BatchAsyncError, BatchSettings, Factory,
-    FlushError, HoldingContext, PhaseFailure, batch_async, register,
+    AttemptError, AttemptGate, BatchAccessError, BatchAsyncError, BatchSettings, EarlierCalls,
+    Factory, FlushError, HoldingContext, PhaseFailure, RunView, batch_async, discard_call,
+    register, run_call, with_run_view,
 };
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::next_attempt;
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingSession, cart, committed_json_value, recording_session,
 };
+use crate::consumer::middleware::{next_attempt, next_call};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::{CellStateError, Registered};
+use crate::state::marker::LaterIds;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::StageStatus;
+use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use crate::state::session::{LifecycleAccess, StageStatus};
+use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey};
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::join;
-use quickcheck::QuickCheck;
+use quickcheck::{QuickCheck, TestResult};
 use serde_json::{Value, json};
 use std::future::ready;
 use std::sync::Arc;
@@ -278,7 +281,7 @@ fn prop_run_budget_keeps_half_for_the_end() {
         let half = timeout / 2;
         let gate = AttemptGate::default();
         let run = gate.run_view();
-        run.open_run(&RunIds::for_test());
+        run.open_run();
 
         let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
         for (index, call) in calls.into_iter().enumerate() {
@@ -306,6 +309,96 @@ fn prop_run_budget_keeps_half_for_the_end() {
         Ok(true)
     }
     QuickCheck::new().quickcheck(property as fn(u16, Vec<u16>) -> Result<bool>);
+}
+
+/// The stage and each whole checkpoint of a run name one dedup id for each
+/// call that returned `Ok`, in offset order, and the gate holds exactly those
+/// ids. A failed call k, for k of 2 or more, ends the run: the leaf discards
+/// it, and the end names calls 1 to k − 1. A checkpoint in call k names calls
+/// 1 to k − 1, never the running call.
+#[test]
+fn prop_run_evidence_names_the_calls_that_ran() {
+    let property = |calls| paused(evidence(calls));
+    QuickCheck::new().quickcheck(property as fn(Vec<(bool, bool)>) -> TestResult);
+}
+
+/// Runs one run whose call k checkpoints and fails as `calls[k]` says, and
+/// checks the ids that each checkpoint and the end name.
+async fn evidence(calls: Vec<(bool, bool)>) -> Result<()> {
+    let ids: Vec<_> = (0..=calls.len() as u128).map(Uuid::from_u128).collect();
+    let context = context(StageStatus::Ready);
+    with_run_view(&context, |run: RunView<'_>| {
+        run.open_run();
+    });
+    let holds = |index: usize| with_run_view(&context, |run| run.holds(ids[index]));
+
+    let mut ran = 0;
+    for (index, &(checkpoint, fails)) in calls.iter().enumerate() {
+        if index > 0 {
+            next_call(&context).await;
+        }
+        let id = ids[index];
+        let called = run_call(&(), &(), context.clone(), id, |holding| async move {
+            let named = if checkpoint {
+                let named = earlier(&holding).await;
+                Some(named.map_err(|_| ProbeError(ErrorCategory::Terminal))?)
+            } else {
+                None
+            };
+            if fails {
+                return Err(ProbeError(ErrorCategory::Transient));
+            }
+            Ok(named)
+        })
+        .await;
+        ensure!(
+            holds(index) == Some(called.is_ok()),
+            "the gate holds the id of call {index} only when the call returned"
+        );
+        let Ok(flushed) = called else {
+            if index > 0 {
+                ensure!(discard_call(&context).await.is_some(), "call {index} stays");
+            }
+            break;
+        };
+        if let Some(named) = flushed.into_parts().0 {
+            let model = (index > 0).then(|| (ids[0], &ids[1..index]));
+            let named = named.as_ref().map(|(head, later)| (head, later.ids()));
+            let same = match (named, model) {
+                (None, None) => true,
+                (Some((head, later)), Some((id, ids))) => {
+                    *head == MessageMarker::new(id) && later.eq(ids.iter().copied())
+                }
+                _ => false,
+            };
+            ensure!(same, "the checkpoint of call {index} named other calls");
+        }
+        ran += 1;
+    }
+
+    if ran > 0 {
+        let session = context.state(Registered::new(LifecycleAccess))?;
+        let later = session.attempt_view().run_view().later();
+        let model = ids.get(1..ran).unwrap_or_default();
+        ensure!(
+            later.ids().eq(model.iter().copied()),
+            "the end of {ran} calls named other calls"
+        );
+    }
+    Ok(())
+}
+
+/// Flushes the running call of `context` as a whole checkpoint does, and
+/// returns the ids of the earlier calls that the checkpoint names.
+async fn earlier<C>(context: &C) -> Result<Option<(MessageMarker, LaterIds)>, StateAccessError>
+where
+    C: EventContext<State = UnavailableState<Value>>,
+{
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let access = session.attempt_view().lock_accesses().await;
+    let permit = session.gate().lock().await;
+    let emptied = session.attempt_view().flush(access, &permit).await?;
+    Ok(emptied.returned.as_ref().map(EarlierCalls::evidence))
 }
 
 /// Checks [`accesses_outside_the_attempt_fail`] for subject `S`, through the

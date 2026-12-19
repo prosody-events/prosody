@@ -144,6 +144,18 @@ impl<P, S> MockEventContext<P, S> {
         self
     }
 
+    /// This context with its own shutdown signal, in shutdown. Other contexts
+    /// keep their signal.
+    #[must_use]
+    pub fn in_shutdown(self) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::Cancelling);
+        Self {
+            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_rx,
+            ..self
+        }
+    }
+
     /// Trigger partition/consumer shutdown signal.
     pub fn request_shutdown(&self) {
         self.shutdown_tx.send_replace(ShutdownPhase::Cancelling);

@@ -7,16 +7,22 @@ use super::{AttemptGate, AttemptStatus};
 use crate::batch::table::Used;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::RecordedAll;
-use crate::consumer::middleware::run::RunIds;
+use crate::consumer::partition::RunBuf;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
+use std::iter::once;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use uuid::Uuid;
 
 /// The state of the session's run.
+///
+/// A call of the run starts with the dedup id of its record. The run moves
+/// that id to `returned` only when the call returns `Ok`. So `returned` names
+/// exactly the calls that returned `Ok`, in offset order, and the stage and
+/// each checkpoint name only those ids. A discarded call adds no id.
 ///
 /// The calls of a run leave at least half of the handler timeout to the end.
 /// A call after the first starts only while the time of the earlier calls plus
@@ -24,17 +30,17 @@ use uuid::Uuid;
 ///
 /// The run state lives on the attempt gate, because every handle and the
 /// timeout layer reach that gate. A session writes the call layer of the
-/// buffer when [`RunView::writes_call_layer`] returns `true`. Only a run makes
-/// [`RunIds`], so only a session in a run writes the call layer.
+/// buffer when [`RunView::writes_call_layer`] returns `true`. Only the dedup
+/// fold opens a run, so only a session in a run writes the call layer.
 pub(super) struct RunState {
-    /// The dedup ids of the run's records.
-    ids: RunIds,
+    /// The dedup ids of the calls that returned `Ok`, from the head.
+    returned: RunBuf<Uuid>,
+    /// The dedup id of the call that runs.
+    running: Option<Uuid>,
     /// The records, from the head, whose dedup ids a commit recorded.
     recorded: usize,
     /// Whether an object with work has reached its limit.
     at_limit: bool,
-    /// The calls of the run that have returned.
-    pub(super) calls: usize,
     /// The handler timeout, which the first call sets.
     timeout: Option<Duration>,
     /// The time of the calls so far.
@@ -48,54 +54,80 @@ pub(super) struct RunState {
 pub(crate) struct RunView<'a>(pub(super) &'a AttemptGate);
 
 impl RunState {
-    /// The dedup id of the record of the running call.
-    pub(super) fn current(&self) -> Option<Uuid> {
-        self.ids.get(self.calls)
+    /// The calls of the run that returned `Ok`.
+    pub(super) fn calls(&self) -> usize {
+        self.returned.len()
+    }
+
+    /// Starts the call of the record with the dedup id `id`.
+    pub(super) fn start_call(&mut self, id: Uuid) {
+        self.running = Some(id);
     }
 
     /// The [`EarlierCalls`] records of this run. `None` in the first call.
+    /// The copy stays inline for a run of 16 records or fewer.
     pub(super) fn returned(&self) -> Option<EarlierCalls> {
-        (self.calls > 0).then(|| EarlierCalls {
-            ids: self.ids.clone(),
-            calls: self.calls,
+        let (&head, later) = self.returned.split_first()?;
+        Some(EarlierCalls {
+            head,
+            later: later.into(),
             recorded: self.recorded,
         })
     }
 }
 
 impl RunView<'_> {
-    /// Puts the session in the run whose records have the dedup ids `ids`.
-    /// The dedup filter of a run calls it once, before the first call of the
-    /// run.
-    pub(crate) fn open_run(self, ids: &RunIds) {
+    /// Puts the session in a run. The dedup filter of a run calls it once,
+    /// before the first call of the run.
+    ///
+    /// It reserves no room for the ids. A reserve of the run limit would
+    /// move the ids of every run to the heap.
+    pub(crate) fn open_run(self) {
         self.0.state.lock().run = Some(RunState {
-            ids: ids.clone(),
+            returned: RunBuf::new(),
+            running: None,
             recorded: 0,
             at_limit: false,
-            calls: 0,
             timeout: None,
             spent: Duration::ZERO,
             longest: Duration::ZERO,
         });
     }
 
+    /// Whether a call of the run returned `Ok` for a record with the dedup id
+    /// `id`. `false` outside a run.
+    pub(crate) fn holds(self, id: Uuid) -> bool {
+        self.with_run(|run| run.returned.contains(&id))
+            .unwrap_or(false)
+    }
+
+    /// The dedup ids of calls 2 to m of the run, for the stage of its end.
+    /// Only the end calls it, so a run builds this list once. Empty outside a
+    /// run.
+    pub(crate) fn later(self) -> LaterIds {
+        self.with_run(|run| LaterIds::new(run.returned.iter().skip(1).copied()))
+            .unwrap_or_default()
+    }
+
     /// Whether the session writes the call layer of the buffer: in a run,
     /// after its first call.
     pub(crate) fn writes_call_layer(self) -> bool {
-        self.with_run(|run| run.calls > 0).unwrap_or(false)
+        self.with_run(|run| !run.returned.is_empty())
+            .unwrap_or(false)
     }
 
     /// Notes that Prosody recorded the dedup ids of `returned`, so a later
     /// commit of the run records only the ids after them. The [`RecordedAll`]
     /// proof shows that a record call succeeded.
-    pub(crate) fn recorded(self, EarlierCalls { calls, .. }: EarlierCalls, _: RecordedAll) {
-        self.with_run(|run| run.recorded = calls);
+    pub(crate) fn recorded(self, returned: &EarlierCalls, _: RecordedAll) {
+        self.with_run(|run| run.recorded = returned.calls());
     }
 
-    /// Counts one call of the run that returned `Ok`, and closes its held
-    /// work into the attempt. A discard after it then drops only the work of
-    /// a later call. Returns the used slots of the open attempt, and the
-    /// calls of the run so far, or zero outside a run.
+    /// Counts the call that runs as a call that returned `Ok`, per
+    /// [`RunState`], and closes its held work into the attempt. A discard
+    /// after it then drops only the work of a later call. Returns the used
+    /// slots of the open attempt, and the calls of the run so far, or zero
+    /// outside a run.
     ///
     /// No layer between the fold and the leaf turns an `Ok` call into an
     /// error, so the fold keeps each call that reached this point.
@@ -103,8 +135,8 @@ impl RunView<'_> {
         let mut guard = self.0.state.lock();
         let state = &mut *guard;
         let calls = state.run.as_mut().map_or(0, |run| {
-            run.calls += 1;
-            run.calls
+            run.returned.extend(run.running.take());
+            run.calls()
         });
         state.held.close_call();
         let used = match &mut state.status {
@@ -180,20 +212,28 @@ impl RunView<'_> {
 /// [`Emptied`](super::Emptied) proof, so the head and the later ids always
 /// come from one run.
 pub struct EarlierCalls {
-    ids: RunIds,
-    calls: usize,
+    /// The head's dedup id.
+    head: Uuid,
+    /// The dedup ids of records 2 to `calls`.
+    later: RunBuf<Uuid>,
     /// The records, from the head, whose dedup ids an earlier commit
     /// recorded. It is at most `calls`.
     recorded: usize,
 }
 
 impl EarlierCalls {
+    /// The count of records, the head included.
+    fn calls(&self) -> usize {
+        self.later.len() + 1
+    }
+
     /// The head's dedup id, and the dedup ids of records 2 to `calls`.
+    ///
+    /// The later ids allocate once. Only a whole checkpoint calls it, and a
+    /// checkpoint is a durable write that the handler asks for.
     pub(crate) fn evidence(&self) -> (MessageMarker, LaterIds) {
-        (
-            MessageMarker::new(self.ids.head()),
-            self.ids.list(self.calls),
-        )
+        let later = LaterIds::new(self.later.iter().copied());
+        (MessageMarker::new(self.head), later)
     }
 
     /// The dedup ids that no earlier commit recorded, in offset order,
@@ -204,9 +244,9 @@ impl EarlierCalls {
         impl Iterator<Item = MessageMarker> + Send + '_,
         NonZeroUsize,
     )> {
-        let count = NonZeroUsize::new(self.calls - self.recorded)?;
-        let ids = self.ids.iter().take(self.calls).skip(self.recorded);
-        Some((ids.map(MessageMarker::new), count))
+        let count = NonZeroUsize::new(self.calls() - self.recorded)?;
+        let ids = once(self.head).chain(self.later.iter().copied());
+        Some((ids.skip(self.recorded).map(MessageMarker::new), count))
     }
 }
 

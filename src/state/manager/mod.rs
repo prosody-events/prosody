@@ -307,9 +307,13 @@ where
         T: TriggerStore,
     {
         let scope = AdmissionScope::new(shutdown);
-        match admission_step(&scope, &key, "read the admission check", None, || {
-            self.inner.checks.contains(&key)
-        })
+        match admission_step(
+            &scope,
+            &key,
+            "read the keyed-state admission check",
+            None,
+            || self.inner.checks.contains(&key),
+        )
         .await
         {
             Ok(Some(true)) => return Admission::Fresh,
@@ -319,9 +323,13 @@ where
         if let Err(admission) = self.admit_unchecked(&key, timers, &scope).await {
             return admission;
         }
-        match admission_step(&scope, &key, "record the admission check", None, || {
-            self.inner.checks.mark(&key)
-        })
+        match admission_step(
+            &scope,
+            &key,
+            "record the keyed-state admission check",
+            None,
+            || self.inner.checks.mark(&key),
+        )
         .await
         {
             Ok(_) => Admission::Fresh,

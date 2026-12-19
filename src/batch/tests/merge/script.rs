@@ -79,14 +79,17 @@ pub(super) enum Route {
 }
 
 impl Attempt {
-    /// Whether the attempt succeeds when its key runs alone.
+    /// Whether the attempt succeeds when its key runs alone. A rejected stage
+    /// fails a run of two or more calls, and an attempt whose object
+    /// pre-flushed.
     pub(super) fn model(&self, defs: &[Script; 2]) -> bool {
         if self.fails || (0..2).any(|def| self.uses[def] && self.poison[def]) {
             return false;
         }
+        let pre_flushed = (0..2).any(|def| self.uses[def] && defs[def].pre_flushes);
         match self.status {
             StageStatus::Ready => true,
-            StageStatus::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].pre_flushes),
+            StageStatus::Rejected => self.calls == 1 && !pre_flushed,
             StageStatus::Abandoned => false,
         }
     }

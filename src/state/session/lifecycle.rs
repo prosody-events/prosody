@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 /// The step that stages the keyed state of an attempt.
 const STAGE_ATTEMPT: Step<'static> = Step {
-    action: "stage the changes of the event",
+    action: "stage the keyed-state changes of the event",
     key: None,
     collection: None,
     on_rejection: "The store rejected the changes. Prosody restores the touched collections and \

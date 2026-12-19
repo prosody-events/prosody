@@ -9,7 +9,8 @@ use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerRecord;
-use crate::consumer::middleware::run::{CallHandler, RunRecords};
+use crate::consumer::middleware::run::{CallHandler, RunSource};
+use uuid::Uuid;
 
 /// Each call of a run takes a permit. The end takes its own permit, because
 /// it runs the run's phases, and a permit failure fails the end. That failure
@@ -22,30 +23,33 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
+        demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = TopicPartitionKey::new(self.topic, self.partition, record.key().clone());
-        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
+        let _permit = self.dispatcher.get_permit(key, demand).await?;
         self.handler
-            .call(context, record)
+            .call(context, record, id, demand)
             .await
             .map_err(SchedulerError::Handler)
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        run: &RunRecords<Self::Payload>,
+        run: &R,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource,
     {
         let key = TopicPartitionKey::new(self.topic, self.partition, run.key().clone());
-        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
+        let _permit = self.dispatcher.get_permit(key, run.demand(0)).await?;
         self.handler
             .end(context, run, ran, first)
             .await

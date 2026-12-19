@@ -49,7 +49,7 @@ use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{CallHandler, RunRecords};
+use crate::consumer::middleware::run::{CallHandler, RunSource};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -61,6 +61,7 @@ use crate::{Key, Offset, Partition, Topic};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Middleware that records telemetry events during message processing.
 #[derive(Clone, Debug)]
@@ -206,47 +207,43 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        id: Uuid,
+        demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = record.key().clone();
-        let demand_type = DemandType::Normal;
-        self.sender.handler_invoked(key.clone(), demand_type);
-        self.sender.message_dispatched(
-            key.clone(),
-            record.offset(),
-            demand_type,
-            self.source.clone(),
-        );
-        let result = self.handler.call(context.clone(), record).await;
-        self.handler_ended(key, demand_type, &context, &result);
+        self.sender.handler_invoked(key.clone(), demand);
+        let offset = record.offset();
+        let source = self.source.clone();
+        self.sender
+            .message_dispatched(key.clone(), offset, demand, source);
+        let result = self.handler.call(context.clone(), record, id, demand).await;
+        self.handler_ended(key, demand, &context, &result);
         result
     }
 
-    async fn end<C>(
+    async fn end<C, R>(
         &self,
         context: C,
-        run: &RunRecords<Self::Payload>,
+        run: &R,
         ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource,
     {
-        let demand_type = DemandType::Normal;
+        let demand = run.demand(0);
         let key = run.key().clone();
-        self.sender.handler_invoked(key.clone(), demand_type);
+        self.sender.handler_invoked(key.clone(), demand);
         let result = self.handler.end(context.clone(), run, ran, first).await;
-        for source in &run.records()[..ran] {
-            self.message_ended(
-                source.key().clone(),
-                source.record().offset(),
-                demand_type,
-                &result,
-            );
+        for call in 0..ran {
+            let offset = run.offset(call);
+            self.message_ended(key.clone(), offset, run.demand(call), &result);
         }
-        self.handler_ended(key, demand_type, &context, &result);
+        self.handler_ended(key, demand, &context, &result);
         result
     }
 

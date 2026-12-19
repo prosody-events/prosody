@@ -27,12 +27,11 @@ fn frozen_later_ids_bytes() -> Result<()> {
     Ok(())
 }
 
-/// A list decodes to its ids in order, and its prefix keeps the order. A
-/// prefix longer than the list is the whole list. A stored blob decodes only
-/// when its length is a multiple of 16.
+/// A list decodes to its ids in order. A stored blob decodes only when its
+/// length is a multiple of 16.
 #[test]
 fn prop_later_ids_decode() {
-    fn property(ids: Vec<u128>, count: usize, junk: Vec<u8>) -> Result<bool> {
+    fn property(ids: Vec<u128>, junk: Vec<u8>) -> Result<bool> {
         let ids: Vec<Uuid> = ids.into_iter().map(Uuid::from_u128).collect();
         let list = LaterIds::new(ids.iter().copied());
         let decoded = LaterIds::try_from(Bytes::copy_from_slice(list.as_bytes()))?;
@@ -41,13 +40,6 @@ fn prop_later_ids_decode() {
             "the decode lost or moved an id"
         );
         ensure!(decoded.len() == ids.len());
-
-        let count = count % (ids.len() + 3);
-        let kept = count.min(ids.len());
-        ensure!(
-            list.prefix(count).ids().eq(ids[..kept].iter().copied()),
-            "the prefix of {count} ids differs"
-        );
 
         let length = junk.len();
         let decoded = LaterIds::try_from(Bytes::from(junk));
@@ -61,5 +53,5 @@ fn prop_later_ids_decode() {
         }
         Ok(true)
     }
-    QuickCheck::new().quickcheck(property as fn(Vec<u128>, usize, Vec<u8>) -> Result<bool>);
+    QuickCheck::new().quickcheck(property as fn(Vec<u128>, Vec<u8>) -> Result<bool>);
 }

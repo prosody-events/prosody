@@ -562,8 +562,10 @@ One `settle` resolves a single event and a run that ended, through the source sh
 **Run storage.** The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`. Admission records each id.
 A partition that can run writes timer segment version V5. The segment bootstrap never lowers a stored version.
 
-**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
+**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/outcome.rs` splits a run, and each message then processes again, alone.
 Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+The fold pulls each later message from a `RunSource` after the call before it settled. It cuts the run before a message whose dedup id the store holds (`Cut::DedupCheck`) or that repeats an id of the run (`Cut::Repeated`).
+Each call takes the dedup id of its message. The gate keeps the id only when the call returns, so the stage names only the calls that ran.
 
 A failed call 1 splits the run. For a failed call k of 2 or more, the fold asks the leaf to discard call k.
 The discard drops the held sends, answers, and timer calls of call k since its last commit, and the call layer of its keyed state.

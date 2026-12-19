@@ -420,7 +420,8 @@ async fn reload_records_the_reloaded_marker_and_redelivery_filters() -> Result<(
     Ok(())
 }
 
-/// A reload that fails permanently records the reloaded message's id
-/// (with no stage) and advances the queue — the case a marker threaded
-/// through Ok-payloads could not express.
+/// Only the commit hook removes a deferred message.
+mod hooks;
+/// A reload that fails permanently records the reloaded message's id with no
+/// stage. A marker threaded through the `Ok` output could not express it.
 mod reload_failures;
