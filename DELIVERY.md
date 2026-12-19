@@ -17,13 +17,26 @@ Use the linked instructions directly or invoke a skill in a trusted checkout.
 The review skill can also run during a code review. The other two skills
 require explicit invocation. No skill grants permission to publish changes.
 
+## Ownership
+
+For maintainer delivery, assign the issue on GitHub when work starts.
+Assign the same owner to each PR as soon as you open or resume it.
+Assign standalone PRs directly. Use the designated owner or the authenticated
+maintainer for work that you perform on their behalf. Preserve existing
+assignments. Report conflicting ownership or missing permissions.
+
+Read back the assignees on each issue and PR after assignment and before
+each review handoff. Correct omissions before you advance the status.
+Check [Missing owners](https://github.com/orgs/prosody-events/projects/1/views/11)
+for active project items. A linked PR can be absent from the project.
+
 ## Automated review
 
 For authorized delivery work, keep the PR in draft until the maintainer
 can review it. Update the existing project item when you have access.
 Use the issue if it tracks the PR. Otherwise use the standalone PR.
 
-1. Use **In progress** for implementation and fixes.
+1. Verify [ownership](#ownership). Use **In progress** for implementation and fixes.
 2. Move the item to [Automated review](https://github.com/orgs/prosody-events/projects/1/views/10)
    when the change is ready for checks. Verify the status after you link a PR.
    A link alone never signals readiness for human review.
@@ -43,7 +56,8 @@ Never submit an approving review, enable auto-merge or merge the PR.
 Passing CI and an agent review cannot replace maintainer approval.
 Include this rule in each handoff.
 
-1. After [Automated review](#automated-review), mark the PR ready for review.
+1. After [Automated review](#automated-review), verify [ownership](#ownership).
+   Mark the PR ready for review.
    Move the item to [Human review](https://github.com/orgs/prosody-events/projects/1/views/4)
    and send the maintainer the PR link.
 2. Leave the PR open. Check the latest reviews, inline threads and general

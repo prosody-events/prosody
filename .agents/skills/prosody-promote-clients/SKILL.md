@@ -51,6 +51,8 @@ Do not keep a shim that silently ignores an option.
 
 ## Update independent clients in parallel
 
+Apply the [ownership checks](../../../DELIVERY.md#ownership) to each client issue and PR.
+
 Keep existing features and unrelated patches. Change the core requirement
 only if it excludes the target. Use a compatible minimum. Edit the root
 `Cargo.toml` under `[workspace.dependencies]` for Ruby and C#.

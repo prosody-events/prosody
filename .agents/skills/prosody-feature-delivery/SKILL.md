@@ -38,7 +38,11 @@ compatibility limits and the last safe rollback point.
 
 ## Direct the work
 
-Give one owner each active task. Include the exact base, paths, invariant,
+Give each active task one owner. Follow the [ownership checks](../../../DELIVERY.md#ownership)
+when you start or resume work and before each review handoff.
+Verify the assignee on the issue and each PR.
+
+Include the exact base, paths, invariant,
 first deliverable, acceptance checks and permitted actions in each handoff.
 Identify shared files and their owner. Pass the review rules to workers
 in other repositories. Delegate only when authorized.
