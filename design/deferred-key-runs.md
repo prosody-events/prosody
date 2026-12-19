@@ -56,7 +56,13 @@ commit a consumer offset.
 7. Spend the token on the prefix removal. Then deliver the inner commit
    hooks in call order. Abort the discarded call, if any.
 
-A failure to write the replacement timer cannot authorize removal.
+A failed replacement write cannot authorize removal or consumption of
+the last trigger. A bypassed result can still commit its source. Classify
+a failed queue or timer operation separately from a permanent handler
+rejection. Retry a transient infrastructure failure under the existing
+policy. Abandon the delivery on an unrecoverable infrastructure fault.
+Keep a durable trigger for redelivery, including on the single path.
+
 A split restores the attempt and aborts its results in reverse order.
 Release all speculative loads before another attempt. Admit the key
 again before retry. Abandon on terminal failure or stopped recovery.
@@ -73,7 +79,9 @@ row lacks required identity. Route excises and requests as on the live path.
 Check the head and any known IDs together. Check an unknown ID before
 its call. Never treat a failed read as a miss. Split a seen head to the
 single filter. Stop before a later hit, repeated ID or failed check.
-Never deduplicate distinct messages by key alone.
+Never deduplicate distinct messages by key alone. Recheck drain after
+an asynchronous lookup and before another call. A drain stops new work
+while the accepted prefix can finish.
 
 A whole context commit can record the IDs of earlier successful calls.
 It excludes the current call. Recovery can skip those earlier calls
@@ -113,16 +121,19 @@ completes 7 and 19, offset 42 gets count one and its first backoff.
 
 ## Removal and recovery
 
-Only a successful timer write can create a non-cloneable `Completed`
+After a successful replacement write, create one non-cloneable `Completed`
 token. It names the key, inclusive final offset and successor policy.
-The abort hook drops it. The commit hook can retry the same removal.
+Select the retry policy once. Use that value for the delay and the
+successor count. Do not store a second copy of the failed offset.
+The abort hook drops the token. The commit hook can retry the removal.
 Token ownership prevents two consumers of the result. It cannot prove
 that a remote write failed or that a trigger commit reached storage.
 
 For a nonempty suffix, find its first live offset above the bound.
 In Cassandra, delete the prefix and update the static head and count
 in one batch in that key's partition. Delete the partition if no entry
-remains. Keep the probe and write under the same key owner. Invalidate
+remains. Keep the probe and write under the same key owner. Do not infer the
+successor from a partial offset slice. A cut can leave an unread entry. Invalidate
 uncertain cached results. Clear the replacement timer only after confirmed
 empty removal. Never let cleanup clear a later arrival's timer.
 
@@ -158,6 +169,8 @@ depend on the calls. A failing head starts no later loads.
 - Keep one ordered stream per attempt. Only the head may wait for a
   loader permit. Later loads take available permits or stop the prefix.
   Bound the stream by N − 1. Budget for the retained head as well.
+  Account for clones held by a handler. A retained clone must not
+  prevent an unrelated key from obtaining the last permit indefinitely.
   Release pending requests on cancellation. Check permit return after
   the Kafka worker processes cancellations.
 - Futures advance when polled. Do not assume background progress during
@@ -168,7 +181,8 @@ depend on the calls. A failing head starts no later loads.
   survivor on each fire. Avoid arithmetic on the final offset.
 - Live sources know their later IDs before dispatch. Reload sources
   discover them on demand. Carry that distinction into the fold so it
-  need not search the known IDs for each live call. Keep the separate
+  need not search the known IDs for each live call. For a source with
+  a known prefix, distinguish each pulled ID by its position. Keep the separate
   guard against repeated IDs within a run. Avoid a second per-key index.
 - Repeated shorter attempts can execute N + (N − 1) + … + 1 calls.
   A final single fallback can add another call. Check this case before
@@ -180,6 +194,29 @@ a failing head and a late failure. Measure calls and reads per completed
 entry, wasted loads, seeks, peak permits, allocation, drain rate and p99
 latency for other keys. Check live traffic separately. Keep optimizations
 only when the evidence justifies their cost.
+
+## Verification boundaries
+
+Compare one real fire with single dispatch. Check the accepted offsets,
+state, dedup IDs, retry count, next timer, answers and calls to each hook.
+Allow intentional differences in run length, backoff and repeated work.
+An apply hook is best effort. Never depend on it to recover a state write.
+
+- Test a cold restart after the first of two collections commits. Exercise
+  a section clear and a clean run. Keep dedup writes in order on a clean
+  run. A partially recorded clean run has no marker for later IDs.
+- Signal each requested interruption from the operation under test.
+  A timeout without that signal fails the test. In a control with no
+  crash, the first owner must drain the queue. Recovery by a second owner
+  cannot establish progress by the first.
+- Fail a timer write before application and after application with a
+  lost reply. Verify coverage through the outer retry and settlement
+  layers. Test same-time replacement and repair of the running tag.
+- Pause a later ID read, request drain and release the read. Verify the
+  next call never starts. Check one available permit with a retained
+  message, cancellation and a second key.
+- Verify that an injected defect changes the expected observation.
+  Preserve the first failing input even if every smaller case passes.
 
 ## Compatibility and release
 
