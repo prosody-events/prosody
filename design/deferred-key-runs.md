@@ -28,8 +28,8 @@ for both paths. Single dispatch must use the same safe removal rule.
 Only the retry timer for deferred messages starts a reload run.
 A live arrival for a deferred key still joins the queue in order. Keep
 application timers, deferred timers and group flushes separate. Add no
-setting, queue, durable split point or migration. Transactional sends
-have a separate design. This feature must work without them.
+setting, queue, durable split point or migration. Support transactional
+sends when enabled. Keep the ordinary path available independently.
 
 ## One fire, one prefix
 
@@ -45,16 +45,18 @@ commit a consumer offset.
 3. Set the session's message identity from the head. Use the same fold,
    admission checks and batch limits as a live run. Supply failure demand
    with the stored retry count plus one. Saturate the count.
-4. Only after head success, request at most N − 1 strictly increasing
-   offsets above the head. Stop before any retry bound. Load concurrently
-   and deliver in order. Give each later call failure demand with retry one.
+4. After head success, read up to N − 1 consecutive queue entries.
+   A shorter slice must contain every queued entry through its last offset.
+   Stop loads before the retry bound. Load concurrently and deliver in
+   order. Give each later call failure demand with retry one.
 5. Stage and flush only the accepted calls. Write a replacement timer
    before settlement can retire the trigger. Use zero delay unless the
    next entry needs its first backoff. Return one completion token.
-6. Promote state and record the completed IDs. Attempt the trigger commit.
-   Release the session gate. Run the commit hook under the key's slot.
-7. Spend the token on the prefix removal. Then deliver the inner commit
-   hooks in call order. Abort the discarded call, if any.
+6. Settle the run. Ordinary settlement promotes state, records the IDs
+   and attempts the trigger commit. Use [transactional settlement](#transactional-sends-from-deferred-messages)
+   for a selected flush with sends. Release the session gate before the hook.
+7. Spend the token to remove the prefix under the key's slot. Deliver
+   the inner commit hooks in call order. Abort any discarded call.
 
 A failed replacement write cannot authorize removal or consumption of
 the last trigger. A bypassed result can still commit its source. Classify
@@ -68,6 +70,58 @@ Release all speculative loads before another attempt. Admit the key
 again before retry. Abandon on terminal failure or stopped recovery.
 An invalidated context can still receive hooks. Check shutdown before
 the first removal attempt and before each retry.
+
+## Transactional sends from deferred messages
+
+A deferred run supports [transactional sends](transactional-sends.md).
+Check the original input topic against the [proposed selection](https://github.com/prosody-events/prosody/pull/191)
+`transactional_sends_from_topics`.
+A retry timer keeps that choice. The destination has no effect on it.
+Apply the same rules to single dispatch and runs, in memory and on Cassandra.
+
+Use ordinary settlement for an unselected input or a flush without held
+sends. Add no transaction, producer checkout or decision write for that
+flush. An excise counts as a send.
+
+### Final flush
+
+1. Keep the accepted prefix together as one run in the source partition's
+   batch. Exclude discarded work and uncalled entries. Keep the message
+   IDs in call order and the original timer identity with its tag.
+2. Prepare the held sends and stage state concurrently. Return delivery
+   coordinates to the attempt so that it can finish and write the
+   replacement timer. Never wait for publication inside that preparation.
+3. Require a successful replacement write and final success from every
+   batch member before the coordinator writes `pending`. If either fails
+   before that write starts, abort the transaction and restore provisional
+   state. Keep the queue reachable. Preserve earlier context commits.
+4. Resolve an uncertain decision before any retry. Once the decision
+   exists, finish the batch. Never split it, retry the handler or fall
+   back to single dispatch to reconstruct its sends.
+5. Promote every collection and finish every section clear before Kafka
+   commit. Require confirmed publication and the run's required dedup
+   IDs before retirement. Retire only the original timer attempt.
+6. Return to the common commit hook. Keep the replacement until the
+   store confirms an empty queue.
+
+After a crash, resolve `pending` before admission or another fire.
+Follow [batch recovery](transactional-sends.md#recovery-before-dispatch).
+A committed transaction needs no resend. After an abort, recover state and
+resend the entire decided batch. An unresolved outcome stops dispatch.
+
+Recovery can lose the in-memory completion token. Preserve the replacement
+timer when retiring the original tag. Let the next fire filter recorded
+heads and remove them through ordinary covered completion. Never infer a
+removal bound from a Kafka output offset. Retain the IDs until the queue
+drains. Queue cleanup needs no second decision or durable removal cursor.
+
+### Commit inside a call
+
+A [context commit](transactional-sends.md#context-commits) can publish a
+flush while the handler still runs. Record only earlier completed calls.
+Keep the current ID, the fired timer and queue removal out of that
+retirement. The current call can repeat its sends on retry. A later
+empty flush still needs the replacement timer before final settlement.
 
 ## Identity and ordering
 
@@ -95,6 +149,9 @@ record, a pulled record and a completed call are different facts.
 
 ## Failure decisions
 
+These choices apply before the final decision write starts. An earlier
+context commit keeps its own decision and recovery rules.
+
 | Observation | Action |
 | --- | --- |
 | The head cannot enter a run, or a run cannot finish | Restore the attempt. Process the head through single dispatch in a fresh session. |
@@ -104,7 +161,7 @@ record, a pulled record and a completed call are different facts.
 | A later load fails, lacks capacity or returns the wrong key | End before that entry. Let the head path classify it on a later fire. |
 | A batch limit, drain or time budget stops the run | Complete only the accepted prefix. Leave the rest queued. |
 | A later call fails and the leaf can discard it | Drop its uncommitted work and ID. Finish only the earlier calls. |
-| A later call cannot be discarded or bypasses settlement | Abort the attempt. Repeat the earlier prefix in a fresh session with fresh batch objects. |
+| A later call cannot be discarded or bypasses settlement | Abort the undecided attempt. Repeat the earlier prefix in a fresh session with fresh batch objects. |
 | A terminal handler error stops the attempt | Abandon the fire without a completion token. |
 
 A shorter attempt has an exclusive upper bound at the failed offset.
@@ -217,6 +274,14 @@ An apply hook is best effort. Never depend on it to recover a state write.
   message, cancellation and a second key.
 - Verify that an injected defect changes the expected observation.
   Preserve the first failing input even if every smaller case passes.
+
+For the combined path, queue 7, 19 and 42. Complete 7 and 19 with held
+sends. Leave 42 queued. Pause a promotion and check that a committed
+reader sees neither send. Interrupt before and after the decision, after
+Kafka commit and before removal. Check the original tag, replacement,
+IDs and progress of 42. Repeat with a context commit inside call 19.
+Check a failed replacement, an empty flush and an unselected input.
+Run the same cases on both stores.
 
 ## Compatibility and release
 
