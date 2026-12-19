@@ -27,7 +27,7 @@ for both paths. Single dispatch must use the same safe removal rule.
 
 Only the retry timer for deferred messages starts a reload run.
 A live arrival for a deferred key still joins the queue in order. Keep
-application timers, deferred timers and group flushes separate. Add no
+application timers and deferred timers outside reload runs. Add no
 setting, queue, durable split point or migration. Support transactional
 sends when enabled. Keep the ordinary path available independently.
 
@@ -70,6 +70,31 @@ Release all speculative loads before another attempt. Admit the key
 again before retry. Abandon on terminal failure or stopped recovery.
 An invalidated context can still receive hooks. Check shutdown before
 the first removal attempt and before each retry.
+
+## Merge batches across keys
+
+A batch that implements [`Merge`](../src/batch/mod.rs) can combine work
+from different keys when its definition sets `max_wait`. Give successful
+attempts the same eligibility for `Normal` and `Failure` demand. Demand
+describes retry history. It does not predict whether a flush will succeed.
+
+For example, a deferred run for key A can share one flush with a live
+run for key B. Two deferred keys can also share one flush. Each key keeps
+its own state, dedup IDs, timer and queue. Keep the retry ordinal intact.
+
+- Use the existing group at the end of a successful attempt. Apply the
+  same rule to messages, excises and timers, including single dispatch.
+  Keep explicit commits independent. Never submit a failed call's work.
+- Keep the existing limits on messages, size, wait and capacity. A full
+  object flushes alone. A zero wait permits an immediate group. Without
+  `max_wait`, each key flushes its own object.
+- If the group fails, return each object to its owner. Each member then
+  flushes alone without a second group wait. A failed member cannot
+  advance its queue through another member's success.
+- A group flush and a Kafka transaction have separate membership rules.
+  Keep grouped work within one transaction when a transaction applies.
+  Flush separately if membership differs. Never wait for another lease
+  to form a group. User batch effects remain outside Kafka's guarantees.
 
 ## Transactional sends from deferred messages
 
@@ -275,6 +300,12 @@ An apply hook is best effort. Never depend on it to recover a state write.
 - Verify that an injected defect changes the expected observation.
   Preserve the first failing input even if every smaller case passes.
 
+Use two keys and a batch with `max_wait`. Observe one actual merge and
+one group flush for each demand pairing. Include a multi-call reload.
+Fail the group and then fail one individual flush. Check both queues
+and hooks separately. Compare with a definition that omits `max_wait`.
+Measure group size, fallback rate and other keys' latency during retries.
+
 For the combined path, queue 7, 19 and 42. Complete 7 and 19 with held
 sends. Leave 42 queued. Pause a promotion and check that a committed
 reader sees neither send. Interrupt before and after the decision, after
@@ -297,8 +328,8 @@ and removal interface. Check explicit error types and wrappers, including
 the completion parameter of `DeferError`. Document source changes in the
 PR and release notes. Check the four bindings against the public API.
 
-To stop batching, set `PROSODY_MAX_RUN_LENGTH=1` on the fixed binary.
-This also disables live runs. Drain or transfer ownership before a binary
+To disable both live and deferred runs, set `PROSODY_MAX_RUN_LENGTH=1`.
+Single calls can still share a group. Omit `max_wait` to disable groups. Drain or transfer ownership before a binary
 rollback. Verify retained data first. Keep a compatible fixed owner
 available to finish recovery. Release and deployment require separate
 decisions.
