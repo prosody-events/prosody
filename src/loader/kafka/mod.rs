@@ -335,7 +335,7 @@ fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig 
     client_config
         .set("client.id", client_id)
         .set("group.id", format!("{}.loader", config.group_id))
-        .set("isolation.level", "read_committed")
+        .set("isolation.level", "read_uncommitted")
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")
