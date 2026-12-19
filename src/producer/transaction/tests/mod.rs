@@ -1,0 +1,227 @@
+//! Tests of the transactional pool and its leases.
+//!
+//! The in-memory tests use a scripted member. The broker tests use the Kafka
+//! broker of `docker-compose.yaml`.
+
+use super::capacity::Weight;
+use super::lease::Failure;
+use super::member::{Factory, Member};
+use super::{Ownership, SendError, TransactionConfiguration, Transactions};
+use crate::batch::{EnqueueError, Record};
+use crate::record::RecordId;
+use crate::{Offset, Partition, Topic};
+use parking_lot::Mutex;
+use rdkafka::error::{KafkaError, KafkaResult};
+use std::collections::VecDeque;
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::{Notify, RwLock};
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+use tracing::Span;
+
+mod broker;
+mod ends;
+mod idle;
+mod order;
+mod pool;
+
+/// The partitions of the scripted topic.
+const PARTITIONS: usize = 3;
+
+/// The shared script and log of the scripted members of one pool.
+#[derive(Default)]
+struct Script {
+    /// The number of members that the factory created.
+    created: AtomicUsize,
+    /// The failures of the next commits and aborts, in order. Each end
+    /// succeeds when the queue is empty.
+    failures: Mutex<VecDeque<Scripted>>,
+    /// Each commit and abort waits to read it. A test holds its write lock
+    /// to stop them.
+    hold: RwLock<()>,
+    /// Notified when a commit or an abort starts.
+    ending: Notify,
+    /// Each call, with the number of its member.
+    calls: Mutex<Vec<(usize, Call)>>,
+    /// The delay of each delivery, by the sequence of its enqueue.
+    delays: Vec<Duration>,
+}
+
+/// A scripted failure of a commit or an abort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scripted {
+    Retriable,
+    Abortable,
+    Unknown,
+}
+
+/// A call to a scripted member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Begin,
+    Commit,
+    Abort,
+}
+
+/// Creates scripted members.
+struct Scripts(Arc<Script>);
+
+/// A member that follows its script. It delivers record `n` of a send after
+/// the delay of `n`, at the next offset of the partition of its key.
+struct ScriptedMember {
+    n: usize,
+    script: Arc<Script>,
+    enqueued: AtomicUsize,
+    offsets: Mutex<[Offset; PARTITIONS]>,
+}
+
+/// The ownership of a test partition.
+#[derive(Clone, Default)]
+struct Owner {
+    lost: Arc<AtomicBool>,
+    revoked: CancellationToken,
+}
+
+impl Script {
+    fn with_delays(delays: Vec<Duration>) -> Self {
+        Self {
+            delays,
+            ..Self::default()
+        }
+    }
+
+    /// The calls of member `n`.
+    fn calls_of(&self, n: usize) -> Vec<Call> {
+        let calls = self.calls.lock();
+        calls
+            .iter()
+            .filter(|(member, _)| *member == n)
+            .map(|(_, call)| *call)
+            .collect()
+    }
+
+    fn created(&self) -> usize {
+        self.created.load(Ordering::SeqCst)
+    }
+}
+
+impl Factory for Scripts {
+    type Member = ScriptedMember;
+
+    fn create(&self, n: usize) -> KafkaResult<ScriptedMember> {
+        self.0.created.fetch_add(1, Ordering::SeqCst);
+        Ok(ScriptedMember {
+            n,
+            script: self.0.clone(),
+            enqueued: AtomicUsize::new(0),
+            offsets: Mutex::new([0; PARTITIONS]),
+        })
+    }
+}
+
+impl ScriptedMember {
+    /// Logs `call`, and returns the next scripted result.
+    fn end(&self, call: Call) -> Result<(), Failure> {
+        self.script.calls.lock().push((self.n, call));
+        self.script.ending.notify_one();
+        drop(self.script.hold.blocking_read());
+        match self.script.failures.lock().pop_front() {
+            None => Ok(()),
+            Some(Scripted::Retriable) => Err(Failure::Retriable(KafkaError::Canceled)),
+            Some(Scripted::Abortable) => Err(Failure::Abortable(KafkaError::Canceled)),
+            Some(Scripted::Unknown) => Err(Failure::Unknown(KafkaError::Canceled)),
+        }
+    }
+}
+
+impl Member for ScriptedMember {
+    fn begin(&self) -> KafkaResult<()> {
+        self.script.calls.lock().push((self.n, Call::Begin));
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), Failure> {
+        self.end(Call::Commit)
+    }
+
+    fn abort(&self) -> Result<(), Failure> {
+        self.end(Call::Abort)
+    }
+
+    fn enqueue<'a>(
+        &'a self,
+        record: &'a Record,
+        _span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    > {
+        let sequence = self.enqueued.fetch_add(1, Ordering::SeqCst);
+        let delay = self
+            .script
+            .delays
+            .get(sequence % self.script.delays.len().max(1))
+            .copied()
+            .unwrap_or_default();
+        let partition = partition_of(&record.key);
+        let offset = {
+            let mut offsets = self.offsets.lock();
+            let offset = offsets[partition];
+            offsets[partition] += 1;
+            offset
+        };
+        Ok(async move {
+            sleep(delay).await;
+            Ok((partition as Partition, offset))
+        })
+    }
+}
+
+impl Ownership for Owner {
+    fn owned(&self) -> bool {
+        !self.lost.load(Ordering::SeqCst)
+    }
+
+    fn revoked(&self) -> impl Future<Output = ()> + Send {
+        self.revoked.clone().cancelled_owned()
+    }
+}
+
+/// The partition of `key`: its length modulo [`PARTITIONS`].
+fn partition_of(key: &str) -> usize {
+    key.len() % PARTITIONS
+}
+
+/// The settings of a test pool of `size` producers.
+fn config(size: u16, capacity: Weight) -> TransactionConfiguration {
+    TransactionConfiguration {
+        max_concurrent_transactions: NonZeroU16::new(size).unwrap_or(NonZeroU16::MIN),
+        timeout: Duration::from_secs(10),
+        capacity,
+    }
+}
+
+/// A capacity that no test reaches.
+fn ample() -> Weight {
+    Weight {
+        records: 1 << 20,
+        bytes: 1 << 30,
+    }
+}
+
+/// A pool of `size` scripted members.
+fn pool(size: u16, script: &Arc<Script>) -> color_eyre::Result<Transactions<Scripts>> {
+    Ok(Transactions::new(
+        Scripts(script.clone()),
+        config(size, ample()),
+    )?)
+}
+
+/// A record of `key` on `topic`, with a payload of `size` bytes, or an excise.
+fn record(topic: Topic, key: &str, size: Option<usize>) -> Record {
+    let payload = size.map(|size| vec![0_u8; size].into_boxed_slice());
+    Record::new(topic, key, payload, RecordId::fresh())
+}

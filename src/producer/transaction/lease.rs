@@ -1,0 +1,236 @@
+//! The lease of one producer for one transaction.
+
+use super::capacity::Reservation;
+use super::member::{Factory, Member, Members};
+use super::{Coordinates, SendError, TransactionError};
+use crate::batch::{EnqueueError, Record};
+use deadpool::managed::Object;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use rdkafka::error::KafkaError;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::sync::OwnedMutexGuard;
+use tokio::task::coop::cooperative;
+use tokio::task::spawn_blocking;
+
+/// One transaction on a producer that the lease owns alone.
+///
+/// [`Requester::begin`](super::Requester::begin) creates it. Each send of the
+/// transaction needs it. [`Lease::commit`] and [`Lease::abort`] consume it. A
+/// lease that drops without either aborts its transaction.
+///
+/// The end runs on a blocking thread, which owns the producer until Kafka
+/// confirms the outcome. A caller that stops its wait does not stop the end.
+/// The producer returns to the pool only after a confirmed commit or abort.
+/// Otherwise its slot stays empty, and the pool discards it.
+pub(crate) struct Lease<F: Factory> {
+    /// `None` only after the end starts.
+    held: Option<Held<F>>,
+}
+
+/// What a lease holds until its transaction ends.
+pub(super) struct Held<F: Factory> {
+    pub(super) member: F::Member,
+    /// The pool slot of the member. It stays empty while the lease holds the
+    /// member.
+    pub(super) slot: Object<Members<F>>,
+    /// The client capacity of the records of the transaction.
+    pub(super) reservation: Reservation,
+    /// The one request of the source partition.
+    pub(super) request: OwnedMutexGuard<()>,
+    /// The longest time to retry a retriable commit or abort.
+    pub(super) timeout: Duration,
+}
+
+/// A failed commit or abort, by what the lease does next.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// Retry the same operation on the same producer.
+    Retriable(KafkaError),
+    /// Abort the transaction.
+    Abortable(KafkaError),
+    /// Discard the producer: the error is fatal, or the outcome is unknown.
+    Unknown(KafkaError),
+}
+
+/// How a transaction ends.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Commit,
+    Abort,
+}
+
+impl<F: Factory> Lease<F> {
+    pub(super) fn new(held: Held<F>) -> Self {
+        Self { held: Some(held) }
+    }
+
+    /// Sends `records` in the transaction. Returns the coordinates of each
+    /// record, in the order of `records`.
+    ///
+    /// It enqueues every record in call order before it waits for a delivery.
+    /// The idempotent producer keeps that order in each partition. Deliveries
+    /// can complete in any order, and each one fills the slot of its record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Unreserved`] when the records do not fit in the
+    /// rest of the reservation, and otherwise the first failure. After a
+    /// failure, the transaction can only abort.
+    pub(crate) async fn send(&mut self, records: &[Record]) -> Result<Vec<Coordinates>, SendError> {
+        let held = self.held.as_mut().ok_or(SendError::Ended)?;
+        held.reservation.consume(records)?;
+
+        let mut deliveries = FuturesUnordered::new();
+        for (index, record) in records.iter().enumerate() {
+            let delivery = match held.member.enqueue(record, &record.span()) {
+                Ok(delivery) => delivery,
+                Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => return Err(error),
+            };
+            deliveries.push(cooperative(
+                async move { (index, record.topic, delivery.await) },
+            ));
+        }
+
+        let mut coordinates = vec![None; records.len()];
+        while let Some((index, topic, delivered)) = deliveries.next().await {
+            let (partition, offset) = delivered?;
+            coordinates[index] = Some(Coordinates::new(topic, partition, offset)?);
+        }
+        // Each slot is full: the loop above waits for every delivery.
+        Ok(coordinates.into_iter().flatten().collect())
+    }
+
+    /// Commits the transaction. If Kafka requires it, the transaction aborts
+    /// in its place.
+    ///
+    /// The commit starts now, and it completes even if the caller drops the
+    /// returned future.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::Aborted`] when the transaction aborted in
+    /// place of the commit, and [`TransactionError::Unresolved`] when its
+    /// outcome is unknown.
+    pub(crate) fn commit(self) -> impl Future<Output = Result<(), TransactionError>> + Send {
+        self.end(End::Commit)
+    }
+
+    /// Aborts the transaction. A `read_committed` reader never sees its
+    /// records.
+    ///
+    /// The abort starts now, and it completes even if the caller drops the
+    /// returned future.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::Unresolved`] when the outcome is unknown.
+    pub(crate) fn abort(self) -> impl Future<Output = Result<(), TransactionError>> + Send {
+        self.end(End::Abort)
+    }
+
+    fn end(mut self, end: End) -> impl Future<Output = Result<(), TransactionError>> + Send {
+        let task = self
+            .held
+            .take()
+            .map(|held| spawn_blocking(move || held.end(end)));
+        async move {
+            let Some(task) = task else {
+                return Err(TransactionError::Unresolved(KafkaError::Canceled));
+            };
+            task.await
+                .unwrap_or(Err(TransactionError::Unresolved(KafkaError::Canceled)))
+        }
+    }
+}
+
+impl<F: Factory> Drop for Lease<F> {
+    /// Aborts a transaction that neither committed nor aborted. Without a
+    /// runtime, it aborts on the current thread.
+    fn drop(&mut self) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || held.end(End::Abort))),
+            Err(_) => drop(held.end(End::Abort)),
+        }
+    }
+}
+
+impl<F: Factory> Held<F> {
+    /// Ends the transaction, then releases what the lease holds. The member
+    /// returns to its slot only when Kafka confirmed the outcome. It blocks.
+    fn end(self, end: End) -> Result<(), TransactionError> {
+        let Self {
+            member,
+            mut slot,
+            reservation,
+            request,
+            timeout,
+        } = self;
+        let result = resolve(&member, end, timeout);
+        if matches!(result, Err(TransactionError::Unresolved(_))) {
+            drop(member);
+        } else {
+            slot.put(member);
+        }
+        drop((slot, reservation, request));
+        result
+    }
+}
+
+/// Ends the transaction of `member`.
+///
+/// It retries a retriable failure on the same member for up to `timeout`. A
+/// commit that requires an abort aborts. Any other failure leaves the outcome
+/// unknown.
+fn resolve<M: Member>(member: &M, end: End, timeout: Duration) -> Result<(), TransactionError> {
+    let ended = match end {
+        End::Commit => retry(|| member.commit(), timeout),
+        End::Abort => retry(|| member.abort(), timeout),
+    };
+    match (end, ended) {
+        (_, Ok(())) => Ok(()),
+        (End::Commit, Err(Failure::Abortable(error))) => match retry(|| member.abort(), timeout) {
+            Ok(()) => Err(TransactionError::Aborted(error)),
+            Err(failure) => Err(TransactionError::Unresolved(failure.into())),
+        },
+        (_, Err(failure)) => Err(TransactionError::Unresolved(failure.into())),
+    }
+}
+
+/// Runs `op` until it succeeds, it fails without a retriable error, or
+/// `timeout` passes. It retries at once: librdkafka returns a retriable error
+/// of a commit or an abort only after its own wait.
+fn retry<O: Fn() -> Result<(), Failure>>(op: O, timeout: Duration) -> Result<(), Failure> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match op() {
+            Err(Failure::Retriable(_)) if Instant::now() < deadline => {}
+            result => return result,
+        }
+    }
+}
+
+impl From<KafkaError> for Failure {
+    fn from(error: KafkaError) -> Self {
+        match &error {
+            KafkaError::Transaction(kind) if kind.is_fatal() => Self::Unknown(error),
+            KafkaError::Transaction(kind) if kind.is_retriable() => Self::Retriable(error),
+            KafkaError::Transaction(kind) if kind.txn_requires_abort() => Self::Abortable(error),
+            _ => Self::Unknown(error),
+        }
+    }
+}
+
+impl From<Failure> for KafkaError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Retriable(error) | Failure::Abortable(error) | Failure::Unknown(error) => {
+                error
+            }
+        }
+    }
+}

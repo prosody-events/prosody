@@ -129,7 +129,7 @@ impl Record {
     /// The span of a send or an excise, as a child of the call's trace
     /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
     /// One span covers the enqueue and the delivery of the record.
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
                 "send",

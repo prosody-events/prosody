@@ -1,0 +1,238 @@
+//! The members of the pool: the producers that run transactions, and the
+//! slots that hold them between leases.
+
+use super::lease::Failure;
+use super::{SendError, TransactionConfiguration};
+use crate::Codec;
+use crate::batch::{EnqueueError, Record};
+use crate::kafka::LogContext;
+use crate::producer::config::transactional_config;
+use crate::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
+use crate::propagator::new_propagator;
+use crate::telemetry::sender::TelemetrySender;
+use crate::{Offset, Partition};
+use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
+use rdkafka::ClientConfig;
+use rdkafka::error::{KafkaError, KafkaResult};
+use rdkafka::producer::{FutureProducer, Producer};
+use rdkafka::util::Timeout;
+use std::future::ready;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::task::spawn_blocking;
+use tokio::time::Instant;
+use tracing::Span;
+use uuid::Uuid;
+use validator::Validate;
+
+/// A member that returned this long ago leaves the pool at the next scan.
+pub(super) const IDLE: Duration = Duration::from_mins(5);
+
+/// A producer that runs one Kafka transaction at a time.
+///
+/// Each method except [`Member::enqueue`] can block. Call it on a blocking
+/// thread.
+pub(crate) trait Member: Send + Sync + 'static {
+    /// Begins a transaction.
+    fn begin(&self) -> KafkaResult<()>;
+
+    /// Commits the transaction. It waits for each enqueued record first.
+    fn commit(&self) -> Result<(), Failure>;
+
+    /// Aborts the transaction. It fails each record that waits for delivery.
+    fn abort(&self) -> Result<(), Failure>;
+
+    /// Enqueues `record` in the transaction now, with the trace context of
+    /// `span`. The returned future resolves to the partition and offset of
+    /// the record when the broker confirms it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnqueueError::Full`] when the producer queue has no room.
+    fn enqueue<'a>(
+        &'a self,
+        record: &'a Record,
+        span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    >;
+}
+
+/// Creates the members of a pool.
+pub(crate) trait Factory: Send + Sync + 'static {
+    /// The member that it creates.
+    type Member: Member;
+
+    /// Creates member `n` of the pool, and initializes its transactions. Each
+    /// member has a transactional ID that no other producer uses. It can block.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the creation or of the initialization.
+    fn create(&self, n: usize) -> KafkaResult<Self::Member>;
+}
+
+/// One place in the pool.
+///
+/// It holds a member between leases. A lease moves the member out, and puts it
+/// back only after Kafka confirms the end of its transaction. So an empty slot
+/// holds a member with an unknown outcome, and the pool never lends it again.
+pub(crate) struct Slot<M> {
+    member: Option<M>,
+    /// When the member last returned to the slot.
+    returned: Instant,
+}
+
+/// The deadpool manager of the members of one client.
+pub(crate) struct Members<F> {
+    factory: Arc<F>,
+    /// The number of the next member.
+    next: AtomicUsize,
+}
+
+/// Creates transactional Kafka producers with the client's producer settings.
+pub(crate) struct KafkaFactory<C> {
+    client: ClientConfig,
+    /// The start of each transactional ID. It is unique to this factory.
+    prefix: Box<str>,
+    source_system: Box<str>,
+    telemetry: TelemetrySender,
+    /// The longest wait to initialize transactions.
+    timeout: Duration,
+    _codec: PhantomData<fn() -> C>,
+}
+
+impl<M> Slot<M> {
+    /// Moves the member out. The slot stays empty until [`Slot::put`].
+    pub(super) fn take(&mut self) -> Option<M> {
+        self.member.take()
+    }
+
+    /// Returns `member` to the slot, and records the time of return.
+    pub(super) fn put(&mut self, member: M) {
+        self.member = Some(member);
+        self.returned = Instant::now();
+    }
+
+    /// Whether the slot holds a member that returned less than [`IDLE`] before
+    /// `now`.
+    pub(super) fn active(&self, now: Instant) -> bool {
+        self.member.is_some() && now.duration_since(self.returned) < IDLE
+    }
+}
+
+impl<F> Members<F> {
+    pub(super) fn new(factory: F) -> Self {
+        Self {
+            factory: Arc::new(factory),
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl<F: Factory> Manager for Members<F> {
+    type Error = KafkaError;
+    type Type = Slot<F::Member>;
+
+    async fn create(&self) -> Result<Slot<F::Member>, KafkaError> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let factory = self.factory.clone();
+        let member = spawn_blocking(move || factory.create(n))
+            .await
+            .map_err(|_| KafkaError::Canceled)??;
+        Ok(Slot {
+            member: Some(member),
+            returned: Instant::now(),
+        })
+    }
+
+    fn recycle(
+        &self,
+        slot: &mut Slot<F::Member>,
+        _metrics: &Metrics,
+    ) -> impl Future<Output = RecycleResult<KafkaError>> + Send {
+        ready(if slot.member.is_some() {
+            Ok(())
+        } else {
+            Err(RecycleError::message("the transaction outcome is unknown"))
+        })
+    }
+}
+
+impl<C: Codec> KafkaFactory<C> {
+    /// A factory with the settings of `config` and the transaction timeout of
+    /// `transactions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid or the hostname cannot
+    /// be retrieved.
+    pub(crate) fn new(
+        config: &ProducerConfiguration,
+        transactions: &TransactionConfiguration,
+        telemetry: TelemetrySender,
+    ) -> Result<Self, ProducerError<C::Error>> {
+        config.validate()?;
+        Ok(Self {
+            client: transactional_config(config, transactions.timeout)?,
+            prefix: format!("{}-{}", config.source_system, Uuid::new_v4()).into(),
+            source_system: config.source_system.clone().into_boxed_str(),
+            telemetry,
+            timeout: transactions.timeout,
+            _codec: PhantomData,
+        })
+    }
+}
+
+impl<C: Codec> Factory for KafkaFactory<C> {
+    type Member = ProsodyProducer<C>;
+
+    fn create(&self, n: usize) -> KafkaResult<ProsodyProducer<C>> {
+        let mut client = self.client.clone();
+        client.set("transactional.id", format!("{}-{n}", self.prefix));
+        let producer: FutureProducer<LogContext> = client.create_with_context(LogContext)?;
+        producer.init_transactions(self.timeout)?;
+        Ok(ProsodyProducer {
+            send_timeout: Timeout::Never,
+            source_system: self.source_system.clone(),
+            producer,
+            propagator: new_propagator(),
+            telemetry: self.telemetry.clone(),
+            _codec: PhantomData,
+        })
+    }
+}
+
+/// The commit and the abort pass no timeout. librdkafka then waits at most for
+/// the remaining transaction time, as it recommends.
+impl<C: Codec> Member for ProsodyProducer<C> {
+    fn begin(&self) -> KafkaResult<()> {
+        self.producer.begin_transaction()
+    }
+
+    fn commit(&self) -> Result<(), Failure> {
+        Ok(self.producer.commit_transaction(Timeout::Never)?)
+    }
+
+    fn abort(&self) -> Result<(), Failure> {
+        Ok(self.producer.abort_transaction(Timeout::Never)?)
+    }
+
+    fn enqueue<'a>(
+        &'a self,
+        record: &'a Record,
+        span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    > {
+        let delivery = self.enqueue_held(record, span)?;
+        Ok(async move {
+            let delivery = delivery.await?;
+            Ok((delivery.partition, delivery.offset))
+        })
+    }
+}

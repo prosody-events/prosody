@@ -4,17 +4,19 @@
 //! Kafka topics. It handles configuration, message serialization, and injection
 //! of OpenTelemetry context for distributed tracing.
 
+use crate::batch::{EnqueueError, Record};
 use crate::kafka::LogContext;
 use educe::Educe;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use rdkafka::client::Client;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::Delivery;
 use rdkafka::producer::future_producer::FutureProducerContext;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use tracing::{Span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use validator::Validate;
@@ -32,6 +34,14 @@ mod config;
 mod error;
 mod injector;
 mod outbox;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the consumer starts to use transactions in a later change"
+    )
+)]
+mod transaction;
 
 use config::client_config;
 pub use config::{
@@ -299,7 +309,7 @@ impl<C: Codec> ProsodyProducer<C> {
         id: &RecordId,
         payload: Option<&'a [u8]>,
         span: &Span,
-    ) -> Result<FutureRecord<'a, str, [u8]>, ProducerError<C::Error>> {
+    ) -> Result<FutureRecord<'a, str, [u8]>, SystemTimeError> {
         let mut record = FutureRecord::to(topic)
             .key(key.as_ref())
             .timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64);
@@ -320,6 +330,50 @@ impl<C: Codec> ProsodyProducer<C> {
         self.propagator
             .inject_context(&span.context(), &mut RecordInjector::new(&mut record));
         Ok(record)
+    }
+
+    /// Enqueues the held `record` now, with the trace context of `span`. The
+    /// returned future resolves to its delivery when the broker confirms it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnqueueError::Full`] when the producer queue has no room.
+    fn enqueue_held<'a, E>(
+        &'a self,
+        record: &'a Record,
+        span: &Span,
+    ) -> Result<impl Future<Output = Result<Delivery, E>> + Send + 'a, EnqueueError<E>>
+    where
+        E: From<KafkaError> + From<SystemTimeError>,
+    {
+        let built = self
+            .record(
+                OwnedHeaders::new_with_capacity(2),
+                &record.topic,
+                &record.key,
+                &record.id,
+                record.payload.as_deref(),
+                span,
+            )
+            .map_err(|error| EnqueueError::Failed(error.into()))?;
+        let delivery = self
+            .producer
+            .send_result(built)
+            .map_err(|(error, _)| match error {
+                KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull) => {
+                    EnqueueError::Full(error.into())
+                }
+                error => EnqueueError::Failed(error.into()),
+            })?;
+        let span = span.clone();
+        Ok(async move {
+            let delivery = delivery
+                .await
+                .map_err(|_| KafkaError::Canceled)?
+                .map_err(|(error, _)| error)?;
+            self.delivered(&span, record.topic, record.key.clone(), &delivery);
+            Ok(delivery)
+        })
     }
 
     /// Records a confirmed delivery on `span`, and emits the producer's

@@ -1,0 +1,265 @@
+//! Transactional producers: one lazy pool for each client, and a lease that
+//! owns one producer for one transaction.
+//!
+//! The ordinary producer stays separate. No transactional failure falls back
+//! to an ordinary send.
+
+mod capacity;
+mod idle;
+mod lease;
+mod member;
+
+#[cfg(test)]
+mod tests;
+
+use crate::batch::Record;
+use crate::{Offset, Partition, Topic};
+use capacity::Capacity;
+use capacity::{CapacityError, Reservation, Weight};
+use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
+use lease::{Held, Lease};
+use member::{Factory, Member, Members};
+use rdkafka::error::KafkaError;
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::{Duration, SystemTimeError};
+use thiserror::Error;
+use tokio::select;
+use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+/// The settings of the transactional producers of one client.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransactionConfiguration {
+    /// The most transactions that the client runs at once: the most
+    /// producers in the pool. It never enables transactions.
+    pub(crate) max_concurrent_transactions: NonZeroU16,
+
+    /// The transaction timeout of each producer. librdkafka derives the
+    /// expiry of a record from it. It also bounds the retries of a commit or
+    /// an abort.
+    pub(crate) timeout: Duration,
+
+    /// The most records and bytes that the transactions of the client hold at
+    /// once.
+    pub(crate) capacity: Weight,
+}
+
+/// The ownership of one source partition.
+pub(crate) trait Ownership: Send + Sync {
+    /// Whether the client still owns the partition.
+    fn owned(&self) -> bool;
+
+    /// Completes when the client loses the partition.
+    fn revoked(&self) -> impl Future<Output = ()> + Send;
+}
+
+/// The transactional producers of one client.
+///
+/// A lazy pool holds them. It starts empty, and creates a producer only when
+/// a request finds no idle one and the pool has room. It lends the most
+/// recently returned producer first, so the others can expire after a burst.
+/// A task removes each producer that stays idle for five minutes, so the pool
+/// can shrink to zero. Dropping the value stops that task and closes the pool.
+pub(crate) struct Transactions<F: Factory> {
+    pool: Pool<Members<F>>,
+    capacity: Arc<Capacity>,
+    config: TransactionConfiguration,
+    _release: DropGuard,
+}
+
+/// The transaction requests of one source partition. It allows one request
+/// at a time.
+pub(crate) struct Requester<F: Factory, O> {
+    pool: Pool<Members<F>>,
+    owner: O,
+    request: Arc<Mutex<()>>,
+    timeout: Duration,
+}
+
+/// The validated place of one delivered record.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Coordinates {
+    topic: Topic,
+    /// Never negative.
+    partition: Partition,
+    /// Never negative.
+    offset: Offset,
+}
+
+impl<F: Factory> Transactions<F> {
+    /// An empty pool of the members that `factory` creates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if deadpool rejects the pool settings.
+    pub(crate) fn new(factory: F, config: TransactionConfiguration) -> Result<Self, BuildError> {
+        let pool = Pool::builder(Members::new(factory))
+            .max_size(config.max_concurrent_transactions.get().into())
+            .queue_mode(QueueMode::Lifo)
+            .build()?;
+        let capacity = Arc::new(Capacity::new(config.capacity));
+        let stop = CancellationToken::new();
+        tokio::spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
+        Ok(Self {
+            pool,
+            capacity,
+            config,
+            _release: stop.drop_guard(),
+        })
+    }
+
+    /// Reserves client capacity for `records`. It waits until the capacity is
+    /// free. Reserve before [`Requester::begin`], so a lease never waits for
+    /// queue space.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the records exceed the whole capacity, or after
+    /// the client stops.
+    pub(crate) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
+        self.capacity.reserve(records).await
+    }
+
+    /// The requests of the source partition that `owner` tracks.
+    pub(crate) fn requester<O: Ownership>(&self, owner: O) -> Requester<F, O> {
+        Requester {
+            pool: self.pool.clone(),
+            owner,
+            request: Arc::default(),
+            timeout: self.config.timeout,
+        }
+    }
+}
+
+impl<F: Factory, O: Ownership> Requester<F, O> {
+    /// Leases a producer, and begins a transaction on it for the records of
+    /// `reservation`.
+    ///
+    /// It waits for the earlier request of the partition to end, then for a
+    /// free producer. It stops when the client loses the partition, and it
+    /// checks ownership again after checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeaseError::Revoked`] when the client lost the partition, and
+    /// otherwise the failure of the pool or of the begin.
+    pub(crate) async fn begin(&self, reservation: Reservation) -> Result<Lease<F>, LeaseError> {
+        select! {
+            biased;
+            () = self.owner.revoked() => Err(LeaseError::Revoked),
+            lease = self.checkout(reservation) => lease,
+        }
+    }
+
+    async fn checkout(&self, reservation: Reservation) -> Result<Lease<F>, LeaseError> {
+        let request = self.request.clone().lock_owned().await;
+        let (slot, member) = loop {
+            let mut slot = self.pool.get().await?;
+            if !self.owner.owned() {
+                return Err(LeaseError::Revoked);
+            }
+            // Recycling rejects an empty slot, so this always holds a member.
+            if let Some(member) = slot.take() {
+                break (slot, member);
+            }
+        };
+
+        // A failed begin drops the member on the blocking thread. Its slot
+        // stays empty, so the pool discards it.
+        let member = spawn_blocking(move || member.begin().map(|()| member))
+            .await
+            .map_err(|_| KafkaError::Canceled)??;
+        Ok(Lease::new(Held {
+            member,
+            slot,
+            reservation,
+            request,
+            timeout: self.timeout,
+        }))
+    }
+}
+
+impl Coordinates {
+    /// The coordinates of a record that the broker confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Invalid`] when the partition or the offset is
+    /// negative.
+    pub(crate) fn new(
+        topic: Topic,
+        partition: Partition,
+        offset: Offset,
+    ) -> Result<Self, SendError> {
+        if partition < 0_i32 || offset < 0_i64 {
+            return Err(SendError::Invalid { partition, offset });
+        }
+        Ok(Self {
+            topic,
+            partition,
+            offset,
+        })
+    }
+}
+
+/// A failed request for a lease.
+#[derive(Debug, Error)]
+pub(crate) enum LeaseError {
+    /// The client lost the source partition.
+    #[error("the client lost the source partition")]
+    Revoked,
+
+    /// The pool has no producer to lend.
+    #[error("no transactional producer is available: {0:#}")]
+    Pool(#[from] PoolError<KafkaError>),
+
+    /// The transaction did not begin.
+    #[error("failed to begin a transaction: {0:#}")]
+    Begin(#[from] KafkaError),
+}
+
+/// A failed transactional send.
+#[derive(Debug, Error)]
+pub(crate) enum SendError {
+    /// Kafka did not accept or deliver a record.
+    #[error("Kafka error: {0:#}")]
+    Kafka(#[from] KafkaError),
+
+    /// The record has no timestamp, because the clock is before the epoch.
+    #[error("failed to set timestamp: {0:#}")]
+    Clock(#[from] SystemTimeError),
+
+    /// The broker confirmed a record at an invalid place.
+    #[error("Kafka confirmed a record at partition {partition}, offset {offset}")]
+    Invalid {
+        /// The partition of the confirmation.
+        partition: Partition,
+        /// The offset of the confirmation.
+        offset: Offset,
+    },
+
+    /// The records do not fit in the rest of the reservation of the lease.
+    #[error("the records exceed the reservation of the transaction")]
+    Unreserved,
+
+    /// The lease ended. Only its own end can observe it.
+    #[error("the transaction ended")]
+    Ended,
+}
+
+/// A transaction that did not end as requested.
+#[derive(Debug, Error)]
+pub(crate) enum TransactionError {
+    /// Kafka aborted the transaction in place of the commit. A
+    /// `read_committed` reader never sees its records. The producer returned
+    /// to the pool.
+    #[error("Kafka aborted the transaction: {0:#}")]
+    Aborted(KafkaError),
+
+    /// The outcome of the transaction is unknown. The pool discarded the
+    /// producer.
+    #[error("the outcome of the transaction is unknown: {0:#}")]
+    Unresolved(KafkaError),
+}
