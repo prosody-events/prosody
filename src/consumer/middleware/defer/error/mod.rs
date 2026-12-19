@@ -32,6 +32,7 @@ pub type DeferResult<T, S, H, L> = Result<T, DeferError<S, H, L>>;
 /// * `H` - Handler error type (from inner `FallibleHandler::Error`)
 /// * `L` - Loader error type (from `MessageLoader::Error`)
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DeferError<S, H, L = KafkaLoaderError>
 where
     S: StdError + ClassifyError + Send + Sync + 'static,

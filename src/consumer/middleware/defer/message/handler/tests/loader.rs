@@ -3,7 +3,8 @@
 //! Wraps [`MemoryLoader`] and allows single-shot failure injection
 //! based on trace specifications.
 
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::decode::DecodedRecord;
+use crate::consumer::message::ConsumerRecord;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{MemoryLoader, MemoryLoaderError, MessageLoader};
 use crate::{Key, Offset, Partition, Topic};
@@ -80,7 +81,7 @@ impl MessageLoader for FailableLoader {
         topic: Topic,
         partition: Partition,
         offset: Offset,
-    ) -> Result<ConsumerMessage<Value>, Self::Error> {
+    ) -> Result<ConsumerRecord<Value>, Self::Error> {
         // Check for injected failure (single-shot: take clears it)
         if let Some(failure) = self.next_failure.lock().take() {
             return Err(match failure {
@@ -100,11 +101,15 @@ impl MessageLoader for FailableLoader {
         topic: Topic,
         partition: Partition,
         offset: Offset,
-    ) -> Result<ConsumerMessage<Value>, Self::Error> {
+    ) -> Result<ConsumerRecord<Value>, Self::Error> {
         self.inner
             .try_load_message(topic, partition, offset)
             .await
             .map_err(FailableLoaderError::Inner)
+    }
+
+    fn cache_record(&self, record: DecodedRecord<Value>) -> impl Future<Output = ()> + Send {
+        self.inner.cache_record(record)
     }
 }
 

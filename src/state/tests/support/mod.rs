@@ -3,385 +3,58 @@
 //! runners and their trace types stay in `cell_suite`/`collection_suite`/
 //! `identity_suite`; this module holds the standalone doubles they don't own.
 
-use crate::consumer::middleware::{MarkerWrite, RepinProof};
-use crate::error::{ClassifyError, ErrorCategory};
-use crate::loader::MemoryLoader;
+use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::access::StateAccessError;
-use crate::state::cell::{Committed, ProvisionalCell, ProvisionalWrite};
+use crate::state::backend::AdmissionChecks;
+use crate::state::cell::{Committed, Presence, Projection, ProvisionalCell, ProvisionalWrite};
 use crate::state::cell_key::{CellKey, Coordinate, Scan, Section};
-use crate::state::collection::{MutationJournal, StateSession, WritableStateSession, sealed};
-use crate::state::descriptor::{CellResolver, StructuralIdentity};
-use crate::state::marker::{EventMarker, SectionClear};
+use crate::state::descriptor::CellResolver;
+use crate::state::erased::StateCursor;
+use crate::state::marker::{
+    EventEvidence, EventMarker, LaterIds, ProvisionalStage, SectionClear, StageId,
+};
 use crate::state::memory::MemoryPublicationStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::oracle::CommitOracle;
 use crate::state::publication::{PublicationRows, PublicationStore, StatePublication};
-use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use crate::state::session::{Finalized, MessageMarker, OpPermit, SessionGate};
+use crate::state::session::sealed::{Staged, StateLifecycle};
+use crate::state::session::{StageResult, StageStatus};
 use crate::state::store::{
-    CacheBatch, CellBuffer, CellStore, CommittedBatch, CoordinateBatch, provisional_point_loop,
+    CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
+    provisional_point_loop,
 };
-use crate::state::{
-    CollectionId, CollectionRef, CommitDecision, EventRef, StateKey, StateName, StateType,
-    StoreOutcome,
-};
+use crate::state::{CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType};
 use crate::subsystem::SubsystemName;
-use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::stream::{self, Stream};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::Value;
 use std::convert::Infallible;
-use std::fmt;
 use std::future::{Future, ready};
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
+mod reader;
+pub(crate) use reader::reader_residue;
 mod counting;
 mod holding;
 mod publication;
 mod ttl;
+mod unavailable;
 
-pub(crate) use counting::{CountingCellStore, CountingResolver, ResolveCounter};
+pub(crate) use counting::{CountProjection, CountingCellStore, CountingResolver, ResolveCounter};
 pub(crate) use holding::{HoldingCellStore, Holds};
-pub(crate) use publication::{ParkedRead, PublicationCall, ScriptedPublicationStore};
+pub(crate) use publication::{ParkedRead, ScriptedPublicationStore};
 pub(crate) use ttl::TtlStub;
+pub use unavailable::UnavailableState;
 
-/// Get-out-of-the-way commit oracle: `record_message` is a no-op and every
-/// event resolves to the one fixed decision. Use it where the test is not
-/// about commit resolution; the commit-tracking double is
-/// [`ScriptedOracle`](super::cell_suite::ScriptedOracle).
-#[derive(Clone)]
-pub struct FixedOracle(CommitDecision);
-
-impl FixedOracle {
-    pub(crate) fn committed() -> Self {
-        Self(CommitDecision::Committed)
-    }
-
-    pub(crate) fn not_committed() -> Self {
-        Self(CommitDecision::NotCommitted)
-    }
-}
-
-impl CommitOracle for FixedOracle {
-    type Error = Infallible;
-
-    async fn record_message(&self, _dedup_id: Uuid) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    async fn resolve<'a>(
-        &'a self,
-        _state_key: &'a StateKey,
-        _event: EventRef,
-    ) -> Result<CommitDecision, Self::Error> {
-        Ok(self.0)
-    }
-}
-
-/// A commit oracle counting every `resolve` consult — the no-oracle pins'
-/// probe: a verb that must never resolve leaves the counter at zero.
-/// `record_message` is a no-op; `resolve` bumps and returns a fixed
-/// `NotCommitted`.
-#[derive(Clone, Default)]
-pub(crate) struct CountingOracle(Arc<AtomicUsize>);
-
-impl CountingOracle {
-    /// Resolutions counted so far.
-    pub(crate) fn resolves(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl CommitOracle for CountingOracle {
-    type Error = Infallible;
-
-    async fn record_message(&self, _dedup_id: Uuid) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    async fn resolve<'a>(
-        &'a self,
-        _state_key: &'a StateKey,
-        _event: EventRef,
-    ) -> Result<CommitDecision, Self::Error> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(CommitDecision::NotCommitted)
-    }
-}
-
-/// Stateless session stub: every state op reports
-/// [`StateAccessError::Unavailable`] and the lifecycle is inert. Mounted by
-/// contexts that carry no keyed state, so a bind against them fails Permanent.
-#[derive(Clone)]
-pub struct UnavailableState<P> {
-    loader: MemoryLoader<P>,
-    /// Inert but present: the sealed lifecycle requires a gate accessor.
-    gate: Arc<SessionGate>,
-}
-
-impl<P> UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    /// Creates the stateless stub.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            loader: MemoryLoader::new(),
-            gate: Arc::new(SessionGate::new()),
-        }
-    }
-}
-
-impl<P> Default for UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<P> fmt::Debug for UnavailableState<P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("UnavailableState")
-    }
-}
-
-/// The stateless stub's engine. Every command is unreachable by construction:
-/// `verify_registration` refuses before any operation can open over the stub.
-///
-/// `pub` for the same reason `OwnerEngine` is: it is the value of the sealed
-/// `Session::Engine` associated type. The test module's own visibility is the
-/// seal.
-pub struct UnavailableEngine;
-
-/// The stub's write state. `begin_write` always refuses, so one is never built;
-/// the type is uninhabited, so it cannot be built any other way either.
-pub enum NoWrite {}
-
-impl Deref for NoWrite {
-    type Target = ();
-
-    fn deref(&self) -> &() {
-        match *self {}
-    }
-}
-
-impl DerefMut for NoWrite {
-    fn deref_mut(&mut self) -> &mut () {
-        match *self {}
-    }
-}
-
-impl<P> sealed::ReadEngine<UnavailableState<P>> for UnavailableEngine
-where
-    P: Clone + Send + Sync + 'static,
-{
-    type Plan = ();
-    type ReadInner<'a> = ();
-
-    fn verify_registration(
-        _session: &UnavailableState<P>,
-        _name: &'static str,
-        _state_type: StateType,
-        _identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    fn collection_def(
-        _session: &UnavailableState<P>,
-        _state_type: StateType,
-        _name: &StateName,
-    ) -> CollectionDef {
-        // Unreachable: a bind against the stub refuses first. `CollectionDef`'s
-        // own defaults keep the engine total.
-        CollectionDef::new(None)
-    }
-
-    async fn begin_read(_session: &UnavailableState<P>) {}
-
-    async fn read_point(
-        _session: &UnavailableState<P>,
-        _inner: &mut Self::ReadInner<'_>,
-        _state_type: StateType,
-        _name: &StateName,
-        _cell: &CellKey,
-    ) -> Result<Option<Bytes>, StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    async fn read_batch(
-        _session: &UnavailableState<P>,
-        _inner: &mut Self::ReadInner<'_>,
-        _state_type: StateType,
-        _name: &StateName,
-        _section: Section,
-        _batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    fn capture((): &()) {}
-
-    async fn resume(_session: &UnavailableState<P>, (): &()) {}
-
-    fn page<'a>(
-        _session: &'a UnavailableState<P>,
-        (): &'a (),
-        _state_type: StateType,
-        _name: &'a StateName,
-        _scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), StateAccessError>> + Send + 'a {
-        stream::once(async { Err(StateAccessError::Unavailable) })
-    }
-
-    fn fence(_session: &UnavailableState<P>) -> Result<(), StateAccessError> {
-        Ok(())
-    }
-}
-
-impl<P> sealed::WriteEngine<UnavailableState<P>> for UnavailableEngine
-where
-    P: Clone + Send + Sync + 'static,
-{
-    type WriteInner<'a> = NoWrite;
-
-    async fn begin_write(_session: &UnavailableState<P>) -> Result<NoWrite, StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    fn validate_write(
-        _session: &UnavailableState<P>,
-        _inner: &NoWrite,
-    ) -> Result<(), StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    fn apply(
-        _session: &UnavailableState<P>,
-        _state_type: StateType,
-        _name: &StateName,
-        _inner: &NoWrite,
-        _journal: MutationJournal,
-    ) {
-    }
-
-    async fn commit(
-        _session: &UnavailableState<P>,
-        _state_type: StateType,
-        _name: &StateName,
-    ) -> Result<StoreOutcome, StateAccessError> {
-        Err(StateAccessError::Unavailable)
-    }
-
-    async fn rollback(
-        _session: &UnavailableState<P>,
-        _state_type: StateType,
-        _name: &StateName,
-    ) -> StoreOutcome {
-        // Stateless: nothing is ever buffered, so the discard is a NoOp.
-        StoreOutcome::NoOp
-    }
-}
-
-impl<P> sealed::Session for UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    type Engine = UnavailableEngine;
-}
-
-impl<P> sealed::WritableSession for UnavailableState<P> where P: Clone + Send + Sync + 'static {}
-
-impl<P> StateSession for UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    type Loader = MemoryLoader<P>;
-
-    fn loader(&self) -> &MemoryLoader<P> {
-        &self.loader
-    }
-}
-
-impl<P> WritableStateSession for UnavailableState<P> where P: Clone + Send + Sync + 'static {}
-
-impl<P> StateLifecycle for UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    type Cell = MemoryCellStore<FixedOracle>;
-
-    fn gate(&self) -> &SessionGate {
-        &self.gate
-    }
-
-    async fn close_gate(&self) -> OpPermit<'_> {
-        // Inert session: nothing contends, so no wait tags are needed.
-        self.gate.close(|_waited_s| {}).await
-    }
-
-    async fn finalize(&self) -> Result<Finalized<Self::Cell>, StateAccessError> {
-        Ok(Finalized::Clean)
-    }
-
-    async fn record_marker(
-        &self,
-        _marker: MessageMarker,
-        _proof: MarkerWrite,
-    ) -> Result<(), StateAccessError> {
-        Ok(())
-    }
-
-    fn discard_dirty(&self) {}
-
-    fn terminate(&self) {}
-
-    async fn reset(&self, _proof: RepinProof) {}
-
-    fn repin(&self, _proof: RepinProof) -> Self {
-        self.clone()
-    }
-
-    fn recovery_floor(&self) -> CompactDuration {
-        CompactDuration::MIN
-    }
-
-    async fn backstop_armed(&self) -> Option<CompactDateTime> {
-        None
-    }
-
-    async fn mark_backstop_armed(&self, _fire: CompactDateTime) {}
-
-    async fn publish_first_writes(&self) -> Result<(), StateAccessError> {
-        // Inert session: nothing is published.
-        Ok(())
-    }
-}
-
-impl<P> MarkerIdentity for UnavailableState<P>
-where
-    P: Clone + Send + Sync + 'static,
-{
-    fn set_reload_marker(&self, _marker: MessageMarker) {}
-
-    fn message_marker(&self) -> Option<MessageMarker> {
-        // Stateless: no event identity, so nothing filters or records.
-        None
-    }
-}
+pub(crate) use crate::consumer::middleware::deduplication::memory::MemoryDeduplicationStore;
 
 /// A collection identity over a fresh v4 segment per call.
 ///
@@ -393,18 +66,6 @@ where
 pub(crate) fn fresh_collection(name: &str) -> Result<CollectionId> {
     Ok(CollectionId::new(
         StateKey::new(Uuid::new_v4(), Arc::from("user-1")),
-        StateType::Application,
-        StateName::try_new(name)?,
-    ))
-}
-
-/// A collection identity with a fixed, deterministic `StateKey`
-/// (`Uuid::from_u128(0xA1B2_C3D4)`, key `"user-1"`) — for codec-pinning tests
-/// whose value is reproducible identity bytes. Never use it where tests share
-/// a store; that is [`fresh_collection`]'s contract.
-pub(crate) fn fixed_collection(name: &str) -> Result<CollectionId> {
-    Ok(CollectionId::new(
-        StateKey::new(Uuid::from_u128(0xA1B2_C3D4), Arc::from("user-1")),
         StateType::Application,
         StateName::try_new(name)?,
     ))
@@ -439,24 +100,107 @@ pub(crate) fn probe(n: u128) -> EventRef {
     }
 }
 
-/// Asserts an explicit settle (promote, rollback, or sweep) left nothing
-/// behind for `id`: no provisional cell and no standing event marker, read
-/// **raw** from the durable maps. A resolving read cannot make this check —
-/// it heals a still-provisional cell to the same bytes a correct settle
-/// writes, so a skipped settle reads back identically. The marker leg is
-/// load-bearing for clears-only stages, which stage zero provisional cells:
-/// there the stranded marker is the only raw evidence of a skipped settle.
-///
-/// Call only where the harness guarantees the collection is fully settled;
-/// first-touch heals leave the marker standing by design, so an event that
-/// deliberately abandons its stage (reset, final-error) leaves residue a
-/// later resolving read absorbs — don't probe across such an event.
-pub(crate) fn assert_no_settlement_residue(cells: &MemoryCells, id: &CollectionId) -> Result<()> {
-    if !cells.provisional_coordinates(id).is_empty() {
-        bail!("settlement left a provisional cell standing");
+/// Checks durable cells and marker state after a complete settlement.
+/// Raw reads also detect clears-only residue, which has no provisional cells.
+/// Do not call this after an interrupted settlement; admission owns that
+/// residue.
+pub(crate) async fn assert_no_settlement_residue(
+    cells: &MemoryCells,
+    id: &CollectionId,
+) -> Result<()> {
+    if !cells.provisional_coordinates(id).await.is_empty() {
+        bail!("settlement left a provisional cell unsettled");
     }
-    if cells.standing_marker_of(id).is_some() {
-        bail!("settlement left an event marker standing");
+    if cells.unsettled_marker_of(id).await.is_some() {
+        bail!("settlement left an event marker unsettled");
     }
     Ok(())
+}
+
+/// Stages the session and returns the stage result that the attempt stage stored. The
+/// status of the attempt stage must match the stored result.
+pub(crate) async fn stage_one_attempt<L: StateLifecycle>(
+    session: &L,
+) -> Result<StageResult<L::Cell, L::Checks>> {
+    let status = session.stage_attempt(LaterIds::default()).await;
+    let permit = session.close_state().await;
+    let stage = session
+        .take_stage(&permit)
+        .ok_or_else(|| eyre!("the attempt stage stored no stage result"))?;
+    let expected = match stage {
+        StageResult::Clean(_) | StageResult::Staged(_) => StageStatus::Ready,
+        StageResult::Rejected(_) => StageStatus::Rejected,
+        StageResult::Abandoned => StageStatus::Abandoned,
+    };
+    ensure!(
+        status == expected,
+        "the attempt stage returned status {status:?}, but its result has status {expected:?}"
+    );
+    Ok(stage)
+}
+
+/// Promotes `staged` with no shutdown, and fails when the promote does not
+/// finish.
+pub(crate) async fn promote_fully<S: CellStore, K: AdmissionChecks>(
+    staged: Staged<S, K>,
+) -> Result<()> {
+    let promoted = staged.promote(&RetryAlert::default(), || false).await;
+    ensure!(promoted.is_some(), "promote incomplete on a healthy store");
+    Ok(())
+}
+
+mod admission;
+pub(crate) use admission::{
+    admit_collection, admit_registered, run_admit_soundness, seed_commit_evidence,
+};
+
+mod inspection;
+pub(crate) use inspection::StageInspection;
+
+/// Pairs test writes with a marker that must list every write.
+pub(crate) fn listed<'a>(
+    marker: &'a EventMarker,
+    writes: &'a [(CellKey, ProvisionalWrite)],
+) -> Result<ProvisionalStage<'a>> {
+    ProvisionalStage::listed(marker, writes)
+        .ok_or_else(|| eyre!("the marker must list every staged write"))
+}
+
+/// The marker's evidence with no staged cells and no clears.
+pub(crate) fn evidence_only(marker: &EventMarker) -> EventMarker {
+    EventMarker::frozen(
+        marker.event(),
+        &[],
+        Vec::new(),
+        &EventEvidence {
+            stage: marker.stage(),
+            touched: marker.touched().into(),
+            evidence_ttl: marker.evidence_ttl(),
+            dedup: marker.dedup(),
+            run: marker.run().clone(),
+        },
+    )
+}
+
+/// Creates one hour of evidence for a new test attempt.
+pub(crate) fn evidence(
+    touched: Arc<[(StateType, StateName)]>,
+    dedup: Option<Uuid>,
+) -> EventEvidence {
+    EventEvidence {
+        stage: StageId::new(),
+        touched,
+        evidence_ttl: CompactDuration::new(3600),
+        dedup,
+        run: LaterIds::default(),
+    }
+}
+
+/// Collects an erased cursor and propagates each read error.
+pub(crate) async fn drain_cursor<T>(cursor: &StateCursor<T>) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    while let Some(item) = cursor.next().await? {
+        items.push(item);
+    }
+    Ok(items)
 }

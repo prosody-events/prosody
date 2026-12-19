@@ -2,6 +2,7 @@
 
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
+use crate::subsystem::SubsystemName;
 use std::error::Error;
 use std::sync::Arc;
 use thiserror::Error;
@@ -23,14 +24,13 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum StateReaderError {
     /// No publication rows exist for the collection yet. Always transient.
-    /// Under first-write publication, zero rows cannot distinguish a
-    /// misconfigured name from a publisher that has not written yet. A
-    /// withdrawal that empties the snapshot may also be re-admitted later. Only
-    /// a retry tells these apart.
+    /// Zero rows cannot distinguish a misconfigured name from a group that has
+    /// not written the collection yet. A withdrawal that empties the snapshot
+    /// can also be admitted later. Only a retry tells these apart.
     #[error("no publication rows for {subsystem}/{name}")]
     UnknownPublication {
         /// The subsystem the reader routed under.
-        subsystem: Arc<str>,
+        subsystem: SubsystemName,
         /// The collection name.
         name: Arc<str>,
     },
@@ -150,7 +150,7 @@ impl From<StateAccessError> for StateReaderError {
 /// `Terminal`. Shutting the client down is meaningless for an ownerless
 /// cross-group reader, and a faulted loader or driver may recover on a retry.
 /// Mirrors the owner-side fold in
-/// [`ErasedStateError::from_classified`](crate::consumer::event_context::ErasedStateError).
+/// [`ErasedStateError::from_classified`](crate::state::erased::ErasedStateError).
 fn client_category(category: ErrorCategory) -> ErrorCategory {
     match category {
         ErrorCategory::Terminal => ErrorCategory::Transient,
@@ -161,6 +161,7 @@ fn client_category(category: ErrorCategory) -> ErrorCategory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::Result;
     use strum::VariantArray;
 
     /// The derived fieldless mirror of [`StateReaderError`], aliased for
@@ -185,10 +186,10 @@ mod tests {
     /// The match is exhaustive over the derived discriminants and has no
     /// wildcard, so adding a [`StateReaderError`] variant stops this compiling
     /// until the new variant returns a sample.
-    fn sample(variant: Variant) -> StateReaderError {
+    fn sample(variant: Variant, subsystem: &SubsystemName) -> StateReaderError {
         match variant {
             Variant::UnknownPublication => StateReaderError::UnknownPublication {
-                subsystem: "orders".into(),
+                subsystem: subsystem.clone(),
                 name: "cart".into(),
             },
             Variant::IdentityMismatch => StateReaderError::IdentityMismatch {
@@ -224,12 +225,13 @@ mod tests {
     /// `store(...)` capture or the `classify_error` `Store` arm. A `Terminal`
     /// then reaches classification and the assert fires.
     #[test]
-    fn no_variant_leaks_terminal_to_the_client() {
+    fn no_variant_leaks_terminal_to_the_client() -> Result<()> {
+        let subsystem = SubsystemName::try_new("orders")?;
         let captured = StateReaderError::store(&SyntheticTerminal);
         let cases = Variant::VARIANTS
             .iter()
             .copied()
-            .map(sample)
+            .map(|variant| sample(variant, &subsystem))
             .chain([captured]);
         for case in cases {
             assert_ne!(
@@ -238,5 +240,6 @@ mod tests {
                 "variant leaked Terminal: {case}"
             );
         }
+        Ok(())
     }
 }

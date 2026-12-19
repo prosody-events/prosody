@@ -3,9 +3,10 @@
 use crate::cassandra::CassandraStore;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::codec::Codec;
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{ConsumerConfiguration, KeyedStateConfiguration};
-use crate::consumer::{ConsumerError, KafkaObserver, KeyedStateInputs};
+use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
 use crate::loader::{KafkaLoader, MemoryLoader};
@@ -92,26 +93,62 @@ where
     }
 }
 
+impl<C> StateReaderDependencies<C, CassandraReaderBackend<C, ()>>
+where
+    C: Codec,
+{
+    /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
+    /// without a loader. Use [`StateReaderDependencies::cassandra_with_loader`]
+    /// to read Kafka message references.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when Cassandra preparation fails.
+    pub async fn cassandra(
+        cassandra: &CassandraConfiguration,
+        keyed_state: &KeyedStateConfiguration,
+    ) -> Result<Self, StateReaderError> {
+        let store = CassandraStore::new(cassandra)
+            .await
+            .map_err(|error| StateReaderError::store(&error))?;
+        let backend = cassandra_components(store, async { Ok(()) }).await?;
+
+        // No heartbeat can register on this family (see `heartbeats`), so the
+        // name and the threshold have no effect.
+        let heartbeats = HeartbeatRegistry::new(String::new(), Duration::ZERO);
+        Ok(Self::build(
+            backend,
+            ReaderCache::with_budget(keyed_state.reader_cache_size().get()),
+            heartbeats,
+        )
+        .with_default_read_cache_ttl(keyed_state.read_cache_ttl))
+    }
+}
+
 impl<C> StateReaderDependencies<C, CassandraReaderBackend<C>>
 where
     C: Codec,
     C::Payload: Clone,
 {
-    /// Builds Cassandra reader dependencies from the shared client
-    /// configuration.
+    /// Builds Cassandra reader dependencies over a [`CassandraReaderBackend`]
+    /// with a [`KafkaLoader`]. An unset `max_uncommitted` takes 64.
     ///
     /// # Errors
     ///
     /// Returns a storage error when Cassandra preparation or Kafka loader
     /// construction fails.
-    pub async fn cassandra(
+    pub async fn cassandra_with_loader(
         consumer: &ConsumerConfiguration,
         cassandra: &CassandraConfiguration,
         keyed_state: &KeyedStateConfiguration,
     ) -> Result<Self, StateReaderError> {
-        Ok(Self::cassandra_with_loader(
+        Ok(Self::cassandra_with_loader_config(
             cassandra,
-            LoaderConfiguration::for_consumer(consumer),
+            LoaderConfiguration::for_consumer(
+                consumer,
+                MaxUncommitted::without_scheduler(consumer),
+                keyed_state.subsystem.as_ref(),
+            ),
             keyed_state.reader_cache_size(),
             consumer.stall_threshold,
         )
@@ -119,31 +156,32 @@ where
         .with_default_read_cache_ttl(keyed_state.read_cache_ttl))
     }
 
-    pub(crate) async fn cassandra_with_loader(
+    pub(crate) async fn cassandra_with_loader_config(
         cassandra: &CassandraConfiguration,
         loader: LoaderConfiguration,
         budget: NonZeroU64,
         stall_threshold: Duration,
     ) -> Result<Self, StateReaderError> {
-        let heartbeats = HeartbeatRegistry::new(loader.group_id.clone(), stall_threshold);
         let store = CassandraStore::new(cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
-        let keyspace = &cassandra.keyspace;
-        let (cells, identities, publications) = try_join!(
-            CellQueries::new(store.session(), keyspace),
-            IdentityQueries::new(store.session(), keyspace),
-            PublicationQueries::new(store.session(), keyspace),
-        )
-        .map_err(|error| StateReaderError::store(&error))?;
-        let loader = KafkaLoader::new(loader, &heartbeats)
-            .map_err(|error| StateReaderError::store(&error))?;
-        let backend = ReaderComponents::new(
-            CassandraCellResources::new(store.clone(), Arc::new(cells)),
-            CassandraPublicationStore::new(store.clone(), Arc::new(publications)),
-            CassandraDescriptorIdentityStore::new(store, Arc::new(identities)),
-            loader,
-        );
+        Self::cassandra_with_store(store, loader, budget, stall_threshold).await
+    }
+
+    pub(crate) async fn cassandra_with_store(
+        store: CassandraStore,
+        loader: LoaderConfiguration,
+        budget: NonZeroU64,
+        stall_threshold: Duration,
+    ) -> Result<Self, StateReaderError> {
+        let heartbeats = HeartbeatRegistry::new(loader.group_id.clone(), stall_threshold);
+        let loader = KafkaLoader::new(loader, store.clone(), &heartbeats);
+        let backend = cassandra_components(store, async {
+            loader
+                .await
+                .map_err(|error| StateReaderError::store(&error))
+        })
+        .await?;
         Ok(Self::build(
             backend,
             ReaderCache::with_budget(budget.get()),
@@ -186,7 +224,10 @@ where
         self
     }
 
-    /// Reports whether the shared Kafka loader heartbeat is stalled.
+    /// Reports whether a heartbeat of this family is stalled.
+    ///
+    /// The Kafka loader registers a heartbeat, and so does a consumer over the
+    /// family. A family with neither is never stalled.
     #[must_use]
     pub fn is_stalled(&self) -> bool {
         self.heartbeats.any_stalled()
@@ -208,7 +249,12 @@ where
         &self.publications
     }
 
-    pub(crate) fn heartbeats(&self) -> &HeartbeatRegistry {
+    /// Only a consumer family gives out the registry. No heartbeat can then
+    /// register on a family without a loader.
+    pub(crate) fn heartbeats(&self) -> &HeartbeatRegistry
+    where
+        B: ConsumerReaderBackend<C>,
+    {
         &self.heartbeats
     }
 
@@ -216,13 +262,12 @@ where
         &self,
         inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
-        observer: KafkaObserver,
     ) -> Result<ComponentsOf<C, B>, ConsumerError>
     where
         B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
     {
         self.backend
-            .build_consumer_components(inputs, keyed_state, observer)
+            .build_consumer_components(inputs, keyed_state)
             .await
     }
 
@@ -230,4 +275,30 @@ where
     pub(crate) fn instance_id(&self) -> u64 {
         self.instance_id
     }
+}
+
+/// Prepares the reader queries over `store` and builds the loader
+/// concurrently.
+///
+/// A failure in either drops the other, together with any loader it started.
+async fn cassandra_components<C, L>(
+    store: CassandraStore,
+    loader: impl Future<Output = Result<L, StateReaderError>>,
+) -> Result<CassandraReaderBackend<C, L>, StateReaderError> {
+    let keyspace = store.keyspace();
+    let queries = async {
+        try_join!(
+            CellQueries::new(store.session(), keyspace),
+            IdentityQueries::new(store.session(), keyspace),
+            PublicationQueries::new(store.session(), keyspace),
+        )
+        .map_err(|error| StateReaderError::store(&error))
+    };
+    let ((cells, identities, publications), loader) = try_join!(queries, loader)?;
+    Ok(ReaderComponents::new(
+        CassandraCellResources::new(store.clone(), Arc::new(cells)),
+        CassandraPublicationStore::new(store.clone(), Arc::new(publications)),
+        CassandraDescriptorIdentityStore::new(store, Arc::new(identities)),
+        loader,
+    ))
 }

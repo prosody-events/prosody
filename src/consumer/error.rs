@@ -1,18 +1,20 @@
 //! Errors raised while building and running a consumer.
 
-use crate::consumer::config::RecoveryTtlMarginError;
+use crate::consumer::config::StartupError;
 use crate::consumer::middleware::defer::DeferInitError;
 use crate::consumer::middleware::monopolization::MonopolizationInitError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
 use crate::consumer::middleware::timeout::TimeoutInitError;
 use crate::consumer::storage::StoreCreationError;
 use crate::error::ErrorCategory;
+use crate::peer::router::config::{PeerConfigurationBuilderError, PeerConfigurationError};
+use crate::peer::router::runtime::PeerRuntimeError;
 use crate::state::config::KeyedStateConfigurationBuilderError;
 use crate::state::registry::RegisterStateError;
 use crate::state_reader::StateReaderError;
 use crate::timers::duration::CompactDurationError;
 use crate::timers::store::cassandra::CassandraTriggerStoreError;
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use std::io;
 use thiserror::Error;
 use tokio::task::JoinError;
@@ -29,6 +31,11 @@ pub enum ConsumerError {
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),
 
+    /// The configuration breaks one or more rules that the consumer checks
+    /// before it starts.
+    #[error("the consumer cannot start: {0}")]
+    Startup(#[from] StartupError),
+
     /// Indicates an invalid event type pattern.
     #[error("invalid allowed events pattern: {0:#}")]
     AllowedEventsPattern(#[from] aho_corasick::BuildError),
@@ -44,6 +51,13 @@ pub enum ConsumerError {
     /// Indicates a Kafka operation failure.
     #[error("Kafka operation failed: {0:#}")]
     Kafka(#[from] KafkaError),
+
+    /// The mock Kafka cluster could not create a subscribed topic.
+    #[error("mock Kafka topic creation failed: {message}")]
+    MockCluster {
+        /// The mock cluster's error report.
+        message: String,
+    },
 
     /// A blocking startup step — the initial Kafka metadata fetch — did not
     /// finish.
@@ -85,6 +99,100 @@ pub enum ConsumerError {
     /// Indicates a keyed-state initialization failure.
     #[error("Keyed-state initialization failed: {0:#}")]
     KeyedState(#[from] KeyedStateInitError),
+
+    /// The peer runtime could not start.
+    #[error("peer initialization failed: {0:#}")]
+    Peer(#[from] PeerInitError),
+}
+
+/// Errors raised while the peer runtime starts.
+///
+/// Most variants carry a rendered message instead of a `#[source]` field. The
+/// source types are crate-private, so a public error cannot name them, and this
+/// crate does not box an error as a trait object.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PeerInitError {
+    /// The peer configuration is invalid.
+    #[error("invalid peer configuration: {message}")]
+    Configuration {
+        /// The rendered source chain.
+        message: String,
+    },
+    /// The process could not discover its host.
+    #[error("peer host discovery failed: {message}")]
+    Discovery {
+        /// The rendered source chain.
+        message: String,
+    },
+    /// The peer directory could not start or register this process.
+    #[error("peer directory failed: {message}")]
+    Directory {
+        /// The rendered source chain.
+        message: String,
+    },
+    /// The peer cache bound is invalid.
+    #[error("peer cache configuration is invalid: {message}")]
+    Cache {
+        /// The rendered source chain.
+        message: String,
+    },
+    /// The peer listener could not start.
+    #[error("peer listener failed: {message}")]
+    Listener {
+        /// The rendered source chain.
+        message: String,
+    },
+}
+
+impl From<PeerConfigurationError> for PeerInitError {
+    fn from(error: PeerConfigurationError) -> Self {
+        Self::Configuration {
+            message: format!("{error:#}"),
+        }
+    }
+}
+
+impl From<PeerRuntimeError> for PeerInitError {
+    fn from(error: PeerRuntimeError) -> Self {
+        match error {
+            PeerRuntimeError::Configuration(error) => Self::Configuration {
+                message: format!("{error:#}"),
+            },
+            PeerRuntimeError::Discovery(error) => Self::Discovery {
+                message: format!("{error:#}"),
+            },
+            PeerRuntimeError::Cache(error) => Self::Cache {
+                message: format!("{error:#}"),
+            },
+            PeerRuntimeError::Listener(error) => Self::Listener {
+                message: format!("{error:#}"),
+            },
+        }
+    }
+}
+
+/// Errors raised while a consumer stops.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ShutdownError {
+    /// The poll loop task did not end cleanly. It panicked, or something
+    /// aborted it, so in-flight message processing may not have finished.
+    #[error("the consumer poll loop did not end cleanly: {message}")]
+    PollLoop {
+        /// The rendered join failure.
+        message: String,
+    },
+    /// The peer directory did not confirm the removal of this peer. The row
+    /// may or may not survive, and one that survives expires on its lease.
+    #[error("the peer directory did not confirm the removal of this peer: {message}")]
+    Directory {
+        /// The rendered source chain.
+        message: String,
+    },
+    /// The peer teardown ended without reporting.
+    #[error("the peer teardown ended without reporting")]
+    Teardown,
 }
 
 /// Errors raised while wiring the keyed-state layer into a pipeline
@@ -99,12 +207,7 @@ pub enum KeyedStateInitError {
     #[error(transparent)]
     Register(#[from] RegisterStateError),
 
-    /// The deduplication TTL is too short to outlive the keyed-state
-    /// recovery window.
-    #[error(transparent)]
-    RecoveryTtlMargin(#[from] RecoveryTtlMarginError),
-
-    /// The local keyed-state cache's disk workspace could not be opened.
+    /// The local keyed-state cache could not be opened.
     ///
     /// The inner `FjallClientError` is crate-internal, so this variant carries
     /// a rendered message plus the error's classification instead of the source
@@ -119,23 +222,13 @@ pub enum KeyedStateInitError {
         category: ErrorCategory,
     },
 
-    /// Startup reconciliation of keyed-state publication routing rows failed,
-    /// typically because the publication store was unreachable.
-    ///
-    /// This variant carries a rendered message plus the error's classification
-    /// instead of the source type. Reconciliation propagates every failure so
-    /// startup cannot continue with routing rows of unknown freshness.
-    #[error("keyed-state publication reconciliation failed: {message}")]
-    Publication {
-        /// Rendered reconciliation error, full source chain.
-        message: String,
-        /// The reconciliation error's captured classification.
-        category: ErrorCategory,
-    },
-
     /// Published state needs a real topic partition count outside mock mode.
     #[error("published keyed state with in-memory storage requires mock mode")]
     PublishedMemoryStorage,
+
+    /// The consumer cannot build a routing row for a subscribed topic.
+    #[error("cannot build the keyed-state routing rows: {0}")]
+    Routing(#[from] RoutingError),
 
     /// Keyed-state collections were registered on the low-level
     /// [`ProsodyConsumer::new`](crate::consumer::ProsodyConsumer::new)
@@ -150,12 +243,39 @@ pub enum KeyedStateInitError {
     StateUnsupported,
 }
 
+/// Why the consumer cannot build a routing row for a subscribed topic.
+#[derive(Debug, Error)]
+pub enum RoutingError {
+    /// The subscribed name is a `^` pattern. A pattern has no fixed topic set,
+    /// so a consumer that publishes keyed state must subscribe to literal
+    /// topics.
+    #[error("topic {0:?} is a pattern; publication requires literal topics")]
+    Pattern(String),
+
+    /// The broker metadata omits the topic or reports an error for it.
+    #[error("topic {0:?} has a broker metadata error: {1}")]
+    Broker(String, RDKafkaErrorCode),
+
+    /// The broker metadata lists no partitions for the topic, or more than a
+    /// partition count can hold.
+    #[error("topic {0:?} has no valid partition count in the broker metadata")]
+    Invalid(String),
+}
+
 /// Collapses the two hops from a keyed-state configuration failure, so
 /// `ConsumerBuilders::new()?` works directly in a function returning
 /// [`ConsumerError`].
 impl From<KeyedStateConfigurationBuilderError> for ConsumerError {
     fn from(error: KeyedStateConfigurationBuilderError) -> Self {
         Self::KeyedState(KeyedStateInitError::Configuration(error))
+    }
+}
+
+impl From<PeerConfigurationBuilderError> for ConsumerError {
+    fn from(error: PeerConfigurationBuilderError) -> Self {
+        Self::Peer(PeerInitError::Configuration {
+            message: format!("{error:#}"),
+        })
     }
 }
 

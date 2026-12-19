@@ -21,10 +21,10 @@ mod tests;
 
 pub use definition::{CollectionDef, CommitMode, ReadCachePolicy, StateVisibility};
 
-/// Registration ceiling on the Map keyset bound: a larger limit is rejected at
-/// build ([`RegisterStateError::KeysetLimit`]), capping the point-get fan-out
-/// (and decode allocation) a single `stream` can issue — the byte ceiling
-/// separately bounds the frame's wire size.
+/// Registration ceiling on the map and set keyset bound: a larger limit is
+/// rejected at build ([`RegisterStateError::KeysetLimit`]), capping the
+/// point-get fan-out (and decode allocation) a single query can issue — the
+/// byte ceiling separately bounds the frame's wire size.
 pub(crate) const MAX_KEYSET_LIMIT: usize = 4096;
 
 /// A registered collection: the descriptor-derived frozen identity plus
@@ -39,8 +39,7 @@ pub(crate) struct RegisteredCollection {
 ///
 /// A collection's name is unique only *within* its [`StateType`] namespace, so
 /// the same name under two state types is two distinct entries and never an
-/// identity conflict. See [`Self::collections`] for what the recovery sweep
-/// enumerates.
+/// identity conflict. Admission starts discovery from [`Self::collections`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CollectionDefRegistry {
     defs: HashMap<StateType, HashMap<StateName, RegisteredCollection>>,
@@ -86,7 +85,7 @@ impl CollectionDefRegistry {
     ) -> Result<(), RegisterStateError> {
         let name = StateName::try_new(name)?;
         if let Some(ttl) = def.ttl
-            && i64::from(ttl.seconds()) > MAX_CASSANDRA_TTL_SECS
+            && (ttl.is_zero() || i64::from(ttl.seconds()) > MAX_CASSANDRA_TTL_SECS)
         {
             return Err(RegisterStateError::Ttl {
                 name,
@@ -139,7 +138,7 @@ impl CollectionDefRegistry {
     /// acquisition validates against the durable identity table.
     pub(crate) fn identities(
         &self,
-    ) -> impl Iterator<Item = (StateType, &StateName, &StructuralIdentity)> {
+    ) -> impl Iterator<Item = (StateType, &StateName, &StructuralIdentity)> + use<'_> {
         self.defs.iter().flat_map(|(state_type, namespace)| {
             namespace
                 .iter()
@@ -147,18 +146,16 @@ impl CollectionDefRegistry {
         })
     }
 
-    /// Returns every live `(state_type, name)` collection — the
-    /// registry-sourced name set the recovery sweep enumerates (the
-    /// authoritative declared set; a collection whose descriptor was
-    /// removed is dormant, not swept).
-    pub(crate) fn collections(&self) -> impl Iterator<Item = (StateType, &StateName)> {
+    /// Returns every registered `(state_type, name)` collection.
+    /// Admission also follows marker payloads to discover unregistered
+    /// collections.
+    pub(crate) fn collections(&self) -> impl Iterator<Item = (StateType, &StateName)> + use<'_> {
         self.defs.iter().flat_map(|(state_type, namespace)| {
             namespace.keys().map(move |name| (*state_type, name))
         })
     }
 
-    /// Whether `(state_type, name)` is registered as `Published`. The
-    /// first-write publisher consults this before upserting a routing row. An
+    /// Whether `(state_type, name)` is registered as `Published`. An
     /// unregistered name is never published.
     #[must_use]
     pub(crate) fn is_published(&self, state_type: StateType, name: &StateName) -> bool {
@@ -166,9 +163,7 @@ impl CollectionDefRegistry {
             .is_some_and(|c| c.def.visibility == StateVisibility::Published)
     }
 
-    /// Whether any registered collection is `Published`. Gates the whole
-    /// first-write publication subsystem: with no published collection there is
-    /// nothing to advertise and nothing to reconcile.
+    /// Whether any registered collection is `Published`.
     #[must_use]
     pub(crate) fn has_published(&self) -> bool {
         self.defs
@@ -207,19 +202,6 @@ impl CollectionDefRegistry {
         self.def_for(state_type, name).commit_mode
     }
 
-    /// Returns the recovery-convergence bound declared for `(state_type,
-    /// name)`, or `None` for a name with no bound (or not in the registry).
-    /// The durability boundary folds this against the `recovery_delay`
-    /// floor, so `None` means "use the floor"; see [`CollectionDef`].
-    #[must_use]
-    pub(crate) fn recovery_within_for(
-        &self,
-        state_type: StateType,
-        name: &StateName,
-    ) -> Option<CompactDuration> {
-        self.def_for(state_type, name).recovery_within
-    }
-
     fn lookup_collection(
         &self,
         state_type: StateType,
@@ -237,42 +219,21 @@ pub enum RegisterStateError {
     #[error(transparent)]
     Name(#[from] StateNameError),
 
-    /// The collection's TTL exceeds Cassandra's `USING TTL` ceiling. Rejecting
-    /// it, rather than silently collapsing to "no TTL", avoids turning "expire
-    /// in 25 years" into "persist forever".
+    /// The collection TTL must bind from 1 through 630,720,000 seconds.
+    /// Use `None` for no expiry.
     #[error(
-        "state collection {name:?} TTL {seconds} seconds exceeds Cassandra maximum of 630,720,000 \
-         seconds"
+        "state collection {name:?} TTL {seconds} seconds is outside 1 through 630,720,000 seconds"
     )]
     Ttl {
-        /// Collection name whose TTL is over the ceiling.
+        /// Collection name whose TTL is outside the valid range.
         name: StateName,
 
         /// The offending TTL, in seconds.
         seconds: u32,
     },
 
-    /// The collection's TTL does not strictly exceed the keyed-state
-    /// `recovery_delay`. A provisional cell carries this TTL, so if the cell
-    /// could expire before the `StateRecovery` sweep resolves it, a committed
-    /// write would be lost. Indefinite retention (`None`) always passes.
-    #[error(
-        "state collection {name:?} TTL {ttl_seconds} seconds must exceed the keyed-state recovery \
-         delay of {recovery_seconds} seconds, or a provisional cell could expire before recovery"
-    )]
-    TtlBelowRecoveryDelay {
-        /// Collection name whose TTL is at or below the recovery delay.
-        name: StateName,
-
-        /// The offending TTL, in seconds.
-        ttl_seconds: u32,
-
-        /// The configured recovery delay, in seconds.
-        recovery_seconds: u32,
-    },
-
-    /// The collection's Map keyset limit exceeds the maximum of `4096`, which
-    /// would let one map hold an unbounded keyset cell.
+    /// The collection's keyset limit exceeds the maximum of `4096`, which
+    /// would let one collection hold an unbounded keyset cell.
     #[error("state collection {name:?} keyset limit {limit} exceeds the maximum of 4096")]
     KeysetLimit {
         /// Collection name whose keyset limit is over the ceiling.

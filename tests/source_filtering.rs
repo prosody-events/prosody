@@ -6,7 +6,7 @@
 //! message handling via Kafka, and this module tests specific subscription
 //! scenarios to validate that only expected messages are received.
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use crate::common::handler::ChannelHandler;
 use color_eyre::eyre::{Result, ensure, eyre};
@@ -75,6 +75,7 @@ async fn run_scenario(
 
     // Set up a channel to communicate received messages.
     let (tx, mut rx) = channel(10);
+    let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
     let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
         &consumer_config,
         &common::create_cassandra_trigger_store_config(),
@@ -83,7 +84,6 @@ async fn run_scenario(
         Telemetry::new(),
     )
     .await?;
-    let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
 
     let outcome: Result<()> = async {
         // Send a test message and an end-of-stream marker.

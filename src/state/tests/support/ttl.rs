@@ -1,6 +1,9 @@
 //! Fixed-TTL cell store used by cache metadata tests.
 
 use super::*;
+use crate::state::cell_key::CellRef;
+use crate::state::marker::MarkerState;
+use std::future::ready;
 
 #[derive(Clone)]
 pub(crate) struct TtlStub {
@@ -14,49 +17,38 @@ impl TtlStub {
     }
 }
 
-impl CellStore for TtlStub {
+impl CellBackend for TtlStub {
     type Error = Infallible;
+}
 
-    async fn get<'a>(
+impl<P: Projection> CellRead<P> for TtlStub {
+    fn read<'a>(
         &'a self,
         _collection: &'a CollectionId,
-        _cell: &'a CellKey,
-        _own: EventRef,
-    ) -> Result<Committed, Self::Error> {
-        Ok(Committed::new(Some(self.value.clone())))
+        _cell: CellRef<'a>,
+    ) -> impl Future<Output = Result<Durable<P>, Self::Error>> + Send + use<'a, P> {
+        ready(Ok((
+            Committed::new(Some(P::from_value(self.value.clone()))),
+            self.ttl,
+        )))
     }
 
-    async fn get_for_cache<'a>(
-        &'a self,
-        _collection: &'a CollectionId,
-        _cell: &'a CellKey,
-        _own: EventRef,
-    ) -> Result<(Committed, Option<CompactDuration>), Self::Error> {
-        Ok((Committed::new(Some(self.value.clone())), self.ttl))
-    }
-
-    fn scan_cells<'a>(
+    fn scan<'a>(
         &'a self,
         _collection: &'a CollectionId,
         _scan: Scan<'a>,
-        _own: EventRef,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), Self::Error>> + Send + 'a {
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         stream::empty()
     }
+}
 
-    fn provisional_cells<'a>(
-        &'a self,
-        _collection: &'a CollectionId,
-    ) -> impl Stream<Item = Result<(CellKey, ProvisionalCell), Self::Error>> + Send + 'a {
-        stream::empty()
-    }
-
-    async fn provisional_cell_at<'a>(
+impl CellStore for TtlStub {
+    fn provisional_cell_at<'a>(
         &'a self,
         _collection: &'a CollectionId,
         _cell: &'a CellKey,
-    ) -> Result<Option<ProvisionalCell>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<ProvisionalCell>, Self::Error>> + Send + use<'a> {
+        ready(Ok(None))
     }
 
     fn provisional_many<'a>(
@@ -64,58 +56,58 @@ impl CellStore for TtlStub {
         collection: &'a CollectionId,
         section: Section,
         batch: &'a CoordinateBatch,
-    ) -> impl Future<Output = Result<CellBuffer<(Coordinate, ProvisionalCell)>, Self::Error>> + Send + 'a
-    {
+    ) -> impl Future<Output = Result<CellBuffer<(Coordinate, ProvisionalCell)>, Self::Error>>
+    + Send
+    + use<'a> {
         provisional_point_loop(self, collection, section, batch)
     }
 
-    async fn write_provisional<'a>(
+    fn write_provisional<'a>(
         &'a self,
         _collection: &'a CollectionRef,
-        _writes: &'a [(CellKey, ProvisionalWrite)],
-        _marker: Option<&'a EventMarker>,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+        _stage: ProvisionalStage<'a>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
     }
 
-    async fn write_resolved<'a>(
+    fn write_resolved<'a>(
         &'a self,
         _collection: &'a CollectionRef,
         _cells: &'a [(CellKey, Option<Bytes>)],
         _clears: &'a [SectionClear],
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
     }
 
-    async fn mark_resolved<'a>(
+    fn mark_resolved<'a>(
         &'a self,
         _collection: &'a CollectionRef,
         _cells: &'a [CellKey],
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
     }
 
-    async fn standing_marker<'a>(
+    fn marker_state<'a>(
         &'a self,
         _collection: &'a CollectionId,
-    ) -> Result<Option<EventMarker>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<MarkerState, Self::Error>> + Send + use<'a> {
+        ready(Ok(MarkerState::default()))
     }
 
-    async fn commit_provisional<'a>(
+    fn commit_provisional<'a>(
+        &'a self,
+        _collection: &'a CollectionRef,
+        _marker: &'a EventMarker,
+        _writes: &'a [(CellKey, ProvisionalWrite)],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
+    }
+
+    fn abort_provisional<'a>(
         &'a self,
         _collection: &'a CollectionRef,
         _writes: &'a [(CellKey, ProvisionalWrite)],
-        _clears: &'a [SectionClear],
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    async fn abort_provisional<'a>(
-        &'a self,
-        _collection: &'a CollectionRef,
-        _writes: &'a [(CellKey, ProvisionalWrite)],
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
     }
 }

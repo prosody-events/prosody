@@ -12,13 +12,18 @@
 //! sorts by them, and scopes scans to them; it never interprets their meaning.
 //! That meaning is owned by the collection layer: each collection defines its
 //! own section enum and coordinate encoding and lowers them to the wire
-//! `i8`/bytes. So these types name no collection family — Value/Map/Deque never
-//! appear here — and the cell layer cannot dispatch on or escape its partition.
+//! `i8`/bytes. So these types name no collection family — no collection kind
+//! appears here — and the cell layer cannot dispatch on or escape its
+//! partition.
 //!
 //! [`order_codec`]: crate::state::order_codec
 
 use bytes::Bytes;
-use std::ops::Bound;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::ops::{Bound, RangeBounds};
 
 /// Disjoint, orderable sub-grouping of one collection's cells.
 ///
@@ -81,14 +86,44 @@ impl Coordinate {
     }
 }
 
+impl AsRef<[u8]> for Coordinate {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+/// A read address that borrows encoded coordinate bytes.
+/// Its bytes must remain valid until the read completes.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CellRef<'a> {
+    /// The cell's section.
+    pub section: Section,
+    /// The encoded coordinate within the section.
+    pub coordinate: &'a [u8],
+}
+
+impl CellRef<'_> {
+    /// Copies the address for storage beyond the read.
+    #[must_use]
+    pub fn into_owned(self) -> CellKey {
+        CellKey {
+            section: self.section,
+            coordinate: Coordinate::from_bytes(Bytes::copy_from_slice(self.coordinate)),
+        }
+    }
+}
+
 /// Full intra-collection cell address. `Ord` is `(section, coordinate)`.
+///
+/// Equality, order, and hashing delegate to [`CellRef`]. A borrowed lookup
+/// therefore finds the owned key in any map or tree.
 ///
 /// It carries **only** `(section, coordinate)` — never the cell store's
 /// internal `kind` discriminant (the reserved-`kind` safety invariant). A
 /// backend that splits its partition into a data slice and an event-marker
 /// slice binds that discriminant itself as a compile-time constant; because it
 /// is unnameable here, no collection can address the marker slice.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug)]
 pub struct CellKey {
     /// The cell's sub-grouping section.
     pub section: Section,
@@ -97,8 +132,45 @@ pub struct CellKey {
     pub coordinate: Coordinate,
 }
 
+impl CellKey {
+    /// Borrows this address for a read without a coordinate copy.
+    #[must_use]
+    pub fn as_ref(&self) -> CellRef<'_> {
+        CellRef {
+            section: self.section,
+            coordinate: self.coordinate.as_bytes(),
+        }
+    }
+}
+
+impl PartialEq for CellKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for CellKey {}
+
+impl PartialOrd for CellKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CellKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_ref().cmp(&other.as_ref())
+    }
+}
+
+impl Hash for CellKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
 /// Direction a [`Scan`] walks the clustering range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
     /// Ascending `coordinate` byte order.
     Forward,
@@ -107,94 +179,21 @@ pub enum Direction {
     Backward,
 }
 
-/// One edge of a [`Scan`]: an inclusive or exclusive endpoint at a known
-/// coordinate, or `Unbounded` — an open endpoint at no coordinate at all.
-///
-/// `Unbounded` is **direction-relative** like the other edges: as a `start` it
-/// opens the low side (forward) or high side (backward); as an `end` it opens
-/// the opposite side. It exists for the map's `Overflowed`/degraded fallback,
-/// where the keyset holds no complete key enumeration to fence the scan from,
-/// so iteration must walk the whole section. A scan with both edges `Unbounded`
-/// therefore walks an entire section — including, on a TTL'd or freshly-cleared
-/// section, a field of tombstones. That is the accepted degraded cost of the
-/// fallback, not a hazard: the fast (bounded-coordinate) arms of every
-/// collection stay pinned to their live extent, and only the map's degrade path
-/// ever constructs an `Unbounded` edge.
-///
-/// The exclusive edge exists for callers that need an endpoint-exclusive
-/// range — e.g. resuming a scan just past the last coordinate seen. No
-/// production caller constructs it today; it is reached through the
-/// `Direction` × `ScanEdge` comparator dispatch in the Cassandra cell
-/// store, and property tests drive all three variants.
-///
-/// Generic over the inner so one type serves both an owned plan edge
-/// (`ScanEdge<Coordinate>`) and a borrowed store-facing edge
-/// (`ScanEdge<&Coordinate>`, what a [`Scan`] carries).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScanEdge<T> {
-    /// The endpoint coordinate is part of the range.
-    Included(T),
-
-    /// The endpoint coordinate is excluded from the range.
-    Excluded(T),
-
-    /// No endpoint on this side — the range is open (direction-relative).
-    Unbounded,
-}
-
-impl<T> ScanEdge<T> {
-    /// Borrows the inner value, preserving inclusivity — the borrow half of the
-    /// `as_ref().cloned()` pair, parallelling [`Bound::as_ref`].
-    #[must_use]
-    pub fn as_ref(&self) -> ScanEdge<&T> {
+impl Direction {
+    /// Converts ascending `(low, high)` edges into `(start, end)` edges.
+    /// Backward swaps the pair. The swap is its own inverse, so this also
+    /// converts `(start, end)` into `(low, high)`.
+    pub(crate) fn orient<T>(self, low: T, high: T) -> (T, T) {
         match self {
-            Self::Included(t) => ScanEdge::Included(t),
-            Self::Excluded(t) => ScanEdge::Excluded(t),
-            Self::Unbounded => ScanEdge::Unbounded,
-        }
-    }
-
-    /// Maps the inner value, preserving inclusivity.
-    #[must_use]
-    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> ScanEdge<U> {
-        match self {
-            Self::Included(t) => ScanEdge::Included(f(t)),
-            Self::Excluded(t) => ScanEdge::Excluded(f(t)),
-            Self::Unbounded => ScanEdge::Unbounded,
+            Self::Forward => (low, high),
+            Self::Backward => (high, low),
         }
     }
 }
 
-impl<T: Clone> ScanEdge<&T> {
-    /// Clones the borrowed inner, parallelling [`Bound::cloned`].
-    #[must_use]
-    pub fn cloned(self) -> ScanEdge<T> {
-        match self {
-            Self::Included(t) => ScanEdge::Included(t.clone()),
-            Self::Excluded(t) => ScanEdge::Excluded(t.clone()),
-            Self::Unbounded => ScanEdge::Unbounded,
-        }
-    }
-}
-
-impl<T> From<ScanEdge<T>> for Bound<T> {
-    fn from(edge: ScanEdge<T>) -> Self {
-        match edge {
-            ScanEdge::Included(t) => Bound::Included(t),
-            ScanEdge::Excluded(t) => Bound::Excluded(t),
-            ScanEdge::Unbounded => Bound::Unbounded,
-        }
-    }
-}
-
-/// A single-section cell scan request over a bounded coordinate range.
-///
-/// `section` is required, so a cross-section scan cannot be constructed. The
-/// `start`/`end` [`ScanEdge`]s are **direction-relative**: forward walks from
-/// `start` (the low side) toward `end` (the high side); backward walks from
-/// `start` (the high side) toward `end` (the low side). Either edge may be
-/// [`ScanEdge::Unbounded`] (open on that side), so a scan is still single-
-/// section but need not be pinned to a known coordinate range.
+/// A cell scan within one section.
+/// Bounds follow the scan direction. Forward scans start low and end high.
+/// Backward scans start high and end low. Either bound can be unbounded.
 #[derive(Clone, Copy)]
 pub struct Scan<'a> {
     /// The section whose cells the scan walks.
@@ -202,61 +201,31 @@ pub struct Scan<'a> {
 
     /// The edge the scan starts walking from (low side forward, high side
     /// backward).
-    pub start: ScanEdge<&'a Coordinate>,
+    pub start: Bound<&'a [u8]>,
 
     /// The direction the scan walks from `start`.
     pub dir: Direction,
 
     /// The edge the scan stops at (high side forward, low side backward).
-    pub end: ScanEdge<&'a Coordinate>,
+    pub end: Bound<&'a [u8]>,
 
-    /// The optional maximum number of cells to yield.
-    pub limit: Option<usize>,
+    /// The preferred size of the first fetch. A backend sizes its first page or
+    /// batch from it and grows later fetches. It never limits results.
+    pub fetch_hint: Option<NonZeroUsize>,
 }
 
 impl Scan<'_> {
     /// The scan's direction-relative edges resolved to absolute `(low, high)`:
     /// forward keeps `(start, end)`, backward swaps to `(end, start)`.
     #[must_use]
-    pub fn low_high(&self) -> (ScanEdge<&Coordinate>, ScanEdge<&Coordinate>) {
-        match self.dir {
-            Direction::Forward => (self.start, self.end),
-            Direction::Backward => (self.end, self.start),
-        }
+    pub fn low_high(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        self.dir.orient(self.start, self.end)
     }
 
-    /// Whether `coordinate` lies within the scan's coordinate range, accounting
-    /// for direction and bound exclusivity.
-    ///
-    /// One of three equivalent range predicates — this one (used by the
-    /// in-memory and overlay legs), the Cassandra hand-roll (CQL comparators
-    /// plus `past_end`), and the test oracle `in_scan_range`. Their parity is
-    /// pinned by the backend-generic property test `run_bottom_scan_trace`,
-    /// which runs one generator against both `MemoryCellStore` and a live
-    /// `CassandraStore` under the shared oracle across the full
-    /// Direction × exclusivity space, so a one-sided edit fails the suite.
+    /// Tests whether a coordinate lies within the bounds in scan order.
     #[must_use]
     pub fn contains(&self, coordinate: &Coordinate) -> bool {
-        let (low, high) = self.low_high();
-        above_low(coordinate, low) && below_high(coordinate, high)
-    }
-}
-
-/// Whether `coordinate` is at or above the low `edge`.
-fn above_low(coordinate: &Coordinate, edge: ScanEdge<&Coordinate>) -> bool {
-    match edge {
-        ScanEdge::Included(lo) => coordinate >= lo,
-        ScanEdge::Excluded(lo) => coordinate > lo,
-        ScanEdge::Unbounded => true,
-    }
-}
-
-/// Whether `coordinate` is at or below the high `edge`.
-fn below_high(coordinate: &Coordinate, edge: ScanEdge<&Coordinate>) -> bool {
-    match edge {
-        ScanEdge::Included(hi) => coordinate <= hi,
-        ScanEdge::Excluded(hi) => coordinate < hi,
-        ScanEdge::Unbounded => true,
+        RangeBounds::<[u8]>::contains(&self.low_high(), coordinate.as_bytes())
     }
 }
 

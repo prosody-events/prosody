@@ -28,51 +28,62 @@
 //!
 //! # Mid-handler durability
 //!
-//! Every collection handle exposes `commit()` and `rollback()`. Value, Map, and
-//! Deque all do, and every future collection kind must too. The contract stays
-//! here rather than on `Collection::commit` and `Collection::rollback`: those
-//! two are `pub(crate)`, so the public handle docs cannot link to them.
+//! Every collection handle exposes `commit()` and `rollback()`. Value, Map,
+//! Set, and Deque all do, and every future collection kind must too. The
+//! contract stays here rather than on `Collection::commit` and
+//! `Collection::rollback`: those two are `pub(crate)`, so the public handle
+//! docs cannot link to them.
 //!
-//! `commit()` durably commits the collection's buffered changes mid-handler, so
-//! they survive a restart after failure. A large or complex handler keeps
-//! incremental progress with it. It writes every currently-buffered op straight
-//! to committed state and drops it from the dirty buffer, so a multi-cell kind
-//! commits data and bookkeeping together. Handler idempotence across the resume
-//! is the contract.
+//! `commit()` makes the changes of one collection durable. It first flushes
+//! the held work of the attempt. Then it stages the collection's buffered
+//! changes and promotes them at once, under a new stage id, so they survive a
+//! restart after a failure. A `ReadCommitted` collection stages atomically, so
+//! a multi-cell kind commits data and bookkeeping together.
+//!
+//! A `ReadUncommitted` collection writes its resolved values directly. A
+//! handler that does large work can keep its progress this way. The handler
+//! must give the same result when it runs again.
 //!
 //! The guarantee is **at-least-once**. A committed write is durable and visible
-//! at once, and no rollback reaches it. Ops buffered *after* the commit ride
-//! the normal stage→settle path. This is **orthogonal to
-//! [`CommitMode`](crate::state::CommitMode)**, which governs only how
-//! *un-committed* writes settle at the event boundary. A committed write on a
-//! `ReadCommitted` collection is externally visible at once, and it survives an
-//! event abort.
+//! at once, and no rollback reaches it. In a run, the commit also commits the
+//! writes of the run's earlier calls to the collection. If the run then
+//! splits, a replayed message can see the committed writes of later messages.
+//! A handler that must replay on its own state alone does not commit in a
+//! run.
 //!
-//! `rollback()` discards the collection's buffered uncommitted ops — cells and
-//! dirty clear markers alike. Reads revert to the last `commit()`, or to the
-//! pre-event committed value if there was none. **It cannot cross a `commit()`
-//! floor.** The settle boundary also rolls back staged provisional cells, but
-//! that is a different, framework-only step after the handler returns.
+//! Ops that the handler buffers after the commit are staged and settled at the
+//! end of the event in the normal way. This is **orthogonal to
+//! [`CommitMode`](crate::state::CommitMode)**, which governs only how
+//! *un-committed* writes settle at the event boundary.
+//!
+//! A dropped commit cancels only its wait: its steps run to their end.
+//!
+//! `rollback()` discards the collection's buffered uncommitted ops of the
+//! current call, cells and dirty clear markers alike. Reads revert to the
+//! last `commit()`, to the writes of the run's earlier calls, or to the
+//! pre-event committed value. `rollback()` cannot undo a write that an earlier
+//! `commit()` made durable. The settle boundary also restores staged
+//! provisional cells. That framework step runs after the handler returns.
 
-use crate::codec::{Codec, SerializeBufGuard};
+use crate::codec::Codec;
 use crate::state::access::StateAccessError;
-use crate::state::cell_key::{CellKey, Scan, Section};
+use crate::state::cell_key::Section;
 use crate::state::descriptor::{
-    CellCodecError, CellResolver, CellStateError, CellType, CollectionSpec, ContextOf, FromSession,
-    KeyOf, ResolvedOf, StructuralIdentity, WriteOf,
+    CellCodecError, CellResolver, CellStateError, CellType, CollectionSpec, ContextOf, FanoutOf,
+    FromSession, ResolvedOf, StructuralIdentity, WriteOf,
 };
-use crate::state::order_codec::OrderedKeyCodec;
+use crate::state::fanout::Fanout;
 use crate::state::registry::CollectionDef;
-use crate::state::store::{CellBuffer, CoordinateBatch};
+use crate::state::store::CellBuffer;
 use crate::state::{RESOLVE_FANOUT, StateName, StateType, StoreOutcome};
 use bytes::Bytes;
 use educe::Educe;
-use futures::stream::{Stream, StreamExt, TryStreamExt, iter};
-use std::future::Future;
+use futures::stream::{StreamExt, TryStreamExt, iter};
+use std::future::{Future, ready};
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use tokio::task::coop::cooperative;
 
+mod address;
 mod operation;
 pub(crate) mod owner;
 mod stream;
@@ -80,210 +91,20 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use address::{CellAddress, CellFamily};
 pub(crate) use operation::{
     JOURNAL_INLINE, Mutation, MutationJournal, ReadOperation, WriteOperation,
 };
 pub(crate) use prosody_macros::{collection_layout, collection_methods};
-pub(crate) use stream::{CoordinatePlan, Plan, RangePlan};
+pub(crate) use stream::{Plan, StreamProjection};
 
-/// Framework-internal engine authority: admission, the raw byte reads,
-/// mutation replay, and the mid-handler durable pair.
-///
-/// These traits carry `pub` only to keep the public session bounds above them
-/// from tripping `private_bounds`. The module's own `pub(crate)` visibility is
-/// the seal. Downstream code can project and bound `S::Engine`, but it cannot
-/// name the traits. Their associated functions are therefore uncallable, and no
-/// outside type can claim to have acquired owner admission.
-///
-/// A private *supertrait* of a public trait would not seal a callable command,
-/// because Rust permits that call through the public subtrait. Every command
-/// that carries authority therefore lives one layer below anything a caller can
-/// name.
-pub(crate) mod sealed {
-    use super::{
-        Bytes, CellBuffer, CellKey, CollectionDef, CoordinateBatch, MutationJournal, Scan, Section,
-        StateAccessError, StateName, StateType, StoreOutcome, Stream, StructuralIdentity,
-    };
-    use std::future::Future;
-    use std::ops::DerefMut;
-
-    /// The engine a session type binds. Selecting the engine is what makes
-    /// owner and published-reader behavior a compile-time choice rather than a
-    /// runtime branch.
-    pub trait Session: Sized {
-        /// This session's engine.
-        type Engine: ReadEngine<Self>;
-    }
-
-    /// A session whose engine can also mutate. `WriteOperation` exists only
-    /// for these, so "mutate through read admission" is unrepresentable.
-    pub trait WritableSession: Session<Engine: WriteEngine<Self>> {}
-
-    /// The read half of one engine: how an invocation acquires its state and
-    /// how it reads one cell's visible committed bytes through it.
-    pub trait ReadEngine<S: ?Sized> {
-        /// The per-invocation state: the owner's gate permit, or the reader's
-        /// operation-local source selection.
-        type ReadInner<'a>: Send
-        where
-            S: 'a;
-
-        /// The owned state a managed stream plan carries out of the invocation
-        /// that built it. The owner keeps nothing (each chunk reacquires
-        /// admission); the reader keeps its selected source, so a chunk resumes
-        /// on exactly the source the planning command chose.
-        type Plan: Clone + Send + Sync + 'static;
-
-        /// Validates the collection named `name` against this engine's
-        /// authority and returns its canonical name. The owner validates
-        /// registration and structural identity against the registry; the
-        /// published reader consumes the validation its source acquisition
-        /// already performed.
-        ///
-        /// # Errors
-        ///
-        /// Whatever the engine's validation refuses — for the owner, an
-        /// unregistered name or a structural-identity mismatch.
-        fn verify_registration(
-            session: &S,
-            name: &'static str,
-            state_type: StateType,
-            identity: &StructuralIdentity,
-        ) -> Result<StateName, StateAccessError>;
-
-        /// The collection's operational settings **as this engine sees them**;
-        /// each impl documents its own source. Captured once at bind, so every
-        /// configuration query inside a scoped operation answers from one
-        /// snapshot.
-        fn collection_def(session: &S, state_type: StateType, name: &StateName) -> CollectionDef;
-
-        /// Acquires this invocation's read state.
-        fn begin_read(session: &S) -> impl Future<Output = Self::ReadInner<'_>> + Send;
-
-        /// Reads one cell's visible committed bytes, advancing the
-        /// invocation's state (the reader pins its source here).
-        fn read_point(
-            session: &S,
-            inner: &mut Self::ReadInner<'_>,
-            state_type: StateType,
-            name: &StateName,
-            cell: &CellKey,
-        ) -> impl Future<Output = Result<Option<Bytes>, StateAccessError>> + Send;
-
-        /// Reads one section's `batch` in one lower hop, index-aligned to
-        /// `batch`, advancing the invocation's state exactly as
-        /// [`Self::read_point`] does.
-        fn read_batch(
-            session: &S,
-            inner: &mut Self::ReadInner<'_>,
-            state_type: StateType,
-            name: &StateName,
-            section: Section,
-            batch: &CoordinateBatch,
-        ) -> impl Future<Output = Result<CellBuffer<Option<Bytes>>, StateAccessError>> + Send;
-
-        /// Freezes this invocation's state into the plan a managed stream
-        /// driver runs on. Total: there is no unplannable invocation, so no
-        /// driver carries an unreachable arm.
-        fn capture(inner: &Self::ReadInner<'_>) -> Self::Plan;
-
-        /// Re-enters an invocation under a captured plan — one coordinate
-        /// chunk's admission. The owner reacquires the gate here, which is what
-        /// keeps a coordinate stream free of a gate hold across a yield.
-        fn resume<'a>(
-            session: &'a S,
-            plan: &Self::Plan,
-        ) -> impl Future<Output = Self::ReadInner<'a>> + Send;
-
-        /// Pages a durable range under a captured plan, gate-free — the range
-        /// driver's only lower hop, and the one command that cannot repair.
-        fn page<'a>(
-            session: &'a S,
-            plan: &'a Self::Plan,
-            state_type: StateType,
-            name: &'a StateName,
-            scan: Scan<'a>,
-        ) -> impl Stream<Item = Result<(CellKey, Bytes), StateAccessError>> + Send + 'a;
-
-        /// The per-emission fence a managed stream runs after every source
-        /// completion, before the item or error escapes. Vacuous on the
-        /// published reader, which has no attempt to leak past.
-        ///
-        /// # Errors
-        ///
-        /// [`StateAccessError::Terminated`] once the stream outlived its
-        /// dispatch attempt.
-        fn fence(session: &S) -> Result<(), StateAccessError>;
-    }
-
-    /// The write half of one engine: admission, the final fence, journal
-    /// replay, and the mid-handler durable pair.
-    pub trait WriteEngine<S: ?Sized>: ReadEngine<S> {
-        /// The per-invocation write state. `DerefMut` to the read state is the
-        /// one-way relation from write admission to the read admission it
-        /// subsumes — which is how a write operation reuses the read driver
-        /// unchanged, with no runtime variant and no inverse conversion.
-        type WriteInner<'a>: DerefMut<Target = Self::ReadInner<'a>> + Send
-        where
-            S: 'a;
-
-        /// Acquires this invocation's write state.
-        ///
-        /// # Errors
-        ///
-        /// Whatever the engine's admission refuses — for the owner, a stale
-        /// attempt, a closed session, or termination.
-        fn begin_write(
-            session: &S,
-        ) -> impl Future<Output = Result<Self::WriteInner<'_>, StateAccessError>> + Send;
-
-        /// Rechecks admission at the end of the invocation, immediately before
-        /// replay.
-        ///
-        /// # Errors
-        ///
-        /// As [`Self::begin_write`].
-        fn validate_write(
-            session: &S,
-            inner: &Self::WriteInner<'_>,
-        ) -> Result<(), StateAccessError>;
-
-        /// Replays a validated journal into the event overlay. Synchronous and
-        /// infallible by contract: there is no suspension point between the
-        /// fence and the last staged mutation.
-        fn apply(
-            session: &S,
-            state_type: StateType,
-            name: &StateName,
-            inner: &Self::WriteInner<'_>,
-            journal: MutationJournal,
-        );
-
-        /// Durably commits the collection's buffered changes mid-invocation.
-        ///
-        /// # Errors
-        ///
-        /// Admission refusal, or a store failure.
-        fn commit(
-            session: &S,
-            state_type: StateType,
-            name: &StateName,
-        ) -> impl Future<Output = Result<StoreOutcome, StateAccessError>> + Send;
-
-        /// Discards the collection's buffered changes mid-invocation.
-        fn rollback(
-            session: &S,
-            state_type: StateType,
-            name: &StateName,
-        ) -> impl Future<Output = StoreOutcome> + Send;
-    }
-}
+pub(crate) mod sealed;
 
 /// Seals [`CollectionSpec`](crate::state::descriptor::CollectionSpec): the
 /// layout macro emits this marker, so a collection kind cannot exist without a
 /// declared durable layout.
 pub(crate) mod sealed_spec {
-    /// The seal marker; see the module item's doc.
+    /// The attempt stage marker; see the module item's doc.
     pub trait SealedSpec {}
 }
 
@@ -403,45 +224,6 @@ pub(crate) const fn spec_matches<S: CollectionSpec>(entry: LayoutEntry) -> bool 
     )
 }
 
-/// A declared cell family: the layout it belongs to, the durable section it
-/// addresses, and the cell type it stores.
-///
-/// A command's family argument is checked against the operation's own layout,
-/// so a family borrowed from another collection does not compile even when its
-/// section and cell type happen to match. Tokens carry no collection or
-/// session identity, allocate nothing, and are mintable only by the layout
-/// macro — an undeclared section is unaddressable.
-pub(crate) struct CellFamily<L, T> {
-    section: Section,
-    _type: PhantomData<fn() -> (L, T)>,
-}
-
-// Manual, so a family token does not inherit `L: Copy` / `T: Copy` bounds from
-// a derive.
-impl<L, T> Copy for CellFamily<L, T> {}
-
-impl<L, T> Clone for CellFamily<L, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<L, T> CellFamily<L, T> {
-    /// Declares the family at durable section `id`. Called only from generated
-    /// layout code.
-    pub(crate) const fn declare(id: i8) -> Self {
-        Self {
-            section: Section::new(id),
-            _type: PhantomData,
-        }
-    }
-
-    /// The durable section this family addresses.
-    pub(crate) const fn section(self) -> Section {
-        self.section
-    }
-}
-
 /// A session bound to exactly one registered collection with layout `L`.
 ///
 /// Construction is the validation: the owner path checks registration and
@@ -522,6 +304,21 @@ impl<S: StateSession, L> Collection<S, L> {
         })
     }
 
+    /// Hands `value` to its resolver's [`CellResolver::retain`]. The future
+    /// takes no session gate and does not borrow `value`, so it runs
+    /// concurrently with the write that stages `value`.
+    pub(crate) fn retain<'a, T>(
+        &'a self,
+        value: &WriteOf<'_, T>,
+    ) -> impl Future<Output = ()> + Send + use<'a, S, L, T>
+    where
+        T: CellType,
+        for<'s> ContextOf<'s, T>: FromSession<'s, S>,
+    {
+        let ctx = <ContextOf<'a, T> as FromSession<'a, S>>::from_session(&self.session);
+        <T::Resolver as CellResolver>::retain(ctx, value)
+    }
+
     /// Runs `f` as one scoped read invocation.
     ///
     /// Both of the operation's lifetimes are higher-ranked: the closure must
@@ -565,205 +362,42 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     /// Durably commits this collection's buffered changes mid-handler. The
     /// module's mid-handler durability section states the contract.
     ///
-    /// Within the batch budget the drained cells ride one atomic
-    /// same-partition batch. An over-budget commit splits into the fewest
-    /// batches that fit. The write is marker-free, so a crash mid-split can
-    /// leave a torn committed write that the store cannot reconstruct. That is
-    /// the over-budget residual on the collection-grain atomicity invariant,
-    /// stated in the [`store`](crate::state::store) module. Only the idempotent
-    /// handler re-run repairs it, by re-issuing the same ops. The bottom store
-    /// resolves any standing clears-bearing marker before the write lands, so a
-    /// stale clear's replay cannot erase it.
-    ///
     /// # Errors
     ///
-    /// Admission refusal, or a store failure.
+    /// An admission refusal, a failed flush of the held work, or the store's
+    /// rejection of the stage. `Terminated` when shutdown, the end of the
+    /// event, or the end of the call stops a step.
     pub(crate) async fn commit(&self) -> Result<StoreOutcome, StateAccessError> {
         <S::Engine as sealed::WriteEngine<S>>::commit(&self.session, self.state_type, &self.name)
             .await
     }
 
-    /// Discards this collection's buffered uncommitted ops mid-handler. It is
-    /// [`commit`](Self::commit) minus the durable write: the same
-    /// whole-collection drain, to nothing. The module's mid-handler durability
-    /// section states the contract.
+    /// Discards this collection's buffered uncommitted ops of the current
+    /// call mid-handler, and writes nothing durable. The module's mid-handler
+    /// durability section states the contract.
     ///
-    /// It is async because it joins the session operation gate. A buffer drain
-    /// that raced the commit's snapshot→write→drain could otherwise persist a
-    /// partial set that no serial order explains.
+    /// It is async because it joins the session operation gate. A drain that
+    /// runs during the stage, promote, and drain of a commit could otherwise
+    /// persist a partial set that no serial order explains.
     ///
     /// It is still infallible, because it touches only the in-memory dirty
-    /// buffer. Two sessions discard nothing and return
-    /// [`StoreOutcome::NoOp`]: a terminated one (the partition shuts down, or
-    /// the event is cancelled) and a **closed** one (the settle boundary
-    /// already snapshotted it). That is the containment every other command
-    /// gets from the live guard and the gate's closure check. The infallible
-    /// signature cannot surface an error, so it reads as a `NoOp`. It stops a
-    /// stale clone that outlived its event from draining a later same-key
-    /// event's buffer.
+    /// store. A terminated session and a closed session discard nothing and
+    /// return [`StoreOutcome::NoOp`]. A session terminates when the partition
+    /// shuts down or the event is cancelled. The attempt stage or the settle
+    /// boundary closes a session.
+    ///
+    /// Every other command gets the same containment from the live guard and
+    /// the closure check of the gate. The signature cannot return an error, so
+    /// it returns `NoOp`. This stops a stale clone from draining the buffer of
+    /// a later event for the same key.
     pub(crate) async fn rollback(&self) -> StoreOutcome {
         <S::Engine as sealed::WriteEngine<S>>::rollback(&self.session, self.state_type, &self.name)
             .await
     }
 }
 
-/// The read commands every scoped operation offers. Implemented by both
-/// operation types, so one collection algorithm serves the owner session and
-/// the published reader.
-///
-/// Every command takes `&mut self`: one public invocation is one explicit
-/// top-to-bottom algorithm, and overlapping commands do not compile. Commands
-/// that need concurrency provide it internally, after taking the one borrow.
-pub(crate) trait CollectionRead: sealed_ops::CollectionOperation {
-    /// The bound session type, which the resolver context is extracted from.
-    type Session: StateSession;
-
-    /// The layout brand every family argument is checked against.
-    type Layout;
-
-    /// The collection's canonical name — the operation-span field and the
-    /// subject of a collection's degrade warnings.
-    fn name(&self) -> &StateName;
-
-    /// Whether the collection carries a durable TTL. Read from the binding's
-    /// captured settings; no I/O.
-    fn has_ttl(&self) -> bool;
-
-    /// The Map keyset bound: how many live distinct keys a map tracks before
-    /// overflowing to the full-section scan. Read from the binding's captured
-    /// settings; no I/O.
-    fn keyset_limit(&self) -> usize;
-
-    /// The Deque push cap. A push evicts from the far end above this many
-    /// window slots. `None` means unbounded. Reads the binding's captured
-    /// settings, with no I/O.
-    ///
-    /// Only a write calls it today, as with [`has_ttl`](Self::has_ttl). Both
-    /// stay here so the three binding-config accessors read as one group, and
-    /// a read does call [`keyset_limit`](Self::keyset_limit).
-    fn capacity(&self) -> Option<NonZeroUsize>;
-
-    /// Reads, decodes, and resolves the visible value at `key`.
-    ///
-    /// # Errors
-    ///
-    /// An access error from the engine, a codec error (Permanent) when the
-    /// cell bytes do not decode, or a resolution error from the resolver.
-    fn get<T>(
-        &mut self,
-        family: CellFamily<Self::Layout, T>,
-        key: &KeyOf<T>,
-    ) -> impl Future<Output = Result<Option<ResolvedOf<T>>, CellStateError<CellCodecError<T>>>> + Send
-    where
-        T: CellType,
-        for<'s> ContextOf<'s, T>: FromSession<'s, Self::Session>;
-
-    /// Reads, decodes, and resolves `keys` as one aligned batch: `result[i]`
-    /// answers `keys[i]`, duplicates are answered per position, and an absent
-    /// cell reads `None`.
-    ///
-    /// The lower reads are sub-batched and sequential (two repair-capable owner
-    /// reads must not race one collection's marker); the typed resolves fan out
-    /// across the whole call in an order-preserving window.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::get`].
-    fn get_many<T>(
-        &mut self,
-        family: CellFamily<Self::Layout, T>,
-        keys: &[KeyOf<T>],
-    ) -> impl Future<
-        Output = Result<CellBuffer<Option<ResolvedOf<T>>>, CellStateError<CellCodecError<T>>>,
-    > + Send
-    where
-        T: CellType,
-        for<'s> ContextOf<'s, T>: FromSession<'s, Self::Session>;
-
-    /// Whether a stored cell exists at `key`, **without decoding its value or
-    /// running the resolver**. The guarantee is "no decode, no resolve", not
-    /// "no I/O": a cold cache still reaches the store.
-    ///
-    /// # Errors
-    ///
-    /// An access error from the engine.
-    fn contains<T: CellType>(
-        &mut self,
-        family: CellFamily<Self::Layout, T>,
-        key: &KeyOf<T>,
-    ) -> impl Future<Output = Result<bool, StateAccessError>> + Send;
-}
-
-/// The mutation commands, implemented only by the write operation.
-///
-/// `set` and `clear` are synchronous. They encode and stage, and do no I/O, so
-/// a future would add a suspension point without work. `set` can fail only at
-/// typed encoding, and a point clear cannot fail after admission.
-/// [`take`](Self::take) is the one exception, because it reads first.
-pub(crate) trait CollectionWrite: CollectionRead {
-    /// Reads, decodes, and resolves the value at `key`, then stages a clear of
-    /// that cell. This is the one supported read-then-mutate composite.
-    ///
-    /// The read completes first. A read error stages nothing. `Ok(None)` still
-    /// clears the addressed residue.
-    ///
-    /// The trait declares this method and gives no default body. A default body
-    /// over an opaque `Self` cannot prove the returned future `Send` for its
-    /// `&mut Self` and `&KeyOf<T>` captures.
-    ///
-    /// # Errors
-    ///
-    /// As [`CollectionRead::get`].
-    fn take<T>(
-        &mut self,
-        family: CellFamily<Self::Layout, T>,
-        key: &KeyOf<T>,
-    ) -> impl Future<Output = Result<Option<ResolvedOf<T>>, CellStateError<CellCodecError<T>>>> + Send
-    where
-        T: CellType,
-        for<'s> ContextOf<'s, T>: FromSession<'s, Self::Session>;
-
-    /// Stages a write of `value` at `key`.
-    ///
-    /// # Errors
-    ///
-    /// A codec error (Permanent) when the value fails to encode.
-    fn set<T: CellType>(
-        &mut self,
-        family: CellFamily<Self::Layout, T>,
-        key: &KeyOf<T>,
-        value: WriteOf<'_, T>,
-    ) -> Result<(), CellStateError<CellCodecError<T>>>;
-
-    /// Stages a clear of the cell at `key`.
-    fn clear<T: CellType>(&mut self, family: CellFamily<Self::Layout, T>, key: &KeyOf<T>);
-
-    /// Stages an absence over the collection's **whole declared layout** — one
-    /// payload-free journal entry that expands to every active and reserved
-    /// section at merge, so a removed family's legacy rows are erased too. From
-    /// this program point the collection reads empty, and later commands in the
-    /// same invocation repopulate it.
-    fn clear_collection(&mut self)
-    where
-        Self::Layout: CollectionLayout;
-}
-
-/// Seals the author-facing command traits: they are implemented for the two
-/// operation types and nothing else, so a helper bounded by them can only ever
-/// receive real admission.
-pub(crate) mod sealed_ops {
-    /// The seal marker; see the module item's doc.
-    pub trait CollectionOperation {}
-}
-
-/// The full cell address for `key` in `family` — the sole place a collection's
-/// typed key is lowered to its order-preserving coordinate.
-fn cell_key<L, T: CellType>(family: CellFamily<L, T>, key: &KeyOf<T>) -> CellKey {
-    CellKey {
-        section: family.section(),
-        coordinate: <T::Key as OrderedKeyCodec>::encode(key),
-    }
-}
+mod commands;
+pub(crate) use commands::{CollectionRead, CollectionWrite, sealed_ops};
 
 /// Decodes and resolves raw cell bytes into the exposed application value.
 ///
@@ -779,7 +413,7 @@ fn cell_key<L, T: CellType>(family: CellFamily<L, T>, key: &KeyOf<T>) -> CellKey
 pub(in crate::state) fn resolve_cell<'a, S, T>(
     session: &'a S,
     bytes: Bytes,
-) -> impl Future<Output = Result<ResolvedOf<T>, CellStateError<CellCodecError<T>>>> + Send + 'a
+) -> impl Future<Output = Result<ResolvedOf<T>, CellStateError<CellCodecError<T>>>> + Send + use<'a, S, T>
 where
     S: StateSession,
     T: CellType,
@@ -794,11 +428,9 @@ where
 }
 
 /// Decodes and resolves an aligned batch of raw cell slots into the exposed
-/// application values, preserving input order. The resolves — the expensive
-/// half, potentially a loader read per cell — fan out across the WHOLE batch
-/// through an ordered [`buffered`](StreamExt::buffered) window of
-/// [`RESOLVE_FANOUT`], so a batch's resolves overlap instead of serializing per
-/// sub-batch.
+/// application values, preserving input order. The cell type's
+/// [`FanoutOf`] runs the resolves across the whole batch. The answer buffer
+/// is sized once to the batch length.
 ///
 /// # Errors
 ///
@@ -813,44 +445,36 @@ where
     T: CellType,
     for<'s> ContextOf<'s, T>: FromSession<'s, S>,
 {
-    iter(bytes)
-        .map(|slot| {
-            cooperative(async move {
-                match slot {
-                    Some(raw) => Ok::<_, CellStateError<CellCodecError<T>>>(Some(
-                        resolve_cell::<S, T>(session, raw).await?,
-                    )),
-                    None => Ok(None),
-                }
-            })
+    let len = bytes.len();
+    let futures = iter(bytes).map(|slot| {
+        cooperative(async move {
+            match slot {
+                Some(raw) => Ok::<_, CellStateError<CellCodecError<T>>>(Some(
+                    resolve_cell::<S, T>(session, raw).await?,
+                )),
+                None => Ok(None),
+            }
         })
-        .buffered(RESOLVE_FANOUT)
-        .try_collect()
+    });
+    <FanoutOf<T> as Fanout>::drive(futures, RESOLVE_FANOUT)
+        .try_fold(CellBuffer::with_capacity(len), |mut values, value| {
+            values.push(value);
+            ready(Ok(values))
+        })
         .await
 }
 
-/// Decodes a cell's bytes as `C::Payload`. Parses in place when the `Bytes` is
-/// uniquely owned (zero-copy, the production path — every backend decode mints
-/// a fresh `Bytes`); falls back to a copy for a shared clone (the in-memory
-/// test backend). The single decode path every typed cell read shares.
+/// Decodes a cell's bytes as `C::Payload` through
+/// [`Codec::deserialize_bytes`]. A codec that reads shared bytes avoids a
+/// copy, and the default copies only shared bytes. The single decode path
+/// every typed cell read shares.
 pub(in crate::state) fn decode_cell<C: Codec>(cell: Bytes) -> Result<C::Payload, C::Error> {
-    match cell.try_into_mut() {
-        Ok(mut buf) => C::with_cached_local(|codec| codec.deserialize(&mut buf)),
-        Err(cell) => {
-            let mut buf = cell.to_vec();
-            C::with_cached_local(|codec| codec.deserialize(&mut buf))
-        }
-    }
+    C::with_cached_local(|codec| codec.deserialize_bytes(cell))
 }
 
-/// Encodes `payload` into the pooled, reusable serialize buffer, returning the
-/// guard so the caller hands its bytes on before the guard drops (returning the
-/// buffer to the pool). The guard owns its buffer, so it is `Send` and rides a
-/// write across an await. The single encode path every typed cell write shares.
-pub(in crate::state) fn encode_cell<C: Codec>(
-    payload: C::Payload,
-) -> Result<SerializeBufGuard, C::Error> {
-    let mut buf = SerializeBufGuard::acquire();
-    C::with_cached_local(|codec| codec.serialize(payload, &mut buf))?;
-    Ok(buf)
+/// Encodes `payload` into owned cell bytes through
+/// [`Codec::serialize_bytes`]. A codec that owns its encoded bytes returns
+/// them without a copy. The single encode path every typed cell write shares.
+pub(in crate::state) fn encode_cell<C: Codec>(payload: C::Payload) -> Result<Bytes, C::Error> {
+    C::with_cached_local(|codec| codec.serialize_bytes(payload))
 }

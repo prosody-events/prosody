@@ -1,51 +1,51 @@
 //! Order-preserving key codecs.
 //!
-//! The load-bearing contract: **clustering byte-order == logical key order**.
-//! A codec maps a logical key to a [`Coordinate`] whose unsigned lexicographic
-//! (memcmp) byte order matches the key's [`Ord`], so a forward clustering scan
-//! visits cells in ascending logical order without sorting in code. This is a
-//! *tested* contract (the per-codec monotonicity property), not a compiler
-//! proof: a non-monotone codec silently misorders scans.
+//! Encoded byte order must match logical key order. Collection scans rely on
+//! this contract to return ordered keys without a separate sort.
 
-use crate::codec::Codec;
+use crate::codec::{Codec, owned_bytes};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::cell_key::Coordinate;
+use bytes::{Bytes, BytesMut};
+use std::borrow::Borrow;
 use std::str::{Utf8Error, from_utf8};
 use thiserror::Error;
 
-/// Maps a logical key to an order-preserving [`Coordinate`] and back.
+/// Encodes borrowed keys and decodes owned keys in logical key order.
 ///
-/// Every key codec is also a [`Codec`] over the same type — the supertrait
-/// equalities pin `Payload = Key` — under the **byte-identity law**:
-/// `serialize` writes exactly `encode`'s bytes and `deserialize` is `decode`.
-/// A key can therefore ride as a cell *payload* with no adapter, and
-/// [`Codec::FORMAT_ID`] is the one
-/// durable token a key encoding freezes into a collection's identity.
+/// `Key` is the owned form and `Borrowed` is the input form. UTF-8 keys use
+/// `String` and `str`.
+/// [`Borrow`] requires both forms to have the same ordering.
 ///
-/// The invariants every impl must satisfy (enforced by the per-codec
-/// monotonicity and byte-identity property tests, not the type system):
-/// - **Order preservation:** `a.cmp(b) ==
-///   encode(a).as_bytes().cmp(encode(b).as_bytes())`.
-/// - **Key round-trip:** `decode(encode(k).as_bytes()) == Ok(k)`.
-/// - **Byte round-trip:** for any `b` a codec itself produced,
-///   `encode(&decode(b)?).as_bytes() == b`. This is what makes a typed scan
-///   durable-compatible: decoding a stored coordinate and re-encoding it
-///   reproduces the exact stored bytes.
-/// - **Byte identity:** `serialize(k)` appends exactly `encode(k).as_bytes()`.
-///   Held by construction when `serialize`/`deserialize` delegate to
-///   `encode`/`decode`, as every impl here does.
+/// Each implementation must satisfy these invariants:
+/// - Encoded byte order equals logical key order.
+/// - `decode(encode(key.borrow()).as_bytes())` returns the original owned key.
+/// - Decoding and re-encoding a coordinate preserves its bytes.
+/// - [`Codec`] serializes a key to the same bytes as `encode`.
+///
+/// [`Codec::FORMAT_ID`] identifies these bytes in the durable collection
+/// identity.
 pub trait OrderedKeyCodec: Codec<Payload = Self::Key, Error = KeyCodecError> {
-    /// The logical key type, ordered to match its encoded byte order.
-    ///
-    /// `Send + Sync + 'static`, not merely `Ord`: a typed scan yields the
-    /// decoded key in a `Send` stream (so it must be `Send`), and a key can
-    /// ride as a [`Codec`] payload (so it must be
-    /// `Sync + 'static`). Every real key (`String`, `i64`, `u64`, `()`)
-    /// already satisfies it.
-    type Key: Ord + Send + Sync + 'static;
+    /// The owned key returned by decoders and streams.
+    type Key: Borrow<Self::Borrowed> + Ord + Send + Sync + 'static;
+
+    /// The key view accepted by point operations and query bounds.
+    type Borrowed: Ord + Sync + ?Sized + 'static;
 
     /// Encodes a key to its order-preserving bytes.
-    fn encode(key: &Self::Key) -> Coordinate;
+    fn encode(key: &Self::Borrowed) -> Coordinate;
+
+    /// Appends a borrowed key to reusable encoding storage.
+    /// The output must match both `encode` and `Codec::serialize_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key cannot be encoded.
+    fn serialize_key(
+        &mut self,
+        key: &Self::Borrowed,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError>;
 
     /// Decodes order-preserving bytes back to the logical key.
     ///
@@ -54,6 +54,13 @@ pub trait OrderedKeyCodec: Codec<Payload = Self::Key, Error = KeyCodecError> {
     /// Returns [`KeyCodecError`] when the bytes are not a valid encoding (wrong
     /// length, invalid UTF-8).
     fn decode(bytes: &[u8]) -> Result<Self::Key, KeyCodecError>;
+}
+
+/// An ordered codec whose key prefixes are encoded byte prefixes.
+pub trait PrefixKeyCodec: OrderedKeyCodec {
+    /// Tests whether `key` starts with `prefix`.
+    /// The answer must equal the byte prefix test of the encoded keys.
+    fn starts_with(key: &Self::Borrowed, prefix: &Self::Borrowed) -> bool;
 }
 
 /// The unit address: the single cell of a one-cell collection, at the empty
@@ -72,10 +79,19 @@ pub trait OrderedKeyCodec: Codec<Payload = Self::Key, Error = KeyCodecError> {
 pub struct UnitKey;
 
 impl OrderedKeyCodec for UnitKey {
+    type Borrowed = ();
     type Key = ();
 
-    fn encode((): &Self::Key) -> Coordinate {
+    fn encode((): &Self::Borrowed) -> Coordinate {
         Coordinate::empty()
+    }
+
+    fn serialize_key(
+        &mut self,
+        key: &Self::Borrowed,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError> {
+        self.serialize_ref(key, buf)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self::Key, KeyCodecError> {
@@ -92,6 +108,7 @@ impl OrderedKeyCodec for UnitKey {
 
 /// The payload half of `UnitKey` — delegates to `encode`/`decode`, so the
 /// byte-identity law on [`OrderedKeyCodec`] holds by construction.
+/// Every input form writes or checks zero bytes.
 impl Codec for UnitKey {
     type Error = KeyCodecError;
     type Payload = ();
@@ -102,12 +119,16 @@ impl Codec for UnitKey {
         Self::decode(buf)
     }
 
-    fn serialize(
+    fn deserialize_bytes(&mut self, buf: Bytes) -> Result<Self::Payload, KeyCodecError> {
+        Self::decode(&buf)
+    }
+
+    fn serialize_ref(
         &mut self,
-        payload: Self::Payload,
+        payload: &Self::Payload,
         buf: &mut Vec<u8>,
     ) -> Result<(), KeyCodecError> {
-        buf.extend_from_slice(Self::encode(&payload).as_bytes());
+        buf.extend_from_slice(Self::encode(payload).as_bytes());
         Ok(())
     }
 }
@@ -116,7 +137,7 @@ impl Codec for UnitKey {
 ///
 /// Flipping the sign bit maps `i64::MIN..=i64::MAX` onto `u64::MIN..=u64::MAX`,
 /// so the big-endian bytes compare by memcmp in signed order. Inverse:
-/// [`order_preserving_i64_decode`]. This is the Deque index encoding.
+/// [`order_preserving_i64_decode`]. [`I64KeyCodec`] writes these bytes.
 #[must_use]
 pub fn order_preserving_i64(value: i64) -> [u8; 8] {
     ((value as u64) ^ (1 << 63)).to_be_bytes()
@@ -134,10 +155,20 @@ pub fn order_preserving_i64_decode(bytes: [u8; 8]) -> i64 {
 pub struct Utf8KeyCodec;
 
 impl OrderedKeyCodec for Utf8KeyCodec {
+    type Borrowed = str;
     type Key = String;
 
-    fn encode(key: &Self::Key) -> Coordinate {
-        Coordinate::from_bytes(key.clone().into_bytes())
+    fn encode(key: &Self::Borrowed) -> Coordinate {
+        Coordinate::from_bytes(key.as_bytes().to_vec())
+    }
+
+    fn serialize_key(
+        &mut self,
+        key: &Self::Borrowed,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError> {
+        buf.extend_from_slice(key.as_bytes());
+        Ok(())
     }
 
     fn decode(bytes: &[u8]) -> Result<Self::Key, KeyCodecError> {
@@ -145,8 +176,15 @@ impl OrderedKeyCodec for Utf8KeyCodec {
     }
 }
 
+impl PrefixKeyCodec for Utf8KeyCodec {
+    fn starts_with(key: &str, prefix: &str) -> bool {
+        key.starts_with(prefix)
+    }
+}
+
 /// The payload half of `Utf8KeyCodec` — delegates to `encode`/`decode`, so the
 /// byte-identity law on [`OrderedKeyCodec`] holds by construction.
+/// Owned operations move the string allocation. Borrowed operations copy bytes.
 impl Codec for Utf8KeyCodec {
     type Error = KeyCodecError;
     type Payload = String;
@@ -157,13 +195,38 @@ impl Codec for Utf8KeyCodec {
         Self::decode(buf)
     }
 
+    fn deserialize_owned(&mut self, buf: BytesMut) -> Result<Self::Payload, KeyCodecError> {
+        // Ownership moves the UTF-8 allocation directly into the key string.
+        String::from_utf8(buf.into())
+            .map_err(|error| KeyCodecError::InvalidUtf8(error.utf8_error()))
+    }
+
     fn serialize(
         &mut self,
         payload: Self::Payload,
         buf: &mut Vec<u8>,
     ) -> Result<(), KeyCodecError> {
-        buf.extend_from_slice(Self::encode(&payload).as_bytes());
+        // Ownership moves the string allocation into the output when it is
+        // empty.
+        if buf.is_empty() {
+            *buf = payload.into_bytes();
+        } else {
+            buf.extend_from_slice(payload.as_bytes());
+        }
         Ok(())
+    }
+
+    fn serialize_ref(
+        &mut self,
+        payload: &Self::Payload,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError> {
+        buf.extend_from_slice(payload.as_bytes());
+        Ok(())
+    }
+
+    fn serialize_bytes(&mut self, payload: Self::Payload) -> Result<Bytes, KeyCodecError> {
+        Ok(owned_bytes(payload.into_bytes()))
     }
 }
 
@@ -172,10 +235,19 @@ impl Codec for Utf8KeyCodec {
 pub struct I64KeyCodec;
 
 impl OrderedKeyCodec for I64KeyCodec {
+    type Borrowed = i64;
     type Key = i64;
 
-    fn encode(key: &Self::Key) -> Coordinate {
+    fn encode(key: &Self::Borrowed) -> Coordinate {
         Coordinate::from_bytes(order_preserving_i64(*key).to_vec())
+    }
+
+    fn serialize_key(
+        &mut self,
+        key: &Self::Borrowed,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError> {
+        self.serialize_ref(key, buf)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self::Key, KeyCodecError> {
@@ -185,6 +257,7 @@ impl OrderedKeyCodec for I64KeyCodec {
 
 /// The payload half of `I64KeyCodec` — delegates to `encode`/`decode`, so the
 /// byte-identity law on [`OrderedKeyCodec`] holds by construction.
+/// Each serialization writes one stack array. Decoding does not allocate.
 impl Codec for I64KeyCodec {
     type Error = KeyCodecError;
     type Payload = i64;
@@ -195,12 +268,16 @@ impl Codec for I64KeyCodec {
         Self::decode(buf)
     }
 
-    fn serialize(
+    fn deserialize_bytes(&mut self, buf: Bytes) -> Result<Self::Payload, KeyCodecError> {
+        Self::decode(&buf)
+    }
+
+    fn serialize_ref(
         &mut self,
-        payload: Self::Payload,
+        payload: &Self::Payload,
         buf: &mut Vec<u8>,
     ) -> Result<(), KeyCodecError> {
-        buf.extend_from_slice(Self::encode(&payload).as_bytes());
+        buf.extend_from_slice(&order_preserving_i64(*payload));
         Ok(())
     }
 }
@@ -210,10 +287,19 @@ impl Codec for I64KeyCodec {
 pub struct U64KeyCodec;
 
 impl OrderedKeyCodec for U64KeyCodec {
+    type Borrowed = u64;
     type Key = u64;
 
-    fn encode(key: &Self::Key) -> Coordinate {
+    fn encode(key: &Self::Borrowed) -> Coordinate {
         Coordinate::from_bytes(key.to_be_bytes().to_vec())
+    }
+
+    fn serialize_key(
+        &mut self,
+        key: &Self::Borrowed,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), KeyCodecError> {
+        self.serialize_ref(key, buf)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self::Key, KeyCodecError> {
@@ -223,6 +309,7 @@ impl OrderedKeyCodec for U64KeyCodec {
 
 /// The payload half of `U64KeyCodec` — delegates to `encode`/`decode`, so the
 /// byte-identity law on [`OrderedKeyCodec`] holds by construction.
+/// Each serialization writes one stack array. Decoding does not allocate.
 impl Codec for U64KeyCodec {
     type Error = KeyCodecError;
     type Payload = u64;
@@ -233,12 +320,16 @@ impl Codec for U64KeyCodec {
         Self::decode(buf)
     }
 
-    fn serialize(
+    fn deserialize_bytes(&mut self, buf: Bytes) -> Result<Self::Payload, KeyCodecError> {
+        Self::decode(&buf)
+    }
+
+    fn serialize_ref(
         &mut self,
-        payload: Self::Payload,
+        payload: &Self::Payload,
         buf: &mut Vec<u8>,
     ) -> Result<(), KeyCodecError> {
-        buf.extend_from_slice(Self::encode(&payload).as_bytes());
+        buf.extend_from_slice(&payload.to_be_bytes());
         Ok(())
     }
 }
@@ -252,7 +343,7 @@ fn fixed_width_8(bytes: &[u8]) -> Result<[u8; 8], KeyCodecError> {
     })
 }
 
-/// Error decoding order-preserving key bytes.
+/// Error encoding or decoding order-preserving key bytes.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum KeyCodecError {
     /// The byte slice was not the codec's fixed key width.

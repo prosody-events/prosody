@@ -4,6 +4,9 @@
 //! metrics like execution time, success/failure rates, and error
 //! classifications without affecting the processing flow.
 //!
+//! Message telemetry represents Kafka record work. It includes message and
+//! excise records because both use the same offset lifecycle.
+//!
 //! # Execution Order
 //!
 //! **Request Path:**
@@ -12,23 +15,14 @@
 //!
 //! **Response Path:**
 //! 1. Receive result from inner layers
-//! 2. **Record handler completion** - Log success/failure and timing of the
-//!    handler invocation as observed at this layer
+//! 2. **Record handler completion**: log success or failure at the time the
+//!    handler call returned
 //! 3. Pass original result through unchanged
 //!
-//! Note: the `Succeeded`/`Failed` events recorded here reflect the outcome of
-//! the wrapped `on_message` / `on_timer` invocation as it returns to this
-//! layer. They are work-level signals only; they do NOT indicate whether the
-//! framework will treat the dispatch as final (commit) or non-final (retry of
-//! the same logical event). The framework's `FallibleHandler` invariant
-//! guarantees that for every `on_message`/`on_timer` call that runs and
-//! returns, exactly one of `after_commit` or `after_abort` will subsequently
-//! fire on the same handler instance — `after_commit` marking the dispatch as
-//! final, `after_abort` marking it as non-final with a retry to come.
-//! `TelemetryHandler` forwards both apply hooks verbatim to the inner handler
-//! and does not currently emit dedicated events distinguishing the two. The
-//! inner is invoked at most once per call; per-invocation invariant trivially
-//! upheld.
+//! The `Succeeded` and `Failed` events show the result of the wrapped call as
+//! it returns to this layer. They do not show whether the dispatch is final.
+//! The handler forwards both apply hooks to the inner handler unchanged, and
+//! records no event for them.
 //!
 //! # Telemetry Events
 //!
@@ -37,7 +31,8 @@
 //!   layer (work-level outcome; not a commit/abort signal)
 //! - **Handler Failed**: When the handler invocation returns `Err` at this
 //!   layer, with error category (work-level outcome; not a commit/abort signal)
-//! - **Execution Time**: Duration of processing
+//! - **Execution Time**: Duration of the handler call. The batch phases at the
+//!   end of the attempt do not count.
 //! - **Partition Context**: Which topic-partition was processed
 //!
 //! # Usage
@@ -48,10 +43,13 @@
 
 use tracing::debug;
 
+use crate::batch::{CallDiscarded, phase_start};
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
+use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{CallHandler, RunRecords};
 use crate::consumer::middleware::{
     FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
 };
@@ -59,8 +57,10 @@ use crate::error::ClassifyError;
 use crate::telemetry::event::TimerEventType;
 use crate::telemetry::{Telemetry, partition::TelemetryPartitionSender};
 use crate::timers::Trigger;
-use crate::{Partition, Topic};
+use crate::{Key, Offset, Partition, Topic};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Middleware that records telemetry events during message processing.
 #[derive(Clone, Debug)]
@@ -133,6 +133,142 @@ where
     }
 }
 
+impl<T> TelemetryHandler<T>
+where
+    T: FallibleHandler,
+{
+    async fn handle<H, C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<H::MessagePayload>,
+        demand_type: DemandType,
+    ) -> Result<T::Output, T::Error>
+    where
+        H: HandlerMethod<T>,
+        C: EventContext<Payload = T::Payload>,
+    {
+        let key = message.key().clone();
+        let offset = message.offset();
+        self.sender.handler_invoked(key.clone(), demand_type);
+        self.sender
+            .message_dispatched(key.clone(), offset, demand_type, self.source.clone());
+        let result = H::call(&self.handler, context.clone(), message, demand_type).await;
+        self.handler_ended(key.clone(), demand_type, &context, &result);
+        self.message_ended(key, offset, demand_type, &result);
+        result
+    }
+
+    /// Reports how a handler call ended, without the time of its phases.
+    fn handler_ended<C: EventContext>(
+        &self,
+        key: Key,
+        demand_type: DemandType,
+        context: &C,
+        result: &Result<T::Output, T::Error>,
+    ) {
+        let phases = phase_start(context).map_or(Duration::ZERO, |start| start.elapsed());
+        self.sender.handler_ended(key, demand_type, phases, result);
+    }
+
+    /// Reports how the message at `offset` ended.
+    fn message_ended(
+        &self,
+        key: Key,
+        offset: Offset,
+        demand_type: DemandType,
+        result: &Result<T::Output, T::Error>,
+    ) {
+        let source = self.source.clone();
+        match result {
+            Ok(_) => self
+                .sender
+                .message_succeeded(key, offset, demand_type, source),
+            Err(error) => self.sender.message_failed(
+                key,
+                offset,
+                demand_type,
+                source,
+                error.classify_error(),
+                format!("{error:?}").into_boxed_str(),
+            ),
+        }
+    }
+}
+
+/// Each call of a run reports its handler events. The end reports its own
+/// handler events, and then the outcome of each record of the run. The end
+/// runs only the phases, so its handler interval ends where it starts.
+impl<T> CallHandler for TelemetryHandler<T>
+where
+    T: CallHandler,
+{
+    async fn call<C>(
+        &self,
+        context: C,
+        record: ConsumerRecord<Self::Payload>,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let key = record.key().clone();
+        let demand_type = DemandType::Normal;
+        self.sender.handler_invoked(key.clone(), demand_type);
+        self.sender.message_dispatched(
+            key.clone(),
+            record.offset(),
+            demand_type,
+            self.source.clone(),
+        );
+        let result = self.handler.call(context.clone(), record).await;
+        self.handler_ended(key, demand_type, &context, &result);
+        result
+    }
+
+    async fn end<C>(
+        &self,
+        context: C,
+        run: &RunRecords<Self::Payload>,
+        ran: usize,
+        first: Self::Output,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let demand_type = DemandType::Normal;
+        let key = run.key().clone();
+        self.sender.handler_invoked(key.clone(), demand_type);
+        let result = self.handler.end(context.clone(), run, ran, first).await;
+        for source in &run.records()[..ran] {
+            self.message_ended(
+                source.key().clone(),
+                source.record().offset(),
+                demand_type,
+                &result,
+            );
+        }
+        self.handler_ended(key, demand_type, &context, &result);
+        result
+    }
+
+    fn discard<C>(&self, context: C) -> impl Future<Output = Option<CallDiscarded>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.discard(context)
+    }
+
+    fn abort<C>(&self, context: C) -> impl Future<Output = ()> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.abort(context)
+    }
+
+    fn clear<C: EventContext>(&self, context: &C) {
+        self.handler.clear(context);
+    }
+}
+
 impl<T> FallibleHandler for TelemetryHandler<T>
 where
     T: FallibleHandler,
@@ -157,49 +293,25 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let key = message.key().clone();
-        let offset = message.offset();
-
-        // Record handler invocation
-        self.sender.handler_invoked(key.clone(), demand_type);
-
-        // Emit message dispatched
-        self.sender
-            .message_dispatched(key.clone(), offset, demand_type, self.source.clone());
-
-        // Process the message with the wrapped handler
-        let result = self.handler.on_message(context, message, demand_type).await;
-
-        // Record success or failure
-        match &result {
-            Ok(_) => {
-                self.sender.handler_succeeded(key.clone(), demand_type);
-                self.sender
-                    .message_succeeded(key, offset, demand_type, self.source.clone());
-            }
-            Err(e) => {
-                self.sender.handler_failed(key.clone(), demand_type);
-                self.sender.message_failed(
-                    key,
-                    offset,
-                    demand_type,
-                    self.source.clone(),
-                    e.classify_error(),
-                    format!("{e:?}").into_boxed_str(),
-                );
-            }
-        }
-
-        result
+        self.handle::<OnMessage, _>(context, message, demand_type)
+            .await
     }
 
-    /// Processes a timer and records telemetry events for handler lifecycle,
-    /// passing through the wrapped handler's result (and error) unchanged.
-    ///
-    /// Records the following events:
-    /// - `HandlerInvoked` when the handler is called
-    /// - `HandlerSucceeded` when the handler completes successfully
-    /// - `HandlerFailed` when the handler returns an error
+    /// Records telemetry for an excise record.
+    async fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnExcise, _>(context, message, demand_type)
+            .await
+    }
+
+    /// Records invocation, success, and failure telemetry for a timer.
     async fn on_timer<C>(
         &self,
         context: C,
@@ -226,50 +338,37 @@ where
         );
 
         // Process the timer with the wrapped handler
-        let result = self.handler.on_timer(context, trigger, demand_type).await;
+        let result = self
+            .handler
+            .on_timer(context.clone(), trigger, demand_type)
+            .await;
 
         // Record success or failure
+        self.handler_ended(key.clone(), demand_type, &context, &result);
         match &result {
-            Ok(_) => {
-                self.sender.handler_succeeded(key.clone(), demand_type);
-                self.sender.timer_succeeded(
-                    key,
-                    scheduled_time,
-                    timer_type,
+            Ok(_) => self.sender.timer_succeeded(
+                key,
+                scheduled_time,
+                timer_type,
+                demand_type,
+                self.source.clone(),
+            ),
+            Err(e) => self.sender.emit_timer(
+                TimerEventType::Failed {
                     demand_type,
-                    self.source.clone(),
-                );
-            }
-            Err(e) => {
-                self.sender.handler_failed(key.clone(), demand_type);
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type,
-                        error_category: e.classify_error(),
-                        exception: format!("{e:?}").into_boxed_str(),
-                    },
-                    key,
-                    scheduled_time,
-                    timer_type,
-                    self.source.clone(),
-                );
-            }
+                    error_category: e.classify_error(),
+                    exception: format!("{e:?}").into_boxed_str(),
+                },
+                key,
+                scheduled_time,
+                timer_type,
+                self.source.clone(),
+            ),
         }
 
         result
     }
 
-    /// Pass-through forwarder for the framework's terminal apply hook.
-    ///
-    /// `TelemetryHandler` is a pure pass-through middleware
-    /// (`Output = T::Output`, `Error = T::Error`) and therefore cannot change
-    /// the dispatch's final outcome. The framework calls this hook to mark
-    /// the dispatch as FINAL: no retry of the same logical event will follow
-    /// through this consumer. Per the `FallibleHandler` invariant, exactly
-    /// one of `after_commit` or `after_abort` fires for each `on_message` /
-    /// `on_timer` call that runs and returns; this layer simply forwards the
-    /// hook verbatim so the inner handler observes the framework-level
-    /// commit/abort decision unchanged.
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
@@ -277,17 +376,6 @@ where
         self.handler.after_commit(context, result).await;
     }
 
-    /// Pass-through forwarder for the framework's non-terminal apply hook.
-    ///
-    /// `TelemetryHandler` is a pure pass-through middleware
-    /// (`Output = T::Output`, `Error = T::Error`) and therefore cannot change
-    /// the dispatch's final outcome. The framework calls this hook to mark
-    /// the dispatch as NOT final: a retry of the same logical event is coming
-    /// through this consumer. Per the `FallibleHandler` invariant, exactly
-    /// one of `after_commit` or `after_abort` fires for each `on_message` /
-    /// `on_timer` call that runs and returns; this layer simply forwards the
-    /// hook verbatim so the inner handler observes the framework-level
-    /// commit/abort decision unchanged.
     async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,

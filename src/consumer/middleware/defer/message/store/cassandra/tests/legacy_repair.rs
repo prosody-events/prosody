@@ -80,10 +80,7 @@ async fn test_legacy_complete_retry_at_min() -> color_eyre::Result<()> {
     let result = store
         .complete_retry_success(&k, Offset::from(5_i64))
         .await?;
-    assert!(matches!(
-        result,
-        MessageRetryCompletionResult::MoreMessages { next_offset } if next_offset == Offset::from(10_i64)
-    ));
+    assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
 
     assert_next_offset(&store, &k, Some(10)).await?;
     Ok(())
@@ -96,10 +93,7 @@ async fn test_legacy_complete_retry_above_min() -> color_eyre::Result<()> {
     let result = store
         .complete_retry_success(&k, Offset::from(10_i64))
         .await?;
-    assert!(matches!(
-        result,
-        MessageRetryCompletionResult::MoreMessages { next_offset } if next_offset == Offset::from(5_i64)
-    ));
+    assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
 
     // Repair advanced next_offset to 5 on the initial read; completing a
     // non-min offset leaves next_offset anchored at the true minimum.
@@ -132,7 +126,7 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     // re-probe or re-repair. We verify by asserting the cache now holds
     // the synthesized entry — a subsequent read served from cache.
     assert_eq!(
-        store.cache.get(k.as_ref()),
+        store.cache.get(&k).map(|cached| cached.value),
         Some(Some((Offset::from(11_i64), 5)))
     );
 
@@ -215,6 +209,6 @@ async fn test_legacy_none_none_returns_none_without_repair() -> color_eyre::Resu
     // No repair UPDATE was issued; next_offset stays NULL. Cache is
     // populated with Some(None) so subsequent reads stay on the fast path.
     assert_next_offset(&store, &k, None).await?;
-    assert_eq!(store.cache.get(k.as_ref()), Some(None));
+    assert_eq!(store.cache.get(&k).map(|cached| cached.value), Some(None));
     Ok(())
 }

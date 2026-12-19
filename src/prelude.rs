@@ -16,7 +16,7 @@ pub use crate::consumer::DemandType;
 pub use crate::consumer::Keyed;
 /// The context bound used in `where C: EventContext` clauses.
 pub use crate::consumer::event_context::EventContext;
-/// Message type received in `on_message`.
+/// Message types received by message handlers.
 pub use crate::consumer::message::ConsumerMessage;
 /// The primary handler trait to implement.
 pub use crate::consumer::middleware::FallibleHandler;
@@ -26,6 +26,12 @@ pub use crate::timers::TimerType;
 pub use crate::timers::Trigger;
 /// Timestamp type used as the time argument in `context.schedule()`.
 pub use crate::timers::datetime::CompactDateTime;
+
+/// Batch objects: the traits, the definitions, and the handles that
+/// `subscribe_with` gives.
+pub use crate::batch::{
+    AsyncHandle, Batch, CancelSignal, Handle, Measure, Merge, batch, batch_async,
+};
 
 // ── Error classification ─────────────────────────────────────────────────────
 
@@ -37,8 +43,12 @@ pub use crate::error::ErrorCategory;
 
 // ── Wire up the high-level client ────────────────────────────────────────────
 
+/// Peer listener, routing, and request configuration.
+pub use crate::PeerConfiguration;
 /// Cassandra connection configuration (required for production timer storage).
 pub use crate::cassandra::config::CassandraConfigurationBuilder;
+/// Codecs for JSON, empty values, and uninhabited errors.
+pub use crate::codec::{InfallibleCodec, JsonCodec, UnitCodec};
 /// Consumer bootstrap and subscription configuration.
 pub use crate::consumer::ConsumerConfiguration;
 /// High-level client using Cassandra storage.
@@ -51,8 +61,12 @@ pub use crate::high_level::HighLevelClient;
 pub use crate::high_level::MemoryHighLevelClient;
 /// Operational mode: `Pipeline`, `LowLatency`, or `BestEffort`.
 pub use crate::high_level::mode::Mode;
+/// High-level handler codec contracts.
+pub use crate::high_level::{ClientHandler, Codecs, JsonCodecs};
 /// Producer bootstrap and delivery configuration.
 pub use crate::producer::ProducerConfiguration;
+/// Errors for a complete request and for each subsystem response.
+pub use crate::requester::{RequestError, ResponseError, SubsystemOutcomes};
 /// Standalone client for published state reads.
 pub use crate::state_reader::StateReaderClient;
 /// Shared dependencies passed to a standalone state reader client.

@@ -1,120 +1,50 @@
-//! Cache key + cell codec for the fjall cell cache.
+//! Keys and frames for the fjall cell cache.
 //!
-//! Two requirements drive the cache key shape:
+//! A cell key contains a 16-byte collection hash, one section byte, and the
+//! coordinate bytes. The section and coordinate preserve order within a
+//! collection. An admission marker key is a 16-byte key hash; see
+//! [`marker_key`].
 //!
-//! 1. **Point reads (Value).** Cheap, well-defined lookups by full collection
-//!    identifier.
-//! 2. **Prefix scans (Map, Deque).** "All entries for one collection" must be a
-//!    contiguous range; range queries within a collection must preserve user
-//!    ordering.
+//! The collection hash uses `xxh3_128` over the collection identity.
+//! The input starts with `segment_id` and the one-byte `state_type`.
+//! Each variable field follows its length: `key_len`, `key`, `name_len`, then
+//! `name`. Lengths use eight big-endian bytes. The hash also uses big-endian
+//! bytes. Length prefixes prevent distinct identities from sharing the same
+//! hash input. The cache does not detect hash collisions.
 //!
-//! The hierarchy is `[16-byte collection hash][1-byte section][coordinate
-//! bytes]`:
+//! # Cell frames
 //!
-//! - The collection hash is `xxh3_128` over an **injective** encoding of the
-//!   collection identity: the fixed-width fields first (`segment_id` then the
-//!   one-byte `state_type`), then each variable-length field length-prefixed
-//!   (`key_len` as 8 big-endian bytes, then `key`; `name_len`, then `name`).
-//!   The hash is serialized **big-endian** for stable cross-platform ordering.
-//!   Length-prefixing (rather than a delimiter byte) keeps the encoding
-//!   injective even when `key` or `name` contain the delimiter — Kafka keys are
-//!   arbitrary bytes — so distinct collections cannot share an input buffer and
-//!   the only residual collision risk is the hash's own ≈ 2⁻⁶⁴.
-//! - The **section** byte ([`Section`]'s `i8` discriminant) groups one
-//!   collection's cells by section, so a section range scan is contiguous.
-//! - The **coordinate** tail is the cell's order-preserving coordinate bytes
-//!   (empty for Value, the `EncodedMapKey` for Map, the big-endian index for
-//!   Deque), so a Map/Deque prefix range preserves user order.
+//! A frame contains `[tag][expiry_millis: u64 BE][payload]`.
+//! The tags encode [`CacheEntry`]: `0x00` means absent, `0x01` carries a value,
+//! and `0x02` means present without a payload. Zero expiry means no expiry.
+//! [`decode_frame`] borrows the payload and returns the expiry. The caller
+//! applies its projection and checks the expiry. [`frame_expiry`] reads the
+//! expiry without a projection.
 //!
-//! Collision probability for `xxh3_128` is ≈ 2⁻⁶⁴ (birthday bound) — well
-//! below practical concern for non-adversarial caches. Collisions resolve
-//! via miss-then-populate cycles; the read path does not verify
-//! collisions.
-//!
-//! "Drop all cache state on partition revocation" = drop the fjall keyspace.
-//!
-//! # Cell frame and TTL co-expiry
-//!
-//! Each stored cell is framed `[tag][expiry_millis: u64 BE][payload]`. The
-//! `expiry` is an absolute wall-clock millisecond deadline mirroring the
-//! durable Cassandra row's TTL death; `0` means "never expires" (a `None`-TTL
-//! collection). Fjall has no native per-entry TTL, so the cache enforces it on
-//! read: [`decode_cell`] returns the expiry and the caller treats `now >=
-//! expiry` (a non-zero expiry) as a miss/skip — exactly as the oracle resolves
-//! the expired durable row to absent. Stamping rounds **down** (the expiry is
-//! `now + remaining` where `remaining` is the row's whole-second `TTL(data)`),
-//! so a fjall entry never outlives its durable value; an entry that expires
-//! slightly early falls through and re-populates.
+//! The assignment's keyspace holds these frames. Revocation deletes the
+//! keyspace.
 
 use super::error::FjallCellCacheError;
+use crate::Key;
 use crate::state::CollectionId;
-use crate::state::cell_key::{CellKey, Coordinate, Section};
+use crate::state::cell::CacheEntry;
+use crate::state::cell_key::{CellRef, Section};
 use bytes::Bytes;
 use smallvec::SmallVec;
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
-/// Length of the collection hash prefix that leads every fjall key (cell and
-/// index alike).
+/// Length of the collection hash that leads every cell key, and of every
+/// marker key.
 const COLLECTION_PREFIX_LEN: usize = 16;
-
-/// The row family within the per-partition warm `index` keyspace, discriminated
-/// by the byte immediately after the 16-byte collection hash so each family
-/// forms a contiguous prefix range.
-///
-/// A serialize-only discriminator (`From<_> for u8`) that leads each key we
-/// write. Reads are always prefix-scoped to one family (a `Coord` range, or a
-/// `Seeded`/`Presence` point key), so the discriminator is never decoded back —
-/// the family is known from the range that produced the key.
-///
-/// Discriminant `0x02` is retired (it keyed the deleted design's stored
-/// interval rows) and needs no tombstone: the index keyspace is
-/// assignment-scoped, so no persisted `0x02` row can outlive the design that
-/// wrote it. `Presence` deliberately stays `0x03` — never renumber a persisted
-/// discriminant.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexKind {
-    /// A live provisional coordinate: key `[hash][Coord][section][coordinate]`,
-    /// empty value. Presence ⟺ `(collection, cell)` is durably provisional.
-    Coord = 0x00,
-    /// The one-time cold-seed latch: key `[hash][Seeded]`, empty value.
-    Seeded = 0x01,
-    /// The marker-presence latch: key `[hash][Presence]`, empty value.
-    /// Presence ⟺ the collection's durable event marker has been consulted this
-    /// assignment — the bounded, disk-backed half of the bottom store's marker
-    /// memo (see [`MarkerPresence`](super::MarkerPresence)).
-    Presence = 0x03,
-}
-
-impl From<IndexKind> for u8 {
-    fn from(kind: IndexKind) -> Self {
-        kind as u8
-    }
-}
-
-/// The cache's three-valued read, decoded from a stored cell frame by
-/// [`decode_cell`].
-///
-/// `Unknown` (no entry) is what makes the cache a pass-through layer: only a
-/// stored frame may answer `Present`/`Absent`, so a miss always falls through
-/// to the durable store instead of being mistaken for a known-absent value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Read<T> {
-    /// Value is present.
-    Present(T),
-
-    /// Value is known absent.
-    Absent,
-
-    /// This layer has not observed the value.
-    Unknown,
-}
 
 /// Tag byte for "known absent" entries.
 const CACHE_TAG_ABSENT: u8 = 0x00;
 
-/// Tag byte for "known present" entries.
-const CACHE_TAG_PRESENT: u8 = 0x01;
+/// Tag byte for a value with its payload.
+const CACHE_TAG_VALUE: u8 = 0x01;
+
+/// Tag byte for presence without a payload.
+const CACHE_TAG_EXISTS: u8 = 0x02;
 
 /// Width of the absolute-expiry header (`u64` big-endian millis) carried after
 /// the tag byte by every cell frame. `0` means "never expires".
@@ -130,6 +60,8 @@ pub(super) const NEVER_EXPIRES: u64 = 0;
 /// collection; the order-preserving coordinate bytes follow.
 pub(super) const SECTION_PREFIX_LEN: usize = COLLECTION_PREFIX_LEN + 1;
 
+type DecodedFrame<'a> = (u64, Option<CacheEntry<&'a [u8]>>);
+
 /// Returns the full fjall key for one cell: the 16-byte collection prefix
 /// followed by the cell's `section` byte and order-preserving `coordinate`
 /// bytes. The prefix groups a collection's cells contiguously; the section +
@@ -141,9 +73,9 @@ pub(super) const SECTION_PREFIX_LEN: usize = COLLECTION_PREFIX_LEN + 1;
 /// and short-key Map entries stay on the stack; only a long Map key spills to
 /// the heap (its coordinate is genuinely unbounded).
 #[must_use]
-pub(super) fn cell_key(id: &CollectionId, cell: &CellKey) -> SmallVec<[u8; 32]> {
+pub(super) fn cell_key(id: &CollectionId, cell: CellRef<'_>) -> SmallVec<[u8; 32]> {
     let prefix = collection_prefix(id);
-    let coordinate = cell.coordinate.as_bytes();
+    let coordinate = cell.coordinate;
     let mut key = SmallVec::with_capacity(prefix.len() + 1 + coordinate.len());
     key.extend_from_slice(&prefix);
     key.push(i8::from(cell.section).cast_unsigned());
@@ -163,71 +95,6 @@ pub(super) fn section_prefix(id: &CollectionId, section: Section) -> [u8; SECTIO
     prefix
 }
 
-/// The `[hash][kind]` head every warm-index family starts with — the whole key
-/// of a single-entry family (`Seeded`, `Presence`) and the range prefix of a
-/// multi-entry one (`Coord`). A compile-time-size stack array: fixed-size keys
-/// never heap-allocate.
-fn index_family_head(id: &CollectionId, kind: IndexKind) -> [u8; COLLECTION_PREFIX_LEN + 1] {
-    let mut key = [0; COLLECTION_PREFIX_LEN + 1];
-    key[..COLLECTION_PREFIX_LEN].copy_from_slice(&collection_prefix(id));
-    key[COLLECTION_PREFIX_LEN] = kind.into();
-    key
-}
-
-/// The warm-index key for a provisional coordinate:
-/// `[hash][Coord][section][coordinate]`. Presence ⟺ the cell is provisional.
-///
-/// Built per settle-time index write — the same steady-state cardinality and
-/// spill behavior as [`cell_key`] — so it rides the same `SmallVec` inline
-/// buffer, staying on the stack at Value (18 B), Deque (26 B), and short-key
-/// Map sizes.
-#[must_use]
-pub(super) fn index_coord_key(id: &CollectionId, cell: &CellKey) -> SmallVec<[u8; 32]> {
-    let coordinate = cell.coordinate.as_bytes();
-    let mut key = SmallVec::with_capacity(COLLECTION_PREFIX_LEN + 2 + coordinate.len());
-    key.extend_from_slice(&collection_prefix(id));
-    key.push(IndexKind::Coord.into());
-    key.push(i8::from(cell.section).cast_unsigned());
-    key.extend_from_slice(coordinate);
-    key
-}
-
-/// The `[hash][Coord]` prefix bounding a collection's provisional-coordinate
-/// range — the ascending scan `snapshot` drains.
-#[must_use]
-pub(super) fn index_coord_prefix(id: &CollectionId) -> [u8; COLLECTION_PREFIX_LEN + 1] {
-    index_family_head(id, IndexKind::Coord)
-}
-
-/// Reconstructs a [`CellKey`] from a `Coord` index key produced by
-/// [`index_coord_key`]: the byte after the collection hash is the family
-/// discriminator, the next is the section, and the tail is the coordinate.
-#[must_use]
-pub(super) fn coord_cell_key(key: &[u8]) -> CellKey {
-    let section = Section::new(key[COLLECTION_PREFIX_LEN + 1].cast_signed());
-    let coordinate = Coordinate::from_bytes(key[COLLECTION_PREFIX_LEN + 2..].to_vec());
-    CellKey {
-        section,
-        coordinate,
-    }
-}
-
-/// The warm-index key for a collection's one-time cold-seed latch:
-/// `[hash][Seeded]`. Presence ⟺ the seed has run.
-#[must_use]
-pub(super) fn index_seeded_key(id: &CollectionId) -> [u8; COLLECTION_PREFIX_LEN + 1] {
-    index_family_head(id, IndexKind::Seeded)
-}
-
-/// The warm-index key for a collection's marker-presence latch:
-/// `[hash][Presence]`. Presence ⟺ the collection's durable event marker has
-/// been consulted this assignment (see
-/// [`MarkerPresence`](super::MarkerPresence)).
-#[must_use]
-pub(super) fn index_presence_key(id: &CollectionId) -> [u8; COLLECTION_PREFIX_LEN + 1] {
-    index_family_head(id, IndexKind::Presence)
-}
-
 /// Returns the 16-byte collection prefix for a collection identity.
 ///
 /// See module docs for the field layout and rationale.
@@ -244,10 +111,11 @@ pub(super) fn collection_prefix(id: &CollectionId) -> [u8; COLLECTION_PREFIX_LEN
     // arbitrary bytes) — so two distinct collections could share a buffer.
     //
     // Streamed through `Xxh3` (seed 0, identical to `xxh3_128`) so no transient
-    // buffer is allocated. The byte sequence fed here is load-bearing: it is the
-    // durable cache key, so the field order and the big-endian `u64` length
-    // prefixes must stay byte-for-byte what the buffer build produced. Never
-    // substitute `write_u64`/`write_u32` — those are native-endian.
+    // buffer is allocated. The byte sequence fed here is load-bearing: it is
+    // the durable cache key, so the field order and the big-endian `u64`
+    // length prefixes must stay byte-for-byte what the buffer build
+    // produced. Never substitute `write_u64`/`write_u32` — those are
+    // native-endian.
     let mut hasher = Xxh3::new();
     hasher.update(segment_bytes);
     hasher.update(&[state_type_byte]);
@@ -259,71 +127,62 @@ pub(super) fn collection_prefix(id: &CollectionId) -> [u8; COLLECTION_PREFIX_LEN
     hasher.digest128().to_be_bytes()
 }
 
-/// Encodes an `Absent` cache cell with its absolute `expiry` (`0` = never).
+/// Returns the admission marker key for `key`: its xxh3-128 hash.
+///
+/// A marker key is 16 bytes and every cell key is at least
+/// [`SECTION_PREFIX_LEN`] bytes. So a marker key never equals a cell key, and
+/// no section scan reaches one. Length separates the two kinds because every
+/// section byte belongs to some collection.
 #[must_use]
-pub(super) fn encode_absent_cell(expiry: u64) -> Bytes {
-    let mut buf = Vec::with_capacity(1 + EXPIRY_LEN);
-    buf.push(CACHE_TAG_ABSENT);
-    buf.extend_from_slice(&expiry.to_be_bytes());
-    Bytes::from(buf)
+pub(super) fn marker_key(key: &Key) -> [u8; COLLECTION_PREFIX_LEN] {
+    xxh3_128(key.as_bytes()).to_be_bytes()
 }
 
-/// Encodes a `Present` cache cell from raw payload bytes and its absolute
-/// `expiry` (`0` = never).
-///
-/// The cell is framed `[CACHE_TAG_PRESENT][expiry: u64 BE][raw payload]` — the
-/// payload is stored verbatim, with no app-level compression. fjall
-/// block-compresses the containing data block (LZ4) on disk at
-/// flush/compaction, so a redundant per-cell codec layer is neither needed nor
-/// applied.
+/// Encodes a cache entry with its absolute expiry. Zero means no expiry.
 #[must_use]
-pub(super) fn encode_present_cell(payload: &[u8], expiry: u64) -> Bytes {
+pub(super) fn encode_frame(entry: CacheEntry<&[u8]>, expiry: u64) -> Bytes {
+    let (tag, payload) = match entry {
+        CacheEntry::Absent => (CACHE_TAG_ABSENT, &[][..]),
+        CacheEntry::Exists => (CACHE_TAG_EXISTS, &[][..]),
+        CacheEntry::Value(payload) => (CACHE_TAG_VALUE, payload),
+    };
     let mut buf = Vec::with_capacity(1 + EXPIRY_LEN + payload.len());
-    buf.push(CACHE_TAG_PRESENT);
+    buf.push(tag);
     buf.extend_from_slice(&expiry.to_be_bytes());
     buf.extend_from_slice(payload);
     Bytes::from(buf)
 }
 
-/// Decodes a cache cell into its absolute expiry and three-valued read. The
-/// caller checks the expiry against its clock (`now >= expiry`, expiry non-zero
-/// ⇒ treat as a miss/skip); keeping the check in the caller lets one clock
-/// drive every read.
-///
-/// Returns:
-/// - `Ok((0, Read::Unknown))` only when the cache had no entry (caller signals
-///   this by passing `None` here).
-/// - `Ok((expiry, Read::Absent))` for a `0x00`-tagged cell.
-/// - `Ok((expiry, Read::Present(payload)))` for a `0x01`-tagged cell with the
-///   raw payload tail (which may be empty — a `Set` of empty bytes is a present
-///   value distinct from `Absent`).
-/// - `Err(_)` for any malformed cell (buffer too short for the tag + expiry
-///   header, unknown tag).
-///
-/// The returned `Bytes` is a fresh `copy_from_slice` of the payload tail, so
-/// it is uniquely owned — preserving the `try_into_mut` read fast path the
-/// handle relies on.
-pub(super) fn decode_cell(bytes: Option<&[u8]>) -> Result<(u64, Read<Bytes>), FjallCellCacheError> {
+/// Decodes a frame without a payload copy. A missing entry returns `None`.
+pub(super) fn decode_frame(bytes: Option<&[u8]>) -> Result<DecodedFrame<'_>, FjallCellCacheError> {
     let Some(bytes) = bytes else {
-        return Ok((NEVER_EXPIRES, Read::Unknown));
+        return Ok((NEVER_EXPIRES, None));
     };
     let (tag, rest) = bytes
         .split_first()
         .ok_or(FjallCellCacheError::EmptyCacheCell)?;
-    // The expiry header follows the tag for both Present and Absent frames.
+    // The expiry header follows the tag in every frame.
     let expiry_bytes: [u8; EXPIRY_LEN] = rest
         .get(..EXPIRY_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(FjallCellCacheError::EmptyCacheCell)?;
+        .ok_or(FjallCellCacheError::EmptyCacheCell)?
+        .try_into()
+        .map_err(|_| FjallCellCacheError::EmptyCacheCell)?;
     let expiry = u64::from_be_bytes(expiry_bytes);
     let payload = &rest[EXPIRY_LEN..];
     match *tag {
-        CACHE_TAG_ABSENT => Ok((expiry, Read::Absent)),
+        CACHE_TAG_ABSENT => Ok((expiry, Some(CacheEntry::Absent))),
         // An empty payload tail is valid: a `Set` of empty bytes frames as
         // `[0x01][expiry]`, so do NOT re-add an "empty tail ⇒ corrupt" guard.
-        CACHE_TAG_PRESENT => Ok((expiry, Read::Present(Bytes::copy_from_slice(payload)))),
+        CACHE_TAG_VALUE => Ok((expiry, Some(CacheEntry::Value(payload)))),
+        CACHE_TAG_EXISTS => Ok((expiry, Some(CacheEntry::Exists))),
         other => Err(FjallCellCacheError::UnknownCacheTag(other)),
     }
+}
+
+/// Returns the expiry of any frame. A missing entry has no expiry.
+pub(super) fn frame_expiry(bytes: Option<&[u8]>) -> Result<Option<u64>, FjallCellCacheError> {
+    let (expiry, entry) = decode_frame(bytes)?;
+    Ok(entry.map(|_| expiry))
 }
 
 #[cfg(test)]

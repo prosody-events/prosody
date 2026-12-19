@@ -14,11 +14,30 @@
 //!   waiting, configuration changes, or code changes.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use thiserror::Error;
+use tracing::Level;
 
 pub mod kafka;
 
+/// Logs one event at a level chosen at runtime. A tracing callsite has a
+/// static level, so the macro expands to one call for each level.
+macro_rules! log_at {
+    ($level:expr, $($arg:tt)+) => {
+        match $level {
+            ::tracing::Level::ERROR => ::tracing::error!($($arg)+),
+            ::tracing::Level::WARN => ::tracing::warn!($($arg)+),
+            ::tracing::Level::INFO => ::tracing::info!($($arg)+),
+            ::tracing::Level::DEBUG => ::tracing::debug!($($arg)+),
+            _ => ::tracing::trace!($($arg)+),
+        }
+    };
+}
+pub(crate) use log_at;
+
 /// Categorizes errors in message processing.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorCategory {
     /// Error is temporary and recovery is possible.
@@ -27,6 +46,29 @@ pub enum ErrorCategory {
     Permanent,
     /// Error requires partition/client shutdown.
     Terminal,
+}
+
+impl ErrorCategory {
+    /// The lowercase name that metric attributes carry.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Permanent => "permanent",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    /// The severity rank: `Permanent`, then `Transient`, then `Terminal`.
+    /// The most severe failure of several decides how Prosody treats them.
+    #[must_use]
+    pub(crate) const fn severity(self) -> u8 {
+        match self {
+            Self::Permanent => 0,
+            Self::Transient => 1,
+            Self::Terminal => 2,
+        }
+    }
 }
 
 /// Defines methods for classifying errors.
@@ -39,3 +81,73 @@ pub trait ClassifyError {
         matches!(self.classify_error(), ErrorCategory::Transient)
     }
 }
+
+/// Raises one alert for a failure that does not heal by itself.
+///
+/// A [`Transient`](ErrorCategory::Transient) failure heals by itself, so it
+/// logs at warn. The first failure of another category logs at error. Later
+/// failures log at warn.
+#[derive(Debug, Default)]
+pub(crate) struct RetryAlert(AtomicBool);
+
+/// The wire discriminants, for formats that carry a category between processes.
+///
+/// **Zero is reserved and no category claims it.** Protobuf decodes a missing
+/// `int32` field as `0`, so an omitted category reads as malformed rather than
+/// as a silent [`Transient`](ErrorCategory::Transient).
+///
+/// **Four is reserved too.** A peer response frame gives `4` to a successful
+/// result, and reads that discriminant before it consults this mapping. So a
+/// category numbered `4` here would decode as a success. Give the next category
+/// `5`.
+impl From<ErrorCategory> for i32 {
+    fn from(category: ErrorCategory) -> Self {
+        match category {
+            ErrorCategory::Transient => 1,
+            ErrorCategory::Permanent => 2,
+            ErrorCategory::Terminal => 3,
+        }
+    }
+}
+
+impl TryFrom<i32> for ErrorCategory {
+    type Error = UnknownErrorCategory;
+
+    fn try_from(value: i32) -> Result<Self, UnknownErrorCategory> {
+        match value {
+            1 => Ok(Self::Transient),
+            2 => Ok(Self::Permanent),
+            3 => Ok(Self::Terminal),
+            other => Err(UnknownErrorCategory(other)),
+        }
+    }
+}
+
+impl RetryAlert {
+    /// Returns the level for a failure in `category`.
+    pub(crate) fn level(&self, category: ErrorCategory) -> Level {
+        if category == ErrorCategory::Transient {
+            Level::WARN
+        } else {
+            self.once()
+        }
+    }
+
+    /// Returns the error level for the first call and the warn level for each
+    /// later call.
+    pub(crate) fn once(&self) -> Level {
+        if self.0.swap(true, Ordering::Relaxed) {
+            Level::WARN
+        } else {
+            Level::ERROR
+        }
+    }
+}
+
+/// A wire discriminant naming no [`ErrorCategory`].
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("unknown error category discriminant: {0}")]
+pub struct UnknownErrorCategory(pub i32);
+
+#[cfg(test)]
+mod tests;

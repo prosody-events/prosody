@@ -8,7 +8,8 @@ use crate::codec::JsonCodec;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
-use crate::state::cell_key::{CellKey, Scan, Section};
+use crate::state::cell::Projection;
+use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StateDescriptor;
 use crate::state::descriptor_identity::{
     DescriptorIdentityStore, DurableDescriptorIdentity, RegisterOutcome,
@@ -19,8 +20,8 @@ use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::publication::StatePublication;
 use crate::state::registry::CollectionDef;
 use crate::state::registry::CollectionDefRegistry;
-use crate::state::store::{CellBuffer, CoordinateBatch};
-use crate::state::tests::support::{FixedOracle, ScriptedPublicationStore};
+use crate::state::store::{Answers, ReadBatch};
+use crate::state::tests::support::ScriptedPublicationStore;
 use crate::state::{StateName, StateType};
 use crate::state_reader::backend::{ReaderComponents, ScriptedReaderBackend};
 use crate::state_reader::cache::ReaderCache;
@@ -36,6 +37,7 @@ use futures::{Stream, StreamExt};
 use scc::hash_map::Entry;
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -84,10 +86,6 @@ pub(in crate::state_reader::tests) enum FaultPoint {
     AtOpen,
     /// Yield `n` present cells, then error (scan only).
     AfterYields(usize),
-    /// Drop the last value from the returned buffer (batch read only). It
-    /// models a downstream `CommittedCellSource` that breaks the index
-    /// alignment its contract promises.
-    ShortBatch,
 }
 
 /// A committed cell source that can fault deterministically per source. It
@@ -97,6 +95,7 @@ pub(in crate::state_reader::tests) enum FaultPoint {
 #[derive(Clone, Default)]
 pub(crate) struct ScriptedCellSource {
     inner: MemoryCells,
+    scan_hint: Arc<AtomicUsize>,
     faults: Arc<scc::HashMap<SegmentId, FaultPoint, RandomState>>,
     /// Per-source committed-read counter — the source-call trace. Cloning
     /// shares it, so a test reads the count after moving the source into a
@@ -151,6 +150,10 @@ impl ScriptedCellSource {
             .unwrap_or(0)
     }
 
+    pub(in crate::state_reader::tests) fn scan_hint(&self) -> usize {
+        self.scan_hint.load(Ordering::Relaxed)
+    }
+
     fn record_read(&self, segment: SegmentId) {
         match self.reads.entry_sync(segment) {
             Entry::Vacant(slot) => {
@@ -160,43 +163,45 @@ impl ScriptedCellSource {
         }
     }
 
-    pub(crate) fn read_committed(
+    pub(crate) async fn read_committed(
         &self,
         id: &CollectionId,
-        cell: &CellKey,
+        cell: CellRef<'_>,
     ) -> Result<Option<Bytes>, StateAccessError> {
         let segment = id.state_key().segment_id;
         self.record_read(segment);
         if matches!(self.fault_of(segment), Some(FaultPoint::AtOpen)) {
             return Err(StateAccessError::store(&ScriptedFaultError));
         }
-        Ok(self.inner.read_committed(id, cell))
+        Ok(self.inner.read_committed(id, cell).await)
     }
 
-    pub(crate) fn read_committed_many(
+    pub(crate) async fn read_committed_many<P: Projection>(
         &self,
         id: &CollectionId,
         section: Section,
-        batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, StateAccessError> {
+        batch: &ReadBatch<'_>,
+    ) -> Result<Answers<Option<P::Payload>>, StateAccessError> {
         let segment = id.state_key().segment_id;
         self.record_read(segment);
-        let fault = self.fault_of(segment);
-        if matches!(fault, Some(FaultPoint::AtOpen)) {
+        if matches!(self.fault_of(segment), Some(FaultPoint::AtOpen)) {
             return Err(StateAccessError::store(&ScriptedFaultError));
         }
-        let mut buffer = self.inner.read_committed_many(id, section, batch);
-        if matches!(fault, Some(FaultPoint::ShortBatch)) {
-            buffer.pop();
-        }
-        Ok(buffer)
+        self.inner
+            .read_committed_many::<P>(id, section, batch)
+            .await
+            .map_err(|e: Infallible| -> StateAccessError { match e {} })
     }
 
     pub(crate) fn scan_committed<'a>(
         &'a self,
         id: &'a CollectionId,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), StateAccessError>> + Send + 'a {
+    ) -> impl Stream<Item = Result<(CellKey, Bytes), StateAccessError>> + Send + use<'a> {
+        self.scan_hint.store(
+            scan.fetch_hint.map_or(0, NonZeroUsize::get),
+            Ordering::Relaxed,
+        );
         let segment = id.state_key().segment_id;
         self.record_read(segment);
         let fault = self.fault_of(segment);
@@ -373,7 +378,7 @@ impl<D: StateDescriptor> ScriptedEnv<D> {
         ops: F,
     ) -> Result<StateKey>
     where
-        F: FnOnce(D::Handle<OwnerSession<MemoryCellStore<FixedOracle>>>) -> Fut,
+        F: FnOnce(D::Handle<OwnerSession<MemoryCellStore>>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let state_key = source_state_key(tp, group, key, self.count)?;

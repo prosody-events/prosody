@@ -6,12 +6,12 @@
 //! middleware stack and starts the consumer: Kafka client, subscription, and
 //! poll loop.
 
+use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::consumer::config::TypedConsumerSetup;
-use crate::consumer::config::{
-    CommonConfiguration, ConsumerConfiguration, ConsumerSetup, validate_recovery_ttl_margin,
-};
-use crate::consumer::error::{ConsumerError, KeyedStateInitError};
+use crate::consumer::config::startup::{self, MaxUncommitted};
+use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
+use crate::consumer::error::ConsumerError;
 use crate::consumer::middleware::cancellation::CancellationMiddleware;
 use crate::consumer::middleware::deduplication::{
     DeduplicationMiddleware, DeduplicationStoreProvider,
@@ -20,8 +20,9 @@ use crate::consumer::middleware::scheduler::SchedulerMiddleware;
 use crate::consumer::middleware::telemetry::TelemetryMiddleware;
 use crate::consumer::middleware::timeout::TimeoutMiddleware;
 use crate::consumer::middleware::{ComposedMiddleware, HandlerMiddleware};
-use crate::consumer::observer::KafkaObserver;
-use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
+use crate::consumer::storage::{
+    ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs, StoreCreationError,
+};
 use crate::consumer::wiring::state::KeyedStateInputs;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
@@ -29,6 +30,7 @@ use crate::loader::MemoryLoader;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
 use crate::state_reader::ConsumerReaderBackend;
 use crate::state_reader::{CassandraReaderBackend, MemoryReaderBackend, StateReaderDependencies};
+use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
 use crate::{Codec, EventIdentity};
 use std::sync::Arc;
@@ -36,6 +38,9 @@ use validator::Validate;
 
 pub(in crate::consumer) mod runtime;
 pub(in crate::consumer) mod state;
+
+#[cfg(test)]
+mod tests;
 
 /// The concrete common-block composition `build_common_middleware` returns
 /// (innermost `telemetry` to outermost `dedup`). Named — not an opaque `impl
@@ -56,7 +61,8 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
     P,
 >;
 
-/// Validates shared configuration and builds one already-selected backend.
+/// Validates the consumer and scheduler configurations, checks the startup
+/// rules, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
 ) -> Result<
@@ -64,7 +70,7 @@ pub(in crate::consumer) async fn build_typed_state<C, B>(
         ComponentsOf<C, B>,
         KeyedStateInputs,
         HeartbeatRegistry,
-        KafkaObserver,
+        MaxUncommitted,
     ),
     ConsumerError,
 >
@@ -74,31 +80,33 @@ where
     B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
 {
     setup.consumer.validate()?;
+    setup.common.scheduler.validate()?;
+    let (_, max_uncommitted) = startup::check(setup.consumer, setup.common)?;
     let keyed_state_config = setup.common.keyed_state.clone();
     keyed_state_config.validate()?;
     let dedup = setup.common.dedup.clone();
-    if keyed_state_config.has_registrations() {
-        validate_recovery_ttl_margin(dedup.ttl, keyed_state_config.recovery_delay)
-            .map_err(KeyedStateInitError::from)?;
-    }
     let heartbeats = setup.deps.heartbeats().clone();
-    let keyed_state = KeyedStateInputs::new(keyed_state_config, setup.consumer, &dedup.version)?;
-    let observer = KafkaObserver::new(&setup.consumer.group_id);
+    let dedup_ttl = Ttl::try_from(dedup.ttl).map_err(StoreCreationError::DeduplicationTtl)?;
+    let keyed_state = KeyedStateInputs::new(
+        keyed_state_config,
+        setup.consumer,
+        &dedup.version,
+        dedup_ttl,
+    )?;
     let components = setup
         .deps
         .build_consumer_components(
             ConsumerStorageInputs {
-                dedup_ttl: dedup.ttl,
+                dedup_ttl,
                 dedup_cache_capacity: dedup.cache_capacity,
-                timer_spans: setup.consumer.timer_spans,
             },
             &keyed_state,
-            observer.clone(),
         )
         .await?;
-    Ok((components, keyed_state, heartbeats, observer))
+    Ok((components, keyed_state, heartbeats, max_uncommitted))
 }
 
+/// Builds the in-memory reader dependencies.
 pub(in crate::consumer) fn memory_deps<C>(
     setup: &ConsumerSetup<'_>,
 ) -> StateReaderDependencies<C, MemoryReaderBackend<C>>
@@ -121,14 +129,19 @@ where
 pub(in crate::consumer) async fn cassandra_deps<C>(
     setup: &ConsumerSetup<'_>,
     config: &CassandraConfiguration,
+    responder: Option<&SubsystemName>,
 ) -> Result<StateReaderDependencies<C, CassandraReaderBackend<C>>, ConsumerError>
 where
     C: Codec,
     C::Payload: Clone,
 {
-    Ok(StateReaderDependencies::cassandra_with_loader(
+    Ok(StateReaderDependencies::cassandra_with_loader_config(
         config,
-        LoaderConfiguration::for_consumer(setup.consumer),
+        LoaderConfiguration::for_consumer(
+            setup.consumer,
+            MaxUncommitted::new(setup.consumer, &setup.common.scheduler),
+            responder,
+        ),
         setup.common.keyed_state.reader_cache_size(),
         setup.consumer.stall_threshold,
     )
@@ -140,10 +153,9 @@ where
 /// common-middleware component is constructed.
 ///
 /// This is the whole cross-mode set: telemetry, timeout, scheduler,
-/// cancellation, and **deduplication** (the mandatory commit oracle, here a
-/// stateless duplicate filter over `context.message_marker()`; the `settle`
-/// boundary records the marker directly, gated on the typed `Settlement`
-/// classification — not in this stack). It runs outer→inner as
+/// cancellation, and deduplication. The dedup filter reads the message marker.
+/// The settle boundary records the marker after promote.
+/// The common block runs outer to inner as
 /// `dedup → cancellation → scheduler → timeout → telemetry → handler`. Each
 /// mode layers only its *mode-specific* middleware (retry, monopolization,
 /// defer, failure-topic, log) OUTSIDE the returned block.

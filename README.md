@@ -31,9 +31,9 @@ chain. Handler timeouts cancel handlers that exceed their deadline, preventing a
 - **Kafka Consumer**: Per-key ordering with cross-key concurrency, offset management, consumer groups.
 - **Kafka Producer**: Idempotent delivery with configurable retries.
 - **Timer System**: Persistent scheduled execution backed by Cassandra or in-memory store.
-- **Keyed State**: Durable Value, Map, and Deque collections scoped to each Kafka message key.
+- **Keyed State**: Durable Value, Map, Set, and Deque collections scoped to each Kafka message key.
 - **Quality of Service**: Fair scheduling limits concurrency and prevents failures from starving fresh traffic. Pipeline
-  mode adds deferred retry and monopolization detection.
+  mode adds deferred retry and optional monopolization detection.
 - **Deferred Retry**: Moves transiently-failing keys to timer-based retry, unblocking the partition to continue
   processing other keys (Pipeline mode).
 - **Message Deduplication**: Two-tier cache (in-memory + Cassandra) reduces duplicate processing on a best-effort basis. Source-system headers
@@ -41,12 +41,35 @@ chain. Handler timeouts cancel handlers that exceed their deadline, preventing a
 - **Event Filtering**: Filters messages by event type prefix; unmatched events are committed without processing.
 - **Health Probes**: Built-in `/readyz` and `/livez` HTTP endpoints for Kubernetes liveness and readiness checks.
 - **Distributed Tracing**: OpenTelemetry integration for tracing message flow across services.
-- **Backpressure**: Pauses partitions when handlers fall behind.
+- **Backpressure**: Stops reading a partition when handlers fall behind, and bounds fetched and decoded records.
 - **Mocking**: In-memory Kafka broker for tests (`PROSODY_MOCK=true`).
 - **High-Level Client**: Combines producer and consumer with timer support.
+- **Requests**: Collects one typed response from each requested subsystem.
 - **Failure Handling**: Pipeline (retry forever), Low-Latency (dead letter), Best-Effort (log and skip).
 
 ## Usage
+
+### Kafka version
+
+Prosody requires Kafka 4.0 or later. Consumers use the broker-side consumer
+group protocol (KIP-848). The broker assigns partitions, and a rebalance
+changes only the members whose partitions move. Brokers older than 4.0 do
+not support this protocol. librdkafka does not fall back to the classic
+protocol. A consumer that connects to an older broker logs a fatal error
+and gets no partitions, so its readiness probe stays unready.
+
+The broker chooses the assignor. Set the broker property
+`group.consumer.assignors` to change it.
+
+### Build prerequisites
+
+Building Prosody compiles its peer wire contract, so the Protocol Buffers
+compiler must be on `PATH`:
+
+```bash
+apt-get install -y protobuf-compiler   # Debian/Ubuntu
+brew install protobuf                  # macOS
+```
 
 Add Prosody to your `Cargo.toml`:
 
@@ -54,6 +77,22 @@ Add Prosody to your `Cargo.toml`:
 [dependencies]
 prosody = "0.1"
 ```
+
+### Worker stack size (debug builds)
+
+A debug build of Prosody polls deep async frames, from the handler through the timer store to the Cassandra driver. This depth can overflow the Tokio default worker stack of 2 MiB. `#[tokio::main]` uses that default. In a debug build, build the Tokio runtime yourself and set the worker stack size to at least 8 MiB:
+
+```rust,no_run
+# async fn run() {}
+let runtime = tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .thread_stack_size(8 * 1024 * 1024)
+    .build()?;
+runtime.block_on(run());
+# Ok::<(), std::io::Error>(())
+```
+
+A release build stays well below the default stack size, so it needs no change.
 
 ### High-Level Client Example
 
@@ -97,6 +136,22 @@ impl FallibleHandler for MyHandler {
     }
 
     async fn shutdown(self) {}
+    async fn on_excise<C>(
+        &self,
+        _context: C,
+        message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> Result<(), Self::Error>
+    where
+        C: EventContext,
+    {
+        println!("Excise key: {}", message.key());
+        Ok(())
+    }
+}
+
+impl ClientHandler for MyHandler {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
 }
 
 #[tokio::main]
@@ -119,7 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let consumer_builders = ConsumerBuilders {
         consumer: consumer_config,
-        ..ConsumerBuilders::default()
+        ..ConsumerBuilders::new()?
     };
 
     let client: CassandraHighLevelClient<MyHandler> = CassandraHighLevelClient::new(
@@ -127,17 +182,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,
-    )?;
+    ).await?;
 
     client.subscribe(MyHandler).await?;
 
     client.send("my-topic".into(), "message-key", json!({"value": "Hello, Kafka!"})).await?;
+    client.excise("my-topic".into(), "obsolete-key").await?;
 
     // Run your application logic here
 
-    client.unsubscribe().await?;
+    client.shutdown().await?;
     Ok(())
 }
+```
+
+## Excise records
+
+Call `excise(topic, key)` to send a Kafka record with a key and no payload. Use this record to delete the key from compacted views.
+
+Each handler must implement `on_excise`. It receives `ConsumerMessage<()>`, which has no application payload.
+
+## Requests
+
+Requests let a producer ask named subsystems to process one Kafka event.
+The request returns one outcome keyed by each subsystem name. Each outcome
+reports success, handler failure, malformed data, a codec mismatch, or a
+timeout.
+
+A client can send requests without a subscription. Set `PROSODY_SUBSYSTEM`, or
+set `KeyedStateConfiguration::subsystem`, to make a subscribed client answer
+requests. A handler response uses the response codec in `ClientHandler::Codecs`.
+
+Prosody delivers responses locally when the requester and responder share one
+client. It routes other responses between live peers. See
+[Requests](CONFIGURATION.md#requests) for network and cache settings.
+
+```rust,no_run
+# use prosody::prelude::*; use serde_json::{Value, json}; use std::time::Duration;
+# async fn example<H: ClientHandler<Payload = Value, Output = Value, Codecs = JsonCodecs>>(client: &CassandraHighLevelClient<H>) -> Result<(), Box<dyn std::error::Error>> {
+let subsystems = [SubsystemName::try_new("inventory")?];
+let results = client
+    .request(
+        [("x-tenant", "north")],
+        "orders".into(),
+        "order-123",
+        json!({"sku": "A-42"}),
+        &subsystems,
+        Duration::from_secs(2),
+    )
+    .await?;
+
+for (subsystem, result) in results {
+    match result {
+        Ok(response) => println!("{response}"),
+        Err(error) => eprintln!("{subsystem} failed: {error}"),
+    }
+}
+# Ok(()) }
 ```
 
 ## Keyed State
@@ -149,26 +250,91 @@ rebalances, and changes become visible only when the event succeeds by default.
 Declare each Value, Map, or Deque collection once, register it before subscribing, and give the returned capability to
 the handler. Most collections should have a TTL comfortably beyond the longest timer or workflow that uses them.
 
-```rust,ignore
+```rust,no_run
 use prosody::state::descriptor::{Registered, StateDescriptor, ValueDescriptor, value_state};
 use prosody::timers::duration::CompactDuration;
+# use prosody::{codec::JsonCodecError, prelude::*, state::descriptor::CellStateError}; use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct CountHandler {
     count: Registered<ValueDescriptor>,
 }
 
+# async fn example(client: &CassandraHighLevelClient<CountHandler>) -> Result<(), Box<dyn std::error::Error>> {
 let count = value_state("count").ttl(CompactDuration::new(30 * 24 * 60 * 60));
 let count = client.register(count).await?;
 client.subscribe(CountHandler { count }).await?;
+# Ok(()) } impl ClientHandler for CountHandler { type Codecs = Codecs<JsonCodec, UnitCodec>; }
+# impl FallibleHandler for CountHandler { type Payload = Value; type Error = CellStateError<JsonCodecError>; type Output = (); async fn shutdown(self) {}
+# async fn on_timer<C: EventContext>(&self, _: C, _: Trigger, _: DemandType) -> Result<(), Self::Error> { Ok(()) } async fn on_excise<C: EventContext>(&self, _: C, _: ConsumerMessage<()>, _: DemandType) -> Result<(), Self::Error> { Ok(()) }
+# async fn on_message<C: EventContext<Payload = Value>>(&self, context: C, _: ConsumerMessage<Value>, _: DemandType) -> Result<(), Self::Error> {
 
 // Inside CountHandler::on_message:
 let count = context.state(self.count)?;
 let current = count.get().await?.and_then(|value| value.as_u64()).unwrap_or(0);
 count.set(json!(current + 1)).await?;
+# Ok(()) } }
 ```
 
-Keyed-state cache and recovery settings are listed in [CONFIGURATION.md](CONFIGURATION.md#keyed-state-pipeline-mode).
+A state handle works only during the handler call that got it. Await all state work before the handler returns. A task that keeps a handle after the handler returns gets `Terminated`.
+
+Keyed-state cache settings are listed in [CONFIGURATION.md](CONFIGURATION.md#keyed-state).
+
+### Query collection state
+
+`KeyQuery<KC, B>` defines a map or set query. The key codec `KC` must match the
+collection. `B` selects bound storage. Typed fluent builders borrow bounds,
+including `&str` for string keys. The stream retains those borrows.
+Forward order is the default. Use `reverse()` for descending order and
+`forward()` to restore ascending order. Direction changes preserve the bounds.
+Start a fluent query with `entries`, `keys`, or `values`:
+
+```rust,no_run
+# use prosody::{prelude::*, state::{Utf8KeyCodec, descriptor::{MapDescriptor, Registered, map_state}}}; use serde_json::Value;
+# async fn example<H: ClientHandler<Payload = Value, Output = Value, Codecs = JsonCodecs>>(client: &CassandraHighLevelClient<H>, context: impl EventContext<Payload = Value>, orders: Registered<MapDescriptor<Utf8KeyCodec>>) -> Result<(), Box<dyn std::error::Error>> {
+# let map = context.state(orders)?;
+# let reader = client.state(SubsystemName::try_new("checkout")?, map_state::<Utf8KeyCodec, JsonCodec>("orders")).await?;
+use std::num::NonZeroUsize;
+
+let page_size = NonZeroUsize::try_from(20_usize)?;
+let entries = map.entries()
+    .prefix("order:")
+    .after("order:0042")
+    .limit(page_size)
+    .stream();
+
+let committed_entries = reader.entries("customer-123")
+    .prefix("order:")
+    .reverse()
+    .limit(page_size)
+    .stream();
+# Ok(()) }
+```
+
+Each fluent method consumes and returns the builder. Call `into_query()` to
+extract reusable settings. Apply borrowed settings with `with_query(query)`.
+For owned settings, use `with_query(query.borrowed())`.
+
+Key reads reuse the thread-local encoding buffer pool. Each live stream retains
+its buffer. Sequential reads reuse its capacity after the stream drops.
+A cold pool, larger bounds, or overlapping streams can require allocation.
+
+Query settings support Serde. Store owned settings when bounds must outlive their source.
+
+`stream()` is synchronous and lazy. Standalone streams acquire their session
+on the first poll. Acquisition and read errors appear as stream items.
+
+Use `keys` to read map keys or set members. Set the next page's cursor with
+`after`. Bound and prefix methods narrow the selection and never widen it, so
+their order does not change the selected keys. `prefix` keeps only keys with
+that prefix.
+`range` uses ascending bounds; `from`, `after`, `to`, and `before` follow the
+query direction.
+
+Use `DequeQuery` for deque positions and read results with `values`.
+Its bound methods use positions counted from the front. Deque queries have no
+prefix operation. Erased APIs accept `ErasedKeyQuery`, the string specialization,
+and the same `DequeQuery`. Language clients can wrap these owned builders.
 
 ### Reading another group's state
 
@@ -178,9 +344,11 @@ and other services can read that state without owning the partition or running
 the write machinery. A published collection with no subsystem is rejected at
 registration. The builder field falls back to `PROSODY_SUBSYSTEM` when unset.
 
-```rust,ignore
+```rust,no_run
+# use prosody::{prelude::*, state::{config::KeyedStateConfiguration, descriptor::{StateDescriptor, ValueDescriptor, value_state}}}; use serde_json::Value;
+# async fn example<H: ClientHandler<Payload = Value, Output = Value, Codecs = JsonCodecs>>(owner: &CassandraHighLevelClient<H>, context: impl EventContext<Payload = Value>, updated: Value) -> Result<(), Box<dyn std::error::Error>> {
 // One descriptor configures both the owning handle and the published reader.
-let current_order = value_state("current-order").published(true);
+let current_order: ValueDescriptor = value_state("current-order").published(true);
 let config = KeyedStateConfiguration::builder()
     .subsystem(Some(SubsystemName::try_new("checkout")?))
     .build()?;
@@ -191,21 +359,28 @@ let registered_order = owner.register(current_order).await?;
 let state = context.state(registered_order)?;
 let value = state.get().await?;
 state.set(updated).await?;
+# Ok(()) }
 ```
 
 Any other service reads it through the same high-level client, naming the
 subsystem and the same collection shape:
 
-```rust,ignore
+```rust,no_run
+# use prosody::{prelude::*, state::descriptor::{StateDescriptor, ValueDescriptor, value_state}}; use serde_json::Value;
+# async fn example<H: ClientHandler<Payload = Value, Output = Value, Codecs = JsonCodecs>>(client: &CassandraHighLevelClient<H>) -> Result<(), Box<dyn std::error::Error>> {
+# let current_order: ValueDescriptor = value_state("current-order").published(true);
 // Outside a handler, each read supplies the state key explicitly.
 let reader = client
     .state(SubsystemName::try_new("checkout")?, current_order)
     .await?;
 let value = reader.get("customer-123").await?; // committed value from the owning group
+# Ok(()) }
 ```
 
 A reader observes only **committed** state — never an in-flight value and never
 the reader's own writes — read from a single publication source per operation.
+There is no ordering guarantee across sources.
+
 Reads are cached for 5 seconds by default. Override the default per process
 with `PROSODY_STATE_READ_CACHE_TTL` (`none` disables caching), or per
 collection with `.read_cache(...)`, which always wins over the process
@@ -215,27 +390,71 @@ the read cache uses `PROSODY_STATE_OWNED_CACHE_SIZE` when set, or 1 MiB when
 both size variables are unset. Pass
 `ReadCachePolicy::Disabled` to `.read_cache(...)` when one
 collection must always read the store despite an enabled process default. A
-cached value was the store's committed answer within the last cache TTL. There
-is no ordering guarantee across sources. The two TTLs never interact: `.ttl`
-bounds how long the owner's written state is **retained** (Cassandra `USING
-TTL`, seconds granularity); `.read_cache` bounds how **stale** this read-only
-client tolerates a cached value (sub-second `Duration`s are fine). A process
-with no consumer of its own can build `StateReaderDependencies::cassandra`,
-then pass it to `StateReaderClient::new`. The high-level client shares one
-dependency family across its consumer and all readers, so composing a reader
-never opens a second Cassandra session, Kafka loader, or cache.
+cached value was the store's committed answer within the last cache TTL. The
+two TTLs never interact: `.ttl` bounds how long the owner's written state is
+**retained** (Cassandra `USING TTL`, seconds granularity); `.read_cache` bounds
+how **stale** this read-only client tolerates a cached value (sub-second
+`Duration`s are fine).
+
+**Standalone readers.** A process with no consumer of its own can build
+`StateReaderDependencies::cassandra`, then pass it to `StateReaderClient::new`.
+These dependencies start no Kafka client, and a reader over them cannot read a
+Kafka message reference. Dependencies from
+`StateReaderDependencies::cassandra_with_loader` read every cell type. The
+high-level client shares one dependency family across its consumer and all
+readers. A new reader thus never opens a second Cassandra session, Kafka
+loader, or cache.
+
+**Routing rows.** A reader finds the state of a collection through routing
+rows. A consumer writes the row of a topic just before a handler for that topic
+first writes the collection. A topic that never writes the collection gets no
+row. Until the first write, a reader finds no source for the collection.
 
 **Retiring a published collection.** Change the collection to
 `.published(false)`. Keep its registration and the consumer's `subsystem` for
-one complete stop-then-start deployment. Startup reconciliation then removes
-the routing row. Deleting the registration or subsystem first strands the
-routing row. Routing rows and committed state have no automatic expiry, so
-other groups can continue to discover and read the collection.
+one complete stop-then-start deployment. Each consumer process then removes the
+routing rows of its group for the collection when it first acquires a
+partition. Deleting the registration or subsystem first strands the routing
+rows. Routing rows and committed state have no automatic expiry, so other
+groups can continue to discover and read the collection.
+
+**Topics of a publishing consumer.** A publishing consumer reads the partition
+count of each subscribed topic from the brokers when it starts. Construction
+fails if a subscribed topic does not exist. Subscribe to literal topic names,
+because a `^` pattern has no fixed topic set. Never increase the partition
+count of a subscribed topic. The routing rows would then send readers to the
+wrong partition.
+
+## Batch objects and key runs
+
+A batch object collects the writes that a handler gives to another system, such as bulk index lines or rows for one
+transaction. Prosody flushes the object once, before it commits the source. Use one when each event needs a write to
+another system, and that system takes many writes in one request.
+
+Define each batch with `batch` or `batch_async`, and register the definitions with `subscribe_with`. The handler gets
+one handle for each definition. In the handler, `context.batch(&handle, |object| ...)` runs a closure on the object of
+the current attempt. `context.batch_async(&handle, async |object| ...)` does the same for a factory with I/O, such as a
+database transaction. The object never leaves the closure.
+
+A definition can have up to three bounds. The first bound that an object reaches decides:
+
+- `max_size` is the largest size of one object, in the unit of `Measure::size`, such as bytes.
+- `max_messages` is the most messages in one object.
+- `max_wait` is the longest time that an attempt waits for other keys to join a group flush. It needs a batch that
+  implements `Merge`.
+
+A `commit()` flushes the current objects, and they retire. The next access makes a fresh object. In an attempt that
+succeeds, Prosody flushes each object once. A flush can run again after a failure, so make it idempotent and take the
+ids of the work from the messages.
+
+A key run lets one batch object collect the work of several queued messages of one key. Runs are off by default. See
+[Key runs](CONFIGURATION.md#key-runs) to turn them on. The `batch` module documentation has three examples: a bulk
+indexer, a database transaction for each attempt, and a transaction that stays open between the two phases.
 
 ## Quality of Service
 
 All modes use **fair scheduling** to limit concurrency and distribute execution time. Pipeline mode adds **deferred
-retry** and **monopolization detection**.
+retry** and optional **monopolization detection**.
 
 ### Fair Scheduling (All Modes)
 
@@ -266,7 +485,9 @@ partition, applying backpressure.
 
 ### Monopolization Detection (Pipeline Mode)
 
-Rejects keys that consume too much execution time.
+Rejects keys that consume too much execution time. It is off by default. A key with a steady backlog uses most of the
+window, so detection would defer the keys that runs process fastest. Turn it on with `PROSODY_MONOPOLIZATION_ENABLED`
+when a slow handler on one key must not hold the slots of its partition.
 
 The middleware tracks per-key execution time in 5-minute rolling windows. Keys exceeding 90% of window time are rejected
 with a transient error, routing them through defer.
@@ -275,7 +496,7 @@ with a transient error, routing them through defer.
 
 ### Pipeline Mode
 
-All messages must be processed. Retries indefinitely. Uses defer and monopolization detection.
+All messages must be processed. Retries indefinitely. Uses defer, and monopolization detection when you turn it on.
 
 ```text
 Kafka → Retry → Defer → Monopolization → Deduplication → Cancellation → Scheduler → Timeout → Telemetry → Handler
@@ -350,10 +571,12 @@ Prosody supports filtering messages based on exact event type prefixes, configur
 export PROSODY_ALLOWED_EVENTS=user.,account.
 ```
 
-```rust,ignore
+```rust,no_run
+# use prosody::prelude::*;
 let config = ConsumerConfiguration::builder()
     .allowed_events(vec!["user.".to_owned()])
     .build()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ### Matching Behavior
@@ -404,20 +627,28 @@ Every consumer mode includes a deduplication middleware that filters duplicate m
 2. **Persistent store**: A Cassandra-backed store that survives restarts and rebalances.
 
 When a message arrives, the middleware computes a deterministic UUID by hashing the version, consumer group, topic,
-partition, key, and either the message's `id` field or its Kafka offset. It checks the local cache first, then
-Cassandra. If found in either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in
-both tiers.
+partition, key, and the identity of the message. The identity is the `record-id` header. A message without the header
+uses its `id` field, or its Kafka offset without one. It checks the local cache first, then Cassandra. If found in
+either, the message is skipped. Otherwise, the message is processed and the UUID is recorded in both tiers. Other
+messages can arrive between duplicates.
 
-- **Best-effort persistence**: Cassandra read failures are treated as cache misses; write failures are logged but do not
-  fail the message. The global cache still provides deduplication within a single process lifetime.
+- **Store errors**: A failed Cassandra deduplication read returns a transient error before the handler runs.
+  Successful settlement retries deduplication writes before it commits the source offset. Shutdown can stop these retries.
 - **Cache-busting**: Changing `PROSODY_IDEMPOTENCE_VERSION` invalidates all previously recorded entries, causing
   messages to be reprocessed.
 - **TTL expiry**: Dedup records in Cassandra expire after `PROSODY_IDEMPOTENCE_TTL` (default: 7 days).
 - **Always on**: Deduplication cannot be disabled; `PROSODY_IDEMPOTENCE_CACHE_SIZE` must be at least 1.
 
-The producer also maintains a separate local deduplication cache to avoid sending duplicate messages. It hashes the
-`(topic, key, id)` triple into a 128-bit key and stores it in a bounded in-memory set. Messages without an `id` field
-bypass the cache entirely. Once a triple is seen, it stays in the cache until evicted by capacity.
+Each record that Prosody sends carries a `record-id` header. Its value is the payload's `id` field. For a payload
+without one, and for an excise, the value depends on the send:
+
+- **Handler sends**: Prosody derives the value from the message or timer that the handler processes. When a failure
+  makes Prosody process that event again, the handler sends each record again, in order, with the same values. A
+  consumer then skips all of the repeated records, and each key keeps its last state.
+- **Failure topic**: A failed message goes to the failure topic with a value that Prosody derives from that message.
+- **Requests**: The value is the request id.
+- **Client sends and excises**: Prosody makes a new random value for each call. Each retry inside the call keeps
+  that value.
 
 ## Liveness and Readiness Probes
 
@@ -508,6 +739,15 @@ Prosody uses a Makefile to simplify common development tasks. Here are some usef
 ### Utilities
 
 - `make console`: Open the Kafka console in a web browser.
+
+### Releases
+
+Release Please opens a release PR from the Conventional Commits on `main`. Merge that PR to publish both crates.
+
+- To publish an existing release again, for example after a fix to the release workflow, run the Release workflow
+  from the GitHub Actions tab. Set `retry_version` to the version, such as `0.7.1`. The run builds the
+  `prosody-v<version>` tag with the workflow on `main`, and skips crates that are already on crates.io.
+- To force the next version, put a `Release-As: x.y.z` line in the body of a squash-merge commit.
 
 ## Architecture
 

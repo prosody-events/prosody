@@ -1,6 +1,6 @@
 //! Offline unit/property tests for the Cassandra infrastructure module.
 //!
-//! These need no cluster: they pin the pure [`chunk_boundaries`] packer with
+//! These need no cluster: they check the pure [`chunk_boundaries`] packer with
 //! plain numbers. The live batch *execution* path is proven by the cell-store
 //! integration tests (one real batch) composed with this proof of the
 //! boundaries, so it needs no separate fixture.
@@ -73,7 +73,8 @@ fn chunk_boundaries_are_minimal_and_within_limits(
         let len = range.end - range.start;
         let sum = chunk_sum(range);
 
-        // Within limits — `len == 1` is the unavoidable oversized-row exception.
+        // Within limits — `len == 1` is the unavoidable oversized-row
+        // exception.
         if len > max_count || (sum > max_bytes && len != 1) {
             return TestResult::failed();
         }

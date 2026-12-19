@@ -20,7 +20,7 @@
 //! - `E2E_TIMER_RELATION` — `child` or `follows_from` (default)
 //! - `E2E_KEYS` — number of concurrent keys (default 64)
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use color_eyre::eyre::{Error, Result, eyre};
 use opentelemetry::trace::TraceContextExt as _;
@@ -41,6 +41,8 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::env;
+use std::future::ready;
+use std::io::{Write, stdout};
 use std::thread;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::{Duration, timeout};
@@ -92,7 +94,7 @@ impl FallibleHandler for SpanProbe {
             context.state(self.cart)?.set(json!({"key": 1_i32})).await?;
             context
                 .state(self.counts)?
-                .set(key.to_string(), json!(1_i32))
+                .set(key.as_ref(), json!(1_i32))
                 .await?;
             context.state(self.log)?.push_back(json!(2_i32)).await?;
             Ok::<_, Error>(())
@@ -158,6 +160,22 @@ impl FallibleHandler for SpanProbe {
     }
 
     async fn shutdown(self) {}
+
+    fn on_excise<C>(
+        &self,
+        _context: C,
+        _message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<(), Infallible>>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        ready(Ok(()))
+    }
+}
+
+impl ClientHandler for SpanProbe {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
 }
 
 /// Per-key trace/span ids and thread spreads for the sched and disp phases.
@@ -255,12 +273,13 @@ async fn main() -> Result<()> {
     };
 
     let (sender, mut receiver) = channel(keys * 2 + 4);
-    let client = CassandraHighLevelClient::<SpanProbe, JsonCodec>::new(
+    let client = Box::pin(CassandraHighLevelClient::<SpanProbe>::new(
         cassandra_config.build()?,
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,
-    )?;
+    ))
+    .await?;
 
     // One shared absolute fire time lands every timer in the same instant, so
     // the fires dispatch concurrently across the runtime's worker threads.
@@ -283,30 +302,25 @@ async fn main() -> Result<()> {
     let (sched, disp, sched_threads, disp_threads) =
         collect_probe_events(&mut receiver, keys).await?;
 
-    client.unsubscribe().await?;
+    client.shutdown().await?;
     admin.delete_topic(&topic).await?;
 
     // Export the tail spans deterministically instead of waiting out the
     // batch span processor's export interval.
     shutdown_telemetry()?;
 
-    #[allow(
-        clippy::print_stdout,
-        reason = "the probe's deliverable is this JSON line"
-    )]
-    {
-        println!(
-            "{}",
-            json!({
-                "relation": format!("{relation:?}"),
-                "keys": keys,
-                "sched": sched,
-                "disp": disp,
-                "sched_threads": sched_threads.len(),
-                "disp_threads": disp_threads.len(),
-            })
-        );
-    }; // both `;` deliberate: the pair satisfies `semicolon_if_nothing_returned` AND `semicolon_outside_block`
+    writeln!(
+        stdout().lock(),
+        "{}",
+        json!({
+            "relation": format!("{relation:?}"),
+            "keys": keys,
+            "sched": sched,
+            "disp": disp,
+            "sched_threads": sched_threads.len(),
+            "disp_threads": disp_threads.len(),
+        })
+    )?;
 
     Ok(())
 }

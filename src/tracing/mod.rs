@@ -11,18 +11,27 @@ use opentelemetry_otlp::{
     ExporterBuildError, MetricExporter, Protocol, SpanExporter, WithExportConfig,
 };
 use opentelemetry_sdk::error::OTelSdkError;
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::metrics::{
+    Aggregation, Instrument, InstrumentKind, PeriodicReader, SdkMeterProvider, Stream,
+};
 use opentelemetry_sdk::trace::{SdkTracerProvider, Tracer};
 use std::env;
 use std::sync::OnceLock;
 use thiserror::Error;
+use tracing::error;
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::{SetGlobalDefaultError, set_global_default};
 use tracing_opentelemetry::OpenTelemetryLayer;
-use tracing_subscriber::filter::ParseError;
 use tracing_subscriber::layer::Identity as TracingIdentity;
 use tracing_subscriber::layer::{Layered, SubscriberExt};
-use tracing_subscriber::{EnvFilter, Layer, Registry, fmt};
+use tracing_subscriber::{EnvFilter, Layer, Registry};
+
+/// Targets that log at warn by default.
+///
+/// The OpenTelemetry crates log routine setup and shutdown steps at info. A
+/// target matches by prefix, so `opentelemetry` also covers
+/// `opentelemetry_sdk` and `opentelemetry-otlp`.
+const QUIET_TARGETS: [&str; 2] = ["scylla", "opentelemetry"];
 
 /// A layer that does nothing
 pub type Identity = TracingIdentity;
@@ -63,9 +72,8 @@ static PROVIDERS: OnceLock<OtelProviders> = OnceLock::new();
 ///
 /// # Errors
 ///
-/// This function returns an error if:
-/// - Setting the global default subscriber fails
-/// - Filter directive parsing fails
+/// This function returns an error if setting the global default subscriber
+/// fails.
 ///
 /// Note: OTLP exporter errors (missing endpoint, unknown protocol, exporter
 /// build failures) are logged to stderr but do not cause the function to fail.
@@ -73,12 +81,8 @@ pub fn initialize_tracing<T>(layer: Option<T>) -> Result<(), TracingError>
 where
     T: Layer<Layered<OpenTelemetryLayer<Registry, Tracer>, Registry>> + Send + Sync,
 {
-    // Filter traces using an environment variable directive
-    let env_filter = EnvFilter::builder()
-        .with_env_var("PROSODY_LOG")
-        .with_default_directive(LevelFilter::INFO.into())
-        .from_env_lossy()
-        .add_directive("scylla=warn".parse()?);
+    let overrides = env::var_os("PROSODY_LOG").unwrap_or_default();
+    let env_filter = log_filter(&overrides.to_string_lossy());
 
     // Create a tracing subscriber with OpenTelemetry layer
     #[allow(clippy::print_stderr, reason = "tracing is not initialized yet")]
@@ -107,17 +111,21 @@ where
     #[allow(clippy::print_stderr, reason = "tracing is not initialized yet")]
     let meter_provider = match build_metric_exporter() {
         Ok(exporter) => SdkMeterProvider::builder()
+            .with_view(exponential_histograms)
             .with_reader(PeriodicReader::builder(exporter).build())
             .build(),
         Err(e) => {
             eprintln!("failed to initialize OpenTelemetry OTLP metric exporter: {e}");
-            SdkMeterProvider::builder().build()
+            SdkMeterProvider::builder()
+                .with_view(exponential_histograms)
+                .build()
         }
     };
     set_meter_provider(meter_provider.clone());
 
     // `set_global_default` succeeds at most once per process, so the slot is
-    // necessarily empty here. The guard covers a future reordering of these steps.
+    // necessarily empty here. The guard covers a future reordering of these
+    // steps.
     PROVIDERS
         .set(OtelProviders {
             tracer: trace_provider,
@@ -126,6 +134,52 @@ where
         .map_err(|_| TracingError::AlreadyInitialized)?;
 
     Ok(())
+}
+
+/// Builds the log filter from the `PROSODY_LOG` directives.
+///
+/// The default level is info, and the [`QUIET_TARGETS`] log at warn. A bare
+/// level replaces info. It also lowers the quiet targets when it is below
+/// warn, so `off` silences every target. A directive for a target replaces
+/// the default for that target. `EnvFilter` reports invalid directives to
+/// stderr and ignores them.
+fn log_filter(overrides: &str) -> EnvFilter {
+    let base = overrides
+        .rsplit(',')
+        // `LevelFilter` parses an empty string as error. `EnvFilter` ignores
+        // an empty segment.
+        .filter(|directive| !directive.is_empty())
+        .find_map(|directive| directive.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::INFO);
+    let quiet = base.min(LevelFilter::WARN);
+    let defaults = QUIET_TARGETS
+        .map(|target| format!("{target}={quiet}"))
+        .join(",");
+
+    EnvFilter::builder().parse_lossy(format!("{base},{defaults},{overrides}"))
+}
+
+/// Selects base-2 exponential aggregation for all Prosody histograms.
+pub(crate) fn exponential_histograms(instrument: &Instrument) -> Option<Stream> {
+    if instrument.kind() != InstrumentKind::Histogram || !instrument.name().starts_with("prosody.")
+    {
+        return None;
+    }
+
+    match Stream::builder()
+        .with_aggregation(Aggregation::Base2ExponentialHistogram {
+            max_size: 160,
+            max_scale: 20,
+            record_min_max: false,
+        })
+        .build()
+    {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            error!(%error, "failed to configure a Prosody exponential histogram");
+            None
+        }
+    }
 }
 
 /// Exports all buffered telemetry (spans and metrics) without tearing the
@@ -285,10 +339,6 @@ pub enum TracingError {
     /// Indicates a failure to flush or shut down the telemetry pipeline.
     #[error("failed to flush telemetry: {0:#}")]
     Flush(#[from] OTelSdkError),
-
-    /// Indicates a failure to parse filter directive.
-    #[error("failed to parse filter directive: {0:#}")]
-    FilterParse(#[from] ParseError),
 }
 
 /// Initializes test tracing infrastructure.
@@ -299,8 +349,18 @@ pub enum TracingError {
 ///
 /// Defaults to ERROR level to reduce test noise. Set `PROSODY_LOG` environment
 /// variable to override (e.g., `PROSODY_LOG=debug cargo test`).
+#[cfg(test)]
+pub fn init_test_logging() {
+    use crate::test_util::init_global_test_tracing;
+
+    let _ = init_global_test_tracing();
+}
+
+#[cfg(not(test))]
+/// Initializes test tracing infrastructure.
 pub fn init_test_logging() {
     use std::sync::Once;
+    use tracing_subscriber::fmt;
 
     static INIT: Once = Once::new();
 

@@ -65,10 +65,10 @@ pub struct ProbeServer {
 /// consumer health status.
 #[derive(Educe)]
 #[educe(Clone, Debug)]
-struct ProbeState<P: Send + Sync + 'static> {
+struct ProbeState {
     /// Reference to partition managers for checking assignment status
     #[educe(Debug(ignore))]
-    managers: Arc<Managers<P>>,
+    managers: Arc<Managers>,
 
     /// Registry for checking if consumer-level actors are stalled
     heartbeats: HeartbeatRegistry,
@@ -80,9 +80,9 @@ impl ProbeServer {
     /// # Errors
     ///
     /// Returns an `io::Error` if the server fails to bind to the specified port
-    pub fn new<P: Send + Sync + 'static>(
+    pub fn new(
         port: u16,
-        managers: Arc<Managers<P>>,
+        managers: Arc<Managers>,
         heartbeats: HeartbeatRegistry,
     ) -> Result<Self, io::Error> {
         // Create application state with references to components
@@ -167,22 +167,21 @@ impl ProbeServer {
 /// messages. Responds `StatusCode::OK` if partitions are assigned, or
 /// `StatusCode::SERVICE_UNAVAILABLE` otherwise, paired with a message
 /// describing the current assignment status.
-async fn readiness_probe<P: Send + Sync + 'static>(
-    State(ProbeState { managers, .. }): State<ProbeState<P>>,
+async fn readiness_probe(
+    State(ProbeState { managers, .. }): State<ProbeState>,
 ) -> (StatusCode, Cow<'static, str>) {
     let assigned_count = get_assigned_partition_count(&managers);
-
-    if assigned_count == 0 {
-        // No partitions assigned yet - service is not ready
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Cow::Borrowed("no partitions assigned"),
-        )
-    } else {
+    if assigned_count > 0 {
         // Partitions assigned - service is ready
         (
             StatusCode::OK,
             Cow::Owned(format!("{assigned_count} partitions assigned")),
+        )
+    } else {
+        // No partitions assigned yet - service is not ready
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Cow::Borrowed("no partitions assigned"),
         )
     }
 }
@@ -194,23 +193,29 @@ async fn readiness_probe<P: Send + Sync + 'static>(
 /// making progress and may need to be restarted. Responds `StatusCode::OK`
 /// if no stalls are detected, or `StatusCode::SERVICE_UNAVAILABLE` otherwise,
 /// paired with a message describing the current stall status.
-async fn liveness_probe<P: Send + Sync + 'static>(
+async fn liveness_probe(
     State(ProbeState {
         managers,
         heartbeats,
-    }): State<ProbeState<P>>,
+    }): State<ProbeState>,
 ) -> (StatusCode, &'static str) {
-    if heartbeats.any_stalled() || get_is_stalled(&managers) {
+    if is_live(&managers, &heartbeats) {
+        // Consumer is actively processing messages
+        (StatusCode::OK, "No stalled components.")
+    } else {
         // Either a consumer-level actor or a partition has stalled
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "Consumer-level actor or one or more partitions have stalled. See logs for more \
              details.",
         )
-    } else {
-        // Consumer is actively processing messages
-        (StatusCode::OK, "No stalled components.")
     }
+}
+
+/// Whether this consumer is live: no consumer-level actor and no partition has
+/// stalled.
+pub(crate) fn is_live(managers: &Managers, heartbeats: &HeartbeatRegistry) -> bool {
+    !heartbeats.any_stalled() && !get_is_stalled(managers)
 }
 
 #[cfg(test)]

@@ -4,13 +4,17 @@
 //! Specialized handlers — error injection, timer scheduling, context capture —
 //! stay local to the test file that needs them.
 
+use prosody::JsonCodec;
+use prosody::codec::UnitCodec;
 use prosody::consumer::event_context::EventContext;
 use prosody::consumer::message::{ConsumerMessage, UncommittedMessage};
 use prosody::consumer::middleware::FallibleHandler;
 use prosody::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use prosody::error::{ClassifyError, ErrorCategory};
+use prosody::high_level::{ClientHandler, Codecs};
 use prosody::timers::{Trigger, UncommittedTimer};
 use serde_json::Value;
+use std::future::{Future, ready};
 use std::time::Duration as StdDuration;
 use thiserror::Error;
 use tokio::sync::mpsc::Sender;
@@ -74,6 +78,17 @@ impl EventHandler for ChannelHandler {
         uncommitted.commit().await;
     }
 
+    async fn on_excise<C>(
+        &self,
+        _context: C,
+        message: UncommittedMessage<()>,
+        _demand_type: DemandType,
+    ) where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        message.commit().await;
+    }
+
     async fn on_timer<C, U>(&self, _context: C, _timer: U, _demand_type: DemandType)
     where
         C: EventContext<Payload = Self::Payload>,
@@ -87,7 +102,7 @@ impl EventHandler for ChannelHandler {
 }
 
 /// A handler error that classifies [`ErrorCategory::Permanent`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug, Default, Error)]
 #[error("test error")]
 pub(crate) struct TestError;
 
@@ -98,7 +113,7 @@ impl ClassifyError for TestError {
 }
 
 /// A handler error that classifies [`ErrorCategory::Transient`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug, Default, Error)]
 #[error("transient test error")]
 pub(crate) struct TransientError;
 
@@ -142,17 +157,33 @@ impl FallibleHandler for FallibleTestHandler {
         Ok(())
     }
 
-    async fn on_timer<C>(
+    fn on_timer<C>(
         &self,
         _context: C,
         _timer: Trigger,
         _demand_type: DemandType,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        Ok(())
+        ready(Ok(()))
     }
 
     async fn shutdown(self) {}
+
+    fn on_excise<C>(
+        &self,
+        _context: C,
+        _message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        ready(Ok(()))
+    }
+}
+
+impl ClientHandler for FallibleTestHandler {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
 }

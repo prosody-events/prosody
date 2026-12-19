@@ -19,7 +19,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 /// The broker the fixtures in this module connect to.
-const BOOTSTRAP: &str = "localhost:9094";
+pub(crate) const BOOTSTRAP: &str = "localhost:9094";
 
 /// Creates a uuid-named test topic with the given number of partitions.
 ///
@@ -113,6 +113,14 @@ impl ConsumerEnv {
 
         let handler_provider = build_provider(&consumer_config).await?;
 
+        let producer = ProsodyProducer::<JsonCodec>::new(
+            &ProducerConfiguration::builder()
+                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
+                .source_system(test_name.to_owned())
+                .build()?,
+            Telemetry::new().sender(),
+        )?;
+
         let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
             &consumer_config,
             &create_cassandra_trigger_store_config(),
@@ -122,26 +130,23 @@ impl ConsumerEnv {
         )
         .await?;
 
-        let producer = ProsodyProducer::<JsonCodec>::new(
-            &ProducerConfiguration::builder()
-                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-                .source_system(test_name.to_owned())
-                .build()?,
-            Telemetry::new().sender(),
-        )?;
-
-        // Wait until Kafka has assigned the consumer its partition before
-        // producing — records sent before the subscription is live can be
-        // missed. Awaits the assignment signal the rebalance callback
-        // publishes (not a poll) under a generous hang-guard.
-        wait_for_assignment(&consumer, 1).await?;
-
-        Ok(Self {
+        let env = Self {
             topic,
             admin,
             consumer,
             producer,
-        })
+        };
+
+        // Wait until Kafka has assigned the consumer its partition before
+        // producing — records sent before the subscription is live can be
+        // missed. Awaits the assignment signal the rebalance callback
+        // publishes (not a poll) under a generous hang-guard. Shut down the
+        // environment if the wait fails.
+        if let Err(error) = wait_for_assignment(&env.consumer, 1).await {
+            env.shutdown().await;
+            return Err(error);
+        }
+        Ok(env)
     }
 
     /// The topic this environment produces to and consumes from.

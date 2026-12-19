@@ -7,19 +7,23 @@
 //! the ephemeral topic this test creates and deletes around the example
 //! (the README assumes the topic already exists).
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use color_eyre::eyre::{Result, eyre};
+use prosody::Topic;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
+use prosody::codec::JsonCodec;
 use prosody::high_level::CassandraHighLevelClient;
 use prosody::prelude::*;
 use prosody::tracing::init_test_logging;
-use prosody::{JsonCodec, Topic};
 use serde_json::json;
 use std::convert::Infallible;
+use std::future::{Future, ready};
 use tokio::sync::mpsc::{Sender, channel};
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
+
+mod common;
 
 #[derive(Clone)]
 struct MyHandler {
@@ -44,19 +48,36 @@ impl FallibleHandler for MyHandler {
         Ok(())
     }
 
-    async fn on_timer<C>(
+    fn on_timer<C>(
         &self,
         _context: C,
         _trigger: Trigger,
         _demand_type: DemandType,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        Ok(())
+        ready(Ok(()))
     }
 
     async fn shutdown(self) {}
+
+    async fn on_excise<C>(
+        &self,
+        _context: C,
+        message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let _ = self.sender.send(message.key().to_string()).await;
+        Ok(())
+    }
+}
+
+impl ClientHandler for MyHandler {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
 }
 
 #[tokio::test]
@@ -94,17 +115,19 @@ async fn quickstart() -> Result<()> {
 
     let consumer_builders = ConsumerBuilders {
         consumer: consumer_config,
+        peer: common::test_peer_config()?,
         ..ConsumerBuilders::new()?
     };
 
     let (sender, mut receiver) = channel(1);
 
-    let client = CassandraHighLevelClient::<MyHandler, JsonCodec>::new(
+    let client = Box::pin(CassandraHighLevelClient::<MyHandler>::new(
         cassandra_config.build()?,
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,
-    )?;
+    ))
+    .await?;
 
     client.subscribe(MyHandler { sender }).await?;
 

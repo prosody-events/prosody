@@ -36,6 +36,9 @@ pub(crate) fn combine(slot: &mut Option<Error>, error: Error) {
 
 /// Declares one collection kind's durable layout.
 ///
+/// Rustdoc cannot compile this example, because the expansion names
+/// `crate::state` paths that exist only inside `prosody`.
+///
 /// ```ignore
 /// collection_layout! {
 ///     /// A two-family collection.
@@ -69,6 +72,9 @@ pub fn collection_layout(input: TokenStream) -> TokenStream {
 
 /// Rewrites one collection handle `impl` block so each marked method runs as
 /// exactly one scoped operation.
+///
+/// Rustdoc cannot compile this example, because the expansion names
+/// `crate::state` paths that exist only inside `prosody`.
 ///
 /// ```ignore
 /// #[collection_methods(field = cells, session = S)]
@@ -104,6 +110,10 @@ pub fn collection_layout(input: TokenStream) -> TokenStream {
 /// context bound is added for every type the method resolves, detected by the
 /// name `ResolvedOf` in the written return type; when that type is aliased or
 /// constructed elsewhere, name it explicitly with `#[read(op, resolve(T))]`.
+///
+/// `#[write(op, retain(value: T))]` hands the argument `value` to the
+/// resolver of cell type `T`, concurrently with the write scope. A message
+/// cell uses this step to cache its message.
 ///
 /// A marked body may not name `self`: recursive acquisition of the admission
 /// the body already holds is made unexpressible rather than checked at

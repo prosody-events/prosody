@@ -20,8 +20,7 @@
 //! handler. Logging is observability only and does not influence whether a
 //! dispatch is final (`after_commit`) or will be retried (`after_abort`),
 //! so this middleware participates in the apply-hook contract by simply
-//! relaying the framework's choice without alteration. The inner is invoked
-//! at most once per call; per-invocation invariant trivially upheld.
+//! relaying the framework's choice without alteration.
 //!
 //! # Error Classification (observability)
 //!
@@ -48,10 +47,12 @@ use crate::consumer::DemandType;
 use crate::consumer::HandlerProvider;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
 };
+use crate::error::RetryAlert;
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
 
@@ -145,6 +146,18 @@ where
         self.handler.on_message(context, message, demand_type).await
     }
 
+    fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_excise(context, message, demand_type)
+    }
+
     async fn on_timer<C>(
         &self,
         context: C,
@@ -157,12 +170,6 @@ where
         self.handler.on_timer(context, trigger, demand_type).await
     }
 
-    /// Pass-through forwarder for the final-dispatch apply hook.
-    ///
-    /// Logging cannot change whether a dispatch is final, so this method
-    /// forwards the framework's `after_commit` call to the inner handler
-    /// verbatim. The inner handler observes exactly the `(context, result)`
-    /// the framework chose to commit on.
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
@@ -170,13 +177,6 @@ where
         self.handler.after_commit(context, result).await;
     }
 
-    /// Pass-through forwarder for the non-final apply hook.
-    ///
-    /// Logging cannot change whether a retry is coming, so this method
-    /// forwards the framework's `after_abort` call to the inner handler
-    /// verbatim. The inner handler observes exactly the `(context, result)`
-    /// the framework chose to abort on, with the same retry semantics it
-    /// would see without this middleware in the stack.
     async fn after_abort<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
         C: EventContext<Payload = Self::Payload>,
@@ -190,6 +190,30 @@ where
         // No log-specific state to clean up (logging is stateless)
         // Cascade shutdown to the inner handler
         self.handler.shutdown().await;
+    }
+}
+
+/// A run passes through. A failed call ends the run by the failure rule of
+/// the dedup fold, and each message that runs alone then logs its own
+/// failure. The dispatch of the run logs a run that a terminal error
+/// abandons.
+impl<T> RunHandler for LogHandler<T>
+where
+    T: RunHandler,
+{
+    fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_run(context, run)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

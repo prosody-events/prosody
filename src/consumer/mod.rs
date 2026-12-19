@@ -22,8 +22,6 @@
 //! - `PartitionManager`: Manages message processing for a single Kafka
 //!   partition
 //! - `EventHandler`: User-implemented trait for message processing logic
-//! - `KafkaObserver`: What the primary Kafka client knows about itself, shared
-//!   with the consumer context
 //! - Failure strategies: Composable error handling mechanisms
 //!
 //! # Usage
@@ -78,6 +76,17 @@
 //!         timer.commit().await;
 //!     }
 //!
+//!     async fn on_excise<C>(
+//!         &self,
+//!         _context: C,
+//!         message: UncommittedMessage<()>,
+//!         _demand_type: DemandType,
+//!     ) where
+//!         C: EventContext,
+//!     {
+//!         message.commit().await;
+//!     }
+//!
 //!     async fn shutdown(self) {
 //!         // Clean up resources
 //!     }
@@ -116,13 +125,15 @@
 //! - **Low latency processing**: Failed messages are sent to a failure topic
 //! - **Best effort processing**: Failed messages are logged and discarded
 
-pub(crate) use crate::consumer::config::TypedConsumerSetup;
 pub use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, PipelineMiddlewareConfiguration, RecoveryTtlMarginError,
+    MockConfigurationError, PipelineMiddlewareConfiguration, StartupError,
 };
-pub use crate::consumer::error::{ConsumerError, KeyedStateInitError};
+pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
+pub use crate::consumer::error::{
+    ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
+};
 pub use crate::consumer::event_context::{EventContext, TerminationSignals};
 pub use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Keyed, Uncommitted};
 pub use crate::consumer::kafka_state::{
@@ -130,8 +141,7 @@ pub use crate::consumer::kafka_state::{
     MessageResolver, MessageStateError, message_deque_state, message_map_state, message_state,
 };
 pub use crate::consumer::message::ConsumerMessage;
-pub use crate::consumer::middleware::{FallibleHandler, RepinProof};
-pub(crate) use crate::consumer::observer::KafkaObserver;
+pub use crate::consumer::middleware::{DispatchProof, FallibleHandler};
 use crate::consumer::partition::PartitionManager;
 use crate::consumer::probes::ProbeServer;
 pub(crate) use crate::consumer::wiring::state::{
@@ -149,6 +159,7 @@ use crossbeam_utils::CachePadded;
 use educe::Educe;
 use futures::executor::block_on;
 use parking_lot::{Mutex, RwLock};
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
@@ -166,13 +177,14 @@ pub mod kafka_state;
 pub mod message;
 pub mod middleware;
 mod modes;
-// Crate-wide, not `pub(in crate::consumer)`: keyed-state publication reads the
-// observed partition count from outside this module.
-pub(crate) mod observer;
+pub(crate) use modes::{NoResponses, Responding, ResponsePolicy};
 pub(crate) mod partition;
 mod poll;
 mod probes;
+mod source;
+mod statistics;
 pub mod storage;
+mod sweep;
 mod wiring;
 
 /// Atomic counter for tracking changes in partition watermarks.
@@ -186,7 +198,7 @@ type WatermarkVersion = CachePadded<AtomicUsize>;
 /// Maps (Topic, Partition) pairs to their corresponding `PartitionManager`
 /// instances. Protected by a `RwLock` to allow concurrent reads with exclusive
 /// writes.
-type Managers<P> = RwLock<HashMap<(Topic, Partition), PartitionManager<P>>>;
+pub(crate) type Managers = RwLock<HashMap<(Topic, Partition), PartitionManager>>;
 
 /// Holds the runtime state of the consumer.
 ///
@@ -195,9 +207,16 @@ type Managers<P> = RwLock<HashMap<(Topic, Partition), PartitionManager<P>>>;
 struct RuntimeState {
     poll_handle: JoinHandle<()>,
     probe_server: Option<ProbeServer>,
-    /// The consumer's Kafka observation handle. Shutdown retires its gauge
-    /// series so a stopped consumer stops contributing to `sum` aggregations.
-    observer: KafkaObserver,
+}
+
+/// What one teardown still holds after the Kafka poll loop stops.
+///
+/// Only the caller that takes [`RuntimeState`] out of the shared mutex builds
+/// one, and exactly one caller ever does. So holding this value is what proves
+/// a caller owns the teardown, and every other caller gets `None` and touches
+/// nothing shared.
+struct Teardown {
+    probe_server: Option<ProbeServer>,
 }
 
 /// High-level Kafka consumer implementation.
@@ -213,7 +232,7 @@ struct RuntimeState {
 ///
 /// The `C` type parameter is the [`Codec`] used to deserialize incoming
 /// payloads; the consumer's payload type is `C::Payload`.
-#[derive(Clone, Educe)]
+#[derive(Educe)]
 #[educe(Debug)]
 pub struct ProsodyConsumer<C: Codec = JsonCodec> {
     /// Flag to signal consumer shutdown.
@@ -222,7 +241,7 @@ pub struct ProsodyConsumer<C: Codec = JsonCodec> {
 
     /// Thread-safe storage for partition managers.
     #[educe(Debug(ignore))]
-    managers: Arc<Managers<C::Payload>>,
+    managers: Arc<Managers>,
 
     /// Current assigned-partition count, republished by the rebalance callback
     /// after every assign/revoke. Awaited by
@@ -237,6 +256,31 @@ pub struct ProsodyConsumer<C: Codec = JsonCodec> {
     /// Heartbeat registry for consumer-level actors.
     #[educe(Debug(ignore))]
     heartbeats: HeartbeatRegistry,
+
+    /// Names the codec of the consumer's payloads. The codec itself runs on
+    /// the partition tasks.
+    #[educe(Debug(ignore))]
+    _codec: PhantomData<fn() -> C>,
+}
+
+/// Every clone reaches the same consumer, so a clone is a second owner and
+/// never a passive view. The first clone to
+/// [`shutdown`](ProsodyConsumer::shutdown) stops the consumer, and so does the
+/// first clone to drop.
+///
+/// Written out rather than derived, because a derive would demand `C: Clone`.
+/// No field holds a `C`, so the codec never has to be cloneable.
+impl<C: Codec> Clone for ProsodyConsumer<C> {
+    fn clone(&self) -> Self {
+        Self {
+            shutdown: Arc::clone(&self.shutdown),
+            managers: Arc::clone(&self.managers),
+            assignment: self.assignment.clone(),
+            runtime_state: Arc::clone(&self.runtime_state),
+            heartbeats: self.heartbeats.clone(),
+            _codec: PhantomData,
+        }
+    }
 }
 
 impl<C: Codec> ProsodyConsumer<C> {
@@ -280,62 +324,86 @@ impl<C: Codec> ProsodyConsumer<C> {
         get_is_stalled(&self.managers) || self.heartbeats.any_stalled()
     }
 
-    /// Initiates a graceful shutdown of the Kafka consumer.
+    /// Stops this consumer after all handlers finish.
     ///
-    /// This method stops polling for new messages and waits for any in-flight
-    /// message processing to complete or timeout.
+    /// It stops the poll loop, sweeps each partition, and stops the probe
+    /// server.
+    ///
+    /// A second call finds no runtime state and does no work.
+    /// A call on a clone behaves the same after another clone stops the
+    /// consumer.
     pub async fn shutdown(mut self) {
-        self.execute_shutdown().await;
+        if let Some(error) = self.finish_shutdown().await {
+            error!(%error, "consumer shutdown failed");
+        }
     }
 
-    /// Executes the consumer shutdown process.
-    ///
-    /// This method is used by both the public shutdown method and the drop
-    /// handler to ensure resources are properly cleaned up.
-    async fn execute_shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+    /// Stops polling, drains every manager, and releases the probe server.
+    async fn finish_shutdown(&mut self) -> Option<ShutdownError> {
+        let (teardown, poll_failure) = self.stop_polling().await?;
+        let swept = sweep::drain_managers(&self.managers).await;
+        teardown.release(swept).await;
+        poll_failure
+    }
 
-        let Some(RuntimeState {
+    /// Stops result-request reading and the poll loop, then waits for the loop.
+    ///
+    /// Answers `None` to every caller but the one that takes the runtime state,
+    /// so a losing caller runs no teardown step. The winner gets the poll
+    /// loop's join failure for its caller to log.
+    async fn stop_polling(&mut self) -> Option<(Teardown, Option<ShutdownError>)> {
+        let RuntimeState {
             poll_handle,
             probe_server,
-            observer,
-        }) = self.runtime_state.lock().take()
-        else {
-            return;
+        } = self.runtime_state.lock().take()?;
+
+        self.shutdown.store(true, Ordering::Relaxed);
+
+        let poll_failure = match poll_handle.await {
+            Ok(()) => None,
+            Err(error) => Some(ShutdownError::PollLoop {
+                message: format!("{error:#}"),
+            }),
         };
+        Some((Teardown { probe_server }, poll_failure))
+    }
+}
 
-        if let Err(error) = poll_handle.await {
-            error!("consumer shutdown failed: {error:#}");
-        }
-
-        // The `BaseConsumer` is dropped inside the poll task, so its close-time
-        // polling — which can deliver one last statistics sample — finished
-        // before the join handle resolved. Nothing can record over this.
-        observer.retire_gauges();
-
-        if let Some(probe_server) = probe_server {
+impl Teardown {
+    /// Stops the probe server after all partition handlers stop.
+    ///
+    /// The [`Swept`](sweep::Swept) proof is the parameter, and only the sweep
+    /// mints one, so this step cannot run before the sweep.
+    async fn release(self, _swept: sweep::Swept) {
+        if let Some(probe_server) = self.probe_server {
             probe_server.shutdown().await;
         }
     }
 }
 
-/// Ensures graceful shutdown when the consumer is dropped.
+/// Stops the consumer when it drops without an explicit shutdown.
 ///
-/// This implementation guarantees that resources are cleaned up even if
-/// the consumer is dropped without explicitly calling `shutdown()`.
+/// This path does await the probe server task. A current-thread runtime cannot
+/// drive that task while this blocks its only thread, so call `shutdown` from
+/// such a runtime.
+///
+/// `Drop` cannot return, so it logs the poll loop's join failure that
+/// [`shutdown`](ProsodyConsumer::shutdown) reports.
 impl<C: Codec> Drop for ProsodyConsumer<C> {
     fn drop(&mut self) {
-        block_on(self.execute_shutdown());
+        block_on(async {
+            if let Some(error) = self.finish_shutdown().await {
+                error!("consumer shutdown failed: {error:#}");
+            }
+        });
     }
 }
 
-pub(crate) fn get_assigned_partition_count<P: Send + Sync + 'static>(
-    managers: &Managers<P>,
-) -> u32 {
+pub(crate) fn get_assigned_partition_count(managers: &Managers) -> u32 {
     u32::try_from(managers.read().len()).unwrap_or(u32::MAX)
 }
 
 /// Checks if any partition is stalled.
-pub(crate) fn get_is_stalled<P: Send + Sync + 'static>(managers: &Managers<P>) -> bool {
+pub(crate) fn get_is_stalled(managers: &Managers) -> bool {
     managers.read().values().any(PartitionManager::is_stalled)
 }

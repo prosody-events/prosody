@@ -1,0 +1,248 @@
+#[cfg(test)]
+use super::Ordering;
+use super::batch::marker_delete_unit;
+use super::read::{decode_point, fetch_batch, fetch_marker_state, fetch_point};
+use super::{
+    BatchUnit, Bytes, CassandraStore, Cell, CellAddr, CellBatchRow, CellBuffer, CellKey, CellKind,
+    CellStore, CellStoreError, CollectionId, CollectionRef, Coordinate, CoordinateBatch,
+    EventMarker, KeyRow, PER_STATEMENT_OVERHEAD, Pk, ProvisionalCell, ProvisionalWrite,
+    ResolveCellError, RowShape, Section, SectionClear, bind_ttl, decode_provisional_batch,
+    encode_cell_blobs, extend_gap_units, gap_count, smallvec, sorted_unique_coordinates,
+    write_provisional,
+};
+use super::{CassandraCellStoreError, MarkerWriteRow, encode};
+use crate::state::cell::Values;
+use crate::state::marker::ProvisionalStage;
+use crate::state::marker::{MarkerRow, MarkerState, encode_committed_payload};
+use crate::state::store::{CELL_BATCH, CellBackend};
+use smallvec::SmallVec;
+
+impl CellBackend for CassandraStore {
+    type Error = CellStoreError;
+}
+
+impl CellStore for CassandraStore {
+    async fn provisional_cell_at<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        cell: &'a CellKey,
+    ) -> Result<Option<ProvisionalCell>, Self::Error> {
+        // Point-read the `kind=Cell` row and keep only a genuinely provisional
+        // shape. An absent or resolved coordinate returns `None`.
+        #[cfg(test)]
+        self.counters
+            .cell_point_reads
+            .fetch_add(1, Ordering::Relaxed);
+        let Some(row) =
+            fetch_point::<Values>(&self.session, &self.queries, collection, cell.as_ref())
+                .await
+                .map_err(ResolveCellError::Store)?
+        else {
+            return Ok(None);
+        };
+        let (raw, _) = decode_point::<Values>(row).map_err(ResolveCellError::Store)?;
+        match raw {
+            Cell::Provisional(provisional) => Ok(Some(provisional)),
+            Cell::Resolved(_) => Ok(None),
+        }
+    }
+
+    async fn provisional_many<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        section: Section,
+        batch: &'a CoordinateBatch,
+    ) -> Result<CellBuffer<(Coordinate, ProvisionalCell)>, Self::Error> {
+        #[cfg(test)]
+        self.counters
+            .provisional_in_queries
+            .fetch_add(1, Ordering::Relaxed);
+        // This survivor-only output needs no expansion to the input order.
+        let unique_coordinates = sorted_unique_coordinates(batch);
+        // One IN query, reusing the TTL-bearing batch read; TTL is discarded in
+        // the decoder. This read neither resolves cells nor writes state.
+        // It leaves marker state unchanged, as `provisional_cell_at` does.
+        let coordinates: SmallVec<[&[u8]; CELL_BATCH.get()]> = unique_coordinates
+            .iter()
+            .map(|coordinate| coordinate.as_bytes())
+            .collect();
+        let rows = fetch_batch::<Values>(
+            &self.session,
+            &self.queries,
+            collection,
+            section,
+            &coordinates,
+        )
+        .await
+        .map_err(ResolveCellError::Store)?;
+        decode_provisional_batch(rows, &unique_coordinates).map_err(ResolveCellError::Store)
+    }
+
+    async fn write_provisional<'a>(
+        &'a self,
+        collection: &'a CollectionRef,
+        stage: ProvisionalStage<'a>,
+    ) -> Result<(), Self::Error> {
+        write_provisional(self, collection, stage).await
+    }
+
+    async fn write_resolved<'a>(
+        &'a self,
+        collection: &'a CollectionRef,
+        cells: &'a [(CellKey, Option<Bytes>)],
+        clears: &'a [SectionClear],
+    ) -> Result<(), Self::Error> {
+        // Survivors are the present-data `cells`, excluded from the gaps
+        // positionally, so every batch row stays disjoint and may be packed
+        // independently.
+        let pk = Pk::of(collection.id());
+        // Encode each cell's committed `data` up front (owns the `Bytes`); no
+        // `prev`, so the blobs carry only `data` + its encoding/version. Both
+        // `blobs` and `units` stay a `Vec` — see the `run_batches` ruling.
+        let mut blobs = Vec::with_capacity(cells.len());
+        for (_, data) in cells {
+            blobs.push(encode_cell_blobs(data.as_ref(), None).map_err(ResolveCellError::Store)?);
+        }
+        let ttl = bind_ttl(collection.ttl());
+        let mut units = Vec::with_capacity(cells.len() + gap_count(clears));
+        extend_gap_units(&mut units, &self.queries, pk, clears);
+        units.extend(self.resolved_units(pk, ttl, &blobs, cells));
+        self.run_batches(&units)
+            .await
+            .map_err(ResolveCellError::Store)
+    }
+
+    async fn mark_resolved<'a>(
+        &'a self,
+        collection: &'a CollectionRef,
+        cells: &'a [CellKey],
+    ) -> Result<(), Self::Error> {
+        let pk = Pk::of(collection.id());
+        // A promote carries only key columns, so each unit weighs the fixed
+        // overhead, and the count budget alone splits a large promote set.
+        // `units` stays a `Vec`, per the `run_batches` ruling.
+        let units: Vec<BatchUnit<CellBatchRow>> = cells
+            .iter()
+            .map(|cell| {
+                let addr = CellAddr::new(pk, cell);
+                BatchUnit::new(
+                    PER_STATEMENT_OVERHEAD,
+                    smallvec![CellBatchRow {
+                        statement: &self.queries.cells.mark_resolved,
+                        row: RowShape::Key(KeyRow {
+                            kind: CellKind::Cell,
+                            addr,
+                        }),
+                    }],
+                )
+            })
+            .collect();
+        self.run_batches(&units)
+            .await
+            .map_err(ResolveCellError::Store)
+    }
+
+    async fn marker_state<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+    ) -> Result<MarkerState, Self::Error> {
+        #[cfg(test)]
+        self.counters
+            .marker_point_reads
+            .fetch_add(1, Ordering::Relaxed);
+        fetch_marker_state(
+            &self.session,
+            &self.queries,
+            collection,
+            self.registry
+                .ttl_for(collection.state_type(), collection.name()),
+        )
+        .await
+        .map_err(ResolveCellError::Store)
+    }
+
+    async fn commit_provisional<'a>(
+        &'a self,
+        collection: &'a CollectionRef,
+        marker: &'a EventMarker,
+        writes: &'a [(CellKey, ProvisionalWrite)],
+    ) -> Result<(), Self::Error> {
+        let payload = encode_committed_payload(marker)
+            .map_err(CassandraCellStoreError::from)
+            .map_err(ResolveCellError::Store)?;
+        let payload = encode(&payload)
+            .map_err(CassandraCellStoreError::from)
+            .map_err(ResolveCellError::Store)?;
+        let clears = marker.clears();
+        // Commit applies natively — present data promotes in place, a staged
+        // clear deletes its row (the row-absence invariant).
+        // Cell and gap rows are disjoint and idempotent: gaps exclude survivors
+        // and one another positionally, while a cell delete inside a gap is a
+        // harmless delete/delete tie.
+        let pk = Pk::of(collection.id());
+        // `units` stays a `Vec` (not a `CellBuffer`) — see the `run_batches` ruling.
+        let mut units: Vec<BatchUnit<CellBatchRow>> =
+            Vec::with_capacity(writes.len() + gap_count(clears) + 2);
+        units.extend(writes.iter().map(|(cell, write)| {
+            let addr = CellAddr::new(pk, cell);
+            let statement = if write.data().is_some() {
+                &self.queries.cells.mark_resolved
+            } else {
+                &self.queries.cells.cell_delete
+            };
+            BatchUnit::new(
+                PER_STATEMENT_OVERHEAD,
+                smallvec![CellBatchRow {
+                    statement,
+                    row: RowShape::Key(KeyRow {
+                        kind: CellKind::Cell,
+                        addr,
+                    }),
+                }],
+            )
+        }));
+        extend_gap_units(&mut units, &self.queries, pk, clears);
+        let evidence = MarkerWriteRow {
+            ttl: bind_ttl(Some(marker.evidence_ttl())),
+            payload: payload.as_ref(),
+            encoding: payload.encoding(),
+            event: marker.event(),
+            run: marker.run(),
+            addr: CellAddr::marker(pk, MarkerRow::Committed),
+        }
+        .unit(&self.queries.cells.marker_write);
+        self.issue_markers(Some(evidence), units, marker_delete_unit(pk, &self.queries))
+            .await?;
+        Ok(())
+    }
+
+    async fn abort_provisional<'a>(
+        &'a self,
+        collection: &'a CollectionRef,
+        writes: &'a [(CellKey, ProvisionalWrite)],
+    ) -> Result<(), Self::Error> {
+        // Rollback: write each staged cell's committed base `prev` back as
+        // resolved natively (`prev = None` restores exact row absence), then
+        // delete the marker.
+        let pk = Pk::of(collection.id());
+        // Synthesized (cell, prev) pairs for the shared `resolved_units` helper;
+        // kept a `Vec` (the clones are O(1) `Arc`/`Bytes` refcount bumps) —
+        // deleting it would force `resolved_units` onto a less-clear iterator
+        // signature on the common `write_resolved` path, for the rare rollback.
+        let cells: Vec<(CellKey, Option<Bytes>)> = writes
+            .iter()
+            .map(|(cell, write)| (cell.clone(), write.prev().cloned()))
+            .collect();
+        // `blobs` and `units` stay a `Vec` — see the `run_batches` ruling.
+        let mut blobs = Vec::with_capacity(cells.len());
+        for (_, data) in &cells {
+            blobs.push(encode_cell_blobs(data.as_ref(), None).map_err(ResolveCellError::Store)?);
+        }
+        let ttl = bind_ttl(collection.ttl());
+        let mut units = Vec::with_capacity(cells.len() + 1);
+        units.extend(self.resolved_units(pk, ttl, &blobs, &cells));
+        self.issue_markers(None, units, marker_delete_unit(pk, &self.queries))
+            .await?;
+        Ok(())
+    }
+}

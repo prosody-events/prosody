@@ -6,6 +6,7 @@
 
 use crate::consumer::DemandType;
 use crate::error::ErrorCategory;
+use crate::kafka::{LogContext, base_config};
 use crate::telemetry::event::{
     Data, MessageEventType, MessageSentEvent, MessageTelemetryEvent, TimerEventType,
     TimerTelemetryEvent,
@@ -18,16 +19,16 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use derive_builder::Builder;
 use futures::StreamExt;
 use rdkafka::ClientConfig;
-use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::error::KafkaError;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::warn;
-use validator::Validate;
+use validator::{Validate, ValidationErrors};
 use whoami::hostname;
 
 use crate::codec::{SerializeBufGuard, serialize_to_json};
@@ -47,7 +48,7 @@ const PRODUCE_CONCURRENCY: usize = TELEMETRY_CHANNEL_CAPACITY;
 /// Configuration for the telemetry Kafka emitter.
 #[derive(Builder, Clone, Debug, Validate)]
 pub struct TelemetryEmitterConfiguration {
-    /// Kafka topic to produce telemetry events to.
+    /// Kafka topic to produce telemetry events to. The name must not be empty.
     ///
     /// Environment variable: `PROSODY_TELEMETRY_TOPIC`
     /// Default: `prosody.telemetry-events`
@@ -56,6 +57,11 @@ pub struct TelemetryEmitterConfiguration {
                    DEFAULT_TELEMETRY_TOPIC.to_owned())?",
         setter(into)
     )]
+    #[validate(length(
+        min = 1_u64,
+        message = "PROSODY_TELEMETRY_TOPIC is empty, so Prosody cannot start. Set a Kafka topic \
+                   name, or set PROSODY_TELEMETRY_ENABLED to false."
+    ))]
     pub topic: String,
 
     /// Whether the telemetry emitter is enabled.
@@ -322,36 +328,24 @@ fn event_key(data: &Data) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// Returns [`EmitterError`] if the Kafka producer cannot be created or the
-/// hostname cannot be resolved.
+/// Returns [`EmitterError`] if the configuration is invalid, the Kafka
+/// producer cannot be created, or the hostname cannot be resolved.
 pub fn spawn_telemetry_emitter(
     config: &TelemetryEmitterConfiguration,
     bootstrap_servers: &[String],
+    connections_max_idle: Option<Duration>,
     telemetry: &Telemetry,
     mock: bool,
 ) -> Result<bool, EmitterError> {
     if mock || !config.enabled {
         return Ok(false);
     }
+    config.validate()?;
 
     let hostname: Arc<str> = hostname()?.into();
-    let bootstrap = bootstrap_servers.join(",");
-
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", &bootstrap)
-        .set("client.id", hostname.as_ref())
-        // Telemetry is best-effort: ack from leader only, no idempotence overhead
-        .set("acks", "1")
-        .set("enable.idempotence", "false")
-        // Batch aggressively: 1 s linger, 4 MiB per-partition batch, 128 MiB buffer
-        .set("linger.ms", "1000")
-        .set("batch.size", "4194304")
-        .set("queue.buffering.max.kbytes", "131072")
-        // 1 in-flight request per connection preserves per-partition ordering
-        .set("max.in.flight.requests.per.connection", "1")
-        .set("compression.codec", "lz4")
-        .set_log_level(RDKafkaLogLevel::Error)
-        .create()?;
+    let producer: FutureProducer<LogContext> =
+        client_config(bootstrap_servers, connections_max_idle, &hostname)
+            .create_with_context(LogContext)?;
 
     let rx = telemetry.subscribe();
     let telemetry_topic: Arc<str> = config.topic.as_str().into();
@@ -400,11 +394,39 @@ pub fn spawn_telemetry_emitter(
     Ok(true)
 }
 
+/// The emitter producer's librdkafka configuration: the base settings, with
+/// best-effort delivery and large batches.
+fn client_config(
+    bootstrap_servers: &[String],
+    connections_max_idle: Option<Duration>,
+    client_id: &str,
+) -> ClientConfig {
+    let mut config = base_config(bootstrap_servers.join(","), connections_max_idle);
+    config
+        .set("client.id", client_id)
+        // Telemetry is best-effort: ack from leader only, no idempotence overhead
+        .set("acks", "1")
+        .set("enable.idempotence", "false")
+        // Batch aggressively: 1 s linger, 4 MiB per-partition batch, 128 MiB buffer
+        .set("linger.ms", "1000")
+        .set("batch.size", "4194304")
+        .set("queue.buffering.max.kbytes", "131072")
+        // 1 in-flight request per connection preserves per-partition ordering
+        .set("max.in.flight.requests.per.connection", "1")
+        .set("compression.codec", "lz4");
+    config
+}
+
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 /// Errors that can occur when creating the telemetry emitter.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EmitterError {
+    /// The emitter configuration is invalid.
+    #[error("a telemetry setting is invalid: {0:#}")]
+    Configuration(#[from] ValidationErrors),
+
     /// Failed to resolve the machine hostname.
     #[error("failed to resolve hostname: {0}")]
     Hostname(#[from] whoami::Error),

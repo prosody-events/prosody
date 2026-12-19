@@ -13,7 +13,6 @@ use crate::state::memory::{
 use crate::state::publication::{PublicationStore, StatePublication};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::store::CellStore;
-use crate::state::tests::support::FixedOracle;
 use crate::state::{StateName, StateType};
 use crate::state_reader::deps::StateReaderDependencies;
 use crate::state_reader::{
@@ -88,14 +87,14 @@ pub(crate) async fn publish_source<D: StateDescriptor>(
 /// and the reader reads from, plus the publication and identity control-plane
 /// stores.
 #[derive(Clone)]
-pub(in crate::state_reader::tests) struct MemoryHarness {
-    pub(in crate::state_reader::tests) cells: MemoryCells,
-    pub(in crate::state_reader::tests) publications: MemoryPublicationStore,
-    pub(in crate::state_reader::tests) identities: MemoryDescriptorIdentityStore,
+pub(crate) struct MemoryHarness {
+    pub(crate) cells: MemoryCells,
+    pub(crate) publications: MemoryPublicationStore,
+    pub(crate) identities: MemoryDescriptorIdentityStore,
 }
 
 impl MemoryHarness {
-    pub(in crate::state_reader::tests) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cells: MemoryCells::new(),
             publications: MemoryPublicationStore::new(),
@@ -104,7 +103,7 @@ impl MemoryHarness {
     }
 
     /// A shared-deps bundle over these handles with a wall-clock cache.
-    pub(in crate::state_reader::tests) fn deps(&self) -> StateReaderDependencies<JsonCodec> {
+    pub(crate) fn deps(&self) -> StateReaderDependencies<JsonCodec> {
         StateReaderDependencies::memory(
             "reader-test".to_owned(),
             Duration::from_secs(30),
@@ -127,7 +126,7 @@ impl MemoryHarness {
 /// control-plane seeding; and the reader's `deps` bundle.
 pub(in crate::state_reader::tests) trait ReaderBackend {
     /// The owner-seed cell store: [`MemoryCellStore`] for memory, the shared
-    /// `CassandraStore<FixedOracle>` for Cassandra.
+    /// `CassandraStore` for Cassandra.
     type OwnerCell: CellStore;
     /// Concrete standalone-reader component family.
     type DepsBackend: CoreReaderBackend<JsonCodec>;
@@ -136,9 +135,7 @@ pub(in crate::state_reader::tests) trait ReaderBackend {
     fn registry(&self) -> Arc<CollectionDefRegistry>;
 
     /// A cell store to seed one event through. Cloning shares the committed
-    /// backing, memory cells or Cassandra rows, across a trace's events. On
-    /// Cassandra, cloning also shares the one `MarkerMemo`/`MarkerPresence`
-    /// lifecycle the store owns.
+    /// backing, memory cells or Cassandra rows, across a trace's events.
     fn owner_cell(&self) -> Self::OwnerCell;
 
     /// Advertises `(group, topic)` as a source of `name` and freezes `identity`
@@ -181,18 +178,14 @@ impl MemoryReaderBackend {
 
 impl ReaderBackend for MemoryReaderBackend {
     type DepsBackend = CoreMemoryReaderBackend<JsonCodec>;
-    type OwnerCell = MemoryCellStore<FixedOracle>;
+    type OwnerCell = MemoryCellStore;
 
     fn registry(&self) -> Arc<CollectionDefRegistry> {
         self.registry.clone()
     }
 
     fn owner_cell(&self) -> Self::OwnerCell {
-        MemoryCellStore::new(
-            self.harness.cells.clone(),
-            FixedOracle::committed(),
-            self.registry.clone(),
-        )
+        MemoryCellStore::new(self.harness.cells.clone())
     }
 
     async fn publish(

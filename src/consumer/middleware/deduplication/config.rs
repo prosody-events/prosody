@@ -3,12 +3,10 @@
 use derive_builder::Builder;
 use std::num::NonZeroUsize;
 use std::time::Duration;
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
-use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
-use crate::util::{
-    DEFAULT_IDEMPOTENCE_CACHE_SIZE, from_duration_env_with_fallback, from_env_with_fallback,
-};
+use crate::cassandra::validate_ttl;
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
 
 /// Environment variable controlling the deduplication hash version.
 ///
@@ -21,15 +19,12 @@ pub const IDEMPOTENCE_VERSION_ENV: &str = "PROSODY_IDEMPOTENCE_VERSION";
 /// unset.
 pub const DEFAULT_IDEMPOTENCE_VERSION: &str = "1";
 
-/// Default dedup cache capacity as a non-zero value, derived from the shared
-/// [`DEFAULT_IDEMPOTENCE_CACHE_SIZE`]. Deduplication is mandatory (the
-/// keyed-state commit oracle), so — unlike the producer cache — it cannot be
-/// disabled by setting the capacity to zero.
-const DEFAULT_DEDUP_CACHE_CAPACITY: NonZeroUsize =
-    match NonZeroUsize::new(DEFAULT_IDEMPOTENCE_CACHE_SIZE) {
-        Some(capacity) => capacity,
-        None => NonZeroUsize::MIN,
-    };
+/// Default dedup cache capacity. Deduplication is mandatory in every mode.
+/// The cache cannot be disabled by setting the capacity to zero.
+const DEFAULT_DEDUP_CACHE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(8192) {
+    Some(capacity) => capacity,
+    None => NonZeroUsize::MIN,
+};
 
 /// Configuration for the deduplication middleware.
 #[derive(Builder, Clone, Debug, Validate)]
@@ -45,11 +40,10 @@ pub struct DeduplicationConfiguration {
                          DEFAULT_IDEMPOTENCE_VERSION.to_owned())?")]
     pub version: String,
 
-    /// Global shared cache capacity across all partitions. Deduplication is
-    /// mandatory (the keyed-state commit oracle), so the capacity is
-    /// `NonZeroUsize`: a zero capacity is unrepresentable rather than
-    /// validated away. Setting `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` is rejected
-    /// when the configuration is built.
+    /// Capacity of the dedup cache, in entries. One cache serves every
+    /// partition of the process. The capacity cannot be zero, so
+    /// `PROSODY_IDEMPOTENCE_CACHE_SIZE=0` fails when the configuration is
+    /// built.
     ///
     /// Environment variable: `PROSODY_IDEMPOTENCE_CACHE_SIZE`
     /// Default: 8192
@@ -68,7 +62,7 @@ pub struct DeduplicationConfiguration {
         default = "from_duration_env_with_fallback(\"PROSODY_IDEMPOTENCE_TTL\", \
                    Duration::from_hours(7 * 24))?"
     )]
-    #[validate(custom(function = "validate_dedup_ttl"))]
+    #[validate(custom(function = "validate_ttl"))]
     pub ttl: Duration,
 }
 
@@ -78,18 +72,4 @@ impl DeduplicationConfiguration {
     pub fn builder() -> DeduplicationConfigurationBuilder {
         DeduplicationConfigurationBuilder::default()
     }
-}
-
-/// Minimum deduplication TTL (1 minute). Shorter TTLs risk records expiring
-/// before a consumer rebalance completes.
-const MIN_DEDUP_TTL: Duration = Duration::from_mins(1);
-
-fn validate_dedup_ttl(ttl: &Duration) -> Result<(), ValidationError> {
-    if *ttl < MIN_DEDUP_TTL {
-        return Err(ValidationError::new("ttl_below_minimum"));
-    }
-    if ttl.as_secs() > MAX_CASSANDRA_TTL_SECS as u64 {
-        return Err(ValidationError::new("ttl_exceeds_cassandra_max"));
-    }
-    Ok(())
 }

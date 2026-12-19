@@ -39,8 +39,7 @@ pub(super) struct ClusteringEntry<'a> {
     pub(super) tag: i32,
 }
 
-/// A single row returned by `peek_first_key_trigger`: trigger time, span, and
-/// tag.
+/// A clustering row read by `peek_key_triggers`: trigger time, span, and tag.
 pub(super) type PeekedTrigger = (CompactDateTime, HashMap<String, String>, Option<i32>);
 
 /// Capacity for the per-partition state cache.
@@ -66,7 +65,7 @@ pub(super) type CachedState = Arc<AsyncMutex<TimerState>>;
 /// Timer data for a single inlined timer.
 ///
 /// This is the resolved domain type for a key with exactly one timer.
-/// The `tag` field mirrors the commit-oracle tag stored on the `Trigger`.
+/// The `tag` field preserves the queued attempt identity from the `Trigger`.
 /// Pre-migration rows have `tag = NULL` which normalises to `0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineTimer {
@@ -74,7 +73,7 @@ pub struct InlineTimer {
     pub time: CompactDateTime,
     /// OpenTelemetry span context for trace continuity.
     pub span: HashMap<String, String>,
-    /// Commit-oracle tag. `0` for pre-migration rows (tag column absent).
+    /// Queued attempt identity. `0` for pre-migration rows (tag column absent).
     pub tag: i32,
 }
 
@@ -108,9 +107,19 @@ struct RawTimerState {
     time: Option<CompactDateTime>,
     /// Span context (present only when `inline = true`).
     span: Option<HashMap<String, String>>,
-    /// Commit-oracle tag (added by the `20260506_add_tag` migration).
+    /// Queued attempt identity (added by the `20260506_add_tag` migration).
     /// `None` for rows written before migration; normalised to `0`.
     tag: Option<i32>,
+}
+
+impl From<PeekedTrigger> for InlineTimer {
+    fn from((time, span, tag): PeekedTrigger) -> Self {
+        Self {
+            time,
+            span,
+            tag: tag.unwrap_or(0_i32),
+        }
+    }
 }
 
 impl SerializeValue for TimerState {

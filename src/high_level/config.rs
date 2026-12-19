@@ -5,8 +5,11 @@
 //! methods for building and accessing configuration details. It also includes a
 //! custom error type for handling configuration-related errors.
 
+use crate::PeerConfiguration;
 use crate::Topic;
+use crate::batch::{BatchSettings, MAX_GROUP_CAPACITY};
 use crate::cassandra::{CassandraConfiguration, config::CassandraConfigurationBuilderError};
+use crate::consumer::ConsumerError;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
 use crate::consumer::middleware::deduplication::DeduplicationConfigurationBuilderError;
 use crate::consumer::middleware::defer::DeferConfigurationBuilder;
@@ -29,14 +32,16 @@ use crate::consumer::middleware::topic::{
 };
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
-    ConsumerConfigurationBuilderError, KeyedStateConfiguration,
-    KeyedStateConfigurationBuilderError,
+    ConsumerConfigurationBuilderError, KeyedStateConfiguration, startup,
 };
 use crate::high_level::mode::Mode;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::registry::RegisterStateError;
 use crate::telemetry::emitter::TelemetryEmitterConfiguration;
+use crate::timers::TimerType;
+use strum::EnumCount;
 use thiserror::Error;
+use validator::Validate;
 
 /// Builder configuration for consumer and middleware components.
 ///
@@ -63,25 +68,24 @@ pub struct ConsumerBuilders {
     /// Keyed-state configuration (always-on; carries collection
     /// registrations). Mode-independent — every mode threads it through.
     pub keyed_state: KeyedStateConfiguration,
+    /// Peer configuration.
+    pub peer: PeerConfiguration,
     /// Telemetry emitter configuration.
     pub emitter: TelemetryEmitterConfiguration,
 }
 
 impl ConsumerBuilders {
-    /// Every builder at its default, with the keyed-state section resolved from
-    /// the environment.
+    /// Creates every builder at its default.
     ///
-    /// Fallible only because that section reads environment overrides: an
-    /// override the operator supplied but got wrong fails here instead of being
-    /// replaced by a default. A `Default` impl could not report that, so there
-    /// is none.
+    /// Construction reads keyed-state and peer environment overrides. An
+    /// invalid override returns an error instead of a default. Therefore, this
+    /// type has no `Default` implementation.
     ///
     /// # Errors
     ///
-    /// [`KeyedStateConfigurationBuilderError`] when a `PROSODY_STATE_*`
-    /// override is set to a value that cannot be parsed. An unset or blank
-    /// variable takes its default and never errors.
-    pub fn new() -> Result<Self, KeyedStateConfigurationBuilderError> {
+    /// Returns [`ConsumerError`] when a `PROSODY_STATE_*` or `PROSODY_PEER_*`
+    /// override cannot be parsed.
+    pub fn new() -> Result<Self, ConsumerError> {
         Ok(Self {
             consumer: ConsumerConfigurationBuilder::default(),
             retry: RetryConfigurationBuilder::default(),
@@ -92,6 +96,7 @@ impl ConsumerBuilders {
             dedup: DeduplicationConfigurationBuilder::default(),
             timeout: TimeoutConfigurationBuilder::default(),
             keyed_state: KeyedStateConfiguration::builder().build()?,
+            peer: PeerConfiguration::builder().build()?,
             emitter: TelemetryEmitterConfiguration::default(),
         })
     }
@@ -115,7 +120,7 @@ pub enum TriggerStoreConfiguration {
 }
 
 /// Configuration for different operational modes of the Prosody client.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ModeConfiguration {
     /// Configuration for Pipeline mode.
     Pipeline {
@@ -160,8 +165,7 @@ impl ModeConfiguration {
         let retry = builders.retry.build()?;
         let scheduler = builders.scheduler.build()?;
         let timeout = builders.timeout.build()?;
-        // Deduplication is the commit oracle for every mode, so it lives in the
-        // common configuration rather than pipeline-only.
+        // Every mode uses the common dedup configuration.
         let dedup = builders.dedup.build()?;
 
         // Build the common configuration shared by every mode. Keyed state is
@@ -254,6 +258,41 @@ impl ModeConfiguration {
             | Self::LowLatency { common, .. }
             | Self::BestEffort { common, .. } => common.keyed_state.try_register(descriptor),
         }
+    }
+
+    /// The batch settings of the subscription.
+    ///
+    /// Each in-flight event holds one row. The consumer holds at most its
+    /// resolved `max_uncommitted` messages, and the same count of timers of
+    /// each type.
+    ///
+    /// `capacity` is the group capacity: the smallest of
+    /// [`MAX_GROUP_CAPACITY`], half the concurrency, and half of
+    /// `max_uncommitted`. So half of the concurrency stays for other work. A
+    /// run member keeps one `max_uncommitted` permit for each message. So half
+    /// of `max_uncommitted` stays free only when no member is a run.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsumerError::Configuration`] when the scheduler settings are out of
+    /// range, or [`ConsumerError::Startup`] when the configuration breaks a
+    /// startup rule.
+    pub(crate) fn batch_settings(&self) -> Result<BatchSettings, ConsumerError> {
+        let consumer = self.consumer_config();
+        let (Self::Pipeline { common, .. }
+        | Self::LowLatency { common, .. }
+        | Self::BestEffort { common, .. }) = self;
+        common.scheduler.validate()?;
+        let (flush_budget, max_uncommitted) = startup::check(consumer, common)?;
+        let max_uncommitted = max_uncommitted.get();
+        Ok(BatchSettings {
+            rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
+            flush_budget,
+            capacity: (max_uncommitted / 2)
+                .min(common.scheduler.max_concurrency / 2)
+                .min(MAX_GROUP_CAPACITY),
+            mock: consumer.mock,
+        })
     }
 }
 

@@ -7,6 +7,7 @@
 use crate::propagator::new_propagator;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
+use futures::TryFutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use opentelemetry::propagation::TextMapCompositePropagator;
 use scylla::client::Compression;
@@ -21,14 +22,18 @@ use scylla::statement::Consistency;
 use scylla::statement::batch::{Batch, BatchStatement, BatchType};
 use scylla::statement::prepared::PreparedStatement;
 use smallvec::SmallVec;
+use std::future::Future;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
+use validator::Validate;
 
 pub mod config;
+pub(crate) mod encoding;
 pub mod errors;
 pub mod macros;
 pub mod migrator;
+mod ttl;
 mod value;
 
 #[cfg(test)]
@@ -37,6 +42,8 @@ mod tests;
 pub use config::CassandraConfiguration;
 use errors::CassandraStoreError;
 pub use migrator::CassandraMigrator;
+pub use ttl::{MAX_CASSANDRA_TTL_SECS, Ttl, TtlError};
+pub(crate) use ttl::{bind_ttl, validate_ttl};
 
 /// Table name for storing segment metadata and slab IDs.
 pub const TABLE_SEGMENTS: &str = "timer_segments";
@@ -84,8 +91,12 @@ pub const TABLE_KEYED_STATE_IDENTITY: &str = "keyed_state_identity";
 /// information: a reader uses them to find the sources it reads from.
 pub const TABLE_KEYED_STATE_PUBLICATION: &str = "keyed_state_publication";
 
-/// Cassandra's maximum TTL in seconds (~20 years).
-pub const MAX_CASSANDRA_TTL_SECS: i64 = 630_720_000;
+/// Table holding one row per live prosody process and its peer endpoints.
+/// Rows carry a TTL. Each process refreshes its own row inside that TTL.
+pub const TABLE_PEER_DIRECTORY: &str = "peer_directory";
+
+/// Table holding cached Kafka records for the message loader.
+pub const TABLE_MESSAGE_CACHE: &str = "message_cache";
 
 /// Unified Cassandra store providing session and infrastructure for all
 /// components.
@@ -115,16 +126,18 @@ impl CassandraStore {
     /// # Errors
     ///
     /// Returns [`CassandraStoreError`] if:
+    /// - The configuration is invalid
     /// - Connection to Cassandra fails
     /// - Schema migration fails
     pub async fn new(config: &CassandraConfiguration) -> Result<Self, CassandraStoreError> {
-        let session = Box::pin(create_session(config)).await?;
+        config.validate()?;
+        let session = create_session(config).await?;
 
         // Run all migrations
         let migrator = CassandraMigrator::new(&session, &config.keyspace).await?;
         migrator.migrate().await?;
 
-        let base_ttl = config.retention.try_into()?;
+        let base_ttl = Ttl::try_from(config.retention)?.into();
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -162,32 +175,22 @@ impl CassandraStore {
     /// Returns the base TTL duration for this store.
     ///
     /// This is the retention period configured for the store, used as
-    /// the base for TTL calculations.
+    /// the base for TTL calculations. It is at least one minute, so it never
+    /// binds 0.
     #[must_use]
     pub fn base_ttl(&self) -> CompactDuration {
         self.inner.base_ttl
     }
 
-    /// Calculates an appropriate TTL value for Cassandra.
-    ///
-    /// Computes a TTL by adding the base retention period to the time
-    /// remaining until the target time, with overflow protection for
-    /// Cassandra's maximum TTL limit. Returns `None` if the TTL would exceed
-    /// Cassandra's limits or the calculation fails.
+    /// Adds base retention to the target's remaining duration through
+    /// `bind_ttl`. A past target uses base retention. Arithmetic overflow
+    /// binds 0.
     #[must_use]
-    pub fn calculate_ttl(&self, target_time: CompactDateTime) -> Option<i32> {
-        let Ok(duration) = target_time.compact_duration_from_now() else {
-            // Return the base TTL if the time is in the past
-            return self.base_ttl().seconds().try_into().ok();
-        };
-
-        duration
-            .checked_add(self.base_ttl())
-            .ok()?
-            .seconds()
-            .try_into()
-            .ok()
-            .filter(|&ttl: &i32| i64::from(ttl) < MAX_CASSANDRA_TTL_SECS)
+    pub fn calculate_ttl(&self, target_time: CompactDateTime) -> i32 {
+        let remaining = target_time
+            .compact_duration_from_now()
+            .unwrap_or(CompactDuration::MIN);
+        bind_ttl(remaining.checked_add(self.base_ttl()).ok())
     }
 
     /// Executes an unpaged mutation and discards the result.
@@ -211,43 +214,6 @@ impl CassandraStore {
             .await
             .map_err(CassandraStoreError::from)?;
         Ok(())
-    }
-
-    /// Executes `query_with_ttl` when `ttl` is `Some`, otherwise
-    /// `query_no_ttl`, building each statement's params on demand.
-    ///
-    /// `ttl` is the already-resolved TTL in seconds; `None` means indefinite
-    /// retention and routes to the `*_no_ttl` query variant. The two param
-    /// builders let each query carry a different parameter shape — the
-    /// `with_ttl` tuple leads with the TTL, the `no_ttl` tuple omits it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CassandraStoreError`] when the driver fails to execute.
-    pub async fn execute_with_optional_ttl<P1, P2, F1, F2>(
-        &self,
-        ttl: Option<i32>,
-        query_with_ttl: &PreparedStatement,
-        query_no_ttl: &PreparedStatement,
-        params_with_ttl: F1,
-        params_no_ttl: F2,
-    ) -> Result<(), CassandraStoreError>
-    where
-        P1: SerializeRow,
-        P2: SerializeRow,
-        F1: FnOnce(i32) -> P1,
-        F2: FnOnce() -> P2,
-    {
-        match ttl {
-            Some(ttl) => {
-                self.execute_unpaged_discard(query_with_ttl, params_with_ttl(ttl))
-                    .await
-            }
-            None => {
-                self.execute_unpaged_discard(query_no_ttl, params_no_ttl())
-                    .await
-            }
-        }
     }
 
     /// Executes `units` as the **fewest** same-partition `UNLOGGED BATCH`es
@@ -292,30 +258,35 @@ impl CassandraStore {
         let ranges: SmallVec<[Range<usize>; 1]> =
             chunk_boundaries(units.iter().map(BatchUnit::weight), max_bytes, max_count).collect();
         stream::iter(ranges)
-            .map(|range| async move {
-                // One flatten pass over the chunk's units builds the statement
-                // list and the value list in lockstep via `unzip`, so
-                // `batch.statements[i]` binds `values[i]` — each row's own
-                // statement against its own columns. A misaligned flatten would
-                // bind against the wrong statement's columns *silently* (scylla
-                // falls back to an empty context on a count/order mismatch), so
-                // the single-pass lockstep is load-bearing.
-                let (statements, values): (Vec<BatchStatement>, Vec<&R>) = units[range]
-                    .iter()
-                    .flat_map(|unit| unit.rows.iter())
-                    .map(|row| (BatchStatement::from(row.statement().clone()), row))
-                    .unzip();
-                let mut batch = Batch::new_with_statements(BatchType::Unlogged, statements);
-                batch.set_is_idempotent(true);
-                self.session()
-                    .batch(&batch, &values)
-                    .await
-                    .map(drop)
-                    .map_err(CassandraStoreError::from)
-            })
+            .map(|range| async move { self.execute_unlogged_batch(units[range].iter()).await })
             .buffer_unordered(concurrency)
             .try_collect::<()>()
             .await
+    }
+
+    /// Executes one atomic mutation for a single partition.
+    pub(crate) async fn execute_unlogged_batch<'a, R: BatchRow + Sync + 'a>(
+        &self,
+        units: impl Iterator<Item = &'a BatchUnit<R>>,
+    ) -> Result<(), CassandraStoreError> {
+        // One flatten pass over the chunk's units builds the statement
+        // list and the value list in lockstep via `unzip`, so
+        // `batch.statements[i]` binds `values[i]` — each row's own
+        // statement against its own columns. A misaligned flatten would
+        // bind against the wrong statement's columns *silently* (scylla
+        // falls back to an empty context on a count/order mismatch), so
+        // the single-pass lockstep is load-bearing.
+        let (statements, values): (Vec<BatchStatement>, Vec<&R>) = units
+            .flat_map(|unit| unit.rows.iter())
+            .map(|row| (BatchStatement::from(row.statement().clone()), row))
+            .unzip();
+        let mut batch = Batch::new_with_statements(BatchType::Unlogged, statements);
+        batch.set_is_idempotent(true);
+        self.session()
+            .batch(&batch, &values)
+            .await
+            .map(drop)
+            .map_err(CassandraStoreError::from)
     }
 }
 
@@ -364,7 +335,7 @@ impl<R> BatchUnit<R> {
 /// Because cells keep their order (the partition is partitioned contiguously),
 /// greedily extending each chunk to a limit yields the provably minimal chunk
 /// count: no contiguous partition into fewer parts can exist.
-fn chunk_boundaries(
+pub(crate) fn chunk_boundaries(
     weights: impl Iterator<Item = u64>,
     max_bytes: u64,
     max_count: usize,
@@ -394,7 +365,9 @@ fn chunk_boundaries(
 }
 
 /// Creates and configures a Cassandra session with the given configuration.
-async fn create_session(config: &CassandraConfiguration) -> Result<Session, CassandraStoreError> {
+fn create_session(
+    config: &CassandraConfiguration,
+) -> impl Future<Output = Result<Session, CassandraStoreError>> + Send + use<> {
     let mut lb_policy = DefaultPolicy::builder()
         .token_aware(true)
         .permit_dc_failover(true);
@@ -427,5 +400,5 @@ async fn create_session(config: &CassandraConfiguration) -> Result<Session, Cass
         session = session.user(user.clone(), config.password.clone().unwrap_or_default());
     }
 
-    Ok(Box::pin(session.build()).await?)
+    Session::connect(session.config).map_err(CassandraStoreError::from)
 }

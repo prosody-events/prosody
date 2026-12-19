@@ -188,6 +188,19 @@ impl FallibleHandler for CartHandler {
         result
     }
 
+    async fn on_excise<C>(
+        &self,
+        ctx: C,
+        _message: ConsumerMessage<()>,
+        _demand: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        ctx.state(self.cart)?.clear().await?;
+        Ok(())
+    }
+
     async fn on_timer<C>(
         &self,
         ctx: C,

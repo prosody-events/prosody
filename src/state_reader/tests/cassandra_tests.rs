@@ -2,23 +2,27 @@
 //!
 //! The [`CassandraReaderBackend`] seeds committed state through the **real**
 //! owner [`KeyedStateSession`](crate::state::session::KeyedStateSession) over a
-//! `CassandraStore<FixedOracle>` and reads it back through the production
-//! oracle-free carriers ([`CassandraCellResources`]). The same
-//! `run_reader_{value,map,deque}_trace` runner the memory suite uses
+//! `CassandraStore` and reads it back through the production
+//! shared cell resources ([`CassandraCellResources`]). The reader family has no
+//! loader. It has the type that `StateReaderDependencies::cassandra` returns,
+//! but this suite builds it from the seeded stores. The same
+//! `run_reader_{value,map,set,deque}_trace` runner the memory suite uses
 //! ([`reader_suite`](super::reader_suite)) runs here over live CQL, adding
-//! Cassandra coverage for Value, Map, Deque, scans, and the two-group probe.
+//! Cassandra coverage for Value, Map, Set, Deque, scans, and the two-group
+//! probe.
 //!
 //! Isolation follows TESTING.md's Cassandra row rule. Each evaluation runs in
 //! the shared `prosody_test` keyspace and generates a fresh subsystem, group,
 //! and key token before it starts. `partition_count` is always `1`, so
 //! `partition_for_key` trivially agrees with the owner's write partition. Each
-//! kind uses a fixed descriptor name, and the three names differ so their
+//! kind uses a fixed descriptor name, and the four names differ so their
 //! `structural_identity` values differ too. A fresh group id yields a fresh
 //! `UUIDv5` segment, so cell rows stay disjoint. A fresh subsystem yields a
 //! fresh publication partition, and a fresh key isolates the reader cache.
 
 use super::reader_suite::{
-    ReaderCase, ValueOp, run_reader_deque_trace, run_reader_map_trace, run_reader_value_trace,
+    ReaderCase, ValueOp, run_reader_deque_trace, run_reader_map_trace, run_reader_set_trace,
+    run_reader_value_trace,
 };
 use super::support::{
     ReaderBackend, collect_stream, owner_commit_cell, source_state_key, state_name,
@@ -27,45 +31,59 @@ use crate::Key;
 use crate::Topic;
 use crate::cassandra::CassandraStore as CassandraConn;
 use crate::codec::JsonCodec;
-use crate::loader::MemoryLoader;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CassandraStore as CassandraCellStore, CellQueries, IdentityQueries, PublicationQueries,
 };
-use crate::state::cell_key::Direction;
 use crate::state::descriptor::deque::DEQUE_POINT_ITERATION_MAX;
-use crate::state::descriptor::{DescriptorIdentity, deque_state, map_state, value_state};
+use crate::state::descriptor::{
+    DescriptorIdentity, deque_state, map_state, set_state, value_state,
+};
 use crate::state::descriptor_identity::{DescriptorIdentityStore, DurableDescriptorIdentity};
-use crate::state::fjall::test_db;
 use crate::state::order_codec::I64KeyCodec;
 use crate::state::publication::{PublicationStore, StatePublication};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::tests::collection_suite::{DequeOp, MapOp, Trace};
-use crate::state::tests::support::FixedOracle;
 use crate::state::{StateName, StateType};
-use crate::state_reader::backend::ReaderComponents;
+use crate::state_reader::backend::{
+    CassandraReaderBackend as CoreCassandraReaderBackend, ReaderComponents,
+};
 use crate::state_reader::cache::ReaderCache;
 use crate::state_reader::deps::StateReaderDependencies;
 use crate::state_reader::{PartitionCount, StateReader};
 use crate::subsystem::SubsystemName;
 use crate::test_util::{
-    TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
+    ModelProperty, TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
 };
-use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
 use internment::Intern;
-use quickcheck::{QuickCheck, TestResult};
+use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::sync::Arc;
+use std::thread;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+/// Names for the four registered kinds. Each name is distinct, so each kind
+/// registers its own `structural_identity`.
+const VALUE_NAME: &str = "reader-value";
+const MAP_NAME: &str = "reader-map";
+const SET_NAME: &str = "reader-set";
+const DEQUE_NAME: &str = "reader-deque";
+
+/// Independent traces use distinct namespaces and share a bounded worker pool.
+const PROPERTY_WORKERS: u64 = 8;
+
+/// Cases share one connection pool. Unique group ids isolate their rows.
+static BACKEND: OnceCell<CassandraReaderBackend> = OnceCell::const_new();
+
 /// The live-Cassandra [`ReaderBackend`]. It holds one
-/// `CassandraStore<FixedOracle>`, which bundles a shared session, prepared
-/// queries, and one `MarkerMemo`/`MarkerPresence` lifecycle. That store is
-/// cloned into a fresh owner session for each event. The reader reads through
-/// [`CassandraCellResources`] over the same session and the same queries.
+/// `CassandraStore`, which bundles a shared session and prepared queries.
+/// That store is cloned into a fresh owner session for each event. The reader
+/// reads through [`CassandraCellResources`] over the same session and the same
+/// queries.
 struct CassandraReaderBackend {
-    store: CassandraCellStore<FixedOracle>,
+    store: CassandraCellStore,
     cells: CassandraCellResources,
     publications: CassandraPublicationStore,
     identities: CassandraDescriptorIdentityStore,
@@ -73,14 +91,8 @@ struct CassandraReaderBackend {
 }
 
 impl ReaderBackend for CassandraReaderBackend {
-    type DepsBackend = ReaderComponents<
-        JsonCodec,
-        CassandraCellResources,
-        CassandraPublicationStore,
-        CassandraDescriptorIdentityStore,
-        MemoryLoader<Value>,
-    >;
-    type OwnerCell = CassandraCellStore<FixedOracle>;
+    type DepsBackend = CoreCassandraReaderBackend<JsonCodec, ()>;
+    type OwnerCell = CassandraCellStore;
 
     fn registry(&self) -> Arc<CollectionDefRegistry> {
         self.registry.clone()
@@ -119,36 +131,18 @@ impl ReaderBackend for CassandraReaderBackend {
         Ok(())
     }
 
-    fn deps(
-        &self,
-    ) -> StateReaderDependencies<
-        JsonCodec,
-        ReaderComponents<
-            JsonCodec,
-            CassandraCellResources,
-            CassandraPublicationStore,
-            CassandraDescriptorIdentityStore,
-            MemoryLoader<Value>,
-        >,
-    > {
+    fn deps(&self) -> StateReaderDependencies<JsonCodec, Self::DepsBackend> {
         StateReaderDependencies::from_parts(
             ReaderComponents::new(
                 self.cells.clone(),
                 self.publications.clone(),
                 self.identities.clone(),
-                MemoryLoader::new(),
+                (),
             ),
             ReaderCache::with_budget(1 << 20),
         )
     }
 }
-
-/// Names for the three registered kinds. Each name is distinct, so each
-/// kind's `structural_identity` differs instead of collapsing onto whichever
-/// kind registered first.
-const VALUE_NAME: &str = "reader-value";
-const MAP_NAME: &str = "reader-map";
-const DEQUE_NAME: &str = "reader-deque";
 
 /// The reader's fixed topic. Keeping it fixed avoids growing the topic intern
 /// table. Isolation between evaluations comes from the group, subsystem, and
@@ -157,10 +151,12 @@ fn reader_topic() -> Topic {
     Intern::<str>::from("reader-topic")
 }
 
-/// Builds the heavy environment: a session, prepared queries, a process
-/// presence latch, and a registry carrying the three per-kind defs, plus the
-/// shared owner cell store and the reader's carriers.
-async fn cassandra_backend() -> Result<CassandraReaderBackend> {
+/// Reuses the connection pool, prepared queries, and collection registry.
+async fn cassandra_backend() -> Result<&'static CassandraReaderBackend> {
+    BACKEND.get_or_try_init(build_backend).await
+}
+
+async fn build_backend() -> Result<CassandraReaderBackend> {
     let conn = CassandraConn::new(&test_cassandra_config()).await?;
     let cell_queries = Arc::new(CellQueries::new(conn.session(), TEST_KEYSPACE).await?);
     let identity_queries = Arc::new(IdentityQueries::new(conn.session(), TEST_KEYSPACE).await?);
@@ -177,19 +173,16 @@ async fn cassandra_backend() -> Result<CassandraReaderBackend> {
         CollectionDef::new(None),
     )?;
     registry.register(
+        &set_state::<I64KeyCodec>(SET_NAME),
+        CollectionDef::new(None),
+    )?;
+    registry.register(
         &deque_state::<JsonCodec>(DEQUE_NAME),
         CollectionDef::new(None),
     )?;
     let registry = Arc::new(registry);
 
-    let presence = test_db::presence("state_reader_cassandra_presence")?;
-    let store = CassandraCellStore::new(
-        conn.clone(),
-        cell_queries.clone(),
-        FixedOracle::committed(),
-        registry.clone(),
-        presence,
-    );
+    let store = CassandraCellStore::new(conn.clone(), cell_queries.clone(), registry.clone());
     let cells = CassandraCellResources::new(conn.clone(), cell_queries);
     let publications = CassandraPublicationStore::new(conn.clone(), publication_queries);
     let identities = CassandraDescriptorIdentityStore::new(conn, identity_queries);
@@ -200,17 +193,6 @@ async fn cassandra_backend() -> Result<CassandraReaderBackend> {
         identities,
         registry,
     })
-}
-
-/// Converts a runner `Result<bool>` into a `TestResult` (a store/setup error is
-/// a broken environment, never a shrinkable property failure). Mirrors
-/// `cell/tests.rs::finish`.
-fn finish(result: Result<bool>) -> TestResult {
-    match result {
-        Ok(true) => TestResult::passed(),
-        Ok(false) => TestResult::failed(),
-        Err(error) => TestResult::error(format!("{error:?}")),
-    }
 }
 
 /// A fresh single-group namespace `(subsystem, group, key)` per evaluation, so
@@ -225,17 +207,14 @@ fn namespace() -> Result<(SubsystemName, String, Key)> {
 }
 
 /// Instantiates a live-Cassandra `prop_cassandra_reader_<kind>` test. Each
-/// evaluation builds a fresh [`cassandra_backend`] and namespace, then runs
-/// `$runner` over an arbitrary `Trace<$op>` for `$descriptor_ctor($name)`,
-/// scaled by `INTEGRATION_TESTS`. The three instantiations below are
-/// identical except for the descriptor constructor, collection name, trace
-/// op, and runner.
+/// evaluation reuses [`cassandra_backend`] and creates an isolated namespace.
+/// `INTEGRATION_TESTS` controls the number of traces.
 macro_rules! cassandra_reader_prop {
     ($test_name:ident, $op:ty, $descriptor_ctor:expr, $name:expr, $runner:ident) => {
         #[test]
         fn $test_name() {
-            fn property(trace: Trace<$op>) -> TestResult {
-                finish(TEST_RUNTIME.block_on(async {
+            fn property(trace: Trace<$op>) -> Result<bool> {
+                TEST_RUNTIME.block_on(async {
                     let backend = cassandra_backend().await?;
                     let (sub, group, key) = namespace()?;
                     let case = ReaderCase {
@@ -245,13 +224,20 @@ macro_rules! cassandra_reader_prop {
                         key: &key,
                         count: PartitionCount::MIN,
                     };
-                    Box::pin($runner(&backend, $descriptor_ctor($name), &case, trace)).await
-                }))
+                    $runner(backend, $descriptor_ctor($name), &case, trace).await
+                })
             }
-            init_test_logging();
-            QuickCheck::new()
-                .tests(integration_test_count(25))
-                .quickcheck(property as fn(Trace<$op>) -> TestResult);
+            let cases = integration_test_count(25);
+            thread::scope(|scope| {
+                for worker in 0..cases.min(PROPERTY_WORKERS) {
+                    let count = (cases - worker).div_ceil(PROPERTY_WORKERS);
+                    scope.spawn(move || {
+                        QuickCheck::new()
+                            .tests(count)
+                            .quickcheck(ModelProperty(property));
+                    });
+                }
+            });
         }
     };
 }
@@ -276,6 +262,15 @@ cassandra_reader_prop!(
     run_reader_map_trace
 );
 
+// The Set property checks committed membership and ordered keys.
+cassandra_reader_prop!(
+    prop_cassandra_reader_set,
+    MapOp,
+    set_state::<I64KeyCodec>,
+    SET_NAME,
+    run_reader_set_trace
+);
+
 // The Deque property: committed state must equal the oracle, over live
 // Cassandra (len, front-relative get, and the ordered stream).
 cassandra_reader_prop!(
@@ -286,16 +281,15 @@ cassandra_reader_prop!(
     run_reader_deque_trace
 );
 
-/// A probe-and-pin test over two admitted live-Cassandra sources: the
+/// A probe-and-test test over two admitted live-Cassandra sources: the
 /// lowest-ordered `SourceId` group must answer. Both groups commit divergent
 /// values under one fresh subsystem. Because `-00` sorts lexicographically
 /// before `-01`, the reader must observe `-00`'s value.
 ///
-/// FALSIFICATION: reverse `ValidatedPublications::new`'s sort to
-/// `b.id.cmp(&a.id)`. The higher group then pins, and the assert goes red.
+/// If `ValidatedPublications::new` sorts by `b.id.cmp(&a.id)`, the higher group
+/// answers and the assert fails.
 #[test]
 fn reader_two_group_lowest_wins() -> Result<()> {
-    init_test_logging();
     TEST_RUNTIME.block_on(async {
         let backend = cassandra_backend().await?;
         let descriptor = value_state::<JsonCodec>(VALUE_NAME);
@@ -350,12 +344,10 @@ fn reader_two_group_lowest_wins() -> Result<()> {
 /// real owner in a single event. The reader then streams it forward and
 /// backward, and both directions must equal the ordered model.
 ///
-/// FALSIFICATION: drop the first yield in
-/// `CassandraCellResources::scan_committed`. The forward stream then loses
-/// its front element and the assert goes red.
+/// If `CassandraCellResources::scan_committed` drops its first yield, the
+/// forward stream loses its front element and the assert fails.
 #[test]
 fn reader_deque_scan_committed() -> Result<()> {
-    init_test_logging();
     TEST_RUNTIME.block_on(async {
         let backend = cassandra_backend().await?;
         let descriptor = deque_state::<JsonCodec>(DEQUE_NAME);
@@ -395,18 +387,12 @@ fn reader_deque_scan_committed() -> Result<()> {
         let deps = backend.deps();
         let reader = StateReader::new(&deps, sub, descriptor)?;
         let model: Vec<Value> = (0..width).map(|i| Value::from(i as i64)).collect();
-        let forward = Box::pin(collect_stream(
-            reader.stream(key.clone(), Direction::Forward).await?,
-        ))
-        .await?;
+        let forward = Box::pin(collect_stream(reader.values(key.clone()).stream())).await?;
         ensure!(
             forward == model,
             "forward scan must equal the ordered model"
         );
-        let backward = Box::pin(collect_stream(
-            reader.stream(key, Direction::Backward).await?,
-        ))
-        .await?;
+        let backward = Box::pin(collect_stream(reader.values(key).reverse().stream())).await?;
         let mut expect_backward = model;
         expect_backward.reverse();
         ensure!(

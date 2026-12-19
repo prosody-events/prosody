@@ -23,17 +23,21 @@
 //! persistent state for potential reloading.
 
 use crate::consumer::{Keyed, Uncommitted};
+use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::TriggerTrace;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::error::TimerManagerError;
 use crate::timers::manager::TimerManager;
+use crate::timers::scheduler::TimerSchedulerError;
 use crate::timers::store::TriggerStore;
 use crate::{Key, ProcessScope};
 use arc_swap::ArcSwap;
 use educe::Educe;
+use std::future::ready;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
@@ -146,6 +150,9 @@ where
     /// Timer type classification.
     timer_type: TimerType,
 
+    /// Tag of the delivered attempt.
+    tag: i32,
+
     /// Manager coordinating persistent and in-memory state.
     manager: TimerManager<T>,
 
@@ -172,20 +179,34 @@ where
     /// timer is dropped.
     #[must_use]
     pub fn new(trigger: Trigger, manager: TimerManager<T>, permit: OwnedSemaphorePermit) -> Self {
-        let key = trigger.key.clone();
-        let time = trigger.time;
-        let timer_type = trigger.timer_type;
         Self {
-            trigger,
             uncommitted: UncommittedTrigger {
-                key,
-                time,
-                timer_type,
+                key: trigger.key.clone(),
+                time: trigger.time,
+                timer_type: trigger.timer_type,
+                tag: trigger.tag,
                 manager,
                 completed: false,
                 _permit: permit,
             },
+            trigger,
         }
+    }
+
+    /// The namespace of this queued trigger.
+    pub(crate) fn timer_type(&self) -> TimerType {
+        self.trigger.timer_type
+    }
+
+    /// The delivered trigger, for test harnesses that route deliveries.
+    #[cfg(test)]
+    pub(crate) fn trigger(&self) -> &Trigger {
+        &self.trigger
+    }
+
+    /// Aborts a queued source when admission stops on shutdown.
+    pub(crate) fn abandon(mut self) {
+        self.uncommitted.abort();
     }
 
     /// Transition this timer to the firing state.
@@ -195,25 +216,13 @@ where
     /// `Firing` state. If the timer was cancelled while queued, returns
     /// `None` and the timer is marked as completed.
     ///
-    /// The `FiringTimer`'s trigger carries the canonical tag from
-    /// `ActiveTriggers` at the moment of dispatch. This tag may differ from
-    /// the tag on the queue-popped trigger if a `complete()`-from-
-    /// `FiringRescheduled` rotation occurred while this entry was in the
-    /// delay queue.
+    /// The trigger keeps its queued tag, including tags loaded from older
+    /// layouts.
     pub async fn fire(mut self) -> Option<FiringTimer<T>> {
-        // Attempt to transition from Scheduled → Firing, reading the canonical
-        // tag from ActiveTriggers under the trigger-lock.
-        let Some(canonical_tag) = self.uncommitted.fire_with_tag().await else {
+        if !self.uncommitted.manager.fire(&self.trigger).await {
             self.uncommitted.completed = true;
             return None;
-        };
-
-        // Re-stamp the trigger with the canonical tag so provisional-cell
-        // writers can embed the observed-at-dispatch value. `tag` is excluded
-        // from `Hash/Eq/Ord` (see `Trigger` doc), so the in-place write
-        // preserves the `(key, time, timer_type)` identity used by any
-        // downstream map keys.
-        self.trigger.tag = canonical_tag;
+        }
 
         Some(FiringTimer {
             trigger: self.trigger,
@@ -294,8 +303,9 @@ where
     /// Abort this timer without deleting persistent data.
     ///
     /// The timer is deactivated in-memory; it may be reloaded later.
-    async fn abort(mut self) {
-        self.uncommitted.abort().await;
+    fn abort(mut self) -> impl Future<Output = ()> + Send {
+        self.uncommitted.abort();
+        ready(())
     }
 }
 
@@ -347,10 +357,11 @@ where
     }
 
     /// Abort this timer without deleting persistent data.
-    async fn abort(mut self) {
+    fn abort(mut self) -> impl Future<Output = ()> + Send {
         if let Some(mut trigger) = self.inner.take() {
-            trigger.abort().await;
+            trigger.abort();
         }
+        ready(())
     }
 }
 
@@ -358,18 +369,6 @@ impl<T> UncommittedTrigger<T>
 where
     T: TriggerStore,
 {
-    /// Attempt to transition the timer from `Scheduled` to `Firing` state,
-    /// returning the value observed at the transition; see
-    /// [`PendingTimer::fire`] for what "canonical" means here.
-    ///
-    /// Returns `None` if the transition failed (timer was cancelled or is not
-    /// in `Scheduled` state).
-    async fn fire_with_tag(&self) -> Option<i32> {
-        self.manager
-            .fire_with_tag(&self.key, self.time, self.timer_type)
-            .await
-    }
-
     /// Permanently remove the timer from storage and deactivate it.
     ///
     /// Retries indefinitely on failures, waiting `RETRY_DURATION` between
@@ -381,18 +380,32 @@ where
         }
 
         // Retry loop: ensure TimerManager::complete eventually succeeds.
+        let alert = RetryAlert::default();
         loop {
             match self
                 .manager
-                .complete(&self.key, self.time, self.timer_type)
+                .complete(&self.key, self.time, self.timer_type, self.tag)
                 .await
             {
-                Ok(()) => break,
+                // A stopped scheduler means that the partition stopped. The
+                // stored timer fires again after the next assignment.
+                Ok(()) | Err(TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => break,
+                // A schema fault or a corrupt trigger does not clear by retry.
                 Err(error) => {
-                    tracing::error!("failed to commit timer: {error:#}; retrying");
-                    sleep(RETRY_DURATION).await;
+                    let (topic, partition) = self.manager.partition();
+                    log_at!(
+                        alert.level(error.classify_error()),
+                        %topic,
+                        partition,
+                        key = %self.key,
+                        fire_time = %self.time,
+                        timer_type = ?self.timer_type,
+                        "Prosody cannot delete a fired timer: {error:#}. Later events for this \
+                         key wait while Prosody retries every second."
+                    );
                 }
             }
+            sleep(RETRY_DURATION).await;
         }
 
         self.completed = true;
@@ -402,15 +415,14 @@ where
     ///
     /// The timer can fire again if reloaded. Multiple aborts or commits
     /// are ignored.
-    async fn abort(&mut self) {
+    fn abort(&mut self) {
         if self.completed {
             warn!("timer already marked as completed; ignoring abort");
             return;
         }
 
         self.manager
-            .abort(&self.key, self.time, self.timer_type)
-            .await;
+            .abort(&self.key, self.time, self.timer_type, self.tag);
         self.completed = true;
     }
 }
@@ -448,12 +460,12 @@ impl<T> Drop for UncommittedTrigger<T>
 where
     T: TriggerStore,
 {
-    /// Warn if a timer is dropped without being committed or aborted.
-    ///
-    /// Helps detect resource leaks from unacknowledged timers.
+    /// Aborts a timer that is dropped without a commit or an abort, so memory
+    /// keeps no delivery that nothing ends.
     fn drop(&mut self) {
         if !self.completed {
-            warn!("timer was dropped without committing or aborting");
+            warn!("timer was dropped without committing or aborting; aborting it");
+            self.abort();
         }
     }
 }

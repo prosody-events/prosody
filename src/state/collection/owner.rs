@@ -11,13 +11,13 @@
 
 use super::{Mutation, MutationJournal, StateSession, WritableStateSession, sealed};
 use crate::state::access::StateAccessError;
-use crate::state::cell_key::{CellKey, Scan, Section};
+use crate::state::cell::Projection;
+use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor::StructuralIdentity;
 use crate::state::registry::CollectionDef;
 use crate::state::session::{KeyedStateSession, MutatePermit, OpPermit};
-use crate::state::store::{CellBuffer, CoordinateBatch};
+use crate::state::store::{Answers, CellRead, ReadBatch};
 use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
-use bytes::Bytes;
 use futures::stream::Stream;
 
 /// The engine every per-event session binds.
@@ -66,34 +66,6 @@ where
         session.permit().await
     }
 
-    /// The `_inner` permit is the admission witness the read demands; the
-    /// session call does not take it, but the returned future captures the
-    /// borrow, so the gate stays held while the read runs.
-    async fn read_point(
-        session: &KeyedStateSession<B, L>,
-        _inner: &mut Self::ReadInner<'_>,
-        state_type: StateType,
-        name: &StateName,
-        cell: &CellKey,
-    ) -> Result<Option<Bytes>, StateAccessError> {
-        ensure_live(session)?;
-        session.get(state_type, name, cell).await
-    }
-
-    /// The batch twin of [`Self::read_point`], with the same witness and the
-    /// same guard.
-    async fn read_batch(
-        session: &KeyedStateSession<B, L>,
-        _inner: &mut Self::ReadInner<'_>,
-        state_type: StateType,
-        name: &StateName,
-        section: Section,
-        batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, StateAccessError> {
-        ensure_live(session)?;
-        session.get_many(state_type, name, section, batch).await
-    }
-
     fn capture(_inner: &OpPermit<'_>) {}
 
     /// Reacquires the gate for one continuation — the same acquire
@@ -103,20 +75,56 @@ where
         session.permit().await
     }
 
+    fn fence(session: &KeyedStateSession<B, L>) -> Result<(), StateAccessError> {
+        ensure_live(session)
+    }
+}
+
+impl<B, L, P> sealed::Reads<KeyedStateSession<B, L>, P> for OwnerEngine
+where
+    B: StateBackend,
+    B::Cell: CellRead<P>,
+    L: Clone + Send + Sync + 'static,
+    P: Projection,
+{
+    /// The read keeps the admission permit until the future completes.
+    async fn read_point(
+        session: &KeyedStateSession<B, L>,
+        _inner: &mut Self::ReadInner<'_>,
+        state_type: StateType,
+        name: &StateName,
+        cell: CellRef<'_>,
+    ) -> Result<Option<P::Payload>, StateAccessError> {
+        ensure_live(session)?;
+        session.get::<P>(state_type, name, cell).await
+    }
+
+    /// Uses the same admission permit as [`Self::read_point`].
+    async fn read_batch(
+        session: &KeyedStateSession<B, L>,
+        _inner: &mut Self::ReadInner<'_>,
+        state_type: StateType,
+        name: &StateName,
+        section: Section,
+        batch: &ReadBatch<'_>,
+    ) -> Result<Answers<Option<P::Payload>>, StateAccessError> {
+        ensure_live(session)?;
+        session
+            .get_many::<P>(state_type, name, section, batch)
+            .await
+    }
+
     fn page<'a>(
         session: &'a KeyedStateSession<B, L>,
         (): &'a (),
         state_type: StateType,
         name: &'a StateName,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), StateAccessError>> + Send + 'a {
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), StateAccessError>> + Send + use<'a, B, L, P>
+    {
         // Unwitnessed by design: a range pages gate-free, taking the gate only
         // for the planning command that preceded it.
-        session.scan(state_type, name, scan)
-    }
-
-    fn fence(session: &KeyedStateSession<B, L>) -> Result<(), StateAccessError> {
-        ensure_live(session)
+        session.scan::<P>(state_type, name, scan)
     }
 }
 
@@ -177,8 +185,10 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
-        let permit = session.mutate_permit().await?;
-        session.commit(&permit, state_type, name).await
+        // This call takes no permit by design. The steps of the commit run on
+        // their own task. That task takes the gate, so a dropped commit still
+        // runs to its end.
+        session.commit(state_type, name).await
     }
 
     async fn rollback(
@@ -226,10 +236,8 @@ where
 {
 }
 
-/// Guards every owner command: a session whose partition is shutting down,
-/// whose event is cancelled, or whose pinned attempt epoch no longer matches
-/// the live one (a handle or stream leaked past its dispatch attempt) refuses
-/// with [`StateAccessError::Terminated`]. The published reader has no such
+/// Refuses every owner command with [`StateAccessError::Terminated`] when
+/// [`KeyedStateSession::is_terminated`]. The published reader has no such
 /// state, so its engine needs no counterpart.
 ///
 /// # Errors
@@ -239,7 +247,7 @@ fn ensure_live<B, L>(session: &KeyedStateSession<B, L>) -> Result<(), StateAcces
 where
     B: StateBackend,
 {
-    if session.is_terminated() || !session.attempt_current() {
+    if session.is_terminated() {
         return Err(StateAccessError::Terminated);
     }
     Ok(())

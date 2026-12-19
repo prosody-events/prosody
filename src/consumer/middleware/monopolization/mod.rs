@@ -1,101 +1,81 @@
-//! Monopolization detection middleware for preventing key-level execution
-//! monopolies.
+//! Prevents one key from monopolizing handler execution.
 //!
-//! Detects when a single key monopolizes handler execution time (>90% over 5
-//! minutes) and returns an error for monopolizing keys.
+//! The middleware rejects a key when it exceeds the configured execution
+//! ratio in the configured time window.
 //!
-//! # Execution
-//!
-//! **Request Path:**
-//! 1. Check if current key is monopolizing execution time
-//! 2. Return error for monopolizing keys, otherwise proceed to inner handler
-//!
-//! **Background Processing:**
-//! - Tracks execution intervals per key using `IntervalSet<u64>`
-//! - Maintains rolling 5-minute window of execution intervals
-//!
-//! # Apply-hook contract
-//!
-//! This middleware is a "reject-at-this-layer" gate. The `FallibleHandler`
-//! invariant requires that for every `on_message`/`on_timer` call on the
-//! inner handler that runs and returns, the framework must call exactly one
-//! of `after_commit`/`after_abort` on that same inner handler — and if the
-//! inner handler did NOT run, neither apply hook fires for it.
-//!
-//! There are exactly two work outcomes here:
-//!
-//! - **Inner ran** — `Ok(_)` or `Err(MonopolizationError::Handler(_))`. The
-//!   apply hook is forwarded to the inner handler with the inner-typed result.
-//! - **Inner did NOT run** — `Err(MonopolizationError::Monopolization { .. })`
-//!   was produced at this layer before delegation. The inner handler's apply
-//!   hook is suppressed.
-//!
-//! The inner is invoked at most once per call; per-invocation invariant
-//! trivially upheld.
-//!
-//! # Configuration
-//!
-//! - `monopolization_threshold`: Execution time ratio threshold (default: 0.9
-//!   for 90%)
-//! - `window_duration`: Rolling window duration (default: 5 minutes)
+//! The middleware forwards an apply hook only when the inner handler ran.
+//! It suppresses the hook after a monopolization rejection. It calls the
+//! inner handler at most once for each event.
 
 use derive_builder::Builder;
 use humantime::format_duration;
 use interval::IntervalSet;
-use interval::interval_set::ToIntervalSet;
-use interval::prelude::{Bounded, Intersection, Union};
+use interval::prelude::Bounded;
 use quanta::Instant;
 use quick_cache::sync::Cache;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::spawn;
-use tokio::sync::broadcast;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 use validator::{Validate, ValidationErrors};
 
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
-use crate::telemetry::event::{Data, KeyEvent, KeyState, TelemetryEvent};
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
 use crate::{Key, Partition, Topic, TopicPartitionKey};
 
+mod event_loop;
+mod run;
+
+use event_loop::run_event_loop;
+
 /// Rolling per-key execution intervals, shared by the middleware, its
-/// provider, and every handler it wraps.
-type KeyIntervals = Arc<Cache<TopicPartitionKey, IntervalSet<u64>>>;
+/// provider, and every handler it wraps. A read clones the `Arc`, not the
+/// intervals, so a check costs no copy of the window.
+type KeyIntervals = Arc<Cache<TopicPartitionKey, Arc<IntervalSet<u64>>>>;
 
 /// Configuration for monopolization detection.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
 pub struct MonopolizationConfiguration {
     /// Whether monopolization detection is enabled.
     ///
     /// When disabled, the monopolization middleware is entirely bypassed and
     /// all messages/timers pass through to the inner handler without checks.
     ///
+    /// Detection is off by default. A key with a steady backlog spends most
+    /// of the window in its handler, so detection would defer the keys that
+    /// runs process fastest. Turn it on when a slow handler on one key must
+    /// not hold the slots of its partition.
+    ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_ENABLED`
-    /// Default: true
-    #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_ENABLED\", true)?")]
+    /// Default: false
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_ENABLED\", false)?")]
     pub enabled: bool,
 
     /// Threshold for monopolization detection.
     ///
     /// If a key's execution time exceeds this fraction of the window duration,
-    /// it is considered to be monopolizing execution.
+    /// it is considered to be monopolizing execution. The value is a fraction
+    /// from 0 to 1.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_THRESHOLD`
-    /// Default: 0.9 (90%)
+    /// Default: 0.9
     #[builder(default = "from_env_with_fallback(\"PROSODY_MONOPOLIZATION_THRESHOLD\", 0.9)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub monopolization_threshold: f64,
 
-    /// Rolling window duration for monopolization detection.
+    /// Rolling window duration for monopolization detection. The value must
+    /// be above zero.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_WINDOW`
     /// Default: 5 minutes
@@ -104,6 +84,11 @@ pub struct MonopolizationConfiguration {
                    Duration::from_mins(5))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_MONOPOLIZATION_WINDOW is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 5m."
+    ))]
     pub window_duration: Duration,
 
     /// LRU cache size for tracking key execution intervals.
@@ -270,15 +255,21 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let tp_key = TopicPartitionKey::new(self.topic, self.partition, message.key().clone());
-        if let Some(error) = self.check_monopolization(&tp_key, Instant::now()) {
-            return Err(error);
-        }
-
-        self.handler
-            .on_message(context, message, demand_type)
+        self.handle::<OnMessage, _>(context, message, demand_type)
             .await
-            .map_err(MonopolizationError::Handler)
+    }
+
+    async fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnExcise, _>(context, message, demand_type)
+            .await
     }
 
     async fn on_timer<C>(
@@ -360,21 +351,15 @@ where
     }
 }
 
-impl<T> MonopolizationHandler<T>
-where
-    T: FallibleHandler,
-{
-    /// Checks if a key is monopolizing execution time.
+impl<T> MonopolizationHandler<T> {
+    /// The share of the window that `tp_key` spent in its handler up to
+    /// `now`, when the share is above the threshold.
     #[expect(
         clippy::cast_precision_loss,
         reason = "nanosecond values for practical windows (< 104 days) stay below 2^53"
     )]
-    fn check_monopolization(
-        &self,
-        tp_key: &TopicPartitionKey,
-        now: Instant,
-    ) -> Option<MonopolizationError<T::Error>> {
-        // No intervals tracked for this key yet - fast path
+    fn usage(&self, tp_key: &TopicPartitionKey, now: Instant) -> Option<f64> {
+        // A key with no tracked intervals returns at once.
         let intervals = self.key_intervals.as_ref()?.get(tp_key)?;
 
         let now_nanos = now
@@ -383,9 +368,9 @@ where
         let window_nanos = self.window_duration.as_nanos() as u64;
         let window_start = now_nanos.saturating_sub(window_nanos);
 
-        // Clamp each interval to the window and sum directly — equivalent to
-        // intersecting with a single-interval set, without allocating one per
-        // event (intervals outside the window saturate to zero length).
+        // Clamp each interval to the window and sum the lengths. This equals an
+        // intersection with a single-interval set, but allocates no set for
+        // each event. An interval outside the window clamps to zero length.
         let key_time_nanos: u64 = intervals
             .iter()
             .map(|iv| {
@@ -395,128 +380,64 @@ where
             })
             .sum();
 
-        let monopolization_ratio = key_time_nanos as f64 / window_nanos as f64;
-
-        if monopolization_ratio > self.monopolization_threshold {
-            let percentage = monopolization_ratio * 100.0_f64;
-            let threshold_pct = self.monopolization_threshold * 100.0_f64;
-
-            // Only log when we're actually rejecting - this is the important event
-            warn!(
-                topic = %tp_key.topic,
-                partition = tp_key.partition,
-                key = %tp_key.key,
-                usage = %format_args!("{percentage:.1}%"),
-                limit = %format_args!("{threshold_pct:.1}%"),
-                window = %format_duration(self.window_duration),
-                "Key exceeded monopolization threshold"
-            );
-
-            return Some(MonopolizationError::Monopolization {
-                topic: tp_key.topic,
-                partition: tp_key.partition,
-                key: tp_key.key.clone(),
-                percentage,
-                threshold: threshold_pct,
-                window: self.window_duration,
-            });
-        }
-
-        None
+        let ratio = key_time_nanos as f64 / window_nanos as f64;
+        (ratio > self.monopolization_threshold).then_some(ratio)
     }
 }
 
-async fn run_event_loop(
-    reference_instant: Instant,
-    key_intervals: KeyIntervals,
-    window_duration: Duration,
-    mut telemetry_rx: broadcast::Receiver<TelemetryEvent>,
-) {
-    let window_nanos = window_duration.as_nanos() as u64;
-
-    debug!("Event loop started, listening for key state transitions");
-
-    loop {
-        let event = match telemetry_rx.recv().await {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(
-                    skipped_events = skipped,
-                    "Telemetry channel lagged - some key execution intervals may be inaccurate"
-                );
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => {
-                debug!("Telemetry channel closed, event loop shutting down");
-                break;
-            }
-        };
-
-        let Data::Key(KeyEvent { key, state, .. }) = &*event.data else {
-            continue;
-        };
-
-        let tp_key = TopicPartitionKey::new(event.topic, event.partition, key.clone());
-
-        let elapsed_nanos = event
-            .timestamp
-            .saturating_duration_since(reference_instant)
-            .as_nanos() as u64;
-
-        match *state {
-            KeyState::HandlerInvoked => {
-                const MAX_NANOS: u64 = u64::MAX - 1;
-                let open_interval_set = [(elapsed_nanos, MAX_NANOS)].to_interval_set();
-
-                if let Some(intervals) = key_intervals.get(&tp_key) {
-                    key_intervals.insert(tp_key.clone(), intervals.union(&open_interval_set));
-                    trace!(
-                        topic = %tp_key.topic,
-                        partition = tp_key.partition,
-                        key = %tp_key.key,
-                        "Handler invoked - extended execution interval"
-                    );
-                } else {
-                    key_intervals.insert(tp_key.clone(), open_interval_set);
-                    trace!(
-                        topic = %tp_key.topic,
-                        partition = tp_key.partition,
-                        key = %tp_key.key,
-                        "Handler invoked - opened new execution interval"
-                    );
-                }
-            }
-            KeyState::HandlerSucceeded | KeyState::HandlerFailed => {
-                let window_start = elapsed_nanos.saturating_sub(window_nanos);
-                let window_interval_set = [(window_start, elapsed_nanos)].to_interval_set();
-
-                if let Some(intervals) = key_intervals.get(&tp_key) {
-                    let windowed = intervals.intersection(&window_interval_set);
-                    key_intervals.insert(tp_key.clone(), windowed);
-
-                    trace!(
-                        topic = %tp_key.topic,
-                        partition = tp_key.partition,
-                        key = %tp_key.key,
-                        ?state,
-                        "Handler completed - closed execution interval"
-                    );
-                } else {
-                    // Handler completed without a corresponding invocation event
-                    // (possibly due to telemetry lag or cache eviction)
-                    debug!(
-                        topic = %tp_key.topic,
-                        partition = tp_key.partition,
-                        key = %tp_key.key,
-                        ?state,
-                        "Handler completed but no open interval found"
-                    );
-                }
-            }
+impl<T> MonopolizationHandler<T>
+where
+    T: FallibleHandler,
+{
+    async fn handle<H, C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<H::MessagePayload>,
+        demand_type: DemandType,
+    ) -> Result<T::Output, MonopolizationError<T::Error>>
+    where
+        H: HandlerMethod<T>,
+        C: EventContext<Payload = T::Payload>,
+    {
+        let tp_key = TopicPartitionKey::new(self.topic, self.partition, message.key().clone());
+        if let Some(error) = self.check_monopolization(&tp_key, Instant::now()) {
+            return Err(error);
         }
+
+        H::call(&self.handler, context, message, demand_type)
+            .await
+            .map_err(MonopolizationError::Handler)
     }
 
-    debug!("Event loop terminated");
+    /// The error for a key over the threshold. It logs the rejection at warn.
+    fn check_monopolization(
+        &self,
+        tp_key: &TopicPartitionKey,
+        now: Instant,
+    ) -> Option<MonopolizationError<T::Error>> {
+        let ratio = self.usage(tp_key, now)?;
+        let percentage = ratio * 100.0_f64;
+        let threshold_pct = self.monopolization_threshold * 100.0_f64;
+        warn!(
+            topic = %tp_key.topic,
+            partition = tp_key.partition,
+            key = %tp_key.key,
+            usage = %format_args!("{percentage:.1}%"),
+            limit = %format_args!("{threshold_pct:.1}%"),
+            window = %format_duration(self.window_duration),
+            "A key used more than its share of handler time, so Prosody retries the message \
+             later. Find why the handlers of this key are slow."
+        );
+
+        Some(MonopolizationError::Monopolization {
+            topic: tp_key.topic,
+            partition: tp_key.partition,
+            key: tp_key.key.clone(),
+            percentage,
+            threshold: threshold_pct,
+            window: self.window_duration,
+        })
+    }
 }
 
 /// Errors that can occur during monopolization detection.
@@ -570,4 +491,4 @@ pub enum MonopolizationInitError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

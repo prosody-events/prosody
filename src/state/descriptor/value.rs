@@ -133,10 +133,24 @@ where
     /// Returns an access error from the session, a codec error (Permanent)
     /// when the cell bytes do not decode, or a resolution error from the
     /// resolver.
-    #[instrument(name = "value.get", skip_all, fields(collection = self.cells.name().as_str()), err)]
+    #[instrument(name = "value.get", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
     #[read(op)]
     pub async fn get(&self) -> Result<Option<ResolvedOf<T>>, CellStateError<CellCodecError<T>>> {
         op.get(ValueKind::<T>::ENTRIES, &()).await
+    }
+
+    /// Tests whether a value is present, without decoding or resolving it.
+    /// Owner reads include buffered changes. Standalone readers see the
+    /// committed value. A message reference can remain present after its
+    /// Kafka message expires.
+    ///
+    /// # Errors
+    ///
+    /// Returns an access error from the session.
+    #[instrument(name = "value.contains", skip_all, fields(collection = self.cells.name().as_str()), err)]
+    #[read(op)]
+    pub async fn contains(&self) -> Result<bool, CellStateError<CellCodecError<T>>> {
+        op.contains(ValueKind::<T>::ENTRIES, &()).await
     }
 
     /// Lowers `value` through the resolver, encodes it, and stages a write.
@@ -145,13 +159,13 @@ where
     ///
     /// Returns a codec error (Permanent) when the cell fails to encode, or
     /// an access error from the session.
-    #[instrument(name = "value.set", skip_all, fields(collection = self.cells.name().as_str()), err)]
-    #[write(op)]
+    #[instrument(name = "value.set", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
+    #[write(op, retain(value: T))]
     pub async fn set(
         &self,
         value: WriteOf<'_, T>,
     ) -> Result<(), CellStateError<CellCodecError<T>>> {
-        op.set(ValueKind::<T>::ENTRIES, &(), value)
+        op.set(ValueKind::<T>::ENTRIES.at(&()), value)
     }
 
     /// Stages a clear of the value.
@@ -159,10 +173,10 @@ where
     /// # Errors
     ///
     /// Returns an access error from the session.
-    #[instrument(name = "value.clear", skip_all, fields(collection = self.cells.name().as_str()), err)]
+    #[instrument(name = "value.clear", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
     #[write(op)]
     pub async fn clear(&self) -> Result<(), CellStateError<CellCodecError<T>>> {
-        op.clear(ValueKind::<T>::ENTRIES, &());
+        op.clear(ValueKind::<T>::ENTRIES.at(&()));
         Ok(())
     }
 
@@ -173,7 +187,7 @@ where
     /// # Errors
     ///
     /// Returns an access error from the session.
-    #[instrument(name = "value.commit", skip_all, fields(collection = self.cells.name().as_str()), err)]
+    #[instrument(name = "value.commit", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
     pub async fn commit(&self) -> Result<StoreOutcome, CellStateError<CellCodecError<T>>>
     where
         S: WritableStateSession,
@@ -181,9 +195,8 @@ where
         Ok(self.cells.commit().await?)
     }
 
-    /// Discards the staged uncommitted write, reverting reads to the last
-    /// [`commit`](Self::commit) — or the pre-event committed value if none.
-    /// Infallible; the mid-handler durability section of the
+    /// Discards this value's buffered ops of the current call. Infallible; the
+    /// mid-handler durability section of the
     /// [`collection`](crate::state::collection) module states the contract.
     #[instrument(name = "value.rollback", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn rollback(&self) -> StoreOutcome

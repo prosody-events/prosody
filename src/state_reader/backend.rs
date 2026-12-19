@@ -10,29 +10,30 @@ use crate::consumer::middleware::defer::message::store::{
 use crate::consumer::middleware::defer::timer::store::{
     CassandraTimerDeferStoreProvider, MemoryTimerDeferStoreProvider,
 };
-use crate::consumer::storage::components::{cassandra, memory};
+use crate::consumer::storage::components::{cassandra, cassandra_defer, memory};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
-    CassandraStateProvider, ConsumerError, KafkaObserver, KeyedStateInputs, MemoryStateProvider,
+    CassandraStateProvider, ConsumerError, KeyedStateInputs, MemoryStateProvider,
 };
 use crate::error::ClassifyError;
-use crate::loader::{KafkaLoader, MemoryLoader, MessageLoader};
+use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::otel::SpanRelation;
 use crate::state::cassandra::{
-    CassandraCellResources, CassandraCellStoreError, CassandraDescriptorIdentityStore,
-    CassandraPublicationStore,
+    CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
-use crate::state::cell_key::{CellKey, Scan, Section};
+use crate::state::cell::{Presence, Projection, Values};
+use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::descriptor_identity::DescriptorIdentityStore;
 use crate::state::identity::CollectionId;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
 use crate::state::publication::PublicationStore;
-use crate::state::store::{CellBuffer, CoordinateBatch};
+use crate::state::store::{Answers, ReadBatch};
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
-use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, TryStreamExt};
 use std::convert::Infallible;
 use std::error::Error;
+use std::future::ready;
 use std::marker::PhantomData;
 
 #[cfg(test)]
@@ -44,111 +45,108 @@ use crate::state::tests::support::ScriptedPublicationStore;
 #[cfg(test)]
 use crate::state_reader::tests::support::{CountingIdentityStore, ScriptedCellSource};
 
-/// Committed cell reads that never consult the owner's commit oracle.
-pub trait CommittedCellSource: Clone + Send + Sync + 'static {
+/// Supplies the error type for committed cell reads.
+pub trait CellSource: Clone + Send + Sync + 'static {
     /// Read failure.
     type Error: ClassifyError + Error + Send + Sync + 'static;
+}
 
+/// Reads one projection through collection evidence without a partition owner.
+pub trait CommittedCellSource<P: Projection>: CellSource {
     /// Reads one committed cell.
-    fn load(
-        &self,
-        id: &CollectionId,
-        cell: &CellKey,
-    ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send;
+    fn load<'a>(
+        &'a self,
+        id: &'a CollectionId,
+        cell: CellRef<'a>,
+    ) -> impl Future<Output = Result<Option<P::Payload>, Self::Error>> + Send + use<'a, Self, P>;
 
-    /// Reads an index-aligned batch of committed cells.
-    fn load_many(
-        &self,
-        id: &CollectionId,
+    /// Returns one committed answer for each input coordinate, in input order.
+    fn load_many<'buf, 'a>(
+        &'a self,
+        id: &'a CollectionId,
         section: Section,
-        batch: &CoordinateBatch,
-    ) -> impl Future<Output = Result<CellBuffer<Option<Bytes>>, Self::Error>> + Send;
+        batch: &'a ReadBatch<'buf>,
+    ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>>
+    + Send
+    + use<'buf, 'a, Self, P>;
 
-    /// Streams committed cells in `scan` order.
+    /// Streams committed cells in scan order.
     fn scan<'a>(
         &'a self,
         id: &'a CollectionId,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), Self::Error>> + Send + 'a;
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, Self, P>;
 }
 
-impl CommittedCellSource for CassandraCellResources {
-    type Error = CassandraCellStoreError;
-
-    async fn load(&self, id: &CollectionId, cell: &CellKey) -> Result<Option<Bytes>, Self::Error> {
-        Self::read_committed(self, id, cell).await
-    }
-
-    async fn load_many(
-        &self,
-        id: &CollectionId,
-        section: Section,
-        batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, Self::Error> {
-        Self::read_committed_many(self, id, section, batch).await
-    }
-
-    fn scan<'a>(
-        &'a self,
-        id: &'a CollectionId,
-        scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), Self::Error>> + Send + 'a {
-        Self::scan_committed(self, id, scan)
-    }
-}
-
-impl CommittedCellSource for MemoryCells {
+impl CellSource for MemoryCells {
     type Error = Infallible;
+}
 
-    async fn load(&self, id: &CollectionId, cell: &CellKey) -> Result<Option<Bytes>, Self::Error> {
-        Ok(Self::read_committed(self, id, cell))
-    }
-
-    async fn load_many(
+impl<P: Projection> CommittedCellSource<P> for MemoryCells {
+    async fn load(
         &self,
         id: &CollectionId,
+        cell: CellRef<'_>,
+    ) -> Result<Option<P::Payload>, Self::Error> {
+        Ok(self.read_committed(id, cell).await.map(P::from_value))
+    }
+
+    fn load_many<'buf, 'a>(
+        &'a self,
+        id: &'a CollectionId,
         section: Section,
-        batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, Self::Error> {
-        Ok(Self::read_committed_many(self, id, section, batch))
+        batch: &'a ReadBatch<'buf>,
+    ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
+    {
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(
         &'a self,
         id: &'a CollectionId,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), Self::Error>> + Send + 'a {
-        Self::scan_committed(self, id, scan)
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
+        self.scan_committed(id, scan)
+            .map_ok(|(key, value)| (key, P::from_value(value)))
     }
 }
 
 #[cfg(test)]
-impl CommittedCellSource for ScriptedCellSource {
+impl CellSource for ScriptedCellSource {
     type Error = StateAccessError;
+}
 
-    async fn load(&self, id: &CollectionId, cell: &CellKey) -> Result<Option<Bytes>, Self::Error> {
-        let read = Self::read_committed(self, id, cell);
-        // After the read, before the answer: a concurrency test can require
-        // every reader to arrive here before any of them leaves.
-        self.meet().await;
-        read
-    }
-
-    async fn load_many(
+#[cfg(test)]
+impl<P: Projection> CommittedCellSource<P> for ScriptedCellSource {
+    async fn load(
         &self,
         id: &CollectionId,
+        cell: CellRef<'_>,
+    ) -> Result<Option<P::Payload>, Self::Error> {
+        let read = self.read_committed(id, cell).await;
+        // The test barrier holds each reader after its read and before its
+        // answer.
+        self.meet().await;
+        read.map(|value| value.map(P::from_value))
+    }
+
+    fn load_many<'buf, 'a>(
+        &'a self,
+        id: &'a CollectionId,
         section: Section,
-        batch: &CoordinateBatch,
-    ) -> Result<CellBuffer<Option<Bytes>>, Self::Error> {
-        Self::read_committed_many(self, id, section, batch)
+        batch: &'a ReadBatch<'buf>,
+    ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
+    {
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(
         &'a self,
         id: &'a CollectionId,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, Bytes), Self::Error>> + Send + 'a {
-        Self::scan_committed(self, id, scan)
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
+        self.scan_committed(id, scan)
+            .map_ok(|(key, value)| (key, P::from_value(value)))
     }
 }
 
@@ -158,13 +156,16 @@ where
     C: Codec,
 {
     /// Committed cell source.
-    type Cells: CommittedCellSource;
+    type Cells: CommittedCellSource<Values> + CommittedCellSource<Presence>;
     /// Routing-row store.
     type Publications: PublicationStore;
     /// Frozen descriptor-identity store.
     type Identities: DescriptorIdentityStore;
-    /// Message loader used by message-backed collections.
-    type Loader: MessageLoader<Payload = C::Payload>;
+    /// The loader that a message reference cell resolves through: a
+    /// [`MessageLoader`](crate::loader::MessageLoader), or `()` for a family
+    /// without one. A message cell names its loader type, so a read of it
+    /// compiles only over a family whose loader has that type.
+    type Loader: Clone + Send + Sync + 'static;
 
     /// Committed cell source.
     fn cells(&self) -> &Self::Cells;
@@ -172,7 +173,7 @@ where
     fn publications(&self) -> &Self::Publications;
     /// Descriptor-identity store.
     fn identities(&self) -> &Self::Identities;
-    /// Message loader.
+    /// The loader, or `()`.
     fn loader(&self) -> &Self::Loader;
 }
 
@@ -211,15 +212,21 @@ impl<C, S, P, I, L> ReaderComponents<C, S, P, I, L> {
             codec: PhantomData,
         }
     }
+
+    /// Returns the cell component for another shared client component.
+    #[cfg(test)]
+    pub(crate) const fn cells_ref(&self) -> &S {
+        &self.cells
+    }
 }
 
 impl<C, S, P, I, L> ReaderBackend<C> for ReaderComponents<C, S, P, I, L>
 where
     C: Codec,
-    S: CommittedCellSource,
+    S: CommittedCellSource<Values> + CommittedCellSource<Presence>,
     P: PublicationStore,
     I: DescriptorIdentityStore,
-    L: MessageLoader<Payload = C::Payload> + 'static,
+    L: Clone + Send + Sync + 'static,
 {
     type Cells = S;
     type Identities = I;
@@ -243,13 +250,17 @@ where
     }
 }
 
-/// Cassandra stores with a Kafka loader.
-pub type CassandraReaderBackend<C> = ReaderComponents<
+/// Cassandra stores with the message loader `L`.
+///
+/// The default loader is a [`KafkaLoader`]. With `L = ()`, the family has no
+/// loader and starts no Kafka client. A reader over it reads every cell type
+/// except a Kafka message reference.
+pub type CassandraReaderBackend<C, L = KafkaLoader<C>> = ReaderComponents<
     C,
     CassandraCellResources,
     CassandraPublicationStore,
     CassandraDescriptorIdentityStore,
-    KafkaLoader<C>,
+    L,
 >;
 
 /// In-memory stores and loader.
@@ -277,7 +288,6 @@ where
         &self,
         inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
-        observer: KafkaObserver,
     ) -> Result<ComponentsOf<C, Self>, ConsumerError> {
         cassandra::<C>(
             inputs,
@@ -286,9 +296,16 @@ where
             self.identities().clone(),
             self.publications().clone(),
             self.loader().clone(),
-            observer,
         )
         .await
+    }
+
+    async fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> Result<(Self::Messages, Self::Timers), ConsumerError> {
+        cassandra_defer(&self.cells().session, cache_size, timer_spans).await
     }
 }
 
@@ -306,12 +323,10 @@ where
 
     async fn build_consumer_components(
         &self,
-        inputs: ConsumerStorageInputs,
+        _inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
-        _observer: KafkaObserver,
     ) -> Result<ComponentsOf<C, Self>, ConsumerError> {
         memory::<C>(
-            inputs,
             keyed_state,
             self.cells().clone(),
             self.publications().clone(),
@@ -319,6 +334,17 @@ where
             self.loader().clone(),
         )
         .await
+    }
+
+    fn defer_providers(
+        &self,
+        _cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send {
+        ready(Ok((
+            MemoryMessageDeferStoreProvider::new(),
+            MemoryTimerDeferStoreProvider::with_linking(timer_spans),
+        )))
     }
 }
 

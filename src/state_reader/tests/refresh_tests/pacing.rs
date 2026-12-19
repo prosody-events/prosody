@@ -11,8 +11,8 @@ use crate::state::descriptor::value_state;
 use crate::state::publication::PublicationStore;
 use crate::state_reader::reader::acquisition::{ABSENT_BACKOFF, REFRESH_BACKOFF};
 use crate::state_reader::tests::support::{GROUP_A, ScriptedEnv, mock_clock_cache, topic};
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::eyre::{Result, bail, eyre};
-use futures::executor::block_on;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::iter::{empty, once};
 use std::time::Duration;
@@ -179,7 +179,7 @@ enum Held {
 #[test]
 fn prop_refresh_pacing() {
     fn property(script: PacingScript) -> Result<bool> {
-        block_on(run_refresh_pacing(script))
+        TEST_RUNTIME.block_on(run_refresh_pacing(script))
     }
     QuickCheck::new().quickcheck(property as fn(PacingScript) -> Result<bool>);
 }

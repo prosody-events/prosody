@@ -1,9 +1,7 @@
-//! This module tests message ordering in the Prosody system using
-//! property-based testing with `QuickCheck`. It verifies that messages are
-//! received in the order they were produced per key, utilizing integration
-//! tests with Kafka, via the Prosody library.
+//! Tests that several direct-mode consumers deliver each key at least once,
+//! in produce order, while the group moves partitions between them.
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use std::cmp::max;
 use std::collections::{BTreeSet, HashSet};
@@ -12,8 +10,9 @@ use std::sync::LazyLock;
 use std::time::Duration as StdDuration;
 
 use ahash::{HashMap, HashMapExt};
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use derive_quickcheck_arbitrary::Arbitrary;
+use futures::future::join_all;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient};
@@ -31,6 +30,8 @@ use tokio::task::JoinSet;
 use tracing::info;
 
 mod common;
+#[path = "messsage_ordering/verify.rs"]
+mod verify;
 use common::handler::ChannelHandler;
 use common::{TEST_RUNTIME, create_cassandra_trigger_store_config};
 use uuid::Uuid;
@@ -112,25 +113,37 @@ fn receives_all_in_key_order() -> Result<()> {
     init_test_logging();
 
     // Use QuickCheck to run property-based tests that validate message ordering.
-    // Local default 3 (owner ruling): each iteration costs ~14s of intrinsic
-    // multi-consumer rebalance coverage, so the default trades iterations,
-    // never coverage; CI overrides via INTEGRATION_TESTS.
-    QuickCheck::new()
-        .tests(common::integration_test_count_or(3))
-        .quickcheck(prop as fn(TestInput) -> TestResult);
+    // One iteration costs about 14 seconds of live multi-consumer rebalances.
+    // CI sets INTEGRATION_TESTS to increase the count.
+    let result = QuickCheck::new()
+        .tests(common::integration_test_count_or(1))
+        .quicktest(prop as fn(TestInput) -> TestResult);
 
     // Delete the pooled topics minted during the run.
     let slots: Vec<(Topic, String)> = ENV_POOL.lock().drain().map(|(_, slot)| slot).collect();
-    TEST_RUNTIME.block_on(async {
+    let cleanup = TEST_RUNTIME.block_on(async {
         let admin = ProsodyAdminClient::cached(&AdminConfiguration::new(vec![
             "localhost:9094".to_owned(),
         ])?)?;
-        for (topic, _group) in slots {
-            admin.delete_topic(&topic).await?;
-            info!("deleted pooled test topic: {topic}");
-        }
-        Ok(())
-    })
+        join_all(
+            slots
+                .iter()
+                .map(|(topic, _group)| admin.delete_topic(topic)),
+        )
+        .await
+        .into_iter()
+        .map(|result| result.map_err(Into::into))
+        .collect::<Result<Vec<()>>>()?;
+        Ok::<(), color_eyre::Report>(())
+    });
+    match (result, cleanup) {
+        (Ok(_), Ok(())) => Ok(()),
+        (Err(failure), Ok(())) => Err(eyre!("the ordering property failed: {failure:?}")),
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(failure), Err(cleanup)) => Err(eyre!(
+            "the ordering property failed: {failure:?}; cleanup failed: {cleanup:#}"
+        )),
+    }
 }
 
 /// Property function for `QuickCheck` to verify message ordering.
@@ -402,45 +415,26 @@ fn spawn_message_verifier(
     });
 }
 
-/// Verifies that the received messages align with the expected ones.
-///
-/// # Arguments
-///
-/// * `expected` - Map of expected key-value message pairs.
-/// * `received` - Map of actually received message data.
+/// Checks each key's deliveries with [`verify::verify_key`].
 ///
 /// # Errors
 ///
-/// Returns an error if the verification process reveals a mismatch.
+/// Returns an error if a key lost a message, delivered one out of order, or
+/// was not produced.
 fn verify_results(
     expected: &HashMap<u64, BTreeSet<u64>>,
-    received: HashMap<String, Vec<u64>>,
+    mut received: HashMap<String, Vec<u64>>,
 ) -> Result<()> {
-    // Prepare actual data map from received messages for comparison
-    let mut actual: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(expected.len());
-
-    for (key, received_messages) in received {
-        let key: u64 = key.parse()?;
-        let received_set: BTreeSet<u64> = received_messages.iter().copied().collect();
-        actual.insert(key, received_set);
-
-        // Verify order of messages
-        let mut sorted = received_messages.clone();
-        sorted.sort_unstable();
-
-        if received_messages != sorted {
-            return Err(eyre!(
-                "invalid order for key {key}; expected: {sorted:?}, actual: {received_messages:?}"
-            ));
-        }
+    for (&key, messages) in expected {
+        let produced = messages.iter().copied().collect_vec();
+        let deliveries = received.remove(&key.to_string()).unwrap_or_default();
+        verify::verify_key(key, &produced, &deliveries)?;
     }
 
-    // Compare expected and actual results
-    if *expected != actual {
-        return Err(eyre!(
-            "all messages were not received; expected: {expected:?}, actual: {actual:?}"
-        ));
-    }
-
+    ensure!(
+        received.is_empty(),
+        "received messages for keys that were not produced: {:?}",
+        received.keys()
+    );
     Ok(())
 }

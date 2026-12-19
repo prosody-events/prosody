@@ -29,8 +29,10 @@ use std::time::Duration;
 use thiserror::Error;
 use validator::{Validate, ValidationErrors};
 
+use crate::consumer::MAX_UNCOMMITTED;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::scheduler::dispatch::{DispatchError, Dispatcher};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
@@ -39,13 +41,20 @@ use crate::consumer::middleware::{
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
 use crate::timers::Trigger;
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, from_option_env, validate_non_zero,
+};
 use crate::{Partition, Topic, TopicPartitionKey};
 
 mod decay;
 mod dispatch;
+mod run;
 #[cfg(test)]
 mod tests;
+
+/// The largest run length: a run needs `max_uncommitted` of at least two
+/// times its length.
+const MAX_RUN_LENGTH: usize = MAX_UNCOMMITTED / 2;
 
 /// Configuration for the scheduler middleware.
 #[derive(Builder, Clone, Debug, Validate)]
@@ -83,8 +92,10 @@ pub struct SchedulerConfiguration {
     /// than Normal tasks, Failure will get ~10x fewer executions but still
     /// achieve 30% of total execution time.
     ///
+    /// The value is a fraction from 0 to 1.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_FAILURE_WEIGHT`
-    /// Default: 0.3 (30% of execution time for failures)
+    /// Default: 0.3
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_FAILURE_WEIGHT\", 0.3)?")]
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub failure_weight: f64,
@@ -107,6 +118,8 @@ pub struct SchedulerConfiguration {
     /// virtual time fairness. This improves long-term fairness but may allow
     /// longer wait times before intervention.
     ///
+    /// The value must be above zero.
+    ///
     /// Environment variable: `PROSODY_SCHEDULER_MAX_WAIT`
     /// Default: 2 minutes
     #[builder(
@@ -114,6 +127,11 @@ pub struct SchedulerConfiguration {
                    Duration::from_mins(2))?",
         setter(into)
     )]
+    #[validate(custom(
+        function = "validate_non_zero",
+        message = "PROSODY_SCHEDULER_MAX_WAIT is 0s, so Prosody cannot start. Set a duration \
+                   above zero, such as 2m."
+    ))]
     pub max_wait: Duration,
 
     /// Maximum urgency boost (in seconds of virtual time) for waiting tasks.
@@ -175,6 +193,36 @@ pub struct SchedulerConfiguration {
     #[builder(default = "from_env_with_fallback(\"PROSODY_SCHEDULER_CACHE_SIZE\", 8_192)?")]
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
+
+    /// While a handler processes a message, later messages with the same key
+    /// wait in a queue. A run is a set of queued messages with the same key
+    /// that Prosody processes together. Prosody still calls the handler once
+    /// for each message, in order. Prosody saves the keyed-state changes and
+    /// the offsets of the whole run together. A batch object collects the work
+    /// of the whole run. When the first call fails, or the work of the run
+    /// fails to save, Prosody processes each message of the run again, one at
+    /// a time. When a later call fails, Prosody saves the work of the calls
+    /// before it, and then processes the failed message alone. If a batch
+    /// object can hold work of the failed call, Prosody first processes the
+    /// messages before it again, as a shorter run.
+    ///
+    /// This value is the most messages in one run. A run takes only the
+    /// messages that already wait, and it can end early. For example, with a
+    /// value of 32 and 80 messages queued for one key, Prosody processes runs
+    /// of 32, 32, and 16. The value 1 turns runs off.
+    ///
+    /// If you do not set it, the run length is half of `max_uncommitted`, and
+    /// at least 1. With the default settings, this is 32. If you set it,
+    /// `max_uncommitted` must be at least two times this value, or the
+    /// consumer does not start.
+    ///
+    /// Environment variable: `PROSODY_MAX_RUN_LENGTH`
+    /// Default: half of `max_uncommitted`
+    ///
+    /// The value is from 1 to 512.
+    #[builder(default = "from_option_env(\"PROSODY_MAX_RUN_LENGTH\")?", setter(into))]
+    #[validate(range(min = 1_usize, max = MAX_RUN_LENGTH))]
+    pub max_run_length: Option<usize>,
 }
 
 /// Middleware that applies fair scheduling to handler invocations.
@@ -203,6 +251,28 @@ pub struct SchedulerHandler<T> {
     dispatcher: Dispatcher,
     topic: Topic,
     partition: Partition,
+}
+
+impl<T> SchedulerHandler<T>
+where
+    T: FallibleHandler,
+{
+    async fn handle<H, C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<H::MessagePayload>,
+        demand_type: DemandType,
+    ) -> Result<T::Output, SchedulerError<T::Error>>
+    where
+        H: HandlerMethod<T>,
+        C: EventContext<Payload = T::Payload>,
+    {
+        let key = TopicPartitionKey::new(self.topic, self.partition, message.key().clone());
+        let _permit = self.dispatcher.get_permit(key, demand_type).await?;
+        H::call(&self.handler, context, message, demand_type)
+            .await
+            .map_err(SchedulerError::Handler)
+    }
 }
 
 /// Errors that can occur during scheduled handler execution.
@@ -313,13 +383,21 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let tp_key = TopicPartitionKey::new(self.topic, self.partition, message.key().clone());
-        let _permit = self.dispatcher.get_permit(tp_key, demand_type).await?;
-
-        self.handler
-            .on_message(context, message, demand_type)
+        self.handle::<OnMessage, _>(context, message, demand_type)
             .await
-            .map_err(SchedulerError::Handler)
+    }
+
+    async fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnExcise, _>(context, message, demand_type)
+            .await
     }
 
     async fn on_timer<C>(
@@ -383,10 +461,11 @@ where
             Err(SchedulerError::Handler(inner)) => {
                 self.handler.after_abort(context, Err(inner)).await;
             }
-            // Permit acquisition failed at this layer; the inner handler's
-            // `on_message` / `on_timer` did not run, so per the
-            // `FallibleHandler` invariant we must not fire any apply hook on
-            // the inner for this dispatch.
+            // Permit acquisition failed at this layer, so the inner handler
+            // did not run, and it gets no apply hook. A run is the one
+            // exception: a failed end permit drops the output of call 1,
+            // which ran. Only a stopped dispatcher fails a permit, so this
+            // happens only at teardown.
             Err(SchedulerError::PermitAcquisition(_)) => {}
         }
     }

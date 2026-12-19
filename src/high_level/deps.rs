@@ -1,7 +1,8 @@
-//! Lazy construction of the client's shared reader family.
+//! Shared reader components for the high-level client.
 
 use crate::Codec;
 use crate::consumer::TypedConsumerSetup;
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::{CommonConfiguration, ConsumerConfiguration};
 use crate::high_level::ClientBackend;
 use crate::high_level::config::ModeConfiguration;
@@ -24,29 +25,6 @@ pub struct ReaderConfiguration {
     pub(super) cache_ttl: Option<Duration>,
 }
 
-impl ReaderConfiguration {
-    pub(super) fn from_mode(mode: &ModeConfiguration) -> Self {
-        let (consumer, keyed_state) = match mode {
-            ModeConfiguration::Pipeline {
-                consumer, common, ..
-            }
-            | ModeConfiguration::LowLatency {
-                consumer, common, ..
-            }
-            | ModeConfiguration::BestEffort {
-                consumer, common, ..
-            } => (consumer, &common.keyed_state),
-        };
-        Self {
-            loader: LoaderConfiguration::for_consumer(consumer),
-            group_id: consumer.group_id.clone(),
-            stall_threshold: consumer.stall_threshold,
-            cache_size: keyed_state.reader_cache_size(),
-            cache_ttl: keyed_state.read_cache_ttl,
-        }
-    }
-}
-
 pub(super) async fn build<C, B>(
     config: &ReaderConfiguration,
     backend: &B,
@@ -60,6 +38,33 @@ where
         .build_reader(config)
         .await
         .map_err(HighLevelClientError::StateReader)
+}
+
+impl ReaderConfiguration {
+    pub(super) fn from_mode(mode: &ModeConfiguration) -> Self {
+        let (consumer, common) = match mode {
+            ModeConfiguration::Pipeline {
+                consumer, common, ..
+            }
+            | ModeConfiguration::LowLatency {
+                consumer, common, ..
+            }
+            | ModeConfiguration::BestEffort {
+                consumer, common, ..
+            } => (consumer, common),
+        };
+        Self {
+            loader: LoaderConfiguration::for_consumer(
+                consumer,
+                MaxUncommitted::new(consumer, &common.scheduler),
+                common.keyed_state.subsystem.as_ref(),
+            ),
+            group_id: consumer.group_id.clone(),
+            stall_threshold: consumer.stall_threshold,
+            cache_size: common.keyed_state.reader_cache_size(),
+            cache_ttl: common.keyed_state.read_cache_ttl,
+        }
+    }
 }
 
 pub(super) fn consumer_setup<'a, C, B>(

@@ -93,11 +93,7 @@ async fn test_legacy_complete_retry_at_min() -> color_eyre::Result<()> {
         .await?;
 
     let result = store.complete_retry_success(&k, low).await?;
-    let advanced = matches!(
-        result,
-        TimerRetryCompletionResult::MoreTimers { next_time, .. } if next_time == high
-    );
-    assert!(advanced);
+    assert_eq!(result, TimerRetryCompletionResult::MoreTimers);
 
     assert_next_timer(&store, &k, Some(high)).await?;
     Ok(())
@@ -114,11 +110,7 @@ async fn test_legacy_complete_retry_above_min() -> color_eyre::Result<()> {
         .await?;
 
     let result = store.complete_retry_success(&k, high).await?;
-    let anchored = matches!(
-        result,
-        TimerRetryCompletionResult::MoreTimers { next_time, .. } if next_time == low
-    );
-    assert!(anchored);
+    assert_eq!(result, TimerRetryCompletionResult::MoreTimers);
 
     assert_next_timer(&store, &k, Some(low)).await?;
     Ok(())
@@ -165,7 +157,7 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
         .session()
         .execute_unpaged(
             &store.queries.insert_deferred_timer_without_retry_count,
-            (&segment_id, k.as_ref(), t, &span_map, ttl),
+            (&segment_id, k.as_ref(), t, &span_map, None::<i32>, ttl),
         )
         .await?;
     // Orphan retry_count to produce the ambiguous state.
@@ -176,7 +168,7 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
             (store.store.base_ttl(), 0_i32, &segment_id, k.as_ref()),
         )
         .await?;
-    let _ = store.cache.remove(k.as_ref());
+    store.cache.remove(&k);
 
     let got = store.get_next_deferred_timer(&k).await?;
     let (trigger, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
@@ -201,7 +193,7 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     assert!(first.is_some());
 
     // Cache populated; second call served from cache, no re-probe.
-    let cached = store.cache.get(k.as_ref());
+    let cached = store.cache.get(&k).map(|cached| cached.value);
     assert!(matches!(cached, Some(Some(entry)) if entry.time == t && entry.retry_count == 5));
 
     let second = store.get_next_deferred_timer(&k).await?;
@@ -302,7 +294,7 @@ async fn test_legacy_none_none_returns_none_without_repair() -> color_eyre::Resu
     // No repair UPDATE was issued; next_timer stays NULL. Cache is
     // populated with Some(None) so subsequent reads stay on the fast path.
     assert_next_timer(&store, &k, None).await?;
-    let cached = store.cache.get(k.as_ref());
+    let cached = store.cache.get(&k).map(|cached| cached.value);
     assert!(matches!(cached, Some(None)));
     Ok(())
 }

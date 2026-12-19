@@ -1,5 +1,6 @@
 //! The keyed-state capability error.
 
+use crate::batch::FlushError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::StructuralIdentity;
 use std::error::Error;
@@ -71,6 +72,11 @@ pub enum StateAccessError {
         /// The loader error's captured classification.
         category: ErrorCategory,
     },
+
+    /// A commit could not flush the attempt's batch work first. See
+    /// [`FlushError`].
+    #[error(transparent)]
+    Flush(#[from] FlushError),
 }
 
 impl StateAccessError {
@@ -80,20 +86,15 @@ impl StateAccessError {
     where
         E: ClassifyError + Error,
     {
-        Self::Store {
-            message: error.to_string(),
-            category: error.classify_error(),
-        }
+        Self::store_as(error, error.classify_error())
     }
 
-    /// Reports a batch read whose buffer is not index-aligned to the requested
-    /// coordinates. Callers zip the two together, so a short buffer truncates
-    /// and misaligns the result, and a long one carries values nobody
-    /// requested. Both break the store contract, so the category is permanent.
-    pub(crate) fn misaligned_batch(returned: usize, requested: usize) -> Self {
+    /// Type-erases a store error into [`Self::Store`] with the given
+    /// `category`.
+    pub(crate) fn store_as<E: Error>(error: &E, category: ErrorCategory) -> Self {
         Self::Store {
-            message: format!("batch read returned {returned} values for {requested} coordinates"),
-            category: ErrorCategory::Permanent,
+            message: error.to_string(),
+            category,
         }
     }
 
@@ -106,6 +107,13 @@ impl StateAccessError {
         Self::Load {
             message: error.to_string(),
             category: error.classify_error(),
+        }
+    }
+
+    pub(crate) fn excised_message() -> Self {
+        Self::Load {
+            message: "the message has no payload".to_owned(),
+            category: ErrorCategory::Permanent,
         }
     }
 }
@@ -123,6 +131,7 @@ impl ClassifyError for StateAccessError {
             // context is a transient condition (retry decides).
             Self::Terminated => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
+            Self::Flush(error) => error.classify_error(),
         }
     }
 }

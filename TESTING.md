@@ -26,12 +26,18 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 
 | Area | Home |
 | --- | --- |
-| Crate-wide (`integration_test_count`, `test_cassandra_config`; span capture: `captured_spans{,_filtered}`, `assert_span_relation`, `sampled_remote_context`) | `src/tests/test_util.rs` |
-| Consumer middleware (mock contexts, handlers, fixtures) | `src/consumer/middleware/tests/test_support.rs` |
-| Kafka observation (statistics fixtures: `observing`, `observe`, `unobserved`) | `src/consumer/observer/tests/support.rs` |
-| Keyed state (oracles, cells, collections, `UnavailableState`) | `src/state/tests/support.rs` |
+| Crate-wide (`integration_test_count`; span capture: `captured_spans{,_filtered}`, `GlobalSpans`, `assert_span_relation`, `named`, `sampled_remote_context`) | `src/tests/test_util/mod.rs` |
+| Cassandra (`TEST_KEYSPACE`, `test_cassandra_config`, `test_cassandra_store`: one store per test process) | `src/tests/test_util/cassandra.rs` |
+| Metric capture (`GlobalMetrics`, `label`, `assert_distinct_labels`) | `src/tests/test_util/metrics.rs` |
+| Consumer middleware (mock contexts, handlers, fixtures) | `src/consumer/middleware/tests/test_support/mod.rs` |
+| Monopolization windows (`WindowedCase`, its seeded handler and model) | `src/consumer/middleware/monopolization/tests/case.rs` |
+| Batch objects (the scripted `Probe`, its `Script` and `Fault`, and its `Log` in `log.rs`) | `src/batch/tests/probe/` |
+| Batch twin subjects (the Rust batch and the client batch behind one `Subject` trait; the merger twin in `merge/`) | `src/batch/tests/subject.rs`, `src/batch/tests/merge/subject.rs` |
+| Kafka statistics (report fixtures: `Report`, `Topology`, `statistics_with`) | `src/consumer/statistics/tests/support.rs` |
+| Keyed state (cells, collections, `UnavailableState`) | `src/state/tests/support/mod.rs` |
 | Timers (segment/trigger factories, in-memory `TimerManager` harness) | `src/timers/test_support.rs` |
 | Timer stores (store helpers, `KEY_POOL`, suite macros) | `src/timers/store/tests/` |
+| Timer scheduler actor (hand-stepped `Actor`; `serve_in` takes concurrent commands in a chosen order) | `src/timers/scheduler/tests/support.rs` |
 | Integration (keyspace/runtime in `mod.rs`; handlers, Kafka fixtures, channel helpers in children) | `tests/common/` |
 
 If the helper you need exists in a sibling test file but not a shared home,
@@ -48,10 +54,10 @@ shapes and where to see them proven:
 | Invariant shape | Property | Exemplar |
 | --- | --- | --- |
 | Round-trip | `decode(encode(x)) == x` | `present_round_trip` in `src/state/fjall/codec/tests.rs` |
-| Oracle correctness | Real impl tracks a simple model op-for-op | `CellModel` + the `run_*_trace` runners in `src/state/tests/cell_suite.rs` |
+| Oracle correctness | Real impl tracks a simple model op-for-op | `CellModel` in `src/state/tests/cell_suite/overlay.rs` + the `run_*_trace` runners in `src/state/tests/cell_suite/` |
 | Parity | Two implementations answer identically | `src/consumer/middleware/deduplication/tests/prop_dedup_store.rs` |
-| Idempotence | A second sweep issues zero durable writes | `second_sweep_is_a_no_op` in `src/state/tests/cell_suite.rs` |
-| Crash-recovery equivalence | Recovery converges to committed-or-rolled-back, never half-applied | `run_crash_equivalence_trace` in `src/state/tests/cell_suite.rs` |
+| Idempotence | A second admission preserves state | `prop_admit_soundness` in `src/state/manager/tests.rs` |
+| Crash-recovery equivalence | Recovery converges to committed-or-rolled-back, never half-applied | `run_crash_equivalence_trace` in `src/state/tests/cell_suite/crash.rs` |
 | Monotonicity | Watermarks never move backwards | `src/consumer/partition/offsets/test.rs` |
 
 A property over toy inputs is just a slow example test. Generators must
@@ -142,8 +148,8 @@ together, and assert equivalence **after every operation**, not just at
 the end. The model uses plain `HashMap`/`BTreeSet`/`Option` — it must be
 obviously correct, never a re-implementation of the production code.
 
-Exemplars: `Trace`/`Outcome` and the `CellModel` in
-`src/state/tests/cell_suite.rs`; `DeferModel` in
+Exemplars: `Trace`/`Outcome` in `src/state/tests/cell_suite/events.rs` and
+`CellModel` in `src/state/tests/cell_suite/overlay.rs`; `DeferModel` in
 `src/consumer/middleware/defer/message/store/tests/prop_defer_store.rs`;
 `HighLevelOperation` in `src/timers/store/tests/prop_high_level.rs`.
 
@@ -176,7 +182,7 @@ because trait resolution is global, a use-case-specific impl parked in an
 unrelated test module silently becomes the generator every other property in
 the crate inherits.
 
-Exemplars: `src/state/tests/cell_suite.rs` (`Trace`/`OverlayTrace`/`ScanTrace`
+Exemplars: `src/state/tests/cell_suite/` (`Trace`/`OverlayTrace`/`ScanTrace`
 and their `Arbitrary` impls) and `src/state/fjall/codec/tests.rs` (`PrefixFields`
 generator over a null-prone alphabet).
 
@@ -184,14 +190,14 @@ generator over a null-prone alphabet).
 
 Write the property once as a generic runner, then instantiate it from each
 backend's test module. `run_crash_equivalence_trace` / `run_overwrite_trace`
-/ `run_overlay_trace` / `run_bottom_scan_trace` in `src/state/tests/cell_suite.rs`
+/ `run_overlay_trace` / `run_bottom_scan_trace` in `src/state/tests/cell_suite/`
 are generic over the `CellStore` backend and run unchanged against memory
 (`Overlay<MemoryCellStore>`) and Cassandra (`Overlay<Cached<CassandraStore>>`)
 — every backend must satisfy the same invariants. New backends get the
 whole suite for the cost of one instantiation.
 
 Instantiations: `src/state/tests/mod.rs` (memory),
-`src/state/cassandra/cell/tests.rs` (live Cassandra).
+`src/state/cassandra/cell/tests/properties.rs` (live Cassandra).
 
 ### Differential (parity) testing
 
@@ -204,15 +210,14 @@ implementation — e.g. any dedup store vs. `MemoryDeduplicationStore` in
 ### Crash-recovery simulation
 
 A "crash" is modeled by rebuilding the store (`make_store()`) over the same
-warm durable backing — the durable rows and the commit oracle's committed set
+warm durable backing — the durable cells and collection commit evidence
 survive, while the fresh store starts with a cold in-process cache, exactly as
-after a restart. Recovery then runs through the sweep or first-touch; the
-`ScriptedOracle`'s recorded markers decide commit-vs-rollback so both arms are
-exercised. **Never simulate a crash by leaking or forgetting a value** —
+after a restart. Admission resolves the residue through durable collection evidence.
+The trace covers both committed and uncommitted stages. **Never simulate a crash by leaking or forgetting a value** —
 reproduce the on-disk / on-wire state directly (see the Memory rule in
 CLAUDE.md).
 
-Exemplar: `run_crash_equivalence_trace` in `src/state/tests/cell_suite.rs`.
+Exemplar: `run_crash_equivalence_trace` in `src/state/tests/cell_suite/crash.rs`.
 
 ### Seeding stale state directly
 
@@ -220,7 +225,7 @@ To test recovery paths that normal execution cannot produce (a pending
 provisional cell with its event marker and no WAL, a pre-existing identity
 row), write the rows through the store's low-level API — bypassing the type
 whose lifecycle would normally prevent the state — then assert the
-sweep/recovery path cleans it up.
+admission resolves it.
 
 Exemplar: the seed-stale-identity acquire path in
 `src/state/descriptor_identity/tests.rs` (a frozen identity row written
@@ -235,8 +240,9 @@ with `?` and convert at the boundary) with enough context to identify the
 failing operation index. Never swallow them into a `false` property
 result.
 
-Exemplar: `finish_trace` in `src/state/descriptor/tests.rs`; the `finish`
-helper + `TestResult::error` in `src/state/cassandra/cell/tests.rs`.
+Exemplars: `finish_trace` in `src/state/descriptor/tests/mod.rs` and
+`ModelProperty` in `src/tests/test_util/mod.rs`. `ModelProperty` skips a
+shrink candidate that errors, so the reported trace always failed the model.
 
 ### Deterministic time: per-iteration runtimes
 
@@ -247,7 +253,7 @@ time manually. A paused-time runtime cannot be shared across iterations
 (state leaks between cases). Ordinary suites share the multi-threaded
 `TEST_RUNTIME` in `tests/common/mod.rs`.
 
-Exemplars: `src/timers/manager/tests.rs`,
+Exemplars: `src/timers/manager/tests/identity.rs`,
 `src/consumer/partition/offsets/test.rs`.
 
 ### Iteration counts from the environment
@@ -256,8 +262,8 @@ Never hardcode an iteration count in a test body.
 
 - In-memory property tests: quickcheck reads `QUICKCHECK_TESTS` itself;
   `QuickCheck::new().quickcheck(...)` needs no extra configuration.
-- Property tests against live backends: read `INTEGRATION_TESTS` via the
-  local `get_test_count()` helper (default 25) and pass it to
+- Property tests against live backends: read `INTEGRATION_TESTS` through
+  `integration_test_count(25)` in `src/tests/test_util/mod.rs` and pass it to
   `.tests(...)` — see `src/state/cassandra/tests.rs`.
 - A property whose per-iteration cost is intrinsically heavy (multiple
   seconds of live-broker protocol, e.g. multi-consumer rebalance coverage)

@@ -1,5 +1,174 @@
 # Changelog
 
+## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-v0.9.0...prosody-v0.10.0) (2026-12-15)
+
+
+### Features
+
+* **consumer:** process a backlog of one key as a run, and add batch objects ([#154](https://github.com/prosody-events/prosody/issues/154)) ([18887a5](https://github.com/prosody-events/prosody/commit/18887a54aa1acefd7d51c4168bd71c753cdd8849))
+* **consumer:** settle the earlier calls of a run when a later call fails ([#158](https://github.com/prosody-events/prosody/issues/158)) ([e83d125](https://github.com/prosody-events/prosody/commit/e83d1258e6716ee27431d1ac758ef7b20666304d))
+* keep Kafka broker connections alive ([#147](https://github.com/prosody-events/prosody/issues/147)) ([9186361](https://github.com/prosody-events/prosody/commit/918636135e8a9b78671e960303d58b321c6830f4))
+* **loader:** read deferred and stateful messages through memory, Cassandra, and Kafka tiers ([#151](https://github.com/prosody-events/prosody/issues/151)) ([31104d3](https://github.com/prosody-events/prosody/commit/31104d331830a87c7db55b5187111b2fe2bbf542))
+* **state_reader:** build Cassandra readers without a Kafka loader ([#149](https://github.com/prosody-events/prosody/issues/149)) ([508d382](https://github.com/prosody-events/prosody/commit/508d382f577350cd0870bc8dcd53c95c5cb96e2c))
+* **state:** make the memtable size a budget for all partitions ([#145](https://github.com/prosody-events/prosody/issues/145)) ([4a80b3f](https://github.com/prosody-events/prosody/commit/4a80b3f3c52badec46ee22611a830da1cd627f5e))
+
+
+### Bug Fixes
+
+* **config:** reject degenerate settings at startup and share the defer store cache ([#157](https://github.com/prosody-events/prosody/issues/157)) ([eaf316a](https://github.com/prosody-events/prosody/commit/eaf316a81e8a8f797f4677c8d8a1742b21bb6281))
+* **consumer:** mark the defer outputs and errors non-exhaustive ([#156](https://github.com/prosody-events/prosody/issues/156)) ([e4e48e7](https://github.com/prosody-events/prosody/commit/e4e48e77f4c80d015b07d7f9242724a56049f3bb))
+* **deps:** update dependencies to their latest versions ([#155](https://github.com/prosody-events/prosody/issues/155)) ([e38bb5a](https://github.com/prosody-events/prosody/commit/e38bb5a3c1d83e2171da5c3d2e726264034baf69))
+* **loader:** run the Kafka loader on a plain thread that ends with its last handle ([#148](https://github.com/prosody-events/prosody/issues/148)) ([5c863ac](https://github.com/prosody-events/prosody/commit/5c863ac5fe02f0c299cd0769aa65f07c9712aea9))
+* **peer:** recover from a held or unspecified peer bind address ([#141](https://github.com/prosody-events/prosody/issues/141)) ([bd5c4ca](https://github.com/prosody-events/prosody/commit/bd5c4caeaff3273c7b604f820cdfb780147dcaa9))
+* **state:** use only async scc calls in the in-memory cell store ([#146](https://github.com/prosody-events/prosody/issues/146)) ([05798c8](https://github.com/prosody-events/prosody/commit/05798c868e8b49334e086a1e76005ead179bbd34))
+* **test:** delete the shared fjall test database when the process ends ([#153](https://github.com/prosody-events/prosody/issues/153)) ([cf51293](https://github.com/prosody-events/prosody/commit/cf51293a688a13aa2176816774857cfed91eee62))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.9.0 to 0.10.0
+
+## [0.9.0](https://github.com/prosody-events/prosody/compare/prosody-v0.8.0...prosody-v0.9.0) (2026-11-17)
+
+
+### Features
+
+* add a Kafka rack for fetches from the closest replica ([#137](https://github.com/prosody-events/prosody/issues/137)) ([bc9e7de](https://github.com/prosody-events/prosody/commit/bc9e7de9c256beb317da93890453d318b7a0e6d7))
+
+
+### Bug Fixes
+
+* close idle Kafka connections before the network drops them ([#140](https://github.com/prosody-events/prosody/issues/140)) ([3794fe9](https://github.com/prosody-events/prosody/commit/3794fe973e6c909fa80d63648360c47a8c5fb2bf))
+* **state:** publish routing rows only for topics that write state ([#139](https://github.com/prosody-events/prosody/issues/139)) ([015e04c](https://github.com/prosody-events/prosody/commit/015e04c2748ad3fe04ec6f7140eea86b62c0cd51))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.8.0 to 0.9.0
+
+## [0.8.0](https://github.com/prosody-events/prosody/compare/prosody-v0.7.1...prosody-v0.8.0) (2026-11-11)
+
+
+### Features
+
+* **state:** add a presence check to value collections ([#104](https://github.com/prosody-events/prosody/issues/104)) ([7aed98c](https://github.com/prosody-events/prosody/commit/7aed98cb16d6618a4afb14a62dd34081ad5f2f24))
+* use the broker-side consumer group protocol (KIP-848) ([#127](https://github.com/prosody-events/prosody/issues/127)) ([962cd52](https://github.com/prosody-events/prosody/commit/962cd52468aeed3232fae4a81b96f3f202eb15a9))
+
+
+### Bug Fixes
+
+* alert operators on failures that do not heal ([#120](https://github.com/prosody-events/prosody/issues/120)) ([29ba48a](https://github.com/prosody-events/prosody/commit/29ba48ae78eec40b4b6edda9cb42ba8cda06162b))
+* close the TESTING.md edit gate on partial reads and missing jq ([#124](https://github.com/prosody-events/prosody/issues/124)) ([69db8f7](https://github.com/prosody-events/prosody/commit/69db8f7cdaa4d3c3502f33a5297dbbcd4db47dc3))
+* **consumer:** add a fetch wait setting ([#126](https://github.com/prosody-events/prosody/issues/126)) ([bf93a5f](https://github.com/prosody-events/prosody/commit/bf93a5f46f5b950c4a53995993a3bf735a8ad4f1))
+* **deps:** upgrade dependencies ([#129](https://github.com/prosody-events/prosody/issues/129)) ([7c96010](https://github.com/prosody-events/prosody/commit/7c960101222b8bcbb487b5128e83e7c344f9582b))
+* log expected, retried failures at warn ([#118](https://github.com/prosody-events/prosody/issues/118)) ([1e1813a](https://github.com/prosody-events/prosody/commit/1e1813ae98bfdc2ab96565d3b1eb1ed8a457d774))
+* shut the handler down when a revoke ends a partition during startup ([#130](https://github.com/prosody-events/prosody/issues/130)) ([477a61e](https://github.com/prosody-events/prosody/commit/477a61e897d9c8edb3c68b1cf06d352cbfe3d81a))
+* stop timer key-index reads from scanning fired-timer tombstones ([#115](https://github.com/prosody-events/prosody/issues/115)) ([2e7d3ca](https://github.com/prosody-events/prosody/commit/2e7d3cad9689a9286105baf83a75516aa187f06a))
+* **timers:** convert slab watermark on slab-size migration and read segment statics once ([#111](https://github.com/prosody-events/prosody/issues/111)) ([9353b48](https://github.com/prosody-events/prosody/commit/9353b4859ab72fc3e24e4b6780933fefc292bebf))
+* **timers:** give the scheduler actor sole ownership of timer memory ([#119](https://github.com/prosody-events/prosody/issues/119)) ([c6282a6](https://github.com/prosody-events/prosody/commit/c6282a6757ed45c9a53fadb4c6acc7bd0c8ba1d1))
+
+
+### Performance Improvements
+
+* read each partition from its own librdkafka queue ([#114](https://github.com/prosody-events/prosody/issues/114)) ([98e39f0](https://github.com/prosody-events/prosody/commit/98e39f07144f87f4d642acfb70254edb4b4255af))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.7.1 to 0.8.0
+
+## [0.7.1](https://github.com/prosody-events/prosody/compare/prosody-v0.7.0...prosody-v0.7.1) (2026-10-13)
+
+
+### Bug Fixes
+
+* resolve Rust 1.99 Clippy failures in tests ([#106](https://github.com/prosody-events/prosody/issues/106)) ([aee0a32](https://github.com/prosody-events/prosody/commit/aee0a328be50b934a6c4302ba96fa0b50991bd13))
+* stop stalling partitions at empty segment tails ([#113](https://github.com/prosody-events/prosody/issues/113)) ([6fb0141](https://github.com/prosody-events/prosody/commit/6fb014111e7e864a57559fa47b1aad146d54d025))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.7.0 to 0.7.1
+
+## [0.7.0](https://github.com/prosody-events/prosody/compare/prosody-v0.6.0...prosody-v0.7.0) (2026-09-29)
+
+
+### Features
+
+* accept borrowed collection keys ([#79](https://github.com/prosody-events/prosody/issues/79)) ([420fa26](https://github.com/prosody-events/prosody/commit/420fa26502f4d6dc84e21c1a88593f0c44c45a36))
+* add a presence-only set collection ([#75](https://github.com/prosody-events/prosody/issues/75)) ([3bfdc3e](https://github.com/prosody-events/prosody/commit/3bfdc3e6e07a8cab07af7d8b9fa1384837b64aee))
+* add bounded map and deque queries ([#74](https://github.com/prosody-events/prosody/issues/74)) ([82fe206](https://github.com/prosody-events/prosody/commit/82fe2066c2bd9c35898b719f11e61a2f0263abf8))
+* add fluent map queries with limit push-down ([#72](https://github.com/prosody-events/prosody/issues/72)) ([38f9b4d](https://github.com/prosody-events/prosody/commit/38f9b4d6eeaf70686daf18bb6a0e25f7e2fa25a6))
+* add keyed-state cell metrics ([#82](https://github.com/prosody-events/prosody/issues/82)) ([9a499b9](https://github.com/prosody-events/prosody/commit/9a499b95d5e675dd05db4e18e936d9e7c341cf3b))
+* add presence-only key reads and map is_empty ([#71](https://github.com/prosody-events/prosody/issues/71)) ([a93ae12](https://github.com/prosody-events/prosody/commit/a93ae1274794a4d1d49948a8a8995f08b874501d))
+* carry the retry ordinal on DemandType ([#91](https://github.com/prosody-events/prosody/issues/91)) ([3da0adf](https://github.com/prosody-events/prosody/commit/3da0adfd4e707b1184384a2f3f41463ba3653ac0))
+* **state:** anchor the commit point on collection evidence ([#90](https://github.com/prosody-events/prosody/issues/90)) ([ea69964](https://github.com/prosody-events/prosody/commit/ea699645641da40a2851b31595887456264db9c3))
+* **state:** share fluent collection queries across read APIs ([#95](https://github.com/prosody-events/prosody/issues/95)) ([80887f8](https://github.com/prosody-events/prosody/commit/80887f8d69ff4f6862a3ba23241a60da618a8734))
+
+
+### Bug Fixes
+
+* allow published reads without topic subscriptions ([#81](https://github.com/prosody-events/prosody/issues/81)) ([87ea311](https://github.com/prosody-events/prosody/commit/87ea311049cd9c18b581e4db75509ecfb578f7db))
+* **deps:** upgrade dependencies ([#99](https://github.com/prosody-events/prosody/issues/99)) ([8a91e60](https://github.com/prosody-events/prosody/commit/8a91e600bd9e59b5eeda9dc45a7814562e730d0f))
+* resolve all Rust 1.98 quality issues ([#83](https://github.com/prosody-events/prosody/issues/83)) ([fc48b63](https://github.com/prosody-events/prosody/commit/fc48b633cf76466c136ab12f5ab9db978abecfbc))
+* serialize keyed-state publication ([#77](https://github.com/prosody-events/prosody/issues/77)) ([c759797](https://github.com/prosody-events/prosody/commit/c7597978ed050d13c4f2085e9db15d6e2bc8e0b2))
+* **state:** create and delete fjall keyspaces off the rebalance path ([#102](https://github.com/prosody-events/prosody/issues/102)) ([0e379da](https://github.com/prosody-events/prosody/commit/0e379daa55621f0667e3e54909f8511fd0ed8e49))
+* **state:** read routing partition counts once from broker metadata ([#103](https://github.com/prosody-events/prosody/issues/103)) ([914ccf1](https://github.com/prosody-events/prosody/commit/914ccf135786530bdf7166cb874283aba13d3650))
+* **tracing:** quiet OpenTelemetry info logs by default ([#100](https://github.com/prosody-events/prosody/issues/100)) ([0c800a5](https://github.com/prosody-events/prosody/commit/0c800a521ad2efe8a9de3aaefdad68d7230c3aa2))
+* write the retry timer before every deferred queue write ([#93](https://github.com/prosody-events/prosody/issues/93)) ([5b0aecf](https://github.com/prosody-events/prosody/commit/5b0aecf6ad18e90c0cc8fb981873cac43b7fc6ca))
+
+
+### Performance Improvements
+
+* **state:** cut allocations in keyed-state batch reads ([#98](https://github.com/prosody-events/prosody/issues/98)) ([7bb6f78](https://github.com/prosody-events/prosody/commit/7bb6f780208ab95bb294fb1bb5e11ad637336aa1))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.6.0 to 0.7.0
+
+## [0.6.0](https://github.com/prosody-events/prosody/compare/prosody-v0.5.0...prosody-v0.6.0) (2026-08-19)
+
+
+### Features
+
+* add binary JSON codec bundle ([#61](https://github.com/prosody-events/prosody/issues/61)) ([05f5a0d](https://github.com/prosody-events/prosody/commit/05f5a0dacc9729bcc07d8c2b5c757444e51912bb))
+* add excise records ([#60](https://github.com/prosody-events/prosody/issues/60)) ([a349033](https://github.com/prosody-events/prosody/commit/a3490334293e0ab337adddb3bdf7ec89b9fd59a6))
+* **peer:** peer delivery and synchrony recovery ([#56](https://github.com/prosody-events/prosody/issues/56)) ([4968118](https://github.com/prosody-events/prosody/commit/4968118b7761d9eed6291c8384fc7e0053eede5a))
+* return keyed subsystem outcomes ([#67](https://github.com/prosody-events/prosody/issues/67)) ([91a4fc4](https://github.com/prosody-events/prosody/commit/91a4fc4730e1befbac6d87e8331000906bc367e3))
+* **state:** expose published keyed state ([#51](https://github.com/prosody-events/prosody/issues/51)) ([1add1b7](https://github.com/prosody-events/prosody/commit/1add1b742a4118142ea536b96d3dc8237ae16897))
+* **tracing:** retain OTel provider handles and add flush/shutdown ([#49](https://github.com/prosody-events/prosody/issues/49)) ([e9b492f](https://github.com/prosody-events/prosody/commit/e9b492fc6c75bafce4d28bbea205aebf5baaa2d3))
+
+
+### Bug Fixes
+
+* defer automatic peer address selection ([#63](https://github.com/prosody-events/prosody/issues/63)) ([da1665d](https://github.com/prosody-events/prosody/commit/da1665d5b82cfd1c60f418bc7ac3bc5899d2f95e))
+* derive erased state codecs from payloads ([#62](https://github.com/prosody-events/prosody/issues/62)) ([9551102](https://github.com/prosody-events/prosody/commit/955110209d22691ae6a287a7d50655cad951c535))
+* isolate coverage tests ([#64](https://github.com/prosody-events/prosody/issues/64)) ([0c95867](https://github.com/prosody-events/prosody/commit/0c958671f9f9f5f610edcefbb66a639cc5a8217a))
+* isolate peer telemetry tests ([#65](https://github.com/prosody-events/prosody/issues/65)) ([d96b53a](https://github.com/prosody-events/prosody/commit/d96b53af1a0c8e9f9b0c0d4155e05f4fda6e28e1))
+
+
+### Performance Improvements
+
+* reduce Cassandra keyed-state allocations ([#69](https://github.com/prosody-events/prosody/issues/69)) ([0e76aa7](https://github.com/prosody-events/prosody/commit/0e76aa77a5a29bad5be59c9a3aaea58a1c94a5c2))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.5.0 to 0.6.0
+
 ## [0.5.0](https://github.com/prosody-events/prosody/compare/prosody-v0.4.0...prosody-v0.5.0) (2026-07-21)
 
 

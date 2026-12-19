@@ -56,38 +56,44 @@
 //!
 //! [`ErrorCategory::Transient`]: crate::consumer::middleware::ErrorCategory::Transient
 
-use std::cmp::min;
-use std::fmt::Display;
-use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use derive_builder::Builder;
-use humantime::format_duration;
-use rand::RngExt;
 use tokio::select;
 use tokio::time::sleep;
-use tracing::{debug, error, info};
-use validator::{Validate, ValidationErrors};
+use tracing::debug;
+use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
+use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
-    ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
-    NextAttempt, Settlement, SettlementHandler, abandon, settle,
+    FallibleHandler, FallibleHandlerProvider, HandlerMiddleware, Settlement, SettlementHandler,
+    abandon, settle,
 };
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Keyed};
+use crate::error::RetryAlert;
 use crate::timers::{Trigger, UncommittedTimer};
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
-use crate::{Offset, Partition, Topic};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, validate_at_least, validate_backoff,
+};
+use crate::{Partition, Topic};
 
-// ============================================================================
+mod engine;
+
+use engine::{Layer, Resolution};
+
 // Configuration
 // ============================================================================
 
 /// Configuration for retry middleware.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
+#[validate(schema(function = "validate_max_delay"))]
 pub struct RetryConfiguration {
-    /// Base exponential backoff delay.
+    /// Base exponential backoff delay. The retry sleep counts whole
+    /// milliseconds, so the value must be at least 1 millisecond.
     ///
     /// Environment variable: `PROSODY_RETRY_BASE`
     /// Default: 20 ms
@@ -96,6 +102,7 @@ pub struct RetryConfiguration {
                    Duration::from_millis(20))?",
         setter(into)
     )]
+    #[validate(custom(function = "validate_base"))]
     base: Duration,
 
     /// Maximum number of retries.
@@ -103,15 +110,18 @@ pub struct RetryConfiguration {
     /// Environment variable: `PROSODY_MAX_RETRIES`
     /// Default: 3
     ///
-    /// When composed with other retry strategies, this represents the maximum
-    /// number of retries before falling back to the next middleware.
+    /// Only low-latency mode reads this limit: its inner retry layer gives up
+    /// after this many retries and sends the message to the failure topic.
+    /// Pipeline mode retries a transient error without a limit. A handler
+    /// gives up on a message when it returns a permanent error.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_RETRIES\", 3)?",
         setter(into)
     )]
     max_retries: u32,
 
-    /// Maximum retry delay.
+    /// Maximum retry delay. The value must not be below
+    /// [`base`](Self::base).
     ///
     /// Environment variable: `PROSODY_RETRY_MAX_DELAY`
     /// Default: 5 minutes
@@ -157,23 +167,74 @@ pub struct RetryProvider<T> {
     config: RetryConfiguration,
 }
 
+/// The `Terminal` abort alerts of one partition. A message abort holds the
+/// partition's offsets and a timer abort does not, so each kind has its own
+/// alert.
+#[derive(Debug, Default)]
+struct Aborts {
+    message: RetryAlert,
+    timer: RetryAlert,
+}
+
 /// A handler wrapped with retry functionality.
 #[derive(Clone, Debug)]
 pub struct RetryHandler<T> {
     base_delay_millis: u64,
     max_delay_millis: u64,
     max_retries: u32,
+    topic: Topic,
+    partition: Partition,
+    /// The partition's `Terminal` abort alerts. Every clone shares them.
+    aborts: Arc<Aborts>,
     handler: T,
 }
 
 impl<T> RetryProvider<T> {
     /// Creates a retry handler for the given topic and partition.
-    fn create_handler<H>(&self, handler: H) -> RetryHandler<H> {
+    fn create_handler<H>(&self, topic: Topic, partition: Partition, handler: H) -> RetryHandler<H> {
         RetryHandler {
             base_delay_millis: self.config.base.as_millis() as u64,
             max_delay_millis: self.config.max_delay.as_millis() as u64,
             max_retries: self.config.max_retries,
+            topic,
+            partition,
+            aborts: Arc::default(),
             handler,
+        }
+    }
+}
+
+impl<T> RetryHandler<T>
+where
+    T: FallibleHandler,
+{
+    async fn handle<H, C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<H::MessagePayload>,
+        demand_type: DemandType,
+    ) -> Result<T::Output, T::Error>
+    where
+        H: HandlerMethod<T>,
+        C: EventContext<Payload = T::Payload>,
+    {
+        let key = message.key();
+        let offset = message.offset();
+        let (resolution, _final) = self
+            .run(
+                context,
+                demand_type,
+                Layer::Inner {
+                    max_retries: self.max_retries,
+                },
+                |ctx, dt| H::call(&self.handler, ctx, message.clone(), dt),
+                |ctx, error| self.handler.after_abort(ctx, Err(error)),
+                |failure| self.log_message(key, offset, failure),
+            )
+            .await;
+        match resolution {
+            Resolution::Commit(result) => result,
+            Resolution::Abort(error) => Err(error),
         }
     }
 }
@@ -203,263 +264,6 @@ async fn wait_with_cancellation<C: EventContext>(
     }
 }
 
-/// How [`RetryHandler::run`] resolved the **final attempt** of a retry
-/// session (non-final attempts are not represented here; `run` owns the
-/// per-attempt apply-hook split).
-///
-/// - [`Resolution::Commit`] — the final attempt is final from the inner's POV:
-///   success, `Permanent`, or `Transient` after `max_retries`. The outer routes
-///   this through `settle`, which records a marker only for success or
-///   `Permanent` (a `Transient` exhaustion commits the offset with no marker)
-///   and fires `after_commit` on the inner with this `Result<O, E>`.
-/// - [`Resolution::Abort`] — the final attempt was cut short (shutdown
-///   mid-loop, or a `Terminal` error) and this dispatch will be redelivered.
-///   The marker must NOT advance, and the inner sees `after_abort(Err(error))`.
-enum Resolution<O, E> {
-    Commit(Result<O, E>),
-    Abort(E),
-}
-
-/// Reason a retry attempt is being logged. Each variant carries the data a
-/// call-site closure needs to emit a structured log with the relevant
-/// per-event fields (topic / partition / key / offset for messages, none for
-/// timers).
-enum LogReason<'a, E> {
-    Retrying {
-        attempt: u32,
-        error: &'a E,
-        sleep: Duration,
-    },
-    MaxRetriesExceeded {
-        attempt: u32,
-        error: &'a E,
-    },
-    Permanent {
-        attempt: u32,
-        error: &'a E,
-    },
-    Terminal {
-        attempt: u32,
-        error: &'a E,
-    },
-}
-
-impl<T> RetryHandler<T> {
-    /// Calculates the sleep time for a given retry attempt.
-    fn sleep_time(&self, attempt: u32) -> Duration {
-        let exp_backoff = min(
-            2u64.saturating_pow(attempt)
-                .saturating_mul(self.base_delay_millis),
-            self.max_delay_millis,
-        );
-
-        // `random_range` panics on an empty range: a sub-millisecond base delay
-        // (or zero max delay) truncates `exp_backoff` to 0, so clamp the bound.
-        let jitter = rand::rng().random_range(0..exp_backoff.max(1));
-        Duration::from_millis(jitter)
-    }
-
-    /// Drives a single dispatch (message or timer) through the retry loop and
-    /// returns a [`Resolution`] describing how the **final attempt** should
-    /// be handled by the outer layer.
-    ///
-    /// `max_retries = None` means retry transient errors forever; used at the
-    /// outermost layer where there is no fallback. `max_retries = Some(n)`
-    /// caps transient retries at `n`, after which the call resolves to
-    /// `Commit(Err)` so an outer DLQ middleware can take over.
-    ///
-    /// **Apply-hook responsibility split:**
-    ///
-    /// - For every **non-final** attempt (Transient error followed by a real
-    ///   retry within this session), this loop fires `apply_abort(Err(error))`
-    ///   on the inner — the inner saw an invocation that returned, and per the
-    ///   per-invocation apply-hook contract that attempt is non-final (another
-    ///   invocation of the inner is coming), so `after_abort` is the matching
-    ///   hook. That hook receives the EXPIRED pre-verb context (the epoch has
-    ///   already advanced), so its keyed-state ops error `Terminated` — a
-    ///   mid-loop commit of the failed attempt's overlay cannot land.
-    /// - For the **final** attempt (the one whose outcome populates the
-    ///   returned `Resolution`), this loop does not fire any apply hook on the
-    ///   inner. The outer call site is responsible for that one.
-    async fn run<C, E, O, F, Fut, A, AFut>(
-        &self,
-        context: C,
-        demand_type: DemandType,
-        max_retries: Option<u32>,
-        mut invoke: F,
-        mut apply_abort: A,
-        log: impl Fn(LogReason<'_, E>),
-    ) -> (Resolution<O, E>, C)
-    where
-        C: EventContext,
-        E: ClassifyError,
-        F: FnMut(C, DemandType) -> Fut,
-        Fut: Future<Output = Result<O, E>>,
-        A: FnMut(C, E) -> AFut,
-        AFut: Future<Output = ()>,
-    {
-        // `run` owns the current dispatch view and drives it across attempt
-        // boundaries. The returned view is the FINAL attempt's context (a fresh
-        // re-pinned Arc for any retried event), which the outer settles on —
-        // never the original the framework may invalidate.
-        let mut current = context;
-        let mut attempt: u32 = 0;
-        loop {
-            attempt = attempt.saturating_add(1);
-            // First attempt uses the original demand type; retries surface as Failure.
-            let demand = if attempt == 1 {
-                demand_type
-            } else {
-                DemandType::Failure
-            };
-            let error = match invoke(current.clone(), demand).await {
-                Ok(output) => return (Resolution::Commit(Ok(output)), current),
-                Err(error) => error,
-            };
-
-            // Only abort on shutdown. Message cancellation is treated as transient.
-            // Shutdown returns Abort *without* firing apply_abort here — the
-            // outer layer will fire the inner's after_abort exactly once for
-            // this final attempt.
-            if current.is_shutdown() {
-                return (Resolution::Abort(error), current);
-            }
-
-            match error.classify_error() {
-                ErrorCategory::Transient => {
-                    if matches!(max_retries, Some(max) if attempt > max) {
-                        log(LogReason::MaxRetriesExceeded {
-                            attempt,
-                            error: &error,
-                        });
-                        // Final attempt: outer layer fires the apply hook.
-                        return (Resolution::Commit(Err(error)), current);
-                    }
-                    let sleep_time = self.sleep_time(attempt);
-                    log(LogReason::Retrying {
-                        attempt,
-                        error: &error,
-                        sleep: sleep_time,
-                    });
-                    // Sleep BEFORE firing the per-attempt apply hook. If
-                    // shutdown intervenes during the sleep, this attempt
-                    // becomes the final attempt of the session and the
-                    // outer's after_abort is the only apply-hook firing —
-                    // we must not double-fire here.
-                    if wait_with_cancellation(&current, sleep_time).await
-                        == RetryWaitResult::Shutdown
-                    {
-                        return (Resolution::Abort(error), current);
-                    }
-                    // Attempt boundary, verb-then-hook ordering: clone the stale
-                    // view, run `next_attempt` (which discards this attempt's
-                    // dirty overlay + bumps the epoch under the gate, then
-                    // returns the re-pinned N+1 view), THEN fire the
-                    // intermediate `after_abort` with the now-EXPIRED clone.
-                    // The expired clone is pinned at attempt N while the epoch
-                    // is now N+1, so it is state-dead by construction: a
-                    // mid-loop `commit()` of the failed attempt's overlay from
-                    // that hook errors `Terminated` rather than landing. Per
-                    // the per-invocation apply-hook contract this attempt was
-                    // non-final, so `after_abort` is the matching hook (message
-                    // cancellation is treated as transient — we retry either
-                    // way).
-                    let expired = current.clone();
-                    current = current.next_attempt().await;
-                    apply_abort(expired, error).await;
-                }
-                ErrorCategory::Permanent => {
-                    log(LogReason::Permanent {
-                        attempt,
-                        error: &error,
-                    });
-                    return (Resolution::Commit(Err(error)), current);
-                }
-                ErrorCategory::Terminal => {
-                    log(LogReason::Terminal {
-                        attempt,
-                        error: &error,
-                    });
-                    return (Resolution::Abort(error), current);
-                }
-            }
-        }
-    }
-}
-
-/// Emits a structured log for a message-path retry event. `discard_suffix` is
-/// `""` in `FallibleHandler` context (the error propagates upward) and
-/// `"; discarding message"` in `EventHandler` context (the marker commits and
-/// the message is dropped from this consumer's perspective).
-fn log_message_failure<E: Display>(
-    topic: &str,
-    partition: Partition,
-    key: &str,
-    offset: Offset,
-    reason: &LogReason<'_, E>,
-    discard_suffix: &str,
-) {
-    match *reason {
-        LogReason::Retrying {
-            attempt,
-            error,
-            sleep,
-        } => error!(
-            partition,
-            key,
-            offset,
-            attempt,
-            topic,
-            "failed to handle message: {error:#}; retrying after {}",
-            format_duration(sleep),
-        ),
-        LogReason::MaxRetriesExceeded { attempt, error } => error!(
-            partition,
-            key,
-            offset,
-            attempt,
-            topic,
-            "failed to handle message: {error:#}; maximum attempts reached",
-        ),
-        LogReason::Permanent { attempt, error } => error!(
-            partition,
-            key,
-            offset,
-            attempt,
-            topic,
-            "permanently failed to handle message: {error:#}{discard_suffix}",
-        ),
-        LogReason::Terminal { attempt, error } => info!(
-            partition,
-            key,
-            offset,
-            attempt,
-            topic,
-            "terminal condition encountered while handling message: {error:#}; aborting",
-        ),
-    }
-}
-
-/// Emits a structured log for a timer-path retry event. See
-/// [`log_message_failure`] for the meaning of `discard_suffix`.
-fn log_timer_failure<E: Display>(reason: &LogReason<'_, E>, discard_suffix: &str) {
-    match *reason {
-        LogReason::Retrying { error, sleep, .. } => error!(
-            "failed to handle timer: {error:#}; retrying after {}",
-            format_duration(sleep),
-        ),
-        LogReason::MaxRetriesExceeded { error, .. } => {
-            error!("failed to handle timer: {error:#}; maximum attempts reached");
-        }
-        LogReason::Permanent { error, .. } => {
-            error!("permanently failed to handle timer: {error:#}{discard_suffix}");
-        }
-        LogReason::Terminal { error, .. } => {
-            info!("terminal condition encountered while handling timer: {error:#}; aborting");
-        }
-    }
-}
-
 impl<P: Send + Sync + 'static> HandlerMiddleware<P> for RetryMiddleware {
     type Provider<T>
         = RetryProvider<T>
@@ -486,7 +290,11 @@ where
     type Handler = RetryHandler<T::Handler>;
 
     fn handler_for_partition(&self, topic: Topic, partition: Partition) -> Self::Handler {
-        self.create_handler(self.provider.handler_for_partition(topic, partition))
+        self.create_handler(
+            topic,
+            partition,
+            self.provider.handler_for_partition(topic, partition),
+        )
     }
 }
 
@@ -498,7 +306,11 @@ where
     type Handler = RetryHandler<T::Handler>;
 
     fn handler_for_partition(&self, topic: Topic, partition: Partition) -> Self::Handler {
-        self.create_handler(self.provider.handler_for_partition(topic, partition))
+        self.create_handler(
+            topic,
+            partition,
+            self.provider.handler_for_partition(topic, partition),
+        )
     }
 }
 
@@ -544,33 +356,21 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let topic = message.topic();
-        let partition = message.partition();
-        let key = message.key();
-        let offset = message.offset();
-        let (resolution, _final) = self
-            .run(
-                context,
-                demand_type,
-                Some(self.max_retries),
-                |ctx, dt| self.handler.on_message(ctx, message.clone(), dt),
-                |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| {
-                    log_message_failure(
-                        topic.as_ref(),
-                        partition,
-                        key.as_ref(),
-                        offset,
-                        &reason,
-                        "",
-                    );
-                },
-            )
-            .await;
-        match resolution {
-            Resolution::Commit(result) => result,
-            Resolution::Abort(error) => Err(error),
-        }
+        self.handle::<OnMessage, _>(context, message, demand_type)
+            .await
+    }
+
+    async fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnExcise, _>(context, message, demand_type)
+            .await
     }
 
     async fn on_timer<C>(
@@ -586,10 +386,12 @@ where
             .run(
                 context,
                 demand_type,
-                Some(self.max_retries),
+                Layer::Inner {
+                    max_retries: self.max_retries,
+                },
                 |ctx, dt| self.handler.on_timer(ctx, timer.clone(), dt),
                 |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| log_timer_failure(&reason, ""),
+                |failure| self.log_timer(&timer, failure),
             )
             .await;
         match resolution {
@@ -637,106 +439,35 @@ where
 // EventHandler impl
 // ============================================================================
 //
-// As the outermost durability layer, transient errors retry forever (no
-// fallback exists below). This impl owns the commit-vs-abort *decision* — a
-// shutdown abort must redeliver, not commit, which only the `Resolution` from
-// `run` distinguishes — but it delegates the durability *sequence* (stage →
-// arm → marker record → commit → promote) to the shared `settle` / `abandon`
-// functions, the single owner of that sequence (see the `FallibleEventHandler`
-// docs). Settle-once, mirrored from the `FallibleHandler` impl above: only
-// this outermost position settles; the mid-stack impl loops and returns.
-// Per-attempt apply hooks are `run`'s responsibility — see its apply-hook
-// split.
+// This layer is the outermost. It retries transient errors forever.
+// This impl decides between commit and abort. A shutdown abort must redeliver,
+// so only the `Resolution` from `run` tells the two apart.
+//
+// The impl then calls the shared `settle` and `abandon` functions. They own the
+// settle sequence: promote or restore, then the dedup record, then the source
+// commit. See the `FallibleEventHandler` docs.
+// Only this outermost position settles. The mid-stack impl loops and returns.
+// Per-attempt apply hooks are the responsibility of `run`.
 
-impl<T> EventHandler for RetryHandler<T>
-where
-    T: SettlementHandler,
-{
-    type Payload = T::Payload;
+mod event;
 
-    async fn on_message<C>(
-        &self,
-        context: C,
-        message: UncommittedMessage<Self::Payload>,
-        demand_type: DemandType,
-    ) where
-        C: EventContext<Payload = T::Payload>,
-    {
-        let topic = message.topic();
-        let partition = message.partition();
-        let key = message.key().to_owned();
-        let offset = message.offset();
-        let (message, uncommitted_offset) = message.into_inner();
+/// Rejects a base delay that truncates to zero whole milliseconds.
+fn validate_base(base: &Duration) -> Result<(), ValidationError> {
+    let reason = "Retry waits count whole milliseconds";
+    validate_at_least(
+        "PROSODY_RETRY_BASE",
+        *base,
+        Duration::from_millis(1),
+        reason,
+    )
+}
 
-        let (resolution, final_ctx) = self
-            .run(
-                context,
-                demand_type,
-                None,
-                |ctx, dt| self.handler.on_message(ctx, message.clone(), dt),
-                |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| {
-                    log_message_failure(
-                        topic.as_ref(),
-                        partition,
-                        key.as_ref(),
-                        offset,
-                        &reason,
-                        "; discarding message",
-                    );
-                },
-            )
-            .await;
-
-        // Settle on the FINAL dispatch context (a fresh re-pinned Arc for a
-        // retried event), not the original `context`: a leaked attempt-1 clone
-        // could have invalidated the original's shared Arc, which would strand
-        // the real attempt's dirty overlay at settle.
-        match resolution {
-            Resolution::Commit(result) => {
-                settle(self, final_ctx, uncommitted_offset, result).await;
-            }
-            Resolution::Abort(error) => {
-                // Terminal abort: nothing staged (the receipt never minted),
-                // and abandon touches no state.
-                abandon(self, final_ctx, uncommitted_offset, Err(error)).await;
-            }
-        }
-    }
-
-    async fn on_timer<C, U>(&self, context: C, timer: U, demand_type: DemandType)
-    where
-        C: EventContext<Payload = T::Payload>,
-        U: UncommittedTimer,
-    {
-        let (trigger, uncommitted) = timer.into_inner();
-
-        let (resolution, final_ctx) = self
-            .run(
-                context,
-                demand_type,
-                None,
-                |ctx, dt| self.handler.on_timer(ctx, trigger.clone(), dt),
-                |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| log_timer_failure(&reason, "; discarding timer"),
-            )
-            .await;
-
-        // Settle on the FINAL dispatch context — see the message arm above.
-        match resolution {
-            Resolution::Commit(result) => settle(self, final_ctx, uncommitted, result).await,
-            Resolution::Abort(error) => {
-                // Terminal abort: nothing staged (the receipt never minted),
-                // and abandon touches no state.
-                abandon(self, final_ctx, uncommitted, Err(error)).await;
-            }
-        }
-    }
-
-    async fn shutdown(self) {
-        debug!("shutting down retry handler");
-        self.handler.shutdown().await;
-    }
+/// Rejects a maximum delay below the base delay.
+fn validate_max_delay(config: &RetryConfiguration) -> Result<(), ValidationError> {
+    validate_backoff(
+        ("PROSODY_RETRY_BASE", config.base),
+        ("PROSODY_RETRY_MAX_DELAY", config.max_delay),
+    )
 }
 
 #[cfg(test)]

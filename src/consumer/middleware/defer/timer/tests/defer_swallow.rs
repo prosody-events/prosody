@@ -1,0 +1,270 @@
+use super::*;
+use crate::consumer::EventHandler;
+use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::tests::test_support::{
+    BypassedHandler, MockEventContext, RecordingTimer, ScriptedHandler, StagingHook,
+    StagingTransientHandler, TestError, committed_json_value, recording_session,
+};
+use crate::consumer::middleware::{FallibleEventHandler, Settlement, SettlementHandler};
+use crate::error::ErrorCategory;
+use crate::loader::KafkaLoaderError;
+use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::{EventRef, StateKey, TimerEventRef};
+use std::future::ready;
+use std::sync::atomic::Ordering;
+use uuid::Uuid;
+
+impl FallibleEventHandler
+    for TimerDeferHandler<StagingTransientHandler, MemoryTimerDeferStore, AlwaysDefer>
+{
+}
+
+impl FallibleEventHandler
+    for TimerDeferHandler<LeafHandler<ScriptedHandler>, MemoryTimerDeferStore, AlwaysDefer>
+{
+}
+
+fn timer_event() -> EventRef {
+    EventRef::Timer(TimerEventRef::new(
+        TimerType::Application,
+        CompactDateTime::from(1000_u32),
+        0,
+    ))
+}
+
+/// Part A: a staged attempt fails `Transient`, and the defer layer swallows it
+/// into `Ok(Deferred)`. The swallow stages nothing, records nothing, and
+/// commits the trigger. No dirty residue remains after the scope end. The
+/// settle path clears the buffer, so this test cannot see the scope end
+/// discard alone.
+/// Part B: a clean leaf success under the defer layer commits the trigger.
+#[tokio::test]
+async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
+    use crate::state::manager::EventStateScope;
+
+    let topic = Topic::from("test-topic");
+    let partition = Partition::from(0_i32);
+    let key: Key = Arc::from("user-1");
+
+    // Part A: the swallow.
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(
+        &StagingTransientHandler::collection(),
+        CollectionDef::new(None),
+    )?;
+    let state_key = StateKey::new(Uuid::from_u128(0xD2), Arc::from("user-1"));
+    let (session, cell_store, dirty, recorded) =
+        recording_session(registry, state_key.clone(), timer_event());
+    let scope = EventStateScope::new(session);
+
+    let inner = StagingTransientHandler::new();
+    let store = MemoryTimerDeferStore::new(SpanRelation::default());
+    let handler = defer_handler(inner.clone(), store.clone(), topic, partition)?;
+
+    let context = MockEventContext::new().with_session(scope.handle());
+    let (timer, committed, aborted) = RecordingTimer::new(Trigger::new(
+        key.clone(),
+        CompactDateTime::from(1000_u32),
+        TimerType::Application,
+        tracing::Span::current(),
+    ));
+
+    EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
+
+    // Positive control: the swallow path ran — the inner attempt was
+    // rolled back into a deferred retry, not surfaced as a final error.
+    assert_eq!(inner.hooks(), vec![StagingHook::Abort]);
+    assert_eq!(
+        store.is_deferred(&key).await?,
+        Some(0),
+        "the timer must be deferred for timer-based retry",
+    );
+    // The Bypassed contract: nothing from the failed attempt settles.
+    assert_eq!(
+        committed_json_value(&cell_store, state_key, "cart").await?,
+        None,
+        "the failed attempt's buffered write must not commit",
+    );
+    assert!(
+        recorded.lock().is_empty(),
+        "the swallowed attempt must record no marker",
+    );
+    assert_eq!(committed.load(Ordering::SeqCst), 1, "the trigger commits");
+    assert_eq!(
+        aborted.load(Ordering::SeqCst),
+        0,
+        "the trigger never aborts"
+    );
+    scope.end().await;
+    assert!(
+        dirty.touched_collections(&key).is_empty(),
+        "no dirty residue of the swallowed attempt remains after the scope end",
+    );
+
+    // Part B: a clean leaf success commits the trigger.
+    let (clean_session, ..) = recording_session(
+        CollectionDefRegistry::default(),
+        StateKey::new(Uuid::from_u128(0xD3), Arc::from("user-2")),
+        timer_event(),
+    );
+    let clean_scope = EventStateScope::new(clean_session);
+    let clean_context = MockEventContext::new().with_session(clean_scope.handle());
+    let clean_handler = defer_handler(
+        LeafHandler::new(ScriptedHandler::success()),
+        MemoryTimerDeferStore::new(SpanRelation::default()),
+        topic,
+        partition,
+    )?;
+    let (clean_timer, clean_committed, _) = RecordingTimer::new(Trigger::new(
+        Arc::from("user-2"),
+        CompactDateTime::from(1000_u32),
+        TimerType::Application,
+        tracing::Span::current(),
+    ));
+    EventHandler::on_timer(
+        &clean_handler,
+        clean_context.clone(),
+        clean_timer,
+        DemandType::Normal,
+    )
+    .await;
+    assert_eq!(clean_committed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// Store double whose `Error` is constructible (the memory store's is
+/// `Infallible`), so the `DeferError::Store` row exists. `settlement()`
+/// never runs a store method.
+#[derive(Clone)]
+struct TableStore;
+
+impl TimerDeferStore for TableStore {
+    type Error = TestError;
+
+    fn defer_first_timer(&self, _trigger: &Trigger) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
+    }
+
+    fn get_next_deferred_timer(
+        &self,
+        _key: &Key,
+    ) -> impl Future<Output = Result<Option<(Trigger, u32)>, TestError>> {
+        ready(Ok(None))
+    }
+
+    fn append_deferred_timer(
+        &self,
+        _trigger: &Trigger,
+    ) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
+    }
+
+    fn deferred_times(
+        &self,
+        _key: &Key,
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, TestError>> + Send + 'static {
+        ready(Ok(Vec::new()))
+    }
+
+    fn remove_deferred_timer(
+        &self,
+        _key: &Key,
+        _time: CompactDateTime,
+    ) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
+    }
+
+    fn set_retry_count(
+        &self,
+        _key: &Key,
+        _retry_count: u32,
+    ) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
+    }
+
+    fn delete_key(&self, _key: &Key) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
+    }
+}
+
+type TableOut = TimerDeferOutput<(), TestError>;
+type TableErr = DeferError<TestError, TestError>;
+
+/// The settlement classification table for the timer-defer wrapper:
+/// every Output and error variant, over a `Final` leaf so delegation is
+/// observable against the `Bypassed` rows. The `Inner`/`Handler`
+/// delegation is proven separately in [`settlement_table_delegates`].
+#[test]
+fn settlement_classification_table() {
+    use crate::timers::datetime::CompactDateTimeError;
+
+    type Subject = TimerDeferHandler<ScriptedHandler, TableStore, AlwaysDefer>;
+    type Out = TableOut;
+
+    let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
+        (
+            "Inner delegates to the leaf's Final",
+            Ok(TimerDeferOutput::Inner(())),
+            Settlement::Final,
+        ),
+        (
+            "Deferred is Bypassed (parked for retry)",
+            Ok(TimerDeferOutput::Deferred(TestError(
+                ErrorCategory::Transient,
+            ))),
+            Settlement::Bypassed,
+        ),
+        (
+            "NoInner is Bypassed (queued behind / orphan cleanup)",
+            Ok(TimerDeferOutput::NoInner),
+            Settlement::Bypassed,
+        ),
+        (
+            "Handler delegates to the leaf's Final",
+            Err(DeferError::Handler(TestError(ErrorCategory::Permanent))),
+            Settlement::Final,
+        ),
+        (
+            "Store rescue failure is Bypassed",
+            Err(DeferError::Store(TestError(ErrorCategory::Transient))),
+            Settlement::Bypassed,
+        ),
+        (
+            "Timer rescue failure is Bypassed",
+            Err(DeferError::Timer(Box::new(TestError(
+                ErrorCategory::Transient,
+            )))),
+            Settlement::Bypassed,
+        ),
+        (
+            "Loader rescue failure is Bypassed",
+            Err(DeferError::Loader(KafkaLoaderError::Closed)),
+            Settlement::Bypassed,
+        ),
+        (
+            "CompactTime (backoff computation, Permanent) is Bypassed",
+            Err(DeferError::CompactTime(CompactDateTimeError::OutOfRange)),
+            Settlement::Bypassed,
+        ),
+    ];
+    for (label, result, expected) in rows {
+        assert_eq!(Subject::settlement(result.as_ref()), expected, "{label}");
+    }
+}
+
+/// Delegation proof for the timer-defer wrapper: over a
+/// `Bypassed`-classifying probe leaf, the delegating rows (`Inner`,
+/// `Handler`) stay `Bypassed` — a wrapper hardcoding `Final` on them
+/// fails this test.
+#[test]
+fn settlement_table_delegates() {
+    type Probe = TimerDeferHandler<BypassedHandler, TableStore, AlwaysDefer>;
+
+    let inner: Result<TableOut, TableErr> = Ok(TimerDeferOutput::Inner(()));
+    let handler: Result<TableOut, TableErr> =
+        Err(DeferError::Handler(TestError(ErrorCategory::Permanent)));
+    assert_eq!(Probe::settlement(inner.as_ref()), Settlement::Bypassed);
+    assert_eq!(Probe::settlement(handler.as_ref()), Settlement::Bypassed);
+}
