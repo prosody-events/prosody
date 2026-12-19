@@ -218,11 +218,14 @@ impl Fixture {
         let loader = self.loader.clone();
         let topic = self.topic;
         let mut pending = tokio::spawn(async move { load(&loader, topic, waiting).await });
-        ensure!(
-            timeout(HOLD_WINDOW, &mut pending).await.is_err(),
-            "the loader read offset {waiting} behind an open transaction"
+        let (early, quiet) = tokio::join!(
+            timeout(HOLD_WINDOW, &mut pending),
+            expect_no_event(records, HOLD_WINDOW)
         );
-        expect_no_event(records, HOLD_WINDOW).await?;
+        if let Ok(answer) = early {
+            bail!("the load of offset {waiting} ended behind an open transaction: {answer:?}");
+        }
+        quiet?;
         self.await_committed(first_offset(&inside)?).await?;
 
         let end_transaction: fn(&FutureProducer) -> KafkaResult<()> = match layout.outcome {
