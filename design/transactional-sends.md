@@ -23,7 +23,7 @@ Use the existing deduplication table. Add no recovery
 topic, lightweight transaction or per-batch read. The table counts
 logical operations in addition to normal state and deduplication work.
 
-| Work | Kafka transactions | Extra Cassandra writes |
+| Work | Kafka transactions | Extra decision writes |
 | --- | ---: | ---: |
 | Ordinary sends or a flush with no held sends | 0 | 0 |
 | One isolated transactional batch | 1 | 2 |
@@ -61,40 +61,48 @@ Record the output addresses while every change is still provisional.
 [collection markers](../src/state/marker/mod.rs) tell readers which
 state has committed. Readers never consult `pending`.
 
-## Opt in by source topic
+## Choose which handlers send transactionally
 
-Use the proposed [consumer builder](../src/consumer/config/mod.rs) option
-to select **input topics** whose handlers need transactional sends.
-An empty list disables transactional sends. The producer API stays the same.
+Select **input topics** on the [consumer builder](../src/consumer/config/mod.rs).
+Suppose the handlers for `orders` and `returns` both send to `notifications`.
+This example enables transactional sends only for `orders`.
 
 ```rust
 builders.consumer
-    .transactional_sends(vec!["orders".to_owned()])
-    .transactional_producer_pool_size(4);
+    .subscribed_topics(vec!["orders".to_owned(), "returns".to_owned()])
+    .transactional_sends_from_topics(vec!["orders".to_owned()]);
 ```
 
-Set `transactional_producer_pool_size` to limit the number of
-transactional producers per client. The default is **2**. Use **1**
-to serialize all transactions on the client. Accept a positive `u16`.
-Reject zero at configuration time. Support
-`PROSODY_TRANSACTIONAL_PRODUCER_POOL_SIZE` as the environment default.
-The size alone never enables transactions.
+An empty list is the default. All sends then stay ordinary.
+The list never adds a subscription. A destination never selects the mode.
 
-- Start with Cassandra, `Mode::Pipeline` and one Kafka cluster. Reject
-  unknown topics, patterns, duplicates and a missing producer.
-- Require [`ReadCommitted` collections](../src/state/registry/definition.rs)
-  without a data TTL. Verify the [recovery window](#set-a-recovery-window)
-  for every destination before the first send.
-- Include held `send` and `excise` calls from messages, deferred work
-  and timers.
+- Include held sends and excises for each selected input. Deferred
+  messages, timers and context commits use their source partition's rule.
 - Direct sends, replies, timer mutations, failure topics and user batch
   effects stay outside the transaction. Keep their existing retry rules.
   Keep application checks for gaps and newer versions.
+- Require `Mode::Pipeline`, a producer and one Kafka cluster. Reject
+  unknown inputs, duplicates and patterns in the selection.
+- Require [`ReadCommitted` collections](../src/state/registry/definition.rs)
+  without a data TTL. Verify the [recovery window](#set-a-recovery-window)
+  for each destination before its first transactional send.
+
+**Optional limit.** Set `max_concurrent_transactions` on the same
+builder to cap concurrent transactions per client. The default is **2**.
+Use **1** to serialize them. Accept a positive `u16`. Use
+`PROSODY_MAX_CONCURRENT_TRANSACTIONS` as the environment default.
+This limit never enables transactions.
+
+**Use the same rules with every store.** Memory and Cassandra run the
+same validation, decision, promotion, recovery and error paths. Never
+disable a feature or skip a check because a store uses memory. Run the
+same cases on both. To test reassignment, give the next owner the same
+memory stores. A process exit loses those stores.
 
 ## Read mixed traffic
 
 **Always use `isolation.level=read_committed` for normal reads.**
-The `transactional_sends` option controls outgoing sends only.
+The topic selection controls outgoing sends only.
 Set isolation explicitly on the [consumer](../src/consumer/wiring/runtime.rs)
 and [Kafka loader](../src/loader/kafka/mod.rs). This matches the
 [librdkafka default][librdkafka-config]. No receive option or
@@ -110,8 +118,8 @@ Keep the existing source offset commits separate from output transactions.
 
 ## Create transactional producers on demand
 
-For a nonempty list, create one [Deadpool][pool] managed pool per client.
-Pass the configured limit to `PoolBuilder::max_size`.
+For a nonempty selection, create one [Deadpool][pool] pool per client.
+Use `max_concurrent_transactions` as `PoolBuilder::max_size`.
 Reuse the [client's producer configuration](../src/high_level/construction.rs)
 for its members. Ordinary sends always use the existing producer.
 [rust-rdkafka][rust-producer] requires every send on a transactional
@@ -215,7 +223,7 @@ Use one transaction even when librdkafka splits the sends across requests.
 | Step | Concurrent work | Required order |
 | --- | --- | --- |
 | Prepare | Send with [`acks=all`][acks] while keys stage state and run other batch work. Keep all deliveries in flight within the limits. | Require valid offsets, complete stages or clean results, and final success from every member. |
-| Decide | Save every pointer in one `pending` update. Other keys can prepare their next runs. | Wait for Cassandra before any promotion. |
+| Decide | Save every pointer in one `pending` update. Other keys can prepare their next runs. | Wait for the decision write before any promotion. |
 | Promote | [Promote](../src/state/session/sealed/mod.rs) independent keys and collections concurrently. Start each promoted run's dedup writes as soon as its state finishes. | Wait for all collection writes and section clears before requesting Kafka commit. |
 | Publish | Commit Kafka while outstanding dedup writes finish. | Resolve Kafka success before retiring any source. |
 | Retire | Finish dedup and retire independent runs concurrently. Return the producer immediately after Kafka commit. | Each source waits for its required IDs. Retire the batch before the next decision or clear on its segment. |
@@ -311,8 +319,8 @@ with only clears. Store no cell values or payloads. Reuse the existing
 [record ID](../src/producer/mod.rs). Add no headers or payload hash.
 Keep every pointer, including repeated keys and tombstones.
 
-**One writer per segment.** Use the existing [partition ownership](../AGENTS.md)
-and [Cassandra session](../src/cassandra/mod.rs). Read and write at
+**One writer per segment.** Use the existing [partition ownership](../AGENTS.md).
+For Cassandra, use the [existing session](../src/cassandra/mod.rs) at
 `LOCAL_QUORUM` in the same data center. [Quorum overlap][quorum] covers
 acknowledged writes. Let the driver assign timestamps. Await each update
 before issuing another.
@@ -346,7 +354,7 @@ work under the ownership contract before handoff. Never reuse another
 client's `transactional.id` to recover a partition. [librdkafka][producer]
 could fence that client during a transaction for another partition.
 
-1. Read the segment row at local quorum. Resume admission if idle.
+1. Read the segment row. Resume admission if idle.
    For a decision, validate the deadline, version and topic IDs.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
@@ -438,7 +446,7 @@ Verify the effective settings on every destination.
 | --- | --- |
 | Kafka deletion | Check both `retention.ms` and `retention.bytes`. Allow for peak traffic on each partition. |
 | Kafka compaction | Set `min.compaction.lag.ms` above the recovery window. Compaction can remove aborted records even with unlimited time retention. |
-| Cassandra expiry | Keep [dedup and commit evidence](../src/consumer/middleware/deduplication/config.rs) beyond the deadline. |
+| Store expiry | Keep [dedup and commit evidence](../src/consumer/middleware/deduplication/config.rs) beyond the deadline. |
 
 Check both [Kafka policies][topic-configs] when both apply. Kafka uses
 [segment timestamps][manager]. Bound clock error and record age.
@@ -457,7 +465,7 @@ Deploy committed readers first. Verify retention and key order on
 each destination before enabling transactional sends.
 Drain old writers. Initialize the row before enabling the new
 [segment version](../src/timers/store/mod.rs). Refuse incompatible owners.
-Drain pending work before changing the dedup version or disabling the mode.
+Drain pending work before you remove an input or change the dedup version.
 
 Before the first decision, an operator can cancel activation and
 keep the compatible readers. After a decision, keep a compatible
