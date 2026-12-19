@@ -121,8 +121,8 @@ its own state, dedup IDs, timer and queue.
 ## Transactional sends from deferred messages
 
 A deferred run supports [transactional sends](transactional-sends.md).
-Check the original input topic against the [proposed selection](https://github.com/prosody-events/prosody/pull/191)
-`transactional_sends_from_topics`.
+Check the original input topic against
+[`transactional_sends_from_topics`](transactional-sends.md#choose-which-handlers-send-transactionally).
 A retry timer keeps that choice. The destination has no effect on it.
 Apply the same rules to single dispatch and runs, in memory and on Cassandra.
 
@@ -351,7 +351,7 @@ the completion parameter of `DeferError`. Document source changes in the
 PR and release notes. Check the four bindings against the public API.
 
 To disable both live and deferred runs, set `PROSODY_MAX_RUN_LENGTH=1`.
-Single calls can still share a group. Omit `max_wait` to disable groups. Drain or transfer ownership before a binary
-rollback. Verify retained data first. Keep a compatible fixed owner
+Single calls can still share a group. Omit `max_wait` to disable groups.
+Drain or transfer ownership before a binary rollback. Verify retained data first. Keep a compatible fixed owner
 available to finish recovery. Release and deployment require separate
 decisions.
