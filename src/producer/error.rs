@@ -44,18 +44,18 @@ pub enum ProducerError<E> {
 impl<E> ClassifyError for ProducerError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Configuration validation failed or failed to retrieve hostname. Programming
-            // or infrastructure errors that require code/config fix. Will fail for all
-            // messages until deployment.
+            // Configuration validation failed or failed to retrieve hostname.
+            // Programming or infrastructure errors that require code/config
+            // fix. Will fail for all messages until deployment.
             Self::Configuration(_) | Self::Hostname(_) => ErrorCategory::Terminal,
 
-            // Payload serialization failed. Data-dependent - this specific payload cannot
-            // be serialized (e.g., invalid UTF-8, unsupported types). Other messages will
-            // succeed.
+            // Payload serialization failed. Data-dependent - this specific
+            // payload cannot be serialized (e.g., invalid UTF-8, unsupported
+            // types). Other messages will succeed.
             Self::Serialization(_) => ErrorCategory::Permanent,
 
-            // System time error (clock before UNIX epoch). Extremely rare infrastructure
-            // issue. May resolve if system clock is corrected.
+            // System time error (clock before UNIX epoch). Extremely rare
+            // infrastructure issue. May resolve if system clock is corrected.
             Self::SystemTime(_) => ErrorCategory::Transient,
 
             // Kafka operation error. Delegate to shared classification.

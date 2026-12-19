@@ -120,7 +120,8 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await?;
             }
             Some((cur_next, cur_rc)) if offset < cur_next => {
-                // Out-of-order: lower next_offset in the same BATCH as the INSERT
+                // Out-of-order: lower next_offset in the same BATCH as the
+                // INSERT
                 let next = cached.then(Some((offset, cur_rc)), ttl.into());
                 let write = self.session().execute_unpaged(
                     &self.queries.batch_append_with_next,

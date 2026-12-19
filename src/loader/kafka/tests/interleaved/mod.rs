@@ -180,7 +180,8 @@ impl Arbitrary for InterleavedScenario {
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let s = self.clone();
         Box::new(
-            // 1. Truncate ops from the end, re-draining so the scenario stays balanced.
+            // 1. Truncate ops from the end, re-draining so the scenario stays
+            //    balanced.
             (4..s.ops.len())
                 .rev()
                 .filter_map({

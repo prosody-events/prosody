@@ -52,8 +52,9 @@ fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
 
                 // Legacy partitions seeded with clustering rows but no
                 // `next_offset` only get repaired lazily, the first time an op
-                // reaches the read path. Until then I1 cannot hold (`next_offset`
-                // is still NULL), so we hold the key pending and skip its checks.
+                // reaches the read path. Until then I1 cannot hold
+                // (`next_offset` is still NULL), so we hold the key pending and
+                // skip its checks.
                 if matches!(op, DeferOperation::SeedLegacy { .. }) {
                     pending_legacy.insert(key);
                     continue;

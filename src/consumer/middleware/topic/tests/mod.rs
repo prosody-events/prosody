@@ -41,10 +41,10 @@ fn handler_error_delegates_classification_terminal() {
 
 #[test]
 fn dlq_send_failed_classifies_by_producer_error() {
-    // Kafka errors with transient error codes should be classified as transient.
-    // `DlqSendFailed` must classify on the producer error, not the inner
-    // handler error, so the outer retry layer reacts to the producer-level
-    // failure.
+    // Kafka errors with transient error codes should be classified as
+    // transient. `DlqSendFailed` must classify on the producer error, not the
+    // inner handler error, so the outer retry layer reacts to the
+    // producer-level failure.
     let kafka_error = KafkaError::MessageProduction(RDKafkaErrorCode::BrokerNotAvailable);
     let error: FailureTopicError<TestError, JsonCodecError> = FailureTopicError::DlqSendFailed {
         // Inner is Permanent, but we expect the classification to follow

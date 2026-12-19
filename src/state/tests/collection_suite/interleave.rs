@@ -300,8 +300,8 @@ pub(crate) async fn run_deque_stream_interleave(input: DequeInterleave) -> Resul
         registry_and_ref(&descriptor, "iv", &state_key, CollectionDef::new(None))?;
     let id = collection_ref.id();
 
-    // Seed a committed window of INTERLEAVE_SEED elements; `ever_pushed` records
-    // every value the deque ever held.
+    // Seed a committed window of INTERLEAVE_SEED elements; `ever_pushed`
+    // records every value the deque ever held.
     let mut ever_pushed: BTreeSet<i64> = BTreeSet::new();
     let seed_event = EventRef::Message {
         dedup_id: Uuid::from_u128(1),

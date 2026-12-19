@@ -341,8 +341,8 @@ impl Arbitrary for HighLevelTestInput {
         let slab_size = CompactDuration::new((u32::arbitrary(g) % 600) + 60);
 
         // Single segment per trial — matches the production invariant that each
-        // store instance is scoped to one partition (one segment). Using multiple
-        // segments would break the per-partition state cache.
+        // store instance is scoped to one partition (one segment). Using
+        // multiple segments would break the per-partition state cache.
         let segment = Segment {
             id: Uuid::new_v4(),
             name: "segment-0".to_owned(),
@@ -632,8 +632,9 @@ where
     S: TriggerStore + Send + Sync,
     S::Error: Debug,
 {
-    // Get expected from model - collect all triggers for this slab across ALL timer
-    // types. The store is single-segment, so segment filtering is not needed here.
+    // Get expected from model - collect all triggers for this slab across ALL
+    // timer types. The store is single-segment, so segment filtering is not
+    // needed here.
     let mut expected = BTreeSet::new();
     for ((_seg_id, sid, _timer_type), trigger_set) in &model.slab_index {
         if *sid == slab_id {

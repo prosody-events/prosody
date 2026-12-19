@@ -49,8 +49,8 @@ impl EventHandler for ContextInvalidationHandler {
     {
         info!("Processing message in handler");
 
-        // Clone the context during processing (simulating what might happen in language
-        // bindings)
+        // Clone the context during processing (simulating what might happen in
+        // language bindings)
         let cloned_context = context.clone().boxed();
 
         // Send the cloned context for testing after handler completion
@@ -147,8 +147,9 @@ async fn test_context_invalidation_prevents_cloned_usage() -> Result<()> {
         )),
         Err(error) => {
             let error_string = format!("{error}");
-            // The only source of this message is `TimerManagerError::InvalidContext`'s
-            // `Display` impl, reached through the `Box<dyn EventContextError>` erasure.
+            // The only source of this message is
+            // `TimerManagerError::InvalidContext`'s `Display` impl, reached
+            // through the `Box<dyn EventContextError>` erasure.
             if error_string.contains("no longer valid") {
                 info!("SUCCESS: Cloned context correctly returned InvalidContext error");
                 Ok(())

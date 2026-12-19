@@ -24,9 +24,11 @@ impl ClassifyError for ConnectionPoolError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // All variants are transient cluster/network states:
-            // - Broken: connection failed, may recover when network/node restores
+            // - Broken: connection failed, may recover when network/node
+            //   restores
             // - Initializing: pool starting up, will complete shortly
-            // - NodeDisabledByHostFilter: host filter may change, or other nodes may succeed
+            // - NodeDisabledByHostFilter: host filter may change, or other
+            //   nodes may succeed
             // - _: unknown variants conservatively treated as transient
             Self::Broken { .. } | Self::Initializing | Self::NodeDisabledByHostFilter | _ => {
                 ErrorCategory::Transient
@@ -47,10 +49,14 @@ impl ClassifyError for RequestAttemptError {
             Self::DbError(e, _) => e.classify_error(),
 
             // All remaining variants are transient driver/protocol states:
-            // - UnableToAllocStreamId: resource pool exhausted, resolves as requests complete
-            // - UnexpectedResponse: protocol anomaly, may resolve on reconnection
-            // - RepreparedIdChanged: statement re-preparation issue, retry may succeed
-            // - RepreparedIdMissingInBatch: driver state inconsistency, retry may succeed
+            // - UnableToAllocStreamId: resource pool exhausted, resolves as
+            //   requests complete
+            // - UnexpectedResponse: protocol anomaly, may resolve on
+            //   reconnection
+            // - RepreparedIdChanged: statement re-preparation issue, retry may
+            //   succeed
+            // - RepreparedIdMissingInBatch: driver state inconsistency, retry
+            //   may succeed
             // - NonfinishedPagingState: protocol violation, retry may succeed
             // - _: unknown variants conservatively treated as transient
             Self::UnableToAllocStreamId
@@ -94,8 +100,8 @@ impl ClassifyError for SchemaAgreementError {
 
 impl ClassifyError for PeersMetadataError {
     fn classify_error(&self) -> ErrorCategory {
-        // All variants are transient topology states (cluster initialization, metadata
-        // refresh)
+        // All variants are transient topology states (cluster initialization,
+        // metadata refresh)
         match self {
             Self::EmptyPeers | Self::EmptyTokenLists | _ => ErrorCategory::Transient,
         }
@@ -115,7 +121,8 @@ impl ClassifyError for KeyspacesMetadataError {
 impl ClassifyError for UdtMetadataError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Schema errors require manual fix: invalid type or circular UDT dependency
+            // Schema errors require manual fix: invalid type or circular UDT
+            // dependency
             Self::InvalidCqlType { .. } | Self::CircularTypeDependency => ErrorCategory::Terminal,
 
             _ => ErrorCategory::Transient,
@@ -126,7 +133,8 @@ impl ClassifyError for UdtMetadataError {
 impl ClassifyError for TablesMetadataError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Schema errors require manual fix: invalid type or unknown column kind
+            // Schema errors require manual fix: invalid type or unknown column
+            // kind
             Self::InvalidCqlType { .. } | Self::UnknownColumnKind { .. } => ErrorCategory::Terminal,
 
             _ => ErrorCategory::Transient,
@@ -137,7 +145,8 @@ impl ClassifyError for TablesMetadataError {
 impl ClassifyError for NewSessionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Configuration error: no nodes configured, requires adding node addresses
+            // Configuration error: no nodes configured, requires adding node
+            // addresses
             Self::EmptyKnownNodesList => ErrorCategory::Terminal,
 
             Self::MetadataError(e) => e.classify_error(),
@@ -168,8 +177,9 @@ impl ClassifyError for PrepareError {
         match self {
             Self::ConnectionPoolError(e) => e.classify_error(),
 
-            // Statement preparation failures (network, topology changes, or invalid CQL)
-            // Invalid CQL should be caught in testing; conservatively treat as transient
+            // Statement preparation failures (network, topology changes, or
+            // invalid CQL) Invalid CQL should be caught in testing;
+            // conservatively treat as transient
             Self::AllAttemptsFailed { .. } | Self::PreparedStatementIdsMismatch | _ => {
                 ErrorCategory::Transient
             }
@@ -229,8 +239,9 @@ impl ClassifyError for MaybeFirstRowError {
 impl ClassifyError for IntoRowsResultError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Wrong result type (e.g., void instead of rows). Likely code bug but could
-            // vary by query path. Conservatively treat as transient for edge cases.
+            // Wrong result type (e.g., void instead of rows). Likely code bug
+            // but could vary by query path. Conservatively treat as transient
+            // for edge cases.
             Self::ResultNotRows(_) => ErrorCategory::Transient,
 
             Self::ResultMetadataLazyDeserializationError(e) => e.classify_error(),
@@ -272,8 +283,9 @@ impl ClassifyError for MetadataError {
 impl ClassifyError for BadQuery {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Programming error: wrong number of bound values for prepared statement
-            // Will fail for ALL messages on this code path (not data-dependent)
+            // Programming error: wrong number of bound values for prepared
+            // statement Will fail for ALL messages on this code path (not
+            // data-dependent)
             Self::PartitionKeyExtraction => ErrorCategory::Terminal,
 
             Self::SerializationError(e) => e.classify_error(),
@@ -281,7 +293,8 @@ impl ClassifyError for BadQuery {
             // Data-dependent: this message's partition key exceeds max size
             Self::ValuesTooLongForKey { .. } => ErrorCategory::Permanent,
 
-            // Could be code bug or could vary with batch size; conservatively transient
+            // Could be code bug or could vary with batch size; conservatively
+            // transient
             Self::TooManyQueriesInBatchStatement(_) | _ => ErrorCategory::Transient,
         }
     }
@@ -313,8 +326,8 @@ impl ClassifyError for RequestError {
 
 impl ClassifyError for SerializationError {
     fn classify_error(&self) -> ErrorCategory {
-        // Data-dependent: this message has invalid values (too large, out of range,
-        // etc.) Other messages with valid values will succeed
+        // Data-dependent: this message has invalid values (too large, out of
+        // range, etc.) Other messages with valid values will succeed
         ErrorCategory::Permanent
     }
 }
@@ -352,7 +365,8 @@ impl ClassifyError for ResultMetadataAndRowsCountParseError {
 impl ClassifyError for SingleRowError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Could be code bug or could vary with data; conservatively transient
+            // Could be code bug or could vary with data; conservatively
+            // transient
             SingleRowError::UnexpectedRowCount(_) => ErrorCategory::Transient,
             SingleRowError::TypeCheckFailed(e) => e.classify_error(),
             SingleRowError::DeserializationFailed(e) => e.classify_error(),
@@ -383,7 +397,8 @@ impl ClassifyError for ResultMetadataParseError {
 
 impl ClassifyError for LowLevelDeserializationError {
     fn classify_error(&self) -> ErrorCategory {
-        // Protocol frame parsing failure (network corruption, protocol mismatch)
+        // Protocol frame parsing failure (network corruption, protocol
+        // mismatch)
         ErrorCategory::Transient
     }
 }
@@ -443,13 +458,18 @@ impl ClassifyError for DbError {
             // Terminal: code bugs that require deployment to fix
             DbError::SyntaxError | DbError::Invalid => ErrorCategory::Terminal,
 
-            // Transient: cluster/server states that may resolve on retry or config change
+            // Transient: cluster/server states that may resolve on retry or
+            // config change
             //
-            // - AlreadyExists: Idempotent success - resource exists, operation succeeded
-            // - ConfigError: Server config can be changed by operators without deployment
-            // - Auth/permissions: AuthenticationError, Unauthorized - credentials/ACLs can be fixed
+            // - AlreadyExists: Idempotent success - resource exists, operation
+            //   succeeded
+            // - ConfigError: Server config can be changed by operators without
+            //   deployment
+            // - Auth/permissions: AuthenticationError, Unauthorized -
+            //   credentials/ACLs can be fixed
             // - Availability: Unavailable, Overloaded, IsBootstrapping
-            // - Timeouts/failures: ReadTimeout, WriteTimeout, ReadFailure, WriteFailure
+            // - Timeouts/failures: ReadTimeout, WriteTimeout, ReadFailure,
+            //   WriteFailure
             // - Operations: FunctionFailure, TruncateError, Unprepared
             // - Protocol: ServerError, ProtocolError, RateLimitReached
             DbError::AlreadyExists { .. }
@@ -484,16 +504,17 @@ impl ClassifyError for KeyspaceStrategyError {
 
 impl ClassifyError for PartitionKeyExtractionError {
     fn classify_error(&self) -> ErrorCategory {
-        // Programming error: wrong number of bound values for prepared statement
-        // Will fail for ALL messages on this code path (not data-dependent)
+        // Programming error: wrong number of bound values for prepared
+        // statement Will fail for ALL messages on this code path (not
+        // data-dependent)
         ErrorCategory::Terminal
     }
 }
 
 impl ClassifyError for TokenCalculationError {
     fn classify_error(&self) -> ErrorCategory {
-        // Data-dependent: this message's partition key exceeds max size (65,535 bytes)
-        // Maps to BadQuery::ValuesTooLongForKey
+        // Data-dependent: this message's partition key exceeds max size (65,535
+        // bytes) Maps to BadQuery::ValuesTooLongForKey
         ErrorCategory::Permanent
     }
 }

@@ -6,8 +6,8 @@ use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 use uuid::Uuid;
 
-/// The `run_dedup_ids` column holds the 16 big-endian bytes of each id, in offset
-/// order, with no header.
+/// The `run_dedup_ids` column holds the 16 big-endian bytes of each id, in
+/// offset order, with no header.
 #[test]
 fn frozen_later_ids_bytes() -> Result<()> {
     let first = Uuid::from_u128(0x0001_0203_0405_0607_0809_0A0B_0C0D_0E0F);

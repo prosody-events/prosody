@@ -43,7 +43,8 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
 
     // Backfill: 1 row → Inline.
     store.backfill_key_state(&segment_id, &key_a, tt).await?;
-    // Uses fetch_state (DB-direct): backfill_key_state does not update the cache.
+    // Uses fetch_state (DB-direct): backfill_key_state does not update the
+    // cache.
     let state = store.fetch_state(&segment_id, &key_a, tt).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t1),
@@ -70,7 +71,8 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
 
     // Backfill: 2 rows → Overflow.
     store.backfill_key_state(&segment_id, &key_b, tt).await?;
-    // Uses fetch_state (DB-direct): backfill_key_state does not update the cache.
+    // Uses fetch_state (DB-direct): backfill_key_state does not update the
+    // cache.
     let state = store.fetch_state(&segment_id, &key_b, tt).await?;
     assert_eq!(
         state,

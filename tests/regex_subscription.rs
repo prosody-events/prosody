@@ -159,7 +159,8 @@ fn verify_messages(messages: &[(String, Value)], topics: &[TestTopic]) -> Result
         );
     }
 
-    // Verify we got messages from all matching topics and none from non-matching
+    // Verify we got messages from all matching topics and none from
+    // non-matching
     let received_sources: HashSet<String> = messages
         .iter()
         .filter_map(|(_, payload)| {

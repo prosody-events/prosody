@@ -219,7 +219,8 @@ where
             resolutions.push((collection.clone(), marker.clone(), decision));
         }
 
-        // Owned shared handles avoid higher-ranked closures and large future buffers.
+        // Owned shared handles avoid higher-ranked closures and large future
+        // buffers.
         stream::iter(resolutions)
             .map(|(collection, marker, decision)| {
                 cooperative(async move {
@@ -345,7 +346,8 @@ where
                 }
             }
             EventRef::Timer(_) => {
-                // Attempts at one coordinate share durable rows. Retire them in order.
+                // Attempts at one coordinate share durable rows. Retire them in
+                // order.
                 for &other in sources {
                     if let EventRef::Timer(timer) = other
                         && same_timer_coordinate(source, other)

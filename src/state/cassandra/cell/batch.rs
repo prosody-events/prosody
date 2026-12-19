@@ -128,7 +128,8 @@ pub(in crate::state) fn stage_batches<'c, R>(
 ) -> impl Iterator<Item = Range<usize>> + use<'c, R> {
     let cell_bytes = max_bytes.saturating_sub(marker.weight());
     let cell_limit = if marker.weight() > max_bytes {
-        // An oversized marker permits only one cell, even when cells weigh zero.
+        // An oversized marker permits only one cell, even when cells weigh
+        // zero.
         1
     } else {
         max_count.saturating_sub(1)

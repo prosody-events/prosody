@@ -51,12 +51,12 @@ enum Outcome {
     /// The success path: stage, record, and promote.
     Commit,
     Abort,
-    /// The attempt boundary (retry between attempts): the attempt stage stages, and
-    /// `reset` restores the stage and discards the buffer.
+    /// The attempt boundary (retry between attempts): the attempt stage stages,
+    /// and `reset` restores the stage and discards the buffer.
     Reset,
-    /// The handler-error path: the event ends with no attempt stage and no discard.
-    /// The buffered write must neither commit nor linger. Only the end of
-    /// the scope clears it.
+    /// The handler-error path: the event ends with no attempt stage and no
+    /// discard. The buffered write must neither commit nor linger. Only the end
+    /// of the scope clears it.
     Failed,
 }
 
@@ -235,8 +235,8 @@ async fn apply_value_op(
     Ok(read == model.scratch)
 }
 
-/// Clause of the central property. The attempt stage stores `Clean` if and only if
-/// nothing was buffered since the last drain of the event. A `Staged` result
+/// Clause of the central property. The attempt stage stores `Clean` if and only
+/// if nothing was buffered since the last drain of the event. A `Staged` result
 /// holds frozen records that equal the durable event marker of the stage. Both
 /// sides freeze through [`EventMarker::frozen`]. The crash-equivalence suite
 /// in `state::tests::cell_suite` owns the semantics of survivors.
@@ -278,8 +278,8 @@ async fn stage_matches_model(
     }
 }
 
-/// Stages the event and checks that the attempt stage stores `Clean` only when nothing
-/// was buffered, and that the result matches the durable marker
+/// Stages the event and checks that the attempt stage stores `Clean` only when
+/// nothing was buffered, and that the result matches the durable marker
 /// ([`stage_matches_model`]). The take empties the slot, so a second take finds
 /// nothing. Yields the stage result. A divergence is an error.
 async fn checked_stage(

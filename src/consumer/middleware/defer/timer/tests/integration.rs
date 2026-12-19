@@ -470,8 +470,8 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
 
 #[test]
 fn permanent_error_propagates_wrapped() -> color_eyre::Result<()> {
-    // Permanent errors are properly wrapped in DeferError::Handler and propagated
-    // up the middleware stack for observability.
+    // Permanent errors are properly wrapped in DeferError::Handler and
+    // propagated up the middleware stack for observability.
     //
     // The CommittingHandler at the top of the stack calls on_timer_error() for
     // observability (logging, metrics) and commits the timer (marking it as
@@ -540,10 +540,10 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
     // 2. Timer defers, span context stored via propagator.inject_context()
     // 3. DeferredTimer fires, span context restored via propagator.extract()
     // 4. A reload span is built from the restored context per the configured
-    //    relation and installed as the trigger's live dispatch span (reload time is
-    //    dispatch time on the defer path)
-    // 5. Inner handler receives the retry trigger carrying that span, whose context
-    //    chains back to the original trace
+    //    relation and installed as the trigger's live dispatch span (reload
+    //    time is dispatch time on the defer path)
+    // 5. Inner handler receives the retry trigger carrying that span, whose
+    //    context chains back to the original trace
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
@@ -557,7 +557,8 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Transient);
         harness.decider.set_next(true);
 
-        // Create trigger with the current span (which has parent_span as context)
+        // Create trigger with the current span (which has parent_span as
+        // context)
         let trigger = TestHarness::create_trigger("span-test-key", 1000);
 
         // Process the application timer - should be deferred
@@ -591,7 +592,8 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
 
         assert!(result.is_ok(), "Retry should succeed");
 
-        // Verify the inner handler was called (it received the trigger with span)
+        // Verify the inner handler was called (it received the trigger with
+        // span)
         let calls = harness.inner_handler.timer_calls();
         assert!(
             calls.len() >= 2,
@@ -622,13 +624,14 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
     // gracefully falls back to using Span::current() rather than failing.
     //
     // If span extraction from the database fails (invalid/corrupt data), log at
-    // debug level (matching existing timer store pattern) and use Span::current()
-    // as fallback. This ensures timer processing continues even with degraded
-    // tracing.
+    // debug level (matching existing timer store pattern) and use
+    // Span::current() as fallback. This ensures timer processing continues even
+    // with degraded tracing.
     //
     // The MemoryTimerDeferStore stores the Context directly, so we can't easily
     // simulate corrupt data. However, we can verify that when a timer is stored
-    // and retrieved, processing continues even without an active tracing context.
+    // and retrieved, processing continues even without an active tracing
+    // context.
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
@@ -689,11 +692,11 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
 
 #[test]
 fn disabled_config_propagates_errors_no_deferral() -> color_eyre::Result<()> {
-    // When `enabled: false`, transient errors propagate to the caller instead of
-    // being absorbed by deferral. No deferral occurs.
+    // When `enabled: false`, transient errors propagate to the caller instead
+    // of being absorbed by deferral. No deferral occurs.
     //
-    // New failures propagate to retry middleware (no deferral for either messages
-    // or timers).
+    // New failures propagate to retry middleware (no deferral for either
+    // messages or timers).
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {

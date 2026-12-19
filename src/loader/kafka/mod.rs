@@ -41,6 +41,10 @@
 //!    delivered. For truncation this equals the LSO; for a compaction hole it
 //!    is the next surviving message after the gap.
 //!
+//! The loader reads committed records only. An aborted record or a
+//! transaction marker is unreadable in the same way, and its load fails with
+//! the same error.
+//!
 //! This approach avoids upfront offset validation (which requires metadata
 //! queries) and lets rdkafka handle offset recovery automatically.
 
@@ -314,7 +318,8 @@ fn loader_capacity(max_uncommitted: usize) -> usize {
 
 /// The loader consumer's librdkafka configuration. It joins the group
 /// `{group_id}.loader` but never commits, and it fetches the rack's replica
-/// when [`LoaderConfiguration::rack`] is set.
+/// when [`LoaderConfiguration::rack`] is set. Like the primary consumer, it
+/// reads ordinary records and committed transactional records only.
 ///
 /// Point lookups do not benefit from prefetch, so the queue holds one message.
 /// A full queue postpones the next fetch by `fetch.queue.backoff.ms`, and the
@@ -330,6 +335,7 @@ fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig 
     client_config
         .set("client.id", client_id)
         .set("group.id", format!("{}.loader", config.group_id))
+        .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")

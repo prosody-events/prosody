@@ -46,7 +46,8 @@ impl<C: Codec> Lifecycle<C> {
         let (requests, queue) = sync_channel(self.config.max_permits);
         let (client, config) = (self.client.clone(), self.config.clone());
         let heartbeats = self.heartbeats.clone();
-        // Do not use `spawn_blocking`: a runtime drop waits for each blocking task.
+        // Do not use `spawn_blocking`: a runtime drop waits for each blocking
+        // task.
         thread::Builder::new()
             .name("prosody-loader".to_owned())
             .spawn(move || match client.create_with_context(LogContext) {
@@ -114,9 +115,10 @@ pub(super) fn poll_loop<C: Codec>(
             "Poll loop iteration with active requests"
         );
 
-        // Seek partitions that need it. Per-partition pending_seek flags prevent
-        // re-seeking a partition before the broker's auto-reset delivers the LSO
-        // message. Partitions with pending_seek are skipped inside the function.
+        // Seek partitions that need it. Per-partition pending_seek flags
+        // prevent re-seeking a partition before the broker's auto-reset
+        // delivers the LSO message. Partitions with pending_seek are skipped
+        // inside the function.
         if let Err(error) = seek_to_first_active_offset(
             &mut active,
             consumer,
@@ -223,7 +225,8 @@ fn process_poll_result<C: Codec>(
         .unwrap_or_else(|| state.offsets.keys().next().copied().unwrap_or(msg_offset));
 
     // Split out entries that were present at seek time: [split_start..)
-    // Entries in [0..split_start) are late arrivals; they stay in state.offsets.
+    // Entries in [0..split_start) are late arrivals; they stay in
+    // state.offsets.
     let working_set = state.offsets.split_off(&split_start);
 
     // Within the seek-time entries, partition into deleted and future:

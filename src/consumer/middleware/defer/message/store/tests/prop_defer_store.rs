@@ -129,8 +129,8 @@ impl Arbitrary for DeferTestInput {
         let op_count = (usize::arbitrary(g) % 30) + 20;
         let mut operations = Vec::with_capacity(op_count);
 
-        // Track which key indices have had DeferFirst called to avoid calling it
-        // multiple times
+        // Track which key indices have had DeferFirst called to avoid calling
+        // it multiple times
         let mut deferred_indices = HashSet::default();
         // Keys that have been touched by any op; SeedLegacy may only fire
         // against an untouched key (the plan requires it to be the first op).
@@ -160,9 +160,10 @@ impl Arbitrary for DeferTestInput {
                             }
                             // Always Some: a realistic pre-migration partition
                             // was written via `defer_first_message` (which sets
-                            // retry_count=0) before any `append`, so retry_count
-                            // is always populated. The plan deliberately treats
-                            // (next_*=NULL, retry_count=NULL) as "truly empty".
+                            // retry_count=0) before any `append`, so
+                            // retry_count is always populated. The plan
+                            // deliberately treats (next_*=NULL,
+                            // retry_count=NULL) as "truly empty".
                             let retry_count = Some(u32::arbitrary(g) % 20);
                             DeferOperation::SeedLegacy {
                                 key_index,
@@ -296,7 +297,8 @@ impl DeferModel {
                 let key = Arc::clone(&key_components[*key_index].key);
                 // Append offset without modifying retry_count
                 let entry = self.keys.entry(key).or_insert_with(|| {
-                    // Shouldn't happen (should use DeferFirst first), but handle gracefully
+                    // Shouldn't happen (should use DeferFirst first), but
+                    // handle gracefully
                     (BTreeSet::new(), Some(0))
                 });
                 entry.0.insert(*offset);
@@ -401,8 +403,9 @@ impl DeferModel {
         self.keys
             .get(key.as_ref())
             .and_then(|(offsets, retry_count)| {
-                // Only return a result if there are actual offsets (BTreeSet iteration is
-                // ordered) Convert None (NULL) to 0 to match store read behavior
+                // Only return a result if there are actual offsets (BTreeSet
+                // iteration is ordered) Convert None (NULL) to 0 to match store
+                // read behavior
                 offsets
                     .iter()
                     .next()

@@ -177,8 +177,8 @@ fn batch_get_discards_sampled_hits_on_any_miss() -> Result<()> {
             .write_resolved(&cref, &[(cell_at(0), None)], &[])
             .await?;
 
-        // Batch [A (Hit), B (Miss)]: the miss forces a refetch that discards the
-        // sampled A=Some(42) and re-reads post-clear truth — A is absent.
+        // Batch [A (Hit), B (Miss)]: the miss forces a refetch that discards
+        // the sampled A=Some(42) and re-reads post-clear truth — A is absent.
         let out = CellRead::<Values>::read_many(&cached, &id, SECTION, &batch_of([0, 1])?.as_ref())
             .await
             .map(|cells| {
@@ -236,8 +236,8 @@ fn batch_get_failed_publish_keeps_hidden_live_entry_warm() -> Result<()> {
             "the probe error fired: a refetch happened (an unfired fault would be an all-hit)"
         );
 
-        // Heal both faults. The hidden live entry (V) survived untouched, so the
-        // next point get is a warm hit with zero lower reads.
+        // Heal both faults. The hidden live entry (V) survived untouched, so
+        // the next point get is a warm hit with zero lower reads.
         fjall.faults().fail_reads().store(false, Ordering::Relaxed);
         fjall.faults().fail_puts().store(false, Ordering::Relaxed);
         counting.reset();

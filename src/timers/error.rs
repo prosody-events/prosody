@@ -66,29 +66,34 @@ where
 {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Persistent store error. Delegate to nested error's classification.
+            // Persistent store error. Delegate to nested error's
+            // classification.
             TimerManagerError::Store(e) => e.classify_error(),
 
             // Scheduler error. Delegate to nested error's classification.
             TimerManagerError::Scheduler(e) => e.classify_error(),
 
-            // DateTime conversion/arithmetic failed. Delegate to nested error's classification.
+            // DateTime conversion/arithmetic failed. Delegate to nested error's
+            // classification.
             TimerManagerError::DateTime(e) => e.classify_error(),
 
-            // Provided time was not in the future. Delegate to nested error's classification.
+            // Provided time was not in the future. Delegate to nested error's
+            // classification.
             TimerManagerError::PastTime(e) => e.classify_error(),
 
-            // Partition has been shut down. System is shutting down - cannot process operations.
-            // Terminal to crash and signal that partition is no longer operational.
+            // Partition has been shut down. System is shutting down - cannot
+            // process operations. Terminal to crash and signal that partition
+            // is no longer operational.
             TimerManagerError::Shutdown => ErrorCategory::Terminal,
 
-            // Message processing was cancelled due to timeout or graceful shutdown. Transient
-            // allows retry after system recovers - cancellation was due to external constraint,
-            // not bad data.
+            // Message processing was cancelled due to timeout or graceful
+            // shutdown. Transient allows retry after system recovers -
+            // cancellation was due to external constraint, not bad data.
             TimerManagerError::Cancelled => ErrorCategory::Transient,
 
-            // Context no longer valid because event already processed. Duplicate processing
-            // attempt with stale context. Permanent to drop duplicate rather than retry endlessly.
+            // Context no longer valid because event already processed.
+            // Duplicate processing attempt with stale context. Permanent to
+            // drop duplicate rather than retry endlessly.
             TimerManagerError::InvalidContext => ErrorCategory::Permanent,
         }
     }
@@ -97,9 +102,10 @@ where
 // ClassifyError for external chrono type
 impl ClassifyError for OutOfRangeError {
     fn classify_error(&self) -> ErrorCategory {
-        // Time is outside representable range (before 1970 or after 2106, or negative
-        // duration). Data-dependent - specific message has invalid time value.
-        // Permanent to drop this bad message rather than retry endlessly.
+        // Time is outside representable range (before 1970 or after 2106, or
+        // negative duration). Data-dependent - specific message has invalid
+        // time value. Permanent to drop this bad message rather than retry
+        // endlessly.
         ErrorCategory::Permanent
     }
 }
@@ -107,9 +113,10 @@ impl ClassifyError for OutOfRangeError {
 impl ClassifyError for ParseError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // UnknownTimerType: Failed to parse timer type from database. Indicates
-            // corrupted data (invalid i8 value) or version skew where database has
-            // timer types our code doesn't recognize. Not recoverable by retry.
+            // UnknownTimerType: Failed to parse timer type from database.
+            // Indicates corrupted data (invalid i8 value) or version skew where
+            // database has timer types our code doesn't recognize. Not
+            // recoverable by retry.
             Self::UnknownTimerType(_) => ErrorCategory::Permanent,
         }
     }

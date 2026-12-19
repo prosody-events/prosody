@@ -22,8 +22,8 @@ pub(super) struct Backing<'a> {
 /// - Resolve by the outcome of the event: promote, rollback, or crash and
 ///   admission.
 /// - Advance the model. A commit advances it to the full scratch model, and so
-///   does a `ReadUncommitted` collection, whose attempt stage commits everything. Any
-///   other outcome advances it to the last checkpoint snapshot.
+///   does a `ReadUncommitted` collection, whose attempt stage commits
+///   everything. Any other outcome advances it to the last checkpoint snapshot.
 /// - Assert the committed collection through a fresh read-back session. The
 ///   `assert` closure holds any check that belongs to one kind, such as the
 ///   `KeysetPresence` check of Map.
