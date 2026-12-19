@@ -9,3 +9,9 @@ status-level = "pass"
 # name and output. No test may run longer than five minutes, so ten minutes
 # leaves room for a slow runner.
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# The send baseline logs its measurements. Show them on success too, so a CI
+# run records the numbers.
+[[profile.default.overrides]]
+filter = 'test(/transactional::baseline/)'
+success-output = "immediate"
