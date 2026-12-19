@@ -1,0 +1,202 @@
+# Deferred key runs
+
+**Proposed for [#179](https://github.com/prosody-events/prosody/issues/179).**
+[Draft #159](https://github.com/prosody-events/prosody/pull/159) contains the
+implementation under review.
+
+A transient failure can leave many messages behind one key. A retry
+timer can process a prefix of that queue in one run. This saves a timer
+delivery and a settlement for each additional message in the prefix.
+
+**Safety rule.** Keep every entry until settlement protects the completed
+prefix. After a crash, the next owner must either recover its effects or
+find the entry for retry. Never advance past unfinished work.
+
+This rule requires exclusive ownership, an ordered queue and retained
+records. Handlers can run more than once. Direct sends, external effects
+and a commit inside the current call can repeat. A run gives no atomic
+commit across Kafka, Cassandra and user services.
+
+## Scope
+
+Use the existing pipeline setting `max_run_length` for live and deferred
+messages. Call its resolved value N. An unset value uses half the resolved
+`max_uncommitted`, rounded down, with a minimum of one. For N above one,
+startup requires at least 2N uncommitted slots. One selects single dispatch
+for both paths. Single dispatch must use the same safe removal rule.
+
+Only the retry timer for deferred messages starts a reload run.
+A live arrival for a deferred key still joins the queue in order. Keep
+application timers, deferred timers and group flushes separate. Add no
+setting, queue, durable split point or migration. Transactional sends
+have a separate design. This feature must work without them.
+
+## One fire, one prefix
+
+The partition keeps the key until all attempts and hooks finish.
+Other keys can proceed. The fired trigger is the only source to settle.
+A reloaded Kafka offset identifies a message. It grants no right to
+commit a consumer offset.
+
+1. Admit the key. Recover prior state before dispatch. Check that the
+   trigger still needs delivery. Open a fresh session for each attempt.
+2. Read the minimum offset and its retry count. Clean up an empty queue.
+   Load the head by exact topic, partition and offset. Verify its key.
+3. Set the session's message identity from the head. Use the same fold,
+   admission checks and batch limits as a live run. Supply failure demand
+   with the stored retry count plus one. Saturate the count.
+4. Only after head success, request at most N − 1 strictly increasing
+   offsets above the head. Stop before any retry bound. Load concurrently
+   and deliver in order. Give each later call failure demand with retry one.
+5. Stage and flush only the accepted calls. Write a replacement timer
+   before settlement can retire the trigger. Use zero delay unless the
+   next entry needs its first backoff. Return one completion token.
+6. Promote state and record the completed IDs. Attempt the trigger commit.
+   Release the session gate. Run the commit hook under the key's slot.
+7. Spend the token on the prefix removal. Then deliver the inner commit
+   hooks in call order. Abort the discarded call, if any.
+
+A failure to write the replacement timer cannot authorize removal.
+A split restores the attempt and aborts its results in reverse order.
+Release all speculative loads before another attempt. Admit the key
+again before retry. Abandon on terminal failure or stopped recovery.
+An invalidated context can still receive hooks. Check shutdown before
+the first removal attempt and before each retry.
+
+## Identity and ordering
+
+Use the same message identity for a live call, a single reload and the
+same call in a run. Derive each send from that call's identity. Keep the
+record ID through both cache tiers. Load from Kafka when a legacy cache
+row lacks required identity. Route excises and requests as on the live path.
+
+Check the head and any known IDs together. Check an unknown ID before
+its call. Never treat a failed read as a miss. Split a seen head to the
+single filter. Stop before a later hit, repeated ID or failed check.
+Never deduplicate distinct messages by key alone.
+
+A whole context commit can record the IDs of earlier successful calls.
+It excludes the current call. Recovery can skip those earlier calls
+and execute the current call again. A collection commit does not retire
+the run. Checkpoint effects cannot be undone by a later discard. Test
+answers, rollback and repeated sends against this boundary.
+
+Keep the offset list separate from the number of calls that returned
+success. Only that count selects the final completed offset. A prefetched
+record, a pulled record and a completed call are different facts.
+
+## Failure decisions
+
+| Observation | Action |
+| --- | --- |
+| The head cannot enter a run, or a run cannot finish | Restore the attempt. Process the head through single dispatch in a fresh session. |
+| The head fails transiently | Keep the head. Schedule its next backoff before increasing its retry count. |
+| The head fails permanently | Restore its work. Record its ID on a best-effort basis. Complete only that head through the commit hook. |
+| The head has a permanent load error or the wrong key | Log the loss. Follow the existing single-message skip policy with a covered removal. Never invoke the wrong handler. |
+| A later load fails, lacks capacity or returns the wrong key | End before that entry. Let the head path classify it on a later fire. |
+| A batch limit, drain or time budget stops the run | Complete only the accepted prefix. Leave the rest queued. |
+| A later call fails and the leaf can discard it | Drop its uncommitted work and ID. Finish only the earlier calls. |
+| A later call cannot be discarded or bypasses settlement | Abort the attempt. Repeat the earlier prefix in a fresh session with fresh batch objects. |
+| A terminal handler error stops the attempt | Abandon the fire without a completion token. |
+
+A shorter attempt has an exclusive upper bound at the failed offset.
+Each new bound must decrease. For a transient failure, carry the failed
+offset into the shorter attempt. Apply its backoff and set retry count
+one **only if that exact offset immediately follows the completed prefix**.
+Otherwise discard the old failure. A later permanent error must run as
+the head before it can remove that entry.
+
+For example, the queue contains offsets 7, 19 and 42. Call 42 fails
+transiently after it uses a batch object. The retry stops after 7.
+Offset 19 must become the head with count zero. If the retry instead
+completes 7 and 19, offset 42 gets count one and its first backoff.
+
+## Removal and recovery
+
+Only a successful timer write can create a non-cloneable `Completed`
+token. It names the key, inclusive final offset and successor policy.
+The abort hook drops it. The commit hook can retry the same removal.
+Token ownership prevents two consumers of the result. It cannot prove
+that a remote write failed or that a trigger commit reached storage.
+
+For a nonempty suffix, find its first live offset above the bound.
+In Cassandra, delete the prefix and update the static head and count
+in one batch in that key's partition. Delete the partition if no entry
+remains. Keep the probe and write under the same key owner. Invalidate
+uncertain cached results. Clear the replacement timer only after confirmed
+empty removal. Never let cleanup clear a later arrival's timer.
+
+| Interruption | Required outcome on admission or redelivery |
+| --- | --- |
+| Before promotion, including a failed timer write | Restore uncommitted state. Keep the queue reachable. Respect earlier context commits. |
+| After the first promotion, before all IDs exist | Resolve the remaining collections from committed evidence. Recover every completed ID before another handler call for it. |
+| Clean state with only some IDs recorded | Filter the recorded entries. Unrecorded calls can repeat. Do not assume a state marker exists. |
+| After the trigger commit attempt, before removal | The replacement timer covers the queue. Filter recorded heads through single dispatch. |
+| A removal loses its acknowledgment | Reconcile from storage or repeat the same bound under ownership. Preserve the suffix and its count. |
+| After empty removal, before timer cleanup | An orphan fire finds an empty queue and performs no handler work. |
+| A repair repeats a running timer tag | Do not queue the running delivery twice. Preserve the correct replacement when tags differ. |
+
+A crash before removal can lose the retry count of a later failure.
+The covering backoff can delay the old head. After replay, the failed
+message can start with count zero. Do not promise an exact retry count
+across crashes. Rejected permanent-failure evidence can also allow replay.
+
+Retain queue rows, timer rows, state evidence, dedup records and source
+records through backlog drain and recovery. Reassignment time alone is
+insufficient. A missing source record can cause a permanent skip.
+Monitor skips, stalled heads and expired evidence. This design does not
+repair previously lost entries or fence concurrent owners.
+
+## Cost and limits
+
+For B completed calls in a successful run, use one head lookup, at most
+one offset slice, one settlement and one prefix removal. A Cassandra
+removal can also need a successor probe. Count timer replacement and
+empty cleanup separately. State writes, dedup checks and outputs still
+depend on the calls. A failing head starts no later loads.
+
+- Keep one ordered stream per attempt. Only the head may wait for a
+  loader permit. Later loads take available permits or stop the prefix.
+  Bound the stream by N − 1. Budget for the retained head as well.
+  Release pending requests on cancellation. Check permit return after
+  the Kafka worker processes cancellations.
+- Futures advance when polled. Do not assume background progress during
+  a handler call, one Kafka seek per run or a fixed speedup. Sparse
+  offsets, early stops and cache misses change the cost.
+- Use only the completed prefix for memory removal. With an ordered
+  set, pop minima through the bound. A full retain scan revisits every
+  survivor on each fire. Avoid arithmetic on the final offset.
+- Live sources know their later IDs before dispatch. Reload sources
+  discover them on demand. Carry that distinction into the fold so it
+  need not search the known IDs for each live call. Keep the separate
+  guard against repeated IDs within a run. Avoid a second per-key index.
+- Repeated shorter attempts can execute N + (N − 1) + … + 1 calls.
+  A final single fallback can add another call. Check this case before
+  increasing N. Do not persist a retry bound to optimize it.
+
+Compare N = 1 with the resolved default under identical load. Include
+short and deep queues, dense and sparse offsets, cold and warm caches,
+a failing head and a late failure. Measure calls and reads per completed
+entry, wasted loads, seeks, peak permits, allocation, drain rate and p99
+latency for other keys. Check live traffic separately. Keep optimizations
+only when the evidence justifies their cost.
+
+## Compatibility and release
+
+Verify both directions with retained data from version 0.10.0. Check
+queue head and count, timer tags, legacy cache rows, stage markers and
+the run IDs of a committed timer. No schema change can establish that
+proof alone. An older owner can still remove an entry before settlement.
+Use upgraded owners for the safety guarantee.
+
+Custom Rust implementations of `MessageDeferStore` must implement
+`complete_through` and `offsets_after`. These replace the old completion
+and removal interface. Check explicit error types and wrappers, including
+the completion parameter of `DeferError`. Document source changes in the
+PR and release notes. Check the four bindings against the public API.
+
+To stop batching, set `PROSODY_MAX_RUN_LENGTH=1` on the fixed binary.
+This also disables live runs. Drain or transfer ownership before a binary
+rollback. Verify retained data first. Keep a compatible fixed owner
+available to finish recovery. Release and deployment require separate
+decisions.
