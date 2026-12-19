@@ -31,6 +31,32 @@ application timers and deferred timers outside reload runs. Add no
 setting, queue, durable split point or migration. Support transactional
 sends when enabled. Keep the ordinary path available independently.
 
+## How the parts fit together
+
+Use the same call and settlement code for both sources. Change the source
+to change how Prosody obtains records. Change the batch definition to
+change how it flushes them. Neither choice determines the other.
+
+| Component | Owns | Passes on |
+| --- | --- | --- |
+| Record source | Live records or a bounded read of the defer queue | Ordered records with identity and retry history |
+| Run | Calls for one key, their limits and their outcome | Accepted prefix and reason to stop, or an aborted attempt |
+| Batch | Work that successful calls hold for one definition | One object per key for an individual or group flush |
+| Group | Membership, wait, limits and individual fallback | A flush result for each member |
+| Send coordinator | Output delivery and the decision for a Kafka transaction | A publication result for each participating run |
+| Settlement | State promotion, required IDs and source retirement | The result for each commit or abort hook |
+| Defer queue | Replacement timer, retry count and removal | The next reachable head or an empty queue |
+
+Keep source ownership explicit. A live run holds one offset guard per
+record. A deferred run holds one fired trigger for the entire attempt.
+Both use the same rule to accept calls. Only the owner knows how to
+retire its source.
+
+For example, keys A and B share a batch definition. Only A participates
+in a Kafka transaction. Flush their objects separately. If both keys
+join the same transaction, they can share a group. Changing only the
+retry ordinal must never change either decision.
+
 ## One fire, one prefix
 
 The partition keeps the key until all attempts and hooks finish.
@@ -42,11 +68,10 @@ commit a consumer offset.
    trigger still needs delivery. Open a fresh session for each attempt.
 2. Read the minimum offset and its retry count. Clean up an empty queue.
    Load the head by exact topic, partition and offset. Verify its key.
-3. Set the session's message identity from the head. Use the same fold,
-   admission checks and batch limits as a live run. Supply failure demand
-   with the stored retry count plus one. Saturate the count.
+3. Set the session's message identity from the head. Supply failure
+   demand with the stored retry count plus one. Saturate the count.
 4. After head success, read up to N − 1 consecutive queue entries.
-   A shorter slice must contain every queued entry through its last offset.
+   A short slice must include every queued entry through its last offset.
    Stop loads before the retry bound. Load concurrently and deliver in
    order. Give each later call failure demand with retry one.
 5. Stage and flush only the accepted calls. Write a replacement timer
@@ -65,7 +90,7 @@ rejection. Retry a transient infrastructure failure under the existing
 policy. Abandon the delivery on an unrecoverable infrastructure fault.
 Keep a durable trigger for redelivery, including on the single path.
 
-A split restores the attempt and aborts its results in reverse order.
+Before a decision, a split restores the attempt and aborts its results in reverse order.
 Release all speculative loads before another attempt. Admit the key
 again before retry. Abandon on terminal failure or stopped recovery.
 An invalidated context can still receive hooks. Check shutdown before
@@ -74,13 +99,12 @@ the first removal attempt and before each retry.
 ## Merge batches across keys
 
 A batch that implements [`Merge`](../src/batch/mod.rs) can combine work
-from different keys when its definition sets `max_wait`. Give successful
-attempts the same eligibility for `Normal` and `Failure` demand. Demand
-describes retry history. It does not predict whether a flush will succeed.
+from different keys when its definition sets `max_wait`. Use one rule
+for `Normal` and `Failure` demand. Remove the demand check from group
+admission. Keep demand available to the handler, scheduler and telemetry.
 
-For example, a deferred run for key A can share one flush with a live
-run for key B. Two deferred keys can also share one flush. Each key keeps
-its own state, dedup IDs, timer and queue. Keep the retry ordinal intact.
+A deferred key can join a live key or another deferred key. Each keeps
+its own state, dedup IDs, timer and queue.
 
 - Use the existing group at the end of a successful attempt. Apply the
   same rule to messages, excises and timers, including single dispatch.
@@ -91,10 +115,8 @@ its own state, dedup IDs, timer and queue. Keep the retry ordinal intact.
 - If the group fails, return each object to its owner. Each member then
   flushes alone without a second group wait. A failed member cannot
   advance its queue through another member's success.
-- A group flush and a Kafka transaction have separate membership rules.
-  Keep grouped work within one transaction when a transaction applies.
-  Flush separately if membership differs. Never wait for another lease
-  to form a group. User batch effects remain outside Kafka's guarantees.
+- Group only compatible objects. Never wait for another lease to form
+  a group. User batch effects remain outside Kafka's guarantees.
 
 ## Transactional sends from deferred messages
 
@@ -300,8 +322,8 @@ An apply hook is best effort. Never depend on it to recover a state write.
 - Verify that an injected defect changes the expected observation.
   Preserve the first failing input even if every smaller case passes.
 
-Use two keys and a batch with `max_wait`. Observe one actual merge and
-one group flush for each demand pairing. Include a multi-call reload.
+Hold the schedule fixed. Change only the demand of each key. Check
+that the same two objects merge and flush once with `max_wait`. Include a multi-call reload.
 Fail the group and then fail one individual flush. Check both queues
 and hooks separately. Compare with a definition that omits `max_wait`.
 Measure group size, fallback rate and other keys' latency during retries.
