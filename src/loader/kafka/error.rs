@@ -26,7 +26,8 @@ pub enum KafkaLoaderError {
     #[error("Loader capacity is exhausted")]
     CapacityExhausted,
 
-    /// The requested offset no longer exists due to retention or compaction.
+    /// The requested offset holds no readable record. Retention, compaction,
+    /// or a transaction gap removed it.
     ///
     /// `next_offset` is the offset of the first message the broker delivered
     /// after seeking to `requested_offset`:
@@ -36,13 +37,16 @@ pub enum KafkaLoaderError {
     /// - **Compaction hole**: the broker skips the missing key and delivers the
     ///   next surviving message, so `next_offset` is that message's offset. The
     ///   LSO is unchanged and may be much lower.
+    /// - **Transaction gap**: the offset holds an aborted record or a
+    ///   transaction marker. The broker delivers the next committed message,
+    ///   so `next_offset` is that message's offset.
     ///
-    /// In both cases `next_offset` is the lowest offset that can currently be
+    /// In each case `next_offset` is the lowest offset that can currently be
     /// read from this partition at or after `requested_offset`.
     #[error(
         "Offset {requested_offset} has been deleted from partition {topic}/{partition} (next \
-         offset: {next_offset}). The requested message no longer exists due to retention or \
-         compaction."
+         offset: {next_offset}). Retention, compaction, or a transaction gap removed the \
+         requested message."
     )]
     OffsetDeleted {
         /// The topic containing the deleted offset.
@@ -52,9 +56,9 @@ pub enum KafkaLoaderError {
         /// The offset that was requested but no longer exists.
         requested_offset: Offset,
         /// The offset of the first message the broker delivered after seeking
-        /// to `requested_offset`. For truncation this equals the partition LSO;
-        /// for a compaction hole it is the next surviving message after the
-        /// gap.
+        /// to `requested_offset`. For truncation this equals the partition LSO.
+        /// For a compaction hole or a transaction gap, it is the next readable
+        /// message after the gap.
         next_offset: Offset,
     },
 

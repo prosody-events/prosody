@@ -21,7 +21,7 @@
 //!
 //! # Deleted Offset Handling
 //!
-//! Two Kafka mechanisms can make an offset unreadable:
+//! Three Kafka mechanisms can make an offset unreadable:
 //!
 //! - **Truncation** (time-based retention, `delete_records`): a contiguous
 //!   prefix of the partition is removed and the Log Start Offset (LSO)
@@ -29,21 +29,21 @@
 //! - **Compaction**: individual messages are removed by key, leaving holes
 //!   anywhere in the log. The LSO does not move; seeking to a compacted offset
 //!   delivers the next surviving message after the hole.
+//! - **Transaction gap**: the loader reads committed records only, so it never
+//!   delivers an aborted record or a transaction marker. Seeking to one
+//!   delivers the next committed message. A load behind an open transaction
+//!   waits until the transaction ends.
 //!
-//! The loader handles both cases identically:
+//! The loader handles all three cases identically:
 //!
 //! 1. **Assign/seek**: rdkafka automatically positions past the missing offset
-//!    in both cases.
+//!    in each case.
 //! 2. **Lazy validation**: when a message arrives at offset M, any pending
 //!    requests in `[pending_seek, M)` are classified as deleted.
 //! 3. **Explicit errors**: returns [`KafkaLoaderError::OffsetDeleted`] carrying
 //!    `next_offset` — the offset of the first message the broker actually
-//!    delivered. For truncation this equals the LSO; for a compaction hole it
-//!    is the next surviving message after the gap.
-//!
-//! The loader reads committed records only. An aborted record or a
-//! transaction marker is unreadable in the same way, and its load fails with
-//! the same error.
+//!    delivered. For truncation this equals the LSO. For a compaction hole or
+//!    a transaction gap, it is the next readable message after the gap.
 //!
 //! This approach avoids upfront offset validation (which requires metadata
 //! queries) and lets rdkafka handle offset recovery automatically.
