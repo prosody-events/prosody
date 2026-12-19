@@ -253,9 +253,9 @@ async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) 
 ///
 /// The group uses the broker-side consumer protocol (KIP-848). The broker
 /// assigns partitions and sends each member only its own changes, so a
-/// rebalance never pauses the whole group. The broker's default assignor
-/// applies. Brokers older than Kafka 4.0 reject this protocol, and librdkafka
-/// then raises a fatal error.
+/// rebalance never pauses the whole group. The group asks for the
+/// consumer's [`Assignor`](crate::consumer::Assignor). Brokers older than
+/// Kafka 4.0 reject this protocol, and librdkafka then raises a fatal error.
 ///
 /// # Errors
 ///
@@ -291,6 +291,10 @@ pub(super) fn client_config(
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")
         .set("group.protocol", "consumer")
+        .set(
+            "group.remote.assignor",
+            <&str>::from(consumer_config.assignor()),
+        )
         .set(
             "queued.max.messages.kbytes",
             prefetch.div_ceil(1 << 10).to_string(),
