@@ -278,7 +278,7 @@ pub(super) fn client_config(
     config
         .set("client.id", hostname()?)
         .set("group.id", &consumer_config.group_id)
-        .set("isolation.level", "read_uncommitted")
+        .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "true")
         .set(
             "auto.commit.interval.ms",
