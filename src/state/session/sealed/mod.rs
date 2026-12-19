@@ -29,7 +29,7 @@ pub struct MessageMarker(Uuid);
 
 /// The event that a deferred retry loads and runs on a timer session, in
 /// place of the retry timer that fired. The session keeps the last one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reload {
     /// A deferred message, by its dedup id.
     Message(MessageMarker),

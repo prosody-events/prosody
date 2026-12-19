@@ -53,6 +53,10 @@ pub mod cassandra;
 /// Wire-format abstraction for pluggable message encoding and decoding.
 pub mod codec;
 pub mod consumer;
+// Settlement and recovery of transactional sends will call this module. Until
+// then, only its tests compile it.
+#[cfg(test)]
+mod decision;
 pub mod error;
 pub mod heartbeat;
 pub mod high_level;
