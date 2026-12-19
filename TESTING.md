@@ -11,13 +11,29 @@ here.
 
 | Kind | Where | Notes |
 | --- | --- | --- |
-| Integration | `tests/` | Run against real Kafka and Cassandra (see `docker-compose.yaml`) |
-| Unit + property | Sibling `tests.rs` modules, declared `#[cfg(test)] mod tests;` | Property tests live next to the code they check |
+| Integration | `tests/` | Run against real Kafka and the Cassandra store (see `docker-compose.yaml`) |
+| Unit + property | Sibling `tests.rs` modules, declared `#[cfg(test)] mod tests;` | Property tests live next to the code they check. Use the memory store, except in the store parity tests |
 | Shared suites | `src/state/tests/`, `src/timers/store/tests/` | Generic trace runners instantiated by each backend's test module |
 
 Cassandra-backed tests expect a live local cluster (`localhost:9042`,
 keyspace `prosody_test`) and are **not** skip-gated — a down cluster fails
 them rather than silently passing.
+
+## Choose the store by the kind of test
+
+The memory and Cassandra stores implement one contract. Prosody never
+behaves differently because of the store.
+
+1. Prove that the memory and Cassandra stores are identical with
+   [differential property tests](#differential-parity-testing). Run the
+   same generated operations against both stores and compare each result.
+   Each store operation that you add or change needs this proof.
+2. Use the memory store in feature tests: every unit and property test
+   inside the crate. The memory store is fast and deterministic.
+3. Use the Cassandra store in integration tests (`tests/`).
+
+A feature test that uses Cassandra is a defect, even when Cassandra is only
+part of the setup.
 
 ## Shared scaffolding: look before you write
 
