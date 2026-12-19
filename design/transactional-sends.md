@@ -17,7 +17,9 @@ handler to reconstruct output. An uncertain write stops dispatch until
 the owner resolves the decision.
 
 **Cost on success.** Stage state and send records in parallel. Send each
-payload once. Use the existing deduplication table. Add no recovery
+payload once per successful flush. A retry of the current call after a
+[context commit](#context-commits) can produce another flush.
+Use the existing deduplication table. Add no recovery
 topic, lightweight transaction or per-batch read. The table counts
 logical operations in addition to normal state and deduplication work.
 
@@ -176,11 +178,39 @@ independent work during checkout. After checkout, take the ready runs
 that fit. Never wait to fill a batch. Freeze membership before the first
 send. Keep one entry per key and preserve send order within each run.
 
-Bound the queue, record count, payload bytes, pointer bytes and number of
-destinations.
-Cut a run at a call boundary before accepting too much work. Reject an
-oversized call before the decision. Use one transaction per batch, even
-when librdkafka splits the sends across requests.
+### Batch limits
+
+Start with these internal limits. Use one definition for admission,
+batch formation and encoding. Measure them in [verification][verification]
+before adding configuration options.
+
+| Scope | Initial limit |
+| --- | --- |
+| Ready runs per source partition | The smaller of 64 and the resolved [max_uncommitted](../src/consumer/config/startup.rs) |
+| Queued and in-flight transactional outputs per client | 8,192 records and 64 MiB |
+| Outputs per transaction | 1,024 records and 8 MiB |
+| Distinct destination topics per transaction | 32 |
+| Encoded decision per segment | 64 KiB, including all pointers, source identities and stage metadata |
+
+Count key, nullable value and header bytes before compression. Count a
+tombstone as one record. Honor stricter producer and broker limits.
+Use the full encoded decision as the pointer budget. Count the bytes
+before allocation. Reserve space for replacement offsets at their
+maximum encoded width. A recovery write must fit the original budget.
+
+The client budget holds eight full batches. Reserve both counts together
+when a complete run enters the queue. Apply backpressure before checkout.
+Never wait for queue space with a lease.
+Release capacity when the coordinator releases the records, including
+on abort. Keep byte accounting separate from the producer's own buffers.
+
+Stop adding runs at the first limit. Leave the next run queued.
+Cut a growing run only between calls, before freezing membership.
+Reject a call that cannot fit alone before the decision. Never split its
+outputs. Test each limit at equality and one unit over.
+Use one transaction even when librdkafka splits the sends across requests.
+
+### Execution order
 
 | Step | Concurrent work | Required order |
 | --- | --- | --- |
@@ -245,8 +275,11 @@ same decision rule. Its [flush ticket](../src/batch/attempt.rs) precedes
 staging today. Return delivery coordinates with the ticket so the
 checkpoint can stage. Save `pending` before its inline promotion.
 Publish before returning success. Retire only earlier completed calls.
-The current call can run again. Reject a collection commit with held
-sends before it takes work.
+The current call can run again. If it repeats the send, consumers can
+receive the same logical output twice. A context commit gives at-least-once
+delivery across retries of that call. Recovery must still finish the
+original decision without another handler call.
+Reject a collection commit with held sends before it takes work.
 
 ## Deduplication and ownership
 
@@ -431,9 +464,10 @@ keep the compatible readers. After a decision, keep a compatible
 writer available until recovery and retirement finish. A binary that
 ignores `pending` can destroy the evidence for a decided batch.
 
-Use the [verification issue](https://github.com/prosody-events/prosody/issues/172)
+Use the [verification issue][verification]
 to record crash tests, compatibility checks and costs for one revision.
 
+[verification]: https://github.com/prosody-events/prosody/issues/172
 [topic-configs]: https://kafka.apache.org/43/configuration/topic-configs/
 [acks]: https://kafka.apache.org/43/configuration/producer-configs/#producerconfigs_acks
 [producer]: https://docs.confluent.io/platform/current/clients/librdkafka/html/rdkafka_8h.html
