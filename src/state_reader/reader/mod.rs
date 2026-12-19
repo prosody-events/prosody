@@ -88,10 +88,10 @@ where
     /// Builds a reader over the shared `deps` bundle for `descriptor`, routed
     /// under `subsystem`.
     ///
-    /// The heavy handles (backend stores, message loader, byte-budgeted cache)
-    /// are cloned from `deps`, so composing one bundle and building several
-    /// readers shares one session and cache. The effective read-cache TTL and
-    /// collection name are validated here.
+    /// The reader clones its stores, its loader if the family has one, and its
+    /// byte-budgeted cache from `deps`. Several readers built from one bundle
+    /// share one session and one cache. This function validates the effective
+    /// read-cache TTL and the collection name.
     ///
     /// # Errors
     ///
@@ -191,7 +191,6 @@ where
     B: ReaderBackend<C>,
     C::Payload: Clone,
     T: CellType<Key = UnitKey>,
-    for<'s> ContextOf<'s, T>: FromSession<'s, ReadSession<C, B>>,
 {
     /// Reads and resolves the committed value for `key` (`None` when absent).
     ///
@@ -199,12 +198,26 @@ where
     ///
     /// Any [`StateReaderError`]: an acquisition or identity failure, an empty
     /// key, or a store or decode failure from the bound handle.
-    pub async fn get<K: Into<Key>>(
-        &self,
-        key: K,
-    ) -> Result<Option<ResolvedOf<T>>, StateReaderError> {
+    pub async fn get<K: Into<Key>>(&self, key: K) -> Result<Option<ResolvedOf<T>>, StateReaderError>
+    where
+        for<'s> ContextOf<'s, T>: FromSession<'s, ReadSession<C, B>>,
+    {
         let handle = self.bound(key.into()).await?;
         handle.get().await.map_err(|e| StateReaderError::store(&e))
+    }
+
+    /// Reports whether a committed value exists for `key` without decoding it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`StateReaderError`]: an acquisition or identity failure, an empty
+    /// key, or a store failure from the bound handle.
+    pub async fn contains<K: Into<Key>>(&self, key: K) -> Result<bool, StateReaderError> {
+        let handle = self.bound(key.into()).await?;
+        handle
+            .contains()
+            .await
+            .map_err(|e| StateReaderError::store(&e))
     }
 }
 

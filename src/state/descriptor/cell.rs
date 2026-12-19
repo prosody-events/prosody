@@ -75,6 +75,17 @@ pub trait CellResolver {
 
     /// Lowers a written value into the cell value the codec serializes.
     fn stored_from(write: Self::Write<'_>) -> Self::Stored;
+
+    /// Runs concurrently with the write that stages `write`, outside the
+    /// session gate. A resolver whose cell points at data elsewhere keeps that
+    /// data available here, for a later [`Self::resolve`]. The future borrows
+    /// only the context. The default does nothing.
+    fn retain<'c>(
+        _ctx: Self::Context<'c>,
+        _write: &Self::Write<'_>,
+    ) -> impl Future<Output = ()> + Send + use<'c, Self> {
+        ready(())
+    }
 }
 
 /// Framework adapter that borrows a [`CellResolver::Context`] from a session.
@@ -239,8 +250,8 @@ where
     Access(#[from] StateAccessError),
 
     /// The codec failed to encode or decode the cell.
-    #[error("state codec failed")]
-    Codec(#[source] E),
+    #[error("state codec failed: {0:#}")]
+    Codec(E),
 
     /// A caller's key did not encode, or a stored key coordinate did not
     /// decode back to a logical key.

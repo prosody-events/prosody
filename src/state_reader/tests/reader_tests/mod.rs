@@ -36,8 +36,9 @@ use crate::state::tests::collection_suite::{DequeOp, MapOp, Trace};
 use crate::state::{ReadCachePolicy, StateType};
 use crate::state_reader::CommittedCellSource;
 use crate::state_reader::{StateReader, StateReaderError};
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::eyre::{Result, bail, eyre};
-use futures::{TryStreamExt, executor::block_on};
+use futures::TryStreamExt;
 use serde_json::Value;
 use std::num::NonZeroU64;
 use std::ops::Bound;
@@ -66,16 +67,16 @@ macro_rules! reader_prop {
                     key: &key,
                     count: mock_count(),
                 };
-                block_on($runner(&backend, descriptor, &case, trace))
+                TEST_RUNTIME.block_on($runner(&backend, descriptor, &case, trace))
             }
             quickcheck::QuickCheck::new().quickcheck(property as fn(Trace<$op>) -> Result<bool>);
         }
     };
 }
 
-// The reader observes exactly the committed Value the owner wrote, over an
-// arbitrary overwrite trace — the memory instantiation of
-// `run_reader_value_trace`.
+// The reader's point `get` and `contains` equal an `Option` model of the
+// committed value after every event, over an arbitrary set/clear trace — the
+// memory instantiation of `run_reader_value_trace`.
 reader_prop!(
     prop_reader_value_committed,
     ValueOp,

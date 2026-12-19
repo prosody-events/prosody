@@ -9,7 +9,7 @@ use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
 
 /// Cassandra UDT for the minimum live timer row cached in the `next_timer`
-/// static column. Bundles `time` and `span` atomically so they cannot drift
+/// static column. Bundles `time`, `span`, and `tag` atomically so they cannot drift
 /// (invariant I4).
 ///
 /// Mirrors the `key_timer_state` UDT pattern from
@@ -20,12 +20,15 @@ pub struct DeferredNextTimer {
     pub time: CompactDateTime,
     /// W3C trace context span map for context reconstruction.
     pub span: HashMap<String, String>,
+    /// The tag of the minimum live timer row. See the `tag` field of
+    /// [`CachedTimerEntry`](super::CachedTimerEntry).
+    pub tag: Option<i32>,
 }
 
 cassandra_queries! {
     /// Container for all prepared Cassandra CQL statements used by the timer defer store.
     pub struct Queries {
-        /// Static-column read (`next_timer` UDT, `retry_count`).
+        /// Static-column read (`next_timer` UDT, `retry_count`, and their TTLs).
         ///
         /// Selects only static columns. `ORDER BY original_time DESC LIMIT 1`
         /// resolves the static row on the live tail of the partition —
@@ -34,19 +37,19 @@ cassandra_queries! {
         /// through it. Reverse scan is the same I/O cost when paired
         /// with `LIMIT 1` and skips the graveyard.
         get_next_static: (
-            "SELECT next_timer, retry_count FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
+            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
         /// Successor probe: first clustering row with `original_time > ?`.
         probe_next: (
-            "SELECT original_time, span FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time > ? LIMIT 1",
+            "SELECT original_time, span, tag FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time > ? LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
         /// Minimum-row probe for legacy on-read repair: lowest clustering row in the partition.
         probe_min: (
-            "SELECT original_time, span FROM $keyspace.{} WHERE segment_id = ? AND key = ? LIMIT 1",
+            "SELECT original_time, span, tag FROM $keyspace.{} WHERE segment_id = ? AND key = ? LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
@@ -58,13 +61,13 @@ cassandra_queries! {
 
         /// INSERT with `retry_count = 0` and `next_timer` set (first deferral).
         insert_deferred_timer_with_retry_count: (
-            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span, retry_count, next_timer) VALUES (?, ?, ?, ?, ?, ?) USING TTL ?",
+            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, retry_count, next_timer) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_DEFERRED_TIMERS
         ),
 
         /// INSERT without touching `retry_count` or `next_timer` (monotonic append).
         insert_deferred_timer_without_retry_count: (
-            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span) VALUES (?, ?, ?, ?) USING TTL ?",
+            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag) VALUES (?, ?, ?, ?, ?) USING TTL ?",
             TABLE_DEFERRED_TIMERS
         ),
 
@@ -95,7 +98,7 @@ cassandra_queries! {
         /// UNLOGGED BATCH — out-of-order append: INSERT + lower `next_timer`.
         batch_append_with_next: (
             "BEGIN UNLOGGED BATCH \
-             INSERT INTO $keyspace.{} (segment_id, key, original_time, span) VALUES (?, ?, ?, ?) USING TTL ?; \
+             INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag) VALUES (?, ?, ?, ?, ?) USING TTL ?; \
              UPDATE $keyspace.{} USING TTL ? SET next_timer = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS

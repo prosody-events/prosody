@@ -3,14 +3,15 @@
 use super::*;
 use crate::ByteSize;
 use crate::state::config::KeyedStateConfiguration;
+use crate::state::fjall::OwnedPartitions;
 use crate::state::fjall::client::{database_builder, keyspace_options};
-use crate::state::fjall::lifecycle::{create, delete};
+use crate::state::fjall::lifecycle::{create, delete, memtable_share};
+use crate::state::fjall::test_db::TestDir;
 use fjall::Keyspace;
 use quickcheck::{Arbitrary, Gen};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use tempfile::TempDir;
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::unbounded_channel;
@@ -21,7 +22,7 @@ const MAX_TRACE_OPS: usize = 8;
 
 /// One database shared by every lifecycle iteration. Each iteration ends with
 /// no live slot and an empty database, so iterations do not interact.
-static DATABASE: OnceCell<(Database, TempDir)> = OnceCell::const_new();
+static DATABASE: OnceCell<(Database, TestDir)> = OnceCell::const_new();
 
 /// One step of a lifecycle trace.
 #[derive(Clone, Debug)]
@@ -72,12 +73,12 @@ fn prop_keyspaces_track_live_slots() {
     async fn check(trace: Trace) -> Result<bool> {
         let (database, _) = DATABASE
             .get_or_try_init(|| async {
-                let dir = tempfile::tempdir()?;
+                let dir = TestDir::new()?;
                 let database = database_builder(&config(dir.path(), None)?).open()?;
                 Ok::<_, Report>((database, dir))
             })
             .await?;
-        let options = keyspace_options(None);
+        let options = keyspace_options();
         for name in keyspace_names(database) {
             database.delete_keyspace(database.keyspace(&name, || options.clone())?)?;
         }
@@ -100,7 +101,7 @@ fn prop_keyspaces_track_live_slots() {
                 }
                 Op::Settle => {
                     for slot in creates.drain(..) {
-                        create(database, &options, slot, &queue.downgrade()).await;
+                        create(database, options.clone(), slot, &queue.downgrade()).await;
                     }
                     while let Ok(keyspace) = retired.try_recv() {
                         delete(database, keyspace).await;
@@ -154,8 +155,8 @@ fn clients_own_fresh_directories_that_fjall_removes() -> Result<()> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let _clients = runtime.block_on(async {
         Ok::<_, Report>((
-            FjallClient::open(&config).await?,
-            FjallClient::open(&config).await?,
+            FjallClient::open(&config, OwnedPartitions::default()).await?,
+            FjallClient::open(&config, OwnedPartitions::default()).await?,
         ))
     })?;
     assert_eq!(entries()?, 2, "each client opens its own subdirectory");
@@ -163,6 +164,24 @@ fn clients_own_fresh_directories_that_fjall_removes() -> Result<()> {
 
     assert_eq!(entries()?, 0, "fjall must remove every client directory");
     Ok(())
+}
+
+/// A memtable share is at most 64 MiB. The shares of `partitions` keyspaces
+/// never sum to more than the budget. Below the cap, they leave less than one
+/// byte per keyspace unused.
+#[test]
+fn prop_memtable_shares_split_the_budget() {
+    fn prop(kib: u32, partitions: u16) -> TestResult {
+        let Some(budget) = NonZeroU64::new(u64::from(kib) << 10_u32) else {
+            return TestResult::discard();
+        };
+        let share = memtable_share(ByteSize::new(budget), usize::from(partitions));
+        let keyspaces = u64::from(partitions.max(1));
+        let unused = budget.get().checked_sub(share * keyspaces);
+        let split = unused.is_some_and(|unused| share == 64 << 20_u32 || unused < keyspaces);
+        TestResult::from_bool(share <= 64 << 20_u32 && split)
+    }
+    QuickCheck::new().quickcheck(prop as fn(u32, u16) -> TestResult);
 }
 
 /// `owned_cache_size` sets fjall's block-cache capacity. `None` leaves the

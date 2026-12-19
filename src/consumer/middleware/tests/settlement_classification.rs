@@ -4,6 +4,7 @@
 //! against [`BypassedHandler`], whose classification is `Bypassed` for every
 //! result. A wrapper that always uses `Final` fails these rows.
 use super::*;
+use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::log::LogHandler;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::retry::RetryHandler;
@@ -13,6 +14,7 @@ use crate::consumer::middleware::tests::test_support::{
 };
 use crate::consumer::middleware::timeout::TimeoutHandler;
 use crate::consumer::middleware::{Settlement, SettlementHandler};
+use std::convert::Infallible;
 
 /// The pure pass-throughs (retry mid-stack, log, timeout, telemetry, the
 /// test pass-through) delegate both sides verbatim.
@@ -25,23 +27,17 @@ fn passthrough_wrappers_delegate_settlement() {
     {
         let ok: Result<(), SupportError> = Ok(());
         let err: Result<(), SupportError> = Err(SupportError(ErrorCategory::Permanent));
-        assert_eq!(W::settlement(ok.as_ref()), Settlement::Final, "{label} Ok");
+        // Over a Bypassed probe, both sides stay Bypassed, so the wrapper
+        // delegates and does not hardcode Final.
+        let sides = |settle: fn(Result<&(), &SupportError>) -> Settlement| {
+            [settle(ok.as_ref()), settle(err.as_ref())]
+        };
+        let (wrapped, probed) = (sides(W::settlement), sides(P::settlement));
+        assert_eq!(wrapped, [Settlement::Final; 2], "{label} over a final leaf");
         assert_eq!(
-            W::settlement(err.as_ref()),
-            Settlement::Final,
-            "{label} Err"
-        );
-        // Over a Bypassed probe, both sides stay Bypassed — the wrapper
-        // is delegating, not hardcoding Final.
-        assert_eq!(
-            P::settlement(ok.as_ref()),
-            Settlement::Bypassed,
-            "{label} probe Ok"
-        );
-        assert_eq!(
-            P::settlement(err.as_ref()),
-            Settlement::Bypassed,
-            "{label} probe Err"
+            probed,
+            [Settlement::Bypassed; 2],
+            "{label} over a bypassed probe"
         );
     }
 
@@ -62,8 +58,10 @@ fn passthrough_wrappers_delegate_settlement() {
 #[test]
 fn leaf_handler_is_final_on_both_sides() {
     type Subject = LeafHandler<ScriptedHandler>;
-    let ok: Result<(), SupportError> = Ok(());
-    let err: Result<(), SupportError> = Err(SupportError(ErrorCategory::Permanent));
+    let ok: Result<_, AttemptError<SupportError, (), Infallible>> = Ok(Flushed::default());
+    let err: Result<Flushed<(), ()>, _> = Err(AttemptError::<_, (), Infallible>::Handler(
+        SupportError(ErrorCategory::Permanent),
+    ));
     assert_eq!(Subject::settlement(ok.as_ref()), Settlement::Final);
     assert_eq!(Subject::settlement(err.as_ref()), Settlement::Final);
 }

@@ -10,13 +10,14 @@ use crate::consumer::middleware::defer::message::store::{
 use crate::consumer::middleware::defer::timer::store::{
     CassandraTimerDeferStoreProvider, MemoryTimerDeferStoreProvider,
 };
-use crate::consumer::storage::components::{cassandra, memory};
+use crate::consumer::storage::components::{cassandra, cassandra_defer, memory};
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
     CassandraStateProvider, ConsumerError, KeyedStateInputs, MemoryStateProvider,
 };
 use crate::error::ClassifyError;
-use crate::loader::{KafkaLoader, MemoryLoader, MessageLoader};
+use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::otel::SpanRelation;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -82,12 +83,12 @@ impl CellSource for MemoryCells {
 }
 
 impl<P: Projection> CommittedCellSource<P> for MemoryCells {
-    fn load<'a>(
-        &'a self,
-        id: &'a CollectionId,
-        cell: CellRef<'a>,
-    ) -> impl Future<Output = Result<Option<P::Payload>, Self::Error>> + Send + use<'a, P> {
-        ready(Ok(self.read_committed(id, cell).map(P::from_value)))
+    async fn load(
+        &self,
+        id: &CollectionId,
+        cell: CellRef<'_>,
+    ) -> Result<Option<P::Payload>, Self::Error> {
+        Ok(self.read_committed(id, cell).await.map(P::from_value))
     }
 
     fn load_many<'buf, 'a>(
@@ -97,7 +98,7 @@ impl<P: Projection> CommittedCellSource<P> for MemoryCells {
         batch: &'a ReadBatch<'buf>,
     ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
     {
-        ready(Ok(self.read_committed_many::<P>(id, section, batch)))
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(
@@ -122,7 +123,7 @@ impl<P: Projection> CommittedCellSource<P> for ScriptedCellSource {
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, Self::Error> {
-        let read = self.read_committed(id, cell);
+        let read = self.read_committed(id, cell).await;
         // The test barrier holds each reader after its read and before its
         // answer.
         self.meet().await;
@@ -136,7 +137,7 @@ impl<P: Projection> CommittedCellSource<P> for ScriptedCellSource {
         batch: &'a ReadBatch<'buf>,
     ) -> impl Future<Output = Result<Answers<Option<P::Payload>>, Self::Error>> + Send + use<'buf, 'a, P>
     {
-        ready(self.read_committed_many::<P>(id, section, batch))
+        self.read_committed_many::<P>(id, section, batch)
     }
 
     fn scan<'a>(
@@ -160,8 +161,11 @@ where
     type Publications: PublicationStore;
     /// Frozen descriptor-identity store.
     type Identities: DescriptorIdentityStore;
-    /// Message loader used by message-backed collections.
-    type Loader: MessageLoader<Payload = C::Payload>;
+    /// The loader that a message reference cell resolves through: a
+    /// [`MessageLoader`](crate::loader::MessageLoader), or `()` for a family
+    /// without one. A message cell names its loader type, so a read of it
+    /// compiles only over a family whose loader has that type.
+    type Loader: Clone + Send + Sync + 'static;
 
     /// Committed cell source.
     fn cells(&self) -> &Self::Cells;
@@ -169,7 +173,7 @@ where
     fn publications(&self) -> &Self::Publications;
     /// Descriptor-identity store.
     fn identities(&self) -> &Self::Identities;
-    /// Message loader.
+    /// The loader, or `()`.
     fn loader(&self) -> &Self::Loader;
 }
 
@@ -222,7 +226,7 @@ where
     S: CommittedCellSource<Values> + CommittedCellSource<Presence>,
     P: PublicationStore,
     I: DescriptorIdentityStore,
-    L: MessageLoader<Payload = C::Payload> + 'static,
+    L: Clone + Send + Sync + 'static,
 {
     type Cells = S;
     type Identities = I;
@@ -246,13 +250,17 @@ where
     }
 }
 
-/// Cassandra stores with a Kafka loader.
-pub type CassandraReaderBackend<C> = ReaderComponents<
+/// Cassandra stores with the message loader `L`.
+///
+/// The default loader is a [`KafkaLoader`]. With `L = ()`, the family has no
+/// loader and starts no Kafka client. A reader over it reads every cell type
+/// except a Kafka message reference.
+pub type CassandraReaderBackend<C, L = KafkaLoader<C>> = ReaderComponents<
     C,
     CassandraCellResources,
     CassandraPublicationStore,
     CassandraDescriptorIdentityStore,
-    KafkaLoader<C>,
+    L,
 >;
 
 /// In-memory stores and loader.
@@ -291,6 +299,14 @@ where
         )
         .await
     }
+
+    async fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> Result<(Self::Messages, Self::Timers), ConsumerError> {
+        cassandra_defer(&self.cells().session, cache_size, timer_spans).await
+    }
 }
 
 impl<C> ConsumerStorageBackend<C> for MemoryReaderBackend<C>
@@ -307,11 +323,10 @@ where
 
     async fn build_consumer_components(
         &self,
-        inputs: ConsumerStorageInputs,
+        _inputs: ConsumerStorageInputs,
         keyed_state: &KeyedStateInputs,
     ) -> Result<ComponentsOf<C, Self>, ConsumerError> {
         memory::<C>(
-            inputs,
             keyed_state,
             self.cells().clone(),
             self.publications().clone(),
@@ -319,6 +334,17 @@ where
             self.loader().clone(),
         )
         .await
+    }
+
+    fn defer_providers(
+        &self,
+        _cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send {
+        ready(Ok((
+            MemoryMessageDeferStoreProvider::new(),
+            MemoryTimerDeferStoreProvider::with_linking(timer_spans),
+        )))
     }
 }
 

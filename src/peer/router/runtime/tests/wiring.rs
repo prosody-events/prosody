@@ -38,6 +38,7 @@ use color_eyre::Report;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use std::convert::Infallible;
+use std::future::pending;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::slice::from_ref;
 use std::sync::Arc;
@@ -99,6 +100,7 @@ fn two_peer_clients_communicate_through_their_socket_addresses() -> Result<()> {
                 prepared,
                 opentelemetry::Context::new(),
                 RequestDeadline::from_unix_micros(4_102_444_800_000_000),
+                pending(),
             )
             .await;
             let stored = response

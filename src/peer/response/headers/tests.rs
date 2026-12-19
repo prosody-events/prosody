@@ -373,7 +373,7 @@ fn canonical_headers_parse_to_their_ids() -> color_eyre::Result<()> {
         ];
 
         assert_eq!(
-            parse_result_request(headers, &responder),
+            addressed(headers, &responder),
             Ok(Some(expected)),
             "{id_text} must parse to the frozen bytes"
         );
@@ -402,7 +402,7 @@ fn a_name_that_only_overlaps_the_responder_is_another_subsystem() -> color_eyre:
         ];
 
         assert_eq!(
-            parse_result_request(headers, &responder),
+            addressed(headers, &responder),
             Ok(None),
             "{awaited} is not this responder's name"
         );
@@ -425,12 +425,20 @@ fn each_rejection_has_a_distinct_label() -> color_eyre::Result<()> {
 fn parse(case: Case) -> color_eyre::Result<Result<Option<ResultRequest>, HeaderRejection>> {
     let responder = case.responder()?;
     let headers = case.headers();
-    Ok(parse_result_request(
+    Ok(addressed(
         headers
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_deref())),
         &responder,
     ))
+}
+
+/// Parses `headers` and derives the request that `responder` answers.
+fn addressed<'a>(
+    headers: impl IntoIterator<Item = (&'a str, Option<&'a [u8]>)>,
+    responder: &SubsystemName,
+) -> Result<Option<ResultRequest>, HeaderRejection> {
+    Ok(parse_result_request(headers)?.and_then(|request| request.addressed_to(responder)))
 }
 
 fn header(key: &str, value: &[u8]) -> (String, Option<Vec<u8>>) {

@@ -69,8 +69,9 @@ pub struct SlabTriggerTestInput {
 
 impl Arbitrary for SlabTriggerTestInput {
     fn arbitrary(g: &mut Gen) -> Self {
-        // Generate a slab size for this test (1 second to 7 days to avoid TTL overflow)
-        let slab_size = CompactDuration::new(u32::arbitrary(g).clamp(1, 604_800));
+        // Draw a slab size from 1 second to 7 days, which avoids TTL overflow.
+        // Do not clamp: a clamp maps most draws to 7 days.
+        let slab_size = CompactDuration::new(u32::arbitrary(g) % 604_800 + 1);
 
         // Generate 10-50 operations
         let op_count = (usize::arbitrary(g) % 40) + 10;
@@ -185,15 +186,12 @@ impl SlabTriggerModel {
     /// Gets triggers of a specific type from a slab in ascending order.
     #[must_use]
     pub fn get_by_type(&self, slab_id: SlabId, timer_type: TimerType) -> Vec<TriggerTuple> {
-        self.triggers
-            .get(&slab_id)
-            .map(|set| {
-                set.iter()
-                    .filter(|(tt, ..)| *tt == timer_type)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.triggers.get(&slab_id).map_or_default(|set| {
+            set.iter()
+                .filter(|(tt, ..)| *tt == timer_type)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Gets all triggers from a slab in ascending order.
@@ -201,8 +199,7 @@ impl SlabTriggerModel {
     pub fn get_all_types(&self, slab_id: SlabId) -> Vec<TriggerTuple> {
         self.triggers
             .get(&slab_id)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|set| set.iter().cloned().collect())
     }
 
     /// Returns all slab IDs present in the model.

@@ -15,8 +15,9 @@ use crate::state::order_codec::{KeyCodecError, OrderedKeyCodec, Utf8KeyCodec};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CELL_BATCH;
 use crate::state_reader::StateReader;
+use crate::test_util::TEST_RUNTIME;
 use color_eyre::Result;
-use futures::{TryStreamExt, executor::block_on, try_join};
+use futures::{TryStreamExt, try_join};
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -97,7 +98,7 @@ fn prop_borrowed_utf8_keys_address_maps_and_sets() -> Result<()> {
         // Reuse keys to test overwrites, removals, and duplicate batch
         // positions.
         let keys: Vec<_> = keys.iter().cycle().take(MAX_KEYS).cloned().collect();
-        block_on(async {
+        TEST_RUNTIME.block_on(async {
             for limit in [0, 128] {
                 Box::pin(check(&operations, &keys, limit)).await?;
             }
@@ -262,7 +263,7 @@ async fn check_map<S: WritableStateSession>(
                 .await?,
             vec![(edge.clone(), model[edge].clone())]
         );
-        assert!(
+        assert_eq!(
             handle
                 .keys()
                 .reverse()
@@ -270,8 +271,8 @@ async fn check_map<S: WritableStateSession>(
                 .before(edge.as_str())
                 .stream()
                 .try_collect::<Vec<_>>()
-                .await?
-                .is_empty()
+                .await?,
+            Vec::<String>::new()
         );
     }
     assert_eq!(
@@ -401,8 +402,8 @@ async fn check_readers(
             )?;
             assert_eq!(entries, vec![(edge.clone(), model[edge].clone())]);
             assert_eq!(members, vec![edge.clone()]);
-            assert!(map_excluded.is_empty());
-            assert!(set_excluded.is_empty());
+            assert_eq!(map_excluded, Vec::<String>::new());
+            assert_eq!(set_excluded, Vec::<String>::new());
             Ok(())
         },
     )

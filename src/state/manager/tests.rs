@@ -3,18 +3,18 @@
 
 use super::*;
 use crate::codec::JsonCodec;
-use crate::error::ErrorCategory;
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::backend::AdmissionChecks;
 use crate::state::cell::Values;
 use crate::state::fjall::test_db::cold_marker_checks;
 use crate::state::marker::decode_marker_payload;
 use crate::state::marker::{EventMarker, MarkerVersion};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::session::Promoted;
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{MemoryDeduplicationStore, evidence, run_admit_soundness};
 use crate::state::{CollectionId, CollectionRef, StateName, StateType};
+use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::Trigger;
 use crate::timers::store::adapter::TableAdapter;
@@ -76,9 +76,12 @@ async fn legacy_and_timer_residue(value: u8, mode: u8) -> Result<bool> {
         (),
     );
     let timer_store = memory_store(test_segment("admit", 300_u32));
-    let (stream, timers, shutdown) =
-        setup_timer_manager_with_store(timer_store.clone(), ShutdownPhase::default()).await?;
-    let _stream = stream;
+    let (_stream, timers, shutdown) = setup_timer_manager_with_store(
+        timer_store.clone(),
+        ShutdownPhase::default(),
+        &Telemetry::new(),
+    )
+    .await?;
     let time = CompactDateTime::now()?.add_duration(CompactDuration::new(30))?;
     let trigger = Trigger::with_tag(
         key.key.clone(),
@@ -130,11 +133,7 @@ async fn legacy_and_timer_residue(value: u8, mode: u8) -> Result<bool> {
     );
     ensure!(checks.contains(&key.key).await?);
     ensure!(store.marker_state(collection.id()).await?.staged.is_none());
-    let expected = bytes(if committed {
-        value
-    } else {
-        value.wrapping_add(1)
-    });
+    let expected = bytes(value.wrapping_add(u8::from(!committed)));
     ensure!(
         CellRead::<Values>::read(&store, collection.id(), value_cell().as_ref())
             .await?
@@ -280,17 +279,19 @@ async fn legacy_deregistration(value: u8) -> Result<()> {
     Ok(())
 }
 
-/// Failed stages and repaired promotes remove the admission proof.
-async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
-    use crate::codec::JsonCodec;
-    use crate::state::descriptor::value_state;
+/// A rejected stage and a promote that shutdown stops remove the admission
+/// proof. A complete promote keeps it.
+async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
     use crate::state::registry::CollectionDef;
-    use crate::state::session::{Finalized, sealed::StateLifecycle};
+    use crate::state::session::StageResult;
+    use crate::state::session::sealed::restore;
     use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
+    use crate::state::tests::support::stage_one_attempt;
     use crate::timers::test_support::setup_timer_manager;
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
 
+    let outcome = mode % 3;
     let raw = MemoryCellStore::new(MemoryCells::new());
     let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
     let checks = cold_marker_checks()?;
@@ -334,39 +335,28 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
                 .seed(StateType::Application, name, &value_cell(), Some(&[value]))
                 .await;
         }
-        if mode.is_multiple_of(4) {
+        let rejected = outcome == 0;
+        if rejected {
             cell.set_poison(Some(Poison::WriteProvisional(
                 names[0].clone(),
                 ErrorCategory::Permanent,
             )));
         }
-        let finalized = session.finalize().await;
-        if mode.is_multiple_of(4) {
-            ensure!(finalized.is_err());
+        let alert = RetryAlert::default();
+        let stage = stage_one_attempt(&session).await?;
+        if rejected {
+            ensure!(matches!(stage, StageResult::Rejected(_)));
+            ensure!(restore(Some(stage), &alert, || false).await.is_some());
         } else {
-            let Finalized::Staged(staged) = finalized? else {
+            let StageResult::Staged(staged) = stage else {
                 return Ok(false);
             };
-            if mode % 4 == 1 {
-                cell.set_poison(Some(Poison::Collection(
-                    names[0].clone(),
-                    ErrorCategory::Permanent,
-                )));
-            }
-            match staged.promote(|| mode % 4 == 2).await {
-                Promoted::Complete => ensure!(mode % 4 == 3),
-                Promoted::Torn(rejected) => {
-                    ensure!(mode % 4 == 1);
-                    ensure!(rejected.abort(|| false).await);
-                }
-                Promoted::Abandoned => ensure!(mode % 4 == 2),
-                Promoted::Rejected(_) => return Ok(false),
-            }
+            ensure!(staged.promote(&alert, || outcome == 1).await.is_some() == (outcome == 2));
         }
         cell.set_poison(None);
         ensure!(
-            checks.contains(&key.key).await? == (mode % 4 == 3),
-            "a failed settle retained its admission proof"
+            checks.contains(&key.key).await? == (outcome == 2),
+            "a stage result that did not promote kept its admission proof"
         );
         ensure!(
             manager
@@ -384,9 +374,9 @@ async fn run_settle_proof(mode: u8, value: u8) -> Result<bool> {
 }
 
 #[test]
-fn prop_settle_preserves_admission_proof() {
+fn prop_only_a_complete_promote_keeps_admission_proof() {
     fn property(mode: u8, value: u8) -> Result<bool> {
-        TEST_RUNTIME.block_on(run_settle_proof(mode, value))
+        TEST_RUNTIME.block_on(run_admission_proof(mode, value))
     }
     QuickCheck::new().quickcheck(property as fn(u8, u8) -> Result<bool>);
 }
@@ -403,7 +393,7 @@ async fn retire_timer_residue(
     use color_eyre::eyre::ensure;
     use uuid::Uuid;
     let retire_replacement = value & 1 != 0;
-    retirement_trace(
+    Box::pin(retirement_trace(
         mode,
         i32::from(value),
         retire_replacement,
@@ -436,7 +426,7 @@ async fn retire_timer_residue(
             ensure!(manager.admit(key.key, &timers, &shutdown).await == Admission::Fresh);
             Ok(())
         },
-    )
+    ))
     .await?;
     Ok(())
 }

@@ -1,7 +1,9 @@
 use std::error::Error as StdError;
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::consumer::DemandType;
+use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::error::ClassifyError;
@@ -117,7 +119,7 @@ use crate::timers::Trigger;
 ///
 /// 1. **Forward the handler methods.** The stack calls middleware
 ///    [`on_message`](Self::on_message) for messages and excise records. Apply
-///    the same message policy to both record types. The leaf adapter calls the
+///    the same message policy to both record types. The leaf handler calls the
 ///    user's matching method. Forward timers through
 ///    [`on_timer`](Self::on_timer). Implement [`on_excise`](Self::on_excise)
 ///    because the trait requires it. Cascade `shutdown` to the inner handler.
@@ -154,7 +156,7 @@ use crate::timers::Trigger;
 /// re-dispatch on the next poll, which produces a new invocation with
 /// its own apply hook). [`retry`] owns the only other `EventHandler`
 /// boundary; both route their final outcome through the shared `settle`
-/// durability sequence (see
+/// boundary (see
 /// [`crate::consumer::middleware::FallibleEventHandler`]).
 ///
 /// [`EventHandler`]: crate::consumer::EventHandler
@@ -378,9 +380,9 @@ pub trait FallibleHandler: Send + Sync + 'static {
 
 /// Selects a record-dispatch method of a [`FallibleHandler`].
 ///
-/// [`OnMessage`] selects `on_message` and [`OnExcise`] selects `on_excise`.
-/// A pass-through middleware writes one `handle::<H, _>` body for both
-/// record types instead of two duplicated arms.
+/// [`OnMessage`] selects `on_message`, and [`OnExcise`] selects `on_excise`.
+/// A pass-through middleware writes one `handle::<H, _>` body for both of
+/// them instead of duplicated arms.
 ///
 /// Ruling: the folded helpers add one monomorphized future layer per
 /// middleware. The layer allocates nothing and costs a few poll matches;
@@ -399,6 +401,10 @@ where
     ) -> impl Future<Output = Result<H::Output, H::Error>> + Send
     where
         C: EventContext<Payload = H::Payload>;
+
+    /// Shares the decoded record of `message` as the record kind this method
+    /// handles.
+    fn decoded(message: &ConsumerMessage<Self::MessagePayload>) -> DecodedRecord<H::Payload>;
 }
 
 pub(crate) struct OnMessage;
@@ -420,6 +426,10 @@ where
     {
         handler.on_message(context, message, demand_type)
     }
+
+    fn decoded(message: &ConsumerMessage<H::Payload>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Message(Arc::clone(message.value()))
+    }
 }
 
 pub(crate) struct OnExcise;
@@ -440,5 +450,9 @@ where
         C: EventContext<Payload = H::Payload>,
     {
         handler.on_excise(context, message, demand_type)
+    }
+
+    fn decoded(message: &ConsumerMessage<()>) -> DecodedRecord<H::Payload> {
+        DecodedRecord::Excise(Arc::clone(message.value()))
     }
 }

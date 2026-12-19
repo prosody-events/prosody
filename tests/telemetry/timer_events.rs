@@ -287,11 +287,16 @@ async fn timer_cancelled_event_on_kafka() -> Result<()> {
 
         let telemetry_consumer = create_telemetry_consumer(&telemetry_topic)?;
 
+        // A handler call holds its timer calls until the call succeeds, so
+        // the schedule and the cancel come from two messages of one key.
         client
-            .send(source, "cancel-key", json!({"v": 1_i32}))
+            .send(source, "cancel-key", json!({"step": 1_i32}))
             .await?;
+        let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
-        // Wait for message handler to complete (schedule + cancel inside)
+        client
+            .send(source, "cancel-key", json!({"step": 2_i32}))
+            .await?;
         let _ = timeout(RECEIVE_TIMEOUT, msg_rx.recv()).await?;
 
         let events = collect_events_for_key(

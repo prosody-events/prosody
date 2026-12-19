@@ -5,9 +5,110 @@ mod ttl_drift;
 
 use super::*;
 use crate::cassandra::{CassandraConfiguration, CassandraStore};
+use crate::consumer::middleware::defer::timer::store::{
+    TimerDeferStore, TimerRetryCompletionResult,
+};
 use crate::test_util::TEST_KEYSPACE;
 use crate::{ConsumerGroup, Partition, Topic};
 use chrono::Utc;
+
+/// Test helper methods on the store. The test modules use them to read raw
+/// Cassandra partition state and to seed legacy fixtures.
+impl CassandraTimerDeferStore {
+    /// Reads `next_timer` UDT directly from Cassandra for I1/I4 invariant
+    /// assertions.
+    async fn read_next_timer_for_invariant_check(
+        &self,
+        key: &Key,
+    ) -> color_eyre::Result<Option<(CompactDateTime, HashMap<String, String>)>> {
+        let segment_id = self
+            .segment_id()
+            .await
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        let result = self
+            .session()
+            .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
+            .await?;
+        let row = result.into_rows_result()?.maybe_first_row::<StaticRow>()?;
+        Ok(row.and_then(|(udt_opt, ..)| udt_opt.map(|udt| (udt.time, udt.span))))
+    }
+
+    /// Reads the raw partition state for the no-orphan invariant: any
+    /// clustering row, the static `next_timer`, and the static
+    /// `retry_count`. Returns `(has_clustering, next_timer_set,
+    /// retry_count_set)`.
+    async fn read_partition_liveness_for_invariant_check(
+        &self,
+        key: &Key,
+    ) -> color_eyre::Result<(bool, bool, bool)> {
+        let segment_id = self
+            .segment_id()
+            .await
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+
+        let static_row = self
+            .session()
+            .execute_unpaged(&self.queries.get_next_static, (&segment_id, key.as_ref()))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<StaticRow>()?;
+        let (next_set, rc_set) = match static_row {
+            None => (false, false),
+            Some((udt_opt, rc_opt, ..)) => (udt_opt.is_some(), rc_opt.is_some()),
+        };
+
+        let probe = self
+            .session()
+            .execute_unpaged(&self.queries.probe_min, (&segment_id, key.as_ref()))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<ProbedRow>()?;
+        let has_clustering = matches!(probe, Some((Some(_), ..)));
+
+        Ok((has_clustering, next_set, rc_set))
+    }
+
+    /// Seeds a pre-migration legacy partition for tests: inserts clustering
+    /// rows without touching `next_timer`, and optionally sets a static
+    /// `retry_count`. Invalidates the cache so subsequent reads hit the DB
+    /// and exercise the lazy on-read repair path.
+    pub(crate) async fn seed_legacy_for_test(
+        &self,
+        key: &Key,
+        clustering_times: &[CompactDateTime],
+        retry_count: Option<u32>,
+    ) -> color_eyre::Result<()> {
+        let segment_id = self
+            .segment_id()
+            .await
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        let base_ttl = self.store.base_ttl();
+
+        for &time in clustering_times {
+            let ttl = self.store.calculate_ttl(time);
+            let span_map: HashMap<String, String> = HashMap::new();
+            self.session()
+                .execute_unpaged(
+                    &self.queries.insert_deferred_timer_without_retry_count,
+                    (&segment_id, key.as_ref(), time, &span_map, None::<i32>, ttl),
+                )
+                .await?;
+        }
+
+        if let Some(rc) = retry_count {
+            let rc_i32: i32 = rc.try_into().unwrap_or(i32::MAX);
+            self.session()
+                .execute_unpaged(
+                    &self.queries.update_retry_count,
+                    (base_ttl, rc_i32, &segment_id, key.as_ref()),
+                )
+                .await?;
+        }
+
+        self.cache.remove(key);
+        Ok(())
+    }
+}
 
 /// A unique, prefix-tagged key. The prefix tags which test seeded a row in
 /// the shared `prosody_test` keyspace; the uuid suffix keeps runs isolated.
@@ -22,7 +123,7 @@ fn future_time(offset_secs: u32) -> CompactDateTime {
     CompactDateTime::from(now.saturating_add(offset_secs))
 }
 
-pub(super) async fn build_test_store() -> color_eyre::Result<CassandraTimerDeferStore> {
+pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDeferStore> {
     let config = CassandraConfiguration::builder()
         .nodes(vec!["localhost:9042".to_owned()])
         .keyspace(TEST_KEYSPACE.to_owned())
@@ -42,7 +143,7 @@ pub(super) async fn build_test_store() -> color_eyre::Result<CassandraTimerDefer
         queries,
         segment,
         SpanRelation::default(),
-        1_024,
+        SharedCache::new(1_024).assignment(),
     ))
 }
 

@@ -23,8 +23,8 @@ pub enum CassandraTriggerStoreError {
     #[error("database error: {0:#}")]
     Database(#[from] CassandraStoreError),
 
-    /// Invalid segment version value.
-    #[error("Invalid segment version: {0:#}")]
+    /// A segment version that this release does not know.
+    #[error(transparent)]
     InvalidSegmentVersion(#[from] InvalidSegmentVersionError),
 
     /// Slab size mismatch during segment insertion.

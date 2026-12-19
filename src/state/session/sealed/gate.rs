@@ -8,38 +8,43 @@ use std::time::Duration;
 use tokio::sync::{Mutex as TokioMutex, MutexGuard};
 use tokio::time::timeout;
 
-/// How long a settle-boundary gate acquire waits between rate-limited
-/// warnings while a still-running session op holds the gate.
+/// How long a close of the state waits between rate-limited warnings while a
+/// still-running session op holds the gate.
 const GATE_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Settle-boundary gate waits that crossed a warn interval, bumped once per
-/// tick (see [`SessionGate::close`]).
+/// Counts each wait for the session gate at a close of the state that lasts
+/// past a warn interval. The attempt stage and settle both close the state.
+/// It adds one for each warn tick. See [`SessionGate::acquire`].
 static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter("prosody")
         .u64_counter("prosody.state.settle_gate_waits")
-        .with_description("Settle-boundary session-gate waits past a warn interval")
+        .with_description(
+            "Waits for the session gate at a close of the state that last past a warn interval",
+        )
         .with_unit("{wait}")
         .build()
 });
 
-/// The per-event **session operation gate** — the in-handler leg of KV4 (a
-/// read-back fill can never overwrite a newer write-through; the invariant
-/// lives on [`Cached`](crate::state::cached::Cached)'s module doc).
+/// The per-event **session operation gate**. It gives the handler its part of
+/// the cache invariant on [`Cached`](crate::state::cached::Cached): a
+/// read-back fill never overwrites a newer write-through.
 ///
-/// One gate per event session, acquired by every collection-handle
-/// operation for its **whole body**: a `get` holds it from the overlay
-/// check through the fill's publish; `commit()` across snapshot →
-/// durable write → drain; `set`/`remove`/`clear` across their
-/// entry-and-meta updates. `join!`-ed ops therefore execute in *some*
+/// One gate per event session. Every collection-handle operation acquires it
+/// for its **whole body**. A `get` holds it from the overlay check to the
+/// publish of the fill. `commit()` holds it across the batch flush, the
+/// stage, the promote, and the drain.
+///
+/// `set`, `remove`, and `clear` hold it across their entry and metadata
+/// updates. So `join!`-ed ops run in *some*
 /// serial order. That order prevents two lost updates: a concurrent `set`
-/// inside `commit()`'s snapshot-to-drain window, and concurrent member
+/// inside `commit()`'s stage-to-drain window, and concurrent member
 /// writes that update the same map or set keyset.
 ///
 /// **A stream acquires the gate at init and once per chunk**, each permit
 /// dropped before the next; every other public op acquires it once for its
 /// whole body. Nothing beneath a public wrapper re-acquires while holding —
 /// a tokio `Mutex` is not reentrant, so an internal re-acquire is a
-/// deadlock the KV4 pins would surface as a hang.
+/// deadlock that the cache tests would show as a hang.
 ///
 /// **Streams hold the gate only per chunk (`StreamYieldFree`).** A
 /// point-get stream covers a sub-threshold deque window, or a `Tracked` map
@@ -59,107 +64,76 @@ static SETTLE_GATE_WAITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// residue resolution. A concurrent mid-stream `commit()` on a scanned
 /// cell is therefore never clobbered.
 ///
-/// A mutator that races a live stream (`join!`, or a handler that mutates
-/// its own collection between stream items) waits at most one chunk fetch
-/// and resolve, never a whole materialization. Settle's closure acquire
-/// queues FIFO the same way.
+/// A mutator that runs beside a live stream waits at most one chunk fetch and
+/// resolve. It never waits for the whole stream. A close queues FIFO the same
+/// way.
 ///
-/// **The gate also closes the session lifecycle**: settle acquires it once
-/// via [`close`](Self::close) and marks the session `Closed`, holding
-/// the permit across the whole durability sequence. After closure,
-/// mutators error [`StateAccessError::SessionClosed`] (checked *after*
-/// acquiring, so an op parked behind the closing settle errors instead
-/// of mutating a session the boundary already snapshotted) while reads
-/// still proceed — they serialize after settle and observe
-/// fully-settled state, preserving the post-settle apply-hook read
-/// contract.
+/// **The gate orders the close of the state.** `close_state` takes the gate,
+/// then closes the state in the attempt gate's lifecycle. The attempt stage at
+/// the end of a successful attempt holds the permit across the stage. Settle
+/// closes the state again. It holds the permit across the promote, the dedup
+/// record, and the source commit.
 ///
-/// **The one forbidden pattern** (futurelock): never hold a session-op
-/// future alive but un-polled while issuing more session ops — drop it
-/// instead. *Dropping* a session-op future is always safe (a dropped
-/// waiter leaves the FIFO queue; a granted-then-dropped guard
-/// releases), and is pinned by the cancel-safety test. An
-/// alive-but-un-polled future that was granted the gate wedges every
-/// later op, including settlement — settle warns loudly past
-/// [`GATE_WARN_INTERVAL`] but **never** proceeds without the gate (settling
-/// around a still-executing op would snapshot a half-applied session).
+/// The batch `Lifecycle` says what each handle may do after the close. An op
+/// checks it after the op acquires the gate. So an op that waited for the
+/// close does not change a session that the stage already read. A read
+/// between the attempt stage and settle projects the committed value of each
+/// staged cell.
 ///
-/// A second shape — **detaching** a session clone, handle, or scan stream
-/// into a task, an un-awaited future, or a foreign promise that outlives
-/// the handler attempt that spawned it — is an **enforced error on every
-/// op**, not a convention. Session handles are `Clone + 'static`, but the
-/// gate only serializes ops *within* one event's dispatch. Between retry
-/// attempts the gate is Open (closure happens only at settle), so a leaked
-/// clone's `set` after an attempt boundary could otherwise join the next
-/// attempt's transaction. The attempt boundary
-/// ([`StateLifecycle::reset`]) bumps the session epoch under this gate. A
-/// detached clone keeps its stale pin. The leak therefore errors at the
-/// point its op takes effect. This holds uniformly across the whole
-/// surface: `Terminated` on a crossed attempt boundary, and
-/// `SessionClosed` in the post-settle hook window. Three seams enforce it:
+/// **The one forbidden pattern** is futurelock. Never hold a session-op future
+/// without polling it while you issue more session ops. Drop it instead.
+/// Dropping a session-op future is always safe. A dropped waiter leaves the
+/// FIFO queue, and a dropped guard releases the gate. The cancel-safety test
+/// checks this.
 ///
-/// * **handle ops** (`get`/`set`/`clear`/…) — the pin compare in `ensure_live`
-///   / `mutate_permit`'s ordered admission;
-/// * **apply-hook mutations** past the settle window — the closed gate and
-///   attempt teardown;
-/// * **scans and streams** — the managed stream fence adapter (`fenced` in
-///   `crate::state::collection::stream`), which runs the engine fence after
-///   every stream completion, so a leaked stream errors at its next emission
-///   and no buffered item crosses the boundary.
+/// A live future that holds the gate and is not polled blocks every later op,
+/// including the attempt stage and settlement. Each of them warns after
+/// [`GATE_WARN_INTERVAL`]. None of them proceeds without the gate, because a
+/// stage around a running op would snapshot a half-applied session.
 ///
-/// Keep every session op inside the handler future that owns the event all
-/// the same; the fence is the backstop, not a license to detach.
+/// A second shape is **detaching** a session clone, handle, or scan stream
+/// into a task that outlives its scope. A detached clone fails where it takes
+/// effect, per the attempt gate's lifecycle. A stream checks at each
+/// emission, so no buffered item crosses the end of its scope. Do not detach
+/// on purpose. The lifecycle only limits the harm.
 ///
 /// Perf posture: uncontended for any handler that does not `join!` its
 /// session ops — one uncontended tokio `Mutex` lock per op; the gate
 /// adds no other RAM structure.
 pub struct SessionGate {
-    inner: TokioMutex<SessionPhase>,
-}
-
-/// Whether the session still accepts mutators, guarded by the gate's mutex.
-enum SessionPhase {
-    /// The handler is (or may still be) running; all ops proceed.
-    Open,
-    /// The settle boundary closed the session; mutators error, reads
-    /// proceed.
-    Closed,
+    inner: TokioMutex<()>,
 }
 
 impl SessionGate {
-    /// A fresh, open gate for one event session.
+    /// A fresh gate for one event session.
     pub(crate) fn new() -> Self {
         Self {
-            inner: TokioMutex::new(SessionPhase::Open),
+            inner: TokioMutex::new(()),
         }
     }
 
-    /// Acquires the gate for a read. No closure check: reads stay legal
-    /// after settlement closes the session (the apply hooks read
-    /// state through it), serializing after the settle so they
-    /// observe fully-settled state.
-    pub(crate) async fn read(&self) -> OpPermit<'_> {
-        OpPermit(self.inner.lock().await)
+    /// Acquires the gate for one operation.
+    pub(crate) async fn lock(&self) -> OpPermit<'_> {
+        OpPermit {
+            _guard: self.inner.lock().await,
+        }
     }
 
-    /// Closes the session for settlement: acquires the gate once, marks the
-    /// phase `Closed`, and returns the held permit — the settle boundary
-    /// retains it across the whole durability sequence and drops it just
-    /// before the apply hooks fire.
+    /// Acquires the gate for a close of the state, and returns the held
+    /// permit. The attempt stage holds it across the stage. The settle
+    /// boundary holds it until just before the apply hooks fire.
     ///
-    /// Pins ONE lock future and warns against `&mut` of it per
-    /// [`GATE_WARN_INTERVAL`] tick (`warn_tick` receives the seconds
-    /// waited; the caller tags it with the event and key) —
-    /// re-issuing `lock()` per tick would forfeit FIFO position and
-    /// could starve settlement. It never proceeds without the gate,
-    /// whatever the wait: a diagnosable wedge beats snapshotting a
-    /// half-applied session. Idempotent: a second close (retry's
-    /// `abandon` after settle's own) re-acquires and re-marks `Closed`.
-    pub(crate) async fn close(&self, mut warn_tick: impl FnMut(u64)) -> OpPermit<'_> {
+    /// Creates one lock future and polls it again after each
+    /// [`GATE_WARN_INTERVAL`]. `warn_tick` receives the seconds waited, and the
+    /// caller adds the event and key. A new `lock()` call per tick would lose
+    /// the FIFO position and could starve the close. The close never proceeds
+    /// without the gate, because a stuck gate is easier to diagnose than a
+    /// half-applied snapshot.
+    pub(crate) async fn acquire(&self, mut warn_tick: impl FnMut(u64)) -> OpPermit<'_> {
         let lock = self.inner.lock();
         tokio::pin!(lock);
         let mut waited = 0u64;
-        let mut guard = loop {
+        let guard = loop {
             match timeout(GATE_WARN_INTERVAL, lock.as_mut()).await {
                 Ok(guard) => break guard,
                 Err(_elapsed) => {
@@ -169,8 +143,7 @@ impl SessionGate {
                 }
             }
         };
-        *guard = SessionPhase::Closed;
-        OpPermit(guard)
+        OpPermit { _guard: guard }
     }
 }
 
@@ -180,32 +153,24 @@ impl SessionGate {
 /// journal-replay sinks (`stage_cell` and `stage_section_clear`) demand
 /// `&OpPermit<'_>`, so "forgot to acquire the gate" and "let the acquire
 /// outlive the op" cannot compile. The same type is both the owner
-/// engine's read state and the hold [`SessionGate::close`] returns, and a
+/// engine's read state and the permit [`SessionGate::acquire`] returns, and a
 /// mutator's [`MutatePermit`] derefs to it. The read-vs-mutate split
-/// encodes the gate's closure
-/// check, **not** shared-vs-exclusive access: both permits are
-/// exclusive holds (a session read is not pure — a point-get miss does
-/// durable read-repair and publishes a cache fill, which KV4's
-/// fill-vs-write-through exclusion assumes runs under full
-/// mutual exclusion). [`SessionGate`] owns the conventional half of the
+/// encodes write admission, **not** shared-vs-exclusive access: both permits
+/// are exclusive permits. A session read is not pure. A point-get miss does
+/// durable read-repair and publishes a cache fill. The cache invariant on
+/// `Cached` requires that a read-back fill never overwrites a newer
+/// write-through. That invariant assumes that this runs under full mutual
+/// exclusion. [`SessionGate`] owns the conventional half of the
 /// contract: one acquire per public op, no re-acquire beneath it, same
 /// session.
-pub struct OpPermit<'a>(MutexGuard<'a, SessionPhase>);
-
-impl OpPermit<'_> {
-    /// Whether the settle boundary has closed the session — consulted by
-    /// the session's `rollback`, whose infallible contract answers a closed
-    /// session with `NoOp` instead of an error.
-    pub(crate) fn is_closed(&self) -> bool {
-        matches!(*self.0, SessionPhase::Closed)
-    }
+pub struct OpPermit<'a> {
+    _guard: MutexGuard<'a, ()>,
 }
 
 /// A held gate permit that additionally witnesses a session **mutation**.
 ///
 /// Minted only through [`Self::witness`], from a held read permit once the
-/// caller has sequenced the mutator admission order (pin → closed →
-/// termination — see the session's `mutate_permit`). The write engine's
+/// caller has applied the session's `check_write_admission`. The write engine's
 /// `validate_write` and journal `apply`
 /// (`crate::state::collection::owner`) demand `&MutatePermit<'_>`, which is
 /// the owner engine's write state. A read permit at a write does not
@@ -223,7 +188,7 @@ pub struct MutatePermit<'a>(OpPermit<'a>);
 impl<'a> MutatePermit<'a> {
     /// Wraps a held read permit as a mutation witness. The caller (the
     /// session's `mutate_permit`) has already sequenced the
-    /// pin/closed/termination admission checks under this same permit, so
+    /// scope/closed/termination admission checks under this same permit, so
     /// possessing a `MutatePermit` proves the session admitted the
     /// mutation.
     pub(in crate::state) fn witness(permit: OpPermit<'a>) -> Self {
@@ -242,6 +207,7 @@ impl<'a> Deref for MutatePermit<'a> {
     }
 }
 
+// `WriteEngine::WriteInner` requires `DerefMut`, so keep this impl.
 impl<'a> DerefMut for MutatePermit<'a> {
     fn deref_mut(&mut self) -> &mut OpPermit<'a> {
         &mut self.0

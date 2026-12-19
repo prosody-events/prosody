@@ -168,14 +168,13 @@ impl<'a, S: WritableStateSession, L> WriteOperation<'a, S, L> {
     /// The held write admission excludes the settle boundary's close and the
     /// attempt boundary's reset between the fence and the replay. No partially
     /// replayed invocation is observable. The fence samples termination once.
-    /// Teardown is not gated, and
-    /// [`EventStateScope`](crate::state::manager::EventStateScope) owns that
-    /// residual.
+    /// The end of an event discards under the gate, so no discard comes
+    /// between the fence and the replay.
     ///
     /// # Errors
     ///
-    /// The final fence's refusal: a stale attempt, a closed session, or
-    /// termination. Nothing is replayed in that case.
+    /// The final fence's refusal: a handle whose scope ended, a closed session,
+    /// or termination. Nothing is replayed in that case.
     pub(super) fn merge(self) -> Result<(), StateAccessError> {
         let session = self.collection.session();
         let (state_type, name) = (self.collection.state_type(), self.collection.name());

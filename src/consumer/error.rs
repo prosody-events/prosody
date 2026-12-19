@@ -1,5 +1,6 @@
 //! Errors raised while building and running a consumer.
 
+use crate::consumer::config::StartupError;
 use crate::consumer::middleware::defer::DeferInitError;
 use crate::consumer::middleware::monopolization::MonopolizationInitError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
@@ -29,6 +30,11 @@ pub enum ConsumerError {
     /// Indicates invalid consumer configuration.
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),
+
+    /// The configuration breaks one or more rules that the consumer checks
+    /// before it starts.
+    #[error("the consumer cannot start: {0}")]
+    Startup(#[from] StartupError),
 
     /// Indicates an invalid event type pattern.
     #[error("invalid allowed events pattern: {0:#}")]
@@ -220,9 +226,8 @@ pub enum KeyedStateInitError {
     #[error("published keyed state with in-memory storage requires mock mode")]
     PublishedMemoryStorage,
 
-    /// Broker metadata cannot supply a partition count for a subscribed topic,
-    /// so the consumer has no complete routing set to publish.
-    #[error("cannot build the keyed-state routing set: {0}")]
+    /// The consumer cannot build a routing row for a subscribed topic.
+    #[error("cannot build the keyed-state routing rows: {0}")]
     Routing(#[from] RoutingError),
 
     /// Keyed-state collections were registered on the low-level
@@ -238,7 +243,7 @@ pub enum KeyedStateInitError {
     StateUnsupported,
 }
 
-/// Why broker metadata cannot supply a subscribed topic's partition count.
+/// Why the consumer cannot build a routing row for a subscribed topic.
 #[derive(Debug, Error)]
 pub enum RoutingError {
     /// The subscribed name is a `^` pattern. A pattern has no fixed topic set,

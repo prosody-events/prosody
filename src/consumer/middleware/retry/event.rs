@@ -1,11 +1,13 @@
 use std::future::Future;
 
 use super::{
-    ConsumerMessage, DemandType, EventContext, EventHandler, Keyed, Resolution, RetryHandler,
-    SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, log_message_failure,
-    log_timer_failure, settle,
+    ConsumerMessage, DemandType, EventContext, EventHandler, Keyed, Layer, Resolution,
+    RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::{One, abort};
+use crate::error::RetryAlert;
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -19,28 +21,16 @@ async fn process_record<T, C, Q, F, Fut>(
     Fut: Future<Output = Result<T::Output, T::Error>>,
     T: SettlementHandler,
 {
-    let topic = message.topic();
-    let partition = message.partition();
-    let key = message.key().to_owned();
     let offset = message.offset();
     let (message, uncommitted) = message.into_inner();
     let (resolution, final_ctx) = handler
         .run(
             context,
             demand_type,
-            None,
+            Layer::Outermost(&handler.aborts.message),
             |ctx, dt| dispatch(ctx, message.clone(), dt),
             |ctx, error| handler.handler.after_abort(ctx, Err(error)),
-            |reason| {
-                log_message_failure(
-                    topic.as_ref(),
-                    partition,
-                    key.as_ref(),
-                    offset,
-                    &reason,
-                    "; discarding message",
-                );
-            },
+            |failure| handler.log_message(message.key(), offset, failure),
         )
         .await;
     finish(handler, final_ctx, uncommitted, resolution).await;
@@ -56,17 +46,45 @@ async fn finish<T, C, G>(
     G: Uncommitted + Send,
     T: SettlementHandler,
 {
-    // Settle on the FINAL dispatch context (a fresh re-pinned Arc for a
+    // Settle on the FINAL dispatch context (a fresh redispatched Arc for a
     // retried event), not the original `context`: a leaked attempt-1 clone
     // could have invalidated the original's shared Arc, which would strand
     // the real attempt's dirty overlay at settle.
     match resolution {
-        Resolution::Commit(result) => settle(handler, final_ctx, uncommitted, result).await,
-        Resolution::Abort(error) => {
-            // Terminal abort: nothing staged (the receipt never minted),
-            // and abandon touches no state.
-            abandon(handler, final_ctx, uncommitted, Err(error)).await;
+        Resolution::Commit(result) => {
+            settle(handler, final_ctx, One(uncommitted, result)).await;
         }
+        Resolution::Abort(error) => {
+            // Abort, from a terminal error or shutdown: abandon leaves any
+            // stage result to admission.
+            abandon(handler, final_ctx, abort([uncommitted], [Err(error)])).await;
+        }
+    }
+}
+
+/// A run is one attempt. A failed call ends the run by the failure rule of
+/// the dedup fold, and each message that runs alone then gets its own
+/// retries. The dispatch of the run logs a run that a terminal error
+/// abandons, because the layers of a stack can nest. It logs through the
+/// abort alert of this layer. This layer is the outermost retry layer,
+/// because it does not delegate.
+impl<T> RunHandler for RetryHandler<T>
+where
+    T: RunHandler,
+{
+    fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handler.on_run(context, run)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.message)
     }
 }
 
@@ -115,10 +133,10 @@ where
             .run(
                 context,
                 demand_type,
-                None,
+                Layer::Outermost(&self.aborts.timer),
                 |ctx, dt| self.handler.on_timer(ctx, trigger.clone(), dt),
                 |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| log_timer_failure(&reason, "; discarding timer"),
+                |failure| self.log_timer(&trigger, failure),
             )
             .await;
 

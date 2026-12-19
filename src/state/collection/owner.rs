@@ -185,8 +185,10 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> Result<StoreOutcome, StateAccessError> {
-        let permit = session.mutate_permit().await?;
-        session.commit(&permit, state_type, name).await
+        // This call takes no permit by design. The steps of the commit run on
+        // their own task. That task takes the gate, so a dropped commit still
+        // runs to its end.
+        session.commit(state_type, name).await
     }
 
     async fn rollback(
@@ -234,10 +236,8 @@ where
 {
 }
 
-/// Guards every owner command: a session whose partition is shutting down,
-/// whose event is cancelled, or whose pinned attempt epoch no longer matches
-/// the live one (a handle or stream leaked past its dispatch attempt) refuses
-/// with [`StateAccessError::Terminated`]. The published reader has no such
+/// Refuses every owner command with [`StateAccessError::Terminated`] when
+/// [`KeyedStateSession::is_terminated`]. The published reader has no such
 /// state, so its engine needs no counterpart.
 ///
 /// # Errors
@@ -247,7 +247,7 @@ fn ensure_live<B, L>(session: &KeyedStateSession<B, L>) -> Result<(), StateAcces
 where
     B: StateBackend,
 {
-    if session.is_terminated() || !session.attempt_current() {
+    if session.is_terminated() {
         return Err(StateAccessError::Terminated);
     }
     Ok(())

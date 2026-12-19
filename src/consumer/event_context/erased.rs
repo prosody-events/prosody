@@ -1,6 +1,11 @@
 //! The event context adapter used by language clients.
 
+use crate::Topic;
+use crate::batch::BatchAccessError;
+use crate::batch::erased::{ErasedBatchError, ErasedHandle, ErasedLease};
 use crate::state::erased::Erased;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
 
 use super::{
     BoxDequeState, BoxMapState, BoxSetState, BoxValueState, CompactDateTime, ConsumerMessage,
@@ -27,6 +32,8 @@ impl Error for BoxEventContextError {}
 /// (boxed by `#[async_trait]`), `should_cancel` is a synchronous `bool`, and
 /// the seven keyed-state vend methods are synchronous fallible `fn`s returning
 /// a boxed erased handle (`Result<Box<dyn Dyn*State>, ErasedStateError>`).
+/// `batch` is an `async fn` boxed by `#[async_trait]`, and returns an owned
+/// lease. `send` and `excise` are synchronous and take plain values.
 #[async_trait]
 pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// The message payload type events on this context carry; mirrors
@@ -76,6 +83,40 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     /// partition shutdown).
     fn should_cancel(&self) -> bool;
 
+    /// The erased form of [`EventContext::batch_async`] for a language
+    /// client: a lease on the attempt's object for one scope of the client.
+    /// The definition's factory makes the object at the first lease in the
+    /// attempt. Later leases get the same object, until a commit retires it.
+    /// [`ErasedLease`] states the rules of the scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErasedBatchError::Access`] for the reasons of
+    /// [`EventContext::batch_async`]. Returns the error of the factory, or
+    /// [`ErasedBatchError::MissingMethod`] when its object lacks a method
+    /// that the definition needs.
+    async fn batch(&self, handle: &ErasedHandle) -> Result<ErasedLease, ErasedBatchError>;
+
+    /// The erased form of [`EventContext::send`]: holds a record for `topic`
+    /// and `key` until the next commit or the end of the attempt.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`EventContext::send`], with their categories.
+    fn send(&self, topic: Topic, key: &str, payload: Self::Payload)
+    -> Result<(), ErasedStateError>;
+
+    /// The erased form of [`EventContext::excise`]: holds an excise record
+    /// for `topic` and `key`, as [`send`](Self::send) holds a record.
+    ///
+    /// # Errors
+    ///
+    /// See [`send`](Self::send).
+    fn excise(&self, topic: Topic, key: &str) -> Result<(), ErasedStateError>;
+
+    /// See [`EventContext::commit`].
+    async fn commit(&self) -> Result<(), ErasedStateError>;
+
     // Keyed-state vend methods — the FFI seam the bindings wrap. Each mints a
     // boxed erased handle
     // ([`DynValueState`]/[`DynMapState`]/[`DynSetState`]/[`DynDequeState`])
@@ -87,9 +128,9 @@ pub trait DynEventContext: DynClone + Send + Sync + 'static {
     //
     // Vending runs the access-time `verify_state_registration` check (an
     // unregistered or identity-mismatched name is a Permanent error), then
-    // returns the bind-once handle. The attempt-epoch fence is inherited from
-    // the typed cell interface the handle wraps — the erased seam adds no
-    // fencing of its own. Errors carry a two-way `{Permanent, Transient}`
+    // returns the bind-once handle. The scope check comes from the typed
+    // cell interface that the handle wraps. The erased layer adds no check
+    // of its own. Errors carry a two-way `{Permanent, Transient}`
     // category and never `Terminal` (see [`ErasedStateError`]).
 
     /// Vends the erased handle for the named single-value collection.
@@ -220,6 +261,34 @@ where
 
     fn should_cancel(&self) -> bool {
         EventContext::should_cancel(self)
+    }
+
+    async fn batch(&self, handle: &ErasedHandle) -> Result<ErasedLease, ErasedBatchError> {
+        let session = self
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| BatchAccessError::Terminated)?;
+        handle.lease(&session.attempt_view()).await
+    }
+
+    fn send(
+        &self,
+        topic: Topic,
+        key: &str,
+        payload: Self::Payload,
+    ) -> Result<(), ErasedStateError> {
+        EventContext::send(self, topic, key, payload)
+            .map_err(|error| ErasedStateError::from_classified(&error))
+    }
+
+    fn excise(&self, topic: Topic, key: &str) -> Result<(), ErasedStateError> {
+        EventContext::excise(self, topic, key)
+            .map_err(|error| ErasedStateError::from_classified(&error))
+    }
+
+    async fn commit(&self) -> Result<(), ErasedStateError> {
+        EventContext::commit(self)
+            .await
+            .map_err(|error| ErasedStateError::from_classified(&error))
     }
 
     fn value_state(&self, name: &str) -> Result<BoxValueState<Self::Payload>, ErasedStateError> {

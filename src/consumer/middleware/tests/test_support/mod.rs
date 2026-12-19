@@ -18,34 +18,35 @@ use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tracing::Span;
 use uuid::Uuid;
 
 use crate::Key;
+use crate::batch::BatchAccessError;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::handler::EventHandler;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedMessage};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{
-    DemandType, FallibleHandler, RepinProof, Settlement, SettlementHandler,
+    DemandType, DispatchProof, FallibleHandler, Settlement, SettlementHandler,
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{MemoryLoader, MessageLoader};
-use crate::state::cell::Committed;
 use crate::state::descriptor::tests::{TestSession, test_session_parts};
 use crate::state::descriptor::{Registered, StateDescriptor, ValueDescriptor, value_state};
 use crate::state::dirty::DirtyStore;
-use crate::state::memory::{MemoryCellStore, MemoryCells, MemoryDescriptorIdentityStore};
+use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::{
     EventSession, KeyedStateSession, LifecycleAccess, SessionParts, TerminationWatch,
 };
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::tests::support::UnavailableState;
-use crate::state::{CollectionId, EventRef, PartitionBackend, StateKey, StateName, StateType};
+use crate::state::{CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::{TimerType, Trigger, UncommittedTimer};
@@ -158,16 +159,23 @@ pub async fn is_provisional(
     Ok(stream.next().await.transpose()?.is_some())
 }
 
-/// Returns the resolved value from a settled `cart` cell.
+/// Returns the committed bytes of the Value cell of `id`.
 pub async fn committed_value(
     cell_store: &MemoryCellStore,
     id: &CollectionId,
 ) -> color_eyre::Result<Option<Bytes>> {
-    CellRead::<Values>::read(cell_store, id, value_cell().as_ref())
-        .await
-        .map(|(committed, _)| committed)
-        .map(Committed::into_inner)
-        .map_err(|error| color_eyre::eyre::eyre!("read committed: {error}"))
+    let (committed, _) = CellRead::<Values>::read(cell_store, id, value_cell().as_ref()).await?;
+    Ok(committed.into_inner())
+}
+
+/// Runs `work` on a new current-thread runtime with paused time. A property
+/// makes one runtime for each case, because a paused runtime keeps state.
+pub fn paused<T>(work: impl Future<Output = color_eyre::Result<T>>) -> color_eyre::Result<T> {
+    Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(work)
 }
 
 /// Mock context with timer, shutdown, and state controls.
@@ -175,7 +183,9 @@ mod context;
 /// Fault slots, error categories, and settlement records.
 pub(crate) mod faults;
 pub use context::*;
+mod fixtures;
 mod handlers;
+pub use fixtures::*;
 pub use handlers::*;
 mod recording_state;
 pub use recording_state::*;

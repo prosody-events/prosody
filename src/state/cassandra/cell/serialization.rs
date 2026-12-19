@@ -104,6 +104,7 @@ impl SerializeRow for MarkerWriteRow<'_> {
             self.encoding,
             i32::from(MarkerVersion::V2),
             self.event,
+            self.run,
             a.pk.segment_id,
             a.pk.key,
             a.pk.state_type,

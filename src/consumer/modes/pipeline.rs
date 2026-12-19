@@ -2,6 +2,7 @@
 //! outside the common block.
 
 use super::{NoResponses, Responding, ResponsePolicy};
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::config::{
     CommonConfiguration, ConsumerConfiguration, ConsumerSetup, PipelineMiddlewareConfiguration,
     TypedConsumerSetup,
@@ -16,7 +17,8 @@ use crate::consumer::middleware::defer::{
 };
 use crate::consumer::middleware::monopolization::MonopolizationMiddleware;
 use crate::consumer::middleware::retry::RetryMiddleware;
-use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
@@ -26,6 +28,7 @@ use crate::heartbeat::HeartbeatRegistry;
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::loader::MessageLoader;
 use crate::peer::Router;
+use crate::state::fjall::OwnedPartitions;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
 use crate::state_reader::ConsumerReaderBackend;
@@ -45,6 +48,8 @@ struct PipelineMiddlewareStack {
     retry_middleware: RetryMiddleware,
     heartbeats: HeartbeatRegistry,
     telemetry: Telemetry,
+    owned: OwnedPartitions,
+    max_uncommitted: MaxUncommitted,
 }
 
 impl PipelineMiddlewareStack {
@@ -53,7 +58,7 @@ impl PipelineMiddlewareStack {
         message_defer_middleware: MessageDeferMiddleware<MP, L, FailureTracker>,
         timer_provider: TP,
         dedup_provider: DP,
-        partition_providers: PartitionProviders<PP, SP>,
+        partition_providers: PartitionProviders<PP, SP, Option<Runs>>,
         handler: T,
         response: RP,
     ) -> Result<ProsodyConsumer<C>, ConsumerError>
@@ -103,14 +108,17 @@ impl PipelineMiddlewareStack {
             .layer(timer_defer_middleware)
             .layer(message_defer_middleware)
             .layer(self.retry_middleware);
-        let managers: Arc<Managers<C::Payload>> = Arc::default();
-        let (inner_provider, requests) = response.into_parts(handler);
-        let provider = middleware.with_provider(inner_provider);
+        let managers: Arc<Managers> = Arc::default();
+        let requests = response.request_subsystem().cloned();
+        let provider = middleware.with_provider(response.into_provider(handler));
         let services = StartupServices {
             version,
             telemetry: &self.telemetry,
             heartbeats: self.heartbeats,
             managers: Arc::clone(&managers),
+            owned: self.owned,
+            scheduler: Some(&self.common_config.scheduler),
+            max_uncommitted: self.max_uncommitted,
         };
         // Preparation is the last fallible step of this mode: no `?` after it
         // could drop a served listener.
@@ -134,8 +142,10 @@ where
     ///
     /// Pipeline processing emphasizes reliability with automatic retries on
     /// failure. Messages that fail processing will be retried with
-    /// exponential backoff. Includes monopolization detection to prevent
-    /// single keys from consuming excessive processing time.
+    /// exponential backoff. A transient error retries without a limit, and a
+    /// permanent error gives up on the message. Monopolization detection,
+    /// when its configuration turns it on, stops one key from using most of
+    /// the processing time.
     ///
     /// # Errors
     ///
@@ -154,7 +164,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             NoResponses,
         )
         .await
@@ -184,7 +194,7 @@ where
             setup,
             pipeline_config,
             telemetry,
-            handler,
+            LeafHandler::new(handler),
             Responding::<R, _>::new(router, subsystem),
         )
         .await
@@ -254,7 +264,13 @@ where
             monopolization,
             defer,
         } = pipeline_config;
-        let (components, _keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats, max_uncommitted) =
+            build_typed_state(&setup).await?;
+        let (messages, timers) = setup
+            .deps
+            .backend()
+            .defer_providers(defer.store_cache_size, setup.consumer.timer_spans)
+            .await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,
@@ -270,11 +286,13 @@ where
             retry_middleware: RetryMiddleware::new(retry)?,
             heartbeats,
             telemetry,
+            owned: keyed_state.owned,
+            max_uncommitted,
         };
         let message_defer = MessageDeferMiddleware::new(
             defer,
             setup.consumer,
-            components.messages,
+            messages,
             failure_tracker,
             components.loader,
             &setup.common.dedup.version,
@@ -283,11 +301,15 @@ where
         stack
             .into_consumer::<_, _, _, _, _, _, _, C, _>(
                 message_defer,
-                components.timers,
+                timers,
                 components.dedup,
                 PartitionProviders {
                     triggers: components.trigger,
                     state: components.state,
+                    strategy: Runs::new(
+                        MaxUncommitted::new(setup.consumer, &setup.common.scheduler)
+                            .run_length(&setup.common.scheduler),
+                    ),
                 },
                 handler,
                 response,

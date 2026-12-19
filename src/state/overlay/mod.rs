@@ -38,15 +38,15 @@ impl<L> Overlay<L> {
         Self { dirty, lower }
     }
 
-    /// The shared dirty workspace (the session enumerates it at `finalize`).
+    /// The shared dirty store. The attempt stage reads it.
     #[must_use]
     pub fn dirty(&self) -> &Arc<DirtyStore> {
         &self.dirty
     }
 
-    /// The lower committed store (the session reads the committed base and
-    /// stages through it at `finalize`; the receipt holds a clone of it for
-    /// promote/rollback).
+    /// The lower committed store. The session reads the committed base from it
+    /// and stages through it at the attempt stage. The stage result keeps a clone for
+    /// the promote or the restore.
     #[must_use]
     pub fn lower(&self) -> &L {
         &self.lower

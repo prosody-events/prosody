@@ -219,7 +219,7 @@ pub(super) fn dropped_session_op_releases_the_gate() -> Result<()> {
             .map_err(|e| eyre!("get: {e}"))?;
 
         // The settle acquire proceeds (the drop-is-safe futurelock half).
-        let permit = timeout(HANG_GUARD, session.close_gate())
+        let permit = timeout(HANG_GUARD, session.close_state())
             .await
             .map_err(|_| eyre!("hang-guard: settle's close never acquired the gate"))?;
         drop(permit);
@@ -319,7 +319,7 @@ pub(super) fn dropped_stream_chunk_fetch_releases_the_gate() -> Result<()> {
             .map_err(|e| eyre!("stream: {e}"))?;
 
         // Settle's close acquire proceeds (the drop-is-safe half).
-        let permit = timeout(HANG_GUARD, session.close_gate())
+        let permit = timeout(HANG_GUARD, session.close_state())
             .await
             .map_err(|_| eyre!("hang-guard: settle's close never acquired the gate"))?;
         drop(permit);

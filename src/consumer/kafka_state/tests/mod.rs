@@ -155,18 +155,15 @@ fn ref_from_message_carries_coordinates() -> Result<()> {
     Ok(())
 }
 
-/// The descriptor's cell is the ref derived from the message in hand;
-/// `get()` resolves it through the message loader to the full
-/// `ConsumerMessage` with matching coordinates and payload.
+/// The descriptor's cell is the ref derived from the message in hand, and
+/// `set` caches the message in the loader. `get()` resolves the ref through
+/// the loader to the full `ConsumerMessage` with matching coordinates and
+/// payload.
 #[tokio::test]
 async fn kafka_descriptor_set_then_get_loads_full_message() -> Result<()> {
     let (topic, partition, offset) = coords();
-    let key: Key = Arc::from("user-1");
     let payload = json!({"order": 7_i32});
-    let loader = MemoryLoader::<Value>::new();
-    loader.store_message(topic, partition, offset, key, payload.clone());
-
-    let handle = bind_registered(last_seen(), loader)?;
+    let handle = bind_registered(last_seen(), MemoryLoader::<Value>::new())?;
     handle.set(&message_for_testing(payload.clone())?).await?;
 
     let message = handle
@@ -187,8 +184,6 @@ async fn kafka_descriptor_set_then_get_loads_full_message() -> Result<()> {
 async fn kafka_descriptor_deleted_offset_is_permanent() -> Result<()> {
     let (topic, partition, offset) = coords();
     let loader = MemoryLoader::<Value>::new();
-    loader.store_message(topic, partition, offset, Arc::from("user-1"), json!(1_i32));
-
     let handle = bind_registered(last_seen(), loader.clone())?;
     handle.set(&message_for_testing(json!(1_i32))?).await?;
     loader.remove_message(topic, partition, offset);
@@ -216,11 +211,7 @@ async fn kafka_descriptor_absent_cell_returns_none() -> Result<()> {
 /// value. Saturation is a transient error.
 #[tokio::test]
 async fn kafka_state_capacity_exhaustion_never_waits() -> Result<()> {
-    let (topic, partition, offset) = coords();
-    let loader = MemoryLoader::with_capacity(1);
-    loader.store_message(topic, partition, offset, Arc::from("user-1"), json!(1_i32));
-
-    let handle = bind_registered(last_seen(), loader)?;
+    let handle = bind_registered(last_seen(), MemoryLoader::with_capacity(1))?;
     handle.set(&message_for_testing(json!(1_i32))?).await?;
     let _first = handle
         .get()

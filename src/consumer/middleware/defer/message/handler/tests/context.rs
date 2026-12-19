@@ -2,10 +2,11 @@
 //! Tracks active timers by key and time.
 
 use crate::Key;
+use crate::batch::BatchAccessError;
 use crate::consumer::TerminationSignals;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::event_context::StateAccessError;
-use crate::consumer::middleware::RepinProof;
+use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::tests::test_support::faults::{FaultSlot, TimerError, TimerOp};
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -155,6 +156,7 @@ impl TerminationSignals for KeyedCapturingContext {
 impl EventContext for KeyedCapturingContext {
     type Error = TimerError;
     type Payload = serde_json::Value;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(
@@ -167,8 +169,8 @@ impl EventContext for KeyedCapturingContext {
         registered.descriptor().bind(&UnavailableState::new())
     }
 
-    fn redispatch(&self, _proof: RepinProof) -> Self {
-        // Leaf mock over stateless keyed state: nothing to re-pin.
+    fn redispatch(&self, _proof: DispatchProof) -> Self {
+        // Leaf mock over stateless keyed state: nothing to redispatch.
         self.clone()
     }
 

@@ -20,8 +20,8 @@ use crate::state::tests::support::listed;
 /// batch — see [`mixed_binding_batch`]).
 #[tokio::test]
 async fn mixed_statement_batch_binds_each_statement_to_its_own_columns() -> Result<()> {
-    use super::encoding::encode;
     use super::{Pk, marker_delete_unit};
+    use crate::cassandra::encoding::encode;
     use crate::state::cell_key::Coordinate;
     use crate::state::marker::encode_marker_payload;
 

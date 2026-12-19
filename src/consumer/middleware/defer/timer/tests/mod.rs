@@ -3,17 +3,18 @@
 //! Contains integration tests, property-based tests, and test utilities for
 //! verifying [`TimerDeferHandler`](super::TimerDeferHandler) behavior.
 
+use crate::batch::BatchAccessError;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::StateAccessError;
 use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
-use crate::consumer::middleware::defer::decider::TraceBasedDecider;
+use crate::consumer::middleware::defer::decider::{AlwaysDefer, TraceBasedDecider};
 use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::{HandlerOutcome, OutcomeError, OutcomeSlot};
-use crate::consumer::middleware::{FallibleHandler, RepinProof};
+use crate::consumer::middleware::{DispatchProof, FallibleHandler};
 use crate::otel::SpanRelation;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -33,6 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::span::Id;
 
+/// A held change applies after the message cancel.
+mod apply;
 mod capture;
 mod context;
 /// A bypassed deferred timer commits its source without state or dedup.
@@ -41,6 +44,7 @@ mod faults;
 mod integration;
 mod properties;
 mod replay;
+mod source;
 mod store;
 mod types;
 
@@ -117,6 +121,7 @@ impl TerminationSignals for MockContext {
 impl EventContext for MockContext {
     type Error = Infallible;
     type Payload = serde_json::Value;
+    type SendError = BatchAccessError;
     type State = UnavailableState<serde_json::Value>;
 
     fn state<DESC>(
@@ -129,8 +134,8 @@ impl EventContext for MockContext {
         registered.descriptor().bind(&UnavailableState::new())
     }
 
-    fn redispatch(&self, _proof: RepinProof) -> Self {
-        // Leaf mock over stateless keyed state: nothing to re-pin.
+    fn redispatch(&self, _proof: DispatchProof) -> Self {
+        // Leaf mock over stateless keyed state: nothing to redispatch.
         self.clone()
     }
 
@@ -444,4 +449,31 @@ impl TestHarness {
     fn has_deferred_timer(&self) -> bool {
         self.context.has_scheduled_timer(TimerType::DeferredTimer)
     }
+}
+
+/// A timer defer handler over `inner` and `store` that defers every
+/// transient failure.
+fn defer_handler<T, S: TimerDeferStore>(
+    inner: T,
+    store: S,
+    topic: Topic,
+    partition: Partition,
+) -> color_eyre::Result<TimerDeferHandler<T, S, AlwaysDefer>> {
+    let telemetry = Telemetry::new();
+    Ok(TimerDeferHandler {
+        handler: inner,
+        store,
+        decider: AlwaysDefer,
+        config: DeferConfiguration::builder()
+            .enabled(true)
+            .base(Duration::from_secs(1))
+            .max_delay(Duration::from_hours(1))
+            .failure_threshold(0.9_f64)
+            .build()
+            .map_err(|e| eyre!("config error: {e}"))?,
+        topic,
+        partition,
+        sender: telemetry.partition_sender(topic, partition),
+        source: Arc::from("test"),
+    })
 }

@@ -86,17 +86,7 @@ pub(super) async fn stage_clock_crash<S: CellStore>(
         })
         .collect();
     let touched = vec![(StateType::Application, collection.id().name().clone())].into();
-    let marker = EventMarker::frozen(
-        event,
-        &writes,
-        Vec::new(),
-        &EventEvidence {
-            touched,
-            evidence_ttl: CompactDuration::new(3600),
-            dedup: None,
-            stage: StageId::new(),
-        },
-    );
+    let marker = EventMarker::frozen(event, &writes, Vec::new(), &evidence(touched, None));
     let marker_unit = BatchUnit::<()>::new(0, smallvec::SmallVec::new());
     let units: Vec<_> = (1..=writes.len())
         .map(|index| BatchUnit::<()>::new(index as u64, smallvec::SmallVec::new()))

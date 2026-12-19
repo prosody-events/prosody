@@ -50,7 +50,7 @@ pub(super) fn map_cold_chunk_is_one_batch_read() -> Result<()> {
                 .await
                 .map_err(|e| eyre!("{e}"))?;
         }
-        finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+        stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
         // Fresh cold session, zeroed counters; drain the complete stream.
         counting.reset();
@@ -139,7 +139,7 @@ pub(super) fn map_contains_key_presence_without_resolving() -> Result<()> {
         seed.set(&K1, Value::from(K1))
             .await
             .map_err(|e| eyre!("{e}"))?;
-        finalize_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+        stage_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
         // Fresh cold session, fresh resolve counter, one live dirty overlay.
         counting.reset();
@@ -264,7 +264,7 @@ pub(super) async fn map_keys_drain_resolves(
             .await
             .map_err(|e| eyre!("{e}"))?;
     }
-    finalize_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
+    stage_and_promote(&session, &dedup, Uuid::from_u128(1), &cells, &id).await?;
 
     // Fresh cold session, zeroed resolve counter; drain keys() both directions.
     counting.reset();

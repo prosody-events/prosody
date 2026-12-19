@@ -7,14 +7,14 @@ use super::loader::{FailableLoader, LoaderFailureType};
 use super::store::FailableStore;
 use super::types::{MessageEvent, MessageOutcome, TimerEvent, TimerOutcome, TraceEvent};
 use crate::consumer::DemandType;
-use crate::consumer::message::ConsumerRecord;
+use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::TraceBasedDecider;
 use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::loader::{MemoryLoader, MessageLoader};
+use crate::loader::MemoryLoader;
 use crate::telemetry::Telemetry;
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
@@ -175,26 +175,19 @@ impl TestHarness {
     pub async fn execute_message(&mut self, event: &MessageEvent) -> color_eyre::Result<()> {
         let key = &self.keys[event.key_idx];
 
-        self.loader.store_message(
+        self.arm_message(event);
+
+        let key_context = self.context_for_key(key);
+
+        // The loader never receives the message directly. A retry reloads it
+        // only if the deferral cached it.
+        let message = ConsumerMessage::for_testing(
             self.topic,
             self.partition,
             event.offset,
             key.clone(),
             json!({"offset": event.offset, "key_idx": event.key_idx}),
-        );
-
-        self.arm_message(event);
-
-        let key_context = self.context_for_key(key);
-
-        let message = self
-            .loader
-            .load_message(self.topic, self.partition, event.offset)
-            .await
-            .map_err(|e| eyre!("loader error: {e}"))?;
-        let ConsumerRecord::Message(message) = message else {
-            return Err(eyre!("the loader returned an excise record"));
-        };
+        )?;
 
         let result = self
             .handler

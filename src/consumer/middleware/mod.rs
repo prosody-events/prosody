@@ -52,11 +52,10 @@
 //!
 //! # Usage
 //!
-//! Compose middleware with [`HandlerMiddleware::layer`] — each call adds a new
-//! **outermost** layer — and finalize with
-//! [`HandlerMiddleware::into_provider`], which terminates the chain with the
-//! handler as the **innermost** component. Retry belongs outermost, since it
-//! re-drives the whole stack:
+//! Compose middleware with [`HandlerMiddleware::layer`]. Each call adds a new
+//! **outermost** layer. Finish with [`HandlerMiddleware::into_provider`], which
+//! places the handler as the **innermost** component. Retry belongs outermost,
+//! since it re-drives the whole stack:
 //!
 //! ```rust,no_run
 //! # use prosody::consumer::middleware::*;
@@ -170,6 +169,7 @@ pub mod monopolization;
 pub mod providers;
 pub(crate) mod respond;
 pub mod retry;
+pub(crate) mod run;
 pub mod scheduler;
 mod settle;
 pub mod telemetry;
@@ -181,11 +181,14 @@ pub use boundary::FallibleEventHandler;
 pub use composition::{ComposedMiddleware, FallibleHandlerProvider, HandlerMiddleware};
 pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
-pub(crate) use settle::{MarkerWrite, NextAttempt, Settlement, SettlementHandler, abandon, settle};
-// `RepinProof` is named by the public `EventContext::redispatch` signature, so
+pub(crate) use settle::{
+    Many, MarkerWrite, One, RecordedAll, Settled, Settlement, SettlementHandler, abandon, abort,
+    checkpoint, end_attempt, next_attempt, next_call, settle, split,
+};
+// `DispatchProof` is named by the public `EventContext::redispatch` signature, so
 // it must be publicly reachable — its constructor stays module-private, so the
 // re-export exposes only an unconstructable token (the `MarkerWrite` idiom).
-pub use settle::RepinProof;
+pub use settle::DispatchProof;
 
 #[cfg(test)]
 pub(crate) mod tests;

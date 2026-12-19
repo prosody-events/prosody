@@ -7,11 +7,11 @@ use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, Ti
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
 use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
-use crate::consumer::middleware::tests::test_support::RecordingTimer;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
 use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
+use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::timers::{TimerType, Trigger};
@@ -21,7 +21,6 @@ use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::future::{Ready, ready};
 use std::sync::atomic::Ordering;
-use tokio::runtime::Builder;
 
 /// A fault over this twin's store operations.
 pub type Fault = StoreFault<StoreOp>;
@@ -179,15 +178,7 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;
     let trace_log = format!("{trace:?}");
     let event_count = trace.trace.events.len();
-    let runtime = match Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => return TestResult::error(error.to_string()),
-    };
-    let result: color_eyre::Result<()> = runtime.block_on(async {
+    let result = paused(async {
         let harness = TestHarness::for_keys(trace.trace.key_count)?;
         let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {

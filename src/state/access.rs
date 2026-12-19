@@ -1,5 +1,6 @@
 //! The keyed-state capability error.
 
+use crate::batch::FlushError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::StructuralIdentity;
 use std::error::Error;
@@ -71,6 +72,11 @@ pub enum StateAccessError {
         /// The loader error's captured classification.
         category: ErrorCategory,
     },
+
+    /// A commit could not flush the attempt's batch work first. See
+    /// [`FlushError`].
+    #[error(transparent)]
+    Flush(#[from] FlushError),
 }
 
 impl StateAccessError {
@@ -80,9 +86,15 @@ impl StateAccessError {
     where
         E: ClassifyError + Error,
     {
+        Self::store_as(error, error.classify_error())
+    }
+
+    /// Type-erases a store error into [`Self::Store`] with the given
+    /// `category`.
+    pub(crate) fn store_as<E: Error>(error: &E, category: ErrorCategory) -> Self {
         Self::Store {
             message: error.to_string(),
-            category: error.classify_error(),
+            category,
         }
     }
 
@@ -119,6 +131,7 @@ impl ClassifyError for StateAccessError {
             // context is a transient condition (retry decides).
             Self::Terminated => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
+            Self::Flush(error) => error.classify_error(),
         }
     }
 }

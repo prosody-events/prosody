@@ -27,7 +27,7 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
             .session()
             .execute_unpaged(
                 &store.queries.insert_deferred_timer_without_retry_count,
-                (&segment_id, k.as_ref(), t, &empty_span, ttl),
+                (&segment_id, k.as_ref(), t, &empty_span, None::<i32>, ttl),
             )
             .await?;
         store
@@ -45,6 +45,7 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
     let next_udt = DeferredNextTimer {
         time: live_time,
         span: empty_span.clone(),
+        tag: None,
     };
     store
         .session()
@@ -55,13 +56,14 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
                 k.as_ref(),
                 live_time,
                 &empty_span,
+                None::<i32>,
                 0_i32,
                 &next_udt,
                 live_ttl,
             ),
         )
         .await?;
-    let _ = store.cache.remove(k.as_ref());
+    store.cache.remove(&k);
 
     // Forward `LIMIT 1` walked the graveyard; reverse `LIMIT 1`
     // resolves on the live tail.

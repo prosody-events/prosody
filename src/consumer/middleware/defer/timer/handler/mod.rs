@@ -39,8 +39,10 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
+use crate::error::RetryAlert;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
@@ -229,6 +231,38 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
+    }
+}
+
+/// A run of a key with deferred timers splits, so each message meets the
+/// deferred timers alone. A failed read also splits the run.
+impl<T, S, D> RunHandler for TimerDeferHandler<T, S, D>
+where
+    T: RunHandler,
+    S: TimerDeferStore,
+    D: DeferralDecider,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        match self.store.is_deferred(run.key()).await {
+            Ok(None) => {
+                let context =
+                    TimerDeferContext::new(context, self.store.clone(), run.key().clone());
+                let ran = self.handler.on_run(context, run).await;
+                ran.map(TimerDeferOutput::Inner, DeferError::Handler)
+            }
+            _ => RunOutcome::split(SplitCause::Deferred, run),
+        }
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
     }
 }
 

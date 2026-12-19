@@ -11,13 +11,14 @@
 //! The middleware lives in the common block (built by
 //! `build_common_middleware`), just outside `cancellation`. It is a
 //! **stateless duplicate filter**: a dedup hit short-circuits before the
-//! inner runs. The marker it checks is the boundary-readable message
-//! identity (`message_marker()` — the session `EventRef`'s dedup id, or the
-//! deferred-reload override), and the marker **write** belongs to the
-//! `settle` durability boundary, strictly after the stage — filter and
-//! record read the same accessor, so they cannot disagree, and the commit
-//! marker can never precede the durable state it certifies. Deduplication is
-//! mandatory; there is no disabled variant.
+//! inner runs. The filter reads the message marker: the dedup id of the
+//! session `EventRef`, or the deferred-reload override (`message_marker()`).
+//! The `settle` boundary writes the marker.
+//!
+//! Deduplication is mandatory. It has no disabled variant.
+//!
+//! On the run path, the filter also folds the calls of a run. The `run`
+//! module owns the fold.
 //!
 //! # Apply hooks
 //!
@@ -29,6 +30,7 @@ pub mod cassandra;
 pub mod config;
 pub mod memory;
 pub(crate) mod queries;
+mod run;
 pub mod store;
 #[cfg(test)]
 pub mod tests;
@@ -47,12 +49,13 @@ use xxhash_rust::xxh3::Xxh3Default;
 use crate::consumer::DemandType;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
+use crate::record::RecordId;
 use crate::state::session::MarkerAccessExt;
 use crate::timers::Trigger;
 use crate::{EventIdentity, Partition, Topic};
@@ -212,7 +215,8 @@ where
 /// deriver of a message's dedup UUID — the partition loop's per-message
 /// `EventRef` derivation and the deferred-reload override, both through
 /// [`dedup_uuid_for_message`] — must call this function with identical
-/// arguments to produce the same UUID.
+/// arguments to produce the same UUID. `record_id` is the identity of the
+/// record, and the offset applies only without one.
 #[must_use]
 pub fn dedup_uuid(
     version: &str,
@@ -220,7 +224,7 @@ pub fn dedup_uuid(
     topic: &str,
     partition: i32,
     key: &[u8],
-    event_id: Option<&[u8]>,
+    record_id: Option<&[u8]>,
     offset: i64,
 ) -> Uuid {
     let mut hasher = Xxh3Default::new();
@@ -234,7 +238,7 @@ pub fn dedup_uuid(
     hasher.write_u32(key.len() as u32);
     hasher.write(key);
 
-    if let Some(id) = event_id {
+    if let Some(id) = record_id {
         hasher.write_u8(1);
         hasher.write_u32(id.len() as u32);
         hasher.write(id);
@@ -268,31 +272,54 @@ pub struct DedupIdentity<'a> {
 }
 
 /// Computes the dedup UUID for a message, assembling the per-message hash
-/// arguments (key, `event_id`, offset) from `message` and the fixed
+/// arguments (key, record identity, offset) from `message` and the fixed
 /// coordinates from `identity` in one place.
 ///
-/// This is the single source of truth for the message → dedup-id mapping,
-/// with exactly two callers: the partition loop (minting each message's
+/// The identity of the record is its identity header. A record of an older
+/// producer has no header, so its identity is the payload's event id. A
+/// record without either hashes its offset. A Prosody producer writes the
+/// event id into the header when the payload has one. So a record with an
+/// event id has the same dedup id with or without the header.
+///
+/// This is the single source of truth for the message → dedup-id mapping.
+/// The single-event path calls it to mint each message's
 /// `EventRef::Message { dedup_id }`, which the settle boundary records and
-/// this middleware's filter checks) and the message-defer reload (setting
-/// the session's identity override for the reloaded message). Both must use
-/// the same [`DedupIdentity`] so derivations cannot drift apart on the
-/// `event_id`/offset branch selection inside [`dedup_uuid`].
+/// this middleware's filter checks. Runs and the message-defer reload call it
+/// through `dedup_uuid_for_record`. All callers must use the same
+/// [`DedupIdentity`], so the identity/offset branch inside [`dedup_uuid`]
+/// cannot drift apart.
 #[must_use]
 pub fn dedup_uuid_for_message<P>(identity: DedupIdentity<'_>, message: &ConsumerMessage<P>) -> Uuid
 where
     P: EventIdentity,
 {
-    let event_id = message.payload().event_id();
+    let header = message.record_id().map(RecordId::as_str);
+    let id = header.or_else(|| message.payload().event_id());
     dedup_uuid(
         identity.version,
         identity.group_id,
         identity.topic,
         identity.partition,
         message.key().as_bytes(),
-        event_id.map(str::as_bytes),
+        id.map(str::as_bytes),
         message.offset(),
     )
+}
+
+/// Computes the dedup UUID for a message or an excise record through
+/// [`dedup_uuid_for_message`]. An excise has no event id, so its id hashes
+/// its identity header, or its offset without one.
+pub(crate) fn dedup_uuid_for_record<P>(
+    identity: DedupIdentity<'_>,
+    record: &ConsumerRecord<P>,
+) -> Uuid
+where
+    P: EventIdentity,
+{
+    match record {
+        ConsumerRecord::Message(message) => dedup_uuid_for_message(identity, message),
+        ConsumerRecord::Excise(excise) => dedup_uuid_for_message(identity, excise),
+    }
 }
 
 impl<T, S> FallibleHandler for DeduplicationHandler<T, S>
@@ -356,9 +383,8 @@ where
         // the inner never ran — so suppressing the inner's apply hook is
         // correct. `Store(_)` is classified Transient (see `ClassifyError`
         // below), so the outer retry layer redrives the whole stack and the
-        // inner sees a fresh invocation. (The marker is never written here;
-        // the `settle` boundary records it after the stage.) Apply hooks
-        // are best-effort by design — see `FallibleHandler::after_commit`.
+        // inner sees a fresh invocation. Apply hooks are best-effort by
+        // design. See `FallibleHandler::after_commit`.
         match result {
             Ok(Some(output)) => self.inner.after_commit(context, Ok(output)).await,
             Ok(None) | Err(DeduplicationError::Store(_)) => {}
@@ -420,8 +446,8 @@ pub enum DeduplicationError<E> {
     ///
     /// Classified as transient so the retry layer prevents the Kafka offset
     /// from committing until the store is healthy.
-    #[error("deduplication store error")]
-    Store(#[source] Box<dyn StdError + Send + Sync + 'static>),
+    #[error("deduplication store error: {0:#}")]
+    Store(Box<dyn StdError + Send + Sync + 'static>),
 }
 
 impl<E: ClassifyError> ClassifyError for DeduplicationError<E> {

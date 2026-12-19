@@ -24,14 +24,14 @@ impl Arbitrary for ValueOp {
     }
 }
 
-/// A conforming handler — every op issued within its own attempt, including a
-/// scan-then-rollback-then-rescan — NEVER observes the fence. The epoch is
-/// stable within one attempt, so the pin always matches; any op that errored
-/// `Terminated` would surface here as a failed property (the `?` propagates
-/// it). The subject is called for every generated op, so this is a real
-/// property, not a tautology. Red-proven by inverting `ensure_live`'s pin
-/// compare to `session.attempt_current()`: every conforming op then fences and
-/// the property's `?` fails.
+/// A conforming handler never sees a refusal. It issues every op within its
+/// own attempt, including a scan, a rollback, and a second scan. The scope
+/// is stable within one attempt, so it always allows the op. An op that
+/// failed `Terminated` would fail the property, because the `?` propagates
+/// it. The subject is called for every generated op, so this is a real
+/// property, not a tautology. Red-proven by inverting the scope term of
+/// `KeyedStateSession::is_terminated`: each op that reaches `ensure_live` then
+/// fences, and the property's `?` fails.
 #[test]
 pub(super) fn conforming_within_attempt_never_fenced() {
     fn property(ops: Vec<ValueOp>) -> Result<bool> {

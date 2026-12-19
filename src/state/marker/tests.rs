@@ -5,7 +5,7 @@ use super::{
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::cell_key::{CellKey, Coordinate, Section};
 use crate::state::event_ref::EventRef;
-use crate::state::marker::EventEvidence;
+use crate::state::marker::{EventEvidence, LaterIds};
 use crate::state::tests::support::arb_coordinate;
 use crate::state::{StateName, StateType};
 use crate::timers::duration::CompactDuration;
@@ -77,6 +77,7 @@ impl Arbitrary for ArbMarker {
                 touched: [].into(),
                 evidence_ttl: CompactDuration::new(3600),
                 dedup: None,
+                run: LaterIds::default(),
                 stage: StageId(Uuid::from_u128(0xA77E)),
             },
         ))
@@ -125,6 +126,7 @@ fn prop_marker_payload_round_trips() {
             touched: touched.into(),
             evidence_ttl: CompactDuration::new(ttl.unwrap_or(0) % 630_720_000 + 1),
             dedup: dedup.map(Uuid::from_u128),
+            run: LaterIds::default(),
         });
         let bytes = match encode_marker_payload(&marker) {
             Ok(bytes) => bytes,
@@ -255,6 +257,7 @@ fn frozen_marker_payload_bytes() -> color_eyre::Result<()> {
             touched: [].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: None,
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );
@@ -266,6 +269,7 @@ fn frozen_marker_payload_bytes() -> color_eyre::Result<()> {
             touched: vec![(StateType::Application, StateName::try_new("x")?)].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: Some(Uuid::from_u128(0xD3D0)),
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );
@@ -292,7 +296,7 @@ fn frozen_marker_payload_bytes() -> color_eyre::Result<()> {
     assert_eq!(decoded.clears(), legacy.clears());
     assert_eq!(decoded.evidence_ttl(), legacy.evidence_ttl());
     assert_eq!(decoded.dedup(), Some(Uuid::from_u128(0xFEED)));
-    assert!(decoded.touched().is_empty());
+    assert_eq!(decoded.touched(), []);
     let mut expected_v2 = expected;
     expected_v2.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 1, b'x', 0, 0, 14, 15, 1]);
     expected_v2.extend_from_slice(Uuid::from_u128(0xD3D0).as_bytes());
@@ -347,6 +351,7 @@ fn trailing_garbage_is_rejected() -> color_eyre::Result<()> {
             touched: [].into(),
             evidence_ttl: CompactDuration::new(3600),
             dedup: None,
+            run: LaterIds::default(),
             stage: StageId(Uuid::from_u128(0xA77E)),
         },
     );

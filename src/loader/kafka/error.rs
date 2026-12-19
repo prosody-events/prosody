@@ -1,8 +1,12 @@
+use std::io;
 use std::sync::Arc;
 
 use rdkafka::error::KafkaError;
 use thiserror::Error;
+use tokio::sync::TryAcquireError;
 
+use crate::cassandra::TtlError;
+use crate::cassandra::errors::CassandraStoreError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::{Offset, Partition, Topic};
 
@@ -13,9 +17,10 @@ pub enum KafkaLoaderError {
     #[error("Failed to decode message {0}/{1}:{2}")]
     DecodeError(Topic, Partition, Offset),
 
-    /// The loader has been shut down and cannot process requests.
-    #[error("Loader has shut down")]
-    LoaderShutdown,
+    /// The poll thread ended before it answered the load. The next load
+    /// starts a new thread.
+    #[error("the poll thread of the Kafka loader ended before it answered the load")]
+    Closed,
 
     /// Every loader permit is held.
     #[error("Loader capacity is exhausted")]
@@ -64,20 +69,51 @@ pub enum KafkaLoaderError {
     /// Failed to retrieve the hostname for the consumer client ID.
     #[error("failed to get hostname: {0:#}")]
     Hostname(Arc<whoami::Error>),
+
+    /// Failed to start the poll thread.
+    #[error("failed to start the poll thread of the Kafka loader: {0:#}")]
+    Thread(Arc<io::Error>),
+
+    /// The Cassandra tier did not prepare its statements.
+    #[error("failed to prepare the Cassandra message cache: {0:#}")]
+    Cache(Arc<CassandraStoreError>),
+
+    /// The Cassandra TTL is outside the range that
+    /// [`Ttl`](crate::cassandra::Ttl) accepts.
+    #[error("invalid Cassandra TTL for the message cache: {0:#}")]
+    Ttl(#[from] TtlError),
+}
+
+impl From<CassandraStoreError> for KafkaLoaderError {
+    fn from(error: CassandraStoreError) -> Self {
+        Self::Cache(Arc::new(error))
+    }
+}
+
+impl From<TryAcquireError> for KafkaLoaderError {
+    fn from(error: TryAcquireError) -> Self {
+        match error {
+            TryAcquireError::Closed => Self::Closed,
+            TryAcquireError::NoPermits => Self::CapacityExhausted,
+        }
+    }
 }
 
 impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::LoaderShutdown | Self::ConsumerCreation(_) | Self::Hostname(_) => {
-                ErrorCategory::Terminal
-            }
+            Self::Hostname(_) | Self::Ttl(_) => ErrorCategory::Terminal,
 
-            Self::CapacityExhausted => ErrorCategory::Transient,
+            // The next load starts a new poll thread.
+            Self::ConsumerCreation(_)
+            | Self::Thread(_)
+            | Self::Closed
+            | Self::CapacityExhausted => ErrorCategory::Transient,
 
             // Classify Kafka operation errors using shared implementation
             Self::Kafka(kafka_error) => kafka_error.classify_error(),
+            Self::Cache(error) => error.classify_error(),
 
             // Permanent errors - data issues that won't resolve
             Self::DecodeError(..) | Self::OffsetDeleted { .. } => ErrorCategory::Permanent,

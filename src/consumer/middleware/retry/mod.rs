@@ -56,13 +56,14 @@
 //!
 //! [`ErrorCategory::Transient`]: crate::consumer::middleware::ErrorCategory::Transient
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use derive_builder::Builder;
 use tokio::select;
 use tokio::time::sleep;
 use tracing::debug;
-use validator::{Validate, ValidationErrors};
+use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, UncommittedMessage};
@@ -72,21 +73,27 @@ use crate::consumer::middleware::{
     abandon, settle,
 };
 use crate::consumer::{DemandType, EventHandler, HandlerProvider, Keyed};
+use crate::error::RetryAlert;
 use crate::timers::{Trigger, UncommittedTimer};
-use crate::util::{from_duration_env_with_fallback, from_env_with_fallback};
+use crate::util::{
+    from_duration_env_with_fallback, from_env_with_fallback, validate_at_least, validate_backoff,
+};
 use crate::{Partition, Topic};
 
 mod engine;
 
-use engine::{Resolution, log_message_failure, log_timer_failure};
+use engine::{Layer, Resolution};
 
 // Configuration
 // ============================================================================
 
 /// Configuration for retry middleware.
 #[derive(Builder, Clone, Debug, Validate)]
+#[builder(field(vis = "pub(crate)"))]
+#[validate(schema(function = "validate_max_delay"))]
 pub struct RetryConfiguration {
-    /// Base exponential backoff delay.
+    /// Base exponential backoff delay. The retry sleep counts whole
+    /// milliseconds, so the value must be at least 1 millisecond.
     ///
     /// Environment variable: `PROSODY_RETRY_BASE`
     /// Default: 20 ms
@@ -95,6 +102,7 @@ pub struct RetryConfiguration {
                    Duration::from_millis(20))?",
         setter(into)
     )]
+    #[validate(custom(function = "validate_base"))]
     base: Duration,
 
     /// Maximum number of retries.
@@ -102,15 +110,18 @@ pub struct RetryConfiguration {
     /// Environment variable: `PROSODY_MAX_RETRIES`
     /// Default: 3
     ///
-    /// When composed with other retry strategies, this represents the maximum
-    /// number of retries before falling back to the next middleware.
+    /// Only low-latency mode reads this limit: its inner retry layer gives up
+    /// after this many retries and sends the message to the failure topic.
+    /// Pipeline mode retries a transient error without a limit. A handler
+    /// gives up on a message when it returns a permanent error.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_RETRIES\", 3)?",
         setter(into)
     )]
     max_retries: u32,
 
-    /// Maximum retry delay.
+    /// Maximum retry delay. The value must not be below
+    /// [`base`](Self::base).
     ///
     /// Environment variable: `PROSODY_RETRY_MAX_DELAY`
     /// Default: 5 minutes
@@ -156,22 +167,38 @@ pub struct RetryProvider<T> {
     config: RetryConfiguration,
 }
 
+/// The `Terminal` abort alerts of one partition. A message abort holds the
+/// partition's offsets and a timer abort does not, so each kind has its own
+/// alert.
+#[derive(Debug, Default)]
+struct Aborts {
+    message: RetryAlert,
+    timer: RetryAlert,
+}
+
 /// A handler wrapped with retry functionality.
 #[derive(Clone, Debug)]
 pub struct RetryHandler<T> {
     base_delay_millis: u64,
     max_delay_millis: u64,
     max_retries: u32,
+    topic: Topic,
+    partition: Partition,
+    /// The partition's `Terminal` abort alerts. Every clone shares them.
+    aborts: Arc<Aborts>,
     handler: T,
 }
 
 impl<T> RetryProvider<T> {
     /// Creates a retry handler for the given topic and partition.
-    fn create_handler<H>(&self, handler: H) -> RetryHandler<H> {
+    fn create_handler<H>(&self, topic: Topic, partition: Partition, handler: H) -> RetryHandler<H> {
         RetryHandler {
             base_delay_millis: self.config.base.as_millis() as u64,
             max_delay_millis: self.config.max_delay.as_millis() as u64,
             max_retries: self.config.max_retries,
+            topic,
+            partition,
+            aborts: Arc::default(),
             handler,
         }
     }
@@ -191,27 +218,18 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        let topic = message.topic();
-        let partition = message.partition();
         let key = message.key();
         let offset = message.offset();
         let (resolution, _final) = self
             .run(
                 context,
                 demand_type,
-                Some(self.max_retries),
+                Layer::Inner {
+                    max_retries: self.max_retries,
+                },
                 |ctx, dt| H::call(&self.handler, ctx, message.clone(), dt),
                 |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| {
-                    log_message_failure(
-                        topic.as_ref(),
-                        partition,
-                        key.as_ref(),
-                        offset,
-                        &reason,
-                        "",
-                    );
-                },
+                |failure| self.log_message(key, offset, failure),
             )
             .await;
         match resolution {
@@ -272,7 +290,11 @@ where
     type Handler = RetryHandler<T::Handler>;
 
     fn handler_for_partition(&self, topic: Topic, partition: Partition) -> Self::Handler {
-        self.create_handler(self.provider.handler_for_partition(topic, partition))
+        self.create_handler(
+            topic,
+            partition,
+            self.provider.handler_for_partition(topic, partition),
+        )
     }
 }
 
@@ -284,7 +306,11 @@ where
     type Handler = RetryHandler<T::Handler>;
 
     fn handler_for_partition(&self, topic: Topic, partition: Partition) -> Self::Handler {
-        self.create_handler(self.provider.handler_for_partition(topic, partition))
+        self.create_handler(
+            topic,
+            partition,
+            self.provider.handler_for_partition(topic, partition),
+        )
     }
 }
 
@@ -360,10 +386,12 @@ where
             .run(
                 context,
                 demand_type,
-                Some(self.max_retries),
+                Layer::Inner {
+                    max_retries: self.max_retries,
+                },
                 |ctx, dt| self.handler.on_timer(ctx, timer.clone(), dt),
                 |ctx, error| self.handler.after_abort(ctx, Err(error)),
-                |reason| log_timer_failure(&reason, ""),
+                |failure| self.log_timer(&timer, failure),
             )
             .await;
         match resolution {
@@ -411,18 +439,36 @@ where
 // EventHandler impl
 // ============================================================================
 //
-// As the outermost durability layer, transient errors retry forever (no
-// fallback exists below). This impl owns the commit-vs-abort *decision* — a
-// shutdown abort must redeliver, not commit, which only the `Resolution` from
-// `run` distinguishes — but it delegates the durability *sequence* (stage →
-// arm → marker record → commit → promote) to the shared `settle` / `abandon`
-// functions, the single owner of that sequence (see the `FallibleEventHandler`
-// docs). Settle-once, mirrored from the `FallibleHandler` impl above: only
-// this outermost position settles; the mid-stack impl loops and returns.
-// Per-attempt apply hooks are `run`'s responsibility — see its apply-hook
-// split.
+// This layer is the outermost. It retries transient errors forever.
+// This impl decides between commit and abort. A shutdown abort must redeliver,
+// so only the `Resolution` from `run` tells the two apart.
+//
+// The impl then calls the shared `settle` and `abandon` functions. They own the
+// settle sequence: promote or restore, then the dedup record, then the source
+// commit. See the `FallibleEventHandler` docs.
+// Only this outermost position settles. The mid-stack impl loops and returns.
+// Per-attempt apply hooks are the responsibility of `run`.
 
 mod event;
+
+/// Rejects a base delay that truncates to zero whole milliseconds.
+fn validate_base(base: &Duration) -> Result<(), ValidationError> {
+    let reason = "Retry waits count whole milliseconds";
+    validate_at_least(
+        "PROSODY_RETRY_BASE",
+        *base,
+        Duration::from_millis(1),
+        reason,
+    )
+}
+
+/// Rejects a maximum delay below the base delay.
+fn validate_max_delay(config: &RetryConfiguration) -> Result<(), ValidationError> {
+    validate_backoff(
+        ("PROSODY_RETRY_BASE", config.base),
+        ("PROSODY_RETRY_MAX_DELAY", config.max_delay),
+    )
+}
 
 #[cfg(test)]
 mod tests;

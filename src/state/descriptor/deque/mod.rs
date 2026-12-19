@@ -35,15 +35,13 @@
 //! tombstone (single writer, monotonic timestamps).
 //!
 //! Co-stamping keeps the window move and its entry mutation together. One
-//! invocation stages both into one journal. They buffer as one op, and they
-//! stage under one settle marker with one write TS/TTL, applied by the
-//! session's settle-time `finalize`. Recovery therefore
+//! invocation stages both into one journal. They buffer as one op. They stage
+//! under one event marker with one write timestamp and one TTL. The attempt stage of
+//! the session applies them at the end of the attempt. Recovery therefore
 //! restores both together, whatever the batching does.
 //!
-//! A mid-handler [`DequeHandle::commit`] drains them resolved and marker-free,
-//! as one atomic batch within the batch budget. An over-budget commit can crash
-//! mid-split. That is the collection-grain over-budget residual on `CellStore`,
-//! which the Map keyset shares.
+//! A mid-handler [`DequeHandle::commit`] stages and promotes them together, so
+//! a crash keeps both or neither.
 //!
 //! **Without a TTL the window is also dense**: every index in `[head, tail)`
 //! maps to a present entry cell, so `len` is exact and iteration yields exactly

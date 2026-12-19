@@ -135,11 +135,12 @@ pub use store::CellBuffer;
 // exposing any of it from the crate root (`pub(crate) use` is not a `pub use`).
 #[cfg(test)]
 pub(crate) use backend::SharedStateBackend;
-pub(crate) use backend::{PartitionBackend, StateBackend, StateBackendFactory};
+pub(crate) use backend::{MemoryBackend, PartitionBackend, StateBackend, StateBackendFactory};
 
 /// Maximum concurrent per-collection durable operations in the keyed-state
-/// lifecycle (stage, promote, rollback, admission).
-/// Each collection is its own Cassandra partition, so the fan-out is safe.
+/// lifecycle. The users are the stage, the promote, the restore of a staged
+/// collection, admission, and the publication withdrawal. Each collection is
+/// its own Cassandra partition, so the fan-out is safe.
 pub(crate) const STATE_FANOUT_CONCURRENCY: usize = 16;
 
 /// Bounds concurrent requests within one collection, which is one Cassandra

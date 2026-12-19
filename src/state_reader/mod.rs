@@ -11,9 +11,9 @@
 //! result or an error. [`ReadSession`] owns this selection contract.
 //!
 //! Construct a [`StateReaderClient`] from one [`StateReaderDependencies`]
-//! bundle. The client shares its stores, loader, heartbeat registry, and
-//! bounded cache across collection readers. The cache stores values, presence,
-//! and absence under one projection interface.
+//! bundle. The client shares its stores, its loader if the family has one, its
+//! heartbeat registry, and its bounded cache across collection readers. The
+//! cache stores values, presence, and absence under one projection interface.
 
 mod backend;
 mod cache;
@@ -34,7 +34,7 @@ pub(crate) use backend::ConsumerReaderBackend;
 pub use backend::{
     CassandraReaderBackend, CellSource, CommittedCellSource, MemoryReaderBackend, ReaderBackend,
 };
-pub use client::{CassandraStateReaderClient, StateReaderClient};
+pub use client::StateReaderClient;
 pub use deps::StateReaderDependencies;
 pub use error::StateReaderError;
 pub(crate) use source::PUBLICATION_READ_LIMIT;

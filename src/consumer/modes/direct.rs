@@ -2,16 +2,17 @@
 //! middleware. The durability boundary never runs, so keyed-state
 //! registrations are rejected.
 
-use crate::cassandra::CassandraStore;
+use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::ProsodyConsumer;
 use crate::consumer::config::ConsumerConfiguration;
-use crate::consumer::decode::IgnoreRequests;
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
+use crate::consumer::partition::Singles;
 use crate::consumer::storage::StoreCreationError;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};
@@ -20,13 +21,13 @@ use crate::high_level::config::TriggerStoreConfiguration;
 use crate::loader::MemoryLoader;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
+use crate::state::publisher::Routes;
 use crate::telemetry::Telemetry;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
 use std::sync::Arc;
-use std::time::Duration;
 use validator::Validate;
 
 impl<C: Codec> ProsodyConsumer<C>
@@ -87,7 +88,8 @@ where
             keyed_state_config,
             consumer_config,
             DEFAULT_IDEMPOTENCE_VERSION,
-            Duration::ZERO,
+            // No collection is registered, so no evidence row uses this TTL.
+            Ttl::MIN,
         )?;
 
         let managers = Arc::default();
@@ -97,6 +99,9 @@ where
             telemetry: &telemetry,
             heartbeats,
             managers,
+            owned: keyed_state.owned.clone(),
+            scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(consumer_config),
         };
 
         match (consumer_config.mock, trigger_store_config) {
@@ -134,7 +139,7 @@ async fn initialize_direct<T, P, C>(
     handler: T,
     trigger: P,
     keyed_state: &KeyedStateInputs,
-    services: StartupServices<'_, C::Payload>,
+    services: StartupServices<'_>,
 ) -> Result<ProsodyConsumer<C>, ConsumerError>
 where
     T: HandlerProvider,
@@ -149,7 +154,7 @@ where
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
-        None,
+        Routes::Unpublished,
     );
     initialize_consumer::<_, _, _, C, _>(
         consumer,
@@ -157,9 +162,10 @@ where
         PartitionProviders {
             triggers: trigger,
             state,
+            strategy: Singles,
         },
         services,
-        IgnoreRequests,
+        None,
     )
     .await
 }

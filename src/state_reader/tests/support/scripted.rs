@@ -163,7 +163,7 @@ impl ScriptedCellSource {
         }
     }
 
-    pub(crate) fn read_committed(
+    pub(crate) async fn read_committed(
         &self,
         id: &CollectionId,
         cell: CellRef<'_>,
@@ -173,10 +173,10 @@ impl ScriptedCellSource {
         if matches!(self.fault_of(segment), Some(FaultPoint::AtOpen)) {
             return Err(StateAccessError::store(&ScriptedFaultError));
         }
-        Ok(self.inner.read_committed(id, cell))
+        Ok(self.inner.read_committed(id, cell).await)
     }
 
-    pub(crate) fn read_committed_many<P: Projection>(
+    pub(crate) async fn read_committed_many<P: Projection>(
         &self,
         id: &CollectionId,
         section: Section,
@@ -187,7 +187,10 @@ impl ScriptedCellSource {
         if matches!(self.fault_of(segment), Some(FaultPoint::AtOpen)) {
             return Err(StateAccessError::store(&ScriptedFaultError));
         }
-        Ok(self.inner.read_committed_many::<P>(id, section, batch))
+        self.inner
+            .read_committed_many::<P>(id, section, batch)
+            .await
+            .map_err(|e: Infallible| -> StateAccessError { match e {} })
     }
 
     pub(crate) fn scan_committed<'a>(

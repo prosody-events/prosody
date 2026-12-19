@@ -15,24 +15,42 @@ jobs:
   plan:
     name: Plan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
-      infra: ${{ steps.rail.outputs.infra }}
-      test: ${{ steps.rail.outputs.test }}
+      required-work: ${{ steps.rail.outputs.required-work }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore planning evidence
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/planning-evidence
+          key: cargo-rail-evidence-${{ runner.os }}-${{ runner.arch }}-${{ github.event.pull_request.base.sha || github.event.before }}
+      - name: Create the evidence directory
+        run: mkdir -p target/planning-evidence
       - name: Plan affected work
         id: rail
-        uses: loadingalias/cargo-rail-action@ebc8ef2740efefe2cd5c42826344a8f1213113ae # v6
+        uses: loadingalias/cargo-rail-action@409962f05d90a78aae995ef6b1c8466010c0a460 # v10.1.1
         with:
-          since: ${{ github.event.before }}
+          evidence: target/planning-evidence
 
   coverage:
     name: Test Coverage
     needs: plan
-    if: needs.plan.outputs.test == 'true' || needs.plan.outputs.infra == 'true'
+    if: >-
+      contains(fromJSON(needs.plan.outputs.required-work), 'cargo.test') ||
+      contains(fromJSON(needs.plan.outputs.required-work), 'nextest') ||
+      contains(fromJSON(needs.plan.outputs.required-work), 'ci')
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -C target-cpu=x86-64-v3 -C link-arg=-fuse-ld=mold
+    # Each JVM has a fixed heap below its memory limit. By default a JVM sizes
+    # its heap from the runner's memory, so Kafka, Cassandra, and the build can
+    # together use more memory than the runner has. The runner then stops.
     services:
       kafka:
         image: apache/kafka:latest
@@ -50,7 +68,9 @@ jobs:
           KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
           KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
           KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_HEAP_OPTS: -Xms768m -Xmx768m
         options: >-
+          --memory 1536m
           --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
           --health-interval 15s
           --health-timeout 10s
@@ -59,7 +79,11 @@ jobs:
         image: cassandra:latest
         ports:
           - "9042:9042"
+        env:
+          MAX_HEAP_SIZE: 1536M
+          MAX_DIRECT_MEMORY_SIZE: 512M
         options: >-
+          --memory 3g
           --health-cmd "cqlsh -e 'SELECT cluster_name FROM system.local;'"
           --health-interval 15s
           --health-timeout 10s

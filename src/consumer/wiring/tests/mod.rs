@@ -3,23 +3,28 @@
 
 use super::runtime::{StartupServices, initialize_consumer};
 use super::state::{KeyedStateInputs, memory_state_provider};
-use crate::consumer::decode::ResultRequestReader;
+use crate::cassandra::Ttl;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Uncommitted};
 use crate::consumer::kafka_context::PartitionProviders;
-use crate::consumer::message::UncommittedMessage;
+use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
 use crate::consumer::middleware::CloneProvider;
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, DeduplicationConfiguration, MemoryDeduplicationStoreProvider,
 };
+use crate::consumer::middleware::defer::DeferConfiguration;
+use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
+use crate::consumer::middleware::retry::RetryConfiguration;
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::tests::test_support::SilentHandler;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
+use crate::consumer::partition::Singles;
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager};
+use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs};
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerError, Managers, PeerInitError,
-    ProsodyConsumer,
+    PipelineMiddlewareConfiguration, ProsodyConsumer,
 };
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MemoryLoader;
@@ -32,6 +37,7 @@ use crate::peer::router::runtime::PreparedPeerRuntime;
 use crate::peer::runtime::prepare_network;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
+use crate::state::publisher::Routes;
 use crate::state_reader::{MemoryReaderBackend, ReaderBackend, StateReaderDependencies};
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
@@ -41,6 +47,7 @@ use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{JsonCodec, Partition, PeerConfiguration, Topic};
 use color_eyre::Result;
 use crossbeam_utils::CachePadded;
+use futures::stream::pending;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::array::from_fn;
@@ -55,8 +62,10 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 mod lifecycle;
+mod rack;
 mod responding;
 mod selection;
+mod startup;
 
 const TOPIC: &str = "peer-lifecycle";
 
@@ -230,6 +239,14 @@ impl ConsumerStorageBackend<JsonCodec> for RecordingMemoryBackend {
     ) -> impl Future<Output = Result<ComponentsOf<JsonCodec, Self>, ConsumerError>> + Send {
         self.inner.build_consumer_components(inputs, keyed_state)
     }
+
+    fn defer_providers(
+        &self,
+        cache_size: usize,
+        timer_spans: SpanRelation,
+    ) -> impl Future<Output = Result<(Self::Messages, Self::Timers), ConsumerError>> + Send {
+        self.inner.defer_providers(cache_size, timer_spans)
+    }
 }
 
 impl PeerBackend for RecordingMemoryBackend {
@@ -306,24 +323,21 @@ impl EventHandler for SweptHandler {
 /// Leaves one partition manager in the shared map that no rebalance will
 /// remove, so the shutdown sweep has something to shut down.
 ///
-/// This is the state a failed `close_queue` leaves behind: rdkafka skips its
-/// close-poll loop, the final revoke never dispatches, and the manager stays.
 /// Its handler records the end of its task, which is what makes the sweep's
 /// position in the shutdown order observable.
 fn retain_manager(
     config: &ConsumerConfiguration,
-    managers: &Managers<Value>,
+    managers: &Managers,
     log: EventLog,
 ) -> Result<()> {
     let keyed_state = KeyedStateInputs::new(
         KeyedStateConfiguration::builder().build()?,
         config,
         DEFAULT_IDEMPOTENCE_VERSION,
-        Duration::from_secs(30),
+        Ttl::MIN,
     )?;
     let partition_config = PartitionConfiguration {
         group_id: Arc::from(config.group_id.as_str()),
-        buffer_size: 1,
         max_uncommitted: 1,
         allowed_events: None,
         shutdown_timeout: Duration::from_secs(1),
@@ -337,12 +351,13 @@ fn retain_manager(
             MemoryCells::new(),
             MemoryDescriptorIdentityStore::new(),
             MemoryLoader::new(),
-            None,
+            Routes::Unpublished,
         ),
         timer_slab_size: CompactDuration::new(30),
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(1)))),
         telemetry_sender: Telemetry::new().sender(),
         timer_spans: SpanRelation::default(),
+        strategy: Singles,
         _payload: PhantomData,
     };
     let topic = Topic::from(RETAINED_TOPIC);
@@ -351,6 +366,7 @@ fn retain_manager(
         SweptHandler { log },
         topic,
         RETAINED_PARTITION,
+        pending::<ConsumerRecord<Value>>(),
     );
     managers
         .write()
@@ -360,6 +376,14 @@ fn retain_manager(
 
 fn peer_config(bind: SocketAddr) -> Result<PeerConfiguration> {
     Ok(PeerConfiguration::builder().bind_address(bind).build()?)
+}
+
+fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
+    Ok(PipelineMiddlewareConfiguration {
+        retry: RetryConfiguration::builder().build()?,
+        monopolization: MonopolizationConfiguration::builder().build()?,
+        defer: DeferConfiguration::builder().build()?,
+    })
 }
 
 fn consumer_config(group: &str) -> Result<ConsumerConfiguration> {
@@ -395,19 +419,18 @@ fn recording_memory_deps(
     StateReaderDependencies::from_parts(backend, deps.cache().clone())
 }
 
-async fn start<R: ResultRequestReader + 'static>(
+async fn start(
     config: &ConsumerConfiguration,
-    managers: Arc<Managers<Value>>,
+    managers: Arc<Managers>,
     heartbeats: HeartbeatRegistry,
     log: EventLog,
-    requests: R,
 ) -> Result<ProsodyConsumer<JsonCodec>, ConsumerError> {
     let telemetry = Telemetry::new();
     let keyed_state = KeyedStateInputs::new(
         KeyedStateConfiguration::builder().build()?,
         config,
         DEFAULT_IDEMPOTENCE_VERSION,
-        Duration::from_secs(30),
+        Ttl::MIN,
     )?;
     let state = memory_state_provider::<JsonCodec>(
         &keyed_state,
@@ -415,7 +438,7 @@ async fn start<R: ResultRequestReader + 'static>(
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
-        None,
+        Routes::Unpublished,
     );
     Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
         config,
@@ -423,14 +446,18 @@ async fn start<R: ResultRequestReader + 'static>(
         PartitionProviders {
             triggers: InMemoryTriggerStoreProvider::new(),
             state,
+            strategy: Singles,
         },
         StartupServices {
             version: keyed_state.version.clone(),
             telemetry: &telemetry,
             heartbeats,
             managers,
+            owned: keyed_state.owned.clone(),
+            scheduler: None,
+            max_uncommitted: MaxUncommitted::without_scheduler(config),
         },
-        requests,
+        None,
     ))
     .await
 }

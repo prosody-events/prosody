@@ -7,14 +7,11 @@ const TOPIC: &str = "orders.v1";
 /// The bounded key pool the map trace ranges over.
 const MAP_KEYS: &[&str] = &["a", "b", "c", "d"];
 
-/// Seeds the loader with the message identified by `id` (offset `id`,
-/// payload `id`) and returns the [`ConsumerMessage`] a handle writes.
-fn seed_message(loader: &MemoryLoader<Value>, id: i64) -> Result<ConsumerMessage<Value>> {
-    let topic = Topic::from(TOPIC);
-    let key: Key = Arc::from("k");
-    let payload = json!(id);
-    loader.store_message(topic, 0, id, key.clone(), payload.clone());
-    ConsumerMessage::for_testing(topic, 0, id, key, payload)
+/// The [`ConsumerMessage`] identified by `id` (offset `id`, payload `id`).
+/// The loader never receives it directly: a handle write caches it, so every
+/// later resolve proves the write cached the message.
+fn message(id: i64) -> Result<ConsumerMessage<Value>> {
+    ConsumerMessage::for_testing(Topic::from(TOPIC), 0, id, Arc::from("k"), json!(id))
 }
 
 /// Whether a resolved cell matches the model's message id: a `Some` cell
@@ -118,7 +115,7 @@ async fn run_msg_map(ops: Vec<MsgMapOp>) -> Result<bool> {
             MsgMapOp::Set(key_index, id) => {
                 let key = map_key(key_index);
                 let id = i64::from(id);
-                let message = seed_message(&loader, id)?;
+                let message = message(id)?;
                 handle.set(&key, &message).await?;
                 model.insert(key, id);
             }
@@ -166,13 +163,13 @@ async fn run_msg_deque(ops: Vec<MsgDequeOp>) -> Result<bool> {
         match op {
             MsgDequeOp::PushBack(id) => {
                 let id = i64::from(id);
-                let message = seed_message(&loader, id)?;
+                let message = message(id)?;
                 handle.push_back(&message).await?;
                 model.push_back(id);
             }
             MsgDequeOp::PushFront(id) => {
                 let id = i64::from(id);
-                let message = seed_message(&loader, id)?;
+                let message = message(id)?;
                 handle.push_front(&message).await?;
                 model.push_front(id);
             }
@@ -253,8 +250,8 @@ async fn deque_pop_resolve_failure_leaves_deque_unmutated() -> Result<()> {
         loader.clone(),
     )?;
 
-    let keep = seed_message(&loader, 1)?;
-    let vanish = seed_message(&loader, 2)?;
+    let keep = message(1)?;
+    let vanish = message(2)?;
     handle.push_back(&keep).await?;
     handle.push_back(&vanish).await?;
     loader.remove_message(Topic::from(TOPIC), 0, 2);

@@ -8,7 +8,7 @@ use crate::cassandra_queries;
 cassandra_queries! {
     /// Container for all prepared Cassandra CQL statements used by the defer store.
     pub struct Queries {
-        /// Static-column read (`next_offset`, `retry_count`).
+        /// Static-column read (`next_offset`, `retry_count`, and their TTLs).
         ///
         /// Selects only static columns. `ORDER BY offset DESC LIMIT 1`
         /// resolves the static row on the live tail of the partition —
@@ -17,7 +17,7 @@ cassandra_queries! {
         /// scan is the same I/O cost when paired with `LIMIT 1` and
         /// skips the graveyard.
         get_next_static: (
-            "SELECT next_offset, retry_count FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY offset DESC LIMIT 1",
+            "SELECT next_offset, retry_count, TTL(next_offset), TTL(retry_count) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY offset DESC LIMIT 1",
             TABLE_DEFERRED_OFFSETS
         ),
 

@@ -1,19 +1,21 @@
 use super::*;
-use crate::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
 use crate::consumer::message::ConsumerRecord;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::heartbeat::HeartbeatRegistry;
+use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
+use crate::loader::MessageLoader;
+use crate::loader::tiered::tests::support::NoTier;
+use crate::otel::SpanRelation;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
+use crate::test_util::kafka::{self, BOOTSTRAP, admin, create_topic, delete_topic};
 use crate::tracing::init_test_logging;
 use crate::{Offset, Partition, Topic};
 use ahash::AHashMap;
 use futures::future::join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -22,10 +24,22 @@ use std::env;
 use std::iter::once_with;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 mod result_request;
+
+/// The loader under test: the memory tier, no durable tier, and Kafka.
+type TestLoader = TieredLoader<NoTier, KafkaFetcher<JsonCodec>>;
+
+/// Builds the loader under test.
+fn test_loader(
+    config: LoaderConfiguration,
+    heartbeats: &HeartbeatRegistry,
+) -> Result<TestLoader, KafkaLoaderError> {
+    TieredLoader::with_tier(config, NoTier, heartbeats)
+}
 
 fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
@@ -33,15 +47,17 @@ fn test_topic(name: &str) -> String {
 
 fn loader_config() -> LoaderConfiguration {
     LoaderConfiguration {
-        bootstrap_servers: vec!["localhost:9094".to_owned()],
+        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
         group_id: "prosody-test".to_owned(),
+        rack: None,
+        connections_max_idle: None,
         max_permits: 10,
         cache_size: 1, // Minimal size to stress test deadlock prevention and eviction
-        poll_interval: Duration::from_millis(1),
         seek_timeout: Duration::from_secs(5),
         discard_threshold: 10,
         message_spans: SpanRelation::default(),
         responder: None,
+        cassandra_ttl: Duration::from_hours(1),
     }
 }
 
@@ -52,13 +68,11 @@ fn consumer_capacity_provisions_one_resolve_batch_per_event() {
 
 #[tokio::test]
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
-    let (tx, _rx) = mpsc::channel(1);
-    let loader = KafkaLoader::<JsonCodec> {
-        tx,
-        semaphore: Arc::new(Semaphore::new(0)),
-        cache: Arc::new(Cache::new(1)),
-        message_spans: SpanRelation::default(),
+    let config = LoaderConfiguration {
+        max_permits: 0,
+        ..loader_config()
     };
+    let loader = test_loader(config, &HeartbeatRegistry::test())?;
 
     let error = timeout(
         Duration::from_millis(100),
@@ -74,46 +88,15 @@ async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<
 }
 
 fn producer() -> color_eyre::Result<FutureProducer> {
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", "localhost:9094")
-        .create()?;
+    let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
     Ok(producer)
-}
-
-fn admin() -> color_eyre::Result<&'static ProsodyAdminClient> {
-    let config = AdminConfiguration::new(vec!["localhost:9094".to_owned()])?;
-    Ok(ProsodyAdminClient::cached(&config)?)
-}
-
-async fn create_topic(name: &str) -> color_eyre::Result<()> {
-    create_topic_with_partitions(name, 1).await
-}
-
-async fn create_topic_with_partitions(name: &str, partitions: u16) -> color_eyre::Result<()> {
-    let admin = admin()?;
-    let topic_config = TopicConfiguration::builder()
-        .name(name)
-        .partition_count(partitions)
-        .build()?;
-    admin.create_topic(&topic_config).await?;
-    Ok(())
-}
-
-async fn delete_topic(name: &str) -> color_eyre::Result<()> {
-    let admin = admin()?;
-    admin.delete_topic(name).await?;
-    Ok(())
 }
 
 async fn with_topic(
     name: &str,
     body: impl AsyncFn(&str) -> color_eyre::Result<()>,
 ) -> color_eyre::Result<()> {
-    let topic_name = test_topic(name);
-    create_topic(&topic_name).await?;
-    let result = body(&topic_name).await;
-    delete_topic(&topic_name).await?;
-    result
+    with_partitioned_topic(name, 1, body).await
 }
 
 async fn with_partitioned_topic(
@@ -121,11 +104,7 @@ async fn with_partitioned_topic(
     partitions: u16,
     body: impl AsyncFn(&str) -> color_eyre::Result<()>,
 ) -> color_eyre::Result<()> {
-    let topic_name = test_topic(name);
-    create_topic_with_partitions(&topic_name, partitions).await?;
-    let result = body(&topic_name).await;
-    delete_topic(&topic_name).await?;
-    result
+    kafka::with_topic(&test_topic(name), partitions, body).await
 }
 
 async fn produce_messages_to_partition(
@@ -188,8 +167,7 @@ async fn delete_records_multi(
 
 fn watermark_consumer() -> color_eyre::Result<Arc<BaseConsumer>> {
     Ok(Arc::new(
-        ClientConfig::new()
-            .set("bootstrap.servers", "localhost:9094")
+        base_config(BOOTSTRAP, None)
             .set("group.id", "prosody-test-setup")
             .create()?,
     ))
@@ -232,11 +210,10 @@ async fn wait_for_lso(
 }
 
 mod interleaved;
+mod lifecycle;
 /// Test: Request offset that was deleted before the request
 /// Expected: Should detect deleted offset via lazy validation
 mod loading;
+mod prune;
+mod rack;
 mod seek_decision;
-/// Unit tests proving `create_load_span` wires the "load" span to the
-/// producer-propagated context exactly as [`related_span!`] dictates, for
-/// both `SpanRelation` modes. No Kafka required.
-mod span_wiring;

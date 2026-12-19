@@ -89,8 +89,9 @@ pub enum KeyTriggerOperation {
 
 impl Arbitrary for KeyTriggerTestInput {
     fn arbitrary(g: &mut Gen) -> Self {
-        // Generate a slab size for this test (1 second to 7 days to avoid TTL overflow)
-        let slab_size = CompactDuration::new(u32::arbitrary(g).clamp(1, 604_800));
+        // Draw a slab size from 1 second to 7 days, which avoids TTL overflow.
+        // Do not clamp: a clamp maps most draws to 7 days.
+        let slab_size = CompactDuration::new(u32::arbitrary(g) % 604_800 + 1);
 
         // Generate 10-50 operations
         let op_count = (usize::arbitrary(g) % 40) + 10;
@@ -207,15 +208,12 @@ impl KeyTriggerModel {
     /// Gets scheduled times for a key and timer type in ascending order.
     #[must_use]
     pub fn get_times(&self, timer_type: TimerType, key: &Key) -> Vec<CompactDateTime> {
-        self.triggers
-            .get(key)
-            .map(|set| {
-                set.iter()
-                    .filter(|((tt, _), _)| *tt == timer_type)
-                    .map(|((_, time), _)| *time)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.triggers.get(key).map_or_default(|set| {
+            set.iter()
+                .filter(|((tt, _), _)| *tt == timer_type)
+                .map(|((_, time), _)| *time)
+                .collect()
+        })
     }
 
     /// Gets full triggers for a key and timer type in ascending order.
@@ -225,28 +223,22 @@ impl KeyTriggerModel {
         timer_type: TimerType,
         key: &Key,
     ) -> Vec<(TimerType, CompactDateTime, i32)> {
-        self.triggers
-            .get(key)
-            .map(|set| {
-                set.iter()
-                    .filter(|((tt, _), _)| *tt == timer_type)
-                    .map(|((tt, time), tag)| (*tt, *time, *tag))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.triggers.get(key).map_or_default(|set| {
+            set.iter()
+                .filter(|((tt, _), _)| *tt == timer_type)
+                .map(|((tt, time), tag)| (*tt, *time, *tag))
+                .collect()
+        })
     }
 
     /// Gets all triggers for a key across all types in ascending order.
     #[must_use]
     pub fn get_all_types(&self, key: &Key) -> Vec<(TimerType, CompactDateTime, i32)> {
-        self.triggers
-            .get(key)
-            .map(|set| {
-                set.iter()
-                    .map(|((tt, time), tag)| (*tt, *time, *tag))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.triggers.get(key).map_or_default(|set| {
+            set.iter()
+                .map(|((tt, time), tag)| (*tt, *time, *tag))
+                .collect()
+        })
     }
 
     /// Returns all keys in the model.

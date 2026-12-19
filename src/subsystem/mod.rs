@@ -40,16 +40,6 @@ impl SubsystemName {
         Ok(Self(Flexstr::make(name)))
     }
 
-    /// Compares this name with a borrowed input after normalization.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SubsystemNameError`] when `name` is empty after trimming.
-    pub(crate) fn matches(&self, name: &str) -> Result<bool, SubsystemNameError> {
-        let name = normalize(name)?;
-        Ok(self.as_str() == name)
-    }
-
     /// Returns the subsystem name as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {

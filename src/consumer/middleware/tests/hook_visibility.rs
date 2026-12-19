@@ -9,13 +9,15 @@ use crate::state::cell::Values;
 use crate::state::collection::sealed::{ReadEngine, Reads, Session};
 use crate::state::descriptor::value_state;
 use crate::state::dirty::DirtyStore;
-use crate::state::memory::{MemoryCellStore, MemoryCells, MemoryDescriptorIdentityStore};
+use crate::state::memory::{MemoryCellStore, MemoryCells};
+use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use crate::state::store::CellStore;
-use crate::state::tests::cell_suite::{FailingCellStore, value_cell};
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, PoisonHandle, value_cell};
 use crate::state::{
-    CollectionId, CollectionRef, EventRef, PartitionBackend, StateKey, StateName, StateType,
+    CollectionId, CollectionRef, EventRef, MemoryBackend, StateKey, StateName, StateType,
 };
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
@@ -185,12 +187,12 @@ impl DeduplicationStore for FlushTripDedup {
     }
 }
 
-/// A dedup failure after promote aborts the source.
-/// The abort hook reads the promoted value.
+/// A dedup failure after promote aborts the source. A reset opened a later
+/// attempt, so the context of the settle has an old scope. The abort hook
+/// still reads the promoted value.
 #[tokio::test(start_paused = true)]
 async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
-    type TripBackend =
-        PartitionBackend<FlushTripDedup, MemoryDescriptorIdentityStore, MemoryCellStore, ()>;
+    type TripBackend = MemoryBackend<FlushTripDedup, MemoryCellStore>;
 
     let cart = StateName::try_new("cart")?;
     let mut registry = CollectionDefRegistry::default();
@@ -228,8 +230,10 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
             },
             dedup_ttl: CompactDuration::new(30),
             checks: (),
+            routes: TopicRoutes::Unpublished,
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
+    session.reset(DispatchProof::for_test()).await;
     session
         .seed(
             StateType::Application,
@@ -238,12 +242,14 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
             Some(b"staged"),
         )
         .await;
-    let context = base.with_session(session);
+    let context = base.with_session(session.clone());
 
     let handler = HookProbe::new(vec![cart]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
-    settle(&handler, context, guard, Ok(0)).await;
+    let live = context.redispatch(DispatchProof::for_test());
+    let _ = end_attempt(&live, LaterIds::default()).await;
+    settle(&handler, context, One(guard, Ok(0))).await;
 
     assert_eq!(
         aborted.load(Ordering::SeqCst),
@@ -262,20 +268,18 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
         "after_abort reads the promoted value",
     );
     assert!(
-        cells.provisional_coordinates(&cart_id).is_empty(),
+        cells.provisional_coordinates(&cart_id).await.is_empty(),
         "the promote completed before the dedup write",
     );
     Ok(())
 }
 
-/// The commit hook reads repaired values after a torn promote.
-/// Rejected collections contain their previous committed values without
-/// residue.
-#[tokio::test]
-async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
+/// A rejected promote repeats until the store accepts it. The commit hook
+/// then reads the promoted value of each collection, and no residue stays.
+#[tokio::test(start_paused = true)]
+async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Result<()> {
     type SplitStore = FailingCellStore<MemoryCellStore>;
-    type SplitBackend =
-        PartitionBackend<RecordingDedup, MemoryDescriptorIdentityStore, SplitStore, ()>;
+    type SplitBackend = MemoryBackend<RecordingDedup, SplitStore>;
 
     let cart = StateName::try_new("cart")?;
     let wishlist = StateName::try_new("wishlist")?;
@@ -287,9 +291,8 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
     let dedup = RecordingDedup::new();
     let recorded = dedup.recorded();
     let cells = MemoryCells::new();
-    // Poison cart's PROMOTE path only (`commit_provisional` fails
-    // Permanent); the stage and the seeding writes stay healthy.
-    let store = FailingCellStore::new(MemoryCellStore::new(cells.clone()), cart.clone());
+    let poison = PoisonHandle::default();
+    let store = FailingCellStore::with_handle(MemoryCellStore::new(cells.clone()), poison.clone());
     let state_key = StateKey::new(Uuid::from_u128(0xF2), Arc::from("user-1"));
     let cart_id = CollectionId::new(state_key.clone(), StateType::Application, cart.clone());
     let wishlist_id =
@@ -309,7 +312,7 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let session: KeyedStateSession<SplitBackend, MemoryLoader<serde_json::Value>> =
         KeyedStateSession::new(SessionParts {
-            cell: store,
+            cell: store.clone(),
             dirty: Arc::new(DirtyStore::new()),
             dedup,
             loader: MemoryLoader::new(),
@@ -320,6 +323,7 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
             },
             dedup_ttl: CompactDuration::new(30),
             checks: (),
+            routes: TopicRoutes::Unpublished,
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
     session
@@ -334,12 +338,20 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
         )
         .await;
     let context = MockEventContext::new().with_session(session);
+    // Reject the promote of cart twice. The stage and the seeding writes
+    // stay healthy.
+    store.set_poison(Some(Poison::Limited(
+        Box::new(Poison::Collection(cart.clone(), ErrorCategory::Permanent)),
+        2,
+    )));
 
     let handler = HookProbe::new(vec![cart, wishlist]);
     let (guard, committed, aborted) = RecordingGuard::new();
 
-    settle(&handler, context, guard, Ok(0)).await;
+    let _ = end_attempt(&context, LaterIds::default()).await;
+    settle(&handler, context, One(guard, Ok(0))).await;
 
+    assert!(poison.lock().is_none(), "both promote rejections fired");
     assert_eq!(committed.load(Ordering::SeqCst), 1, "the event committed");
     assert_eq!(aborted.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -352,21 +364,18 @@ async fn rejected_promote_hook_reads_repaired_collections() -> Result<()> {
         vec![(
             Hook::Commit,
             vec![
-                // Rejected: rollback restored the committed base.
-                Ok(Some(Bytes::from_static(b"A0"))),
-                // Promoted: the new committed value.
+                Ok(Some(Bytes::from_static(b"A1"))),
                 Ok(Some(Bytes::from_static(b"B1"))),
             ],
         )],
-        "after_commit reads the repaired and promoted values",
-    );
-    // Both collections have resolved state before the hook returns.
-    assert!(
-        cells.provisional_coordinates(&cart_id).is_empty(),
-        "rollback removed the rejected stage",
+        "after_commit reads the promoted values",
     );
     assert!(
-        cells.provisional_coordinates(&wishlist_id).is_empty(),
+        cells.provisional_coordinates(&cart_id).await.is_empty(),
+        "cart promoted after its rejections",
+    );
+    assert!(
+        cells.provisional_coordinates(&wishlist_id).await.is_empty(),
         "wishlist promoted clean",
     );
     Ok(())

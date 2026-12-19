@@ -4,10 +4,12 @@
 
 use super::ResponsePolicy;
 use crate::consumer::config::TypedConsumerSetup;
+use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::error::ConsumerError;
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::log::LogMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
+use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{build_common_middleware, build_typed_state};
 use crate::consumer::{Managers, ProsodyConsumer};
@@ -32,7 +34,8 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        let (components, keyed_state, heartbeats) = build_typed_state(&setup).await?;
+        let (components, keyed_state, heartbeats, max_uncommitted) =
+            build_typed_state(&setup).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,
@@ -40,18 +43,25 @@ where
             components.dedup,
         )?
         .layer(LogMiddleware::new());
-        let managers: Arc<Managers<C::Payload>> = Arc::default();
-        let (inner_provider, requests) = response.into_parts(handler);
-        let provider = middleware.with_provider(inner_provider);
+        let managers: Arc<Managers> = Arc::default();
+        let requests = response.request_subsystem().cloned();
+        let provider = middleware.with_provider(response.into_provider(handler));
         let providers = PartitionProviders {
             triggers: components.trigger,
             state: components.state,
+            strategy: Runs::new(
+                MaxUncommitted::new(setup.consumer, &setup.common.scheduler)
+                    .run_length(&setup.common.scheduler),
+            ),
         };
         let services = StartupServices {
             version: keyed_state.version.clone(),
             telemetry: &telemetry,
             heartbeats,
             managers: Arc::clone(&managers),
+            owned: keyed_state.owned.clone(),
+            scheduler: Some(&setup.common.scheduler),
+            max_uncommitted,
         };
         initialize_consumer::<_, _, _, C, _>(
             setup.consumer,

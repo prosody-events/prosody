@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use interval::interval_set::ToIntervalSet;
@@ -48,7 +49,7 @@ pub(super) async fn run_event_loop(
                     Some(current) => current.union(&open),
                     None => open,
                 };
-                key_intervals.insert(tp_key.clone(), intervals);
+                key_intervals.insert(tp_key.clone(), Arc::new(intervals));
                 trace!(
                     topic = %tp_key.topic,
                     partition = tp_key.partition,
@@ -60,7 +61,7 @@ pub(super) async fn run_event_loop(
                 let window_start = elapsed_nanos.saturating_sub(window_nanos);
                 let window = [(window_start, elapsed_nanos)].to_interval_set();
                 if let Some(intervals) = key_intervals.get(&tp_key) {
-                    key_intervals.insert(tp_key.clone(), intervals.intersection(&window));
+                    key_intervals.insert(tp_key.clone(), Arc::new(intervals.intersection(&window)));
                     trace!(
                         topic = %tp_key.topic,
                         partition = tp_key.partition,

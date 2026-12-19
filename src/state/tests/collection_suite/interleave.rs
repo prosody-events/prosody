@@ -14,7 +14,7 @@ pub(crate) enum MapStreamStep {
     Remove(i64),
     /// `clear()`.
     Clear,
-    /// Mid-handler `commit()`.
+    /// A checkpoint (`commit()`).
     Commit,
     /// Mid-handler `rollback()`.
     Rollback,
@@ -82,7 +82,7 @@ pub(crate) enum DequeStreamStep {
     PopFront,
     /// `clear()`.
     Clear,
-    /// Mid-handler `commit()`.
+    /// A checkpoint (`commit()`).
     Commit,
     /// Mid-handler `rollback()`.
     Rollback,
@@ -222,7 +222,7 @@ pub(crate) async fn run_map_stream_interleave(input: MapInterleave) -> Result<bo
         seed.set(&key, Value::from(key)).await?;
         ever_held.entry(key).or_default().insert(key);
     }
-    finalize_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, id).await?;
+    stage_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, id).await?;
     let init_keys: BTreeSet<i64> = (0..i64::try_from(INTERLEAVE_SEED)?).collect();
 
     // A fresh live session; the stream and its racing mutators share it.
@@ -315,7 +315,7 @@ pub(crate) async fn run_deque_stream_interleave(input: DequeInterleave) -> Resul
         seed.push_back(Value::from(value)).await?;
         ever_pushed.insert(value);
     }
-    finalize_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, id).await?;
+    stage_and_promote(&seed_session, &dedup, Uuid::from_u128(1), &cells, id).await?;
 
     let session = make_session(&cells, &dedup, &registry, &state_key, read_event(0));
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;

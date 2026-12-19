@@ -20,6 +20,7 @@
 //!   The disk cache relies on the session gate's exclusive hold (KV4 on
 //!   `Cached`); the reader cache checks under its own lock.
 
+use super::cell_key::CellRef;
 use super::event_ref::EventRef;
 use super::marker::ReaderEvidence;
 use super::store::CELL_BATCH;
@@ -215,20 +216,33 @@ impl<P: Projection> Cell<P> {
     }
 }
 
-/// Resolves one external read from positive evidence, without a durable write.
+/// Resolves one external read of the cell at `key` from positive evidence,
+/// without a durable write.
 pub(crate) fn resolve_for_reader<'a, P: Projection>(
+    key: CellRef<'_>,
     cell: &'a Cell<P>,
     evidence: &ReaderEvidence,
 ) -> Option<&'a P::Payload> {
     match cell {
-        Cell::Provisional(cell) if evidence.committed(cell.event()) => cell.data(),
-        // Legacy split stages and legacy residue orphaned by admit can leave cells without a Staged
-        // row. Concurrent V4 chunks and delayed retries can produce the same state within
-        // their arrival skew. Both cases project prev until the cells expire under their
-        // own TTL. The skew changes only TTL precision: those cells were already due to
-        // vanish within that interval. Cassandra resolves TTLs to one second.
+        Cell::Provisional(cell) if evidence.accepts(key, cell.event()) => cell.data(),
+        // Some provisional cells have no certified Staged row that lists them.
+        // Five cases leave such cells. Two are legacy split stages and legacy
+        // residue that admission orphaned. One is a late stage write of an
+        // earlier attempt of the same event. Two are concurrent version 4
+        // chunks and delayed retries. Each case projects `prev` until a later write replaces the cell or
+        // its TTL ends it.
         _ => cell.project_committed(),
     }
+}
+
+/// Resolves one read from outside the owner. A cell outside the survivors of
+/// a certified clear reads as absent.
+pub(crate) fn resolve_outside<'a, P: Projection>(
+    key: CellRef<'_>,
+    cell: &'a Cell<P>,
+    evidence: &ReaderEvidence,
+) -> Option<&'a P::Payload> {
+    resolve_for_reader(key, cell, evidence).filter(|_| evidence.survives(key))
 }
 
 /// A staged-but-unresolved cell: the event's outcome (`data`), the committed

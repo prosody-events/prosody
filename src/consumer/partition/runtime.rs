@@ -1,3 +1,5 @@
+use std::fmt::Display;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,120 +11,69 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio::time::sleep;
-use tracing::{debug, error};
 
-use super::dispatch::{build_message_stream, process_event};
+use super::dispatch::{Services, build_message_stream};
+use super::strategy::Strategy;
 use super::{PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, metrics};
 use crate::consumer::EventHandler;
-use crate::consumer::message::UncommittedEvent;
+use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
 use crate::consumer::middleware::deduplication::DedupIdentity;
-use crate::consumer::partition::keyed::KeyManager;
-use crate::heartbeat::HeartbeatRegistry;
+use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
 use crate::telemetry::sender::TelemetrySender;
 use crate::timers::store::{Segment, TriggerStore, TriggerStoreProvider};
-use crate::timers::{PendingTimer, TimerManager, TimerManagerConfig, TimerSemaphores};
-use crate::{EventIdentity, EventType, Partition, Topic};
+use crate::timers::{TimerManager, TimerManagerConfig, TimerSemaphores};
+use crate::{EventIdentity, EventType};
 
-/// Arguments for [`init_timer_manager`] that don't depend on the store type.
-struct TimerInitContext<'a> {
-    telemetry_sender: &'a TelemetrySender,
-    group_id: &'a Arc<str>,
-    timer_semaphores: &'a Arc<TimerSemaphores>,
-    partition_info: &'a PartitionInfo,
-    heartbeats: &'a HeartbeatRegistry,
-    shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
-}
-
-/// Initializes a timer manager until it succeeds or shutdown starts.
-async fn init_timer_manager<S>(
-    trigger_store: S,
-    ctx: TimerInitContext<'_>,
-) -> Option<(
-    impl Stream<Item = PendingTimer<S>> + use<S>,
-    TimerManager<S>,
-)>
-where
-    S: TriggerStore,
-{
-    loop {
-        if *ctx.shutdown_rx.borrow() >= ShutdownPhase::Draining {
-            return None;
-        }
-
-        let timer_config = TimerManagerConfig {
-            store: trigger_store.clone(),
-            telemetry: ctx
-                .telemetry_sender
-                .partition_sender(ctx.partition_info.topic, ctx.partition_info.partition),
-            source: ctx.group_id.clone(),
-        };
-
-        match TimerManager::new(
-            timer_config,
-            ctx.heartbeats.clone(),
-            ctx.shutdown_rx.clone(),
-            ctx.timer_semaphores.clone(),
-        )
-        .await
-        {
-            Ok(result) => return Some(result),
-            Err(error) => {
-                error!("failed to initialize timer manager: {error:#}; retrying");
-                sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-}
-
-/// Acquires the partition's keyed-state manager, retrying on failure until
-/// the shutdown signal is received — the same pattern as
-/// [`init_timer_manager`]. Acquisition publishes routing for the owner. It
-/// then validates descriptor identities before event dispatch. `trigger_store`
-/// is the partition's own store handle. Each attempt clones this handle.
-///
-/// Returns `None` if shutdown is signaled before acquisition succeeds.
-async fn init_state_manager<SP, S>(
-    state_provider: &SP,
-    trigger_store: &S,
-    topic: Topic,
-    partition: Partition,
+/// Runs `init` until it succeeds or the partition drains, and returns `None`
+/// at a drain. The partition processes no events until `init` succeeds, so a
+/// failure that does not heal alerts once.
+async fn retry_init<R, E, Fut>(
     shutdown_rx: &watch::Receiver<ShutdownPhase>,
-) -> Option<SP::Manager>
+    partition: &PartitionInfo,
+    what: &str,
+    mut init: impl FnMut() -> Fut,
+) -> Option<R>
 where
-    SP: PartitionStateProvider<S>,
-    S: Clone,
+    Fut: Future<Output = Result<R, E>>,
+    E: ClassifyError + Display,
 {
-    loop {
-        if *shutdown_rx.borrow() >= ShutdownPhase::Draining {
-            return None;
+    let alert = RetryAlert::default();
+    let draining = || *shutdown_rx.borrow() >= ShutdownPhase::Draining;
+    while !draining() {
+        let error = match init().await {
+            Ok(value) => return Some(value),
+            Err(error) => error,
+        };
+        // A failure from a revoke is expected, so it does not alert.
+        if draining() {
+            break;
         }
-
-        match state_provider
-            .acquire(topic, partition, trigger_store.clone())
-            .await
-        {
-            Ok(manager) => return Some(manager),
-            Err(error) => {
-                error!("failed to acquire keyed-state manager: {error:#}; retrying");
-                sleep(Duration::from_secs(1)).await;
-            }
-        }
+        log_at!(
+            alert.level(error.classify_error()),
+            topic = %partition.topic,
+            partition = partition.partition,
+            "Prosody cannot {what}: {error:#}. The partition processes no events while \
+             Prosody retries every second."
+        );
+        sleep(Duration::from_secs(1)).await;
     }
+    None
 }
 
 /// Store-agnostic fields extracted from [`PartitionConfiguration`] for
 /// [`run_partition`].
-struct PartitionParams {
+struct PartitionParams<D> {
     group_id: Arc<str>,
     version: Arc<str>,
     allowed_events: Option<AhoCorasick>,
     timer_semaphores: Arc<TimerSemaphores>,
     telemetry_sender: TelemetrySender,
     timer_spans: SpanRelation,
+    strategy: D,
 }
 
 /// Extracts the store from the provider `S` and the state manager from the
@@ -130,13 +81,18 @@ struct PartitionParams {
 /// only over `S::Store` and `SP::Manager`. This keeps the provider types
 /// out of the long-lived coroutine state machine, preventing future-size
 /// explosion with the deeply nested middleware handler type `T`.
-pub(super) async fn handle_messages<T, S, SP, P>(
-    config: PartitionConfiguration<S, SP, P>,
+///
+/// Shuts the handler down when the partition ends, also when a revoke ends
+/// it during startup.
+pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
+    config: PartitionConfiguration<S, SP, P, D>,
     partition_info: PartitionInfo,
     handler: T,
-    context: PartitionContext<P>,
+    context: PartitionContext<Q>,
 ) where
-    T: EventHandler<Payload = P> + Send + Sync + 'static,
+    Q: Stream<Item = ConsumerRecord<P>> + Send,
+    T: EventHandler<Payload = P> + Sync,
+    D: Strategy<T>,
     S: TriggerStoreProvider,
     SP: PartitionStateProvider<S::Store>,
     <SP::Manager as PartitionStateManager>::Session:
@@ -153,6 +109,7 @@ pub(super) async fn handle_messages<T, S, SP, P>(
         timer_semaphores,
         telemetry_sender,
         timer_spans,
+        strategy,
         ..
     } = config;
 
@@ -164,49 +121,57 @@ pub(super) async fn handle_messages<T, S, SP, P>(
     );
     let trigger_store = trigger_provider.create_store(segment);
 
-    let Some(state_manager) = init_state_manager(
-        &state_provider,
-        &trigger_store,
-        partition_info.topic,
-        partition_info.partition,
+    // Acquisition validates descriptor identities before event dispatch.
+    let state_manager = retry_init(
         &context.shutdown_rx,
-    )
-    .await
-    else {
-        return;
-    };
-
-    let params = PartitionParams {
-        group_id,
-        version,
-        allowed_events,
-        timer_semaphores,
-        telemetry_sender,
-        timer_spans,
-    };
-
-    run_partition(
-        trigger_store,
-        state_manager,
-        partition_info,
-        handler,
-        context,
-        params,
+        &partition_info,
+        "get the keyed-state manager",
+        || {
+            state_provider.acquire(
+                partition_info.topic,
+                partition_info.partition,
+                trigger_store.clone(),
+            )
+        },
     )
     .await;
+
+    if let Some(state_manager) = state_manager {
+        let params = PartitionParams {
+            group_id,
+            version,
+            allowed_events,
+            timer_semaphores,
+            telemetry_sender,
+            timer_spans,
+            strategy,
+        };
+        run_partition(
+            trigger_store,
+            state_manager,
+            partition_info,
+            &handler,
+            context,
+            params,
+        )
+        .await;
+    }
+
+    handler.shutdown().await;
 }
 
-/// Core partition loop, generic over `S: TriggerStore`, the keyed-state
-/// manager `M`, and `P` (payload type).
-async fn run_partition<T, S, M, P>(
+/// Core partition loop.
+async fn run_partition<T, D, S, M, P, Q>(
     trigger_store: S,
     state_manager: M,
     partition_info: PartitionInfo,
-    handler: T,
-    context: PartitionContext<P>,
-    params: PartitionParams,
+    handler: &T,
+    context: PartitionContext<Q>,
+    params: PartitionParams<D>,
 ) where
-    T: EventHandler<Payload = P> + Send + Sync + 'static,
+    Q: Stream<Item = ConsumerRecord<P>> + Send,
+    T: EventHandler<Payload = P> + Sync,
+    D: Strategy<T>,
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventType + EventIdentity,
@@ -218,33 +183,45 @@ async fn run_partition<T, S, M, P>(
         timer_semaphores,
         telemetry_sender,
         timer_spans,
+        strategy,
     } = params;
     let PartitionContext {
         offsets,
-        message_rx,
+        records,
         heartbeats,
         shutdown_rx,
     } = context;
 
     let mut highest_offset_seen = -1;
 
-    let message_events = build_message_stream::<S, P>(
+    let message_events = build_message_stream::<S, P, _>(
         &offsets,
-        message_rx,
+        records,
         &group_id,
         &mut highest_offset_seen,
         allowed_events.as_ref(),
     );
 
-    let timer_ctx = TimerInitContext {
-        telemetry_sender: &telemetry_sender,
-        group_id: &group_id,
-        timer_semaphores: &timer_semaphores,
-        partition_info: &partition_info,
-        heartbeats: &heartbeats,
-        shutdown_rx: &shutdown_rx,
-    };
-    let Some((timer_stream, timer_manager)) = init_timer_manager(trigger_store, timer_ctx).await
+    let Some((timer_stream, timer_manager)) = retry_init(
+        &shutdown_rx,
+        &partition_info,
+        "start the timer manager",
+        || {
+            let config = TimerManagerConfig {
+                store: trigger_store.clone(),
+                telemetry: telemetry_sender
+                    .partition_sender(partition_info.topic, partition_info.partition),
+                source: group_id.clone(),
+            };
+            TimerManager::new(
+                config,
+                heartbeats.clone(),
+                shutdown_rx.clone(),
+                timer_semaphores.clone(),
+            )
+        },
+    )
+    .await
     else {
         return;
     };
@@ -264,32 +241,25 @@ async fn run_partition<T, S, M, P>(
         }
     };
 
-    let process = |event: UncommittedEvent<S, P>| async {
-        debug!(?event, "calling handler");
-        process_event(
-            event,
-            &handler,
-            &shutdown_rx,
-            &timer_manager,
-            &state_manager,
-            DedupIdentity {
-                version: version.as_ref(),
-                group_id: group_id.as_ref(),
-                topic: partition_info.topic.as_ref(),
-                partition: partition_info.partition,
-            },
-            timer_spans,
-        )
-        .await;
+    let services = Services {
+        shutdown_rx: &shutdown_rx,
+        timer_manager: &timer_manager,
+        state_manager: &state_manager,
     };
-
-    KeyManager::<UncommittedEvent<S, P>, _, _>::new(process)
-        .process_messages(
+    let identity = DedupIdentity {
+        version: version.as_ref(),
+        group_id: group_id.as_ref(),
+        topic: partition_info.topic.as_ref(),
+        partition: partition_info.partition,
+    };
+    strategy
+        .process(
+            handler,
+            services,
+            identity,
+            timer_spans,
             select(message_events, timer_events),
             heartbeats.register("event processor"),
-            shutdown_rx.clone(),
         )
         .await;
-
-    handler.shutdown().await;
 }

@@ -1,10 +1,14 @@
 use super::*;
 use crate::cassandra::TABLE_KEYED_STATE_CELL;
 use crate::state::cell::Values;
-use crate::state::marker::MarkerRow;
+use crate::state::marker::{LaterIds, MarkerRow};
 use crate::state::store::CellRead;
 use crate::state::tests::support::listed;
 use crate::state::tests::support::{StageInspection, evidence};
+
+/// The later ids of a single event. A `&'static LaterIds` needs the const,
+/// because `Default` is not const.
+static EMPTY_RUN: LaterIds = LaterIds::EMPTY;
 
 async fn read_cell_blob(fx: &Fixture, id: &CollectionId) -> Result<(Vec<u8>, i16)> {
     let cql = format!(
@@ -80,7 +84,7 @@ async fn legacy_null_null_residue_reads_committed_none() -> Result<()> {
 /// A raw CQL read proves that the store wrote the selected durable form.
 #[tokio::test]
 async fn cassandra_data_column_is_zstd_compressed() -> Result<()> {
-    use super::encoding::{Encoding, decode_payload};
+    use crate::cassandra::encoding::{Encoding, decode_payload};
 
     init_test_logging();
     let fx = fixture().await?;
@@ -439,6 +443,7 @@ pub(super) fn mixed_binding_batch<'a>(
                     payload: marker_blob.payload.as_ref(),
                     encoding: marker_blob.payload.encoding(),
                     event: event(2),
+                    run: &EMPTY_RUN,
                     addr: CellAddr::marker(pk, MarkerRow::Staged),
                 }),
             }],

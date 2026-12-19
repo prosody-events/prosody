@@ -22,6 +22,9 @@ use std::sync::Arc;
 struct StoredTimer {
     key: Key,
     time: CompactDateTime,
+    /// The tag of the timer when it was deferred. See the `tag` field of
+    /// [`CachedTimerEntry`](super::CachedTimerEntry).
+    tag: i32,
     context: Context,
 }
 
@@ -30,11 +33,13 @@ impl StoredTimer {
         Self {
             key: trigger.key.clone(),
             time: trigger.time,
+            tag: trigger.tag,
             context: trigger.context(),
         }
     }
 
-    /// Reconstructs the retry trigger, carrying the live reload span.
+    /// Reconstructs the retry trigger with its stored tag, carrying the live
+    /// reload span.
     ///
     /// Reload time is dispatch time for a deferred retry: this path never
     /// passes through `set_dispatch_span`, so the `timer_defer.load` span
@@ -42,10 +47,11 @@ impl StoredTimer {
     /// dispatch span, and the trigger carries it live for the handler.
     fn to_trigger(&self, linking: SpanRelation) -> Trigger {
         let span = related_span!(linking, self.context.clone(), "timer_defer.load", key = %self.key, timer.fire_time = %self.time.to_rfc3339(), timer.type = ?TimerType::Application, cached = false);
-        let trigger = Trigger::new(
+        let trigger = Trigger::with_tag(
             self.key.clone(),
             self.time,
             TimerType::Application,
+            self.tag,
             span.clone(),
         );
         trigger.set_span(span);
@@ -154,11 +160,10 @@ impl TimerDeferStore for MemoryTimerDeferStore {
                 .deferred
                 .get_async(key.as_ref())
                 .await
-                .map(|entry| {
+                .map_or_default(|entry| {
                     let (timers, _) = entry.get();
                     timers.keys().copied().collect::<Vec<_>>()
-                })
-                .unwrap_or_default())
+                }))
         }
     }
 
@@ -256,7 +261,6 @@ impl TimerDeferStoreProvider for MemoryTimerDeferStoreProvider {
         _topic: Topic,
         _partition: Partition,
         _consumer_group: &str,
-        _cache_size: usize,
     ) -> Self::Store {
         MemoryTimerDeferStore {
             inner: Arc::new(Inner::default()),

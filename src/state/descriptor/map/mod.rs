@@ -106,7 +106,7 @@ where
         name = "map.get",
         skip_all,
         fields(collection = self.cells.name().as_str(), map.key = %key),
-        err
+        err(level = "warn")
     )]
     #[read(op)]
     pub async fn get(
@@ -132,7 +132,7 @@ where
         name = "map.contains_key",
         skip_all,
         fields(collection = self.cells.name().as_str(), map.key = %key),
-        err
+        err(level = "warn")
     )]
     #[read(op)]
     pub async fn contains_key(
@@ -159,7 +159,7 @@ where
         name = "map.get_many",
         skip_all,
         fields(collection = self.cells.name().as_str(), keys = Empty),
-        err
+        err(level = "warn")
     )]
     #[read(op)]
     pub async fn get_many<'a, Q, I>(
@@ -192,7 +192,7 @@ where
         name = "map.contains_many",
         skip_all,
         fields(collection = self.cells.name().as_str(), keys = Empty),
-        err
+        err(level = "warn")
     )]
     #[read(op)]
     pub async fn contains_many<'a, Q, I>(
@@ -225,9 +225,9 @@ where
         name = "map.set",
         skip_all,
         fields(collection = self.cells.name().as_str(), map.key = %key),
-        err
+        err(level = "warn")
     )]
-    #[write(op)]
+    #[write(op, retain(value: V))]
     pub async fn set(
         &self,
         key: &KC::Borrowed,
@@ -251,7 +251,7 @@ where
         name = "map.remove",
         skip_all,
         fields(collection = self.cells.name().as_str(), map.key = %key),
-        err
+        err(level = "warn")
     )]
     #[write(op)]
     pub async fn remove(&self, key: &KC::Borrowed) -> Result<(), MapStateError<CellCodecError<V>>>
@@ -271,7 +271,7 @@ where
         name = "map.clear",
         skip_all,
         fields(collection = self.cells.name().as_str()),
-        err
+        err(level = "warn")
     )]
     #[write(op)]
     pub async fn clear(&self) -> Result<(), MapStateError<CellCodecError<V>>> {
@@ -297,7 +297,7 @@ where
     /// Planning and point fetches hold session admission. Resolution and yields
     /// hold no admission; range scans run without admission after planning.
     /// The handler can mutate this map between items. Every completion checks
-    /// the attempt fence, including errors and exhaustion.
+    /// the scope check, including errors and exhaustion.
     pub fn entries<'a>(
         &'a self,
     ) -> KeyRead<
@@ -339,22 +339,19 @@ where
 
     /// Reports whether the map holds no live entries.
     ///
-    /// This reads the entries section, not the keyset. After a split commit
-    /// leaves keyset residue, it can report a live entry that `keys` does not
-    /// list.
+    /// This reads the entries section, not the keyset.
     ///
     /// # Errors
     ///
     /// Returns a key codec error or an access error from the session.
-    #[instrument(name = "map.is_empty", skip_all, fields(collection = self.cells.name().as_str()), err)]
+    #[instrument(name = "map.is_empty", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
     pub async fn is_empty(&self) -> Result<bool, MapStateError<CellCodecError<V>>> {
         membership::is_empty(&self.cells).await
     }
 
     /// Durably commits this map's buffered ops mid-handler — entries and keyset
     /// together. At-least-once; the mid-handler durability section of the
-    /// [`collection`](crate::state::collection) module states the contract,
-    /// including the over-budget batch split.
+    /// [`collection`](crate::state::collection) module states the contract.
     ///
     /// # Errors
     ///
@@ -363,7 +360,7 @@ where
         name = "map.commit",
         skip_all,
         fields(collection = self.cells.name().as_str()),
-        err
+        err(level = "warn")
     )]
     pub async fn commit(&self) -> Result<StoreOutcome, MapStateError<CellCodecError<V>>>
     where
@@ -372,11 +369,9 @@ where
         Ok(self.cells.commit().await?)
     }
 
-    /// Discards this map's buffered uncommitted ops — entries and keyset
-    /// together — reverting reads to the last [`commit`](Self::commit), or the
-    /// pre-event committed state if none. Infallible; the mid-handler
-    /// durability section of the [`collection`](crate::state::collection)
-    /// module states the contract.
+    /// Discards this map's buffered ops of the current call, entries and keyset
+    /// together. Infallible; the mid-handler durability section of the
+    /// [`collection`](crate::state::collection) module states the contract.
     #[instrument(
         name = "map.rollback",
         skip_all,

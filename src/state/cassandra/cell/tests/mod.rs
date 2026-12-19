@@ -23,7 +23,6 @@ mod ttl_marker;
 
 use super::batch::{fits_one_batch, marker_delete_unit, settle_batches, stage_batches};
 use super::decode::try_decode_marker;
-use super::encoding;
 use super::{
     CassandraCellResources, CassandraStore, CellAddr, CellBatchRow, CellBlobs, CellCorruptReason,
     CellKind, CellQueries, KeyRow, MarkerBlob, MarkerWriteRow, Pk, ResolvedRow, RowShape, StageRow,
@@ -77,21 +76,21 @@ static FIXTURE: OnceCell<Fixture> = OnceCell::const_new();
 
 #[test]
 fn row_encoding_uses_the_larger_present_payload() -> Result<()> {
-    use super::encoding::{CASSANDRA_COMPRESSION_BLOCK_BYTES, Encoding};
+    use crate::cassandra::encoding::{CASSANDRA_COMPRESSION_BLOCK_BYTES, Encoding, decode_payload};
 
     let small = Bytes::from_static(b"small");
     let large = Bytes::from(vec![0x5A; CASSANDRA_COMPRESSION_BLOCK_BYTES + 1]);
     let blobs = encode_cell_blobs(Some(&small), Some(&large))?;
     assert_eq!(blobs.encoding(), Some(Encoding::Zstd));
     assert_eq!(
-        encoding::decode_payload(
+        decode_payload(
             blobs.data().ok_or_else(|| eyre!("data must exist"))?,
             Encoding::Zstd,
         )?,
         small
     );
     assert_eq!(
-        encoding::decode_payload(
+        decode_payload(
             blobs
                 .prev_data()
                 .ok_or_else(|| eyre!("previous data must exist"))?,

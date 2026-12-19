@@ -56,6 +56,7 @@ pub mod tests;
 /// See the module-level apply-hooks section for how `after_commit` /
 /// `after_abort` dispatch on these variants.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
@@ -103,7 +104,7 @@ where
     /// [`FailureTracker`] decider.
     ///
     /// Callers pick the loader: [`KafkaLoader`] for production (see
-    /// [`KafkaLoader::for_consumer`]) or [`MemoryLoader`] for mock mode,
+    /// `KafkaLoader::for_consumer`) or [`MemoryLoader`] for mock mode,
     /// where connecting to real Kafka is not permitted.
     ///
     /// `dedup_version` is the deduplication hash version: the reload path
@@ -111,7 +112,6 @@ where
     /// override) with it, so it must match the version the partition loop
     /// derives message `EventRef`s with.
     ///
-    /// [`KafkaLoader::for_consumer`]: crate::loader::KafkaLoader::for_consumer
     /// [`MemoryLoader`]: crate::loader::MemoryLoader
     ///
     /// # Errors
@@ -225,12 +225,9 @@ where
     type Handler = MessageDeferHandler<T::Handler, S::Store, L, D>;
 
     fn handler_for_partition(&self, topic: Topic, partition: Partition) -> Self::Handler {
-        let store = self.store_provider.create_store(
-            topic,
-            partition,
-            &self.consumer_group,
-            self.config.store_cache_size,
-        );
+        let store = self
+            .store_provider
+            .create_store(topic, partition, &self.consumer_group);
 
         let inner_handler = self.inner_provider.handler_for_partition(topic, partition);
 

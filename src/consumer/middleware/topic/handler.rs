@@ -4,6 +4,11 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::error::RetryAlert;
+use crate::producer::owned_headers;
+use crate::record::{RecordId, Sender};
+use crate::state::session::MarkerAccessExt;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -52,6 +57,7 @@ where
         let source_kind = MESSAGE_SOURCE_KIND;
 
         // Attempt to process the record with the wrapped handler.
+        let source = context.marker_identity().map(|marker| marker.send_source());
         let error = match self
             .handler
             .on_message(context, message.clone(), demand_type)
@@ -60,7 +66,6 @@ where
             Ok(output) => return Ok(FailureTopicOutput::Inner(output)),
             Err(error) => error,
         };
-
         // Handle terminal errors by aborting
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
             info!(
@@ -72,6 +77,21 @@ where
             );
             return Err(FailureTopicError::Handler(error));
         }
+
+        // A context that was terminated before the dispatch has no source.
+        // Its partition has a new owner, which handles the message again.
+        let Ok(source) = source else {
+            debug!(
+                topic,
+                partition,
+                key = key.as_ref(),
+                offset,
+                "the {source_kind} failed after its context ended: {error:#}; the next owner \
+                 handles it"
+            );
+            return Err(FailureTopicError::Handler(error));
+        };
+        let sender = Sender::FailureTopic { source };
 
         // Log the error and prepare to send to failure topic
         error!(
@@ -99,7 +119,13 @@ where
         // apply hook can fire on outer-retry re-dispatch.
         let sent = self
             .producer
-            .send(headers, self.topic, key, message.payload().clone())
+            .send_owned(
+                owned_headers(headers),
+                self.topic,
+                key,
+                |content| RecordId::derived(sender, self.topic, key, Some(content)),
+                message.payload().clone(),
+            )
             .await;
         match sent {
             // The inner attempt failed but the dispatch resolves `Ok`: the
@@ -131,6 +157,7 @@ where
         let timestamp = message
             .timestamp()
             .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let source = context.marker_identity().map(|marker| marker.send_source());
         let error = match self
             .handler
             .on_excise(context, message.clone(), demand_type)
@@ -139,6 +166,11 @@ where
             Ok(output) => return Ok(FailureTopicOutput::Inner(output)),
             Err(error) => error,
         };
+        // A context that was terminated before the dispatch has no source.
+        let Ok(source) = source else {
+            return Err(FailureTopicError::Handler(error));
+        };
+        let sender = Sender::FailureTopic { source };
         if matches!(error.classify_error(), ErrorCategory::Terminal) {
             info!(
                 topic,
@@ -167,7 +199,16 @@ where
             ("source-group-id", &self.group_id),
             ("source-error", &error.to_string()),
         ];
-        match self.producer.excise(headers, self.topic, key).await {
+        let excised = self
+            .producer
+            .excise_owned(
+                owned_headers(headers),
+                self.topic,
+                key,
+                RecordId::derived(sender, self.topic, key, None),
+            )
+            .await;
+        match excised {
             Ok(()) => Ok(FailureTopicOutput::Routed(error)),
             Err(producer) => Err(FailureTopicError::DlqSendFailed {
                 inner: error,
@@ -266,6 +307,32 @@ where
     }
 }
 
+/// A run passes through. A failed call never settles in a run: the run
+/// splits, or its message processes alone. So a call error in a run never
+/// routes a message. Each message routes alone.
+impl<T, Enc> RunHandler for FailureTopicHandler<T, Enc>
+where
+    T: RunHandler,
+    Enc: Codec<Payload = T::Payload>,
+    T::Payload: Clone + EventIdentity,
+{
+    async fn on_run<C>(
+        &self,
+        context: C,
+        run: RunRecords<Self::Payload>,
+    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        let ran = self.handler.on_run(context, run).await;
+        ran.map(FailureTopicOutput::Inner, FailureTopicError::Handler)
+    }
+
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        self.handler.abort_alert()
+    }
+}
+
 impl<T, Enc> SettlementHandler for FailureTopicHandler<T, Enc>
 where
     T: SettlementHandler,
@@ -284,12 +351,13 @@ where
             // Marker eligibility follows the INNER error, guarded by its
             // category, even though the retry-facing classification is the
             // producer's:
-            // - a Permanent inner would have certified on its own (it is final regardless of the
-            //   DLQ), so delegate its settlement;
-            // - a Transient inner never certifies — the message is neither handled nor in the DLQ,
-            //   so a marker here would silently filter its redelivery under a Permanent producer
-            //   error. An unconditional delegate would bottom out at the leaf's `Final` and do
-            //   exactly that.
+            // - a Permanent inner would have certified on its own (it is final
+            //   regardless of the DLQ), so delegate its settlement;
+            // - a Transient inner never certifies — the message is neither
+            //   handled nor in the DLQ, so a marker here would silently filter
+            //   its redelivery under a Permanent producer error. An
+            //   unconditional delegate would bottom out at the leaf's `Final`
+            //   and do exactly that.
             Err(FailureTopicError::DlqSendFailed { inner, .. }) => match inner.classify_error() {
                 ErrorCategory::Permanent => T::settlement(Err(inner)),
                 _ => Settlement::Bypassed,
