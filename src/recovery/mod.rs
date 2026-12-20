@@ -219,7 +219,7 @@ where
     ) -> Result<Resent<F>, RecoveryError<E, C::Error>> {
         let lost = || !self.owner.owned();
         let requester = self.transactions.requester(self.owner.clone());
-        let resend = || async {
+        let attempt = || async {
             let reservation = self.transactions.reserve_raw(records).await?;
             let lease = requester.begin(reservation).await?;
             match lease.send(records).await {
@@ -233,7 +233,7 @@ where
                 }
             }
         };
-        match retry_step(alert, lost, RESEND, resend).await {
+        match retry_step(alert, lost, RESEND, attempt).await {
             StepOutcome::Done(resent) => Ok(resent),
             StepOutcome::Skip(error) => Err(RecoveryError::Resend(error)),
             StepOutcome::Abandon => Err(RecoveryError::Revoked),

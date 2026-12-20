@@ -156,7 +156,7 @@ impl<F: Factory> Lease<F> {
 
         let mut deliveries = SmallVec::<[_; 1]>::with_capacity(records.len());
         for record in records {
-            let span = record.span();
+            let span = record.send_span();
             match record.enqueue(&held.member, &span) {
                 Ok(delivery) => deliveries.push((record.topic(), delivery, span)),
                 Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => {

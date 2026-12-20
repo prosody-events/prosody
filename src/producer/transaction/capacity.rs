@@ -128,13 +128,13 @@ impl Reservation {
     }
 }
 
-/// The budget of `records`. Its bytes are those of [`Outgoing::bytes`].
+/// The budget of `records`. Its bytes are those of [`Outgoing::size`].
 fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
     Budget {
         records: records.len(),
         bytes: records
             .iter()
-            .map(|record| record.bytes(source_system))
+            .map(|record| record.size(source_system))
             .sum(),
     }
 }

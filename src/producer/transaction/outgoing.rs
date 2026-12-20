@@ -16,11 +16,11 @@ pub(crate) trait Outgoing: Sync {
     fn topic(&self) -> Topic;
 
     /// The span of the enqueue and the delivery of the record.
-    fn span(&self) -> Span;
+    fn send_span(&self) -> Span;
 
     /// The bytes of the record that count against the client capacity. Each
     /// record of the client carries the header `source_system`.
-    fn bytes(&self, source_system: &str) -> usize;
+    fn size(&self, source_system: &str) -> usize;
 
     /// Enqueues the record on `member`, as [`Member::enqueue`] does.
     ///
@@ -42,12 +42,12 @@ impl Outgoing for Record {
         self.topic
     }
 
-    fn span(&self) -> Span {
-        Record::span(self)
+    fn send_span(&self) -> Span {
+        self.span()
     }
 
-    fn bytes(&self, source_system: &str) -> usize {
-        Record::bytes(self, source_system)
+    fn size(&self, source_system: &str) -> usize {
+        self.bytes(source_system)
     }
 
     fn enqueue<'a, M: Member>(
@@ -70,7 +70,7 @@ impl Outgoing for RawRecord {
         self.topic
     }
 
-    fn span(&self) -> Span {
+    fn send_span(&self) -> Span {
         info_span!(
             "resend",
             otel.kind = "producer",
@@ -80,7 +80,7 @@ impl Outgoing for RawRecord {
         )
     }
 
-    fn bytes(&self, _source_system: &str) -> usize {
+    fn size(&self, _source_system: &str) -> usize {
         let headers = self.headers.iter();
         let headers =
             headers.map(|(name, value)| name.len() + value.as_ref().map_or(0, |v| v.len()));
