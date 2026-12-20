@@ -186,7 +186,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
     }
 
     let before = store.writes.load(Ordering::SeqCst);
-    let never = async { Ok::<(), color_eyre::Report>(pending().await) };
+    let never = pending::<Result<()>>();
     if recover(&dispatch, &owner, &store, &format!("{name}_2"), never)
         .await?
         .is_some()
