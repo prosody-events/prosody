@@ -268,7 +268,7 @@ pub struct ConsumerConfiguration {
     /// call above the batch target runs alone in its batch. This setting never
     /// enables transactional sends, and never enlarges a batch of small calls.
     /// The value is at least 1,024. See
-    /// [`transactional_send_limits`](Self::transactional_send_limits).
+    /// [`transactional_send_limits`](ConsumerConfiguration::transactional_send_limits).
     ///
     /// Upgrade every owner to a release that reads larger decisions before
     /// you raise this limit. Drain pending work before you lower it. A
@@ -287,7 +287,7 @@ pub struct ConsumerConfiguration {
     /// Default: 8 MiB
     ///
     /// Accepts a byte size such as `16 MiB`. The value is at least 8 MiB. See
-    /// [`max_transactional_sends_per_call`](Self::max_transactional_sends_per_call).
+    /// [`max_transactional_sends_per_call`](ConsumerConfiguration::max_transactional_sends_per_call).
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL\", \
                    MIN_BYTES_PER_CALL)?",
