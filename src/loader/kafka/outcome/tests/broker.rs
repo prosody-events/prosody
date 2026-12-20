@@ -192,9 +192,9 @@ async fn a_dropped_proof_stops_its_reads() -> Result<()> {
     .await
 }
 
-/// Mixed evidence, another identity or none in either log, a missing record,
-/// a truncated log, a changed topic, and an expired deadline each stop the
-/// proof.
+/// Mixed evidence, another identity in either log, no identity in the full
+/// log, a missing record, a truncated log, a changed topic, and an expired
+/// deadline each stop the proof.
 #[tokio::test]
 async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
     with_topic(

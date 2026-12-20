@@ -39,11 +39,12 @@ mod targets;
 mod tests;
 
 pub(crate) use error::{At, OutcomeError, Reason};
-
-/// The most proofs that one reader runs at a time. Each proof holds a thread
-/// and two consumers until its reads stop. Later proofs wait for a permit.
-const PROOFS: usize = 8;
 pub(crate) use targets::Targets;
+
+/// The most proofs that one reader and its clones run at a time. Each proof
+/// holds a thread and two consumers until its reads stop. Later proofs wait
+/// for a permit.
+const PROOFS: usize = 8;
 
 /// The result of one proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +89,9 @@ pub(crate) trait TopicIds {
 
 /// Proves the outcome of decided batches. It holds no consumer between
 /// proofs.
+///
+/// A client makes one reader and gives a clone to each partition. The clones
+/// share one limit of [`PROOFS`] concurrent proofs.
 #[derive(Clone, Debug)]
 pub(crate) struct OutcomeReader {
     client: ClientConfig,
@@ -121,7 +125,7 @@ impl OutcomeReader {
     ///
     /// The proof checks the recovery deadline and the id of each destination
     /// before and after its reads. Its reads run on a thread of their own. If
-    /// the caller drops the proof, the reads stop within about one second.
+    /// the caller drops the proof, the reads stop within about five seconds.
     ///
     /// # Errors
     ///
@@ -136,6 +140,7 @@ impl OutcomeReader {
         let permit = Arc::clone(&self.proofs)
             .acquire_owned()
             .await
+            // Nothing closes the semaphore, so this error cannot occur.
             .map_err(|_| OutcomeError::Closed)?;
         let deadline = Instant::now() + wait;
         targets.check(ids).await?;

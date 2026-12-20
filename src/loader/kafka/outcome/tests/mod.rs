@@ -16,6 +16,7 @@ use uuid::Uuid;
 mod broker;
 mod fixture;
 mod model;
+mod retry;
 
 /// The Kafka id that every test destination has.
 const TOPIC_ID: Uuid = Uuid::from_u128(0x7091c);

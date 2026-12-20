@@ -11,7 +11,7 @@ use super::super::request::{assign_partition, unassign_partition};
 use super::pass::{Pass, Received, conclude};
 use super::targets::{PartitionTargets, Targets};
 use super::{Outcome, OutcomeError, RawRecord, Reason};
-use crate::kafka::LogContext;
+use crate::kafka::{LogContext, is_connection_failure, log_error};
 use crate::record::RECORD_ID_HEADER;
 use crate::{Offset, Topic};
 use rdkafka::config::ClientConfig;
@@ -31,9 +31,10 @@ use tokio::sync::oneshot::{self, Sender};
 /// positions after each poll.
 const POLL: Duration = Duration::from_millis(100);
 
-/// The longest wait of one offsets request. The read asks again after a
-/// timeout, so it sees a stop between requests.
-const REQUEST: Duration = Duration::from_secs(1);
+/// The longest wait of one offsets request. librdkafka also uses it as the
+/// request timeout, so a shorter value can starve a slow leader. The read
+/// asks again after a timeout, so it sees a stop between requests.
+const REQUEST: Duration = Duration::from_secs(5);
 
 /// The most partitions that one read assigns at a time. The consumer fetches
 /// them concurrently, and the read takes the next group after them.
@@ -175,7 +176,9 @@ fn offsets(
             return Ok(None);
         };
         match reader.offsets_for_times(query.clone(), left.min(REQUEST)) {
-            Err(KafkaError::MetadataFetch(RDKafkaErrorCode::OperationTimedOut)) => {}
+            Err(error) if retried(&error) => {
+                log_error(&error, "an outcome read asks Kafka for its offsets again");
+            }
             answer => return Ok(Some(answered(targets, &answer?)?)),
         }
     }
@@ -273,6 +276,9 @@ fn poll(
                     pass.record(first + index, &message)?;
                 }
             }
+            Some(Err(error)) if retried(&error) => {
+                log_error(&error, "an outcome read polls Kafka again");
+            }
             // A failed fetch can hide a record, so no later evidence counts.
             Some(Err(error)) => return Err(error.into()),
             None => {}
@@ -289,6 +295,14 @@ fn poll(
             }
         }
     }
+}
+
+/// Whether a read asks Kafka again after `error`. A failed broker connection,
+/// a timeout, or no reachable broker proves nothing about the outcome, and
+/// librdkafka connects again by itself. Every other error ends the proof.
+pub(super) fn retried(error: &KafkaError) -> bool {
+    is_connection_failure(error)
+        || error.rdkafka_error_code() == Some(RDKafkaErrorCode::AllBrokersDown)
 }
 
 impl Window<'_> {

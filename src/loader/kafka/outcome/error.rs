@@ -72,7 +72,7 @@ pub(crate) enum OutcomeError {
     #[error("failed to start the thread that reads the Kafka outcome: {0:#}")]
     Thread(Arc<io::Error>),
 
-    /// The reads stopped with no answer, or the reader closed.
+    /// The reads stopped with no answer.
     #[error("the reads of the Kafka outcome stopped with no answer")]
     Closed,
 
