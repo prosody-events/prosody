@@ -110,11 +110,11 @@ fn decision_format_2_frozen() -> Result<()> {
 fn decision() -> Result<Decision> {
     let orders = Destination {
         name: Topic::from("orders"),
-        id: TopicId(Uuid::from_u128(0x7001)),
+        id: TopicId::from(Uuid::from_u128(0x7001)),
     };
     let audit = Destination {
         name: Topic::from("audit"),
-        id: TopicId(Uuid::from_u128(0x7002)),
+        id: TopicId::from(Uuid::from_u128(0x7002)),
     };
     let staged = |id, names: &[&str]| -> Result<Stage> {
         let collections = names

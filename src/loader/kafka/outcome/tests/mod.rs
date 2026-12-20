@@ -59,7 +59,7 @@ fn output(topic: Topic, partition: Partition, offset: Offset, id: &RecordId) -> 
 /// Returns an error when the decision is invalid or has no output.
 fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Targets>> {
     let decision = Decision::new(
-        BatchId::from(Uuid::from_u128(0xba7c)),
+        BatchId::new(),
         "1".into(),
         deadline,
         vec![Run {

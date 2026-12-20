@@ -158,12 +158,11 @@ impl SegmentKey {
     }
 }
 
-// Only tests choose a batch id. The batch writer will own the production
-// source.
-#[cfg(test)]
-impl From<Uuid> for BatchId {
-    fn from(id: Uuid) -> Self {
-        Self(id)
+impl BatchId {
+    /// The identity of a new batch: a fresh random UUID, so no two batches
+    /// share an identity.
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4())
     }
 }
 
