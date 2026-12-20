@@ -39,7 +39,8 @@ pub(super) struct Scripted<S: Subject> {
 /// attempt. The dedup ids are the call indexes.
 pub(super) struct Records {
     key: Key,
-    records: Vec<ConsumerRecord<Value>>,
+    /// The record of each call.
+    calls: Vec<ConsumerRecord<Value>>,
     demand: DemandType,
     given: usize,
 }
@@ -123,12 +124,12 @@ impl Records {
     /// The records of the calls of `attempt`.
     pub(super) fn new(attempt: &Attempt) -> Result<Self> {
         let key = Key::from("merge");
-        let records = (0..attempt.calls)
+        let calls = (0..attempt.calls)
             .map(|index| record(attempt.kind, &key, Offset::try_from(index)?))
             .collect::<Result<_>>()?;
         Ok(Self {
             key,
-            records,
+            calls,
             demand: attempt.demand(),
             given: 1,
         })
@@ -143,7 +144,7 @@ impl RunSource for Records {
     }
 
     fn limit(&self) -> usize {
-        self.records.len()
+        self.calls.len()
     }
 
     fn demand(&self, _call: usize) -> DemandType {
@@ -155,7 +156,7 @@ impl RunSource for Records {
     }
 
     fn known_ids(&self) -> impl Iterator<Item = Uuid> + Send + '_ {
-        (1..self.records.len()).map(id)
+        (1..self.calls.len()).map(id)
     }
 
     fn draining(&self) -> bool {
@@ -163,12 +164,12 @@ impl RunSource for Records {
     }
 
     fn head(&self) -> (ConsumerRecord<Value>, Uuid) {
-        (self.records[0].clone(), id(0))
+        (self.calls[0].clone(), id(0))
     }
 
     fn next(&mut self) -> impl Future<Output = Option<(ConsumerRecord<Value>, Uuid)>> + Send {
         let index = self.given;
-        let next = self.records.get(index).cloned().map(|record| {
+        let next = self.calls.get(index).cloned().map(|record| {
             self.given += 1;
             (record, id(index))
         });

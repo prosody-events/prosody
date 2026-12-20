@@ -22,10 +22,21 @@ use tokio::time::Instant;
 struct Trace {
     /// The outcome and the time of each attempt.
     attempts: Vec<(Option<bool>, Duration)>,
-    /// Each call on an object, in sorted order: its definition, the call,
-    /// its result, its records, its count of members, and its time from the
-    /// start of the case.
-    calls: Vec<(usize, Call, Option<bool>, Vec<usize>, usize, Duration)>,
+    /// Each call on an object, in sorted order.
+    calls: Vec<Logged>,
+}
+
+/// One call on an object, without the number of the object.
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Logged {
+    def: usize,
+    call: Call,
+    ok: Option<bool>,
+    /// The records of the object, in sorted order.
+    records: Vec<usize>,
+    members: usize,
+    /// The time from the start of the case.
+    at: Duration,
 }
 
 /// Demand never changes a group. A case and the same case with the route of
@@ -113,13 +124,13 @@ fn a_drop_at_the_end_of_the_work_gives_one_trace() -> Result<()> {
         joins: false,
     };
     // The order of an unbiased tie changes with each runtime.
-    for run in 0..16 {
+    for run in 0_u8..16 {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .build()?;
         let trace = runtime.block_on(trace::<Typed>(&case))?;
-        let held = (trace.calls.iter()).any(|&(def, call, ..)| def == 0 && call == Call::Made);
+        let held = (trace.calls.iter()).any(|logged| logged.def == 0 && logged.call == Call::Made);
         ensure!(held, "run {run} dropped before its work held: {trace:#?}");
     }
     Ok(())
@@ -147,9 +158,14 @@ async fn trace<S: Subject>(case: &Case) -> Result<Trace> {
     let mut calls: Vec<_> = (log.entries().into_iter())
         .map(|mut entry| {
             entry.records.sort_unstable();
-            let at = entry.at.duration_since(start);
-            let members = entry.members.len();
-            (entry.def, entry.call, entry.ok, entry.records, members, at)
+            Logged {
+                def: entry.def,
+                call: entry.call,
+                ok: entry.ok,
+                records: entry.records,
+                members: entry.members.len(),
+                at: entry.at.duration_since(start),
+            }
         })
         .collect();
     calls.sort();
