@@ -38,8 +38,9 @@ mod publish;
 mod sources;
 
 use crate::coordinator::Transactional;
+use crate::coordinator::Unpublished;
 use futures::future::join;
-use publish::{Unpublished, publish};
+use publish::publish;
 pub(crate) use sources::{Many, One, RecordedAll};
 use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
 

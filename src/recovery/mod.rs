@@ -22,9 +22,9 @@
 //! next batch. Evidence that no transaction can give stops recovery, keeps
 //! the decision, and stops the partition.
 
-use crate::SegmentId;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::coordinator::Coordinator;
+use crate::coordinator::Settings;
+use crate::decision::limits::Limits;
 use crate::decision::store::{
     DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
 };
@@ -34,23 +34,22 @@ use crate::loader::{Outcome, OutcomeError, RawRecord};
 use crate::producer::transaction::{
     CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, SendError, Transactions,
 };
-use crate::state::manager::Recover;
 use crate::state::resume::ResumeError;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
-use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
-use std::convert::Infallible;
 use std::error::Error;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::mem::replace;
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, warn};
 
 mod keyed;
+mod partition;
 
 pub(crate) use keyed::Keyed;
+pub(crate) use partition::Recovering;
 
 /// The step that reads the segment row.
 const OPEN: Step<'static> = Step {
@@ -76,32 +75,6 @@ const RESEND: Step<'static> = Step {
     collection: None,
     on_rejection: "Recovery stops and keeps the decision. The partition processes no events.",
 };
-
-/// A coordinator holds the writer of a row that its assignment read and found
-/// idle, so its partition has no pending batch.
-impl<F, O, S> Recover for Coordinator<F, O, S>
-where
-    F: Factory,
-    O: Ownership + Clone + 'static,
-    S: DecisionStore,
-{
-    type Error = Infallible;
-
-    fn recover<'a, C, D, T>(
-        &'a self,
-        _cell: &'a C,
-        _segment: SegmentId,
-        _dedup: &'a D,
-        _timers: &'a TimerManager<T>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send + 'a
-    where
-        C: CellStore,
-        D: DeduplicationStore,
-        T: TriggerStore,
-    {
-        ready(Ok(()))
-    }
-}
 
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {
@@ -132,9 +105,10 @@ pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
     pub(crate) owner: O,
     /// The proof of Kafka outcomes.
     pub(crate) prover: &'a P,
-    /// The dedup version of the consumer. A decision of another version names
-    /// dedup ids that the consumer does not derive.
-    pub(crate) version: &'a str,
+    /// The settings of the partition. A decision of another dedup version
+    /// names dedup ids that the consumer does not derive, and a decision over
+    /// the limits cannot be read.
+    pub(crate) settings: &'a Settings,
     /// The keyed state of the partition.
     pub(crate) keyed: Keyed<'a, C, D, T>,
 }
@@ -168,7 +142,8 @@ where
     ) -> Result<DecisionWriter<S>, RecoveryError<S::Error, C::Error>> {
         let alert = RetryAlert::default();
         let lost = || !self.owner.owned();
-        let open = || DecisionWriter::open(store.clone(), segment);
+        let limits = self.settings.limits;
+        let open = || DecisionWriter::open(store.clone(), segment, limits);
         let (mut writer, pending) = match retry_step(&alert, lost, OPEN, open).await {
             StepOutcome::Done(opened) => opened,
             StepOutcome::Skip(error) => return Err(RecoveryError::Open(error)),
@@ -177,7 +152,7 @@ where
         let Pending::Decided(mut decision) = pending else {
             return Ok(writer);
         };
-        if decision.version().as_ref() != self.version {
+        if *decision.version() != self.settings.version {
             return Err(RecoveryError::Version(decision.version().clone()));
         }
 
@@ -193,7 +168,7 @@ where
             }
 
             let (lease, coordinates) = self.resend(&records, &alert).await?;
-            let replacement = replaced(&decision, &coordinates)?;
+            let replacement = replaced(&decision, &coordinates, limits)?;
             writer = writer
                 .write(Update::decide(&replacement), &alert, lost)
                 .await?;
@@ -274,7 +249,11 @@ where
 
 /// The decision of `decision` with the offsets of its resent records. It
 /// keeps the batch, the version and the deadline.
-fn replaced(decision: &Decision, coordinates: &[Coordinates]) -> Result<Decision, InvalidDecision> {
+fn replaced(
+    decision: &Decision,
+    coordinates: &[Coordinates],
+    limits: Limits,
+) -> Result<Decision, InvalidDecision> {
     let mut runs = decision.runs().to_vec();
     let outputs = runs.iter_mut().flat_map(|run| &mut run.outputs);
     for (output, placed) in outputs.zip(coordinates) {
@@ -286,6 +265,7 @@ fn replaced(decision: &Decision, coordinates: &[Coordinates]) -> Result<Decision
         decision.version().clone(),
         decision.deadline(),
         runs,
+        limits,
     )
 }
 

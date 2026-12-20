@@ -16,21 +16,24 @@
 //! record, the dedup id of the event, an idle row, and one handler call.
 
 use super::broker::{Broker, Owner};
+use super::dispatch::{Dispatch, EVENT, Setup, TOPIC, WINDOW};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::expect;
-use super::publish::{Dispatch, EVENT, call};
-use crate::decision::limits::CLIENT;
-use crate::decision::store::{DecisionStore, DecisionWriter, MemoryDecisionStore, Pending};
-use crate::decision::{Decision, SegmentKey};
+use super::probes::{Decisions, Lost};
+use crate::coordinator::Settings;
+use crate::decision::limits::Limits;
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
+use crate::decision::{Decision, Destination, SegmentKey, TopicId};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
-use crate::recovery::{Keyed, Recovery};
+use crate::recovery::Recovering;
+use crate::state::manager::Recover;
 use crate::test_util::TEST_RUNTIME;
+use crate::timers::duration::CompactDuration;
 use crate::timers::test_support::setup_timer_manager;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::{Either, select};
-use std::convert::Infallible;
 use std::future::pending;
 use std::num::NonZeroU16;
 use std::pin::pin;
@@ -39,6 +42,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::timeout;
+use uuid::Uuid;
 
 /// The dedup version of every owner.
 const VERSION: &str = "v1";
@@ -66,23 +70,35 @@ enum Interrupt {
 }
 
 /// The decision store of a recovering owner. It counts the writes that
-/// reach the memory store, and a test can hold each write.
-#[derive(Clone, Default)]
+/// reach the store, and a test can hold each write.
+#[derive(Clone)]
 struct Gated {
-    inner: MemoryDecisionStore,
+    inner: Decisions,
     writes: Arc<AtomicUsize>,
     hold: Arc<RwLock<()>>,
     writing: Arc<Notify>,
 }
 
-impl DecisionStore for Gated {
-    type Error = Infallible;
+impl Gated {
+    /// A store over `inner`.
+    fn over(inner: Decisions) -> Self {
+        Self {
+            inner,
+            writes: Arc::default(),
+            hold: Arc::default(),
+            writing: Arc::default(),
+        }
+    }
+}
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Infallible> {
+impl DecisionStore for Gated {
+    type Error = Lost;
+
+    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Lost> {
         self.inner.read(key).await
     }
 
-    async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Infallible> {
+    async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Lost> {
         self.writing.notify_one();
         let _held = self.hold.read().await;
         self.writes.fetch_add(1, Ordering::SeqCst);
@@ -131,7 +147,12 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let name = "tx_restart_stops";
         let broker = Broker::default();
-        let mut dispatch = Dispatch::start(name, broker.clone(), &[LEDGER, INDEX], false).await?;
+        let setup = Setup {
+            gated: &[LEDGER, INDEX],
+            ..Setup::new(name, broker.clone())
+        };
+        let call = setup.call();
+        let mut dispatch = Dispatch::start(setup).await?;
         stop_at(&dispatch, Crash::Decided).await?;
         let owner = broker.restarted();
         dispatch.handle.abort();
@@ -143,10 +164,7 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
         };
         stops(&dispatch, &owner, &saved).await?;
 
-        let store = Gated {
-            inner: dispatch.decisions.clone(),
-            ..Gated::default()
-        };
+        let store = Gated::over(dispatch.decisions.clone());
         let never = pending::<Result<()>>();
         recover(
             &dispatch,
@@ -157,7 +175,7 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
             never,
         )
         .await?;
-        let state = expect([&call()]);
+        let state = expect([&call]);
         let committed = dispatch.fixture.committed(state.keys()).await?;
         ensure!(
             committed == state,
@@ -207,7 +225,7 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
         ),
     ];
     for (case, row, version, reason) in rows {
-        let store = Gated::default();
+        let store = Gated::over(Decisions::new(Owner::default()));
         if let Some(row) = &row {
             store.inner.write(segment, row.clone()).await?;
         }
@@ -245,7 +263,12 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         Crash::Committed => Some(broker.hold_returns().await),
         Crash::Decided | Crash::OnePromoted => None,
     };
-    let mut dispatch = Dispatch::start(&name, broker.clone(), gated, false).await?;
+    let setup = Setup {
+        gated,
+        ..Setup::new(&name, broker.clone())
+    };
+    let call = setup.call();
+    let mut dispatch = Dispatch::start(setup).await?;
     stop_at(&dispatch, crash).await?;
 
     // The crash: the producers of the first owner die, and its task stops.
@@ -254,10 +277,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
     drop((&mut dispatch.handle).await);
     drop(commits);
 
-    let store = Gated {
-        inner: dispatch.decisions.clone(),
-        ..Gated::default()
-    };
+    let store = Gated::over(dispatch.decisions.clone());
     if let Some(interrupt) = interrupt {
         owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
     }
@@ -288,7 +308,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         "the last recovery wrote the row {writes} times, not {expected}"
     );
 
-    let state = expect([&call()]);
+    let state = expect([&call]);
     let committed = dispatch.fixture.committed(state.keys()).await?;
     ensure!(
         committed == state,
@@ -307,7 +327,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         dispatch.fixture.recorded(EVENT).await?,
         "the event has no dedup record"
     );
-    let (_, pending) = DecisionWriter::open(store.inner, dispatch.segment).await?;
+    let (_, pending) = DecisionWriter::open(store.inner, dispatch.segment, Limits::DEFAULT).await?;
     ensure!(pending == Pending::Idle, "the batch did not retire");
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
@@ -380,25 +400,30 @@ async fn recover<H>(
 ) -> Result<Option<H>> {
     let restarted = dispatch.fixture.restarted(name)?;
     let (_timers, timers, _shutdown) = setup_timer_manager().await?;
+    let limits = Limits::DEFAULT;
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: Duration::from_secs(10),
-        capacity: CLIENT,
+        capacity: limits.queue(),
     };
-    let transactions = Transactions::new(broker.clone(), config)?;
-    let recovery = Recovery {
-        transactions: &transactions,
-        owner: Owner,
-        prover: broker,
-        version,
-        keyed: Keyed {
-            cell: &restarted.cell,
-            registry: restarted.registry,
-            segment: restarted.segment,
-            dedup: restarted.dedup,
-            timers: &timers,
-        },
+    let settings = Settings {
+        destinations: Arc::from([Destination {
+            name: TOPIC.into(),
+            id: TopicId::from(Uuid::new_v4()),
+        }]),
+        version: Arc::from(version),
+        window: CompactDuration::new(WINDOW),
+        limits,
     };
+    let recovering = Recovering::new(
+        Arc::new(Transactions::new(broker.clone(), config)?),
+        Owner::default(),
+        broker.clone(),
+        store.clone(),
+        dispatch.segment,
+        settings,
+        restarted.registry.clone(),
+    );
 
     // Completes only with an error. A committed batch never gives an
     // unresolved proof, so then it waits until the recovery ends.
@@ -414,7 +439,8 @@ async fn recover<H>(
         Ok::<(), color_eyre::Report>(())
     };
     let recover = async {
-        let recovered = recovery.recover(store.clone(), dispatch.segment);
+        let recovered =
+            recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
         match select(pin!(recovered), pin!(expiry)).await {
             Either::Left((recovered, _)) => recovered.map(drop).map_err(|error| eyre!("{error}")),
             Either::Right((expired, _)) => expired,
@@ -429,7 +455,7 @@ async fn recover<H>(
 
 /// The decision in the row of `segment`.
 async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
-    match DecisionWriter::open(store.inner.clone(), segment).await? {
+    match DecisionWriter::open(store.inner.clone(), segment, Limits::DEFAULT).await? {
         (_, Pending::Decided(decision)) => Ok(decision),
         (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
     }

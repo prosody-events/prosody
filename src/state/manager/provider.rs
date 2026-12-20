@@ -71,7 +71,9 @@ impl<F, L> StateManagerProvider<F, L> {
 
 impl<F, L, T> PartitionStateProvider<T> for StateManagerProvider<F, L>
 where
-    F: StateBackendFactory<T, Backend: StateBackend<Transactional: Recover>>,
+    F: StateBackendFactory<T>,
+    <F::Backend as StateBackend>::Transactional:
+        Recover<<F::Backend as StateBackend>::Cell, <F::Backend as StateBackend>::Dedup>,
     L: Clone + Send + Sync + 'static,
     T: Send,
 {

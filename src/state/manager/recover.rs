@@ -10,52 +10,44 @@ use std::error::Error;
 use std::future::{Future, ready};
 
 /// Finishes the transactional batch that an earlier owner of a source
-/// partition decided and did not finish.
+/// partition decided and did not finish. `C` is the cell store and `D` the
+/// message dedup store of the partition.
 ///
 /// The partition runs it once for each assignment, after its timer manager
 /// starts and before the admission of any key. While it runs, no event of the
 /// partition dispatches.
-pub trait Recover: Send + Sync {
+pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;
 
     /// Finishes the pending batch of the partition of `segment`, if any, with
-    /// the keyed state and the timers of the partition. The implementer holds
-    /// the collection registry of the consumer.
+    /// its keyed state and its timers. The implementer holds the collection
+    /// registry of the consumer.
     ///
     /// # Errors
     ///
     /// Returns [`Self::Error`] when the batch cannot finish. The decision then
     /// stays for the next owner, and the partition must process no events.
-    fn recover<'a, C, D, T>(
+    fn recover<'a, T: TriggerStore>(
         &'a self,
         cell: &'a C,
         segment: SegmentId,
         dedup: &'a D,
         timers: &'a TimerManager<T>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a
-    where
-        C: CellStore,
-        D: DeduplicationStore,
-        T: TriggerStore;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
 }
 
 /// A partition that never sends transactionally has no pending batch.
-impl Recover for () {
+impl<C: CellStore, D: DeduplicationStore> Recover<C, D> for () {
     type Error = Infallible;
 
-    fn recover<'a, C, D, T>(
+    fn recover<'a, T: TriggerStore>(
         &'a self,
         _cell: &'a C,
         _segment: SegmentId,
         _dedup: &'a D,
         _timers: &'a TimerManager<T>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send + 'a
-    where
-        C: CellStore,
-        D: DeduplicationStore,
-        T: TriggerStore,
-    {
+    ) -> impl Future<Output = Result<(), Infallible>> + Send + 'a {
         ready(Ok(()))
     }
 }

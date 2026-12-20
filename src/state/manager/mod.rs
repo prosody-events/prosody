@@ -295,10 +295,10 @@ where
 
 impl<B, L> PartitionStateManager for StateManager<B, L>
 where
-    B: StateBackend<Transactional: Recover>,
+    B: StateBackend<Transactional: Recover<B::Cell, B::Dedup>>,
     L: Clone + Send + Sync + 'static,
 {
-    type RecoverError = <B::Transactional as Recover>::Error;
+    type RecoverError = <B::Transactional as Recover<B::Cell, B::Dedup>>::Error;
     type Session = KeyedStateSession<B, L>;
 
     fn session(

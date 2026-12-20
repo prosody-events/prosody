@@ -13,22 +13,23 @@
 //! its record again from the current owner changes the record.
 //!
 //! The broker also proves the outcome of a decision from its log, as the
-//! outcome reader does from the brokers.
+//! outcome reader does from the brokers. A test can also fail each commit,
+//! forbid commits for a while, and revoke the source partition.
+
+mod prove;
 
 use crate::batch::{EnqueueError, Record};
-use crate::decision::{Decision, RecordFingerprint, SegmentKey};
-use crate::loader::{At, Outcome, OutcomeError, RawRecord, Reason};
+use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Failure, Member, Ownership, SendError};
-use crate::record::{RECORD_ID_HEADER, RecordId};
-use crate::recovery::Prove;
+use crate::record::RECORD_ID_HEADER;
+use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
-use std::future::{Future, pending};
+use std::future::Future;
 use std::mem::take;
-use std::str::from_utf8;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, watch};
 use tokio::time::sleep;
@@ -55,8 +56,18 @@ pub(super) struct Broker {
 struct Log {
     /// The time from the enqueue of a record to its delivery.
     delay: Duration,
+    /// The transactions that began.
+    begins: AtomicUsize,
     /// The commit requests that reached the broker.
     commits: AtomicUsize,
+    /// While set, each commit request counts as early.
+    forbidden: AtomicBool,
+    /// The commit requests that arrived while commits were forbidden.
+    early: AtomicUsize,
+    /// While set, each commit fails with an unknown outcome.
+    failing: AtomicBool,
+    /// The clock at the first enqueue.
+    first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
     /// Each abort waits to read it. A test holds its write lock to stop
@@ -67,8 +78,6 @@ struct Log {
     hold_commits: Arc<RwLock<()>>,
     /// Each commit waits to read it after it applies, before it returns.
     hold_returns: Arc<RwLock<()>>,
-    /// Notified when an abort starts.
-    aborting: Notify,
     /// Notified when a commit starts.
     committing: Notify,
     /// Notified when a commit applied.
@@ -119,9 +128,10 @@ pub(super) struct Producer {
     open: Mutex<Vec<usize>>,
 }
 
-/// The owner of the source partition. It never loses the partition.
-#[derive(Clone, Copy)]
-pub(super) struct Owner;
+/// The owner of the source partition. Clones share it. It holds the
+/// partition until a test revokes it.
+#[derive(Clone, Default)]
+pub(super) struct Owner(Arc<watch::Sender<bool>>);
 
 impl Default for Broker {
     fn default() -> Self {
@@ -165,9 +175,41 @@ impl Broker {
         self.log.changes.send_modify(|changes| *changes += 1);
     }
 
+    /// The count of the transactions that began.
+    pub(super) fn begins(&self) -> usize {
+        self.log.begins.load(Ordering::SeqCst)
+    }
+
     /// The count of the commit requests so far.
     pub(super) fn commits(&self) -> usize {
         self.log.commits.load(Ordering::SeqCst)
+    }
+
+    /// Counts each later commit request as early, until
+    /// [`Self::allow_commits`].
+    pub(super) fn forbid_commits(&self) {
+        self.log.forbidden.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends [`Self::forbid_commits`].
+    pub(super) fn allow_commits(&self) {
+        self.log.forbidden.store(false, Ordering::SeqCst);
+    }
+
+    /// The count of the commit requests that arrived while commits were
+    /// forbidden.
+    pub(super) fn early_commits(&self) -> usize {
+        self.log.early.load(Ordering::SeqCst)
+    }
+
+    /// Fails each later commit with an unknown outcome.
+    pub(super) fn fail_commits(&self) {
+        self.log.failing.store(true, Ordering::SeqCst);
+    }
+
+    /// The clock at the first enqueue, if any record arrived.
+    pub(super) fn first_enqueue(&self) -> Option<CompactDateTime> {
+        *self.log.first.lock()
     }
 
     /// The records that a `read_committed` reader sees.
@@ -220,11 +262,6 @@ impl Broker {
         self.log.hold_returns.clone().write_owned().await
     }
 
-    /// Completes when an abort starts.
-    pub(super) async fn aborting(&self) {
-        self.log.aborting.notified().await;
-    }
-
     /// Completes when a commit starts.
     pub(super) async fn committing(&self) {
         self.log.committing.notified().await;
@@ -271,53 +308,6 @@ impl Broker {
     fn partition_of(&self, key: &str) -> Partition {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
         Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
-    }
-
-    /// The outcome of `decision` in the log now.
-    fn outcome(&self, segment: SegmentKey, decision: &Decision) -> Result<Outcome, OutcomeError> {
-        let entries = self.log.entries.lock();
-        let stop = |reason, at| OutcomeError::Stopped {
-            segment,
-            batch: decision.batch(),
-            reason,
-            at,
-        };
-        let (mut committed, mut aborted, mut open) = (0_usize, Vec::new(), false);
-        let mut first = None;
-        let outputs: Vec<_> = decision
-            .runs()
-            .iter()
-            .flat_map(|run| &run.outputs)
-            .collect();
-        for output in &outputs {
-            let at = At {
-                topic: output.destination.name,
-                partition: output.partition,
-                offset: output.offset,
-            };
-            first.get_or_insert(at);
-            let Some(entry) = entries.iter().find(|entry| {
-                (entry.raw.topic, entry.raw.partition, entry.offset)
-                    == (at.topic, at.partition, at.offset)
-            }) else {
-                return Err(stop(Reason::Missing, at));
-            };
-            if fingerprint(&entry.raw) != Some(output.record) {
-                return Err(stop(Reason::Mismatch, at));
-            }
-            match entry.state {
-                State::Open => open = true,
-                State::Committed => committed += 1,
-                State::Aborted => aborted.push(entry.raw.clone()),
-            }
-        }
-        match first {
-            _ if open => Ok(Outcome::Unresolved),
-            _ if aborted.len() == outputs.len() => Ok(Outcome::Aborted(aborted)),
-            _ if committed == outputs.len() => Ok(Outcome::Committed),
-            Some(at) => Err(stop(Reason::Mixed, at)),
-            None => Ok(Outcome::Aborted(aborted)),
-        }
     }
 }
 
@@ -375,13 +365,20 @@ impl Factory for Broker {
 
 impl Member for Producer {
     fn begin(&self) -> KafkaResult<()> {
+        self.broker.log.begins.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     fn commit(&self) -> Result<(), Failure> {
         let log = &self.broker.log;
         log.commits.fetch_add(1, Ordering::SeqCst);
+        if log.forbidden.load(Ordering::SeqCst) {
+            log.early.fetch_add(1, Ordering::SeqCst);
+        }
         log.committing.notify_one();
+        if log.failing.load(Ordering::SeqCst) {
+            return Err(Failure::Unknown(KafkaError::Canceled));
+        }
         drop(log.hold_commits.blocking_read());
         self.end(State::Committed)?;
         log.committed.notify_one();
@@ -391,7 +388,6 @@ impl Member for Producer {
 
     fn abort(&self) -> Result<(), Failure> {
         let log = &self.broker.log;
-        log.aborting.notify_one();
         drop(log.hold.blocking_read());
         self.end(State::Aborted)?;
         log.aborts.fetch_add(1, Ordering::SeqCst);
@@ -410,6 +406,13 @@ impl Member for Producer {
             return Err(EnqueueError::Failed(KafkaError::Canceled.into()));
         }
         let broker = &self.broker;
+        let mut first = broker.log.first.lock();
+        if first.is_none()
+            && let Ok(now) = CompactDateTime::now()
+        {
+            *first = Some(now);
+        }
+        drop(first);
         let partition = broker.partition_of(&record.key);
         let raw = RawRecord {
             topic: record.topic,
@@ -447,46 +450,23 @@ impl Member for Producer {
     }
 }
 
-impl Prove for Broker {
-    /// Answers from the log now. A proof that finds an open transaction waits
-    /// for the next change of a transaction state before it returns
-    /// [`Outcome::Unresolved`], as a real proof waits for its reads.
-    async fn prove(
-        &self,
-        segment: SegmentKey,
-        decision: &Decision,
-    ) -> Result<Outcome, OutcomeError> {
-        let mut changes = self.log.changes.subscribe();
-        let outcome = self.outcome(segment, decision);
-        let unresolved = matches!(outcome, Ok(Outcome::Unresolved));
-        self.log.proofs.send_modify(|proofs| {
-            proofs.total += 1;
-            proofs.unresolved += usize::from(unresolved);
-        });
-        if unresolved {
-            // The sender lives in the log, so the wait ends at a change.
-            drop(changes.changed().await);
-        }
-        outcome
+impl Owner {
+    /// Revokes the partition.
+    pub(super) fn revoke(&self) {
+        self.0.send_replace(true);
     }
 }
 
 impl Ownership for Owner {
     fn owned(&self) -> bool {
-        true
+        !*self.0.borrow()
     }
 
     fn revoked(&self) -> impl Future<Output = ()> + Send {
-        pending()
+        let mut revoked = self.0.subscribe();
+        async move {
+            // The wait also ends when every owner dropped.
+            let _ = revoked.wait_for(|revoked| *revoked).await;
+        }
     }
-}
-
-/// The fingerprint of the `record-id` header of `raw`.
-fn fingerprint(raw: &RawRecord) -> Option<RecordFingerprint> {
-    let (_, value) = raw
-        .headers
-        .iter()
-        .find(|(name, _)| &**name == RECORD_ID_HEADER)?;
-    let text = from_utf8(value.as_deref()?).ok()?;
-    Some(RecordFingerprint::from(&RecordId::from(text)))
 }

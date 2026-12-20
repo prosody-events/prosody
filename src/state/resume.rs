@@ -21,7 +21,7 @@ use crate::decision::{Run, Stage};
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::error::Error;
-use std::future::ready;
+use std::future::{Future, ready};
 use thiserror::Error;
 use tokio::task::coop::cooperative;
 
@@ -113,9 +113,14 @@ impl DecidedStage {
     /// # Errors
     ///
     /// Returns the first store error. A repeat of this call is safe.
-    pub(crate) async fn finish<S: CellStore>(&self, store: &S) -> Result<(), S::Error> {
+    pub(crate) fn finish<'a, S: CellStore>(
+        &'a self,
+        store: &'a S,
+    ) -> impl Future<Output = Result<(), S::Error>> + Send + 'a {
+        // The named lifetime keeps the closure free of a higher-ranked borrow,
+        // so a caller can prove its own future `Send`.
         stream::iter(&self.pending)
-            .map(|pending| {
+            .map(move |pending: &'a Pending| {
                 cooperative(store.commit_provisional(
                     &pending.collection,
                     &pending.marker,
@@ -124,7 +129,6 @@ impl DecidedStage {
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .fold(Ok(()), |result, next| ready(result.and(next)))
-            .await
     }
 }
 

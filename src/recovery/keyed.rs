@@ -14,8 +14,10 @@ use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
+use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::error::Error;
+use std::future::{Future, ready};
 use tokio::task::coop::cooperative;
 
 /// The step that finishes a decided stage.
@@ -73,14 +75,17 @@ where
     /// Returns [`RecoveryError::Stage`] when the durable state contradicts
     /// the decision or the store rejects a step, and
     /// [`RecoveryError::Revoked`] when the client loses the partition.
-    pub(super) async fn finish<E: Error + 'static>(
-        &self,
-        runs: &[Run],
-        alert: &RetryAlert,
-        lost: impl Fn() -> bool + Copy + Send + Sync,
-    ) -> Result<(), RecoveryError<E, C::Error>> {
+    pub(super) fn finish<'r, E: Error + Send + 'static>(
+        &'r self,
+        runs: &'r [Run],
+        alert: &'r RetryAlert,
+        lost: impl Fn() -> bool + Copy + Send + Sync + 'r,
+    ) -> impl Future<Output = Result<(), RecoveryError<E, C::Error>>> + Send + 'r {
+        // The future names `Send` here, where its lifetimes have names. A
+        // caller that proves `Send` for a larger future then needs no proof
+        // over the closures of the stream.
         stream::iter(runs)
-            .map(|run| {
+            .map(move |run: &'r Run| {
                 cooperative(async move {
                     let step = Step {
                         key: Some(&run.key),
@@ -101,7 +106,6 @@ where
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_collect()
-            .await
     }
 
     /// Retires the sources of each run of `runs`, concurrently across runs.
@@ -114,18 +118,17 @@ where
     /// # Errors
     ///
     /// Returns [`RecoveryError::Revoked`] when the client loses the partition.
-    pub(super) async fn retire<E: Error + 'static>(
-        &self,
-        runs: &[Run],
-        alert: &RetryAlert,
-        lost: impl Fn() -> bool + Copy + Send + Sync,
-    ) -> Result<(), RecoveryError<E, C::Error>> {
+    pub(super) fn retire<'r, E: Error + Send + 'static>(
+        &'r self,
+        runs: &'r [Run],
+        alert: &'r RetryAlert,
+        lost: impl Fn() -> bool + Copy + Send + Sync + 'r,
+    ) -> impl Future<Output = Result<(), RecoveryError<E, C::Error>>> + Send + 'r {
         let retired = stream::iter(runs)
-            .map(|run| cooperative(self.retire_run(run, alert, lost)))
+            .map(move |run: &'r Run| cooperative(self.retire_run(run, alert, lost)))
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
-            .all(|retired| async move { retired })
-            .await;
-        retired.then_some(()).ok_or(RecoveryError::Revoked)
+            .all(ready);
+        retired.map(|retired| retired.then_some(()).ok_or(RecoveryError::Revoked))
     }
 
     /// Retires the sources of `run`. Returns `false` when the client loses

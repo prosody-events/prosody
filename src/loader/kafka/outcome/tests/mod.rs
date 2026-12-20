@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::Offset;
+use crate::decision::limits::Limits;
 use crate::decision::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, SegmentKey, Source, Stage,
 };
@@ -68,6 +69,7 @@ fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Target
             stage: Stage::Clean,
             outputs,
         }],
+        Limits::DEFAULT,
     )?;
     let segment = SegmentKey::new(Topic::from("source"), 0, "group");
     Targets::new(segment, &decision)
