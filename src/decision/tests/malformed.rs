@@ -243,7 +243,7 @@ fn break_invariant(last: &mut Run, invariant: Invariant) -> InvalidDecision {
         Invariant::TopicIds => {
             second.destination = Destination {
                 name: first.destination.name,
-                id: TopicId(Uuid::from_u128(!first.destination.id.0.as_u128())),
+                id: TopicId::from(Uuid::from_u128(!first.destination.id.0.as_u128())),
             };
             InvalidDecision::TopicIds(first.destination.name)
         }
@@ -256,7 +256,7 @@ fn last_run(g: &mut Gen) -> Run {
     let output = |name: &str, g: &mut Gen| Output {
         destination: Destination {
             name: Topic::from(name),
-            id: TopicId(uuid(g)),
+            id: TopicId::from(uuid(g)),
         },
         partition: Partition::arbitrary(g) & Partition::MAX,
         offset: Offset::arbitrary(g) & Offset::MAX,

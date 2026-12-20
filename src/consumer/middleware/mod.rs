@@ -183,7 +183,7 @@ pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
 pub(crate) use settle::{
     Many, MarkerWrite, One, RecordedAll, Settled, Settlement, SettlementHandler, abandon, abort,
-    checkpoint, end_attempt, next_attempt, next_call, settle, split,
+    checkpoint, end_attempt, next_attempt, next_call, recovery_owns, settle, split,
 };
 // `DispatchProof` is named by the public `EventContext::redispatch` signature, so
 // it must be publicly reachable — its constructor stays module-private, so the

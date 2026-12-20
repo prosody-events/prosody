@@ -2,7 +2,7 @@
 //! transaction.
 
 use super::sources::{Recorded, record};
-use crate::coordinator::Transactional;
+use crate::coordinator::{Completes, Transactional};
 use crate::error::RetryAlert;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle, restore};
@@ -29,7 +29,7 @@ pub(super) enum Unpublished {
 /// whose stage result is `stage`, in the order of [`crate::coordinator`].
 ///
 /// Returns the proof that the dedup ids recorded together with the committed
-/// batch. The caller commits the sources and then retires the batch.
+/// batch. The caller retires the batch and then commits the sources.
 pub(super) async fn publish<L>(
     lifecycle: &L,
     prepared: Prepared<L>,
@@ -41,7 +41,10 @@ where
     L: StateLifecycle + MarkerIdentity,
 {
     let transactional = lifecycle.transactional();
-    let (decided, stage) = match transactional.decide(prepared, lifecycle, stage).await {
+    let (decided, stage) = match transactional
+        .decide(prepared, lifecycle, stage, Completes::Attempt)
+        .await
+    {
         Ok(decided) => decided,
         Err(Some(stage)) => {
             // An incomplete restore leaves the residue to admission.
@@ -63,33 +66,20 @@ where
     // Every promotion finished, so the commit can start. The dedup records of
     // a promoted stage run beside it. A clean stage records in offset order
     // after Kafka succeeds.
+    let commit = transactional.commit(decided, &persisted);
     let (committed, recorded) = if matches!(persisted, Persisted::Promoted(_)) {
-        join(
-            transactional.commit(decided),
-            record(lifecycle, persisted, alert, shutdown),
-        )
-        .await
+        join(commit, record(lifecycle, &persisted, alert, shutdown)).await
     } else {
-        let committed = transactional.commit(decided).await.ok_or_else(stopped)?;
+        let committed = commit.await.ok_or_else(stopped)?;
         (
             Some(committed),
-            record(lifecycle, persisted, alert, shutdown).await,
+            record(lifecycle, &persisted, alert, shutdown).await,
         )
     };
     committed
         .zip(recorded)
         .map(|(committed, recorded)| (recorded, committed))
         .ok_or_else(stopped)
-}
-
-/// Aborts `prepared`, if any, and waits for the abort.
-pub(super) async fn abort_prepared<L: StateLifecycle>(
-    lifecycle: &L,
-    prepared: Option<Prepared<L>>,
-) {
-    if let Some(prepared) = prepared {
-        lifecycle.transactional().abort(prepared).await;
-    }
 }
 
 /// Logs a decided batch that did not publish, and returns

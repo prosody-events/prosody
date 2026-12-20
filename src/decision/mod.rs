@@ -159,7 +159,8 @@ impl SegmentKey {
 }
 
 impl BatchId {
-    /// The identity of a new batch.
+    /// The identity of a new batch: a fresh random UUID, so no two batches
+    /// share an identity.
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4())
     }

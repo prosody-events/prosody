@@ -12,7 +12,7 @@ fn padded(size: usize, records: usize, destinations: usize) -> Decision {
     let topics: Vec<Destination> = (0..destinations)
         .map(|index| Destination {
             name: Topic::from(&*format!("t{index}")),
-            id: TopicId(Uuid::from_u128(index as u128)),
+            id: TopicId::from(Uuid::from_u128(index as u128)),
         })
         .collect();
     let outputs = (0..records)

@@ -20,6 +20,8 @@ mod tests;
 #[cfg(test)]
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
+#[cfg(test)]
+use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -332,6 +334,8 @@ where
     }
 }
 
+/// A test manager over `cell` and `dedup`, whose partition never sends
+/// transactionally.
 #[cfg(test)]
 pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionChecks>(
     cell: S,
@@ -341,6 +345,30 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
     checks: K,
     loader: L,
 ) -> StateManager<PartitionBackend<D, MemoryDescriptorIdentityStore, S, K, MemoryPublicationStore>, L>
+{
+    transactional_test_manager(cell, dedup, registry, segment_id, checks, loader, ())
+}
+
+/// A test manager whose partition sends transactionally through
+/// `transactional`, as [`test_manager`] builds it otherwise.
+#[cfg(test)]
+pub(crate) fn transactional_test_manager<S, D, L, K, T>(
+    cell: S,
+    dedup: D,
+    registry: Arc<CollectionDefRegistry>,
+    segment_id: SegmentId,
+    checks: K,
+    loader: L,
+    transactional: T,
+) -> StateManager<
+    PartitionBackend<D, MemoryDescriptorIdentityStore, S, K, MemoryPublicationStore, T>,
+    L,
+>
+where
+    S: CellStore,
+    D: DeduplicationStore,
+    K: AdmissionChecks,
+    T: Transactional,
 {
     StateManager {
         inner: Arc::new(StateManagerInner {
@@ -353,7 +381,7 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
             dedup_ttl: CompactDuration::new(30),
             checks,
             routes: TopicRoutes::Unpublished,
-            transactional: (),
+            transactional,
         }),
     }
 }

@@ -21,9 +21,9 @@ use std::time::Duration;
 pub(super) struct Stage<S> {
     /// Starts the stage.
     pub(super) start: S,
-    /// Whether the stage names later ids, so the attempt is a run of two or
-    /// more calls.
-    pub(super) run: bool,
+    /// Whether a rejected stage fails the attempt. It does in a run of two
+    /// or more calls, and when the attempt sends transactionally.
+    pub(super) rejects: bool,
     /// Whether settle ends the attempt after this stage. A checkpoint stages
     /// after its flush, and settle does not follow it.
     pub(super) settles: bool,
@@ -333,9 +333,9 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 /// object that a merger returned runs its pre-flush alone again first.
 ///
 /// Returns the most severe failure. A rejected stage is a failure when an
-/// object of the attempt has a pre-flush, or when the attempt is a run of two
-/// or more calls. The run then splits, so the rejection reaches only the
-/// message that causes it. The stage starts inside this function. The caller
+/// object of the attempt has a pre-flush, or when [`Stage::rejects`] says so.
+/// A run then splits, so the rejection reaches only the message that causes
+/// it. The stage starts inside this function. The caller
 /// pins the flush of the held work. Each future then takes space in the
 /// attempt's future once.
 pub(super) async fn phases<T, S, F, X>(
@@ -369,7 +369,7 @@ where
     let stage = match status {
         StageStatus::Ready => None,
         StageStatus::Rejected => {
-            (tally.pre_flushed || stage.run).then_some(PhaseFailure::StageRejected)
+            (tally.pre_flushed || stage.rejects).then_some(PhaseFailure::StageRejected)
         }
         StageStatus::Abandoned => Some(PhaseFailure::StageAbandoned),
     };

@@ -3,9 +3,9 @@
 //! The in-memory tests use a scripted member. The broker tests use the Kafka
 //! broker of `docker-compose.yaml`.
 
-use super::lease::Failure;
-use super::member::{Factory, Member};
-use super::{Ownership, SendError, TransactionConfiguration, Transactions};
+use super::{
+    Factory, Failure, Member, Ownership, SendError, TransactionConfiguration, Transactions,
+};
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
 use crate::record::RecordId;

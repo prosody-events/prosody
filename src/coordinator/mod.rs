@@ -11,18 +11,19 @@
 //! 2. Settle promotes each staged collection.
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of a
 //!    promoted stage run beside it.
-//! 4. Settle commits the sources.
-//! 5. [`Transactional::retire`] clears the decision.
+//! 4. [`Transactional::retire`] clears the decision.
+//! 5. Settle commits the sources.
 //!
 //! A `read_committed` reader can see a record only after every promotion of
 //! its stage. Every other end of the attempt calls [`Transactional::abort`]
 //! and waits for it. After the decision write starts, no handler call runs for
-//! the event again. A failure then leaves the decision to recovery.
+//! the event again. A failure then leaves the decision to recovery, and the
+//! partition publishes nothing more until the next assignment.
 
-use crate::batch::{CancelSignal, Sends};
+use crate::batch::{CancelSignal, EarlierCalls, Sends};
 use crate::error::ClassifyError;
 use crate::state::session::StageResult;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
@@ -44,6 +45,18 @@ pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateL
 /// then owns the batch.
 pub type Decide<D, L> = Result<(D, SessionStage<L>), Option<SessionStage<L>>>;
 
+/// The calls that a flush completes. A decision names them as the sources
+/// that recovery may retire.
+#[derive(Clone, Copy)]
+pub enum Completes<'a> {
+    /// The end of an attempt completes its event and the later messages of
+    /// its run.
+    Attempt,
+    /// A context commit completes only the earlier calls of a run, never the
+    /// current event. `None` when no earlier call completed.
+    Commit(Option<&'a EarlierCalls>),
+}
+
 /// The transactional sends of one source partition.
 ///
 /// The state backend of a partition supplies it. `()` never sends
@@ -54,12 +67,13 @@ pub type Decide<D, L> = Result<(D, SessionStage<L>), Option<SessionStage<L>>>;
 pub trait Transactional: Clone + Send + Sync + 'static {
     /// An open transaction that delivered every record of one attempt, with
     /// the recovery deadline of its batch. Only [`Self::decide`] and
-    /// [`Self::abort`] take it. Dropping it only schedules an abort.
+    /// [`Self::abort`] take it. Dropping it only schedules an abort, so each
+    /// end of an attempt awaits [`Self::abort`] instead.
     type Prepared: Send + Sync + 'static;
 
     /// A batch whose decision is durable and whose transaction is open.
     /// Dropping it schedules an abort and keeps the decision for recovery.
-    /// The partition then decides no other batch.
+    /// The partition then stops: each later prepare fails `Terminal`.
     type Decided: Send + 'static;
 
     /// A decided batch whose transaction committed. Dropping it keeps the
@@ -82,8 +96,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// The future returns [`Self::Error`] when the records do not fit, the
-    /// lease fails, a record fails, or `cancel` stops it.
+    /// The future returns [`Self::Error`] when the partition stopped, the
+    /// records break a batch limit or do not fit, the lease fails, a record
+    /// fails, or `cancel` stops it. The first two fail before any send.
     fn prepare<'a>(
         &'a self,
         sends: Sends,
@@ -94,27 +109,39 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// the abort or the producer is discarded.
     fn abort(&self, prepared: Self::Prepared) -> impl Future<Output = ()> + Send + '_;
 
-    /// Saves the decision of `prepared`, the transaction of the successful
-    /// attempt of `session`, whose stage result is `stage`. See [`Decide`].
+    /// Aborts `prepared`, if any, and waits as [`Self::abort`] does.
+    fn abort_open(&self, prepared: Option<Self::Prepared>) -> impl Future<Output = ()> + Send + '_ {
+        async move {
+            if let Some(prepared) = prepared {
+                self.abort(prepared).await;
+            }
+        }
+    }
+
+    /// Saves the decision of `prepared`, a transaction of `session` whose
+    /// stage result is `stage`. The decision names the calls of `completes`.
+    /// See [`Decide`].
     /// The write retries until it succeeds or the client loses the partition.
     fn decide<'a, L>(
         &'a self,
         prepared: Self::Prepared,
         session: &'a L,
         stage: SessionStage<L>,
+        completes: Completes<'a>,
     ) -> impl Future<Output = Decide<Self::Decided, L>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity;
 
-    /// Commits the transaction of `decided`. Call it only after every
+    /// Commits the transaction of `decided`. `promoted` shows that every
     /// promotion of its stage finished. Returns `None` when Kafka did not
     /// commit. Recovery then owns the batch.
-    fn commit(
-        &self,
+    fn commit<'a>(
+        &'a self,
         decided: Self::Decided,
-    ) -> impl Future<Output = Option<Self::Committed>> + Send + '_;
+        promoted: &'a Persisted,
+    ) -> impl Future<Output = Option<Self::Committed>> + Send + 'a;
 
-    /// Clears the decision of `committed`, after its sources committed. The
+    /// Clears the decision of `committed`, before its sources commit. The
     /// partition can then decide its next batch. The write retries until it
     /// succeeds or the client loses the partition.
     fn retire(&self, committed: Self::Committed) -> impl Future<Output = ()> + Send + '_;
@@ -149,6 +176,7 @@ impl Transactional for () {
         _prepared: Infallible,
         _session: &'a L,
         _stage: SessionStage<L>,
+        _completes: Completes<'a>,
     ) -> impl Future<Output = Decide<Infallible, L>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity,
@@ -156,7 +184,11 @@ impl Transactional for () {
         pending()
     }
 
-    fn commit(&self, _decided: Infallible) -> impl Future<Output = Option<Infallible>> + Send + '_ {
+    fn commit<'a>(
+        &'a self,
+        _decided: Infallible,
+        _promoted: &'a Persisted,
+    ) -> impl Future<Output = Option<Infallible>> + Send + 'a {
         pending()
     }
 
