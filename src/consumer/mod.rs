@@ -126,9 +126,9 @@
 //! - **Best effort processing**: Failed messages are logged and discarded
 
 pub use crate::consumer::config::{
-    CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
+    Assignor, CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, PipelineMiddlewareConfiguration, StartupError,
+    MockConfigurationError, ParseAssignorError, PipelineMiddlewareConfiguration, StartupError,
 };
 pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{
