@@ -119,14 +119,21 @@ where
     L: StdError + ClassifyError + Send + Sync + 'static,
     K: Debug + Send,
 {
+    /// A handler error keeps its own category. A failed step of the defer
+    /// layer itself is never a rejection of the event: it retries when it is
+    /// transient, and it is terminal otherwise. So the event never commits
+    /// while the queue can lack its retry timer.
     fn classify_error(&self) -> ErrorCategory {
-        match self {
-            // Delegate to inner error classifications
+        let step = match self {
+            Self::Handler(error) | Self::Rejected(error, _) => return error.classify_error(),
             Self::Store(error) => error.classify_error(),
-            Self::Handler(error) | Self::Rejected(error, _) => error.classify_error(),
             Self::Timer(error) => error.classify_error(),
             Self::Loader(error) => error.classify_error(),
             Self::CompactTime(error) => error.classify_error(),
+        };
+        match step {
+            ErrorCategory::Transient => ErrorCategory::Transient,
+            ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
         }
     }
 }

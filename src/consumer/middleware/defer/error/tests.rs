@@ -1,47 +1,45 @@
 use super::*;
+use strum::VariantArray;
 
-/// Test error type for transient store errors.
-#[derive(Debug, thiserror::Error, Clone)]
-#[error("test transient error")]
-struct TestTransientError;
+/// A test error of a fixed category.
+#[derive(Debug, thiserror::Error)]
+#[error("test error")]
+struct TestError(ErrorCategory);
 
-impl ClassifyError for TestTransientError {
+impl ClassifyError for TestError {
     fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Transient
+        self.0
     }
 }
 
-/// Test error type for permanent store errors.
-#[derive(Debug, thiserror::Error, Clone)]
-#[error("test permanent error")]
-struct TestPermanentError;
+/// A `DeferError` whose completion `()` can build each variant.
+type Error = DeferError<TestError, TestError, TestError, ()>;
 
-impl ClassifyError for TestPermanentError {
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
+/// A handler error keeps its category, for every category. A failed step of
+/// the layer retries only when it is transient, and is terminal otherwise.
+#[test]
+fn handler_errors_keep_their_category_and_failed_steps_never_reject() {
+    for &category in ErrorCategory::VARIANTS {
+        let step = match category {
+            ErrorCategory::Transient => ErrorCategory::Transient,
+            ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
+        };
+        let cases = [
+            (Error::Handler(TestError(category)), category),
+            (Error::Rejected(TestError(category), ()), category),
+            (Error::Store(TestError(category)), step),
+            (Error::Timer(Box::new(TestError(category))), step),
+            (Error::Loader(TestError(category)), step),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.classify_error(), expected, "{error:?}");
+        }
     }
-}
-
-#[test]
-fn test_store_error_delegates_transient() {
-    let error = DeferError::<TestTransientError, TestTransientError, TestTransientError>::Store(
-        TestTransientError,
-    );
-    assert!(matches!(error.classify_error(), ErrorCategory::Transient));
-}
-
-#[test]
-fn test_handler_error_delegates_transient() {
-    let error = DeferError::<TestTransientError, TestTransientError, TestTransientError>::Handler(
-        TestTransientError,
-    );
-    assert!(matches!(error.classify_error(), ErrorCategory::Transient));
-}
-
-#[test]
-fn test_handler_error_delegates_permanent() {
-    let error = DeferError::<TestTransientError, TestPermanentError, TestTransientError>::Handler(
-        TestPermanentError,
-    );
-    assert!(matches!(error.classify_error(), ErrorCategory::Permanent));
+    for error in [
+        CompactDateTimeError::OutOfRange,
+        CompactDateTimeError::PastDateTime,
+    ] {
+        let error = Error::CompactTime(error);
+        assert_eq!(error.classify_error(), ErrorCategory::Terminal, "{error:?}");
+    }
 }

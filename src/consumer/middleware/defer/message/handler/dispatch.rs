@@ -257,12 +257,12 @@ where
         //   (retry coming)
         // - Handler(e):     inner ran and surfaced an error    -> after_commit(Err)
         // - Rejected(e, c): remove the message, then           -> after_commit(Err)
-        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner hook
-        //   regardless of whether the inner ran on this dispatch. These errors classify
-        //   as Transient (see `DeferError::classify_error`) so the outer retry layer
-        //   will redrive the whole stack; consistency lives in the failed Result, not
-        //   in the hook. Apply hooks are best-effort — see
-        //   `FallibleHandler::after_commit` docs.
+        // - Store/Timer/Loader: a step of the defer layer failed. Suppress the inner
+        //   hook, also when the inner ran on this dispatch. The outer retry repeats a
+        //   transient failure, and every other failure is terminal and abandons the
+        //   event (see `DeferError::classify_error`). The queue keeps its trigger
+        //   either way, so its safety never depends on a hook. Apply hooks are
+        //   best-effort: see the `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
@@ -307,8 +307,8 @@ where
         //     queue and run again.
         //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the outer
         //     commit/abort decision (a retry is coming via the deferred timer).
-        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
-        //     purpose; the outer retry redrives the stack. See after_commit.
+        //   - A failed step of the defer layer suppresses the inner hook on
+        //     purpose. See after_commit.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_abort(context, Ok(output)).await;

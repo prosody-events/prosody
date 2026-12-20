@@ -7,12 +7,12 @@
 //! A run whose calls ended settles every call that ran. A later call that
 //! failed with a transient error gets its failure record at once, through
 //! the backoff timer of the fire. A failed head, after its one call, takes
-//! the failure path of a single reload. Each other outcome that settles
-//! nothing runs the fire again: alone through `on_timer`, or as a shorter
-//! run that ends before the message whose call failed.
+//! the failure path of a single reload. A failed step of the layer that is
+//! terminal abandons the fire. Each other outcome that settles nothing runs
+//! the fire again: alone through `on_timer`, or as a shorter run that ends
+//! before the message whose call failed.
 
 use std::error::Error as StdError;
-use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 
@@ -83,7 +83,7 @@ where
         let (offset, retry_count) = match self.store.get_next_deferred_message(key).await {
             Ok(Some(head)) => head,
             Ok(None) => return self.orphan(key).await,
-            Err(error) => return self.alone(key, error),
+            Err(error) => return self.failed(key, Vec::new(), DeferError::Store(error)),
         };
         let record = match self
             .load_deferred_message(&context, key, offset, retry_count)
@@ -91,8 +91,7 @@ where
         {
             Ok(ControlFlow::Continue(record)) => record,
             Ok(ControlFlow::Break(output)) => return Fired::Settle(Ok(output)),
-            Err(error @ DeferError::Loader(_)) => return Fired::Abandoned(vec![Err(error)]),
-            Err(error) => return self.alone(key, error),
+            Err(error) => return self.failed(key, Vec::new(), error),
         };
         let id = self.set_reload(&context, &record);
         let head = Head {
@@ -141,14 +140,25 @@ where
         );
         match self.store.delete_key(key).await {
             Ok(()) => Fired::Settle(Ok(MessageDeferOutput::NoInner)),
-            Err(error) => self.alone(key, error),
+            Err(error) => self.failed(key, Vec::new(), DeferError::Store(error)),
         }
     }
 
-    /// Runs the fire of `key` as a single reload after a failed step that
-    /// `error` describes. The single reload repeats the step and owns its
-    /// error.
-    fn alone(&self, key: &Key, error: impl Display) -> FiredBy<T, M, L> {
+    /// Answers a run attempt of the fire of `key` after a step of this layer
+    /// failed with `error`. Each of `results` and the error get `after_abort`.
+    /// A terminal error abandons the fire, so the trigger stays and fires
+    /// again after redelivery. Any other error runs the fire as a single
+    /// reload, whose retry loop repeats the step.
+    fn failed(
+        &self,
+        key: &Key,
+        mut results: Calls<T::Output, T::Error, M::Error, L::Error>,
+        error: DeferError<M::Error, T::Error, L::Error, Completed>,
+    ) -> FiredBy<T, M, L> {
+        if error.classify_error() == ErrorCategory::Terminal {
+            results.push(Err(error));
+            return Fired::Abandoned(results);
+        }
         debug!(
             key = %key,
             topic = %self.topic,
@@ -156,7 +166,8 @@ where
             "A step of a reload run failed: {error:#}. Prosody repeats the step in a single \
              reload."
         );
-        Fired::Again(Vec::new(), Again::Alone)
+        results.push(Err(error));
+        Fired::Again(results, Again::Alone)
     }
 
     /// Turns the outcome of the run of the head at `head`, an offset and its
@@ -220,7 +231,7 @@ where
     /// Writes the retry timer for the run whose calls `outputs` completed the
     /// entries up to `through`, and returns the result that settles them. A
     /// `failed` call after them gets its backoff. A failed timer write
-    /// settles nothing, and the head runs alone.
+    /// settles nothing.
     async fn settle_run<C: EventContext>(
         &self,
         context: &C,
@@ -241,24 +252,16 @@ where
                 completed,
             }))),
             Err(error) => {
-                debug!(
-                    key = %key,
-                    topic = %self.topic,
-                    partition = self.partition,
-                    "Prosody cannot write the retry timer of a reload run: {error:#}. Prosody \
-                     processes the head alone."
-                );
                 let Outputs { first, rest } = outputs;
                 let calls = [first].into_iter().chain(rest).map(Ok);
                 let results = calls.chain(discarded.map(Err)).collect();
-                Fired::Again(inner(results), Again::Alone)
+                self.failed(key, inner(results), error)
             }
         }
     }
 
     /// The failure path of a single reload for a head whose one call failed
-    /// with `error`. A failed defer write settles nothing, and the head runs
-    /// alone.
+    /// with `error`. A failed defer write settles nothing.
     async fn head_failed<C>(
         &self,
         context: &C,
@@ -278,7 +281,7 @@ where
         match failed {
             Ok(output) => Fired::Settle(Ok(output)),
             Err(error @ DeferError::Rejected(..)) => Fired::Settle(Err(error)),
-            Err(error) => Fired::Again(vec![Err(error)], Again::Alone),
+            Err(error) => self.failed(key, Vec::new(), error),
         }
     }
 
