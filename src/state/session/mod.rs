@@ -20,6 +20,7 @@
 //! identity across that reset.
 
 use crate::batch::AttemptGate;
+use crate::coordinator::Transactional;
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
@@ -139,6 +140,9 @@ where
     /// The routes of the partition assignment.
     pub(crate) routes: TopicRoutes<B::Publications>,
 
+    /// The transactional sends of the partition.
+    pub(crate) transactional: B::Transactional,
+
     /// Termination signals captured at mint.
     pub termination: TerminationWatch,
 }
@@ -157,6 +161,12 @@ where
     /// apart from the attempt gate's lifecycle, because the result is generic
     /// and the gate is not.
     stage: SyncMutex<Option<StageResult<B::Cell, B::Checks>>>,
+    /// The transactional sends of the partition.
+    transactional: B::Transactional,
+    /// The open transaction of the current attempt's held sends, beside its
+    /// stage result. Settle publishes it. Every other end of the attempt
+    /// drops it, which aborts the transaction.
+    prepared: SyncMutex<Option<<B::Transactional as Transactional>::Prepared>>,
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,

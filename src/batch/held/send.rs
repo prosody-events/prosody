@@ -45,7 +45,7 @@ pub struct Record {
 /// drops the records of that call only, and the replay of its message sends
 /// them again.
 #[derive(Default)]
-pub(crate) struct Sends(SmallVec<[Record; 1]>);
+pub struct Sends(SmallVec<[Record; 1]>);
 
 /// Where the held records of a leaf go. `()` has no producer, so each send
 /// fails `Unregistered`.
@@ -168,6 +168,11 @@ impl Sends {
     /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
         self.0.push(record);
+    }
+
+    /// The held records, in call order.
+    pub(crate) fn records(&self) -> &[Record] {
+        &self.0
     }
 
     /// The count of held records.

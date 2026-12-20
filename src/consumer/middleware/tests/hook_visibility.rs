@@ -231,6 +231,7 @@ async fn dedup_shutdown_hook_reads_the_committed_value() -> Result<()> {
             dedup_ttl: CompactDuration::new(30),
             checks: (),
             routes: TopicRoutes::Unpublished,
+            transactional: (),
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
     session.reset(DispatchProof::for_test()).await;
@@ -324,6 +325,7 @@ async fn rejected_promote_repeats_until_the_hook_reads_promoted_values() -> Resu
             dedup_ttl: CompactDuration::new(30),
             checks: (),
             routes: TopicRoutes::Unpublished,
+            transactional: (),
             termination: TerminationWatch::new(shutdown_rx, cancel_rx),
         });
     session

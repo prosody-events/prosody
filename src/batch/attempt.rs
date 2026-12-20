@@ -167,6 +167,7 @@ where
     let stage = Stage {
         run: !list.is_empty(),
         start: || end_attempt(context, list),
+        settles: true,
     };
     let failure =
         flush_all::<T, _, _, _, _>(&mut held, unflushed, facts, context, outbox, floor, stage)
@@ -221,6 +222,7 @@ where
             let stage = Stage {
                 start: || ready(StageStatus::Ready),
                 run: false,
+                settles: false,
             };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);
             let failure = flush_all::<T, _, _, _, _>(
@@ -277,7 +279,7 @@ where
     let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel));
+    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.settles));
     let phases = pin!(phases::<T, _, _, _>(
         held,
         facts,

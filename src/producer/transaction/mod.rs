@@ -15,10 +15,13 @@ mod tests;
 use crate::batch::Record;
 use crate::decision::limits::Budget;
 use crate::{Offset, Partition, Topic};
-use capacity::{Capacity, CapacityError, Reservation};
+use capacity::{Capacity, Reservation};
+pub(crate) use capacity::CapacityError;
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
-use lease::{Held, Lease};
-use member::{Factory, Member, Members};
+use lease::Held;
+pub(crate) use lease::Lease;
+pub(crate) use member::{Factory, Member};
+use member::Members;
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -209,6 +212,21 @@ impl Coordinates {
             partition,
             offset,
         })
+    }
+
+    /// The topic of the record.
+    pub(crate) fn topic(&self) -> Topic {
+        self.topic
+    }
+
+    /// The partition of the record.
+    pub(crate) fn partition(&self) -> Partition {
+        self.partition
+    }
+
+    /// The offset of the record.
+    pub(crate) fn offset(&self) -> Offset {
+        self.offset
     }
 }
 

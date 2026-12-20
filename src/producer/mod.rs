@@ -37,7 +37,7 @@ mod outbox;
 // The consumer will send transactions through this module. Until then, only
 // its tests compile it.
 #[cfg(test)]
-mod transaction;
+pub(crate) mod transaction;
 
 use config::client_config;
 pub use config::{

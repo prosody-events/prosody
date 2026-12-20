@@ -81,11 +81,14 @@ where
             dedup_ttl,
             checks,
             routes,
+            transactional,
             termination,
         } = parts;
         let (attempt_gate, scope) = AttemptGate::with_scope();
         let inner = Arc::new(SessionInner {
             stage: SyncMutex::new(None),
+            transactional,
+            prepared: SyncMutex::new(None),
             overlay: Overlay::new(dirty, cell),
             dedup,
             loader,

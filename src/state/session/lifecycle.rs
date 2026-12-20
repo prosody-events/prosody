@@ -7,7 +7,8 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::{AttemptView, CallScope, HandleScope};
+use crate::batch::{AttemptView, CallScope, CancelSignal, HandleScope, Sends};
+use crate::coordinator::Transactional;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
@@ -17,6 +18,9 @@ use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
+#[cfg(test)]
+use crate::decision::{Run, Source, Stage};
+use std::future::Future;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -36,6 +40,65 @@ where
 {
     type Cell = B::Cell;
     type Checks = B::Checks;
+    type Transactional = B::Transactional;
+
+    fn transactional(&self) -> &B::Transactional {
+        &self.inner.transactional
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        sends: Sends,
+        cancel: CancelSignal<'a>,
+    ) -> Result<
+        impl Future<Output = Result<(), <B::Transactional as Transactional>::Error>> + Send + 'a,
+        Sends,
+    > {
+        let prepare = self.inner.transactional.prepare(sends, cancel)?;
+        Ok(async move {
+            let prepared = prepare.await?;
+            *self.inner.prepared.lock() = Some(prepared);
+            Ok(())
+        })
+    }
+
+    fn take_prepared(
+        &self,
+        _permit: &OpPermit<'_>,
+    ) -> Option<<B::Transactional as Transactional>::Prepared> {
+        self.inner.prepared.lock().take()
+    }
+
+    #[cfg(test)]
+    fn decision_run(&self, stage: &StageResult<B::Cell, B::Checks>) -> Option<Run> {
+        let (stage, later) = match stage {
+            StageResult::Staged(staged) => {
+                let id = staged.collections.first()?.stage.marker().stage();
+                let collections = (staged.collections.iter())
+                    .map(|staged| {
+                        let id = staged.collection.id();
+                        (id.state_type(), id.name().clone())
+                    })
+                    .collect();
+                (Stage::Staged { id, collections }, staged.later.clone())
+            }
+            StageResult::Clean(Clean(later)) => (Stage::Clean, later.clone()),
+            StageResult::Rejected(_) | StageResult::Abandoned => return None,
+        };
+        let source = match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Message { dedup_id }, _) => Source::Messages {
+                head: MessageMarker::new(dedup_id),
+                later,
+            },
+            (EventRef::Timer(fired), reload) => Source::Timer { fired, reload },
+        };
+        Some(Run {
+            key: self.inner.state_key.key.clone(),
+            source,
+            stage,
+            outputs: Vec::new(),
+        })
+    }
 
     async fn close_state(&self) -> OpPermit<'_> {
         let event = self.inner.event;
@@ -148,6 +211,9 @@ where
         let permit = self.inner.gate.lock().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
+        // A dropped transaction aborts, and the next prepare of the partition
+        // waits for that abort to end.
+        drop(self.take_prepared(&permit));
         let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
             self.inner.termination.is_shutdown()
         })

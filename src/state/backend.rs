@@ -3,6 +3,7 @@
 
 use super::store::CellStore;
 use crate::Key;
+use crate::coordinator::Transactional;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::error::ClassifyError;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -50,21 +51,30 @@ pub trait StateBackend: Send + Sync + 'static {
 
     /// The routing rows of the process.
     fn routes(&self) -> Routes<Self::Publications>;
+
+    /// The transactional sends of the partition. `()` never sends
+    /// transactionally.
+    type Transactional: Transactional;
+
+    /// Returns the transactional sends of the partition.
+    fn transactional(&self) -> Self::Transactional;
 }
 
 /// The one concrete backend every factory mints; [`StateBackend`] projects its
 /// store type so callers name only `B`.
 #[derive(Clone)]
-pub struct PartitionBackend<D, I, C, K, P> {
+pub struct PartitionBackend<D, I, C, K, P, T = ()> {
     dedup: D,
     identity: I,
     cell: C,
     checks: K,
     routes: Routes<P>,
+    transactional: T,
 }
 
 impl<D, I, C, K, P> PartitionBackend<D, I, C, K, P> {
-    /// Bundles the stores, admission checks, and routes.
+    /// Bundles the stores, admission checks, and routes. The partition never
+    /// sends transactionally.
     #[must_use]
     pub(crate) fn new(dedup: D, identity: I, cell: C, checks: K, routes: Routes<P>) -> Self {
         Self {
@@ -73,23 +83,30 @@ impl<D, I, C, K, P> PartitionBackend<D, I, C, K, P> {
             cell,
             checks,
             routes,
+            transactional: (),
         }
     }
 }
 
-impl<D, I, C, K, P> StateBackend for PartitionBackend<D, I, C, K, P>
+impl<D, I, C, K, P, T> StateBackend for PartitionBackend<D, I, C, K, P, T>
 where
     D: DeduplicationStore,
     I: DescriptorIdentityStore + Clone,
     C: CellStore,
     K: AdmissionChecks,
     P: PublicationStore,
+    T: Transactional,
 {
     type Cell = C;
     type Checks = K;
     type Dedup = D;
     type Identity = I;
     type Publications = P;
+    type Transactional = T;
+
+    fn transactional(&self) -> T {
+        self.transactional.clone()
+    }
 
     fn dedup(&self) -> D {
         self.dedup.clone()

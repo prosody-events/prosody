@@ -24,6 +24,9 @@ pub(super) struct Stage<S> {
     /// Whether the stage names later ids, so the attempt is a run of two or
     /// more calls.
     pub(super) run: bool,
+    /// Whether settle ends the attempt after this stage. A checkpoint stages
+    /// after its flush, and settle does not follow it.
+    pub(super) settles: bool,
 }
 
 /// The tables of one subscription's definitions, as a list: `()`, or a

@@ -147,6 +147,7 @@ pub(crate) fn session_parts<L>(
         dedup_ttl: CompactDuration::new(30),
         checks: (),
         routes: TopicRoutes::Unpublished,
+        transactional: (),
         termination: TerminationWatch::new(shutdown_rx, cancel_rx),
     };
     (parts, cell_store)

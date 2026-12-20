@@ -1,6 +1,8 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
-use crate::batch::{self, AttemptGate, CallScope, HandleScope};
+use crate::batch::{self, AttemptGate, CallScope, CancelSignal, HandleScope, Sends};
+use crate::coordinator::Transactional;
+use crate::decision::Run;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -19,6 +21,7 @@ use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
+use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, ready};
 use std::ops::{Deref, DerefMut};
@@ -301,6 +304,28 @@ where
 {
     type Cell = MemoryCellStore;
     type Checks = ();
+    type Transactional = ();
+
+    fn transactional(&self) -> &() {
+        &()
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        sends: Sends,
+        cancel: CancelSignal<'a>,
+    ) -> Result<impl Future<Output = Result<(), Infallible>> + Send + 'a, Sends> {
+        let prepare = ().prepare(sends, cancel)?;
+        Ok(async move { prepare.await.map(drop) })
+    }
+
+    fn take_prepared(&self, _permit: &OpPermit<'_>) -> Option<Infallible> {
+        None
+    }
+
+    fn decision_run(&self, _stage: &StageResult<MemoryCellStore, ()>) -> Option<Run> {
+        None
+    }
 
     async fn close_state(&self) -> OpPermit<'_> {
         // Inert session: nothing contends, so no wait tags are needed.

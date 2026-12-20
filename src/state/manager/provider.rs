@@ -119,6 +119,7 @@ where
                 dedup_ttl: self.dedup_ttl,
                 checks: backend.checks(),
                 routes,
+                transactional: backend.transactional(),
             }),
         })
     }

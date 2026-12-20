@@ -34,8 +34,11 @@ use crate::state::session::sealed::{
 };
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageStatus, run_to_end};
 
+mod publish;
 mod sources;
 
+use crate::coordinator::Transactional;
+use publish::publish;
 pub(crate) use sources::{Many, One, RecordedAll};
 use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
 
@@ -237,16 +240,62 @@ where
     let permit = lifecycle.close_state().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
-    let recorded = match (settlement, category, lifecycle.take_stage(&permit)) {
+    let stage = lifecycle.take_stage(&permit);
+    let (recorded, decided) = match (settlement, category, stage, lifecycle.take_prepared(&permit)) {
+        // Held sends wait in a transaction, which publishes after every
+        // promotion.
+        (
+            Settlement::Final,
+            None,
+            Some(stage @ (StageResult::Staged(_) | StageResult::Clean(_))),
+            Some(prepared),
+        ) => publish(&lifecycle, prepared, stage, &alert, shutdown).await,
+        // A transaction of any other result aborts when it drops.
+        (settlement, category, stage, _) => {
+            let recorded = resolve(&lifecycle, settlement, category, stage, &alert, shutdown).await;
+            (recorded, None)
+        }
+    };
+
+    let Some(recorded) = recorded else {
+        // Admission completes any residue after source redelivery.
+        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
+        return Settled::Abandoned;
+    };
+    let (results, discarded) = sources.commit(recorded).await;
+    if let Some(decided) = decided {
+        lifecycle.transactional().retire(decided, &alert, shutdown).await;
+    }
+    lifecycle.discard_dirty(&permit);
+    drop(permit);
+    fire_apply_hooks(handler, &context, results, discarded).await;
+    Settled::Committed
+}
+
+/// Resolves the stage result `stage` of a final result with no open
+/// transaction. Returns the proof that the sources can commit, or `None` when
+/// they must abandon.
+async fn resolve<L>(
+    lifecycle: &L,
+    settlement: Settlement,
+    category: Option<ErrorCategory>,
+    stage: Option<StageResult<L::Cell, L::Checks>>,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Copy + Send + Sync,
+) -> Option<Recorded>
+where
+    L: StateLifecycle + MarkerIdentity,
+{
+    match (settlement, category, stage) {
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
-            match staged.promote(&alert, shutdown).await {
-                Some(proof) => record(&lifecycle, proof, &alert, shutdown).await,
+            match staged.promote(alert, shutdown).await {
+                Some(proof) => record(lifecycle, proof, alert, shutdown).await,
                 None => None,
             }
         }
         (Settlement::Final, None, Some(StageResult::Clean(proof))) => {
-            record(&lifecycle, Persisted::Clean(proof), &alert, shutdown).await
+            record(lifecycle, Persisted::Clean(proof), alert, shutdown).await
         }
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
@@ -261,30 +310,19 @@ where
         // message to run again. Only a single event fails, so the session's
         // id is its only id.
         (Settlement::Final, Some(ErrorCategory::Permanent), stage) => {
-            let restored = restore(stage, &alert, shutdown).await;
+            let restored = restore(stage, alert, shutdown).await;
             if restored.is_some()
                 && let Some(marker) = lifecycle.message_marker()
             {
                 let write = || lifecycle.record_marker(marker, MarkerWrite(()));
-                let _ = retry_step(&alert, shutdown, RECORD_BEST_EFFORT, write).await;
+                let _ = retry_step(alert, shutdown, RECORD_BEST_EFFORT, write).await;
             }
             restored.map(Recorded::from)
         }
         // A rejected stage, or a bypassed or transient result: restore, and
         // record nothing.
-        (_, _, stage) => restore(stage, &alert, shutdown).await.map(Recorded::from),
-    };
-
-    let Some(recorded) = recorded else {
-        // Admission completes any residue after source redelivery.
-        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
-        return Settled::Abandoned;
-    };
-    let (results, discarded) = sources.commit(recorded).await;
-    lifecycle.discard_dirty(&permit);
-    drop(permit);
-    fire_apply_hooks(handler, &context, results, discarded).await;
-    Settled::Committed
+        (_, _, stage) => restore(stage, alert, shutdown).await.map(Recorded::from),
+    }
 }
 
 /// Restores the stage of a run that split or runs again, and discards its
@@ -304,6 +342,8 @@ where
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_state().await;
+        // An open transaction aborts when it drops.
+        drop(lifecycle.take_prepared(&permit));
         let stage = lifecycle.take_stage(&permit);
         if restore(stage, &RetryAlert::default(), || context.is_shutdown())
             .await
@@ -359,6 +399,8 @@ async fn abandon_closed<'a, T, C, R>(
     C: EventContext<Payload = T::Payload>,
     R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 {
+    // An open transaction aborts when it drops.
+    drop(lifecycle.take_prepared(&permit));
     if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }

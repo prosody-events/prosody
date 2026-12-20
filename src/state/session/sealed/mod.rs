@@ -1,7 +1,8 @@
 use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::{AttemptView, CallScope, EarlierCalls};
+use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
+use crate::coordinator::Transactional;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
@@ -308,6 +309,44 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// The admission proof store.
     type Checks: AdmissionChecks;
+
+    /// The transactional sends of the partition.
+    type Transactional: Transactional;
+
+    /// The transactional sends of the partition.
+    fn transactional(&self) -> &Self::Transactional;
+
+    /// Sends `sends` in a new Kafka transaction when the partition sends
+    /// transactionally, and keeps the open transaction for
+    /// [`Self::take_prepared`]. Returns `sends` when the partition does not
+    /// send transactionally. See [`Transactional::prepare`].
+    ///
+    /// # Errors
+    ///
+    /// The future returns the failure of the prepare.
+    fn prepare<'a>(
+        &'a self,
+        sends: Sends,
+        cancel: CancelSignal<'a>,
+    ) -> Result<
+        impl Future<Output = Result<(), <Self::Transactional as Transactional>::Error>> + Send + 'a,
+        Sends,
+    >;
+
+    /// Takes the open transaction of the current attempt and leaves the slot
+    /// empty. Dropping it aborts the transaction. The permit shows that the
+    /// caller holds a session gate.
+    #[must_use]
+    fn take_prepared(
+        &self,
+        permit: &OpPermit<'_>,
+    ) -> Option<<Self::Transactional as Transactional>::Prepared>;
+
+    /// The run of a batch decision for the stage result `stage` of this
+    /// attempt, with no outputs. `None` when the stage cannot be decided.
+    #[cfg(test)]
+    fn decision_run(&self, stage: &StageResult<Self::Cell, Self::Checks>)
+    -> Option<crate::decision::Run>;
 
     /// Acquires the session's gate once, closes the state, and returns the
     /// permit. The batch `Lifecycle` says what each handle may then do. The

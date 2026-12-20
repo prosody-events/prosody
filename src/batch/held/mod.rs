@@ -16,15 +16,21 @@ use super::error::PhaseFailure;
 use super::method::flush_held;
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
-use crate::error::ClassifyError;
+use crate::coordinator::Transactional;
+use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
 use crate::record::Sender;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
 use futures::future::{OptionFuture, join3};
 use smallvec::SmallVec;
+use std::future::ready;
 use std::hash::Hasher;
 use std::mem::take;
+use thiserror::Error;
 use uuid::Uuid;
 use xxhash_rust::xxh3::Xxh3Default;
 
@@ -78,6 +84,9 @@ struct CallSends {
     /// and key.
     counts: SmallVec<[(u64, u32); 1]>,
 }
+
+/// The name of the held sends in spans, logs, and failures.
+const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
@@ -179,6 +188,44 @@ impl HeldWork {
     }
 }
 
+/// A context commit found held sends of a partition that sends
+/// transactionally. Only the end of an attempt can publish them.
+#[derive(Debug, Error)]
+#[error("a context commit cannot publish the held sends of a transactional input")]
+struct CommitWithSends;
+
+impl ClassifyError for CommitWithSends {
+    fn classify_error(&self) -> ErrorCategory {
+        ErrorCategory::Permanent
+    }
+}
+
+/// Flushes `sends`. A partition that sends transactionally sends them in a
+/// transaction that settle publishes. Any other partition sends them through
+/// `outbox`.
+async fn send<C, O, F>(
+    context: &C,
+    outbox: &O,
+    sends: Sends,
+    cancel: CancelSignal<'_>,
+    settles: bool,
+) -> Option<PhaseFailure<F>>
+where
+    C: EventContext,
+    O: Outbox<C::Payload>,
+{
+    let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
+        return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
+    };
+    if !settles && lifecycle.transactional().selected() {
+        return flush_held(SEND, cancel, ready(Err(CommitWithSends))).await;
+    }
+    match lifecycle.prepare(sends, cancel) {
+        Ok(prepare) => flush_held(SEND, cancel, prepare).await,
+        Err(sends) => flush_held(SEND, cancel, sends.flush(outbox, cancel)).await,
+    }
+}
+
 impl CallSends {
     /// Counts a send to `topic` and `key`. Returns the count of earlier
     /// sends of the call to them.
@@ -213,11 +260,16 @@ impl Unflushed {
     /// Flushes the sends, the timer calls, and the answers concurrently. A
     /// part with no work does not run. Returns the more severe failure. An
     /// answer that does not arrive is no failure of the flush.
+    ///
+    /// `settles` is whether settle ends the attempt after this flush. Only
+    /// then can the sends of a partition that sends transactionally flush,
+    /// because only settle publishes their transaction.
     pub(crate) async fn flush<C, O, F>(
         self,
         context: &C,
         outbox: &O,
         cancel: CancelSignal<'_>,
+        settles: bool,
     ) -> Option<PhaseFailure<F>>
     where
         C: EventContext,
@@ -228,8 +280,7 @@ impl Unflushed {
             timers,
             answers,
         } = self;
-        let sends = (!sends.is_empty())
-            .then(|| flush_held("prosody::send", cancel, sends.flush(outbox, cancel)));
+        let sends = (!sends.is_empty()).then(|| send(context, outbox, sends, cancel, settles));
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));

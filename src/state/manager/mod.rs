@@ -246,6 +246,7 @@ where
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,
+    transactional: B::Transactional,
 }
 
 /// Owns a partition's cell store, dedup store, dirty workspace, and loader.
@@ -293,6 +294,7 @@ where
             dedup_ttl: self.inner.dedup_ttl,
             checks: self.inner.checks.clone(),
             routes: self.inner.routes.clone(),
+            transactional: self.inner.transactional.clone(),
             termination,
         }))
     }
@@ -351,6 +353,7 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
             dedup_ttl: CompactDuration::new(30),
             checks,
             routes: TopicRoutes::Unpublished,
+            transactional: (),
         }),
     }
 }

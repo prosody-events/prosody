@@ -59,6 +59,7 @@ fn counting_context(registry: CollectionDefRegistry) -> (CountingContext, Counti
         dedup_ttl: CompactDuration::new(30),
         checks: (),
         routes: TopicRoutes::Unpublished,
+        transactional: (),
         termination: TerminationWatch::new(shutdown_rx, cancel_rx),
     };
     let ctx = MockEventContext::<Value>::new().with_session(KeyedStateSession::new(parts));
