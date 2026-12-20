@@ -11,8 +11,7 @@ const FROZEN: &str = concat!(
     "31",                               // version
     "00000002",                         // destination count
     "00000000000000000000000000007001", // destination 0 topic id
-    "00000006",                         /* destination 0 name
-                                         * length */
+    "00000006",                         // destination 0 name length
     "6f7264657273",                     // destination 0 name
     "00000000000000000000000000007002", // destination 1 topic id
     "00000005",                         // destination 1 name length
@@ -78,7 +77,11 @@ const FROZEN: &str = concat!(
     "006553f1c800000000",               // fired timer
     "00",                               // reload
     "00",                               // run 3 stage
-    "00000000",                         // run 3 output count
+    "00000001",                         // run 3 output count
+    "00000000",                         // destination
+    "00000004",                         // partition
+    "0000000000000005",                 // offset
+    "ba70dcf75d4411e89e720dba81623bd1", // fingerprint
     "00000002",                         // run 4 key length
     "6b35",                             // run 4 key
     "00",                               // run 4 source
@@ -102,11 +105,11 @@ fn decision_format_2_frozen() -> Result<()> {
     Ok(())
 }
 
-/// A decision that uses each discriminant of the format: a run of messages
-/// with two collections, a clean timer run with a deferred message, a timer
-/// run with a deferred timer and a collection with only clears, a timer run
-/// with no reload and no outputs, and a run of a context commit in its first
-/// call, with no completed call. Two outputs repeat one key.
+/// A decision that uses each source, reload, and stage discriminant: a run of
+/// messages with two collections, a clean timer run with a deferred message,
+/// a timer run with a deferred timer and a collection with only clears, a
+/// timer run with no reload, and a run of a context commit in its first call,
+/// with no completed call. Two outputs repeat one key.
 fn decision() -> Result<Decision> {
     let orders = Destination {
         name: Topic::from("orders"),
@@ -170,7 +173,7 @@ fn decision() -> Result<Decision> {
                 reload: None,
             },
             stage: Stage::Clean,
-            outputs: Vec::new(),
+            outputs: vec![output(orders, 4, 5, "event-6")],
         },
         Run {
             key: "k5".into(),

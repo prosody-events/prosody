@@ -7,12 +7,13 @@
 //! store and the Cassandra store share this contract.
 
 use super::{Decision, DecodeError, SegmentKey};
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
-use crate::state::retry::{Step, retry_until_done};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert, log_at};
+use crate::state::retry::DURABILITY_RETRY_DELAY;
 use bytes::Bytes;
 use std::error::Error;
 use std::future::Future;
 use thiserror::Error;
+use tokio::time::sleep;
 
 mod cassandra;
 mod memory;
@@ -21,14 +22,6 @@ mod tests;
 
 pub(crate) use cassandra::CassandraDecisionStore;
 pub(crate) use memory::MemoryDecisionStore;
-
-/// The durable step that a write repeats.
-const WRITE: Step<'static> = Step {
-    action: "save the pending batch of a partition",
-    key: None,
-    collection: None,
-    on_rejection: "Later events of the partition wait while Prosody retries every second.",
-};
 
 /// The storage of segment rows. Each row holds the decision of one segment.
 pub(crate) trait DecisionStore: Send + Sync + 'static {
@@ -128,8 +121,8 @@ impl<S: DecisionStore> DecisionWriter<S> {
             .await
     }
 
-    /// Writes `update`, and repeats the same bytes after each failure until
-    /// one write succeeds.
+    /// Writes `update`, and repeats the same bytes every second after each
+    /// failure, of any category, until one write succeeds.
     ///
     /// # Errors
     ///
@@ -141,11 +134,20 @@ impl<S: DecisionStore> DecisionWriter<S> {
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool,
     ) -> Result<Self, Unresolved> {
-        let write = || self.store.write(self.key, update.0.clone());
-        if retry_until_done(alert, shutdown, WRITE, write).await {
-            Ok(self)
-        } else {
-            Err(Unresolved(self.key))
+        loop {
+            if shutdown() {
+                return Err(Unresolved(self.key));
+            }
+            let Err(error) = self.store.write(self.key, update.0.clone()).await else {
+                return Ok(self);
+            };
+            log_at!(
+                alert.level(error.classify_error()),
+                segment = %self.key.0,
+                "Prosody cannot save the pending batch of a partition: {error:#}. Later events \
+                 of the partition wait while Prosody retries every second.",
+            );
+            sleep(DURABILITY_RETRY_DELAY).await;
         }
     }
 }

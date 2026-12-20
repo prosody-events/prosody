@@ -22,8 +22,7 @@ const SEGMENTS: &str =
     include_str!("../src/cassandra/migrations/20261219_add_segment_decisions.cql");
 
 /// Message rows survive the migration with no `pending` value. A message row
-/// written after it has no `pending` value either. A segment row beside them
-/// keeps an empty blob and decision bytes, with no TTL.
+/// written after it has no `pending` value either.
 #[tokio::test]
 async fn upgrade_keeps_message_rows() -> Result<()> {
     init_test_logging();
@@ -74,24 +73,6 @@ async fn upgrade(session: &Session, keyspace: &str) -> Result<()> {
             .into_rows_result()?
             .maybe_first_row::<(Uuid, Option<Vec<u8>>)>()?;
         ensure!(row == Some((*id, None)), "message row {id} reads {row:?}");
-    }
-
-    let segment = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"topic/0:group");
-    let write = format!("INSERT INTO {table} (id, pending) VALUES (?, ?)");
-    let read = format!("SELECT pending, TTL(pending) FROM {table} WHERE id = ?");
-    for pending in [Vec::new(), vec![1_u8, 2, 3]] {
-        session
-            .query_unpaged(write.as_str(), (segment, pending.as_slice()))
-            .await?;
-        let row = session
-            .query_unpaged(read.as_str(), (segment,))
-            .await?
-            .into_rows_result()?
-            .maybe_first_row::<(Option<Vec<u8>>, Option<i32>)>()?;
-        ensure!(
-            row == Some((Some(pending), None)),
-            "the segment row reads {row:?}"
-        );
     }
     Ok(())
 }

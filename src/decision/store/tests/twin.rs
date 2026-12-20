@@ -2,8 +2,8 @@
 //! the memory store.
 
 use super::suite::{Trace, keys, run_trace};
-use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::cassandra::{CassandraStore, TABLE_DEDUPLICATION};
 use crate::decision::SegmentKey;
 use crate::decision::store::{CassandraDecisionStore, DecisionStore, MemoryDecisionStore};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -14,6 +14,7 @@ use crate::test_util::{
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::Result;
+use color_eyre::eyre::ensure;
 use quickcheck::{QuickCheck, TestResult};
 use thiserror::Error;
 use tokio::join;
@@ -69,7 +70,8 @@ impl ClassifyError for TwinError {
 
 /// The same generated traces run against both stores, and each read compares
 /// their rows. The final reads use a new Cassandra session, as a process
-/// restart does, and the same memory store. Retry delays run in real time.
+/// restart does, and the same memory store. Each segment row that the store
+/// wrote has no TTL. Retry delays run in real time.
 #[test]
 fn prop_cassandra_matches_memory() {
     fn prop(trace: Trace) -> TestResult {
@@ -89,12 +91,29 @@ async fn differential(trace: Trace) -> Result<()> {
     let shared = test_cassandra_store().await?.clone();
     let store = Twin {
         memory: memory.clone(),
-        cassandra: CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?,
+        cassandra: CassandraDecisionStore::new(shared.clone(), TEST_KEYSPACE).await?,
     };
     let process = CassandraStore::new(&test_cassandra_config()).await?;
     let restarted = Twin {
         memory,
         cassandra: CassandraDecisionStore::new(process, TEST_KEYSPACE).await?,
     };
-    run_trace(store, restarted, keys(), trace).await
+    let keys = keys();
+    run_trace(store, restarted, keys, trace).await?;
+
+    let ttl =
+        format!("SELECT TTL(pending) FROM {TEST_KEYSPACE}.{TABLE_DEDUPLICATION} WHERE id = ?");
+    for key in keys {
+        let row = shared
+            .session()
+            .query_unpaged(ttl.as_str(), (key,))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(Option<i32>,)>()?;
+        ensure!(
+            matches!(row, None | Some((None,))),
+            "segment {key:?} has TTL {row:?}"
+        );
+    }
+    Ok(())
 }

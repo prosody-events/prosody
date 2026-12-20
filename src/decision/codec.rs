@@ -24,7 +24,9 @@
 //! order of first use. The encoder never writes empty bytes, because empty
 //! bytes mean an idle segment.
 
-use super::check::{InvalidDecision, check, check_bytes, check_destinations, check_records};
+use super::check::{
+    InvalidDecision, check, check_bytes, check_destinations, check_records, check_runs,
+};
 use super::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, Source, Stage, TopicId,
 };
@@ -147,14 +149,17 @@ impl Decision {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Unsupported`] for another format, and another
+    /// Returns [`DecodeError::Unsupported`] for a later format, and another
     /// [`DecodeError`] for corrupt bytes.
     pub(crate) fn decode(mut bytes: Bytes) -> Result<Self, DecodeError> {
         check_bytes(bytes.len())?;
         let buf = &mut bytes;
         let format = buf.try_get_u8()?;
-        if format != FORMAT {
+        if format > FORMAT {
             return Err(DecodeError::Unsupported(format));
+        }
+        if format < FORMAT {
+            return Err(DecodeError::Unknown(format));
         }
 
         let batch = BatchId(take_uuid(buf)?);
@@ -171,8 +176,9 @@ impl Decision {
         }
 
         // The smallest run has an empty key, an empty list of completed
-        // calls, a clean stage, and no outputs.
-        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
+        // calls, a clean stage, and one output.
+        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN + OUTPUT)?;
+        check_runs(count)?;
         let mut runs = Vec::with_capacity(count);
         let mut records = 0;
         for _ in 0..count {
@@ -228,13 +234,6 @@ impl Decision {
             }
         }
         destinations
-    }
-
-    /// The exact size of the encoding, in bytes. Batch formation compares it
-    /// with [`DECISION_BYTES`](super::limits::DECISION_BYTES) before it adds a
-    /// run.
-    pub(crate) fn encoded_len(&self) -> usize {
-        self.size(&self.destinations())
     }
 
     /// The exact size of the encoding with `destinations`.
@@ -409,9 +408,8 @@ fn take_text(buf: &mut Bytes) -> Result<Arc<str>, DecodeError> {
         .map_err(|_| DecodeError::Text)
 }
 
-/// Reads a count of items that take at least `width` bytes each. A count that
-/// the remaining bytes cannot hold is truncated, so a corrupt count never
-/// sizes an allocation.
+/// Reads a count of items that take at least `width` bytes each. The bytes
+/// must hold that many items, so a corrupt count never sizes an allocation.
 fn take_count(buf: &mut Bytes, width: usize) -> Result<usize, DecodeError> {
     let count = buf.try_get_u32()? as usize;
     if count.saturating_mul(width) > buf.remaining() {
@@ -435,8 +433,12 @@ pub(crate) enum DecodeError {
     /// cannot read.
     #[error("the batch decision has format {0}, which this release cannot read")]
     Unsupported(u8),
+    /// The format is earlier than the current format, and no release wrote
+    /// it, so the bytes are corrupt.
+    #[error("the batch decision has format {0}, which no release writes")]
+    Unknown(u8),
     /// The bytes end inside a field.
-    #[error("the batch decision is truncated")]
+    #[error("the batch decision ends inside a field")]
     Truncated,
     /// Bytes remain after the last field.
     #[error("the batch decision has {0} bytes after its last field")]
@@ -463,13 +465,14 @@ pub(crate) enum DecodeError {
 }
 
 impl ClassifyError for DecodeError {
-    /// Corrupt bytes are permanent. An unsupported format is terminal: this
-    /// release must not own the segment, and an owner of a later release can
-    /// recover it.
+    /// Corrupt bytes are permanent. A later format is terminal: this release
+    /// must not own the segment, and an owner of a later release can recover
+    /// it.
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Unsupported(_) => ErrorCategory::Terminal,
-            Self::Truncated
+            Self::Unknown(_)
+            | Self::Truncated
             | Self::Trailing(_)
             | Self::Tag(..)
             | Self::Destination(_)

@@ -50,15 +50,17 @@ impl Arbitrary for Decision {
 }
 
 /// A valid decision passes [`Decision::new`]. Its encoding has the size that
-/// [`Decision::encoded_len`] counts, and it decodes to the same decision.
-/// Each strict prefix and each longer encoding is corrupt, and another format
-/// is unsupported. Construction and decoding reject a decision that breaks an
-/// invariant with the same error, and decoding rejects each corrupt field.
+/// the byte limit checks, and it decodes to the same decision. Each strict
+/// prefix and each longer encoding is corrupt. A later format is unsupported,
+/// and an earlier format is corrupt. Construction and decoding reject a
+/// decision that breaks an invariant with the same error, and decoding rejects
+/// each corrupt field.
 #[quickcheck]
 fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
     ensure!(rebuild(&decision)? == Ok(decision.clone()), "rejected");
     let bytes = decision.encode();
-    ensure!(bytes.len() == decision.encoded_len(), "size mismatch");
+    let size = decision.size(&decision.destinations());
+    ensure!(bytes.len() == size, "size mismatch");
 
     for end in 0..bytes.len() {
         let prefix = Decision::decode(bytes.slice(..end));
@@ -71,6 +73,11 @@ fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
     later[0] += 1;
     let format = later[0];
     ensure!(Decision::decode(later.into()) == Err(DecodeError::Unsupported(format)));
+    for format in [0, bytes[0] - 1] {
+        let mut earlier = bytes.to_vec();
+        earlier[0] = format;
+        ensure!(Decision::decode(earlier.into()) == Err(DecodeError::Unknown(format)));
+    }
 
     ensure!(
         Decision::decode(bytes) == Ok(decision),
@@ -147,7 +154,7 @@ fn run(g: &mut Gen, destinations: &[Destination]) -> Run {
         key: String::arbitrary(g).into(),
         source: source(g),
         stage: stage(g),
-        outputs: (0..below(g, 4))
+        outputs: (0..=below(g, 3))
             .map(|_| Output {
                 destination: destinations[below(g, destinations.len())],
                 partition: Partition::arbitrary(g) & Partition::MAX,

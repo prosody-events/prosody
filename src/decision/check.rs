@@ -4,7 +4,7 @@
 //! functions, so the memory store and the Cassandra store reject the same
 //! bytes. A decision that a caller holds always satisfies them.
 
-use super::limits::{DECISION_BYTES, DESTINATIONS, TRANSACTION};
+use super::limits::{DECISION_BYTES, DESTINATIONS, RUNS, TRANSACTION};
 use super::{Decision, Stage};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::{Offset, Partition, Topic};
@@ -16,7 +16,12 @@ pub(super) fn check(decision: &Decision) -> Result<(), InvalidDecision> {
     let destinations = decision.destinations();
     check_bytes(decision.size(&destinations))?;
     check_destinations(destinations.len())?;
-    check_records(decision.runs.iter().map(|run| run.outputs.len()).sum())?;
+    check_runs(decision.runs.len())?;
+    let mut records = 0;
+    for run in &decision.runs {
+        records += run.outputs.len();
+        check_records(records)?;
+    }
 
     if decision.runs.is_empty() {
         return Err(InvalidDecision::Empty);
@@ -26,6 +31,9 @@ pub(super) fn check(decision: &Decision) -> Result<(), InvalidDecision> {
             && collections.is_empty()
         {
             return Err(InvalidDecision::Collections);
+        }
+        if run.outputs.is_empty() {
+            return Err(InvalidDecision::Outputs);
         }
         for output in &run.outputs {
             if output.partition.is_negative() || output.offset.is_negative() {
@@ -66,7 +74,16 @@ pub(super) fn check_destinations(count: usize) -> Result<(), InvalidDecision> {
     Ok(())
 }
 
-/// Checks the count of outputs.
+/// Checks the count of runs.
+pub(super) fn check_runs(count: usize) -> Result<(), InvalidDecision> {
+    if count > RUNS {
+        return Err(InvalidDecision::Runs(count));
+    }
+    Ok(())
+}
+
+/// Checks the count of outputs of the runs so far. Both paths check after
+/// each run, so they find the same count.
 pub(super) fn check_records(count: usize) -> Result<(), InvalidDecision> {
     if count > TRANSACTION.records {
         return Err(InvalidDecision::Records(count));
@@ -84,8 +101,12 @@ pub(crate) enum InvalidDecision {
     /// The distinct destinations exceed [`DESTINATIONS`].
     #[error("a batch sends to {0} topics, more than the limit of {DESTINATIONS}")]
     Destinations(usize),
-    /// The outputs exceed the records of a [`TRANSACTION`].
-    #[error("a batch has {0} outputs, more than the limit of {max}", max = TRANSACTION.records)]
+    /// The runs exceed [`RUNS`].
+    #[error("a batch has {0} runs, more than the limit of {RUNS}")]
+    Runs(usize),
+    /// The outputs of the runs up to the first run over the limit exceed the
+    /// records of a [`TRANSACTION`].
+    #[error("a batch has at least {0} outputs, more than the limit of {max}", max = TRANSACTION.records)]
     Records(usize),
     /// The decision has no runs.
     #[error("a batch decision has no runs")]
@@ -93,6 +114,10 @@ pub(crate) enum InvalidDecision {
     /// A staged run names no collection.
     #[error("a staged run of a batch decision names no collection")]
     Collections,
+    /// A run has no outputs, so recovery cannot prove the outcome of its
+    /// transaction.
+    #[error("a run of a batch decision has no outputs")]
+    Outputs,
     /// An output has a negative partition or offset.
     #[error(
         "a batch decision output has partition {partition} and offset {offset}, but neither can \
