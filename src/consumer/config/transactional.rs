@@ -1,5 +1,5 @@
-//! The effective limits of transactional sends, which one consumer resolves
-//! from its per-call settings before activation.
+//! The selection and the effective limits of transactional sends, which one
+//! consumer checks and resolves before activation.
 
 use super::ConsumerConfiguration;
 use super::startup::MaxUncommitted;
@@ -140,9 +140,32 @@ fn decision_bytes(records: usize) -> Option<usize> {
         .checked_add(TARGET_DECISION_BYTES)
 }
 
-/// Rejects the per-call limits of `config` that
+/// Rejects a transactional selection that names a pattern, a topic twice, or
+/// a topic outside the subscribed topics. Also rejects the per-call limits that
 /// [`ConsumerConfiguration::transactional_send_limits`] rejects.
-pub(super) fn validate_limits(config: &ConsumerConfiguration) -> Result<(), ValidationError> {
+pub(super) fn validate_transactional(
+    config: &ConsumerConfiguration,
+) -> Result<(), ValidationError> {
+    let selected = &config.transactional_sends_from_topics;
+    for (index, topic) in selected.iter().enumerate() {
+        let (reason, fix) = if topic.starts_with('^') {
+            ("is a pattern", "Name each topic")
+        } else if selected[..index].contains(topic) {
+            ("appears twice", "Name each topic once")
+        } else if !config.subscribed_topics.contains(topic) {
+            ("is not a subscribed topic", "Subscribe to it, or remove it")
+        } else {
+            continue;
+        };
+        let message = format!(
+            "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names {topic}, which {reason}, so Prosody \
+             cannot start. {fix}."
+        );
+        return Err(
+            ValidationError::new("transactional_sends_from_topics").with_message(message.into())
+        );
+    }
+
     config
         .transactional_send_limits()
         .map(drop)

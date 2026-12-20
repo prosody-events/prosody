@@ -102,13 +102,23 @@ fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result
 }
 
 /// The defaults survive their own validation, so a consumer that configures
-/// nothing builds. The default call limits equal the batch targets.
+/// nothing builds. No topic sends transactionally, two transactions can run
+/// at once, and the default call limits equal the batch targets.
 ///
-/// Falsify: raise a default call limit above its target.
+/// Falsify: select a topic by default, or raise a default call limit.
 #[test]
 fn the_defaults_validate() -> Result<()> {
     let config = consumer().build()?;
     config.validate()?;
+    assert!(
+        config.transactional_sends_from_topics.is_empty(),
+        "no selection"
+    );
+    assert_eq!(
+        config.max_concurrent_transactions.get(),
+        2,
+        "two transactions"
+    );
     let limits = config.transactional_send_limits()?;
     assert_eq!(
         (
@@ -124,6 +134,31 @@ fn the_defaults_validate() -> Result<()> {
         "the default call limits are the targets"
     );
     Ok(())
+}
+
+/// The builder accepts a transactional selection exactly when each selected
+/// topic is subscribed, appears once, and is not a pattern.
+///
+/// Falsify: drop any one of the three checks.
+#[quickcheck]
+fn prop_transactional_selection_accepts_only_subscribed_topics(
+    subscribed: Vec<u8>,
+    selected: Vec<u8>,
+) -> Result<bool> {
+    let topic = |index: u8| ["a", "b", "c", "^a"][usize::from(index % 4)].to_owned();
+    let subscribed: Vec<String> = subscribed.into_iter().map(topic).collect();
+    let selected: Vec<String> = selected.into_iter().map(topic).collect();
+    let accepted = selected.iter().enumerate().all(|(index, name)| {
+        !name.starts_with('^')
+            && subscribed.contains(name)
+            && !selected.iter().skip(index + 1).any(|later| later == name)
+    });
+
+    let config = consumer()
+        .subscribed_topics(subscribed)
+        .transactional_sends_from_topics(selected)
+        .build()?;
+    Ok(config.validate().is_ok() == accepted)
 }
 
 /// The resolved targets equal the limits that batches use. The batch limits

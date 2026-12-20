@@ -1,10 +1,23 @@
-//! The ranges that the consumer settings accept, and the validators that
-//! check them.
+//! The defaults and the ranges of the consumer settings, and the validators
+//! that check them.
 
+use crate::ByteSize;
 use crate::kafka::validate_millis;
 use crate::util::validate_at_least;
+use std::num::NonZeroU16;
 use std::time::Duration;
 use validator::ValidationError;
+
+/// Default prefetch of each partition. See
+/// [`ConsumerConfiguration::partition_prefetch`](super::ConsumerConfiguration::partition_prefetch).
+pub(super) const DEFAULT_PARTITION_PREFETCH: ByteSize = ByteSize::bytes(128 << 10_u32);
+
+/// Default size limit of one fetch response. See
+/// [`ConsumerConfiguration::fetch_max_bytes`](super::ConsumerConfiguration::fetch_max_bytes).
+pub(super) const DEFAULT_FETCH_MAX_BYTES: ByteSize = ByteSize::bytes(50 << 20_u32);
+
+/// Default `max_concurrent_transactions`.
+pub(super) const DEFAULT_CONCURRENT_TRANSACTIONS: NonZeroU16 = NonZeroU16::MIN.saturating_add(1);
 
 /// Longest commit or statistics interval that librdkafka accepts. It also
 /// limits the stall threshold, which the consumer adds to an instant.
