@@ -3,77 +3,43 @@
 //!
 //! The first owner fires the retry timer of one key until its defer queue
 //! drains. A run limit of 1 processes each fire as a single reload, and a
-//! larger limit processes it as reload runs. One store step can stall, and
-//! then the owner's future drops, as at a crash. A stage write can stall in
-//! the same way. The leaf can also start the shutdown of the partition. Then a
-//! new owner takes the same cells, the same dedup records, the same defer
-//! queue, and the same timer rows, and fires the timers until none remains.
-//! With a batch object, a failed later call cannot be discarded, so its run
-//! runs again shorter.
+//! larger limit processes it as reload runs. The first owner stops at one
+//! fault: a store step stalls, the leaf starts the shutdown of the partition,
+//! or each stage or promote of the count fails `Terminal`. The owner must
+//! reach that fault before its future drops, as at a crash. Then a new owner
+//! takes the same cells, the same dedup records, the same defer queue, and the
+//! same timer rows, and fires the timers until none remains. With a batch
+//! object, a failed later call cannot be discarded, so its run runs again
+//! shorter.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::{Value, json};
+use strum::{EnumCount, VariantArray};
 use tokio::sync::watch;
-use tokio::time::timeout;
-use tracing::Span;
-use uuid::Uuid;
 
-use super::crash::Stalled;
 use super::shutdown::Signal;
-use super::{Adapted, Adapter, COUNT, IDENTITY, Leaf, Script, Step, adapt, registry};
+use super::{COUNT, Script, Step};
 use crate::batch::tests::probe::PLAIN;
-use crate::consumer::middleware::deduplication::{
-    DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore, dedup_uuid,
-};
-use crate::consumer::middleware::defer::config::DeferConfiguration;
-use crate::consumer::middleware::defer::decider::AlwaysDefer;
-use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
-use crate::consumer::middleware::defer::message::store::MessageDeferStore;
-use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::consumer::middleware::retry::RetryHandler;
-use crate::consumer::middleware::tests::test_support::faults::retry;
-use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
+use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::dispatch::Services;
 use crate::error::ErrorCategory;
-use crate::loader::MemoryLoader;
-use crate::state::manager::test_manager;
-use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::tests::cell_suite::{FailingCellStore, Poison};
-use crate::state::{StateKey, StateName};
-use crate::telemetry::Telemetry;
-use crate::timers::datetime::CompactDateTime;
-use crate::timers::store::memory::memory_store;
-use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
-use crate::timers::{TimerType, Trigger};
-use crate::{Key, Offset, Topic};
-use serve::{Watch, serve};
-use store::Crashing;
+use crate::state::StateName;
+use crate::state::tests::cell_suite::Poison;
+use owner::{Transfer, census, transfer};
+use store::{Gate, Point};
 
+mod owner;
 mod serve;
 mod store;
-
-/// The reload stack: retry, then the message defer layer over the dedup
-/// filter and the leaf handler.
-type ReloadStack<D> = RetryHandler<
-    MessageDeferHandler<
-        DeduplicationHandler<Adapted, D>,
-        Crashing,
-        MemoryLoader<Value>,
-        AlwaysDefer,
-    >,
->;
 
 /// The key whose queue the property drains.
 const KEY: &str = "k0";
 
-/// The longest time that one owner runs. Only a crash reaches it.
-const CRASH: Duration = Duration::from_secs(600);
+/// The rejections of a terminal poison. No owner reaches this many writes.
+const REJECTIONS: u32 = u32::MAX;
 
 /// What the call of one deferred message does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,40 +55,50 @@ enum Entry {
     Missing,
 }
 
-/// Where the first owner stops. The ordinal counts the calls of the step.
+/// Where the first owner stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Crash {
-    /// No step stalls.
+    /// The first owner drains the queue.
     Never,
-    /// The read of the queue head stalls, before the call.
-    Read(usize),
-    /// The read of the offsets of a run after its head stalls, after the
-    /// head loads.
-    Slice(usize),
+    /// The first owner stalls at this occurrence of a store step, counted
+    /// from 1.
+    Stall(Point, usize),
+    /// The leaf starts the shutdown of the partition at this call.
+    Shutdown(usize),
     /// Every stage write of the count fails `Terminal`, during the call.
     Stage,
     /// Every promote of the count fails `Terminal`, after the retry timer.
     Promote,
-    /// The dedup record of an entry's message stalls, after its promote.
-    Record(usize),
-    /// The removal stalls, before the removal or, with `after`, after it.
-    Remove { at: usize, after: bool },
-    /// The leaf starts the shutdown of the partition at this call.
-    Shutdown(usize),
 }
 
-/// The deferred messages of the key in offset order, where the first owner
-/// stops, and how many promotes of the count fail `Transient` first. A fire
-/// runs at most `limit` calls, and the loader has `permits` permits. With
-/// `batch`, each call holds its message in a batch object.
+/// The deferred messages of the key in offset order, the choice of the fault
+/// of the first owner, and how many promotes of the count fail `Transient`
+/// first. A fire runs at most `limit` calls, and the loader has `permits`
+/// permits. With `batch`, each call holds its message in a batch object.
 #[derive(Clone, Debug)]
 struct ReloadTrace {
     entries: Vec<Entry>,
-    crash: Crash,
+    fault: Choice,
     flaky: u8,
     limit: usize,
     permits: usize,
     batch: bool,
+}
+
+/// Selects a kind of fault, and then one occurrence of it, from the faults
+/// that a clean first owner of the trace reaches.
+#[derive(Clone, Copy, Debug)]
+struct Choice {
+    kind: usize,
+    occurrence: usize,
+}
+
+/// What a clean first owner reached: the gate that counted its store steps,
+/// its calls, and whether a call committed its write.
+struct Census {
+    gate: Arc<Gate>,
+    calls: usize,
+    writes: bool,
 }
 
 impl Entry {
@@ -139,18 +115,10 @@ impl Entry {
     }
 }
 
-impl ReloadTrace {
-    /// The dedup id whose record stalls, or the nil id.
-    fn blocked(&self) -> Result<Uuid> {
-        Ok(match self.crash {
-            Crash::Record(index) => id(Offset::try_from(index)?),
-            _ => Uuid::nil(),
-        })
-    }
-
+impl Crash {
     /// The signal of the leaf that starts the shutdown of the partition.
-    fn signal(&self, shutdown: &Arc<watch::Sender<ShutdownPhase>>) -> Option<Signal> {
-        let Crash::Shutdown(at) = self.crash else {
+    fn signal(self, shutdown: &Arc<watch::Sender<ShutdownPhase>>) -> Option<Signal> {
+        let Self::Shutdown(at) = self else {
             return None;
         };
         Some(Signal {
@@ -162,16 +130,49 @@ impl ReloadTrace {
 
     /// The fault of the count collection: the crash of a stage or a promote,
     /// or else `flaky` transient promote failures.
-    fn poison(&self) -> Result<Poison> {
+    fn poison(self, flaky: u8) -> Result<Poison> {
         let count = StateName::try_new(COUNT)?;
-        Ok(match self.crash {
-            Crash::Stage => Poison::WriteProvisional(count, ErrorCategory::Terminal),
-            Crash::Promote => Poison::Collection(count, ErrorCategory::Terminal),
-            _ => {
-                let flaky = Poison::Collection(count, ErrorCategory::Transient);
-                Poison::Limited(Box::new(flaky), self.flaky.into())
-            }
-        })
+        let (poison, limit) = match self {
+            Self::Stage => (
+                Poison::WriteProvisional(count, ErrorCategory::Terminal),
+                REJECTIONS,
+            ),
+            Self::Promote => (
+                Poison::Collection(count, ErrorCategory::Terminal),
+                REJECTIONS,
+            ),
+            _ => (
+                Poison::Collection(count, ErrorCategory::Transient),
+                flaky.into(),
+            ),
+        };
+        Ok(Poison::Limited(Box::new(poison), limit))
+    }
+}
+
+impl Census {
+    /// The faults that the first owner can reach, grouped by kind. No fault
+    /// is always one kind.
+    fn kinds(&self) -> Vec<Vec<Crash>> {
+        let mut kinds = vec![vec![Crash::Never]];
+        kinds.extend(Point::VARIANTS.iter().map(|&point| {
+            (1..=self.gate.passed(point))
+                .map(|occurrence| Crash::Stall(point, occurrence))
+                .collect()
+        }));
+        kinds.push((1..=self.calls).map(Crash::Shutdown).collect());
+        if self.writes {
+            kinds.extend([vec![Crash::Stage], vec![Crash::Promote]]);
+        }
+        kinds.retain(|kind| !kind.is_empty());
+        kinds
+    }
+
+    /// The fault that `choice` selects.
+    fn select(&self, choice: Choice) -> Crash {
+        let kinds = self.kinds();
+        let kind = &kinds[choice.kind % kinds.len()];
+        kind[choice.occurrence % kind.len()]
     }
 }
 
@@ -187,23 +188,12 @@ impl Arbitrary for ReloadTrace {
         let entries: Vec<Entry> = (0..=usize::arbitrary(g) % 5)
             .map(|_| Entry::arbitrary(g))
             .collect();
-        let at = usize::arbitrary(g) % (2 * entries.len()) + 1;
-        let crash = match u8::arbitrary(g) % 8 {
-            0 => Crash::Never,
-            1 => Crash::Read(at),
-            2 => Crash::Slice(at),
-            3 => Crash::Stage,
-            4 => Crash::Promote,
-            5 => Crash::Record(at % entries.len()),
-            6 => Crash::Remove {
-                at,
-                after: bool::arbitrary(g),
-            },
-            _ => Crash::Shutdown(at),
-        };
         Self {
             entries,
-            crash,
+            fault: Choice {
+                kind: usize::arbitrary(g),
+                occurrence: usize::arbitrary(g),
+            },
             flaky: u8::arbitrary(g) % 3,
             limit: usize::arbitrary(g) % 5 + 1,
             permits: *g.choose(&[1, 2, 1000]).unwrap_or(&1000),
@@ -225,16 +215,32 @@ impl Arbitrary for ReloadTrace {
     }
 }
 
+impl ReloadTrace {
+    /// The script of the leaf of each owner.
+    fn script(&self) -> Arc<Script> {
+        let steps: Vec<Step> = self.entries.iter().copied().map(Entry::step).collect();
+        Arc::new(Script {
+            batch: self.batch.then_some(PLAIN),
+            ..Script::one_key(&steps, 1)
+        })
+    }
+
+    /// The most fires that an owner can need.
+    fn bound(&self) -> usize {
+        6 * self.entries.len() + 4
+    }
+}
+
 /// After the new owner, the count lists each loaded message that succeeds,
 /// once and in offset order. No queue entry and no retry timer remain, and
-/// every loader permit is back. No message whose commit hook got its failure
-/// runs again, so those hooks are at most one for each rejected message. Each
-/// fire of the new owner passes the checks of [`Watch`]. This holds for a
-/// crash at each step of a reload or a reload run: before the read of the
-/// head, before the read of the run's later offsets, during the stage, between
-/// the retry timer and the promote, between the promote and the dedup record,
-/// before the removal, and between the removal and the timer clear. It holds
-/// for a shutdown during any call too.
+/// every loader permit is back. A commit hook gets a failure only for a
+/// rejected message, and at most once. Each fire of both owners passes the
+/// checks of [`Watch`], until the first owner reaches its fault.
+///
+/// This holds for each fault that a clean first owner reaches: a stall at
+/// each occurrence of each [`Point`], a terminal stage or promote, and a
+/// shutdown at any call. The first owner must reach the selected fault, or
+/// finish when it has none. Any other stall fails the trace.
 #[test]
 fn prop_crashed_reload_applies_each_message_once() {
     QuickCheck::new()
@@ -245,124 +251,82 @@ fn prop_crashed_reload_applies_each_message_once() {
 #[test]
 fn a_fire_runs_the_queue_of_its_key() -> Result<()> {
     let trace = ReloadTrace {
-        entries: vec![Entry::Counts; 3],
-        crash: Crash::Never,
-        flaky: 0,
         limit: 3,
         permits: 1000,
-        batch: false,
+        ..pair(Entry::Counts)
     };
-    let fires = paused(crash(trace))?;
-    ensure!(fires == 1, "the queue took {fires} fires");
+    let fires = paused(transfer(&trace, Crash::Never, Crash::Never))?.fires;
+    ensure!(fires == Some(1), "the queue took {fires:?} fires");
     Ok(())
 }
 
-/// Runs `trace`, and returns the count of fires of the first owner.
-async fn crash(trace: ReloadTrace) -> Result<usize> {
-    let key = Key::from(KEY);
-    let steps: Vec<Step> = trace.entries.iter().copied().map(Entry::step).collect();
-    let script = Arc::new(Script {
-        batch: trace.batch.then_some(PLAIN),
-        ..Script::one_key(&steps, 1)
-    });
-    let (loader, queue) = seed(&trace.entries, trace.permits).await?;
+/// The first owner must reach its requested fault. With no requested fault,
+/// a stall at the first read of the queue fails the trace, although the new
+/// owner then drains the queue. Without the stall, the first owner drains the
+/// queue in two fires.
+#[test]
+fn an_unrequested_stall_fails() -> Result<()> {
+    let trace = pair(Entry::Counts);
+    let fires = paused(transfer(&trace, Crash::Never, Crash::Never))?.fires;
+    ensure!(fires == Some(2), "the queue took {fires:?} fires");
 
-    let raw = MemoryCellStore::new(MemoryCells::new());
-    let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
-    cell.set_poison(Some(trace.poison()?));
-    let dedup = MemoryDeduplicationStore::new();
-    let stalled = Stalled {
-        inner: dedup.clone(),
-        blocked: trace.blocked()?,
-    };
-    let segment = Uuid::new_v4();
-    let timers = memory_store(test_segment("reload", 300_u32));
-    own_past_slabs(&timers).await?;
-
-    // The first owner, which can crash.
-    let telemetry = Telemetry::new();
-    let (stream, first, shutdown) =
-        setup_timer_manager_with_store(timers.clone(), ShutdownPhase::Running, &telemetry).await?;
-    let shutdown = Arc::new(shutdown);
-    let crashed = Leaf::new(script.clone(), trace.signal(&shutdown));
-    let store = Crashing::new(queue.clone(), trace.crash);
-    let handler = reload(
-        crashed.clone(),
-        stalled.clone(),
-        store,
-        loader.clone(),
-        &telemetry,
-    )?;
-    let manager = test_manager(cell, stalled, registry()?, segment, (), loader.clone());
-    let fire = Trigger::new(
-        key.clone(),
-        CompactDateTime::now()?,
-        TimerType::DeferredMessage,
-        Span::current(),
-    );
-    first.schedule_trigger(fire).await?;
-    let shutdown_rx = shutdown.subscribe();
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &first,
-        state_manager: &manager,
-    };
-    let bound = 6 * trace.entries.len() + 4;
-    let limits = (bound, trace.limit);
-    let serve_first = serve(stream, &handler, services, &first, limits, None);
-    let fires = Box::pin(timeout(CRASH, serve_first))
-        .await
-        .unwrap_or(Ok(bound))?;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
-
-    // The new owner, over the same stores.
-    let (stream, next, _shutdown) =
-        setup_timer_manager_with_store(timers, ShutdownPhase::Running, &telemetry).await?;
-    let leaf = Leaf::new(script, None);
-    let store = Crashing::new(queue.clone(), Crash::Never);
-    let events = Telemetry::new();
-    let watch = Watch {
-        queue: &queue,
-        events: events.subscribe(),
-        leaf: &leaf,
-        entries: &trace.entries,
-    };
-    let handler = reload(leaf.clone(), dedup.clone(), store, loader.clone(), &events)?;
-    let manager = test_manager(raw.clone(), dedup, registry()?, segment, (), loader.clone());
-    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
-    let services = Services {
-        shutdown_rx: &next_rx,
-        timer_manager: &next,
-        state_manager: &manager,
-    };
-    let serve_next = serve(stream, &handler, services, &next, limits, Some(watch));
-    Box::pin(timeout(CRASH, serve_next))
-        .await
-        .map_err(|_| eyre!("the new owner stalled"))??;
-
-    let stored = committed_json_value(&raw, StateKey::new(segment, key.clone()), COUNT).await?;
-    let expected = model(&trace.entries);
+    let stall = Crash::Stall(Point::Read, 1);
+    let stalled = paused(transfer(&trace, Crash::Never, stall)).map(|transfer| transfer.fires);
     ensure!(
-        stored == expected,
-        "the count is {stored:?}, expected {expected:?}"
+        stalled.is_err(),
+        "a stall at the first read passed with {stalled:?}"
     );
-    let left = queue.get_next_deferred_message(&key).await?;
-    ensure!(left.is_none(), "the queue kept {left:?}");
-    let permits = loader.available_permits();
-    ensure!(
-        permits == trace.permits,
-        "only {permits} loader permits are back"
-    );
-    let rejected = trace
-        .entries
-        .iter()
-        .filter(|&&entry| entry == Entry::Rejects);
-    let failed = crashed.failed.load(Ordering::SeqCst) + leaf.failed.load(Ordering::SeqCst);
-    ensure!(
-        failed <= rejected.count(),
-        "{failed} commit hooks got a failure, more than the rejected messages"
-    );
-    Ok(fires)
+    Ok(())
+}
+
+/// A clean first owner of a message that counts and a message that the
+/// handler rejects reaches every kind of fault, and each trace passes. A
+/// shutdown at a call of the rejected message abandons that call, and the
+/// new owner fails it.
+#[test]
+fn every_fault_is_reached() -> Result<()> {
+    let trace = pair(Entry::Rejects);
+    paused(async {
+        let kinds = census(&trace).await?.kinds();
+        ensure!(
+            kinds.len() == Point::COUNT + 4,
+            "a clean first owner reaches only {kinds:?}"
+        );
+        let mut abandoned = Vec::new();
+        for fault in kinds.into_iter().flatten() {
+            let transfer = transfer(&trace, fault, fault).await;
+            let transfer = transfer.wrap_err_with(|| format!("the fault {fault:?} failed"))?;
+            abandoned.extend(transfer.abandoned);
+        }
+        ensure!(
+            abandoned.contains(&1),
+            "no shutdown abandoned the rejected message: {abandoned:?}"
+        );
+        Ok(())
+    })
+}
+
+/// A message that counts, then a message of the `second` entry, in runs of
+/// two, with one loader permit, no flaky promote, and no fault.
+fn pair(second: Entry) -> ReloadTrace {
+    ReloadTrace {
+        entries: vec![Entry::Counts, second],
+        fault: Choice {
+            kind: 0,
+            occurrence: 0,
+        },
+        flaky: 0,
+        limit: 2,
+        permits: 1,
+        batch: false,
+    }
+}
+
+/// Runs `trace` with the fault that its choice selects.
+async fn crash(trace: ReloadTrace) -> Result<Transfer> {
+    let fault = census(&trace).await?.select(trace.fault);
+    let transfer = transfer(&trace, fault, fault).await;
+    transfer.wrap_err_with(|| format!("the first owner stopped at {fault:?}"))
 }
 
 /// The count after every message processed once, in offset order: each
@@ -375,79 +339,4 @@ fn model(entries: &[Entry]) -> Option<Value> {
         .map(|(index, _)| index)
         .collect();
     (!counted.is_empty()).then(|| json!(counted))
-}
-
-/// The loader with `permits` permits of the messages of `entries`, except the
-/// missing ones, and the defer queue that holds each of them in offset order.
-async fn seed(
-    entries: &[Entry],
-    permits: usize,
-) -> Result<(MemoryLoader<Value>, MemoryMessageDeferStore)> {
-    let key = Key::from(KEY);
-    let loader = MemoryLoader::<Value>::with_capacity(permits);
-    let queue = MemoryMessageDeferStore::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let offset = Offset::try_from(index)?;
-        if *entry != Entry::Missing {
-            let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
-            loader.store_message(topic, partition, offset, key.clone(), json!({}));
-        }
-        if index == 0 {
-            queue.defer_first_message(&key, offset).await?;
-        } else {
-            queue.defer_additional_message(&key, offset).await?;
-        }
-    }
-    Ok((loader, queue))
-}
-
-/// The reload stack over `leaf`, the dedup `store`, the defer `queue`, and
-/// the `loader` of the deferred messages. It emits to `telemetry`.
-fn reload<D: DeduplicationStore>(
-    leaf: Leaf,
-    store: D,
-    queue: Crashing,
-    loader: MemoryLoader<Value>,
-    telemetry: &Telemetry,
-) -> Result<ReloadStack<D>> {
-    let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
-    retry(MessageDeferHandler {
-        handler: DeduplicationHandler {
-            inner: adapt(leaf)?,
-            store,
-        },
-        loader,
-        store: queue,
-        decider: AlwaysDefer,
-        config: DeferConfiguration::builder()
-            .enabled(true)
-            .base(Duration::from_secs(1))
-            .max_delay(Duration::from_hours(1))
-            .failure_threshold(0.9_f64)
-            .build()?,
-        topic,
-        partition,
-        sender: telemetry.partition_sender(topic, partition),
-        source: Arc::from(IDENTITY.group_id),
-        dedup_version: Arc::from(IDENTITY.version),
-    })
-}
-
-/// The dedup id of the message at `offset`, which has no event id.
-fn id(offset: Offset) -> Uuid {
-    let DedupIdentity {
-        version,
-        group_id,
-        topic,
-        partition,
-    } = IDENTITY;
-    dedup_uuid(
-        version,
-        group_id,
-        topic,
-        partition,
-        KEY.as_bytes(),
-        None,
-        offset,
-    )
 }

@@ -1,29 +1,26 @@
 //! The scripted leaf of the run harness, and the script that drives it.
 
 use std::future::{Future, pending, ready};
-use std::iter::{empty, once};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
-use quickcheck::{Arbitrary, Gen};
 use serde_json::{Value, from_value, json};
-use strum::VariantArray;
+use thiserror::Error;
 
 use super::shutdown::Signal;
-use super::{COUNT, KEYS, POISON};
+use super::{COUNT, POISON};
 use crate::Topic;
 use crate::batch::Handle;
 use crate::batch::tests::held::model::Model as Producer;
-use crate::batch::tests::probe::{self, Fault, Make, PLAIN, Probe};
+use crate::batch::tests::probe::{self, Fault, Make, Probe};
 use crate::codec::JsonCodec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::tests::test_support::{RecordingDedup, TestError};
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::{Registered, value_state};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
@@ -115,8 +112,10 @@ pub(super) struct Leaf {
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) hooks: Arc<AtomicUsize>,
     pub(super) commits: Arc<Mutex<Vec<usize>>>,
-    /// The commit hooks of a failed call.
-    pub(super) failed: Arc<AtomicUsize>,
+    /// The offset of each commit hook of a failed call.
+    pub(super) failed: Arc<Mutex<Vec<Option<i64>>>>,
+    /// The offset of each abort hook of a failed call.
+    pub(super) abandoned: Arc<Mutex<Vec<Option<i64>>>>,
     /// The count of calls before each abort hook of an `Ok` result, and the
     /// message index that the call returned. The hooks of one discarded run
     /// share the count.
@@ -131,6 +130,15 @@ pub(super) struct Leaf {
     signal: Option<Signal>,
     /// The handle of the probe definition when the script has a batch.
     handle: Option<Handle<Make>>,
+}
+
+/// The error of a failed call, and the offset of its record. A timer call has
+/// no offset, and the harness sends only records.
+#[derive(Debug, Error)]
+#[error("the call of offset {offset:?} failed: {error}")]
+pub(super) struct Failure {
+    offset: Option<i64>,
+    error: TestError,
 }
 
 impl Script {
@@ -159,6 +167,7 @@ impl Leaf {
             hooks: Arc::default(),
             commits: Arc::default(),
             failed: Arc::default(),
+            abandoned: Arc::default(),
             aborts: Arc::default(),
             committed: Arc::default(),
             dedup: RecordingDedup::new(),
@@ -182,9 +191,17 @@ impl Leaf {
         &self,
         context: C,
         offset: i64,
-    ) -> Result<usize, TestError> {
-        let index = usize::try_from(offset).map_err(|_| TestError(ErrorCategory::Terminal))?;
-        self.run(context, index).await.map(|()| index)
+    ) -> Result<usize, Failure> {
+        let failure = |error| Failure {
+            offset: Some(offset),
+            error,
+        };
+        let index =
+            usize::try_from(offset).map_err(|_| failure(TestError(ErrorCategory::Terminal)))?;
+        self.run(context, index)
+            .await
+            .map(|()| index)
+            .map_err(failure)
     }
 
     async fn run<C: EventContext<Payload = Value>>(
@@ -323,8 +340,14 @@ impl Leaf {
     }
 }
 
+impl ClassifyError for Failure {
+    fn classify_error(&self) -> ErrorCategory {
+        self.error.classify_error()
+    }
+}
+
 impl FallibleHandler for Leaf {
-    type Error = TestError;
+    type Error = Failure;
     type Output = usize;
     type Payload = Value;
 
@@ -333,7 +356,7 @@ impl FallibleHandler for Leaf {
         context: C,
         message: ConsumerMessage<Value>,
         _demand_type: DemandType,
-    ) -> Result<usize, TestError>
+    ) -> Result<usize, Failure>
     where
         C: EventContext<Payload = Value>,
     {
@@ -345,7 +368,7 @@ impl FallibleHandler for Leaf {
         context: C,
         message: ConsumerMessage<()>,
         _demand_type: DemandType,
-    ) -> Result<usize, TestError>
+    ) -> Result<usize, Failure>
     where
         C: EventContext<Payload = Value>,
     {
@@ -358,17 +381,20 @@ impl FallibleHandler for Leaf {
         _context: C,
         _trigger: Trigger,
         _demand_type: DemandType,
-    ) -> impl Future<Output = Result<usize, TestError>> + Send
+    ) -> impl Future<Output = Result<usize, Failure>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        ready(Err(TestError(ErrorCategory::Terminal)))
+        ready(Err(Failure {
+            offset: None,
+            error: TestError(ErrorCategory::Terminal),
+        }))
     }
 
     fn after_commit<C>(
         &self,
         _context: C,
-        result: Result<usize, TestError>,
+        result: Result<usize, Failure>,
     ) -> impl Future<Output = ()> + Send
     where
         C: EventContext<Payload = Value>,
@@ -376,9 +402,7 @@ impl FallibleHandler for Leaf {
         self.hooks.fetch_add(1, Ordering::SeqCst);
         match result {
             Ok(index) => self.commits.lock().push(index),
-            Err(_) => {
-                self.failed.fetch_add(1, Ordering::SeqCst);
-            }
+            Err(failure) => self.failed.lock().push(failure.offset),
         }
         ready(())
     }
@@ -386,89 +410,21 @@ impl FallibleHandler for Leaf {
     fn after_abort<C>(
         &self,
         _context: C,
-        result: Result<usize, TestError>,
+        result: Result<usize, Failure>,
     ) -> impl Future<Output = ()> + Send
     where
         C: EventContext<Payload = Value>,
     {
         self.hooks.fetch_add(1, Ordering::SeqCst);
-        if let Ok(index) = result {
-            let calls = self.calls.load(Ordering::SeqCst);
-            self.aborts.lock().push((calls, index));
+        let calls = self.calls.load(Ordering::SeqCst);
+        match result {
+            Ok(index) => self.aborts.lock().push((calls, index)),
+            Err(failure) => self.abandoned.lock().push(failure.offset),
         }
         ready(())
     }
 
     async fn shutdown(self) {}
-}
-
-impl Arbitrary for Step {
-    fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 16 {
-            0 => Self::Permanent,
-            1 => Self::Heals(usize::arbitrary(g) % 2 + 2),
-            2 => Self::Poison,
-            3 => Self::Commit,
-            4 => Self::Rollback,
-            5 => Self::Pass,
-            // Cancels need earlier timers, so timers come twice as often.
-            6 | 13 => Self::Timer,
-            7 => Self::Repeat,
-            8 => Self::Checkpoint,
-            9 => Self::Request,
-            10 => Self::Excise,
-            11 => Self::Send {
-                id: bool::arbitrary(g),
-            },
-            12 => Self::Cancel {
-                clear: u8::arbitrary(g) % 4 == 0,
-            },
-            _ => Self::Count,
-        }
-    }
-
-    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        match self {
-            Self::Count => Box::new(empty()),
-            _ => Box::new(once(Self::Count)),
-        }
-    }
-}
-
-impl Arbitrary for Script {
-    fn arbitrary(g: &mut Gen) -> Self {
-        let len = usize::arbitrary(g) % 16 + 1;
-        Self {
-            messages: (0..len)
-                .map(|_| (u8::arbitrary(g) % KEYS, Step::arbitrary(g)))
-                .collect(),
-            limit: usize::arbitrary(g) % 6 + 1,
-            batch: bool::arbitrary(g).then(|| probe::Script {
-                max_size: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
-                max_messages: NonZeroUsize::new(usize::from(u8::arbitrary(g) % 6)),
-                ..PLAIN
-            }),
-            promotes: (u8::arbitrary(g) % 4 == 0).then(|| {
-                let category = usize::arbitrary(g) % ErrorCategory::VARIANTS.len();
-                (u8::arbitrary(g) % 3 + 1, ErrorCategory::VARIANTS[category])
-            }),
-        }
-    }
-
-    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let (limit, batch, promotes) = (self.limit, self.batch, self.promotes);
-        Box::new(
-            self.messages
-                .shrink()
-                .filter(|m| !m.is_empty())
-                .map(move |messages| Self {
-                    messages,
-                    limit,
-                    batch,
-                    promotes,
-                }),
-        )
-    }
 }
 
 /// The message whose timer the cancel step at `index` unschedules: the key's

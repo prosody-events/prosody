@@ -53,9 +53,9 @@ use crate::timers::test_support::setup_timer_manager;
 
 /// A dedup store whose insert of the `blocked` id never finishes.
 #[derive(Clone)]
-pub(super) struct Stalled {
-    pub(super) inner: MemoryDeduplicationStore,
-    pub(super) blocked: Uuid,
+struct Stalled {
+    inner: MemoryDeduplicationStore,
+    blocked: Uuid,
 }
 
 impl DeduplicationStore for Stalled {

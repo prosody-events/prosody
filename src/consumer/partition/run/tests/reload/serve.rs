@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
 
-use super::{Adapter, Entry, IDENTITY, KEY, Leaf};
+use super::owner::Stop;
+use super::{Entry, KEY};
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::FallibleHandler;
@@ -16,6 +17,7 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::run::{FireHandler, RunHandler};
 use crate::consumer::partition::dispatch::Services;
+use crate::consumer::partition::run::tests::{Adapter, IDENTITY, Leaf};
 use crate::consumer::partition::{Reloads, Runs, ShutdownPhase, Strategy};
 use crate::heartbeat::Heartbeat;
 use crate::loader::MessageLoader;
@@ -26,13 +28,15 @@ use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::timers::{PendingTimer, TimerManager, TimerType};
 use crate::{Key, Offset};
 
-/// What the new owner checks after each fire: its defer queue, its timer
-/// events, its leaf, and the deferred messages of the trace.
+/// What an owner checks after each fire: its defer queue, its timer events,
+/// its leaf, and the deferred messages of the trace. The checks stop once the
+/// first owner reaches its fault, because that fire never completes.
 pub(super) struct Watch<'a> {
     pub(super) queue: &'a MemoryMessageDeferStore,
     pub(super) events: Receiver<TelemetryEvent>,
     pub(super) leaf: &'a Leaf,
     pub(super) entries: &'a [Entry],
+    pub(super) stop: Option<&'a Stop<'a>>,
 }
 
 /// The queue head of the key before a fire, and what the leaf did before it.
@@ -61,10 +65,13 @@ impl Watch<'_> {
     /// failure of the head's message adds 1, and a new head has the count of
     /// the transient failures of its message in this fire. Each fire after
     /// the first completes the head or raises its retry count. The first fire
-    /// is exempt, because the first admission of a new owner can retire its
+    /// is exempt, because the first admission of an owner can retire its
     /// trigger. A fire emits at most one timer dispatch event and one result
     /// event, and a fire that called the handler emits both.
     async fn check(&mut self, fire: usize, before: Before) -> Result<()> {
+        if self.stop.is_some_and(Stop::reached) {
+            return Ok(());
+        }
         let after = self
             .queue
             .get_next_deferred_message(&Key::from(KEY))

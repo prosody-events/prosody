@@ -1,35 +1,85 @@
-//! A defer store whose selected call stalls, as at a crash.
+//! The store doubles of the first owner, which count the steps that it
+//! passes and stall the injected one, as at a crash.
 
 use std::future::pending;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use strum::{EnumCount, VariantArray};
+use uuid::Uuid;
 
 use super::Crash;
+use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::{Key, Offset};
 
-/// A defer store whose selected call stalls, as at a crash.
-#[derive(Clone)]
-pub(super) struct Crashing {
-    inner: MemoryMessageDeferStore,
-    crash: Crash,
-    reads: Arc<AtomicUsize>,
-    slices: Arc<AtomicUsize>,
-    removals: Arc<AtomicUsize>,
+/// A store step of a reload or a reload run where the first owner can stall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumCount, VariantArray)]
+pub(super) enum Point {
+    /// The read of the queue head, before the call.
+    Read,
+    /// The read of the offsets of a run after its head, after the head loads.
+    Slice,
+    /// The dedup record of a message, after its promote.
+    Record,
+    /// The removal of a completed prefix, before it runs.
+    Remove,
+    /// The removal of a completed prefix, after it ran.
+    Removed,
 }
 
-impl Crashing {
-    pub(super) fn new(inner: MemoryMessageDeferStore, crash: Crash) -> Self {
-        Self {
-            inner,
-            crash,
-            reads: Arc::default(),
-            slices: Arc::default(),
-            removals: Arc::default(),
+/// Counts each store step that an owner passes, and stalls the owner forever
+/// at the injected occurrence. It records that the owner stopped there.
+pub(super) struct Gate {
+    injected: Crash,
+    passed: [AtomicUsize; Point::COUNT],
+    stopped: AtomicBool,
+}
+
+/// A defer store whose steps pass a [`Gate`].
+#[derive(Clone)]
+pub(super) struct Crashing {
+    pub(super) inner: MemoryMessageDeferStore,
+    pub(super) gate: Arc<Gate>,
+}
+
+/// A dedup store whose inserts pass the [`Point::Record`] step of a [`Gate`].
+#[derive(Clone)]
+pub(super) struct CrashingDedup {
+    pub(super) inner: MemoryDeduplicationStore,
+    pub(super) gate: Arc<Gate>,
+}
+
+impl Gate {
+    /// A gate that stalls at the step of the `injected` crash, if it has one.
+    pub(super) fn new(injected: Crash) -> Arc<Self> {
+        Arc::new(Self {
+            injected,
+            passed: Default::default(),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    /// How many times an owner reached `point`.
+    pub(super) fn passed(&self, point: Point) -> usize {
+        self.passed[point as usize].load(Ordering::SeqCst)
+    }
+
+    /// The injected crash, once an owner stalled at it.
+    pub(super) fn stopped(&self) -> Option<Crash> {
+        self.stopped.load(Ordering::SeqCst).then_some(self.injected)
+    }
+
+    /// Counts one pass of `point`. Never returns at the injected occurrence.
+    async fn pass(&self, point: Point) {
+        let occurrence = self.passed[point as usize].fetch_add(1, Ordering::SeqCst) + 1;
+        if self.injected == Crash::Stall(point, occurrence) {
+            self.stopped.store(true, Ordering::SeqCst);
+            pending::<()>().await;
         }
     }
 }
@@ -47,15 +97,9 @@ impl MessageDeferStore for Crashing {
         through: Offset,
         retry_count: u32,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
-        let call = self.removals.fetch_add(1, Ordering::SeqCst) + 1;
-        let stalls = |after| self.crash == Crash::Remove { at: call, after };
-        if stalls(false) {
-            pending::<()>().await;
-        }
+        self.gate.pass(Point::Remove).await;
         let result = self.inner.complete_through(key, through, retry_count).await;
-        if stalls(true) {
-            pending::<()>().await;
-        }
+        self.gate.pass(Point::Removed).await;
         result
     }
 
@@ -63,10 +107,7 @@ impl MessageDeferStore for Crashing {
         &self,
         key: &Key,
     ) -> Result<Option<(Offset, u32)>, Self::Error> {
-        let call = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.crash == Crash::Read(call) {
-            pending::<()>().await;
-        }
+        self.gate.pass(Point::Read).await;
         self.inner.get_next_deferred_message(key).await
     }
 
@@ -81,10 +122,7 @@ impl MessageDeferStore for Crashing {
         limit: NonZeroUsize,
         into: &mut (impl Extend<Offset> + Send),
     ) -> Result<(), Self::Error> {
-        let call = self.slices.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.crash == Crash::Slice(call) {
-            pending::<()>().await;
-        }
+        self.gate.pass(Point::Slice).await;
         self.inner.offsets_after(key, after, limit, into).await
     }
 
@@ -94,5 +132,18 @@ impl MessageDeferStore for Crashing {
 
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
         self.inner.delete_key(key).await
+    }
+}
+
+impl DeduplicationStore for CrashingDedup {
+    type Error = <MemoryDeduplicationStore as DeduplicationStore>::Error;
+
+    async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {
+        self.inner.exists(id).await
+    }
+
+    async fn insert(&self, id: Uuid) -> Result<(), Self::Error> {
+        self.gate.pass(Point::Record).await;
+        self.inner.insert(id).await
     }
 }
