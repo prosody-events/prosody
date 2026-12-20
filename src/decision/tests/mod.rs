@@ -120,10 +120,10 @@ fn prop_segment_keys_never_meet_message_ids(
 /// Both paths must give the same result.
 fn rebuild(decision: &Decision) -> Result<Result<Decision, InvalidDecision>> {
     let built = Decision::new(
-        decision.batch,
+        decision.batch(),
         decision.version.clone(),
-        decision.deadline,
-        decision.runs.clone(),
+        decision.deadline(),
+        decision.runs().to_vec(),
     );
     let decoded = Decision::decode(decision.encode());
     ensure!(
