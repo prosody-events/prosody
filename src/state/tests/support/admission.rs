@@ -175,13 +175,23 @@ pub(crate) async fn seed_commit_evidence<S: CellStore>(
         .await?
         .staged
         .ok_or_else(|| color_eyre::eyre::eyre!("evidence needs a staged attempt"))?;
-    store
-        .commit_provisional(collection, &evidence_only(&marker), &[])
-        .await?;
-    store
-        .write_provisional(collection, listed(&marker, &[])?)
-        .await?;
+    write_evidence(store, collection, &marker).await?;
     Ok(())
+}
+
+/// Writes the Committed row of `marker` and keeps its Staged row. This is the
+/// state after the first chunk of a split promote.
+pub(crate) async fn write_evidence<S: CellStore>(
+    store: &S,
+    collection: &CollectionRef,
+    marker: &EventMarker,
+) -> Result<(), S::Error> {
+    store
+        .commit_provisional(collection, &evidence_only(marker), &[])
+        .await?;
+    store
+        .write_provisional(collection, ProvisionalStage::marker_only(marker))
+        .await
 }
 
 /// A later attempt cannot commit residue from a collection that left the

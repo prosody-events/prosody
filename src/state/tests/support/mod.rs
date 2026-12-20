@@ -151,7 +151,7 @@ pub(crate) async fn promote_fully<S: CellStore, K: AdmissionChecks>(
 
 mod admission;
 pub(crate) use admission::{
-    admit_collection, admit_registered, run_admit_soundness, seed_commit_evidence,
+    admit_collection, admit_registered, run_admit_soundness, seed_commit_evidence, write_evidence,
 };
 
 mod inspection;
