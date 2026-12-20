@@ -33,7 +33,9 @@ pub(super) enum Point {
 }
 
 /// Counts each store step that an owner passes, and stalls the owner forever
-/// at the injected occurrence. It records that the owner stopped there.
+/// at the injected occurrence. It records that the owner stopped there. It
+/// holds the whole injected `Crash`, so that [`Gate::stopped`] gives the
+/// fault that [`Stop`](super::owner::Stop) compares.
 #[derive(Debug)]
 pub(super) struct Gate {
     injected: Crash,

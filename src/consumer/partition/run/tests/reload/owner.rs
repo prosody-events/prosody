@@ -59,7 +59,7 @@ const CRASH: Duration = Duration::from_secs(600);
 pub(super) struct Stop<'a> {
     requested: Crash,
     gate: &'a Gate,
-    poison: &'a PoisonHandle,
+    handle: &'a PoisonHandle,
     shutdown: &'a watch::Sender<ShutdownPhase>,
 }
 
@@ -99,14 +99,16 @@ struct Stores {
 impl Stop<'_> {
     /// Whether the owner reached the requested fault. A stall reaches its
     /// step, a shutdown is sent by the leaf at its call, and a poison rejects
-    /// a write.
+    /// a write. A function that names the fault that ran would add no
+    /// evidence: it would still read the shutdown call and the poison kind
+    /// from the injected fault.
     pub(super) fn reached(&self) -> bool {
         match self.requested {
             Crash::Never => false,
             Crash::Stall(..) => self.gate.stopped() == Some(self.requested),
             Crash::Shutdown(_) => *self.shutdown.borrow() != ShutdownPhase::Running,
             Crash::Stage | Crash::Promote => matches!(
-                &*self.poison.lock(),
+                &*self.handle.lock(),
                 Some(Poison::Limited(_, left)) if *left < REJECTIONS
             ),
         }
@@ -114,6 +116,13 @@ impl Stop<'_> {
 }
 
 impl Fault {
+    /// The fault of a new owner: none, and no transient promote failure.
+    const NONE: Self = Self {
+        requested: Crash::Never,
+        injected: Crash::Never,
+        poison: None,
+    };
+
     /// The fault of a first owner of `trace` that stops at the `injected`
     /// crash, and must reach the `requested` one.
     fn new(trace: &ReloadTrace, requested: Crash, injected: Crash) -> Result<Self> {
@@ -242,22 +251,22 @@ pub(super) async fn transfer(
 }
 
 /// Runs an owner of `trace` over `stores` until it finishes or stalls. A
-/// first owner has a `fault`, which can be `Crash::Never`, and schedules the
+/// first owner has a `fault`, which can be `Crash::Never`. It schedules the
 /// retry timer of the key. A new owner has no fault, and fires the timers
 /// that it finds. Checks each fire before the requested fault, and checks
-/// that the owner reached that fault. An owner with a fault other than a
-/// shutdown never finishes.
+/// that the owner reached that fault. An owner finishes only when its
+/// requested fault is `Crash::Never` or a shutdown.
+///
+/// Only a first owner schedules the timer, because the stores cannot hold it
+/// before an owner starts: `timers::slab` is private. A two-variant role type
+/// would only rename this `Option`.
 async fn owner(trace: &ReloadTrace, stores: &Stores, fault: Option<Fault>) -> Result<Owner> {
     let first = fault.is_some();
     let Fault {
         requested,
         injected,
         poison,
-    } = fault.unwrap_or(Fault {
-        requested: Crash::Never,
-        injected: Crash::Never,
-        poison: None,
-    });
+    } = fault.unwrap_or(Fault::NONE);
     let handle = PoisonHandle::default();
     let cells = FailingCellStore::with_handle(stores.cells.clone(), handle.clone());
     cells.set_poison(poison);
@@ -301,7 +310,7 @@ async fn owner(trace: &ReloadTrace, stores: &Stores, fault: Option<Fault>) -> Re
     let stop = Stop {
         requested,
         gate: &gate,
-        poison: &handle,
+        handle: &handle,
         shutdown: &shutdown,
     };
     let watch = Watch {

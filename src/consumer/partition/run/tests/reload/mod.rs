@@ -1,5 +1,8 @@
-//! A crash at any point of a deferred reload or a reload run loses no message
-//! and applies none twice.
+//! A crash at any gated step of a deferred reload or a reload run loses no
+//! message and applies none twice. The gated steps are each [`Point`], each
+//! stage and promote of the count, and a shutdown at each call.
+//! `set_retry_count` and `delete_key` of the defer store have no gate yet
+//! (#182).
 //!
 //! The first owner fires the retry timer of one key until its defer queue
 //! drains. A run limit of 1 processes each fire as a single reload, and a
@@ -265,8 +268,8 @@ fn a_fire_runs_the_queue_of_its_key() -> Result<()> {
 /// The first owner must reach its requested fault, and no other. Without a
 /// fault, it drains the queue in two calls and two fires. The first owner
 /// fails when it stalls at the first read of the queue with no requested
-/// fault, or before its requested removal. It also fails when the requested
-/// shutdown is at a third call, which never runs.
+/// fault, or before its requested removal, stage, or promote. It also fails
+/// when the requested shutdown is at a third call, which never runs.
 #[test]
 fn an_unreached_fault_fails() -> Result<()> {
     let trace = pair(Entry::Counts);
@@ -277,6 +280,8 @@ fn an_unreached_fault_fails() -> Result<()> {
     let cases = [
         (Crash::Never, read),
         (Crash::Stall(Point::Remove, 1), read),
+        (Crash::Stage, read),
+        (Crash::Promote, read),
         (Crash::Shutdown(3), Crash::Shutdown(3)),
     ];
     for (requested, injected) in cases {
@@ -338,8 +343,8 @@ fn pair(second: Entry) -> ReloadTrace {
 }
 
 /// Runs `trace` with the fault that its choice selects. The error of a
-/// failed trace names the trace, because quickcheck prints no input when no
-/// shrink of the trace fails.
+/// failed trace names the trace. Quickcheck prints no input when no shrink
+/// of the trace fails.
 async fn crash(trace: ReloadTrace) -> Result<Transfer> {
     let census = census(&trace).await;
     let fault = census
