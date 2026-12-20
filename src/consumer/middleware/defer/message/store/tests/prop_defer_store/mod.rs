@@ -4,7 +4,6 @@
 //! correctness across both memory and Cassandra implementations.
 
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
-use apply::apply_operation;
 use std::error::Error;
 use verify::verify_final_state;
 
@@ -13,6 +12,7 @@ mod input;
 mod model;
 mod verify;
 
+pub(crate) use apply::apply_operation;
 pub use input::{DeferOperation, DeferTestInput, TestKeyComponents};
 pub use model::DeferModel;
 
