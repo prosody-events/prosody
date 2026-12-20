@@ -42,12 +42,37 @@ Use the issue if it tracks the PR. Otherwise use the standalone PR.
    A link alone never signals readiness for human review.
 3. Run [Decomplect](#decomplect-review) on nontrivial code while CI runs.
    Record the reviewed commit. Check required jobs in GitHub Checks on the same commit.
+   On the final integration PR, also require a [feature composition](#feature-composition) check.
 4. For confirmed findings or failed checks that need fixes, return to **In progress**.
    Resolve the cause. Repeat Automated review on the new head.
    Use **Blocked** for an external dependency that prevents progress.
 5. Proceed to [Human review](#human-review) only after the applicable review
    and required checks pass on the current head. Preserve explicit draft holds,
    including validation against unreleased core.
+
+## Feature composition
+
+During **Automated review**, ask one reviewer independent of the authors
+to challenge the complete feature. Start alongside final CI. Keep component
+PRs on their usual schedule. Use the existing verification issue.
+
+Give the reviewer the design, the complete change and the integration commit.
+Include earlier PRs that already reached `main`. Ask for a concrete sequence
+that breaks a guarantee when components interact. Trace the actual callers,
+state changes and recovery paths. Check which tests would detect the failure.
+Use existing evidence. Do not edit code, run builds or repeat PR reviews.
+
+The integration owner records the reviewer, commit, paths examined and result.
+Use **PASS** when the evidence supports the guarantees. Use **FAIL** for a
+confirmed defect and **BLOCKED** for missing evidence or an unresolved material risk.
+For each finding, record the code location, sequence, expected and observed
+behavior, and the decision. Explain rejected findings.
+
+Route confirmed defects through the usual fix and regression checks.
+Escalate only a material question that remains open. On a new commit,
+check the diff and repeat only affected traces. Record which evidence still applies.
+Require **PASS** on the current commit before **Human review**.
+Keep the verification issue open for the separate checks on `main`.
 
 ## Human review
 
