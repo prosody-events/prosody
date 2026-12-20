@@ -121,6 +121,108 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
     })
 }
 
+/// A row that no batch can explain stops recovery before any change: a
+/// missing row, damaged bytes, an unsupported format, or a decision of
+/// another dedup version. The row keeps its bytes, and the next owner with
+/// the expected row finishes the batch.
+#[test]
+fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let name = "tx_restart_stops";
+        let broker = Broker::default();
+        let mut dispatch = Dispatch::start(name, broker.clone(), &[LEDGER, INDEX], false).await?;
+        stop_at(&dispatch, Crash::Decided).await?;
+        let owner = broker.restarted();
+        dispatch.handle.abort();
+        drop((&mut dispatch.handle).await);
+
+        let segment = dispatch.segment;
+        let Some(saved) = dispatch.decisions.read(segment).await? else {
+            bail!("the first owner saved no decision");
+        };
+        let mut unsupported = saved.to_vec();
+        if let Some(format) = unsupported.first_mut() {
+            *format = 99;
+        }
+        let rows: [(&str, Option<Bytes>, &str, &str); 5] = [
+            ("missing", None, VERSION, "the segment row is missing"),
+            (
+                "truncated",
+                Some(saved.slice(..saved.len() / 2)),
+                VERSION,
+                "the batch decision is truncated",
+            ),
+            (
+                "unsupported",
+                Some(unsupported.into()),
+                VERSION,
+                "the batch decision has format 99",
+            ),
+            (
+                "trailing",
+                Some([&saved[..], &[0]].concat().into()),
+                VERSION,
+                "the batch decision has 1 bytes after its last field",
+            ),
+            (
+                "version",
+                Some(saved.clone()),
+                "v2",
+                "the decided batch uses dedup version v1",
+            ),
+        ];
+        for (case, row, version, reason) in rows {
+            let store = Gated::default();
+            if let Some(row) = &row {
+                store.inner.write(segment, row.clone()).await?;
+            }
+            let never = pending::<Result<()>>();
+            let name = format!("{name}_{case}");
+            let Err(error) = recover(&dispatch, &owner, &store, &name, version, never).await else {
+                bail!("{case}: the recovery did not stop");
+            };
+            ensure!(
+                format!("{error:#}").contains(reason),
+                "{case}: the recovery stopped with {error:#}, not {reason}"
+            );
+            let writes = store.writes.load(Ordering::SeqCst);
+            ensure!(
+                writes == 0,
+                "{case}: the stopped recovery wrote the row {writes} times"
+            );
+            let kept = store.inner.read(segment).await?;
+            ensure!(kept == row, "{case}: the stopped recovery changed the row");
+        }
+
+        let store = Gated {
+            inner: dispatch.decisions.clone(),
+            ..Gated::default()
+        };
+        let never = pending::<Result<()>>();
+        recover(
+            &dispatch,
+            &owner,
+            &store,
+            &format!("{name}_last"),
+            VERSION,
+            never,
+        )
+        .await?;
+        let state = expect([&call()]);
+        let committed = dispatch.fixture.committed(state.keys()).await?;
+        ensure!(
+            committed == state,
+            "the committed state is {committed:?}, not {state:?}"
+        );
+        ensure!(
+            dispatch.fixture.recorded(EVENT).await?,
+            "the event has no dedup record"
+        );
+        Ok(())
+    })
+}
+
 /// Runs the first owner until `crash`. With `interrupt`, the next owner
 /// crashes in its recovery there. The last owner then recovers the batch.
 async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
@@ -165,7 +267,15 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
             };
             Ok::<_, color_eyre::Report>(held)
         };
-        let crashed = recover(&dispatch, &owner, &store, &format!("{name}_1"), stop).await?;
+        let crashed = recover(
+            &dispatch,
+            &owner,
+            &store,
+            &format!("{name}_1"),
+            VERSION,
+            stop,
+        )
+        .await?;
         let Some(held) = crashed else {
             bail!("the recovery finished before the crash");
         };
@@ -187,9 +297,16 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
 
     let before = store.writes.load(Ordering::SeqCst);
     let never = pending::<Result<()>>();
-    if recover(&dispatch, &owner, &store, &format!("{name}_2"), never)
-        .await?
-        .is_some()
+    if recover(
+        &dispatch,
+        &owner,
+        &store,
+        &format!("{name}_2"),
+        VERSION,
+        never,
+    )
+    .await?
+    .is_some()
     {
         bail!("the last recovery stopped");
     }
@@ -235,14 +352,16 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
 /// transaction gives an unresolved proof, the test checks that the row keeps
 /// its decision and then lets Kafka abort the transaction.
 ///
-/// When `stop` completes first, the recovery stops as at a crash, and the
-/// function returns what `stop` returned. Otherwise the recovery must
-/// succeed, and the function returns `None`.
+/// The owner derives dedup ids with `version`. When `stop` completes first,
+/// the recovery stops as at a crash, and the function returns what `stop`
+/// returned. Otherwise the recovery must succeed, and the function returns
+/// `None`.
 async fn recover<H>(
     dispatch: &Dispatch,
     broker: &Broker,
     store: &Gated,
     name: &str,
+    version: &str,
     stop: impl Future<Output = Result<H>>,
 ) -> Result<Option<H>> {
     let restarted = dispatch.fixture.restarted(name)?;
@@ -257,7 +376,7 @@ async fn recover<H>(
         transactions: &transactions,
         owner: Owner,
         prover: broker,
-        version: VERSION,
+        version,
         keyed: Keyed {
             cell: &restarted.cell,
             registry: restarted.registry,
