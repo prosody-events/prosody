@@ -8,7 +8,8 @@
 //! discards the call and settles calls 1 to k − 1, or the dispatch runs those
 //! records again as a shorter run. A split replays each record alone, in
 //! offset order, through the single-event path. A drain drops the rest of a
-//! run and the replays of a split, as the key manager drops its queue.
+//! run and the replays of a split, as the key manager drops its queue. A
+//! drain that starts during admission drops the run attempt.
 
 use std::error::Error;
 
@@ -190,7 +191,9 @@ where
         .state_manager
         .admit(key.clone(), services.timer_manager, services.shutdown_rx)
         .await;
-    if admission == Admission::Abandoned {
+    // A drain can start while admission waits.
+    let draining = *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
+    if admission == Admission::Abandoned || draining {
         for source in calls.into_sources() {
             source.abort().await;
         }

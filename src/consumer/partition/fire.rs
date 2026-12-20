@@ -83,7 +83,8 @@ pub(crate) async fn process_fire<T, S, M, P>(
             return;
         };
         firing = next;
-        if draining() || !admit().await {
+        // A drain can start while admission waits.
+        if draining() || !admit().await || draining() {
             firing.abort().await;
             return;
         }

@@ -25,6 +25,9 @@
 //!   record whose id the store holds or cannot read, and on a record whose id
 //!   repeats an id of the run. The fold reads the store here only for an id
 //!   that is not a known id.
+//! - The read and the call transition can wait, and a drain can start during
+//!   either wait. So the fold checks for a drain again after the transition.
+//!   No call starts after a drain starts.
 //!
 //! The calls that ran before a cut settle, and the rest starts a new attempt.
 //! Each call takes the dedup id of its record, and the gate stages the ids of
@@ -157,6 +160,9 @@ where
                 break Some(Stop::Cut(cut));
             }
             next_call(&context).await;
+            if run.draining() {
+                break Some(Stop::Cut(Cut::Draining));
+            }
             let index = rest.len() + 1;
             let (halt, result) = match step::<T>(call(record, id, run.demand(index)).await) {
                 AfterCall::Next(output) => {
