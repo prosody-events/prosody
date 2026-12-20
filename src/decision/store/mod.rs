@@ -1,11 +1,12 @@
-//! The segment row of the deduplication table.
+//! The segment rows of the `pending_sends` table.
 //!
 //! Each source partition that sends transactionally has one segment row. Its
-//! `pending` column holds the encoded [`Decision`] of the partition, or empty
-//! bytes when the partition is idle. The row has no TTL. Only the owner of the
-//! partition reads or writes it, through one [`DecisionWriter`]. The memory
-//! store and the Cassandra store share this contract.
+//! `recovery_data` column holds the encoded [`Decision`] of the partition, or
+//! empty bytes when the partition is idle. The row has no TTL. Only the owner
+//! of the partition reads or writes it, through one [`DecisionWriter`]. The
+//! memory store and the Cassandra store share this contract.
 
+use super::limits::Limits;
 use super::{Decision, DecodeError, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert, log_at};
 use crate::state::retry::DURABILITY_RETRY_DELAY;
@@ -28,14 +29,14 @@ pub(crate) trait DecisionStore: Send + Sync + 'static {
     /// The error of a store operation.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
-    /// Reads the `pending` column of the row at `key`, or `None` when the row
+    /// Reads the recovery data of the row at `key`, or `None` when the row
     /// does not exist.
     fn read(
         &self,
         key: SegmentKey,
     ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send;
 
-    /// Overwrites the `pending` column of the row at `key`, with no TTL.
+    /// Overwrites the recovery data of the row at `key`, with no TTL.
     fn write(
         &self,
         key: SegmentKey,
@@ -83,22 +84,23 @@ impl Update {
 
 impl<S: DecisionStore> DecisionWriter<S> {
     /// Reads the row of a segment that sends transactionally, once, when the
-    /// owner takes the partition.
+    /// owner takes the partition. `limits` are the limits of the client.
     ///
     /// # Errors
     ///
     /// Returns [`OpenError`] when the read fails, or when the row is missing,
-    /// corrupt, or in an unsupported format.
+    /// corrupt, in an unsupported format, or over `limits`.
     pub(crate) async fn open(
         store: S,
         key: SegmentKey,
+        limits: Limits,
     ) -> Result<(Self, Pending), OpenError<S::Error>> {
         let bytes = store.read(key).await.map_err(OpenError::Store)?;
         let bytes = bytes.ok_or(OpenError::Missing)?;
         let pending = if bytes.is_empty() {
             Pending::Idle
         } else {
-            Pending::Decided(Decision::decode(bytes)?)
+            Pending::Decided(Decision::decode(bytes, limits)?)
         };
         Ok((Self { store, key }, pending))
     }

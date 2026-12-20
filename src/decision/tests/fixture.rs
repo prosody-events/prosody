@@ -101,7 +101,11 @@ fn decision_format_2_frozen() -> Result<()> {
     let decision = decision()?;
     let bytes = decision.encode();
     assert_eq!(hex(&bytes), FROZEN, "the encoding changed");
-    assert_eq!(Decision::decode(bytes)?, decision, "the decoding changed");
+    assert_eq!(
+        Decision::decode(bytes, Limits::DEFAULT)?,
+        decision,
+        "the decoding changed"
+    );
     Ok(())
 }
 
@@ -187,6 +191,7 @@ fn decision() -> Result<Decision> {
         "1".into(),
         CompactDateTime::from(1_800_000_000),
         runs,
+        Limits::DEFAULT,
     )?)
 }
 

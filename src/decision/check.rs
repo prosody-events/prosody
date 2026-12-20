@@ -4,7 +4,7 @@
 //! functions, so the memory store and the Cassandra store reject the same
 //! bytes. A decision that a caller holds always satisfies them.
 
-use super::limits::{DECISION_BYTES, DESTINATIONS, RUNS, TRANSACTION};
+use super::limits::{DESTINATIONS, Limits, RUNS};
 use super::{Decision, Stage};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::{Offset, Partition, Topic};
@@ -12,15 +12,15 @@ use thiserror::Error;
 
 /// Checks the limits first and then the invariants, in the order that the
 /// decoder meets them.
-pub(super) fn check(decision: &Decision) -> Result<(), InvalidDecision> {
+pub(super) fn check(decision: &Decision, limits: Limits) -> Result<(), InvalidDecision> {
     let destinations = decision.destinations();
-    check_bytes(decision.size(&destinations))?;
+    check_bytes(decision.size(&destinations), limits)?;
     check_destinations(destinations.len())?;
     check_runs(decision.runs.len())?;
     let mut records = 0;
     for run in &decision.runs {
         records += run.outputs.len();
-        check_records(records)?;
+        check_records(records, limits)?;
     }
 
     if decision.runs.is_empty() {
@@ -59,9 +59,10 @@ pub(super) fn check(decision: &Decision) -> Result<(), InvalidDecision> {
 }
 
 /// Checks the size of an encoding.
-pub(super) fn check_bytes(len: usize) -> Result<(), InvalidDecision> {
-    if len > DECISION_BYTES {
-        return Err(InvalidDecision::Bytes(len));
+pub(super) fn check_bytes(len: usize, limits: Limits) -> Result<(), InvalidDecision> {
+    let limit = limits.decision();
+    if len > limit {
+        return Err(InvalidDecision::Bytes { len, limit });
     }
     Ok(())
 }
@@ -84,9 +85,10 @@ pub(super) fn check_runs(count: usize) -> Result<(), InvalidDecision> {
 
 /// Checks the count of outputs of the runs so far. Both paths check after
 /// each run, so they find the same count.
-pub(super) fn check_records(count: usize) -> Result<(), InvalidDecision> {
-    if count > TRANSACTION.records {
-        return Err(InvalidDecision::Records(count));
+pub(super) fn check_records(count: usize, limits: Limits) -> Result<(), InvalidDecision> {
+    let limit = limits.call().records;
+    if count > limit {
+        return Err(InvalidDecision::Records { count, limit });
     }
     Ok(())
 }
@@ -95,9 +97,14 @@ pub(super) fn check_records(count: usize) -> Result<(), InvalidDecision> {
 /// over a limit is the count that the check found.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub(crate) enum InvalidDecision {
-    /// The encoding exceeds [`DECISION_BYTES`].
-    #[error("a batch decision needs {0} bytes, more than the limit of {DECISION_BYTES}")]
-    Bytes(usize),
+    /// The encoding exceeds [`Limits::decision`].
+    #[error("a batch decision needs {len} bytes, more than the limit of {limit}")]
+    Bytes {
+        /// The size of the encoding.
+        len: usize,
+        /// The decision limit.
+        limit: usize,
+    },
     /// The distinct destinations exceed [`DESTINATIONS`].
     #[error("a batch sends to {0} topics, more than the limit of {DESTINATIONS}")]
     Destinations(usize),
@@ -105,9 +112,14 @@ pub(crate) enum InvalidDecision {
     #[error("a batch has {0} runs, more than the limit of {RUNS}")]
     Runs(usize),
     /// The outputs of the runs up to the first run over the limit exceed the
-    /// records of a [`TRANSACTION`].
-    #[error("a batch has at least {0} outputs, more than the limit of {max}", max = TRANSACTION.records)]
-    Records(usize),
+    /// records of one call.
+    #[error("a batch has at least {count} outputs, more than the limit of {limit}")]
+    Records {
+        /// The outputs of the runs up to the first run over the limit.
+        count: usize,
+        /// The records of one call.
+        limit: usize,
+    },
     /// The decision has no runs.
     #[error("a batch decision has no runs")]
     Empty,
