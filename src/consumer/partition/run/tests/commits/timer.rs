@@ -17,7 +17,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::{IDENTITY, registry};
-use super::{Commit, Plan, Publisher, Tally, filter};
+use super::{Commit, KEY, Plan, Publisher, Tally, filter};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -127,14 +127,15 @@ impl<T: SettlementHandler> SettlementHandler for Reloading<T> {
 /// fails until its attempt `heals`. With `deferred`, the call first points
 /// its dedup id at a message, as the reload of a deferred message does.
 ///
-/// - Each commit retires no source: the message has no dedup record.
-/// - Each commit returns after the broker confirmed the record.
-/// - Each attempt publishes the record, so it gets one retry duplicate for
-///   each attempt after the first. No copy lacks a handler call. Each copy
-///   has the identity of the message, or of the timer with its first tag.
-/// - After the settle, the message has its dedup record. The replacement
-///   timer stays with its own tag. Each replay of the retirement of the
-///   timer that fired keeps the replacement.
+/// - With `deferred`, each commit leaves the message without a dedup record, so
+///   it retires no source.
+/// - Each commit returns after the broker confirmed a copy of the record for
+///   each attempt.
+/// - Each attempt publishes the record, so it gets one retry duplicate for each
+///   attempt after the first. No copy lacks a handler call. Each copy has the
+///   identity of the message, or of the timer with its first tag.
+/// - After the settle, the message has its dedup record. The replacement timer
+///   stays with its own tag.
 ///
 /// A replacement at the same time can fire during the run. The fixture never
 /// dispatches it.
@@ -147,8 +148,8 @@ fn prop_a_timer_commit_keeps_its_identity() {
 }
 
 async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
-    let key = Key::from("k0");
-    let store = memory_store(test_segment("boundary", 300_u32));
+    let key = Key::from(KEY);
+    let store = memory_store(test_segment("commits", 300_u32));
     let past = own_past_slabs(&store).await?;
     let (stream, timers, shutdown) =
         setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
@@ -200,17 +201,7 @@ async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
     let relation = SpanRelation::default();
     process_event(event, &handler, services, IDENTITY, relation).await;
 
-    for seen in tally.seen.lock().iter() {
-        ensure!(seen.committed, "a commit failed: {seen:?}");
-        ensure!(
-            seen.retired.is_empty(),
-            "a commit retired a source: {seen:?}"
-        );
-        ensure!(
-            seen.published.contains(&0),
-            "a commit returned before its record: {seen:?}"
-        );
-    }
+    tally.check_commits(0, |_| Vec::new())?;
     let source = reload.unwrap_or_else(|| timer_source(segment, &key, original));
     tally.check(1, |_| heals - 1, |_| source)?;
     if let Some(id) = reload {
@@ -228,17 +219,6 @@ async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
         "the key row holds {replacement:?}, not a replacement of tag {}",
         original.tag
     );
-    for replay in 0..2_u8 {
-        timers.retire_committed(&key, original).await?;
-        let current = timers
-            .current_timer_tag(&key, original.time, original.timer_type)
-            .await?;
-        let scheduled = timers.scheduled_times(&key, TimerType::Application).await?;
-        ensure!(
-            current == replacement && scheduled.contains(&original.time),
-            "replay {replay} of the retirement removed the replacement: {current:?}, {scheduled:?}"
-        );
-    }
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
 }

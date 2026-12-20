@@ -18,7 +18,6 @@ use std::sync::Arc;
 use color_eyre::eyre::{Result, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::COUNT;
@@ -29,7 +28,9 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
-use crate::consumer::middleware::deduplication::{DeduplicationHandler, DeduplicationStore};
+use crate::consumer::middleware::deduplication::{
+    DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
+};
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::startup::FlushBudget;
@@ -48,7 +49,7 @@ const SENDS: &str = "notices";
 const KEY: &str = "k0";
 
 /// The dedup filter over the dedup store `D` and the leaf handler.
-type Filter<D> = DeduplicationHandler<LeafHandler<Publisher<D>, (), Producer>, D>;
+type Filter<D> = DeduplicationHandler<LeafHandler<Publisher, (), Producer>, D>;
 
 /// The commit that the committing call asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,14 +79,10 @@ struct Plan {
 struct Seen {
     /// The attempt of the committing call.
     attempt: usize,
-    /// Whether the commit returned `Ok`.
-    committed: bool,
     /// The indices of the events whose dedup id had a record.
     retired: Vec<usize>,
-    /// The tags of the records that the broker confirmed.
-    published: Vec<u8>,
-    /// The flushes that the producer started.
-    flushes: usize,
+    /// The tag and the identity of each record that the broker confirmed.
+    published: Vec<(u8, RecordId)>,
 }
 
 /// What the calls of the fixtures did, shared by every owner of the
@@ -93,48 +90,62 @@ struct Seen {
 #[derive(Clone, Default)]
 struct Tally {
     producer: Producer,
-    /// The event index of each handler call, in call order.
+    /// The event index of each handler call, in call order. Each call
+    /// publishes its record once: at its commit, or at the end of its
+    /// attempt.
     calls: Arc<Mutex<Vec<usize>>>,
-    /// The event index of each call that caused one publication of its
-    /// record: a commit that returned `Ok`, or a call without a commit that
-    /// returned `Ok`.
-    caused: Arc<Mutex<Vec<usize>>>,
     /// What each commit of the committing call saw.
     seen: Arc<Mutex<Vec<Seen>>>,
-    /// Notified when the committing call crashes.
-    crashed: Arc<Notify>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection and sends
 /// one record whose tag is the event index. The call of the event at
-/// `plan.at` then commits. A refused commit leaves the call to return `Ok`
-/// without it, so the end of the attempt publishes the record.
-/// A timer call first schedules a replacement at its own time.
+/// `plan.at` then commits. A timer call first schedules a replacement at its
+/// own time.
 #[derive(Clone)]
-struct Publisher<D> {
+struct Publisher {
     plan: Plan,
     /// The dedup id of each event, by index.
     ids: Arc<[Uuid]>,
-    dedup: D,
+    dedup: MemoryDeduplicationStore,
     tally: Tally,
 }
 
 impl Tally {
-    /// The handler calls of the event at `index`.
-    fn calls(&self, index: usize) -> usize {
-        self.calls
-            .lock()
-            .iter()
-            .filter(|&&call| call == index)
-            .count()
+    /// Checks what each commit of the call of the event at `at` saw. The
+    /// commit retired the events of `retired(attempt)`. The broker confirmed
+    /// the record of each earlier event, and one copy of its own record for
+    /// each attempt of the call.
+    fn check_commits(&self, at: usize, retired: impl Fn(usize) -> Vec<usize>) -> Result<()> {
+        let own = u8::try_from(at)?;
+        for seen in self.seen.lock().iter() {
+            let expected = retired(seen.attempt);
+            ensure!(
+                seen.retired == expected,
+                "a commit retired {:?}, expected {expected:?}",
+                seen.retired
+            );
+            let copies = seen.published.iter().filter(|(tag, _)| *tag == own).count();
+            ensure!(
+                copies == seen.attempt,
+                "a commit returned before the record of its attempt: {seen:?}"
+            );
+            for tag in 0..own {
+                ensure!(
+                    seen.published.iter().any(|(by, _)| *by == tag),
+                    "a commit returned before the record of event {tag}: {seen:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
-    /// Checks each event of `0..events` against the two counters.
+    /// Checks the copies of each record of the events `0..events`.
     ///
-    /// Every copy of a record has a handler call that caused it, so recovery
-    /// resent nothing. The calls of an event caused one publication and
-    /// `retries(index)` retry duplicates. `source(index)` is the send source
-    /// of the event: each copy carries the identity that it derives.
+    /// Each copy has a handler call, so recovery resent nothing. The event at
+    /// `index` has `retries(index)` retry duplicates. `source(index)` is the
+    /// send source of the event: each copy carries the identity that it
+    /// derives.
     fn check(
         &self,
         events: usize,
@@ -142,20 +153,19 @@ impl Tally {
         source: impl Fn(usize) -> Uuid,
     ) -> Result<()> {
         let published = self.producer.published();
-        let caused = self.caused.lock().clone();
+        let calls = self.calls.lock().clone();
         for index in 0..events {
             let tag = u8::try_from(index)?;
             let copies = published.iter().filter(|(by, _)| *by == tag).count();
-            let calls = caused.iter().filter(|&&by| by == index).count();
-            let resent = copies.checked_sub(calls);
+            let calls = calls.iter().filter(|&&by| by == index).count();
             ensure!(
-                resent == Some(0),
-                "event {index}: {copies} copies for {calls} calls that published, so a recovery \
-                 resent or lost its record"
+                copies == calls,
+                "event {index}: {copies} copies for {calls} calls, so a recovery resent or lost \
+                 its record"
             );
             ensure!(
-                calls.checked_sub(1) == Some(retries(index)),
-                "event {index}: {calls} calls published, expected {} retry duplicates",
+                calls == retries(index) + 1,
+                "event {index}: {calls} calls, expected {} retry duplicates",
                 retries(index)
             );
             let identity = identity(source(index), tag);
@@ -170,7 +180,7 @@ impl Tally {
     }
 }
 
-impl<D: DeduplicationStore + Clone> Publisher<D> {
+impl Publisher {
     /// Runs the call of the event at `index`.
     async fn call<C>(&self, context: C, index: usize) -> Result<usize, TestError>
     where
@@ -190,16 +200,12 @@ impl<D: DeduplicationStore + Clone> Publisher<D> {
             .send(Topic::from(SENDS), KEY, tag)
             .map_err(terminal)?;
         if index != self.plan.at {
-            self.tally.caused.lock().push(index);
             return Ok(index);
         }
 
-        let committed = match self.plan.commit {
-            Commit::Whole => context.commit().await.is_ok(),
-            Commit::Collection => count.commit().await.is_ok(),
-        };
-        if committed {
-            self.tally.caused.lock().push(index);
+        match self.plan.commit {
+            Commit::Whole => context.commit().await.map_err(terminal)?,
+            Commit::Collection => count.commit().await.map(drop).map_err(terminal)?,
         }
         let mut retired = Vec::with_capacity(self.ids.len());
         for (by, id) in self.ids.iter().enumerate() {
@@ -209,18 +215,10 @@ impl<D: DeduplicationStore + Clone> Publisher<D> {
         }
         self.tally.seen.lock().push(Seen {
             attempt,
-            committed,
             retired,
-            published: self.tally.producer.confirmed(),
-            flushes: self.tally.producer.flushes().len(),
+            published: self.tally.producer.published(),
         });
-        if !committed {
-            // The end of the attempt publishes the record instead.
-            self.tally.caused.lock().push(index);
-            return Ok(index);
-        }
         if self.plan.crash && attempt == 1 {
-            self.tally.crashed.notify_one();
             pending::<()>().await;
         }
         if attempt < self.plan.heals {
@@ -230,7 +228,7 @@ impl<D: DeduplicationStore + Clone> Publisher<D> {
     }
 }
 
-impl<D: DeduplicationStore + Clone> FallibleHandler for Publisher<D> {
+impl FallibleHandler for Publisher {
     type Error = TestError;
     type Output = usize;
     type Payload = Value;
@@ -282,7 +280,7 @@ impl<D: DeduplicationStore + Clone> FallibleHandler for Publisher<D> {
 
 /// The dedup filter over `dedup`, and the leaf handler over `publisher` with
 /// the producer of its tally.
-fn filter<D: DeduplicationStore + Clone>(publisher: Publisher<D>, dedup: D) -> Filter<D> {
+fn filter<D: DeduplicationStore>(publisher: Publisher, dedup: D) -> Filter<D> {
     let producer = publisher.tally.producer.clone();
     DeduplicationHandler {
         inner: LeafHandler::with_tables(publisher, (), producer, FlushBudget::DEFAULT),
