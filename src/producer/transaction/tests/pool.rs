@@ -138,30 +138,54 @@ async fn checkout_rechecks_ownership() -> Result<()> {
     Ok(())
 }
 
-/// Two runs of one partition share one transaction, and each run holds its
+/// The runs of one partition share one transaction, and each run holds its
 /// capacity until the transaction ends, by commit or by abort. Run A requests
-/// a lease while the only producer is busy. Run B reserves while A waits, and
-/// the lease joins its reservation after checkout. A batch larger than the
-/// whole capacity fails at once, and a send larger than its reservation fails.
+/// a lease while the only producer is busy. The other runs reserve while A
+/// waits, and the lease joins their reservations after checkout. A batch
+/// larger than the whole capacity fails at once, and a send larger than its
+/// reservation fails.
 ///
-/// Falsify: hold no permits in a reservation, drop the joined permits or skip
-/// the joined budget in `Reservation::join`, or skip the size check of
-/// `consume`.
+/// Falsify: grow the pool past its size, hold no permits in a reservation,
+/// drop the joined permits or skip the joined budget in `Reservation::join`,
+/// or skip the size check of `consume`.
 #[quickcheck]
-fn joined_reservations_hold_capacity_until_the_end(commit: bool) -> Result<()> {
+fn joined_reservations_hold_capacity_until_the_end(
+    runs: Vec<Vec<Option<u8>>>,
+    commit: bool,
+) -> Result<()> {
+    // At most four runs of three records. Run A has at least one record, so
+    // a send without its reservation fails.
+    let mut runs = runs
+        .into_iter()
+        .take(4)
+        .map(|run| run.into_iter().take(3).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    runs.resize_with(runs.len().max(2), Vec::new);
+    runs[0].push(Some(8));
+
+    let topic = Topic::from("orders");
+    let mut batch = Vec::new();
+    let mut ends = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter().enumerate() {
+        for (j, size) in run.iter().enumerate() {
+            batch.push(record(topic, &format!("r{i}-{j}"), size.map(usize::from)));
+        }
+        ends.push(batch.len());
+    }
+    let run = |i: usize| &batch[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
+
     let runtime = Builder::new_current_thread().enable_time().build()?;
     runtime.block_on(async {
         let script = Arc::new(Script::default());
         let capacity = Budget {
-            records: 2,
-            bytes: 128,
+            records: batch.len(),
+            bytes: 64 * 1024,
         };
         let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
-        let topic = Topic::from("orders");
-        let batch = [record(topic, "a", Some(8)), record(topic, "b", None)];
-        let (a, b) = batch.split_at(1);
 
-        let oversized = transactions.reserve(&[record(topic, "c", Some(128))]).await;
+        let oversized = transactions
+            .reserve(&[record(topic, "c", Some(capacity.bytes))])
+            .await;
         assert!(
             matches!(oversized, Err(CapacityError::Exceeded)),
             "{:?}",
@@ -173,11 +197,14 @@ fn joined_reservations_hold_capacity_until_the_end(commit: bool) -> Result<()> {
             .begin(transactions.reserve(&[]).await?)
             .await?;
         let requester = transactions.requester(Owner::default());
-        let mut waiting = pin!(requester.begin(transactions.reserve(a).await?));
-        assert!(poll!(waiting.as_mut()).is_pending(), "run A did not wait");
-        let reservation = transactions.reserve(b).await?;
+        let mut waiting = pin!(requester.begin(transactions.reserve(run(0)).await?));
+        assert!(poll!(waiting.as_mut()).is_pending(), "run A got a lease");
+        let mut reservations = Vec::with_capacity(runs.len());
+        for i in 1..runs.len() {
+            reservations.push(transactions.reserve(run(i)).await?);
+        }
 
-        let Err(unreserved) = busy.send(a).await else {
+        let Err(unreserved) = busy.send(run(0)).await else {
             bail!("a send exceeded its reservation");
         };
         assert!(
@@ -187,7 +214,10 @@ fn joined_reservations_hold_capacity_until_the_end(commit: bool) -> Result<()> {
         unreserved.abort().await?;
 
         let mut lease = waiting.await?;
-        lease.join(reservation);
+        assert_eq!(script.created(), 1, "run A did not wait for the producer");
+        for reservation in reservations {
+            lease.join(reservation);
+        }
         let late = [record(topic, "c", None)];
         let mut full = pin!(transactions.reserve(&late));
         assert!(poll!(full.as_mut()).is_pending(), "capacity ran over");

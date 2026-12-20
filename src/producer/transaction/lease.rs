@@ -4,10 +4,10 @@ use super::capacity::Reservation;
 use super::member::{Factory, Member, Members};
 use super::{Coordinates, SendError, TransactionError};
 use crate::batch::{EnqueueError, Record};
+use crate::otel::mark_failed;
 use deadpool::managed::Object;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use rdkafka::error::KafkaError;
+use smallvec::SmallVec;
 use std::fmt::{self, Debug, Formatter};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -83,8 +83,9 @@ impl<F: Factory> Lease<F> {
     /// coordinates of each record, in the order of `records`.
     ///
     /// It enqueues every record in call order before it waits for a delivery.
-    /// The idempotent producer keeps that order in each partition. Deliveries
-    /// can complete in any order, and each one fills the slot of its record.
+    /// The idempotent producer keeps that order in each partition. It then
+    /// waits for each delivery in call order. A failure marks the span of its
+    /// record failed.
     ///
     /// The send owns the lease. Only a send that delivers every record returns
     /// it, so a commit always follows a complete send. A cancelled send drops
@@ -118,27 +119,38 @@ impl<F: Factory> Lease<F> {
     }
 
     async fn deliver(&mut self, records: &[Record]) -> Result<Vec<Coordinates>, SendError> {
-        let held = self.held.as_mut().ok_or(SendError::Ended)?;
+        let held = self
+            .held
+            .as_mut()
+            .ok_or(SendError::Kafka(KafkaError::Canceled))?;
         held.reservation.consume(records)?;
 
-        let mut deliveries = FuturesUnordered::new();
-        for (index, record) in records.iter().enumerate() {
-            let delivery = match held.member.enqueue(record, &record.span()) {
-                Ok(delivery) => delivery,
-                Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => return Err(error),
-            };
-            deliveries.push(cooperative(
-                async move { (index, record.topic, delivery.await) },
-            ));
+        let mut deliveries = SmallVec::<[_; 1]>::with_capacity(records.len());
+        for record in records {
+            let span = record.span();
+            match held.member.enqueue(record, &span) {
+                Ok(delivery) => deliveries.push((record.topic, delivery, span)),
+                Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => {
+                    mark_failed(&span, &error);
+                    return Err(error);
+                }
+            }
         }
 
-        let mut coordinates = vec![None; records.len()];
-        while let Some((index, topic, delivered)) = deliveries.next().await {
-            let (partition, offset) = delivered?;
-            coordinates[index] = Some(Coordinates::new(topic, partition, offset)?);
+        let mut coordinates = Vec::with_capacity(records.len());
+        for (topic, delivery, span) in deliveries {
+            let placed = cooperative(delivery)
+                .await
+                .and_then(|(partition, offset)| Coordinates::new(topic, partition, offset));
+            match placed {
+                Ok(placed) => coordinates.push(placed),
+                Err(error) => {
+                    mark_failed(&span, &error);
+                    return Err(error);
+                }
+            }
         }
-        // Each slot is full: the loop above waits for every delivery.
-        Ok(coordinates.into_iter().flatten().collect())
+        Ok(coordinates)
     }
 
     /// Commits the transaction. If Kafka requires it, the transaction aborts

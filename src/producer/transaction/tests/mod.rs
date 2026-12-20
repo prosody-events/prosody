@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
@@ -71,8 +71,9 @@ enum Call {
 /// Creates scripted members.
 struct Scripts(Arc<Script>);
 
-/// A member that follows its script. It delivers record `n` of a send after
-/// the delay of `n`, at the next offset of the partition of its key.
+/// A member that follows its script. It delivers record `n` of a send at the
+/// delay of `n` after its enqueue, at the next offset of the partition of its
+/// key.
 struct ScriptedMember {
     n: usize,
     script: Arc<Script>,
@@ -179,8 +180,10 @@ impl Member for ScriptedMember {
             offsets[partition] += 1;
             offset
         };
+        // The delay starts at the enqueue, as a broker delivery does.
+        let delivered = Instant::now() + delay;
         Ok(async move {
-            sleep(delay).await;
+            sleep_until(delivered).await;
             Ok((partition as Partition, offset))
         })
     }

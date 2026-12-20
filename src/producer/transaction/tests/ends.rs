@@ -7,10 +7,9 @@ use crate::Topic;
 use crate::producer::transaction::{SendError, TransactionError};
 use color_eyre::Result;
 use color_eyre::eyre::{bail, ensure};
-use futures::{FutureExt, poll};
+use futures::FutureExt;
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Builder;
@@ -179,10 +178,11 @@ fn ends_keep_the_producer(stop: Stop) -> Result<()> {
         };
         timeout(Duration::from_secs(10), ending).await?;
 
-        let mut next = pin!(second.begin(transactions.reserve(&[]).await?));
-        assert!(poll!(next.as_mut()).is_pending(), "the end lost its lease");
+        let status = transactions.pool.status();
+        assert_eq!(status.available, 0, "the end returned its producer early");
         drop(hold);
-        next.await?.commit().await?;
+        let next = second.begin(transactions.reserve(&[]).await?).await?;
+        next.commit().await?;
         assert_eq!(script.created(), 1, "the end lost its producer");
         assert_eq!(
             script.calls_of(0),

@@ -15,8 +15,7 @@ mod tests;
 use crate::batch::Record;
 use crate::decision::limits::Budget;
 use crate::{Offset, Partition, Topic};
-use capacity::Capacity;
-use capacity::{CapacityError, Reservation};
+use capacity::{Capacity, CapacityError, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 use lease::{Held, Lease};
 use member::{Factory, Member, Members};
@@ -66,7 +65,8 @@ pub(crate) trait Ownership: Send + Sync {
 pub(crate) struct Transactions<F: Factory> {
     pool: Pool<Members<F>>,
     capacity: Arc<Capacity>,
-    config: TransactionConfiguration,
+    /// The transaction timeout of each producer.
+    timeout: Duration,
     _release: DropGuard,
 }
 
@@ -106,7 +106,7 @@ impl<F: Factory> Transactions<F> {
         Ok(Self {
             pool,
             capacity,
-            config,
+            timeout: config.timeout,
             _release: stop.drop_guard(),
         })
     }
@@ -132,7 +132,7 @@ impl<F: Factory> Transactions<F> {
             pool: self.pool.clone(),
             owner,
             request: Arc::default(),
-            timeout: self.config.timeout,
+            timeout: self.timeout,
         }
     }
 }
@@ -251,10 +251,6 @@ pub(crate) enum SendError {
     /// The records do not fit in the rest of the reservation of the lease.
     #[error("the records exceed the reservation of the transaction")]
     Unreserved,
-
-    /// The lease ended. Only its own end can observe it.
-    #[error("the transaction ended")]
-    Ended,
 }
 
 /// A transaction that did not end as requested.

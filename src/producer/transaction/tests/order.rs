@@ -13,11 +13,11 @@ use tokio::runtime::Builder;
 /// Each slot holds the coordinates of its own record. The partition of a
 /// record follows its key, and its offset is the count of earlier records of
 /// that partition in call order. Deliveries complete in the order of random
-/// delays, so a send that fills slots in delivery order, or enqueues out of
+/// delays, so a send that returns them in another order, or enqueues out of
 /// call order, fails.
 ///
-/// Falsify: push each delivery into the result in completion order, or
-/// enqueue the records in reverse.
+/// Falsify: wait for the deliveries in reverse, or enqueue the records in
+/// reverse.
 #[quickcheck]
 fn slots_keep_call_order(sends: Vec<(u8, Option<u8>)>, delays: Vec<u8>) -> Result<()> {
     let runtime = Builder::new_current_thread()
