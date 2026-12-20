@@ -3,7 +3,7 @@
 //! so the next head of the key can load. A record that a caller loads outside
 //! a fire keeps its permit.
 
-use std::future::pending;
+use std::future::{pending, ready};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -218,16 +218,16 @@ impl FallibleHandler for Keeper {
         self.call(ConsumerRecord::Excise(message)).await
     }
 
-    async fn on_timer<C>(
+    fn on_timer<C>(
         &self,
         _context: C,
         _trigger: Trigger,
         _demand_type: DemandType,
-    ) -> Result<(), TestError>
+    ) -> impl Future<Output = Result<(), TestError>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        Ok(())
+        ready(Ok(()))
     }
 
     async fn shutdown(self) {}
