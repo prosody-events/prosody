@@ -9,7 +9,11 @@ use super::{Ownership, SendError, TransactionConfiguration, Transactions};
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
 use crate::record::RecordId;
+use crate::test_util::captured_spans;
 use crate::{Offset, Partition, Topic};
+use opentelemetry::baggage::{Baggage, BaggageExt};
+use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
+use opentelemetry::{Context, KeyValue};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use std::collections::VecDeque;
@@ -25,11 +29,15 @@ use tracing::Span;
 mod broker;
 mod ends;
 mod idle;
+mod measure;
 mod order;
 mod pool;
 
 /// The partitions of the scripted topic.
 const PARTITIONS: usize = 3;
+
+/// The source system of the scripted members.
+const SOURCE: &str = "scripted";
 
 /// The shared script and log of the scripted members of one pool.
 #[derive(Default)]
@@ -47,6 +55,11 @@ struct Script {
     hold: RwLock<()>,
     /// Notified when a commit or an abort starts.
     ending: Notify,
+    /// Each member waits to read it when it drops. A test holds its write
+    /// lock to stop the close.
+    close: RwLock<()>,
+    /// Notified when a member starts to close.
+    closing: Notify,
     /// Each call, with the number of its member.
     calls: Mutex<Vec<(usize, Call)>>,
     /// The delay of each delivery, by the sequence of its enqueue.
@@ -127,6 +140,10 @@ impl Factory for Scripts {
             offsets: Mutex::new([0; PARTITIONS]),
         })
     }
+
+    fn source_system(&self) -> &str {
+        SOURCE
+    }
 }
 
 impl ScriptedMember {
@@ -140,6 +157,17 @@ impl ScriptedMember {
             Some(Scripted::Retriable) => Err(Failure::Retriable(KafkaError::Canceled)),
             Some(Scripted::Abortable) => Err(Failure::Abortable(KafkaError::Canceled)),
             Some(Scripted::Unknown) => Err(Failure::Unknown(KafkaError::Canceled)),
+        }
+    }
+}
+
+impl Drop for ScriptedMember {
+    fn drop(&mut self) {
+        self.script.closing.notify_one();
+        // A drop on a runtime thread never waits: only a test that holds the
+        // lock stops a close, and that close runs on a blocking thread.
+        if self.script.close.try_read().is_err() {
+            drop(self.script.close.blocking_read());
         }
     }
 }
@@ -223,6 +251,34 @@ fn pool(size: u16, script: &Arc<Script>) -> color_eyre::Result<Transactions<Scri
         Scripts(script.clone()),
         config(size, CLIENT),
     )?)
+}
+
+/// A trace context with a sampled remote parent, the trace state
+/// `vendor=v{state}`, and one baggage entry for each of `baggage`.
+fn remote_context(state: u8, baggage: &[String]) -> color_eyre::Result<Context> {
+    let parent = SpanContext::new(
+        TraceId::from(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef_u128),
+        SpanId::from(0x1122_3344_5566_7788_u64),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::from_key_value([("vendor", format!("v{state}"))])?,
+    );
+    let baggage = baggage
+        .iter()
+        .enumerate()
+        .map(|(n, value)| KeyValue::new(format!("k{n}"), value.clone()))
+        .collect::<Baggage>();
+    Ok(Context::new()
+        .with_remote_span_context(parent)
+        .with_baggage(baggage))
+}
+
+/// Runs `f` under a subscriber with an `OpenTelemetry` layer, so each span
+/// has a valid trace context.
+fn traced(f: impl FnOnce() -> color_eyre::Result<()>) -> color_eyre::Result<()> {
+    let mut outcome = Ok(());
+    captured_spans(|| outcome = f());
+    outcome
 }
 
 /// A record of `key` on `topic`, with a payload of `size` bytes, or an excise.

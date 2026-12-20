@@ -33,17 +33,24 @@ pub(crate) struct Lease<F: Factory> {
 }
 
 /// What a lease holds until its transaction ends.
-pub(super) struct Held<F: Factory> {
-    pub(super) member: F::Member,
+struct Held<F: Factory> {
+    member: F::Member,
     /// The pool slot of the member. It stays empty while the lease holds the
     /// member.
-    pub(super) slot: Object<Members<F>>,
-    /// The client capacity of the records of the transaction.
-    pub(super) reservation: Reservation,
-    /// The one request of the source partition.
-    pub(super) request: OwnedMutexGuard<()>,
+    slot: Object<Members<F>>,
+    /// What the caller of the checkout adds. `None` only in a lease that no
+    /// caller took.
+    claim: Option<Claim>,
     /// The longest time to retry a retriable commit or abort.
-    pub(super) timeout: Duration,
+    timeout: Duration,
+}
+
+/// What the caller of a checkout holds for the transaction.
+struct Claim {
+    /// The client capacity of the records of the transaction.
+    reservation: Reservation,
+    /// The one request of the source partition.
+    _request: OwnedMutexGuard<()>,
 }
 
 /// A failed commit or abort, by what the lease does next.
@@ -75,8 +82,26 @@ enum End {
 }
 
 impl<F: Factory> Lease<F> {
-    pub(super) fn new(held: Held<F>) -> Self {
-        Self { held: Some(held) }
+    /// A lease of `member` in `slot` with no claim yet.
+    pub(super) fn new(member: F::Member, slot: Object<Members<F>>, timeout: Duration) -> Self {
+        Self {
+            held: Some(Held {
+                member,
+                slot,
+                claim: None,
+                timeout,
+            }),
+        }
+    }
+
+    /// Adds the reservation and the request of the caller of the checkout.
+    pub(super) fn claim(&mut self, reservation: Reservation, request: OwnedMutexGuard<()>) {
+        if let Some(held) = &mut self.held {
+            held.claim = Some(Claim {
+                reservation,
+                _request: request,
+            });
+        }
     }
 
     /// Sends `records` in the transaction. Returns the lease and the
@@ -113,8 +138,8 @@ impl<F: Factory> Lease<F> {
     /// because the reservation already holds its capacity. That capacity
     /// stays reserved until the transaction ends, by commit or by abort.
     pub(crate) fn join(&mut self, reservation: Reservation) {
-        if let Some(held) = &mut self.held {
-            held.reservation.join(reservation);
+        if let Some(claim) = self.held.as_mut().and_then(|held| held.claim.as_mut()) {
+            claim.reservation.join(reservation);
         }
     }
 
@@ -123,7 +148,11 @@ impl<F: Factory> Lease<F> {
             .held
             .as_mut()
             .ok_or(SendError::Kafka(KafkaError::Canceled))?;
-        held.reservation.consume(records)?;
+        held.claim
+            .as_mut()
+            .ok_or(SendError::Unreserved)?
+            .reservation
+            .consume(records)?;
 
         let mut deliveries = SmallVec::<[_; 1]>::with_capacity(records.len());
         for record in records {
@@ -236,8 +265,7 @@ impl<F: Factory> Held<F> {
         let Self {
             member,
             mut slot,
-            reservation,
-            request,
+            claim,
             timeout,
         } = self;
         let result = resolve(&member, end, timeout);
@@ -246,7 +274,7 @@ impl<F: Factory> Held<F> {
         } else {
             slot.put(member);
         }
-        drop((slot, reservation, request));
+        drop((slot, claim));
         result
     }
 }

@@ -1,10 +1,13 @@
 //! Idle producers leave the pool, so it shrinks to zero, and it creates
-//! producers again on demand.
+//! producers again on demand. A producer that leaves counts against the pool
+//! size until it has closed.
 
 use super::{Owner, Script, pool};
 use crate::producer::transaction::member::IDLE;
 use color_eyre::Result;
 use futures::future::join_all;
+use futures::poll;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -62,5 +65,44 @@ async fn idle_producers_expire_after_a_burst() -> Result<()> {
         "the empty pool did not create a producer"
     );
     assert_eq!(status().size, 1);
+    Ok(())
+}
+
+/// A producer that the scan removes keeps its place in the pool until it has
+/// closed. A request during the close waits, and then creates a producer.
+///
+/// Paused time drives the scan.
+///
+/// Falsify: create a producer without a permit, or release the permit before
+/// the producer closes.
+#[tokio::test(start_paused = true)]
+async fn closing_producers_keep_their_place() -> Result<()> {
+    let script = Arc::new(Script::default());
+    let transactions = pool(1, &script)?;
+    let requester = transactions.requester(Owner::default());
+    requester
+        .begin(transactions.reserve(&[]).await?)
+        .await?
+        .commit()
+        .await?;
+
+    let close = script.close.write().await;
+    script.closing.notified().await;
+    assert_eq!(
+        transactions.pool.status().size,
+        0,
+        "the scan kept the producer"
+    );
+    assert_eq!(
+        transactions.pool.manager().producers.available_permits(),
+        0,
+        "a closing producer left its place"
+    );
+
+    let mut next = pin!(requester.begin(transactions.reserve(&[]).await?));
+    drop(poll!(next.as_mut()));
+    drop(close);
+    next.await?.commit().await?;
+    assert_eq!(script.created(), 2, "the request reused a closed producer");
     Ok(())
 }

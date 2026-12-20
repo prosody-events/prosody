@@ -157,6 +157,56 @@ impl Record {
         context_with_parent(&span, self.context.clone());
         span
     }
+
+    /// The bytes of the record before compression: its key, its value, and
+    /// the name and value of each header that `ProsodyProducer::record` adds
+    /// for `source_system`.
+    ///
+    /// It always counts a trace parent and a trace state, because the send
+    /// span can start a trace that the call context lacks, and a reservation
+    /// must never undercount.
+    // The transactional producer measures records with it. Until the consumer
+    // sends transactions, only its tests compile it.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self, source_system: &str) -> usize {
+        use crate::SOURCE_SYSTEM_HEADER;
+        use crate::propagator::new_propagator;
+        use crate::record::RECORD_ID_HEADER;
+        use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
+        use std::sync::LazyLock;
+
+        const TRACEPARENT: &str = "traceparent";
+        const TRACEPARENT_VALUE: usize = 55;
+        const TRACESTATE: &str = "tracestate";
+        static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_propagator);
+
+        /// Counts the bytes of each header that a propagator sets.
+        #[derive(Default)]
+        struct Count {
+            bytes: usize,
+            parent: bool,
+        }
+
+        impl Injector for Count {
+            fn set(&mut self, key: &str, value: String) {
+                self.bytes += key.len() + value.len();
+                self.parent |= key == TRACEPARENT;
+            }
+        }
+
+        let mut trace = Count::default();
+        PROPAGATOR.inject_context(&self.context, &mut trace);
+        if !trace.parent {
+            trace.bytes += TRACEPARENT.len() + TRACEPARENT_VALUE + TRACESTATE.len();
+        }
+        self.key.len()
+            + self.payload.as_ref().map_or(0, |payload| payload.len())
+            + SOURCE_SYSTEM_HEADER.len()
+            + source_system.len()
+            + RECORD_ID_HEADER.len()
+            + self.id.as_str().len()
+            + trace.bytes
+    }
 }
 
 impl Sends {

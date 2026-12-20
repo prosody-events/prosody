@@ -21,6 +21,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::Span;
@@ -73,6 +74,10 @@ pub(crate) trait Factory: Send + Sync + 'static {
     ///
     /// Returns the error of the creation or of the initialization.
     fn create(&self, n: usize) -> KafkaResult<Self::Member>;
+
+    /// The source system that each record of its members carries in a
+    /// header.
+    fn source_system(&self) -> &str;
 }
 
 /// One place in the pool.
@@ -84,6 +89,8 @@ pub(crate) struct Slot<M> {
     member: Option<M>,
     /// When the member last returned to the slot.
     returned: Instant,
+    /// The permit of the producer of the slot. It drops after the member.
+    _permit: OwnedSemaphorePermit,
 }
 
 /// The deadpool manager of the members of one client.
@@ -91,6 +98,11 @@ pub(crate) struct Members<F> {
     factory: Arc<F>,
     /// The number of the next member.
     next: AtomicUsize,
+    /// One permit for each producer that can exist. A producer holds its
+    /// permit from before its creation until it has closed, so the client
+    /// never holds more producers than the pool size. That includes the
+    /// producers that the pool removed and that still close.
+    pub(super) producers: Arc<Semaphore>,
 }
 
 /// Creates transactional Kafka producers with the client's producer settings.
@@ -125,10 +137,12 @@ impl<M> Slot<M> {
 }
 
 impl<F> Members<F> {
-    pub(super) fn new(factory: F) -> Self {
+    /// The members that `factory` creates, at most `size` at once.
+    pub(super) fn new(factory: F, size: usize) -> Self {
         Self {
             factory: Arc::new(factory),
             next: AtomicUsize::new(0),
+            producers: Arc::new(Semaphore::new(size)),
         }
     }
 }
@@ -137,16 +151,27 @@ impl<F: Factory> Manager for Members<F> {
     type Error = KafkaError;
     type Type = Slot<F::Member>;
 
+    /// A cancelled creation runs to the end on its blocking thread. That
+    /// thread then drops the slot, so the permit returns only after the
+    /// producer has closed.
     async fn create(&self) -> Result<Slot<F::Member>, KafkaError> {
+        let permit = self
+            .producers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| KafkaError::Canceled)?;
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let factory = self.factory.clone();
-        let member = spawn_blocking(move || factory.create(n))
-            .await
-            .map_err(|_| KafkaError::Canceled)??;
-        Ok(Slot {
-            member: Some(member),
-            returned: Instant::now(),
+        spawn_blocking(move || {
+            Ok(Slot {
+                member: Some(factory.create(n)?),
+                returned: Instant::now(),
+                _permit: permit,
+            })
         })
+        .await
+        .map_err(|_| KafkaError::Canceled)?
     }
 
     fn recycle(
@@ -203,6 +228,10 @@ impl<C: Codec> Factory for KafkaFactory<C> {
             telemetry: self.telemetry.clone(),
             _codec: PhantomData,
         })
+    }
+
+    fn source_system(&self) -> &str {
+        &self.source_system
     }
 }
 

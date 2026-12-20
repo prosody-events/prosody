@@ -18,7 +18,8 @@ const SCAN: Duration = Duration::from_secs(60);
 /// Each scan keeps an idle slot only if [`Slot::active`](super::member::Slot)
 /// holds for it. So it removes empty slots and producers idle for five
 /// minutes. It compares under the pool lock, and drops the removed producers
-/// on a blocking thread, because a producer can block while it drops. The
+/// on a blocking thread, because a producer can block while it drops. A
+/// removed producer counts against the pool size until it has closed. The
 /// next scan starts only after the drop.
 ///
 /// At the stop, it removes every idle producer and closes the pool and
