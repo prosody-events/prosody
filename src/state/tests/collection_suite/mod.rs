@@ -39,8 +39,8 @@
 //! entirely in the descriptor layer above it.
 
 use super::cell_suite::{MAX_TRACE_OPS, MemoryDeduplicationStore, capped_vec};
-use super::support::CountingCellStore;
 use super::support::assert_no_settlement_residue;
+use super::support::{CountingCellStore, MemorySession, memory_session};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
@@ -102,12 +102,8 @@ const INTERLEAVE_HANG_GUARD: Duration = Duration::from_secs(30);
 /// collections take the chunked point-get arm.
 const INTERLEAVE_SEED: usize = 20;
 
-/// The per-partition backend for the suites: a memory cell store and dedup
-/// store, behind the standard [`PartitionBackend`] bundle.
-type SuiteBackend = MemoryBackend<MemoryDeduplicationStore, MemoryCellStore>;
-
 /// The real per-event session the handles bind over.
-type SuiteSession = KeyedStateSession<SuiteBackend, MemoryLoader<Value>>;
+type SuiteSession = MemorySession<MemoryCellStore>;
 
 /// The bounded key space the Map trace ranges over — small and spanning the
 /// sign boundary so re-inserts, removes, and ordered scans across negative and
@@ -133,9 +129,7 @@ const CAP_POOL: [usize; 4] = [1, 2, 3, 4];
 /// The bounded key-window width the map key-scan holes property ranges over.
 const MAX_MAP_KEY_WINDOW: usize = 8;
 
-/// Builds a fresh session for one event over the shared warm backing. Dropped
-/// senders are fine — `watch::Receiver::borrow` keeps returning the last value,
-/// so the session reads as non-terminated.
+/// Builds a fresh session for one event over the shared warm backing.
 fn make_session(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -157,21 +151,14 @@ fn make_session_with_dirty(
     event: EventRef,
     dirty: Arc<DirtyStore>,
 ) -> SuiteSession {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts::<SuiteBackend, _> {
-        cell: MemoryCellStore::new(cells.clone()),
-        dirty,
-        dedup: dedup.clone(),
-        loader: MemoryLoader::new(),
-        registry: registry.clone(),
-        state_key: state_key.clone(),
+    memory_session(
+        MemoryCellStore::new(cells.clone()),
+        dedup.clone(),
+        registry,
+        state_key,
         event,
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    })
+        dirty,
+    )
 }
 
 /// Registers `name` under `def` and returns the registry and collection

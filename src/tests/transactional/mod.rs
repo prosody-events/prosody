@@ -1,8 +1,8 @@
 //! Fixtures for transactional Kafka sends.
 //!
-//! A `read_committed` consumer must see a transactional send only after every
-//! state promotion of its batch finishes. These fixtures run the memory cell
-//! store and a real Kafka topic. The oracle computes what a correct run
+//! A transactional send must stay hidden until every state promotion of its
+//! batch finishes. These fixtures hold each promotion at a gate over the
+//! memory cell store. The oracle computes the state that a correct run
 //! leaves, so a fixture compares the real run with it.
 
 mod fixture;

@@ -1,26 +1,24 @@
-//! The pieces that the checks share: an output partition with a
-//! `read_committed` reader, and a pipeline client.
+//! An output partition, a `read_committed` reader of it, and the count of its
+//! Kafka transaction markers.
 
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
-use crate::common::{test_cassandra_config, test_peer_config};
 use color_eyre::eyre::{Result, eyre};
+use prosody::Topic;
 use prosody::admin::ProsodyAdminClient;
-use prosody::consumer::ConsumerConfiguration;
-use prosody::high_level::mode::Mode;
-use prosody::high_level::{CassandraHighLevelClient, ClientHandler, ConsumerBuilders};
-use prosody::producer::ProducerConfiguration;
-use prosody::{EventIdentity, Topic};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Message, Offset, TopicPartitionList};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::task::block_in_place;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 /// The hang-guard of each wait. It detects a hang and is never the assertion.
 pub(crate) const GUARD: Duration = Duration::from_mins(1);
+
+/// The key of the record that ends a marker count.
+const SENTINEL: &str = "sentinel";
 
 /// A one-partition output topic and a reader of it that sees only committed
 /// records.
@@ -28,6 +26,8 @@ pub(crate) struct Output {
     pub(crate) topic: Topic,
     admin: &'static ProsodyAdminClient,
     reader: StreamConsumer,
+    /// The data records that the reader returned.
+    read: i64,
 }
 
 impl Output {
@@ -48,14 +48,16 @@ impl Output {
             topic,
             admin,
             reader,
+            read: 0,
         })
     }
 
     /// The key and the payload of the next committed record.
-    pub(crate) async fn next(&self) -> Result<(String, Value)> {
+    pub(crate) async fn next(&mut self) -> Result<(String, Value)> {
         let message = timeout(GUARD, self.reader.recv())
             .await
             .map_err(|_| eyre!("no output record arrived"))??;
+        self.read += 1;
         let key = String::from_utf8(message.key().unwrap_or_default().to_vec())?;
         let bytes = message
             .payload()
@@ -63,45 +65,31 @@ impl Output {
         Ok((key, serde_json::from_slice(bytes)?))
     }
 
-    /// The offset span of the partition: its data records plus its control
-    /// markers. Each Kafka transaction writes one control marker.
-    pub(crate) fn span(&self) -> Result<i64> {
-        let (low, high) = block_in_place(|| self.reader.fetch_watermarks(&self.topic, 0, GUARD))?;
-        Ok(high - low)
+    /// The Kafka transaction markers on the partition. Call it after every
+    /// writer stops.
+    ///
+    /// Each transaction writes one control marker, which takes an offset and
+    /// never reaches a reader. The count writes a sentinel record, reads up
+    /// to it, and subtracts every data record read from the sentinel offset.
+    pub(crate) async fn markers(&mut self) -> Result<i64> {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", BOOTSTRAP)
+            .create()?;
+        let record = FutureRecord::to(&self.topic)
+            .partition(0)
+            .key(SENTINEL)
+            .payload("{}");
+        let sentinel = producer
+            .send(record, GUARD)
+            .await
+            .map_err(|(error, _)| error)?
+            .offset;
+        while self.next().await?.0 != SENTINEL {}
+        Ok(sentinel + 1 - self.read)
     }
 
     /// Deletes the output topic.
     pub(crate) async fn close(self) -> Result<()> {
         Ok(self.admin.delete_topic(&self.topic).await?)
     }
-}
-
-/// A Cassandra pipeline client for `sources`, in a fresh consumer group.
-pub(crate) async fn client<T>(sources: &[Topic]) -> Result<CassandraHighLevelClient<T>>
-where
-    T: ClientHandler,
-    T::Payload: EventIdentity + Clone,
-{
-    let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .source_system("tx-check");
-    let mut consumer = ConsumerConfiguration::builder();
-    consumer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .group_id(Uuid::new_v4().to_string())
-        .probe_port(None)
-        .subscribed_topics(sources.iter().map(Topic::to_string).collect::<Vec<_>>());
-    let consumers = ConsumerBuilders {
-        consumer,
-        peer: test_peer_config()?,
-        ..ConsumerBuilders::new()?
-    };
-    Ok(Box::pin(CassandraHighLevelClient::new(
-        test_cassandra_config(),
-        Mode::Pipeline,
-        &mut producer,
-        &consumers,
-    ))
-    .await?)
 }

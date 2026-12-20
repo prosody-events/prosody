@@ -1,14 +1,15 @@
-//! The cost baseline of sends: a pipeline client under three
-//! workloads with the same state change per message.
+//! The cost baseline of sends: a pipeline client under three workloads with
+//! the same state change per message.
 //!
 //! - `Ordinary`: the handler sends one record directly and waits for it.
 //! - `Empty`: the handler sends nothing, so its flush has no held send.
 //! - `Held`: the handler holds one send, which the end of the attempt flushes.
 //!
-//! Each run counts the Kafka transactions on the output partition: its offset
-//! span minus its data records, which is the count of control markers. None
-//! may exist for these workloads. The run also measures throughput and the
-//! p99 visibility of the output to a `read_committed` reader.
+//! Each run counts the Kafka transaction markers on the output partition. None
+//! may exist for these workloads. A control run first commits one transaction
+//! with a raw producer, which proves that the count sees a marker. Each run
+//! also measures throughput and the p99 visibility of the output to a
+//! `read_committed` reader.
 //!
 //! The timed window starts at the first settle, so topic creation and the
 //! consumer group join stay outside it. A discarded warm-up run first opens
@@ -18,32 +19,34 @@
 //! on the machine, so that other tests do not change its times. Set
 //! `PROSODY_LOG=transactional=info` to see the numbers.
 
-use crate::common::TEST_RUNTIME;
-use crate::common::integration_test_count_or;
+use crate::common::client::pipeline_client;
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
-use crate::output::{GUARD, Output, client};
-use color_eyre::eyre::{Result, ensure, eyre};
+use crate::common::{TEST_RUNTIME, integration_test_count_or};
+use crate::output::{GUARD, Output};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::try_join;
 use futures::{StreamExt, TryStreamExt, stream};
-use prosody::JsonCodec;
-use prosody::Topic;
 use prosody::codec::{JsonCodecError, UnitCodec};
 use prosody::consumer::event_context::{EventContext, StateAccessError};
 use prosody::consumer::message::ConsumerMessage;
 use prosody::consumer::middleware::FallibleHandler;
 use prosody::consumer::{DemandType, Keyed};
 use prosody::error::{ClassifyError, ErrorCategory};
-use prosody::high_level::{ClientHandler, Codecs};
+use prosody::high_level::{CassandraHighLevelClient, ClientHandler, Codecs};
 use prosody::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
 use prosody::state::descriptor::{CellStateError, Registered, ValueDescriptor, value_state};
 use prosody::telemetry::Telemetry;
 use prosody::timers::Trigger;
 use prosody::tracing::init_test_logging;
+use prosody::{JsonCodec, Topic};
+use rdkafka::config::ClientConfig;
+use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use serde_json::{Value, json};
 use std::future::{Future, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::task::block_in_place;
 use tokio::time::timeout;
 use tracing::{debug, info};
 use uuid::Uuid;
@@ -73,8 +76,12 @@ struct Writer {
     output: Topic,
     direct: ProsodyProducer<JsonCodec>,
     ledger: Registered<ValueDescriptor>,
-    settled: Sender<Instant>,
+    settled: Sender<Settle>,
 }
+
+/// The end of one handler call: its settle time, or the category of its
+/// error.
+type Settle = Result<Instant, ErrorCategory>;
 
 /// The measurements of one workload.
 #[derive(Debug)]
@@ -83,8 +90,8 @@ struct Measurement {
     throughput: f64,
     /// The p99 time from the send call to the `read_committed` reader.
     visibility_p99: Option<Duration>,
-    /// The control markers on the output partition.
-    transactions: i64,
+    /// The transaction markers on the output partition.
+    markers: i64,
 }
 
 /// A failure of the baseline handler.
@@ -155,11 +162,14 @@ impl FallibleHandler for Writer {
         ready(Ok(()))
     }
 
-    async fn after_commit<C>(&self, _context: C, _result: Result<(), WriterError>)
+    async fn after_commit<C>(&self, _context: C, result: Result<(), WriterError>)
     where
         C: EventContext<Payload = Value>,
     {
-        if let Err(error) = self.settled.send(Instant::now()).await {
+        let settle = result
+            .map(|()| Instant::now())
+            .map_err(|error| error.classify_error());
+        if let Err(error) = self.settled.send(settle).await {
             debug!(%error, "the measurement stopped before this settle");
         }
     }
@@ -188,6 +198,12 @@ impl ClassifyError for WriterError {
 fn baseline_adds_no_transactions() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
+        let control = Box::pin(control_markers()).await?;
+        ensure!(
+            control == 1,
+            "the count saw {control} markers of one transaction"
+        );
+
         let records = integration_test_count_or(RECORDS);
         Box::pin(measure(Workload::Held, RECORDS)).await?;
         for workload in [Workload::Ordinary, Workload::Empty, Workload::Held] {
@@ -197,11 +213,11 @@ fn baseline_adds_no_transactions() -> Result<()> {
                 records,
                 throughput = measurement.throughput,
                 visibility_p99 = ?measurement.visibility_p99,
-                transactions = measurement.transactions,
+                markers = measurement.markers,
                 "send baseline"
             );
             ensure!(
-                measurement.transactions == 0,
+                measurement.markers == 0,
                 "{workload:?} added Kafka transactions: {measurement:?}"
             );
         }
@@ -209,25 +225,87 @@ fn baseline_adds_no_transactions() -> Result<()> {
     })
 }
 
-/// Runs `records` source records through a fresh client for `workload`. The
-/// source and output topics are deleted on every path.
-async fn measure(workload: Workload, records: u64) -> Result<Measurement> {
-    let (source, admin) = create_topic_with_partitions(1).await?;
-    let output = Output::open().await?;
-    let measured = Box::pin(run(workload, records, source, &output)).await;
-    output.close().await?;
-    admin.delete_topic(&source).await?;
-    measured
+/// Commits one record in one transaction with a raw producer, and counts the
+/// markers on its partition.
+async fn control_markers() -> Result<i64> {
+    let mut output = Output::open().await?;
+    let counted = async {
+        let topic = output.topic.to_string();
+        block_in_place(|| {
+            let producer: BaseProducer = ClientConfig::new()
+                .set("bootstrap.servers", BOOTSTRAP)
+                .set("transactional.id", &topic)
+                .create()?;
+            producer.init_transactions(GUARD)?;
+            producer.begin_transaction()?;
+            producer
+                .send(
+                    BaseRecord::to(&topic)
+                        .partition(0)
+                        .key("control")
+                        .payload("{}"),
+                )
+                .map_err(|(error, _)| error)?;
+            producer.commit_transaction(GUARD)?;
+            Ok::<_, color_eyre::Report>(())
+        })?;
+        output.markers().await
+    }
+    .await;
+    let closed = output.close().await;
+    let markers = counted?;
+    closed?;
+    Ok(markers)
 }
 
-/// Writes the source records, subscribes a client, and measures the run.
+/// Runs `records` source records through a fresh client for `workload`. The
+/// source and output topics are deleted on every path that creates them.
+async fn measure(workload: Workload, records: u64) -> Result<Measurement> {
+    let (source, admin) = create_topic_with_partitions(1).await?;
+    let measured: Result<Measurement> = async {
+        let mut output = Output::open().await?;
+        let measured = Box::pin(run(workload, records, source, &mut output)).await;
+        let closed = output.close().await;
+        let measured = measured?;
+        closed?;
+        Ok(measured)
+    }
+    .await;
+    let deleted = admin.delete_topic(&source).await;
+    let measured = measured?;
+    deleted?;
+    Ok(measured)
+}
+
+/// Writes the source records, runs a client over them, and counts the
+/// markers after the client stops.
 async fn run(
     workload: Workload,
     records: u64,
     source: Topic,
-    output: &Output,
+    output: &mut Output,
 ) -> Result<Measurement> {
-    let client = client::<Writer>(&[source]).await?;
+    let client = pipeline_client::<Writer>(&[source]).await?;
+    let timed = Box::pin(timed(&client, workload, records, source, output)).await;
+    let stopped = client.shutdown().await;
+    let (throughput, visibility_p99) = timed?;
+    stopped?;
+    Ok(Measurement {
+        throughput,
+        visibility_p99,
+        markers: output.markers().await?,
+    })
+}
+
+/// Writes the source records, subscribes `client`, and returns the
+/// throughput and the p99 visibility.
+async fn timed(
+    client: &CassandraHighLevelClient<Writer>,
+    workload: Workload,
+    records: u64,
+    source: Topic,
+    output: &mut Output,
+) -> Result<(f64, Option<Duration>)> {
     let ledger = client.register(value_state("tx_ledger")).await?;
     let (settled, mut settles) = channel(usize::try_from(records)?);
     let writer = Writer {
@@ -248,52 +326,36 @@ async fn run(
         .map(|seq| {
             let payload = json!({ "id": Uuid::new_v4().to_string(), "seq": seq });
             let key = format!("key-{}", seq % KEYS);
-            let client = &client;
             async move { client.send(source, &key, payload).await }
         })
         .buffer_unordered(SENDS)
         .try_collect::<()>()
         .await?;
 
-    let measured = async {
-        client.subscribe(writer).await?;
-        let visibility = async {
-            match workload {
-                Workload::Empty => Ok(None),
-                Workload::Ordinary | Workload::Held => {
-                    Ok(Some(visibility_p99(output, records).await?))
-                }
-            }
-        };
-        try_join(throughput(&mut settles, records), visibility).await
-    }
-    .await;
-    client.unsubscribe().await?;
-    client.shutdown().await?;
-    let (throughput, visibility_p99) = measured?;
-
-    let sent = if workload == Workload::Empty {
-        0
-    } else {
-        records
+    client.subscribe(writer).await?;
+    let visibility = async {
+        match workload {
+            Workload::Empty => Ok(None),
+            Workload::Ordinary | Workload::Held => Ok(Some(visibility_p99(output, records).await?)),
+        }
     };
-    Ok(Measurement {
-        throughput,
-        visibility_p99,
-        transactions: output.span()? - i64::try_from(sent)?,
-    })
+    try_join(throughput(&mut settles, records), visibility).await
 }
 
 /// Waits for `records` settles. Returns the settles per second from the
-/// first settle to the last.
-async fn throughput(settles: &mut Receiver<Instant>, records: u64) -> Result<f64> {
+/// first settle to the last. Fails on a handler call that failed.
+async fn throughput(settles: &mut Receiver<Settle>, records: u64) -> Result<f64> {
     let mut first = None;
     let mut last = Instant::now();
     for _ in 0..records {
-        last = timeout(GUARD, settles.recv())
+        let settle = timeout(GUARD, settles.recv())
             .await
             .map_err(|_| eyre!("a source record never settled"))?
             .ok_or_else(|| eyre!("the handler stopped"))?;
+        last = match settle {
+            Ok(at) => at,
+            Err(category) => bail!("a handler call failed with a {category:?} error"),
+        };
         first.get_or_insert(last);
     }
     let elapsed = last.duration_since(first.unwrap_or(last)).as_secs_f64();
@@ -303,7 +365,7 @@ async fn throughput(settles: &mut Receiver<Instant>, records: u64) -> Result<f64
 
 /// Reads `records` output records and returns the p99 time from each send
 /// call to the reader.
-async fn visibility_p99(output: &Output, records: u64) -> Result<Duration> {
+async fn visibility_p99(output: &mut Output, records: u64) -> Result<Duration> {
     let mut latencies = Vec::with_capacity(usize::try_from(records)?);
     for _ in 0..records {
         let (_, payload) = output.next().await?;

@@ -20,8 +20,8 @@ mod scripted;
 pub(crate) use backend::MemoryHarness;
 pub(crate) use backend::publish_source;
 pub(super) use backend::{MemoryReaderBackend, ReaderBackend};
-pub(super) use owner::{OwnerSession, owner_commit_cell, owner_stage};
 pub(crate) use owner::{owner_commit, registry_of, source_state_key};
+pub(super) use owner::{owner_commit_cell, owner_stage};
 pub(crate) use scripted::{CountingIdentityStore, ScriptedCellSource};
 pub(super) use scripted::{FaultPoint, ScriptedEnv};
 

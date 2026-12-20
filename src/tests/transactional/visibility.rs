@@ -1,68 +1,56 @@
-//! The order in which the output and the promotions of one batch become
-//! visible.
+//! When the state changes of one stage become visible to a reader outside
+//! the owner.
 //!
-//! One call updates two `ReadCommitted` collections and sends one record. A
-//! gate parks the promotion of each collection before it reaches the memory
-//! store. The test releases the gates one at a time and reads the committed
-//! state and the output at each step. The last collection changes either
-//! cells or only a section clear.
+//! One call updates two `ReadCommitted` collections, a ledger and an index.
+//! A gate parks the promotion of each collection before it reaches the memory
+//! store. The test releases one gate, waits for that promotion to land, and
+//! then releases the other gate. It reads the committed state at each step.
 //!
-//! The Staged row of each collection lists every collection of the stage. A
-//! reader accepts the staged cells of the index once the Committed row of the
-//! ledger certifies that Staged row. So the whole stage is visible after the
-//! first promotion, while the index promotion still waits.
-//!
-//! Today the leaf publishes held sends before settlement promotes. So the
-//! output is visible while both gates hold, and the test asserts that order.
-//! Transactional sends reverse it: the output must stay hidden until the last
-//! gate releases.
+//! No change of the stage is visible before the first Committed row. Every
+//! change of the stage is visible after it, while the other promotion still
+//! waits. The Staged row of each collection lists every collection of the
+//! stage, so the first Committed row certifies the Staged rows of the others.
 
-use super::fixture::{Fixture, GUARD, INDEX, LEDGER, Output};
-use super::oracle::{Call, Field, Op, Outcome, expect};
+use super::fixture::{Fixture, GUARD, INDEX, LEDGER};
+use super::oracle::{Call, Op, State, expect};
 use crate::error::RetryAlert;
 use crate::state::StateName;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::json;
-use std::collections::BTreeMap;
 use tokio::spawn;
 use tokio::time::timeout;
 
-/// The change of the last collection that the event promotes.
+/// The change of the index in the event.
 #[derive(Clone, Copy, Debug)]
-enum Last {
+enum Shape {
     /// The index gets a new entry.
     Cells,
     /// The index gets only a section clear.
     Clear,
 }
 
-/// Each collection promotes on its own gate, and the committed state changes
-/// one collection at a time. Today the output is visible before either
-/// promotion starts.
+/// The first Committed row makes the whole stage visible. Each case runs
+/// with each collection promoted first.
 #[test]
-fn promotions_pass_their_gates_one_at_a_time() -> Result<()> {
+fn the_first_committed_row_shows_the_whole_stage() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let fixture = Fixture::new("tx_visibility")?;
-        let output = Output::open().await?;
-        let mut outcome = Ok(());
-        for last in [Last::Cells, Last::Clear] {
-            outcome = gated(&fixture, &output, last).await;
-            if outcome.is_err() {
-                break;
+        for shape in [Shape::Cells, Shape::Clear] {
+            for first in [LEDGER, INDEX] {
+                gated(&fixture, shape, first).await?;
             }
         }
-        output.close().await?;
-        outcome
+        Ok(())
     })
 }
 
-/// Commits a seed call, then promotes one event through both gates for a key
-/// of its own. The index promotes last, with the change of `last`.
-async fn gated(fixture: &Fixture, output: &Output, last: Last) -> Result<()> {
-    let key = format!("{last:?}");
+/// Commits a seed call, then promotes one event for a key of its own. The
+/// promotion of `first` lands first.
+async fn gated(fixture: &Fixture, shape: Shape, first: &str) -> Result<()> {
+    let key = format!("{shape:?}-{first}");
     let seed = Call {
         key: key.clone(),
         ops: vec![
@@ -70,77 +58,65 @@ async fn gated(fixture: &Fixture, output: &Output, last: Last) -> Result<()> {
             Op::Index("seed".to_owned(), json!(0_i32)),
         ],
     };
-    let change = match last {
-        Last::Cells => Op::Index("event".to_owned(), json!(1_i32)),
-        Last::Clear => Op::ClearIndex,
+    let change = match shape {
+        Shape::Cells => Op::Index("event".to_owned(), json!(1_i32)),
+        Shape::Clear => Op::ClearIndex,
     };
-    let payload = json!({ "key": key, "event": 1_i32 });
     let event = Call {
         key: key.clone(),
-        ops: vec![Op::Ledger(json!(1_i32)), change, Op::Send(Some(payload))],
+        ops: vec![Op::Ledger(json!(1_i32)), change],
     };
-    let before = expect([&seed]);
+    let seeded = expect([&seed]);
     let after = expect([&seed, &event]);
+    let before: State = after
+        .keys()
+        .map(|field| (field.clone(), seeded.get(field).cloned().flatten()))
+        .collect();
 
     fixture.commit(&seed, 1).await?;
     let staged = fixture.stage(&event, 2).await?;
-    output.publish(&event).await?;
 
-    let ledger = fixture.holds.promotion(&StateName::try_new(LEDGER)?);
-    let index = fixture.holds.promotion(&StateName::try_new(INDEX)?);
-    ledger.arm(1);
-    index.arm(1);
+    let second = if first == LEDGER { INDEX } else { LEDGER };
+    let first_gate = fixture.holds.promotion(&StateName::try_new(first)?);
+    let second_gate = fixture.holds.promotion(&StateName::try_new(second)?);
+    first_gate.arm(1);
+    second_gate.arm(1);
     let promote = spawn(async move { staged.promote(&RetryAlert::default(), || false).await });
-    for (name, gate) in [(LEDGER, &ledger), (INDEX, &index)] {
+    for (name, gate) in [(first, &first_gate), (second, &second_gate)] {
         timeout(GUARD, gate.entered())
             .await
             .map_err(|_| eyre!("the promotion of {name} never reached its gate"))?;
     }
-
-    ensure_state(fixture, &after, &before.state, "before either promotion").await?;
-    let (_, record_key, record) = output.next().await?;
-    ensure!(
-        record_key == key && Some(record.clone()) == after.outputs[&key].first().cloned(),
-        "the reader saw {record_key} {record:?} in place of the output of {key}"
-    );
+    ensure_state(fixture, &before, "before either promotion").await?;
 
     let landed = fixture.holds.commit_provisional();
     landed.arm(1);
-    ledger.release();
+    first_gate.release();
     timeout(GUARD, landed.entered())
         .await
-        .map_err(|_| eyre!("the promotion of {LEDGER} never landed"))?;
+        .map_err(|_| eyre!("the promotion of {first} never landed"))?;
     landed.release();
-    ensure_state(fixture, &after, &after.state, "while the index gate holds").await?;
+    let holding = format!("while the gate of {second} holds");
+    ensure_state(fixture, &after, &holding).await?;
     ensure!(
         !promote.is_finished(),
-        "the promote finished while the index gate holds"
+        "the promote finished while the gate of {second} holds"
     );
 
-    index.release();
+    second_gate.release();
     let promoted = timeout(GUARD, promote)
         .await
         .map_err(|_| eyre!("the promote never finished"))??;
     ensure!(promoted.is_some(), "the promote did not finish");
-    ensure_state(fixture, &after, &after.state, "after both promotions").await
+    ensure_state(fixture, &after, "after both promotions").await
 }
 
-/// Checks that the committed value of each field of `all` is the value in
-/// `expected`. A field absent from `expected` is not committed.
-async fn ensure_state(
-    fixture: &Fixture,
-    all: &Outcome,
-    expected: &BTreeMap<Field, Option<serde_json::Value>>,
-    moment: &str,
-) -> Result<()> {
-    let committed = fixture.committed(all.state.keys()).await?;
-    let expected: BTreeMap<_, _> = all
-        .state
-        .keys()
-        .map(|field| (field.clone(), expected.get(field).cloned().flatten()))
-        .collect();
+/// Checks that the committed state of the fields of `expected` is
+/// `expected`.
+async fn ensure_state(fixture: &Fixture, expected: &State, moment: &str) -> Result<()> {
+    let committed = fixture.committed(expected.keys()).await?;
     ensure!(
-        committed == expected,
+        committed == *expected,
         "{moment}, the committed state is {committed:?} and not {expected:?}"
     );
     Ok(())
