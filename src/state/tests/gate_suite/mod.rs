@@ -35,10 +35,11 @@ use super::super::{
 use super::cell_suite::{MemoryDeduplicationStore, value_cell};
 use super::collection_suite::stage_and_promote;
 use super::support::{
-    CountingCellStore, HoldingCellStore, Holds, MemorySession, memory_session, probe,
+    CountingCellStore, HoldingCellStore, Holds, SessionOver, probe, session_over,
 };
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::middleware::DispatchProof;
+use crate::loader::MemoryLoader;
 use crate::state::cell::Values;
 use crate::state::store::CellRead;
 
@@ -125,9 +126,8 @@ impl GateFixture {
         })
     }
 
-    /// Mints a session for dedup id `n`. Dropped senders are fine —
-    /// `watch::Receiver::borrow` keeps returning the last value.
-    fn session(&self, n: u128) -> MemorySession<Cached<GateStore>> {
+    /// Mints a session for dedup id `n`.
+    fn session(&self, n: u128) -> SessionOver<Cached<GateStore>> {
         self.session_with_dirty(n, Arc::default())
     }
 
@@ -137,10 +137,11 @@ impl GateFixture {
         &self,
         n: u128,
         dirty: Arc<DirtyStore>,
-    ) -> MemorySession<Cached<GateStore>> {
-        memory_session(
+    ) -> SessionOver<Cached<GateStore>> {
+        session_over(
             self.cached.clone(),
             self.dedup.clone(),
+            MemoryLoader::new(),
             &self.registry,
             &self.state_key,
             probe(n),

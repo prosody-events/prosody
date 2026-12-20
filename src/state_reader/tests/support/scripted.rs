@@ -21,8 +21,8 @@ use crate::state::publication::StatePublication;
 use crate::state::registry::CollectionDef;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::{Answers, ReadBatch};
-use crate::state::tests::support::MemorySession;
 use crate::state::tests::support::ScriptedPublicationStore;
+use crate::state::tests::support::SessionOver;
 use crate::state::{StateName, StateType};
 use crate::state_reader::backend::{ReaderComponents, ScriptedReaderBackend};
 use crate::state_reader::cache::ReaderCache;
@@ -379,7 +379,7 @@ impl<D: StateDescriptor> ScriptedEnv<D> {
         ops: F,
     ) -> Result<StateKey>
     where
-        F: FnOnce(D::Handle<MemorySession<MemoryCellStore>>) -> Fut,
+        F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let state_key = source_state_key(tp, group, key, self.count)?;

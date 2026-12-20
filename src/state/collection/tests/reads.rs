@@ -13,7 +13,15 @@ fn warm_reads_perform_no_additional_lower_reads() -> Result<()> {
         let lower = CountingCellStore::new(MemoryCellStore::new(MemoryCells::new()));
         let cached = Cached::new(test_db::cache("collection-warm")?, lower.clone());
         let state_key = StateKey::new(Uuid::new_v4(), Arc::from("warm-key"));
-        let session = session_over(MemoryLoader::new(), registry, state_key, cached);
+        let session = session_over(
+            cached,
+            MemoryDeduplicationStore::new(),
+            MemoryLoader::<serde_json::Value>::new(),
+            &Arc::new(registry),
+            &state_key,
+            probe(1),
+            Arc::default(),
+        );
 
         let handle = descriptor
             .bind(&session)

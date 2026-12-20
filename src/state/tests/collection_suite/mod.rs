@@ -41,9 +41,10 @@
 
 use super::cell_suite::{MAX_TRACE_OPS, MemoryDeduplicationStore, capped_vec};
 use super::support::assert_no_settlement_residue;
-use super::support::{CountingCellStore, MemorySession, memory_session};
+use super::support::{CountingCellStore, SessionOver, session_over};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
 use crate::state::cell_key::CellRef;
@@ -99,7 +100,7 @@ const INTERLEAVE_HANG_GUARD: Duration = Duration::from_secs(30);
 const INTERLEAVE_SEED: usize = 20;
 
 /// The real per-event session the handles bind over.
-type SuiteSession = MemorySession<MemoryCellStore>;
+type SuiteSession = SessionOver<MemoryCellStore>;
 
 /// The bounded key space the Map trace ranges over — small and spanning the
 /// sign boundary so re-inserts, removes, and ordered scans across negative and
@@ -147,9 +148,10 @@ fn make_session_with_dirty(
     event: EventRef,
     dirty: Arc<DirtyStore>,
 ) -> SuiteSession {
-    memory_session(
+    session_over(
         MemoryCellStore::new(cells.clone()),
         dedup.clone(),
+        MemoryLoader::new(),
         registry,
         state_key,
         event,

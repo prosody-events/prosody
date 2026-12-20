@@ -34,8 +34,16 @@ pub(super) fn resolve_session(
     state_key: &StateKey,
     event: EventRef,
     loader: ResolveCounter,
-) -> KeyedStateSession<CountingBackend, ResolveCounter> {
-    session_with_loader(counting, dedup, registry, state_key, event, loader)
+) -> CountingSession<ResolveCounter> {
+    session_over(
+        counting.clone(),
+        dedup.clone(),
+        loader,
+        registry,
+        state_key,
+        event,
+        Arc::default(),
+    )
 }
 
 /// The stream-laziness property (map): an entry stream limited to `k` items

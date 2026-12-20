@@ -21,6 +21,7 @@
 
 use crate::common::client::pipeline_client;
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
+use crate::common::receive::expect_event;
 use crate::common::{TEST_RUNTIME, integration_test_count_or};
 use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -42,12 +43,12 @@ use prosody::{JsonCodec, Topic};
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::future::{Future, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::block_in_place;
-use tokio::time::timeout;
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -348,11 +349,7 @@ async fn throughput(settles: &mut Receiver<Settle>, records: u64) -> Result<f64>
     let mut first = None;
     let mut last = Instant::now();
     for _ in 0..records {
-        let settle = timeout(GUARD, settles.recv())
-            .await
-            .map_err(|_| eyre!("a source record never settled"))?
-            .ok_or_else(|| eyre!("the handler stopped"))?;
-        last = match settle {
+        last = match expect_event(settles, GUARD).await? {
             Ok(at) => at,
             Err(category) => bail!("a handler call failed with a {category:?} error"),
         };
@@ -364,16 +361,23 @@ async fn throughput(settles: &mut Receiver<Settle>, records: u64) -> Result<f64>
 }
 
 /// Reads `records` output records and returns the p99 time from each send
-/// call to the reader.
+/// call to the reader. Fails unless each source record has one output.
 async fn visibility_p99(output: &mut Output, records: u64) -> Result<Duration> {
     let mut latencies = Vec::with_capacity(usize::try_from(records)?);
+    let mut seqs = BTreeSet::new();
     for _ in 0..records {
         let (_, payload) = output.next().await?;
         let sent = payload["sent_us"]
             .as_u64()
             .ok_or_else(|| eyre!("an output record has no send time"))?;
         latencies.push(Duration::from_micros(now_micros().saturating_sub(sent)));
+        seqs.insert(payload["seq"].as_u64());
     }
+    ensure!(
+        seqs.len() == latencies.len(),
+        "the reader saw {} distinct records of {records}",
+        seqs.len()
+    );
     latencies.sort_unstable();
     let rank = latencies
         .len()

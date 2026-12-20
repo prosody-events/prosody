@@ -26,7 +26,7 @@ use crate::state::descriptor_identity::DurableDescriptorIdentity;
 use crate::state::identity::StateKey;
 use crate::state::order_codec::I64KeyCodec;
 use crate::state::tests::collection_suite::{DequeOp, KEY_POOL, MapOp, Trace};
-use crate::state::tests::support::MemorySession;
+use crate::state::tests::support::SessionOver;
 use crate::state::tests::support::reader_residue;
 use crate::state_reader::backend::ReaderBackend as CoreReaderBackend;
 use crate::state_reader::{PartitionCount, StateReader};
@@ -78,10 +78,10 @@ where
 
 /// The concrete Map handle the owner session binds.
 type OwnerMapHandle<B> =
-    MapHandle<MemorySession<<B as ReaderBackend>::OwnerCell>, I64KeyCodec, JsonCodec>;
+    MapHandle<SessionOver<<B as ReaderBackend>::OwnerCell>, I64KeyCodec, JsonCodec>;
 
 /// The concrete Deque handle the owner session binds.
-type OwnerDequeHandle<B> = DequeHandle<MemorySession<<B as ReaderBackend>::OwnerCell>, JsonCodec>;
+type OwnerDequeHandle<B> = DequeHandle<SessionOver<<B as ReaderBackend>::OwnerCell>, JsonCodec>;
 
 /// Applies one Map event's ops to the owner `handle` (ignoring the generators'
 /// mid-handler `Get`/`Commit`, which are no-ops for a committed read).

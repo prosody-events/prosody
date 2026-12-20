@@ -52,7 +52,7 @@ mod unavailable;
 pub(crate) use counting::{CountProjection, CountingCellStore, CountingResolver, ResolveCounter};
 pub(crate) use holding::{HoldingCellStore, Holds};
 pub(crate) use publication::{ParkedRead, ScriptedPublicationStore};
-pub(crate) use session::{MemorySession, memory_session};
+pub(crate) use session::{SessionOver, session_over};
 pub(crate) use ttl::TtlStub;
 pub use unavailable::UnavailableState;
 

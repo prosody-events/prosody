@@ -5,7 +5,7 @@ use crate::state::descriptor::{SetDescriptor, SetHandle};
 use color_eyre::eyre::WrapErr;
 use std::collections::BTreeSet;
 
-type OwnerSetHandle<B> = SetHandle<MemorySession<<B as ReaderBackend>::OwnerCell>, I64KeyCodec>;
+type OwnerSetHandle<B> = SetHandle<SessionOver<<B as ReaderBackend>::OwnerCell>, I64KeyCodec>;
 
 /// Drives committed set writes and checks every reader surface.
 pub(in crate::state_reader::tests) async fn run_reader_set_trace<B: ReaderBackend>(

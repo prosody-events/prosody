@@ -1,5 +1,4 @@
 use crate::state::CommitDecision;
-use crate::state::publisher::TopicRoutes;
 use crate::state::store::CellRead;
 use crate::state::tests::support::{StageInspection, evidence};
 use crate::test_util::TEST_RUNTIME;
@@ -30,7 +29,10 @@ use self::collection_suite::{
     stage_and_promote,
 };
 use self::publication_suite::{PublicationTrace, run_publication_trace};
-use self::support::{CountingCellStore, CountingResolver, ResolveCounter, fresh_collection};
+use self::support::{
+    CountingCellStore, CountingResolver, ResolveCounter, SessionOver, fresh_collection,
+    session_over,
+};
 use super::cell::{Cell, Committed, ProvisionalWrite, Values};
 use super::cell_key::CellKey;
 use super::descriptor::{StateDescriptor, WithResolver, deque, deque_state, map_state};
@@ -39,14 +41,12 @@ use super::memory::{MemoryCellStore, MemoryCells, MemoryPublicationStore};
 use super::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use super::registry::{CollectionDef, CollectionDefRegistry};
 use super::resolve::{EvidenceLookup, resolve_event_marker};
-use super::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use super::store::{CELL_BATCH, CellBuffer, CellStore, CoordinateBatch, distinct};
 use super::{
     CELLS_INLINE, CollectionId, CollectionRef, CommitMode, Coordinate, Direction, EventRef,
-    MemoryBackend, StateKey, StateName, StateType,
+    StateKey, StateName, StateType,
 };
 use crate::codec::JsonCodec;
-use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
@@ -57,7 +57,6 @@ use serde_json::Value;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Builder;
-use tokio::sync::watch;
 use uuid::Uuid;
 
 /// The bounded-deque capacity the lifecycle properties run under. `match`, not
@@ -97,36 +96,10 @@ fn forwarding_default_preserves_ttl() -> Result<()> {
     Ok(())
 }
 
-/// The per-partition backend over a [`CountingCellStore`], so a directed test
-/// can test the lower-store scan count a collection op issues.
-type CountingBackend = MemoryBackend<MemoryDeduplicationStore, CountingCellStore<MemoryCellStore>>;
-
-/// Mints a session over `counting` carrying `loader` for one event. Dropped
-/// senders are fine — `watch::Receiver::borrow` keeps returning the last value.
-fn session_with_loader<L>(
-    counting: &CountingCellStore<MemoryCellStore>,
-    dedup: &MemoryDeduplicationStore,
-    registry: &Arc<CollectionDefRegistry>,
-    state_key: &StateKey,
-    event: EventRef,
-    loader: L,
-) -> KeyedStateSession<CountingBackend, L> {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts::<CountingBackend, _> {
-        cell: counting.clone(),
-        dirty: Arc::default(),
-        dedup: dedup.clone(),
-        loader,
-        registry: registry.clone(),
-        state_key: state_key.clone(),
-        event,
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    })
-}
+/// A session over a [`CountingCellStore`], so a directed test can count the
+/// lower-store scans that a collection op issues.
+type CountingSession<L = MemoryLoader<Value>> =
+    SessionOver<CountingCellStore<MemoryCellStore>, MemoryDeduplicationStore, L>;
 
 /// Mints a session over `counting` for one event with the default in-memory
 /// loader.
@@ -136,14 +109,15 @@ pub(super) fn counting_session(
     registry: &Arc<CollectionDefRegistry>,
     state_key: &StateKey,
     event: EventRef,
-) -> KeyedStateSession<CountingBackend, MemoryLoader<Value>> {
-    session_with_loader(
-        counting,
-        dedup,
+) -> CountingSession {
+    session_over(
+        counting.clone(),
+        dedup.clone(),
+        MemoryLoader::new(),
         registry,
         state_key,
         event,
-        MemoryLoader::new(),
+        Arc::default(),
     )
 }
 

@@ -65,12 +65,14 @@ impl Output {
         Ok((key, serde_json::from_slice(bytes)?))
     }
 
-    /// The Kafka transaction markers on the partition. Call it after every
-    /// writer stops.
+    /// The offsets of the partition that a `read_committed` reader never
+    /// sees. Call it after every writer stops.
     ///
     /// Each transaction writes one control marker, which takes an offset and
-    /// never reaches a reader. The count writes a sentinel record, reads up
-    /// to it, and subtracts every data record read from the sentinel offset.
+    /// never reaches a reader. Each record of an aborted transaction also
+    /// stays hidden, so the count equals the markers only when no
+    /// transaction aborted. The count writes a sentinel record, reads up to
+    /// it, and subtracts every data record read from the sentinel offset.
     pub(crate) async fn markers(&mut self) -> Result<i64> {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", BOOTSTRAP)

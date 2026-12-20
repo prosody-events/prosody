@@ -10,6 +10,7 @@
 //! change of the stage is visible after it, while the other promotion still
 //! waits. The Staged row of each collection lists every collection of the
 //! stage, so the first Committed row certifies the Staged rows of the others.
+//! The promote returns only after both promotions land.
 
 use super::fixture::{Fixture, GUARD, INDEX, LEDGER};
 use super::oracle::{Call, Op, State, expect};
@@ -81,7 +82,12 @@ async fn gated(fixture: &Fixture, shape: Shape, first: &str) -> Result<()> {
     let second_gate = fixture.holds.promotion(&StateName::try_new(second)?);
     first_gate.arm(1);
     second_gate.arm(1);
-    let promote = spawn(async move { staged.promote(&RetryAlert::default(), || false).await });
+    let landed = fixture.holds.commit_provisional().landed();
+    let holds = fixture.holds.clone();
+    let promote = spawn(async move {
+        let promoted = staged.promote(&RetryAlert::default(), || false).await;
+        (promoted, holds.commit_provisional().landed() - landed)
+    });
     for (name, gate) in [(first, &first_gate), (second, &second_gate)] {
         timeout(GUARD, gate.entered())
             .await
@@ -89,25 +95,25 @@ async fn gated(fixture: &Fixture, shape: Shape, first: &str) -> Result<()> {
     }
     ensure_state(fixture, &before, "before either promotion").await?;
 
-    let landed = fixture.holds.commit_provisional();
-    landed.arm(1);
+    let first_landed = fixture.holds.commit_provisional();
+    first_landed.arm(1);
     first_gate.release();
-    timeout(GUARD, landed.entered())
+    timeout(GUARD, first_landed.entered())
         .await
         .map_err(|_| eyre!("the promotion of {first} never landed"))?;
-    landed.release();
+    first_landed.release();
     let holding = format!("while the gate of {second} holds");
     ensure_state(fixture, &after, &holding).await?;
-    ensure!(
-        !promote.is_finished(),
-        "the promote finished while the gate of {second} holds"
-    );
 
     second_gate.release();
-    let promoted = timeout(GUARD, promote)
+    let (promoted, promotions) = timeout(GUARD, promote)
         .await
         .map_err(|_| eyre!("the promote never finished"))??;
     ensure!(promoted.is_some(), "the promote did not finish");
+    ensure!(
+        promotions == 2,
+        "the promote returned after {promotions} promotions, not after both"
+    );
     ensure_state(fixture, &after, "after both promotions").await
 }
 

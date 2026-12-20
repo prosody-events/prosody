@@ -3,6 +3,7 @@
 //! state.
 
 use super::oracle::{Call, Field, Op, State};
+use crate::loader::MemoryLoader;
 use crate::state::cached::Cached;
 use crate::state::descriptor::map::entry_cell_for;
 use crate::state::descriptor::{
@@ -16,8 +17,8 @@ use crate::state::session::StageResult;
 use crate::state::session::sealed::Staged;
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::tests::support::{
-    HoldingCellStore, Holds, MemoryDeduplicationStore, MemorySession, memory_session, probe,
-    promote_fully, stage_one_attempt,
+    HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe, promote_fully,
+    session_over, stage_one_attempt,
 };
 use crate::state::{CollectionId, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType};
 use color_eyre::eyre::{Report, Result, bail, eyre};
@@ -141,10 +142,11 @@ impl Fixture {
     }
 
     /// A session of event `event` for `key`.
-    fn session(&self, key: &str, event: u128) -> MemorySession<Store> {
-        memory_session(
+    fn session(&self, key: &str, event: u128) -> SessionOver<Store> {
+        session_over(
             self.store.clone(),
             self.dedup.clone(),
+            MemoryLoader::new(),
             &self.registry,
             &self.state_key(key),
             probe(event),

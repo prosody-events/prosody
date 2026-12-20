@@ -1,7 +1,8 @@
-//! A keyed-state session over a memory backend, for tests that drive the
-//! real lifecycle over a cell store of their choice.
+//! A keyed-state session over a test backend, for tests that drive the real
+//! lifecycle over a cell store, a dedup store and a loader of their choice.
 
 use super::MemoryDeduplicationStore;
+use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::state::dirty::DirtyStore;
@@ -15,30 +16,30 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// The backend of a test session over the cell store `C`.
-type MemorySessionBackend<C> = MemoryBackend<MemoryDeduplicationStore, C>;
+/// A test session over the cell store `C`, the dedup store `D` and the
+/// loader `L`.
+pub(crate) type SessionOver<C, D = MemoryDeduplicationStore, L = MemoryLoader<Value>> =
+    KeyedStateSession<MemoryBackend<D, C>, L>;
 
-/// A test session over the cell store `C`.
-pub(crate) type MemorySession<C> = KeyedStateSession<MemorySessionBackend<C>, MemoryLoader<Value>>;
-
-/// A session of `event` for `state_key` over `cell`, which writes its dirty
-/// state to `dirty`. Shutdown and cancellation never fire: a dropped sender
-/// leaves the receiver at its last value.
-pub(crate) fn memory_session<C: CellStore>(
+/// A session of `event` for `state_key` over `cell` and `dedup`, which writes
+/// its dirty state to `dirty`. Shutdown and cancellation never fire: a
+/// dropped sender leaves the receiver at its last value.
+pub(crate) fn session_over<C: CellStore, D: DeduplicationStore, L>(
     cell: C,
-    dedup: MemoryDeduplicationStore,
+    dedup: D,
+    loader: L,
     registry: &Arc<CollectionDefRegistry>,
     state_key: &StateKey,
     event: EventRef,
     dirty: Arc<DirtyStore>,
-) -> MemorySession<C> {
+) -> SessionOver<C, D, L> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
     let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts::<MemorySessionBackend<C>, _> {
+    KeyedStateSession::new(SessionParts::<MemoryBackend<D, C>, _> {
         cell,
         dirty,
         dedup,
-        loader: MemoryLoader::new(),
+        loader,
         registry: registry.clone(),
         state_key: state_key.clone(),
         event,

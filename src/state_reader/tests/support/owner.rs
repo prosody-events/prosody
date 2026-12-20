@@ -1,6 +1,7 @@
 //! Owner-session construction, and the committed or provisional state seeding
 //! that runs through the real keyed-state lifecycle.
 
+use crate::loader::MemoryLoader;
 use crate::segment::partition_segment_id;
 use crate::state::descriptor::StateDescriptor;
 use crate::state::identity::StateKey;
@@ -9,8 +10,7 @@ use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::StageResult;
 use crate::state::store::CellStore;
 use crate::state::tests::support::{
-    MemoryDeduplicationStore, MemorySession, memory_session, probe, promote_fully,
-    stage_one_attempt,
+    MemoryDeduplicationStore, SessionOver, probe, promote_fully, session_over, stage_one_attempt,
 };
 use crate::state_reader::PartitionCount;
 use crate::state_reader::partition_for_key;
@@ -52,7 +52,7 @@ pub(crate) fn source_state_key(
 
 /// Stages and promotes the event's staged cells.
 /// An incomplete promote fails the seed on both memory and Cassandra.
-async fn promote<C: CellStore>(session: MemorySession<C>) -> Result<()> {
+async fn promote<C: CellStore>(session: SessionOver<C>) -> Result<()> {
     if let StageResult::Staged(staged) = stage_one_attempt(&session).await? {
         promote_fully(staged).await?;
     }
@@ -64,7 +64,7 @@ async fn promote<C: CellStore>(session: MemorySession<C>) -> Result<()> {
 /// commit-to-promote window; a cross-group reader must read `prev` from it.
 /// Dropping the stage result leaves the write in the "committed step not yet
 /// applied" state.
-async fn stage_only<C: CellStore>(session: MemorySession<C>) -> Result<()> {
+async fn stage_only<C: CellStore>(session: SessionOver<C>) -> Result<()> {
     let _staged = stage_one_attempt(&session).await?;
     Ok(())
 }
@@ -84,12 +84,13 @@ pub(in crate::state_reader::tests) async fn owner_commit_cell<C, D, F, Fut>(
 where
     C: CellStore,
     D: StateDescriptor,
-    F: FnOnce(D::Handle<MemorySession<C>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<C>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let session = memory_session(
+    let session = session_over(
         cell,
         MemoryDeduplicationStore::new(),
+        MemoryLoader::new(),
         registry,
         state_key,
         probe(event),
@@ -113,7 +114,7 @@ pub(crate) async fn owner_commit<D, F, Fut>(
 ) -> Result<()>
 where
     D: StateDescriptor,
-    F: FnOnce(D::Handle<MemorySession<MemoryCellStore>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let cell = MemoryCellStore::new(cells.clone());
@@ -132,13 +133,14 @@ pub(in crate::state_reader::tests) async fn owner_stage<D, F, Fut>(
 ) -> Result<()>
 where
     D: StateDescriptor,
-    F: FnOnce(D::Handle<MemorySession<MemoryCellStore>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let cell = MemoryCellStore::new(cells.clone());
-    let session = memory_session(
+    let session = session_over(
         cell,
         MemoryDeduplicationStore::new(),
+        MemoryLoader::new(),
         registry,
         state_key,
         probe(event),

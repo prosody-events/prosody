@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::publisher::TopicRoutes;
+use crate::state::tests::support::{SessionOver, session_over};
 use std::future::ready;
 
 // =========================================================================
@@ -116,11 +116,8 @@ impl DeduplicationStore for FlakyMarkerDedup {
     }
 }
 
-/// Backend of a [`recording_session`].
-pub type RecordingBackend = MemoryBackend<RecordingDedup, MemoryCellStore>;
-
 /// Session type built by [`recording_session`].
-pub type RecordingSession = KeyedStateSession<RecordingBackend, MemoryLoader<Value>>;
+pub type RecordingSession = SessionOver<MemoryCellStore, RecordingDedup>;
 
 /// What [`recording_session`] hands back: the session, its durable cell store
 /// (a clone sharing the durable `Arc`), the session's dirty store, and the
@@ -159,21 +156,15 @@ pub fn recording_session_with_loader(
     let recorded = dedup.recorded();
     let cell_store = MemoryCellStore::new(MemoryCells::new());
     let dirty = Arc::new(DirtyStore::new());
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let session = KeyedStateSession::new(SessionParts {
-        cell: cell_store.clone(),
-        dirty: dirty.clone(),
+    let session = session_over(
+        cell_store.clone(),
         dedup,
         loader,
-        registry,
-        state_key,
+        &registry,
+        &state_key,
         event,
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    });
+        dirty.clone(),
+    );
     (session, cell_store, dirty, recorded)
 }
 
