@@ -1,7 +1,8 @@
 //! Trace + model-oracle property suites for Map, Set, and Deque collections.
 //!
 //! Each runner drives a generated multi-event trace through the **real**
-//! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
+//! [`KeyedStateSession`](crate::state::session::KeyedStateSession)
+//! lifecycle. Handler ops buffer into the dirty store.
 //! The attempt stage stages them in one batch with one timestamp. Then the
 //! event commits, aborts, or crashes.
 //!
@@ -43,8 +44,6 @@ use super::support::assert_no_settlement_residue;
 use super::support::{CountingCellStore, MemorySession, memory_session};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::ShutdownPhase;
-use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
 use crate::state::cell_key::CellRef;
@@ -56,15 +55,14 @@ use crate::state::descriptor::{
 use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
-use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
+use crate::state::session::StageResult;
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
 use crate::state::tests::support::seed_commit_evidence;
 use crate::state::tests::support::{admit_collection, promote_fully, stage_one_attempt};
 use crate::state::{
-    CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
+    CollectionId, CollectionRef, CommitMode, Direction, EventRef, StateKey,
     StateName, StateType,
 };
 use crate::test_util::TEST_RUNTIME;
@@ -82,7 +80,6 @@ use std::iter::once;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
