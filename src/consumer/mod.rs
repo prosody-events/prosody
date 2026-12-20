@@ -129,6 +129,7 @@ pub use crate::consumer::config::{
     Assignor, CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     MockConfigurationError, ParseAssignorError, PipelineMiddlewareConfiguration, StartupError,
+    TransactionalLimitError, TransactionalSendLimits,
 };
 pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{

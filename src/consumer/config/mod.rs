@@ -2,25 +2,35 @@
 //! settings.
 
 use crate::ByteSize;
-use crate::kafka::{validate_connections_max_idle, validate_millis};
+use crate::kafka::validate_connections_max_idle;
 use crate::loader::KafkaLoaderConfiguration;
 use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
-    from_vec_env, validate_at_least, validate_non_zero,
+    from_vec_env, validate_non_zero,
+};
+use bounds::{
+    MAX_FETCH_MAX_BYTES, MAX_PARTITION_PREFETCH, MIN_FETCH_MAX_BYTES, MIN_PARTITION_PREFETCH,
+    validate_fetch_wait, validate_interval, validate_slab_size,
 };
 use derive_builder::Builder;
+use limits::{MIN_BYTES_PER_CALL, MIN_SENDS_PER_CALL, validate_limits};
+use startup::MaxUncommitted;
 use std::time::Duration;
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
 mod assignor;
+mod bounds;
 mod builder;
+mod limits;
 mod modes;
 pub(crate) mod startup;
 
 pub use assignor::{Assignor, ParseAssignorError};
+pub(crate) use bounds::MAX_UNCOMMITTED;
 pub use builder::MockConfigurationError;
+pub use limits::{TransactionalLimitError, TransactionalSendLimits};
 pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
@@ -31,47 +41,18 @@ pub use startup::StartupError;
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";
 
-/// Longest commit or statistics interval that librdkafka accepts. It also
-/// limits the stall threshold, which the consumer adds to an instant.
-const MAX_INTERVAL: Duration = Duration::from_hours(24);
-
 /// Default prefetch of each partition. See
 /// [`ConsumerConfiguration::partition_prefetch`].
 const DEFAULT_PARTITION_PREFETCH: ByteSize = ByteSize::bytes(128 << 10_u32);
-
-/// Smallest prefetch librdkafka accepts: its queue limit counts whole KiB.
-const MIN_PARTITION_PREFETCH: u64 = 1 << 10_u32;
-
-/// Largest prefetch librdkafka accepts as a partition fetch size.
-const MAX_PARTITION_PREFETCH: u64 = 1_000_000_000;
 
 /// Default size limit of one fetch response. See
 /// [`ConsumerConfiguration::fetch_max_bytes`].
 const DEFAULT_FETCH_MAX_BYTES: ByteSize = ByteSize::bytes(50 << 20_u32);
 
-/// Smallest fetch response limit librdkafka accepts: the largest record it
-/// accepts (`message.max.bytes`, 1 MB by default).
-const MIN_FETCH_MAX_BYTES: u64 = 1_000_000;
-
-/// Largest fetch response limit librdkafka accepts: the response also needs
-/// 512 bytes of framing inside a 32-bit size.
-const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
-
-/// Largest `max_uncommitted`, set or derived. The Kafka loader holds one
-/// resolve batch of permits for each uncommitted message, so it holds at most
-/// `MAX_UNCOMMITTED * RESOLVE_FANOUT` permits.
-pub(crate) const MAX_UNCOMMITTED: usize = 1024;
-
-/// Longest fetch wait. librdkafka warns unless the wait is at least one second
-/// below its socket timeout, which keeps the 60-second default.
-const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
-
-/// Configuration for the Kafka consumer.
-///
-/// This struct holds all the necessary configuration options for creating a
-/// Kafka consumer. It uses the Builder pattern for flexible initialization and
-/// supports loading values from environment variables.
+/// Configuration for the Kafka consumer. The builder reads the environment
+/// variable of each field that the caller does not set.
 #[derive(Builder, Clone, Debug, Validate)]
+#[validate(schema(function = "validate_limits"))]
 pub struct ConsumerConfiguration {
     /// List of Kafka bootstrap servers.
     ///
@@ -270,6 +251,37 @@ pub struct ConsumerConfiguration {
     #[validate(custom(function = "validate_fetch_wait"))]
     pub fetch_wait: Duration,
 
+    /// The most records that one handler call can send transactionally.
+    ///
+    /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL`
+    /// Default: 1,024
+    ///
+    /// Count every record of the call, also two records with the same key. A
+    /// call above the batch target runs alone in its batch. This setting never
+    /// enables transactional sends, and never enlarges a batch of small calls.
+    /// The value is at least 1,024. See
+    /// [`transactional_send_limits`](Self::transactional_send_limits).
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL\", \
+                   MIN_SENDS_PER_CALL)?",
+        setter(into)
+    )]
+    pub max_transactional_sends_per_call: usize,
+
+    /// The most output bytes that one handler call can send transactionally.
+    ///
+    /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL`
+    /// Default: 8 MiB
+    ///
+    /// Accepts a byte size such as `16 MiB`. The value is at least 8 MiB. See
+    /// [`max_transactional_sends_per_call`](Self::max_transactional_sends_per_call).
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL\", \
+                   MIN_BYTES_PER_CALL)?",
+        setter(into)
+    )]
+    pub max_transactional_bytes_per_call: ByteSize,
+
     /// Duration of inactivity allowed before considering a partition stalled.
     ///
     /// Environment variable: `PROSODY_STALL_THRESHOLD`
@@ -450,10 +462,7 @@ pub struct ConsumerConfiguration {
 }
 
 impl ConsumerConfiguration {
-    /// Creates a new `ConsumerConfigurationBuilder`.
-    ///
-    /// This method provides a convenient way to start building a
-    /// `ConsumerConfiguration` using the builder pattern.
+    /// Creates a builder of a consumer configuration.
     #[must_use]
     pub fn builder() -> ConsumerConfigurationBuilder {
         ConsumerConfigurationBuilder::default()
@@ -465,24 +474,25 @@ impl ConsumerConfiguration {
         self.assignor
             .unwrap_or_else(|| Assignor::for_topics(&self.subscribed_topics))
     }
-}
 
-/// Validates a commit or statistics interval, or the stall threshold. A zero
-/// interval stops commits or reports, and makes the heartbeat loops spin.
-fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*interval, MAX_INTERVAL)
-}
-
-/// Validates the fetch wait. With a zero wait, an idle consumer sends fetch
-/// requests without a pause.
-fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*wait, MAX_FETCH_WAIT)
-}
-
-/// Rejects a slab size below one second.
-fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
-    let reason = "Timer storage counts whole seconds";
-    validate_at_least("PROSODY_SLAB_SIZE", *size, Duration::from_secs(1), reason)
+    /// Returns the effective limits of transactional sends, before any
+    /// producer exists. Validation runs the same check.
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionalLimitError`] for a per-call setting that Prosody does
+    /// not support.
+    pub fn transactional_send_limits(
+        &self,
+    ) -> Result<TransactionalSendLimits, TransactionalLimitError> {
+        // A derived `max_uncommitted` is at least 64, so it never lowers the
+        // ready runs.
+        TransactionalSendLimits::resolve(
+            self.max_transactional_sends_per_call,
+            self.max_transactional_bytes_per_call,
+            MaxUncommitted::without_scheduler(self),
+        )
+    }
 }
 
 #[cfg(test)]
