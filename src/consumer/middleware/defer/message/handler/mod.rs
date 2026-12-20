@@ -11,7 +11,7 @@
 //!    timer. Every queue write follows the timer write that covers it. A failed
 //!    timer write leaves the queue unchanged, and the redelivery repeats the
 //!    step. A failed step of a fire of the retry timer never commits that
-//!    timer: see [`DeferError::Uncovered`].
+//!    timer: see [`DeferError::Fire`].
 //!
 //! 3. **Completion**: A queue entry leaves the queue only after settle recorded
 //!    the dedup id of its fire, when it could, and tried the trigger commit. A
@@ -349,13 +349,11 @@ where
             }
             // A failed step of a fire of the queue's retry timer: the trigger
             // must fire again, so settle never commits it.
-            Err(DeferError::Uncovered(_)) => Settlement::Abandoned,
-            // `Deferred`/`Skipped`/`NoInner` — parked for retry / handled at
-            // the load layer / queued behind: the outcome lives in the defer
-            // queue, so nothing here may stage or record — the reload must
-            // re-run unfiltered. The error rows are a failed step of the
-            // defer layer on a live event (store/timer/loader/backoff
-            // computation) — a layer failure, never the event's outcome.
+            Err(DeferError::Fire(_)) => Settlement::Abandoned,
+            // The defer queue holds the outcome of these rows, so nothing
+            // here may stage or record. The reload must run again unfiltered.
+            // The error rows are a failed step of the defer layer on a live
+            // event, never the outcome of the event.
             Ok(
                 MessageDeferOutput::Deferred(_)
                 | MessageDeferOutput::Skipped(_)

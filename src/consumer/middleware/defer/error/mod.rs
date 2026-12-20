@@ -72,10 +72,31 @@ where
 
     /// A failed step of the layer during a fire of the queue's own retry
     /// timer. The fire holds the trigger that covers the queue, so the event
-    /// must never commit: Prosody retries a transient step, and abandons the
-    /// event otherwise. Only `DeferError::uncovered` makes it.
+    /// never commits. Prosody retries a transient step and abandons the event
+    /// otherwise.
     #[error("{0:#}")]
-    Uncovered(Box<Self>),
+    Fire(FireStep<S, L>),
+}
+
+/// A failed step of a defer layer during a fire of its own retry timer.
+///
+/// Only the layer makes it. It holds one failed step of the layer, never a
+/// handler error.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct FireStep<S, L>(Step<S, L>);
+
+/// A step of a defer layer that failed.
+#[derive(Debug, Error)]
+enum Step<S, L> {
+    #[error("store error: {0:#}")]
+    Store(S),
+    #[error("timer error: {0:#}")]
+    Timer(BoxEventContextError),
+    #[error("loader error: {0:#}")]
+    Loader(L),
+    #[error("compact time error: {0:#}")]
+    CompactTime(CompactDateTimeError),
 }
 
 /// Errors that can occur during defer middleware initialization.
@@ -126,9 +147,7 @@ where
     L: StdError + ClassifyError + Send + Sync + 'static,
     K: Debug + Send,
 {
-    /// Each error takes the category of its source. An
-    /// [`Uncovered`](DeferError::Uncovered) step is transient or terminal,
-    /// never permanent.
+    /// Each error takes the category of its source.
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Store(error) => error.classify_error(),
@@ -136,10 +155,28 @@ where
             Self::Timer(error) => error.classify_error(),
             Self::Loader(error) => error.classify_error(),
             Self::CompactTime(error) => error.classify_error(),
-            Self::Uncovered(step) => match step.classify_error() {
-                ErrorCategory::Transient => ErrorCategory::Transient,
-                ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
-            },
+            Self::Fire(step) => step.classify_error(),
+        }
+    }
+}
+
+impl<S, L> ClassifyError for FireStep<S, L>
+where
+    S: ClassifyError,
+    L: ClassifyError,
+{
+    /// A fire step is transient or terminal, never permanent, because the
+    /// trigger of the fire must fire again.
+    fn classify_error(&self) -> ErrorCategory {
+        let category = match &self.0 {
+            Step::Store(error) => error.classify_error(),
+            Step::Timer(error) => error.classify_error(),
+            Step::Loader(error) => error.classify_error(),
+            Step::CompactTime(error) => error.classify_error(),
+        };
+        match category {
+            ErrorCategory::Transient => ErrorCategory::Transient,
+            ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
         }
     }
 }
@@ -153,11 +190,15 @@ where
 {
     /// Marks a failed step of the layer as a step of a fire of the queue's own
     /// retry timer. A handler error stays as it is.
-    pub(in crate::consumer::middleware::defer) fn uncovered(self) -> Self {
-        match self {
-            Self::Handler(_) | Self::Rejected(..) | Self::Uncovered(_) => self,
-            step => Self::Uncovered(Box::new(step)),
-        }
+    pub(in crate::consumer::middleware::defer) fn in_fire(self) -> Self {
+        let step = match self {
+            Self::Store(error) => Step::Store(error),
+            Self::Timer(error) => Step::Timer(error),
+            Self::Loader(error) => Step::Loader(error),
+            Self::CompactTime(error) => Step::CompactTime(error),
+            Self::Handler(_) | Self::Rejected(..) | Self::Fire(_) => return self,
+        };
+        Self::Fire(FireStep(step))
     }
 }
 

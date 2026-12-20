@@ -8,9 +8,11 @@
 //! failed with a transient error gets its failure record at once, through
 //! the backoff timer of the fire. A failed head, after its one call, takes
 //! the failure path of a single reload. A failed step of the layer that is
-//! terminal abandons the fire. Each other outcome that settles nothing runs
-//! the fire again: alone through `on_timer`, or as a shorter run that ends
-//! before the message whose call failed.
+//! not transient abandons the fire. Each other outcome that settles nothing
+//! runs the fire again: alone through `on_timer`, or as a shorter run that
+//! ends before the message whose call failed. The answer marks each failed
+//! step of the layer as [`DeferError::Fire`], so no step settles the
+//! trigger.
 
 use std::error::Error as StdError;
 use std::future::Future;
@@ -70,6 +72,30 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
+        in_fire::<T, M, L>(self.reload_run(context, fire).await)
+    }
+
+    /// The outermost retry layer owns the alert.
+    fn abort_alert(&self) -> Option<&RetryAlert> {
+        None
+    }
+}
+
+impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
+where
+    T: FallibleHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: EventIdentity,
+{
+    /// One run attempt of `fire`, whose failed steps of the layer are not
+    /// marked yet.
+    async fn reload_run<C>(&self, context: C, fire: Fire<'_>) -> FiredBy<T, M, L>
+    where
+        T: RunHandler,
+        C: EventContext<Payload = L::Payload>,
+    {
         let trigger = fire.trigger;
         let key = &trigger.key;
         debug!(
@@ -116,20 +142,6 @@ where
         fired
     }
 
-    /// The outermost retry layer owns the alert.
-    fn abort_alert(&self) -> Option<&RetryAlert> {
-        None
-    }
-}
-
-impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
-where
-    T: FallibleHandler<Payload = L::Payload>,
-    M: MessageDeferStore,
-    L: MessageLoader + 'static,
-    D: DeferralDecider,
-    L::Payload: EventIdentity,
-{
     /// Deletes the key of a retry timer whose queue is empty.
     async fn orphan(&self, key: &Key) -> FiredBy<T, M, L> {
         debug!(
@@ -146,18 +158,16 @@ where
 
     /// Answers a run attempt of the fire of `key` after a step of this layer
     /// failed with `error`. Each of `results` and the error get `after_abort`.
-    /// A step error becomes [`DeferError::Uncovered`]. A terminal error
-    /// abandons the fire, so the trigger stays and fires again after
-    /// redelivery. A transient error runs the fire as a single reload, whose
-    /// retry loop repeats the step.
+    /// An error that is not transient abandons the fire, so the trigger stays
+    /// and fires again after redelivery. A transient error runs the fire as a
+    /// single reload, whose retry loop repeats the step.
     fn failed(
         &self,
         key: &Key,
         mut results: Calls<T::Output, T::Error, M::Error, L::Error>,
         error: DeferError<M::Error, T::Error, L::Error, Completed>,
     ) -> FiredBy<T, M, L> {
-        let error = error.uncovered();
-        if error.classify_error() == ErrorCategory::Terminal {
+        if error.classify_error() != ErrorCategory::Transient {
             results.push(Err(error));
             return Fired::Abandoned(results);
         }
@@ -367,6 +377,27 @@ fn end<R, O, E>(ran: &RunOutcome<R, O, E>) -> RunEnd {
         RunOutcome::Split { cause, .. } => RunEnd::Split(*cause),
         RunOutcome::Rerun { .. } => RunEnd::Rerun,
         RunOutcome::Abandoned { .. } => RunEnd::Abandoned,
+    }
+}
+
+/// Marks each failed step of the layer in the answer `fired` as a step of the
+/// fire. This is the one exit of a run attempt, so no step leaves unmarked.
+fn in_fire<T, M, L>(fired: FiredBy<T, M, L>) -> FiredBy<T, M, L>
+where
+    T: FallibleHandler,
+    M: MessageDeferStore,
+    L: MessageLoader,
+{
+    let mark = |results: Calls<T::Output, T::Error, M::Error, L::Error>| {
+        results
+            .into_iter()
+            .map(|result| result.map_err(DeferError::in_fire))
+            .collect()
+    };
+    match fired {
+        Fired::Settle(result) => Fired::Settle(result.map_err(DeferError::in_fire)),
+        Fired::Again(results, again) => Fired::Again(mark(results), again),
+        Fired::Abandoned(results) => Fired::Abandoned(mark(results)),
     }
 }
 

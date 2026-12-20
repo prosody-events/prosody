@@ -164,7 +164,7 @@ fn log_abandoned<O, E: ClassifyError + Error>(
         fire_time = %trigger.time,
         timer_type = ?trigger.timer_type,
         "Prosody cannot process the deferred messages of this key: {error:#}. A retry cannot fix \
-         this error, so Prosody commits no later offsets for this partition. Fix the cause, then \
-         restart the consumer."
+         this error, so the retry timer of the key fires again only after a restart. Fix the \
+         cause, then restart the consumer."
     );
 }

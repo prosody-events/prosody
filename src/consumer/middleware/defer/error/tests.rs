@@ -16,10 +16,10 @@ impl ClassifyError for TestError {
 type Error = DeferError<TestError, TestError, TestError, ()>;
 
 /// Each error takes the category of its source, for every category.
-/// `uncovered` keeps a handler error, and marks a failed step, which is then
+/// `in_fire` keeps a handler error, and marks a failed step, which is then
 /// transient or terminal, never permanent.
 #[test]
-fn errors_keep_their_category_and_uncovered_steps_never_reject() {
+fn errors_keep_their_category_and_fire_steps_never_reject() {
     for &category in ErrorCategory::VARIANTS {
         let step = match category {
             ErrorCategory::Transient => ErrorCategory::Transient,
@@ -31,8 +31,8 @@ fn errors_keep_their_category_and_uncovered_steps_never_reject() {
         ];
         for error in handlers {
             assert_eq!(error.classify_error(), category, "{error:?}");
-            let error = error.uncovered();
-            assert!(!matches!(error, Error::Uncovered(_)), "{error:?}");
+            let error = error.in_fire();
+            assert!(!matches!(error, Error::Fire(_)), "{error:?}");
             assert_eq!(error.classify_error(), category, "{error:?}");
         }
         let steps = [
@@ -42,7 +42,8 @@ fn errors_keep_their_category_and_uncovered_steps_never_reject() {
         ];
         for error in steps {
             assert_eq!(error.classify_error(), category, "{error:?}");
-            let error = error.uncovered().uncovered();
+            let error = error.in_fire().in_fire();
+            assert!(matches!(error, Error::Fire(_)), "{error:?}");
             assert_eq!(error.classify_error(), step, "{error:?}");
         }
     }
@@ -56,7 +57,7 @@ fn errors_keep_their_category_and_uncovered_steps_never_reject() {
             ErrorCategory::Permanent,
             "{error:?}"
         );
-        let error = error.uncovered();
+        let error = error.in_fire();
         assert_eq!(error.classify_error(), ErrorCategory::Terminal, "{error:?}");
     }
 }

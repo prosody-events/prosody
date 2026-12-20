@@ -238,7 +238,7 @@ where
     ///
     /// An empty queue returns `NoInner`. It does not enter the application
     /// timer path. This rule preserves the reload identity across attempts.
-    /// A failed step of the layer is [`DeferError::Uncovered`].
+    /// A failed step of the layer is [`DeferError::Fire`].
     async fn on_timer<C>(
         &self,
         context: C,
@@ -259,7 +259,7 @@ where
 
         self.reload_head(context, trigger, demand_type)
             .await
-            .map_err(DeferError::uncovered)
+            .map_err(DeferError::in_fire)
     }
 
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
@@ -276,11 +276,11 @@ where
         //   (retry coming)
         // - Handler(e):     inner ran and surfaced an error    -> after_commit(Err)
         // - Rejected(e, c): remove the message, then           -> after_commit(Err)
-        // - Store/Timer/Loader/Uncovered: a step of the defer layer failed. Suppress
-        //   the inner hook, also when the inner ran on this dispatch. A failed step of
-        //   a fire never commits its trigger (see `DeferError::Uncovered`), so the
-        //   safety of the queue never depends on a hook. Apply hooks are best-effort:
-        //   see the `FallibleHandler::after_commit` docs.
+        // - Store/Timer/Loader/Fire: a step of the defer layer failed. Suppress the
+        //   inner hook, also when the inner ran on this dispatch. A failed step of a
+        //   fire never commits its trigger (see `DeferError::Fire`), so the safety of
+        //   the queue never depends on a hook. Apply hooks are best-effort: see the
+        //   `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;

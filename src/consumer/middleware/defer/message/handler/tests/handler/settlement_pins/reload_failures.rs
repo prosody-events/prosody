@@ -265,7 +265,7 @@ fn error_rows() -> Vec<Row> {
         ),
         (
             "A failed step of a fire of the retry timer is Abandoned",
-            Err(DeferError::Store(StagingError(ErrorCategory::Transient)).uncovered()),
+            Err(DeferError::Store(StagingError(ErrorCategory::Transient)).in_fire()),
             Settlement::Abandoned,
         ),
     ]

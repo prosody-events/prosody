@@ -250,7 +250,7 @@ fn settlement_classification_table() {
         ),
         (
             "A failed step of a fire of the retry timer is Abandoned",
-            Err(DeferError::Store(TestError(ErrorCategory::Transient)).uncovered()),
+            Err(DeferError::Store(TestError(ErrorCategory::Transient)).in_fire()),
             Settlement::Abandoned,
         ),
     ];
