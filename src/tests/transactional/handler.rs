@@ -1,0 +1,140 @@
+//! The handler of the dispatch. Each call changes keyed state, holds its
+//! sends, and can schedule one timer.
+
+use super::dispatch::{KEY, TAG, TOPIC};
+use super::fixture::{index, ledger};
+use super::oracle::Op;
+use crate::consumer::DemandType;
+use crate::consumer::event_context::EventContext;
+use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::tests::test_support::TestError;
+use crate::error::ErrorCategory;
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::{TimerType, Trigger};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::future::{Future, ready};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// The handler. Each call applies its state changes, sends its records, and
+/// can schedule one timer.
+#[derive(Clone)]
+pub(super) struct Writer {
+    pub(super) calls: Arc<watch::Sender<usize>>,
+    pub(super) ops: Arc<[Op]>,
+    pub(super) sends: usize,
+    pub(super) tombstone: bool,
+    pub(super) schedules: bool,
+    pub(super) gives_up: bool,
+    /// The apply hook of each call: `true` for `after_commit` with `Ok`.
+    pub(super) hooks: Arc<Mutex<Vec<bool>>>,
+}
+
+impl FallibleHandler for Writer {
+    type Error = TestError;
+    type Output = ();
+    type Payload = Value;
+
+    async fn on_message<C>(
+        &self,
+        context: C,
+        _message: ConsumerMessage<Value>,
+        _demand_type: DemandType,
+    ) -> Result<(), TestError>
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.calls.send_modify(|calls| *calls += 1);
+        if self.gives_up {
+            let lifecycle = context
+                .state(Registered::new(LifecycleAccess))
+                .map_err(failed)?;
+            lifecycle.give_to_recovery();
+            return Err(TestError(ErrorCategory::Transient));
+        }
+        let ledger = context.state(Registered::new(ledger())).map_err(failed)?;
+        let index = context.state(Registered::new(index())).map_err(failed)?;
+        for op in self.ops.iter() {
+            match op {
+                Op::Ledger(value) => ledger.set(value.clone()).await.map_err(failed)?,
+                Op::Index(entry, value) => {
+                    index
+                        .set(entry.as_str(), value.clone())
+                        .await
+                        .map_err(failed)?;
+                }
+                Op::ClearIndex => index.clear().await.map_err(failed)?,
+            }
+        }
+        for _ in 0..self.sends {
+            let payload = json!({ "tag": TAG });
+            context.send(TOPIC.into(), KEY, payload).map_err(failed)?;
+        }
+        if self.tombstone {
+            context.excise(TOPIC.into(), KEY).map_err(failed)?;
+        }
+        if self.schedules {
+            let time = CompactDateTime::from(1_000_u32);
+            let schedule = context.schedule(time, TimerType::Application);
+            schedule.await.map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn on_excise<C>(
+        &self,
+        _context: C,
+        _message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<(), TestError>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        ready(Err(TestError(ErrorCategory::Permanent)))
+    }
+
+    fn on_timer<C>(
+        &self,
+        _context: C,
+        _trigger: Trigger,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<(), TestError>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        ready(Err(TestError(ErrorCategory::Permanent)))
+    }
+
+    async fn after_commit<C>(&self, _context: C, result: Result<(), TestError>)
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.hooks.lock().push(result.is_ok());
+    }
+
+    async fn after_abort<C>(&self, _context: C, _result: Result<(), TestError>)
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.hooks.lock().push(false);
+    }
+
+    async fn shutdown(self) {}
+}
+
+impl Writer {
+    /// The apply hook of each call: `true` for `after_commit` with `Ok`.
+    pub(super) fn hooks(&self) -> Vec<bool> {
+        self.hooks.lock().clone()
+    }
+}
+
+/// Maps a failure of the handler call to a permanent test error.
+fn failed<E>(_: E) -> TestError {
+    TestError(ErrorCategory::Permanent)
+}

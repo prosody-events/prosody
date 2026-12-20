@@ -6,6 +6,7 @@ use super::oracle::{Call, Field, Op, State};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::Transactional;
+use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
 use crate::state::cached::Cached;
 use crate::state::descriptor::map::entry_cell_for;
@@ -19,7 +20,7 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::sealed::Staged;
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
-use crate::state::tests::cell_suite::value_cell;
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, PoisonHandle, value_cell};
 use crate::state::tests::support::{
     HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe, promote_fully,
     stage_one_attempt,
@@ -46,9 +47,9 @@ pub(super) const INDEX: &str = "tx_index";
 /// The hang-guard of each wait. It detects a hang and is never the assertion.
 pub(super) const GUARD: Duration = Duration::from_mins(1);
 
-/// The cell store of the sessions: the production cache over the gates over
-/// the memory store.
-pub(super) type Store = Cached<HoldingCellStore<MemoryCellStore>>;
+/// The cell store of the sessions: the production cache over the gates, over
+/// a store that can reject stages, over the memory store.
+pub(super) type Store = Cached<HoldingCellStore<FailingCellStore<MemoryCellStore>>>;
 
 /// Keyed-state sessions over the memory cell store for one fresh segment.
 pub(super) struct Fixture {
@@ -56,6 +57,8 @@ pub(super) struct Fixture {
     /// The gates of the store. [`Holds::promotion`] parks the promotion of
     /// one collection before it reaches the memory store.
     pub(super) holds: Arc<Holds>,
+    /// The rejections of the store. No rejection is armed at first.
+    poison: PoisonHandle,
     registry: Arc<CollectionDefRegistry>,
     dedup: MemoryDeduplicationStore,
     /// The cells under the store, which a reader outside the owner reads.
@@ -73,11 +76,15 @@ impl Fixture {
         registry.register(&index(), CollectionDef::new(None))?;
 
         let cells = MemoryCells::new();
-        let holding = HoldingCellStore::new(MemoryCellStore::new(cells.clone()));
+        let poison = PoisonHandle::default();
+        let failing =
+            FailingCellStore::with_handle(MemoryCellStore::new(cells.clone()), poison.clone());
+        let holding = HoldingCellStore::new(failing);
         let holds = holding.holds();
         Ok(Self {
             store: Cached::new(test_db::cache(name)?, holding),
             holds,
+            poison,
             registry: Arc::new(registry),
             dedup: MemoryDeduplicationStore::default(),
             cells,
@@ -108,6 +115,14 @@ impl Fixture {
                 bail!("the stage failed on a healthy store")
             }
         }
+    }
+
+    /// Rejects each later stage write of the collection `name` as
+    /// `Permanent`.
+    pub(super) fn reject_stages(&self, name: &str) -> Result<()> {
+        let poison = Poison::WriteProvisional(StateName::try_new(name)?, ErrorCategory::Permanent);
+        *self.poison.lock() = Some(poison);
+        Ok(())
     }
 
     /// Stages and promotes `call` as event `event`, with no gate armed.
