@@ -139,9 +139,9 @@ flush. An excise counts as a send.
    coordinates to the attempt so that it can finish and write the
    replacement timer. Never wait for publication inside that preparation.
 3. Require a successful replacement write and final success from every
-   batch member before the coordinator writes `pending`. If either fails
-   before that write starts, abort the transaction and restore provisional
-   state. Keep the queue reachable. Preserve earlier context commits.
+   batch member before the coordinator saves the decision. If either
+   fails before that write starts, abort the transaction and restore
+   provisional state. Keep the queue reachable. Preserve earlier context commits.
 4. Resolve an uncertain decision before any retry. Once the decision
    exists, finish the batch. Never split it, retry the handler or fall
    back to single dispatch to reconstruct its sends.
@@ -151,7 +151,7 @@ flush. An excise counts as a send.
 6. Return to the common commit hook. Keep the replacement until the
    store confirms an empty queue.
 
-After a crash, resolve `pending` before admission or another fire.
+After a crash, resolve the decision before admission or another fire.
 Follow [batch recovery](transactional-sends.md#recovery-before-dispatch).
 A committed transaction needs no resend. After an abort, recover state and
 resend the entire decided batch. An unresolved outcome stops dispatch.

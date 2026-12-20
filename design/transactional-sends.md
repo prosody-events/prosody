@@ -10,8 +10,8 @@ see a transactional send only after Prosody finishes every state
 promotion in its batch. State can become visible before Kafka publishes.
 Readers can see later changes. Kafka and Cassandra share no snapshot.
 
-**One decision controls recovery.** Before the `pending` write starts,
-a failed attempt can abort and retry. Once `pending` is durable, the owner
+**One decision controls recovery.** Before the decision write starts,
+a failed attempt can abort and retry. Once the store saves the decision, the owner
 must finish the entire batch. It cannot restore a member or rerun its
 handler to reconstruct output. An uncertain write stops dispatch until
 the owner resolves the decision.
@@ -19,8 +19,8 @@ the owner resolves the decision.
 **Cost on success.** Stage state and send records in parallel. Send each
 payload once per successful flush. A retry of the current call after a
 [context commit](#context-commits) can produce another flush.
-Use the existing deduplication table. Add no recovery
-topic, lightweight transaction or per-batch read. The table counts
+Save the decision in [`pending_sends`](#pending-sends).
+Add no recovery topic, lightweight transaction or per-batch read. Count only
 logical operations in addition to normal state and deduplication work.
 
 | Work | Kafka transactions | Extra decision writes |
@@ -29,9 +29,9 @@ logical operations in addition to normal state and deduplication work.
 | One isolated transactional batch | 1 | 2 |
 | B consecutive batches on one source partition, then idle | B | B + 1 |
 
-The last write clears `pending`. Each enabled assignment reads the
-segment once. Each producer initializes once. Kafka also writes
-transaction markers.
+The last write sets `recovery_data` to empty bytes. The owner reads the
+row once per enabled assignment. Each producer initializes once.
+Kafka also writes transaction markers.
 The counts exclude protocol requests, replication and retries.
 
 The decision grows with the number of runs, collections, destinations
@@ -57,9 +57,9 @@ does not let a new producer commit a previous producer's transaction
 by offset or transactional ID.
 
 Record the output addresses while every change is still provisional.
-`pending` tells the owner **what it must finish**. Only the existing
+The decision tells the owner **what it must finish**. Only the existing
 [collection markers](../src/state/marker/mod.rs) tell readers which
-state has committed. Readers never consult `pending`.
+state has committed. Readers never consult `pending_sends`.
 
 ## Choose which handlers send transactionally
 
@@ -171,7 +171,7 @@ transaction. A tombstone counts as a send. Replies and timer changes
 alone keep the ordinary path.
 
 If no run has sends, omit the transaction batch entirely. Skip pool checkout,
-transaction coordination and `pending` I/O. Keep ordinary state
+transaction coordination and decision I/O. Keep ordinary state
 promotion, deduplication and source commits. In a mixed group, exclude
 independent runs without sends. Keep each key run intact if any call
 in that run sent a record.
@@ -223,7 +223,7 @@ Use one transaction even when librdkafka splits the sends across requests.
 | Step | Concurrent work | Required order |
 | --- | --- | --- |
 | Prepare | Send with [`acks=all`][acks] while keys stage state and run other batch work. Keep all deliveries in flight within the limits. | Require valid offsets, complete stages or clean results, and final success from every member. |
-| Decide | Save every pointer in one `pending` update. Other keys can prepare their next runs. | Wait for the decision write before any promotion. |
+| Decide | Save all pointers in one decision write. Other keys can prepare their next runs. | Wait for the decision write before any promotion. |
 | Promote | [Promote](../src/state/session/sealed/mod.rs) independent keys and collections concurrently. Start each promoted run's dedup writes as soon as its state finishes. | Wait for all collection writes and section clears before requesting Kafka commit. |
 | Publish | Commit Kafka while outstanding dedup writes finish. | Resolve Kafka success before retiring any source. |
 | Retire | Finish dedup and retire independent runs concurrently. Return the producer immediately after Kafka commit. | Each source waits for its required IDs. Retire the batch before the next decision or clear on its segment. |
@@ -263,13 +263,13 @@ before retry. Retry transient failures under the existing policy.
 Keep permanent rejection local to the failing input. Retry unaffected runs.
 
 A rejected stage with sends fails preparation even for a single call.
-Once the decision write starts, [resolve any uncertainty](#deduplication-and-ownership).
+Once the decision write starts, [resolve any uncertainty](#one-writer-per-segment).
 After the decision, never return a failure to handler retry.
 
 | [librdkafka result][producer] | Action |
 | --- | --- |
 | Retriable commit or abort | Retry the same operation on the same producer. Keep the lease. |
-| Abort required | Abort the whole transaction. After a decision, preserve `pending` and recover the batch. |
+| Abort required | Abort the whole transaction. After a decision, preserve the decision and recover the batch. |
 | Fatal error or unresolved outcome | Discard the producer. Stop the affected partition. Preserve evidence for recovery. |
 
 Bound each blocking call and keep it off Tokio workers. A caller timeout
@@ -281,7 +281,7 @@ If a promotion fails after the decision, recover before new dispatch.
 A [whole context commit](../src/state/session/checkpoint.rs) follows the
 same decision rule. Its [flush ticket](../src/batch/attempt.rs) precedes
 staging today. Return delivery coordinates with the ticket so the
-checkpoint can stage. Save `pending` before its inline promotion.
+checkpoint can stage. Save the decision before inline promotion.
 Publish before returning success. Retire only earlier completed calls.
 The current call can run again. If it repeats the send, consumers can
 receive the same logical output twice. A context commit gives at-least-once
@@ -291,20 +291,54 @@ Reject a collection commit with held sends before it takes work.
 
 ## Deduplication and ownership
 
-Use a new migration to add a `pending blob` column to the
-[deduplication table](../src/cassandra/migrations/20260319_create_deduplication.cql).
-Keep the UUID primary key. Use distinct Rust types for the two key spaces.
-A segment identifies a source topic, partition and consumer group.
+The decision tells the owner which batch to finish. A message dedup ID
+prevents another handler call after settlement. Keep these records separate.
 
-| Key | Value | Lifetime |
+### Pending sends
+
+Create a separate Cassandra table for work that Prosody must finish
+after an interruption. Use the existing keyspace. Register
+`TABLE_PENDING_SENDS` with the [migration loader](../src/cassandra/migrator/loader/mod.rs).
+
+```cql
+CREATE TABLE pending_sends (
+    segment_id uuid PRIMARY KEY,
+    recovery_data blob
+);
+```
+
+Each [segment ID](../src/segment/mod.rs) identifies one input topic,
+partition and consumer group. Use the existing UUIDv5 for that segment.
+Keep the batch ID inside the record. A segment has at most one batch
+that Prosody must finish.
+
+**How to read the row.** An idle segment keeps its row. Check
+`recovery_data` for the affected segment. A nonempty value can also
+mean that the owner still has work in progress. It does not prove a failure.
+
+| Value on an enabled segment | Meaning | Action |
 | --- | --- | --- |
-| [Message dedup ID](../src/consumer/middleware/deduplication/mod.rs) (UUIDv8) | Existing final marker | Existing TTL |
-| [Segment ID](../src/segment/mod.rs) (UUIDv5) | One decision per segment | No TTL |
+| Empty bytes (`0x`) | No saved batch needs recovery. | The owner can admit new work. |
+| Valid nonempty record | Kafka may already have committed the batch. | Let Prosody [recover the batch](#recovery-before-dispatch). Never resend it manually. |
+| Missing row, null value, damaged record or unknown format | Prosody cannot determine what remains. | Prosody stops dispatch for this segment and raises an alert. Preserve the evidence. |
 
-Initialize the segment row once when enabling the mode. An empty blob
-means idle. A nonempty blob contains the decision. A missing or malformed
-row on an enabled segment stops recovery. Keep segment rows out of the
-[message cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
+Never delete or reset a row to resume service. Initialize it once before
+activation. On assignment, read the store directly. Bypass the
+[deduplication cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
+Use the same rules for the memory store.
+
+Never set a TTL on these rows, even when idle. The
+[deduplication table](../src/cassandra/migrations/20260424_deduplication_unified_compaction.cql)
+holds only message IDs that expire. A permanent row can prevent Cassandra
+from dropping a whole SSTable when all its message IDs expire. Leave that table unchanged.
+
+### Decision format
+
+Encode the decision directly into one buffer of the exact size. Use a
+versioned binary format with fixed-width offsets. A replacement offset
+must fit even when the original decision fills the [limit](#batch-limits).
+Check lengths and counts before allocation. Apply the same validation
+when you create or decode a decision.
 
 | Scope | Store in the versioned blob |
 | --- | --- |
@@ -319,7 +353,9 @@ with only clears. Store no cell values or payloads. Reuse the existing
 [record ID](../src/producer/mod.rs). Add no headers or payload hash.
 Keep every pointer, including repeated keys and tombstones.
 
-**One writer per segment.** Use the existing [partition ownership](../AGENTS.md).
+### One writer per segment
+
+Use the existing [partition ownership](../AGENTS.md).
 For Cassandra, use the [existing session](../src/cassandra/mod.rs) at
 `LOCAL_QUORUM` in the same data center. [Quorum overlap][quorum] covers
 acknowledged writes. Let the driver assign timestamps. Await each update
@@ -354,7 +390,7 @@ work under the ownership contract before handoff. Never reuse another
 client's `transactional.id` to recover a partition. [librdkafka][producer]
 could fence that client during a transaction for another partition.
 
-1. Read the segment row. Resume admission if idle.
+1. Read the [pending sends row](#pending-sends). Resume admission if idle.
    For a decision, validate the deadline, version and topic IDs.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
@@ -374,7 +410,7 @@ could fence that client during a transaction for another partition.
    missing dedup IDs and retire only matching timer attempts. Preserve
    the order of attempts at the same timer coordinate. Leave offsets to the
    [contiguous tracker](../src/consumer/partition/offsets/mod.rs).
-   Never advance past an unfinished input. Clear `pending` last.
+   Never advance past an unfinished input. Clear the decision last.
 
 ### Finish a decided stage
 
@@ -471,14 +507,15 @@ When both features coexist, include the [deferred trace](deferred-key-runs.md#ve
 
 Deploy committed readers first. Verify retention and key order on
 each destination before enabling transactional sends.
-Drain old writers. Initialize the row before enabling the new
-[segment version](../src/timers/store/mod.rs). Refuse incompatible owners.
+Apply the migration. Drain old writers. Initialize each new segment
+with empty bytes before enabling the new [segment version](../src/timers/store/mod.rs).
+Preserve existing rows on restart or upgrade. Refuse incompatible owners.
 Drain pending work before you remove an input or change the dedup version.
 
 Before the first decision, an operator can cancel activation and
 keep the compatible readers. After a decision, keep a compatible
 writer available until recovery and retirement finish. A binary that
-ignores `pending` can destroy the evidence for a decided batch.
+ignores `pending_sends` can destroy the evidence for a decided batch.
 
 Use the [verification issue][verification]
 to record crash tests, compatibility checks and costs for one revision.
