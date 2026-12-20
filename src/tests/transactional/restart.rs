@@ -4,34 +4,43 @@
 //! and sends one record. It saves the decision of its batch, and then
 //! crashes at one point of the publish. The next owner keeps the durable
 //! memory stores and the broker, and recovers the batch before any dispatch.
+//! A recovery that resends can crash too, on either side of the update that
+//! saves the new offsets. The owner after it then recovers again.
 //!
-//! The next owner has another source system and another partitioner. So a
+//! Each owner has another source system and another partitioner. So a
 //! resend that builds its record again from the current owner sends other
 //! bytes or uses another partition, and the test sees it.
 //!
-//! After recovery, the result equals one uninterrupted run: the committed
-//! state of the call, exactly one visible copy of the original record, the
-//! dedup id of the event, an idle row, and one handler call.
+//! After the last recovery, the result equals one uninterrupted run: the
+//! committed state of the call, exactly one visible copy of the original
+//! record, the dedup id of the event, an idle row, and one handler call.
 
-use super::broker::{Broker, Owner, Proofs};
+use super::broker::{Broker, Owner};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::expect;
 use super::publish::{Dispatch, EVENT, call};
 use crate::decision::limits::CLIENT;
-use crate::decision::store::{DecisionWriter, Pending};
+use crate::decision::store::{DecisionStore, DecisionWriter, MemoryDecisionStore, Pending};
+use crate::decision::{Decision, SegmentKey};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Keyed, Recovery};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::test_support::setup_timer_manager;
 use crate::tracing::init_test_logging;
+use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
-use futures::future::join;
+use futures::future::{Either, select};
+use std::convert::Infallible;
+use std::future::pending;
 use std::num::NonZeroU16;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, RwLock};
 use tokio::time::timeout;
 
-/// The dedup version of both owners.
+/// The dedup version of every owner.
 const VERSION: &str = "v1";
 
 /// Where the first owner crashes.
@@ -47,39 +56,75 @@ enum Crash {
     Committed,
 }
 
-impl Crash {
-    /// Whether the transaction of the first owner stays open after the crash.
-    fn open(self) -> bool {
-        !matches!(self, Self::Committed)
+/// Where a recovery that resends crashes.
+#[derive(Clone, Copy, Debug)]
+enum Interrupt {
+    /// After the resend, while the update of the offsets waits.
+    BeforeUpdate,
+    /// After the update of the offsets, while the commit waits.
+    AfterUpdate,
+}
+
+/// The decision store of a recovering owner. It counts the writes that
+/// reach the memory store, and a test can hold each write.
+#[derive(Clone, Default)]
+struct Gated {
+    inner: MemoryDecisionStore,
+    writes: Arc<AtomicUsize>,
+    hold: Arc<RwLock<()>>,
+    writing: Arc<Notify>,
+}
+
+impl DecisionStore for Gated {
+    type Error = Infallible;
+
+    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Infallible> {
+        self.inner.read(key).await
+    }
+
+    async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Infallible> {
+        self.writing.notify_one();
+        let _held = self.hold.read().await;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.write(key, pending).await
     }
 }
 
 /// A crash after the decision, at each point of the publish, leaves a batch
-/// that the next owner finishes before any dispatch. A transaction that the
+/// that the next owner finishes before any dispatch. A transaction that a
 /// crash left open gives an unresolved proof, and the row keeps its decision
 /// until Kafka aborts the transaction.
+///
+/// A recovery that crashes before the update of the offsets leaves the
+/// original offsets, and one that crashes after it leaves the new offsets.
+/// Either way the row keeps the batch and its deadline, and the next owner
+/// sends the records once more and commits them once.
 #[test]
 fn a_restart_finishes_a_decided_batch() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        for crash in [
-            Crash::Decided,
-            Crash::OnePromoted,
-            Crash::Promoted,
-            Crash::Committed,
-        ] {
-            restart(crash)
+        let open = [Crash::Decided, Crash::OnePromoted, Crash::Promoted];
+        let interrupts = [
+            None,
+            Some(Interrupt::BeforeUpdate),
+            Some(Interrupt::AfterUpdate),
+        ];
+        let cases = (open.into_iter())
+            .flat_map(|crash| interrupts.map(move |interrupt| (crash, interrupt)))
+            .chain([(Crash::Committed, None)]);
+        for (crash, interrupt) in cases {
+            restart(crash, interrupt)
                 .await
-                .map_err(|error| eyre!("crash {crash:?}: {error:#}"))?;
+                .map_err(|error| eyre!("crash {crash:?}, interrupt {interrupt:?}: {error:#}"))?;
         }
         Ok(())
     })
 }
 
-/// Runs the first owner until `crash`, and then recovers the batch as the
-/// next owner.
-async fn restart(crash: Crash) -> Result<()> {
-    let name = format!("tx_restart_{crash:?}").to_lowercase();
+/// Runs the first owner until `crash`. With `interrupt`, the next owner
+/// crashes in its recovery there. The last owner then recovers the batch.
+async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
+    let name = format!("tx_restart_{crash:?}_{interrupt:?}").to_lowercase();
     let broker = Broker::default();
     let gated: &[&str] = match crash {
         Crash::Decided | Crash::OnePromoted => &[LEDGER, INDEX],
@@ -90,57 +135,74 @@ async fn restart(crash: Crash) -> Result<()> {
         Crash::Committed => Some(broker.hold_returns().await),
         Crash::Decided | Crash::OnePromoted => None,
     };
-    let dispatch = Dispatch::start(&name, broker.clone(), gated, false).await?;
+    let mut dispatch = Dispatch::start(&name, broker.clone(), gated, false).await?;
     stop_at(&dispatch, crash).await?;
 
     // The crash: the producers of the first owner die, and its task stops.
-    let next = broker.restarted();
+    let mut owner = broker.restarted();
     dispatch.handle.abort();
-    drop(dispatch.handle.await);
+    drop((&mut dispatch.handle).await);
     drop(commits);
 
-    let restarted = dispatch.fixture.restarted(&format!("{name}_next"))?;
-    let (_timers, timers, _shutdown) = setup_timer_manager().await?;
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: CLIENT,
+    let store = Gated {
+        inner: dispatch.decisions.clone(),
+        ..Gated::default()
     };
-    let transactions = Transactions::new(next.clone(), config)?;
-    let recovery = Recovery {
-        transactions: &transactions,
-        owner: Owner,
-        prover: &next,
-        version: VERSION,
-        keyed: Keyed {
-            cell: &restarted.cell,
-            registry: restarted.registry,
-            segment: restarted.segment,
-            dedup: restarted.dedup,
-            timers: &timers,
-        },
-    };
+    let saved = decided(&store, dispatch.segment).await?;
+    if let Some(interrupt) = interrupt {
+        let stop = async {
+            let held = match interrupt {
+                Interrupt::BeforeUpdate => {
+                    let held = store.hold.clone().write_owned().await;
+                    store.writing.notified().await;
+                    held
+                }
+                Interrupt::AfterUpdate => {
+                    let held = owner.hold_commits().await;
+                    owner.committing().await;
+                    held
+                }
+            };
+            Ok::<_, color_eyre::Report>(held)
+        };
+        let crashed = recover(&dispatch, &owner, &store, &format!("{name}_1"), stop).await?;
+        let Some(held) = crashed else {
+            bail!("the recovery finished before the crash");
+        };
+        // The producers of the interrupted owner die before its waits end.
+        owner = owner.restarted();
+        drop(held);
+        let row = decided(&store, dispatch.segment).await?;
+        ensure!(
+            (row.batch(), row.deadline()) == (saved.batch(), saved.deadline()),
+            "the row after the interrupted recovery has another batch or deadline"
+        );
+        let moved = row.runs() != saved.runs();
+        ensure!(
+            moved == matches!(interrupt, Interrupt::AfterUpdate),
+            "the interrupted recovery {} the offsets",
+            if moved { "saved" } else { "did not save" }
+        );
+    }
 
-    let mut proofs = next.proofs();
-    let expiry = async {
-        if crash.open() {
-            wait_unresolved(&mut proofs).await?;
-            let (_, pending) =
-                DecisionWriter::open(dispatch.decisions.clone(), dispatch.segment).await?;
-            ensure!(
-                matches!(pending, Pending::Decided(_)),
-                "the row lost its decision after an unresolved proof"
-            );
-            next.expire();
-        }
-        Ok(())
+    let before = store.writes.load(Ordering::SeqCst);
+    let never = async { Ok::<(), color_eyre::Report>(pending().await) };
+    if recover(&dispatch, &owner, &store, &format!("{name}_2"), never)
+        .await?
+        .is_some()
+    {
+        bail!("the last recovery stopped");
+    }
+    let writes = store.writes.load(Ordering::SeqCst) - before;
+    let expected = if matches!(crash, Crash::Committed) {
+        1
+    } else {
+        2
     };
-    let recover = recovery.recover(dispatch.decisions.clone(), dispatch.segment);
-    let (recovered, expired) = timeout(GUARD, join(recover, expiry))
-        .await
-        .map_err(|_| eyre!("recovery never finished"))?;
-    expired?;
-    recovered?;
+    ensure!(
+        writes == expected,
+        "the last recovery wrote the row {writes} times, not {expected}"
+    );
 
     let state = expect([&call()]);
     let committed = dispatch.fixture.committed(state.keys()).await?;
@@ -161,11 +223,83 @@ async fn restart(crash: Crash) -> Result<()> {
         dispatch.fixture.recorded(EVENT).await?,
         "the event has no dedup record"
     );
-    let (_, pending) = DecisionWriter::open(dispatch.decisions, dispatch.segment).await?;
+    let (_, pending) = DecisionWriter::open(store.inner, dispatch.segment).await?;
     ensure!(pending == Pending::Idle, "the batch did not retire");
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
     Ok(())
+}
+
+/// Recovers the batch of `dispatch` as the owner that sees `broker`, with
+/// the cache of its cell store in the fjall keyspace `name`. When the open
+/// transaction gives an unresolved proof, the test checks that the row keeps
+/// its decision and then lets Kafka abort the transaction.
+///
+/// When `stop` completes first, the recovery stops as at a crash, and the
+/// function returns what `stop` returned. Otherwise the recovery must
+/// succeed, and the function returns `None`.
+async fn recover<H>(
+    dispatch: &Dispatch,
+    broker: &Broker,
+    store: &Gated,
+    name: &str,
+    stop: impl Future<Output = Result<H>>,
+) -> Result<Option<H>> {
+    let restarted = dispatch.fixture.restarted(name)?;
+    let (_timers, timers, _shutdown) = setup_timer_manager().await?;
+    let config = TransactionConfiguration {
+        max_concurrent_transactions: NonZeroU16::MIN,
+        timeout: Duration::from_secs(10),
+        capacity: CLIENT,
+    };
+    let transactions = Transactions::new(broker.clone(), config)?;
+    let recovery = Recovery {
+        transactions: &transactions,
+        owner: Owner,
+        prover: broker,
+        version: VERSION,
+        keyed: Keyed {
+            cell: &restarted.cell,
+            registry: restarted.registry,
+            segment: restarted.segment,
+            dedup: restarted.dedup,
+            timers: &timers,
+        },
+    };
+
+    // Completes only with an error. A committed batch never gives an
+    // unresolved proof, so then it waits until the recovery ends.
+    let mut proofs = broker.proofs();
+    let expiry = async {
+        proofs
+            .wait_for(|proofs| proofs.unresolved > 0)
+            .await
+            .map_err(|_| eyre!("the broker stopped"))?;
+        decided(store, dispatch.segment).await?;
+        broker.expire();
+        pending::<()>().await;
+        Ok::<(), color_eyre::Report>(())
+    };
+    let recover = async {
+        let recovered = recovery.recover(store.clone(), dispatch.segment);
+        match select(pin!(recovered), pin!(expiry)).await {
+            Either::Left((recovered, _)) => recovered.map(drop).map_err(|error| eyre!("{error}")),
+            Either::Right((expired, _)) => expired,
+        }
+    };
+    match timeout(GUARD, select(pin!(recover), pin!(stop))).await {
+        Err(_) => bail!("the recovery never finished"),
+        Ok(Either::Left((recovered, _))) => recovered.map(|()| None),
+        Ok(Either::Right((stopped, _))) => stopped.map(Some),
+    }
+}
+
+/// The decision in the row of `segment`.
+async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
+    match DecisionWriter::open(store.inner.clone(), segment).await? {
+        (_, Pending::Decided(decision)) => Ok(decision),
+        (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
+    }
 }
 
 /// Waits until the first owner reaches `crash`.
@@ -195,13 +329,4 @@ async fn stop_at(dispatch: &Dispatch, crash: Crash) -> Result<()> {
     timeout(GUARD, reached)
         .await
         .map_err(|_| eyre!("the first owner never reached the crash point"))?
-}
-
-/// Waits for the first unresolved proof.
-async fn wait_unresolved(proofs: &mut watch::Receiver<Proofs>) -> Result<()> {
-    proofs
-        .wait_for(|proofs| proofs.unresolved > 0)
-        .await
-        .map_err(|_| eyre!("the broker stopped"))?;
-    Ok(())
 }
