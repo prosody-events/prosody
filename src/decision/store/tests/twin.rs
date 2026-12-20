@@ -2,10 +2,13 @@
 //! the memory store.
 
 use super::suite::{Trace, keys, run_trace};
-use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::cassandra::{CassandraStore, TABLE_PENDING_SENDS};
 use crate::decision::SegmentKey;
-use crate::decision::store::{CassandraDecisionStore, DecisionStore, MemoryDecisionStore};
+use crate::decision::limits::Limits;
+use crate::decision::store::{
+    CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError,
+};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::{
     TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
@@ -14,9 +17,11 @@ use crate::test_util::{
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::Result;
+use color_eyre::eyre::ensure;
 use quickcheck::{QuickCheck, TestResult};
 use thiserror::Error;
 use tokio::join;
+use uuid::Uuid;
 
 /// The memory store and the Cassandra store, written together. A read fails
 /// when their rows differ.
@@ -69,7 +74,9 @@ impl ClassifyError for TwinError {
 
 /// The same generated traces run against both stores, and each read compares
 /// their rows. The final reads use a new Cassandra session, as a process
-/// restart does, and the same memory store. Retry delays run in real time.
+/// restart does, and the same memory store. At the end, each `pending_sends`
+/// row holds the bytes of the memory row and has no TTL. Retry delays run in
+/// real time.
 #[test]
 fn prop_cassandra_matches_memory() {
     fn prop(trace: Trace) -> TestResult {
@@ -89,12 +96,70 @@ async fn differential(trace: Trace) -> Result<()> {
     let shared = test_cassandra_store().await?.clone();
     let store = Twin {
         memory: memory.clone(),
-        cassandra: CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?,
+        cassandra: CassandraDecisionStore::new(shared.clone(), TEST_KEYSPACE).await?,
     };
     let process = CassandraStore::new(&test_cassandra_config()).await?;
     let restarted = Twin {
-        memory,
+        memory: memory.clone(),
         cassandra: CassandraDecisionStore::new(process, TEST_KEYSPACE).await?,
     };
-    run_trace(store, restarted, keys(), trace).await
+    let keys = keys();
+    run_trace(store, restarted, keys, trace).await?;
+
+    let select = format!(
+        "SELECT recovery_data, TTL(recovery_data) FROM {TEST_KEYSPACE}.{TABLE_PENDING_SENDS} \
+         WHERE segment_id = ?"
+    );
+    for key in keys {
+        let row = shared
+            .session()
+            .query_unpaged(select.as_str(), (key,))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(Option<Vec<u8>>, Option<i32>)>()?;
+        let Ok(expected) = memory.read(key).await;
+        let expected = expected.map(|bytes| (Some(bytes.to_vec()), None));
+        ensure!(
+            row == expected,
+            "segment {key:?} reads {row:?}, not {expected:?} with no TTL"
+        );
+    }
+    Ok(())
+}
+
+/// A row whose recovery data is null does not open, and the open leaves the
+/// row unchanged. Only Cassandra can hold a null value.
+#[test]
+fn null_row_does_not_open() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let shared = test_cassandra_store().await?.clone();
+        let store = CassandraDecisionStore::new(shared.clone(), TEST_KEYSPACE).await?;
+        let [key, _] = keys();
+        let table = format!("{TEST_KEYSPACE}.{TABLE_PENDING_SENDS}");
+        shared
+            .session()
+            .query_unpaged(
+                format!("INSERT INTO {table} (segment_id) VALUES (?)"),
+                (key,),
+            )
+            .await?;
+
+        let opened = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
+        ensure!(
+            matches!(opened, Err(OpenError::Missing)),
+            "a null row opened as {opened:?}"
+        );
+        let row = shared
+            .session()
+            .query_unpaged(
+                format!("SELECT segment_id, recovery_data FROM {table} WHERE segment_id = ?"),
+                (key,),
+            )
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(Uuid, Option<Vec<u8>>)>()?;
+        ensure!(row == Some((key.0, None)), "the null row reads {row:?}");
+        Ok(())
+    })
 }

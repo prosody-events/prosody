@@ -4,7 +4,7 @@
 use super::{Completes, Decide, SessionStage, Transactional};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends};
-use crate::decision::limits::{DESTINATIONS, TRANSACTION};
+use crate::decision::limits::{DESTINATIONS, Limits};
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
     BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
@@ -40,6 +40,20 @@ pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
 
+/// The settings of a client that each coordinator of the client shares.
+#[derive(Clone)]
+pub(crate) struct Settings {
+    /// The destinations whose recovery window the client verified. A record
+    /// to another topic fails its prepare.
+    pub(crate) destinations: Arc<[Destination]>,
+    /// The dedup version that derives the dedup ids of the sources.
+    pub(crate) version: Arc<str>,
+    /// The time from the first send that recovery has to finish the batch.
+    pub(crate) window: CompactDuration,
+    /// The limits of one call and of its decision.
+    pub(crate) limits: Limits,
+}
+
 struct Inner<F: Factory, O, S> {
     transactions: Arc<Transactions<F>>,
     requester: Requester<F, O>,
@@ -49,13 +63,7 @@ struct Inner<F: Factory, O, S> {
     /// The writer of the idle segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<DecisionWriter<S>>>>,
     segment: SegmentKey,
-    /// The destinations whose recovery window the client verified. A record
-    /// to another topic fails its prepare.
-    destinations: Arc<[Destination]>,
-    /// The dedup version that derives the dedup ids of the sources.
-    version: Arc<str>,
-    /// The time from the first send that recovery has to finish the batch.
-    window: CompactDuration,
+    settings: Settings,
 }
 
 /// An open transaction that delivered every record of one attempt.
@@ -99,9 +107,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         owner: O,
         writer: DecisionWriter<S>,
         segment: SegmentKey,
-        destinations: Arc<[Destination]>,
-        version: Arc<str>,
-        window: CompactDuration,
+        settings: Settings,
     ) -> Self {
         let requester = transactions.requester(owner.clone());
         Self {
@@ -111,9 +117,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 owner,
                 writer: Arc::new(Mutex::new(Some(writer))),
                 segment,
-                destinations,
-                version,
-                window,
+                settings,
             }),
         }
     }
@@ -132,12 +136,18 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     }
 
     /// The outputs of `records`, in call order, before Kafka places them.
-    /// Checks each destination and the limits that the records decide.
+    /// Checks each destination and the limits that the records decide. A
+    /// call over its limits fails before it reserves capacity.
     fn outputs(&self, records: &[Record]) -> Result<Vec<Output>, PartitionError> {
+        let limit = self.settings.limits.call().records;
+        if records.len() > limit {
+            let count = records.len();
+            return Err(InvalidDecision::Records { count, limit }.into());
+        }
         let mut destinations = SmallVec::<[Destination; 4]>::new();
         let mut outputs = Vec::with_capacity(records.len());
         for record in records {
-            let destination = (self.destinations.iter())
+            let destination = (self.settings.destinations.iter())
                 .find(|destination| destination.name == record.topic)
                 .copied()
                 .ok_or(PartitionError::Unverified(record.topic))?;
@@ -153,9 +163,6 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         }
         if destinations.len() > DESTINATIONS {
             return Err(InvalidDecision::Destinations(destinations.len()).into());
-        }
-        if outputs.len() > TRANSACTION.records {
-            return Err(InvalidDecision::Records(outputs.len()).into());
         }
         Ok(outputs)
     }
@@ -186,13 +193,14 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
 
         // The clock read comes before the first enqueue, so the deadline
         // never counts from a later time than the oldest record.
-        let deadline = match CompactDateTime::now().and_then(|now| now.add_duration(self.window)) {
-            Ok(deadline) => deadline,
-            Err(clock) => {
-                abort(lease.abort()).await;
-                return Err(clock.into());
-            }
-        };
+        let deadline =
+            match CompactDateTime::now().and_then(|now| now.add_duration(self.settings.window)) {
+                Ok(deadline) => deadline,
+                Err(clock) => {
+                    abort(lease.abort()).await;
+                    return Err(clock.into());
+                }
+            };
         let (lease, placed) = match lease.send(records).await {
             Ok(sent) => sent,
             Err(mut failed) => {
@@ -269,7 +277,15 @@ where
 
         // The prepare checked the limits that the records decide. The key,
         // the sources and the collections can still exceed the size limit.
-        let decision = Decision::new(BatchId::new(), inner.version.clone(), deadline, vec![run]);
+        let settings = &inner.settings;
+        let version = settings.version.clone();
+        let decision = Decision::new(
+            BatchId::new(),
+            version,
+            deadline,
+            vec![run],
+            settings.limits,
+        );
         let decision = match decision {
             Ok(decision) => decision,
             Err(invalid) => {

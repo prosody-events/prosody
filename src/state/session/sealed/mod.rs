@@ -219,6 +219,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// id. It returns the messages that it completed, per
     /// [`Checkpoint::completed`].
     ///
+    /// When the partition sends transactionally, the checkpoint publishes
+    /// the held sends in the order of [`crate::coordinator`]. It returns the
+    /// committed batch in [`Checkpoint::batch`], which settle retires.
+    ///
     /// # Errors
     ///
     /// An admission refusal, a batch flush failure, the store's rejection of
