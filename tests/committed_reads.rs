@@ -153,17 +153,15 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
         spawn_blocking(move || producer.abort_transaction(HANG_GUARD)).await??;
         let last = send(&ordinary, topic, "after", json!({})).await?;
 
-        let mut handled = BTreeSet::new();
-        for _ in 0..3 {
-            handled.insert(expect_event(&mut offsets, HANG_GUARD).await?);
+        let readable = BTreeSet::from([free, held, last]);
+        let mut seen = BTreeSet::new();
+        for _ in &readable {
+            seen.insert(expect_event(&mut offsets, HANG_GUARD).await?);
         }
-        ensure!(
-            handled == BTreeSet::from([free, held, last]),
-            "handled {handled:?}"
-        );
+        ensure!(seen == readable, "handled {seen:?}");
 
         for offset in free..=last {
-            let expected = if [free, held, last].contains(&offset) {
+            let expected = if readable.contains(&offset) {
                 Ok(offset)
             } else {
                 Err(last)
