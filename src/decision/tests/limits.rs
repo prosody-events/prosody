@@ -29,10 +29,7 @@ fn padded(size: usize, records: usize, destinations: usize) -> Decision {
         deadline: CompactDateTime::from(0_u32),
         runs: vec![Run {
             key: "k".into(),
-            source: Source::Messages {
-                head: MessageMarker::new(Uuid::from_u128(2)),
-                later: LaterIds::default(),
-            },
+            source: Source::Messages(vec![MessageMarker::new(Uuid::from_u128(2))]),
             stage: Stage::Clean,
             outputs,
         }],

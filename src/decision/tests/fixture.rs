@@ -1,10 +1,10 @@
-//! The frozen bytes of format 1.
+//! The frozen bytes of format 2.
 
 use super::*;
 
 /// The frozen encoding of [`decision`], one field for each line.
 const FROZEN: &str = concat!(
-    "01",                               // format 1
+    "02",                               // format 2
     "0000000000000000000000000000ba7c", // batch
     "6b49d200",                         // deadline
     "00000001",                         // version length
@@ -17,13 +17,14 @@ const FROZEN: &str = concat!(
     "00000000000000000000000000007002", // destination 1 topic id
     "00000005",                         // destination 1 name length
     "6175646974",                       // destination 1 name
-    "00000004",                         // run count
+    "00000005",                         // run count
     "00000002",                         // run 0 key length
     "6b31",                             // run 0 key
     "00",                               // run 0 source
-    "000000000000000000000000000000a1", // head
-    "00000002",                         // later count
-    "000000000000000000000000000000a2000000000000000000000000000000a3", // later ids
+    "00000003",                         // completed count
+    "000000000000000000000000000000a1", // completed 0
+    "000000000000000000000000000000a2", // completed 1
+    "000000000000000000000000000000a3", // completed 2
     "01",                               // run 0 stage
     "0000000000000000000000000000005a", // stage id
     "00000002",                         // collection count
@@ -78,12 +79,22 @@ const FROZEN: &str = concat!(
     "00",                               // reload
     "00",                               // run 3 stage
     "00000000",                         // run 3 output count
+    "00000002",                         // run 4 key length
+    "6b35",                             // run 4 key
+    "00",                               // run 4 source
+    "00000000",                         // completed count
+    "00",                               // run 4 stage
+    "00000001",                         // run 4 output count
+    "00000001",                         // destination
+    "00000002",                         // partition
+    "7fffffffffffffff",                 // offset
+    "3a3bce7a3b630e7bba63e6e7b485ab05", // fingerprint
 );
 
 /// Durable segment rows store this encoding. Never change a literal to match
 /// new output: a new format needs a new format byte and its own fixture.
 #[test]
-fn decision_format_1_frozen() -> Result<()> {
+fn decision_format_2_frozen() -> Result<()> {
     let decision = decision()?;
     let bytes = decision.encode()?;
     assert_eq!(hex(&bytes), FROZEN, "the encoding changed");
@@ -93,8 +104,9 @@ fn decision_format_1_frozen() -> Result<()> {
 
 /// A decision that uses each discriminant of the format: a run of messages
 /// with two collections, a clean timer run with a deferred message, a timer
-/// run with a deferred timer and a collection with only clears, and a timer
-/// run with no reload and no outputs. Two outputs repeat one key.
+/// run with a deferred timer and a collection with only clears, a timer run
+/// with no reload and no outputs, and a run of a context commit in its first
+/// call, with no completed call. Two outputs repeat one key.
 fn decision() -> Result<Decision> {
     let orders = Destination {
         name: Topic::from("orders"),
@@ -130,10 +142,11 @@ fn decision() -> Result<Decision> {
         runs: vec![
             Run {
                 key: "k1".into(),
-                source: Source::Messages {
-                    head: MessageMarker::new(Uuid::from_u128(0xA1)),
-                    later: LaterIds::new([0xA2, 0xA3].into_iter().map(Uuid::from_u128)),
-                },
+                source: Source::Messages(
+                    [0xA1, 0xA2, 0xA3]
+                        .map(|id| MessageMarker::new(Uuid::from_u128(id)))
+                        .into(),
+                ),
                 stage: staged(0x5A, &["cart", "totals"])?,
                 outputs: vec![
                     output(orders, 0, 42, "event-1"),
@@ -170,6 +183,12 @@ fn decision() -> Result<Decision> {
                 },
                 stage: Stage::Clean,
                 outputs: Vec::new(),
+            },
+            Run {
+                key: "k5".into(),
+                source: Source::Messages(Vec::new()),
+                stage: Stage::Clean,
+                outputs: vec![output(audit, 2, Offset::MAX, "event-5")],
             },
         ],
     })

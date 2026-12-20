@@ -57,8 +57,9 @@ fn prop_codec(decision: Decision) -> Result<()> {
     longer.push(0);
     ensure!(Decision::decode(longer.into()) == Err(DecodeError::Trailing(1)));
     let mut later = bytes.to_vec();
-    later[0] = 2;
-    ensure!(Decision::decode(later.into()) == Err(DecodeError::Unsupported(2)));
+    later[0] += 1;
+    let format = later[0];
+    ensure!(Decision::decode(later.into()) == Err(DecodeError::Unsupported(format)));
 
     ensure!(
         Decision::decode(bytes) == Ok(decision),
@@ -111,11 +112,8 @@ fn run(g: &mut Gen, destinations: &[Destination]) -> Run {
 
 fn source(g: &mut Gen) -> Source {
     if bool::arbitrary(g) {
-        let count = below(g, 4);
-        return Source::Messages {
-            head: MessageMarker::new(uuid(g)),
-            later: LaterIds::new((0..count).map(|_| uuid(g))),
-        };
+        let completed = (0..below(g, 4)).map(|_| MessageMarker::new(uuid(g)));
+        return Source::Messages(completed.collect());
     }
     let fired = timer(g);
     let reload = match below(g, 3) {

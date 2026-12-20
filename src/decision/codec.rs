@@ -1,10 +1,10 @@
 //! The frozen wire format of a [`Decision`].
 //!
-//! The first byte selects the format. Format 1 uses big-endian fixed-width
+//! The first byte selects the format. Format 2 uses big-endian fixed-width
 //! fields and `u32` counts and lengths:
 //!
 //! ```text
-//! [format: u8 = 1][batch: 16][deadline: u32][version_len: u32][version]
+//! [format: u8 = 2][batch: 16][deadline: u32][version_len: u32][version]
 //! [destination_count: u32]
 //!   destination_count × [topic_id: 16][name_len: u32][name]
 //! [run_count: u32]
@@ -12,7 +12,7 @@
 //!               [output_count: u32]
 //!               output_count × [destination: u32][partition: i32]
 //!                              [offset: i64][fingerprint: 16]
-//! source: [0][head: 16][later_count: u32][later_count × 16]
+//! source: [0][completed_count: u32][completed_count × dedup: 16]
 //!       | [1][timer] then [0] | [1][dedup: 16] | [2][timer]
 //! timer:  [timer_type: i8][time: u32][tag: i32]
 //! stage:  [0]
@@ -30,7 +30,7 @@ use super::{
 };
 use crate::Topic;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::marker::{LaterIds, StageId};
+use crate::state::marker::StageId;
 use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::{StateName, StateType, TimerEventRef};
 use crate::timers::TimerType;
@@ -43,7 +43,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 /// The format byte that this codec writes.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 /// The width of an id, a fingerprint, or a stage id.
 const ID: usize = 16;
 /// The width of a count or a length.
@@ -140,7 +140,9 @@ impl Decision {
             destinations.push(Destination { name, id });
         }
 
-        let count = take_count(buf, LEN + 1 + 1 + LEN)?;
+        // The smallest run has an empty key, an empty list of completed
+        // calls, a clean stage, and no outputs.
+        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
         let mut runs = Vec::with_capacity(count);
         for _ in 0..count {
             let key = take_text(buf)?;
@@ -216,7 +218,7 @@ impl Run {
     /// run adds [`Destination::encoded_len`].
     pub(crate) fn encoded_len(&self) -> usize {
         let source = match &self.source {
-            Source::Messages { later, .. } => 1 + ID + LEN + ID * later.len(),
+            Source::Messages(completed) => 1 + LEN + ID * completed.len(),
             Source::Timer { reload, .. } => {
                 let reload = match reload {
                     None => 0,
@@ -243,11 +245,12 @@ impl Run {
 /// Writes the source of a run.
 fn put_source(buf: &mut BytesMut, source: &Source) {
     match source {
-        Source::Messages { head, later } => {
+        Source::Messages(completed) => {
             buf.put_u8(0);
-            buf.put_u128(head.into_uuid().as_u128());
-            buf.put_u32(later.len() as u32);
-            buf.put_slice(later.as_bytes());
+            buf.put_u32(completed.len() as u32);
+            for marker in completed {
+                buf.put_u128(marker.into_uuid().as_u128());
+            }
         }
         Source::Timer { fired, reload } => {
             buf.put_u8(1);
@@ -297,13 +300,12 @@ fn put_text(buf: &mut BytesMut, text: &str) {
 fn take_source(buf: &mut Bytes) -> Result<Source, DecodeError> {
     match buf.try_get_u8()? {
         0 => {
-            let head = MessageMarker::new(take_uuid(buf)?);
             let count = take_count(buf, ID)?;
-            // The count check keeps the length a multiple of 16 within the
-            // remaining bytes, so the conversion cannot fail.
-            let later =
-                LaterIds::try_from(take(buf, ID * count)?).map_err(|_| DecodeError::Truncated)?;
-            Ok(Source::Messages { head, later })
+            let mut completed = Vec::with_capacity(count);
+            for _ in 0..count {
+                completed.push(MessageMarker::new(take_uuid(buf)?));
+            }
+            Ok(Source::Messages(completed))
         }
         1 => {
             let fired = take_timer(buf)?;
