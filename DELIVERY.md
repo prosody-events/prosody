@@ -30,6 +30,26 @@ each review handoff. Correct omissions before you advance the status.
 Check [Missing owners](https://github.com/orgs/prosody-events/projects/1/views/11)
 for active project items. A linked PR can be absent from the project.
 
+## Decisions and blockers
+
+Never ask a blocking question unless the maintainer explicitly requests one.
+Use the project to request a decision. Keep routine review in its review queue.
+
+1. Read the repository principles and the design first. Check prior decisions,
+   callers and tests. Choose the simplest reversible option that preserves
+   the guarantees and stays within your authority.
+2. Workers report unresolved decisions to the delivery lead. The lead pauses
+   only the action that needs a maintainer decision, permission or external
+   dependency. Never infer consent from silence.
+3. As the lead, record the blocker, evidence, recommendation, owner and
+   condition to resume on the affected issue. State why the work cannot proceed.
+   Use the PR if it stands alone. Set only that item's project status to
+   **Blocked** and verify it.
+   If access fails, save the details for handoff and retry when access returns.
+4. Continue all safe work in scope, including independent parts of that issue.
+   Put a time limit on waits. Check for decisions at each handoff and before
+   stopping. Resume the affected work and update its status when the blocker clears.
+
 ## Automated review
 
 For authorized delivery work, keep the PR in draft until the maintainer
@@ -45,7 +65,7 @@ Use the issue if it tracks the PR. Otherwise use the standalone PR.
    On the final integration PR, also require a [feature composition](#feature-composition) check.
 4. For confirmed findings or failed checks that need fixes, return to **In progress**.
    Resolve the cause. Repeat Automated review on the new head.
-   Use **Blocked** for an external dependency that prevents progress.
+   Follow [Decisions and blockers](#decisions-and-blockers) for external dependencies.
 5. Proceed to [Human review](#human-review) only after the applicable review
    and required checks pass on the current head. Preserve explicit draft holds,
    including validation against unreleased core.
@@ -88,8 +108,8 @@ Include this rule in each handoff.
 2. Leave the PR open. Check the latest reviews, inline threads and general
    comments when feedback arrives or work resumes.
 3. Respond in each original thread. Answer questions directly. Check proposed
-   changes against the code. Explain disagreements and ask for a decision
-   when necessary.
+   changes against the code. Explain disagreements. Record any required
+   [maintainer decision](#decisions-and-blockers) on the affected item.
 4. For requested fixes, return the PR to draft and the item to **In progress**.
    Push a new commit to the same branch. Reply with the fix and its evidence.
    Leave approval and final resolution to the maintainer.

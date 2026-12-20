@@ -9,6 +9,8 @@ Give users of each requested client the same capabilities as core.
 Default to all four clients in `prosody-events`. Track the work in the
 release milestone with **Scope** set to **Release**. Record the **Core version**.
 Never approve, merge, enable auto-merge or publish packages.
+Follow [Decisions and blockers](../../../DELIVERY.md#decisions-and-blockers)
+for each client. Continue other upgrades while one client needs a decision.
 
 ## Choose one target for the run
 
