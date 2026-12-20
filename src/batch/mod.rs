@@ -145,7 +145,7 @@ pub use error::{
 };
 pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,
-    RunView, phase_start, with_run_view,
+    RunView, phase_start, unpublished, with_run_view,
 };
 pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Sends, Unsent, hold_answer};
 use limit::{Limit, MemberSize};

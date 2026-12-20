@@ -19,6 +19,7 @@ use std::sync::Arc;
 use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::select;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -64,6 +65,10 @@ enum Commit {
     Whole,
     /// `commit()` of the count collection.
     Collection,
+    /// `context.commit()`, which the first attempt of the call stops to wait
+    /// for once the broker holds a record of its serve. A partition with no
+    /// transaction never enqueues there, so its call waits as for `Whole`.
+    Left,
 }
 
 /// What the call of one event does after its send.
@@ -269,7 +274,12 @@ impl Publisher {
 
         let logged = self.tally.decisions.lock().len();
         let committed = match self.plan.commit {
-            Commit::Whole => context.commit().await.is_ok(),
+            Commit::Left if attempt == 1 => select! {
+                biased;
+                () = self.tally.broker.enqueued() => false,
+                result = context.commit() => result.is_ok(),
+            },
+            Commit::Whole | Commit::Left => context.commit().await.is_ok(),
             Commit::Collection => count.commit().await.is_ok(),
         };
         let decisions = self.tally.decisions.lock()[logged..]

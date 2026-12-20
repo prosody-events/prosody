@@ -87,7 +87,7 @@ struct CallSends {
 }
 
 /// The name of the held sends in spans, logs, and failures.
-const SEND: &str = "prosody::send";
+pub(in crate::batch) const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no

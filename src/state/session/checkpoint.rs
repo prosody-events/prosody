@@ -4,9 +4,9 @@
 use super::sealed::{Clean, Persisted, StageResult, StateLifecycle, restore};
 use super::stage::{new_evidence, stage};
 use super::{KeyedStateSession, SessionInner};
-use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
+use crate::batch::{self, EarlierCalls, Emptied, FlushError, holds_object};
 use crate::coordinator::{Completes, Transactional};
-use crate::error::RetryAlert;
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
@@ -15,7 +15,7 @@ use crate::state::retry::Step;
 use futures::future::join;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
-use tracing::Instrument;
+use tracing::{Instrument, error};
 
 /// The stage step of a checkpoint.
 const STAGE: Step<'static> = Step {
@@ -104,9 +104,10 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
 ///
 /// # Errors
 ///
-/// The store's rejection of the stage, after the abort and a restore.
-/// `Terminated` when the decision write does not start or shutdown stops a
-/// step. A failure after the decision write gives the event to recovery.
+/// [`FlushError`] when the stage, or the decision before its write, fails.
+/// The abort and the restore run first, and the attempt fails too.
+/// `Terminated` when a step after the decision write fails, which gives the
+/// event to recovery.
 pub(super) async fn publish<B, L>(
     session: &KeyedStateSession<B, L>,
     prepared: <B::Transactional as Transactional>::Prepared,
@@ -132,12 +133,12 @@ where
         staged @ (StageResult::Staged(_) | StageResult::Clean(_)) => staged,
         StageResult::Rejected(rejection) => {
             let restore = rejection.restore(&alert, shutdown);
-            let ((), error) = join(transactional.abort(prepared), restore).await;
-            return Err(error.unwrap_or(StateAccessError::Terminated));
+            join(transactional.abort(prepared), restore).await;
+            return Err(unpublished(session, ErrorCategory::Permanent));
         }
         StageResult::Abandoned => {
             transactional.abort(prepared).await;
-            return Err(StateAccessError::Terminated);
+            return Err(unpublished(session, ErrorCategory::Terminal));
         }
     };
 
@@ -150,7 +151,7 @@ where
         Err(Some(staged)) => {
             // An incomplete restore leaves the residue to admission.
             let _ = restore(Some(staged), &alert, shutdown).await;
-            return Err(StateAccessError::Terminated);
+            return Err(unpublished(session, ErrorCategory::Transient));
         }
         Err(None) => return Err(to_recovery(session)),
     };
@@ -199,6 +200,20 @@ fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectio
     }
 }
 
+/// Fails the attempt of `session` after a whole commit aborted its Kafka
+/// transaction before the decision, for a cause of `category`. The abort and
+/// the restore ran first. Returns the error for the handler. A handler that
+/// ignores it still fails its attempt, so no call settles without its sends.
+fn unpublished<B, L>(session: &KeyedStateSession<B, L>, category: ErrorCategory) -> StateAccessError
+where
+    B: StateBackend,
+    L: Clone + Send + Sync + 'static,
+{
+    let error = batch::unpublished(category);
+    session.attempt_view().abort_commit(error.clone());
+    error.into()
+}
+
 /// Gives the event of `session` to recovery after a failure that followed its
 /// decision write. Returns the error for the handler.
 fn to_recovery<B, L>(session: &KeyedStateSession<B, L>) -> StateAccessError
@@ -206,8 +221,30 @@ where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
 {
+    error!(
+        key = %session.inner.state_key.key,
+        "A context commit stopped after its decision. Prosody abandons the event and publishes no \
+         other transactional batch on the partition. Recovery finishes the batch when the \
+         partition is reassigned."
+    );
     session.give_to_recovery();
     StateAccessError::Terminated
+}
+
+/// Refuses a commit of `session` after recovery took its event. The batch of
+/// an earlier commit is then decided, so no later commit of the call may
+/// stage, promote, or record ids.
+///
+/// # Errors
+///
+/// `Terminated` when recovery owns the event.
+pub(super) fn refuse_after_recovery<S: StateLifecycle>(
+    session: &S,
+) -> Result<(), StateAccessError> {
+    if session.recovery_owns() {
+        return Err(StateAccessError::Terminated);
+    }
+    Ok(())
 }
 
 /// Runs the steps of a checkpoint of `session` on their own task, and waits

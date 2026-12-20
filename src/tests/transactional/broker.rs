@@ -27,6 +27,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::sleep;
 use tracing::Span;
@@ -54,6 +55,8 @@ struct Log {
     hold: Arc<RwLock<()>>,
     /// Notified when an abort starts.
     aborting: Notify,
+    /// Notified when a producer enqueues a record.
+    enqueued: Notify,
     /// The records that a `read_committed` reader sees, with their
     /// identities, in commit order.
     visible: Mutex<Vec<(Seen, RecordId)>>,
@@ -73,7 +76,7 @@ pub(crate) struct Owner;
 
 impl Broker {
     /// A broker that delivers each record `delay` after its enqueue.
-    pub(super) fn delayed(delay: Duration) -> Self {
+    pub(crate) fn delayed(delay: Duration) -> Self {
         Self(Arc::new(Log {
             delay,
             ..Log::default()
@@ -108,6 +111,11 @@ impl Broker {
     /// Stops each abort until the guard drops.
     pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.0.hold.clone().write_owned().await
+    }
+
+    /// Completes when a producer enqueues a record after the first poll.
+    pub(crate) fn enqueued(&self) -> Notified<'_> {
+        self.0.enqueued.notified()
     }
 
     /// Completes when an abort starts.
@@ -168,6 +176,7 @@ impl Member for Producer {
             *next - 1
         };
         let delay = self.broker.0.delay;
+        self.broker.0.enqueued.notify_waiters();
         Ok(async move {
             sleep(delay).await;
             Ok((0_i32, offset))

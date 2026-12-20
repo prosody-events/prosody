@@ -4,11 +4,11 @@
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
 use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
-use super::held::{Outbox, Unflushed};
+use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
-use super::{CommitKind, Flushed};
+use super::{CommitKind, FlushError, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
@@ -190,7 +190,9 @@ where
 /// serve answers the ticket. The next access makes a fresh object. The call
 /// keeps running during a serve. When the call returns during a serve, the
 /// call ends at once, and then the serve ends. The first failed serve ends
-/// the serves, and returns with the call's output.
+/// the serves, and returns with the call's output. A call that returns after
+/// a commit of the attempt failed, or that left the Kafka transaction of a
+/// serve to no commit, also fails the attempt.
 ///
 /// The leaf handler serves the commits, because only the leaf handler knows
 /// the batch types. The caller pins the call, so the attempt's future holds it
@@ -213,9 +215,11 @@ where
     loop {
         let (used, unflushed, ticket, access) = select! {
             biased;
-            output = &mut call => return (output, None),
+            output = &mut call => return (output, committed(serves.left())),
             asked = serves.asked() => asked,
         };
+        // Only a whole commit of a transactional partition prepares.
+        let prepares = ticket.kind == CommitKind::Whole && unflushed.transactional(context);
         let mut flush = pin!(async move {
             let mut held = used.map_or_else(T::Entries::default, |used| tables.take(used));
             drop(access);
@@ -232,7 +236,11 @@ where
             )
             .await;
             T::retire(held).await;
-            serves.served(ticket, failure.as_ref().map(PhaseFailure::applied));
+            serves.served(
+                ticket,
+                failure.as_ref().map(PhaseFailure::applied),
+                prepares,
+            );
             failure
         });
         let failure = select! {
@@ -240,13 +248,23 @@ where
             failure = &mut flush => failure,
             output = &mut call => {
                 drop(live);
-                return (output, flush.await);
+                let failure = flush.await;
+                return (output, failure.or_else(|| committed(serves.left())));
             }
         };
         if failure.is_some() {
             return (call.await, failure);
         }
     }
+}
+
+/// The failure of an attempt whose commit failed with `error` after its
+/// serve: the held sends of the serve did not publish.
+fn committed<F>(error: Option<FlushError>) -> Option<PhaseFailure<F>> {
+    error.map(|error| PhaseFailure::HeldWork {
+        batch: SEND,
+        category: error.classify_error(),
+    })
 }
 
 /// Runs both phases on the objects of `held` and on the unflushed work of

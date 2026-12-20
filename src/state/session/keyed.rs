@@ -1,6 +1,6 @@
 //! The per-event keyed-state session and its operations.
 
-use super::checkpoint::{Extent, checkpoint, run_to_end};
+use super::checkpoint::{Extent, checkpoint, refuse_after_recovery, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{SessionInner, SessionParts};
 use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
@@ -372,10 +372,11 @@ where
             let view = inner.attempt_gate.attempt_view(session.scope);
             let access = view.lock_accesses().await;
             let permit = session.mutate_permit().await?;
-            let kind = CommitKind::Collection {
-                transactional: inner.transactional.selected(),
-            };
-            let emptied = view.flush(access, &permit, kind).await?;
+            refuse_after_recovery(&session)?;
+            if inner.transactional.selected() {
+                view.refuse_sends()?;
+            }
+            let emptied = view.flush(access, &permit, CommitKind::Collection).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }

@@ -1,7 +1,7 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Extent, checkpoint, publish};
+use super::checkpoint::{Extent, checkpoint, publish, refuse_after_recovery};
 #[cfg(test)]
 use super::sealed::DecisionRun;
 use super::sealed::{
@@ -64,6 +64,10 @@ where
     > {
         let prepare = self.inner.transactional.prepare(sends, cancel)?;
         Ok(async move {
+            // A filled slot holds a transaction that no commit took. Its
+            // attempt failed, so abort it before the new one takes the lease.
+            let untaken = self.inner.prepared.lock().take();
+            self.inner.transactional.abort_open(untaken).await;
             let prepared = prepare.await?;
             *self.inner.prepared.lock() = Some(prepared);
             Ok(())
@@ -204,6 +208,7 @@ where
     {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
+        refuse_after_recovery(self)?;
         let emptied = (self.attempt_view())
             .flush(access, &permit, CommitKind::Whole)
             .await;

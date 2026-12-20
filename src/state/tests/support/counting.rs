@@ -92,6 +92,11 @@ impl<S> CountingCellStore<S> {
             .map_or(0, |(_, count)| count.load(Ordering::Relaxed))
     }
 
+    /// The promotions of provisional cells so far.
+    pub(crate) fn promotions(&self) -> usize {
+        self.counts.commit_provisional.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn durable_writes(&self) -> usize {
         self.counts.write_provisional.load(Ordering::Relaxed)
             + self.counts.write_resolved.load(Ordering::Relaxed)
