@@ -9,7 +9,7 @@ use crate::producer::transaction::{CapacityError, Lease, LeaseError, SendError, 
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use futures::future::join_all;
-use futures::poll;
+use futures::{FutureExt, poll};
 use quickcheck_macros::quickcheck;
 use std::pin::pin;
 use std::sync::Arc;
@@ -98,6 +98,33 @@ async fn one_request_per_partition() -> Result<()> {
     drop(lease);
     second.await?.commit().await?;
     assert_eq!(script.created(), 1, "the dropped lease lost its producer");
+    let calls = [Call::Begin, Call::Abort, Call::Begin, Call::Commit];
+    assert_eq!(script.calls_of(0), calls);
+    Ok(())
+}
+
+/// A caller that stops its wait for a checkout does not free the pool slot.
+/// The checkout keeps the slot until its new producer is ready, so the pool
+/// never holds more producers than its size. The lease that nobody takes
+/// aborts, and its producer serves the next request.
+///
+/// Falsify: run the checkout inside the future of `begin`.
+#[tokio::test]
+async fn cancelled_checkouts_keep_the_pool_size() -> Result<()> {
+    let script = Arc::new(Script::default());
+    let transactions = pool(1, &script)?;
+    let first = transactions.requester(Owner::default());
+    let second = transactions.requester(Owner::default());
+
+    let init = script.init.write().await;
+    let cancelled = first.begin(transactions.reserve(&[]).await?).now_or_never();
+    assert!(cancelled.is_none(), "a lease began during initialization");
+    let mut next = pin!(second.begin(transactions.reserve(&[]).await?));
+    assert!(poll!(next.as_mut()).is_pending(), "the next lease ran");
+    drop(init);
+
+    next.await?.commit().await?;
+    assert_eq!(script.created(), 1, "the pool grew past its size");
     let calls = [Call::Begin, Call::Abort, Call::Begin, Call::Commit];
     assert_eq!(script.calls_of(0), calls);
     Ok(())
