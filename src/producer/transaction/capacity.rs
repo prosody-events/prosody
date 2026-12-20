@@ -3,7 +3,7 @@
 
 use super::SendError;
 use crate::batch::Record;
-use crate::decision::limits::{Budget, CLIENT};
+use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
 use thiserror::Error;
@@ -12,6 +12,12 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 /// The reservations that one reservation holds without a heap allocation.
 /// Most transactions join a few runs.
 const INLINE: usize = 4;
+
+/// The least capacity of one client: eight full transactions.
+pub(super) const CLIENT: Budget = Budget {
+    records: 8_192,
+    bytes: 64 * 1024 * 1024,
+};
 
 /// The records and bytes that the transactions of one client can hold.
 ///

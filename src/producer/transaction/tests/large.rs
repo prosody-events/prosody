@@ -2,8 +2,8 @@
 //! `max(64 MiB, S)` bytes for a call limit of R records and S bytes.
 
 use super::{Owner, PARTITIONS, SOURCE, Script, Scripts, config, partition_of, record};
-use crate::decision::limits::{Budget, CLIENT};
-use crate::producer::transaction::capacity::bound;
+use crate::decision::limits::Budget;
+use crate::producer::transaction::capacity::{CLIENT, bound};
 use crate::producer::transaction::{CapacityError, SendError, Transactions};
 use crate::{Offset, Topic};
 use color_eyre::Result;
