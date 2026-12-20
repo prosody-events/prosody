@@ -19,11 +19,13 @@ use crate::state::tests::support::{
     HoldingCellStore, Holds, MemoryDeduplicationStore, MemorySession, memory_session, probe,
     promote_fully, stage_one_attempt,
 };
-use crate::state::{CollectionId, StateKey, StateName, StateType};
-use color_eyre::eyre::{Result, bail, eyre};
+use crate::state::{CollectionId, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType};
+use color_eyre::eyre::{Report, Result, bail, eyre};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::coop::cooperative;
 use uuid::Uuid;
 
 /// The value collection that each call sets.
@@ -105,16 +107,20 @@ impl Fixture {
     }
 
     /// The committed value of each field of `fields`, as a reader outside
-    /// the owner sees it.
+    /// the owner sees it. The reads run concurrently.
     pub(super) async fn committed<'a>(
         &self,
         fields: impl IntoIterator<Item = &'a Field>,
     ) -> Result<State> {
-        let mut state = State::new();
-        for field in fields {
-            state.insert(field.clone(), self.read(field).await?);
-        }
-        Ok(state)
+        stream::iter(fields)
+            .map(|field| {
+                cooperative(
+                    async move { Ok::<_, Report>((field.clone(), self.read(field).await?)) },
+                )
+            })
+            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     /// The committed value of `field`.
