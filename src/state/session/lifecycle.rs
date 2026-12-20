@@ -26,9 +26,9 @@ use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::iter::once;
+use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -112,7 +112,9 @@ where
             (Completes::Commit(earlier), _) => {
                 Source::Messages(earlier.map_or_else(Vec::new, |earlier| {
                     let (head, later) = earlier.evidence();
-                    once(head).chain(later.ids().map(MessageMarker::new)).collect()
+                    once(head)
+                        .chain(later.ids().map(MessageMarker::new))
+                        .collect()
                 }))
             }
             (Completes::Attempt, EventRef::Message { .. }) => Source::Messages(

@@ -41,7 +41,10 @@ where
     L: StateLifecycle + MarkerIdentity,
 {
     let transactional = lifecycle.transactional();
-    let (decided, stage) = match transactional.decide(prepared, lifecycle, stage, Completes::Attempt).await {
+    let (decided, stage) = match transactional
+        .decide(prepared, lifecycle, stage, Completes::Attempt)
+        .await
+    {
         Ok(decided) => decided,
         Err(Some(stage)) => {
             // An incomplete restore leaves the residue to admission.

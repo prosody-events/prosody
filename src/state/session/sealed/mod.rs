@@ -1,6 +1,3 @@
-use super::SessionInner;
-use super::stage::{abort_collections, abort_stages, resolve_collections};
-use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 #[cfg(test)]
@@ -8,18 +5,13 @@ use crate::coordinator::Completes;
 use crate::coordinator::Transactional;
 #[cfg(test)]
 use crate::decision::Run;
-use crate::error::RetryAlert;
+use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
-use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
-use crate::state::{StateBackend, StateKey, TimerEventRef};
-use crate::state::{StateName, StateType};
 use std::future::Future;
-use std::sync::Arc;
-use tracing::warn;
 use uuid::Uuid;
 
 mod gate;
