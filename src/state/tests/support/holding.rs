@@ -15,6 +15,7 @@ pub(crate) struct Holds {
     read: Hold,
     write_resolved: Hold,
     commit_provisional: Hold,
+    promotions: scc::HashMap<StateName, Arc<Hold>, ahash::RandomState>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,12 @@ impl Hold {
     async fn pass<T>(&self, inner: impl Future<Output = T>) -> T {
         let out = inner.await;
         self.landed.fetch_add(1, Ordering::Relaxed);
+        self.park().await;
+        out
+    }
+
+    /// Parks until [`Self::release`] when the hold is armed.
+    async fn park(&self) {
         let parked = self
             .armed
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -53,7 +60,6 @@ impl Hold {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        out
     }
 }
 
@@ -79,8 +85,21 @@ impl Holds {
         &self.write_resolved
     }
 
+    /// Parks after the inner `commit_provisional` of any collection.
     pub(crate) fn commit_provisional(&self) -> &Hold {
         &self.commit_provisional
+    }
+
+    /// The gate of the collection `name`. It parks a `commit_provisional`
+    /// of that collection before the call reaches the inner store, so the
+    /// promotion of each collection waits independently. A section clear of
+    /// the collection is part of that call.
+    pub(crate) fn promotion(&self, name: &StateName) -> Arc<Hold> {
+        self.promotions
+            .entry_sync(name.clone())
+            .or_default()
+            .get()
+            .clone()
     }
 }
 
@@ -174,6 +193,14 @@ where
         marker: &'a EventMarker,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
+        let gate = self
+            .holds
+            .promotions
+            .read_async(collection.id().name(), |_, gate| gate.clone())
+            .await;
+        if let Some(gate) = gate {
+            gate.park().await;
+        }
         self.holds
             .commit_provisional
             .pass(self.inner.commit_provisional(collection, marker, writes))

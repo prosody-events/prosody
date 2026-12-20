@@ -41,14 +41,11 @@ use crate::state::descriptor::{Registered, StateDescriptor, ValueDescriptor, val
 use crate::state::dirty::DirtyStore;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::{
-    EventSession, KeyedStateSession, LifecycleAccess, SessionParts, TerminationWatch,
-};
+use crate::state::session::{EventSession, LifecycleAccess};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::tests::support::UnavailableState;
-use crate::state::{CollectionId, EventRef, MemoryBackend, StateKey, StateName, StateType};
+use crate::state::{CollectionId, EventRef, StateKey, StateName, StateType};
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::duration::CompactDuration;
 use crate::timers::{TimerType, Trigger, UncommittedTimer};
 
 /// A context backed by a real keyed-state test session.

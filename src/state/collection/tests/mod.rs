@@ -27,7 +27,7 @@ use crate::loader::MemoryLoader;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;
 use crate::state::cell_key::CellKey;
-use crate::state::descriptor::tests::{session_over, session_with_dirty, value_registry};
+use crate::state::descriptor::tests::{session_with_dirty, value_registry};
 use crate::state::descriptor::{
     CellStateError, Keyed, StateDescriptor, StructuralIdentity, ValueDescriptor, value_state,
 };
@@ -39,6 +39,7 @@ use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::CELL_BATCH;
 use crate::state::tests::support::CountingCellStore;
+use crate::state::tests::support::{MemoryDeduplicationStore, probe, session_over};
 use crate::state::{CollectionKindId, StateAccessError, StateKey, StateType};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
