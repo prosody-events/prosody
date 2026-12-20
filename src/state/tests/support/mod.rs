@@ -50,7 +50,7 @@ mod ttl;
 mod unavailable;
 
 pub(crate) use counting::{CountProjection, CountingCellStore, CountingResolver, ResolveCounter};
-pub(crate) use holding::{HoldingCellStore, Holds};
+pub(crate) use holding::{Hold, HoldingCellStore, Holds};
 pub(crate) use publication::{ParkedRead, ScriptedPublicationStore};
 pub(crate) use session::{SessionOver, session_over};
 pub(crate) use ttl::TtlStub;

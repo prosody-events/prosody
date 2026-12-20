@@ -3,7 +3,8 @@
 //! Each producer holds the records of its open transaction. A commit makes
 //! them visible to a `read_committed` reader, and an abort drops them. The
 //! model counts each commit request, so a test sees a commit that comes too
-//! early even before a reader could see its records.
+//! early even before a reader could see its records. A test can hold each
+//! abort.
 
 use crate::batch::{EnqueueError, Record};
 use crate::producer::transaction::{Factory, Failure, Member, Ownership, SendError};
@@ -15,6 +16,7 @@ use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::sleep;
 use tracing::Span;
 
@@ -31,6 +33,13 @@ struct Log {
     delay: Duration,
     /// The commit requests that reached the broker.
     commits: AtomicUsize,
+    /// The aborts that ended.
+    aborts: AtomicUsize,
+    /// Each abort waits to read it. A test holds its write lock to stop
+    /// them.
+    hold: Arc<RwLock<()>>,
+    /// Notified when an abort starts.
+    aborting: Notify,
     /// The records that a `read_committed` reader sees, in commit order.
     visible: Mutex<Vec<Seen>>,
     /// The next offset of the single partition.
@@ -65,6 +74,21 @@ impl Broker {
     pub(super) fn visible(&self) -> Vec<Seen> {
         self.0.visible.lock().clone()
     }
+
+    /// The count of the aborts that ended.
+    pub(super) fn aborts(&self) -> usize {
+        self.0.aborts.load(Ordering::SeqCst)
+    }
+
+    /// Stops each abort until the guard drops.
+    pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
+        self.0.hold.clone().write_owned().await
+    }
+
+    /// Completes when an abort starts.
+    pub(super) async fn aborting(&self) {
+        self.0.aborting.notified().await;
+    }
 }
 
 impl Factory for Broker {
@@ -91,7 +115,11 @@ impl Member for Producer {
     }
 
     fn abort(&self) -> Result<(), Failure> {
+        let log = &self.broker.0;
+        log.aborting.notify_one();
+        drop(log.hold.blocking_read());
         self.open.lock().clear();
+        log.aborts.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 

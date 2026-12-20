@@ -8,7 +8,8 @@ use crate::decision::store::{DecisionStore, DecisionWriter, OpenError, Pending, 
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
-    CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, Transactions,
+    CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, TransactionError,
+    Transactions,
 };
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::select;
 use tokio::sync::{Mutex, OwnedMutexGuard};
-use tracing::error;
+use tracing::{error, warn};
 
 /// The coordinator of the transactional sends of one source partition.
 ///
@@ -136,27 +137,56 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
     }
 
     /// Reserves capacity for `records`, leases a producer, and sends them.
-    async fn open(&self, records: &[Record]) -> Result<Prepared<F>, PartitionError> {
+    ///
+    /// `cancel` stops only the wait for a lease. A started send runs to its
+    /// end, so a stopped or failed prepare returns only after its abort.
+    async fn open(
+        &self,
+        records: &[Record],
+        cancel: CancelSignal<'_>,
+    ) -> Result<Prepared<F>, PartitionError> {
         for record in records {
             self.destination(record.topic)?;
         }
-        let reservation = self.transactions.reserve(records).await?;
-        let lease = self.requester.begin(reservation).await?;
-        let deadline = CompactDateTime::now()?.add_duration(self.window)?;
+        let lease = async {
+            let reservation = self.transactions.reserve(records).await?;
+            Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
+        };
+        let lease = select! {
+            biased;
+            () = cancel.on_cancel() => return Err(PartitionError::Stopped),
+            lease = lease => lease?,
+        };
+
+        // The clock read comes before the first enqueue, so the deadline
+        // never counts from a later time than the oldest record.
+        let deadline = match CompactDateTime::now().and_then(|now| now.add_duration(self.window)) {
+            Ok(deadline) => deadline,
+            Err(clock) => {
+                abort(lease.abort()).await;
+                return Err(clock.into());
+            }
+        };
         let (lease, coordinates) = match lease.send(records).await {
             Ok(sent) => sent,
             Err(mut failed) => {
                 let error = replace(&mut failed.error, SendError::Unreserved);
-                // An unknown abort outcome discards the producer, and the
-                // next owner fences the transaction.
-                let _ = failed.abort().await;
+                abort(failed.abort()).await;
                 return Err(PartitionError::Send(error));
             }
         };
+        if cancel.should_cancel() {
+            abort(lease.abort()).await;
+            return Err(PartitionError::Stopped);
+        }
         let mut outputs = Vec::with_capacity(records.len());
         for (placed, record) in coordinates.iter().zip(records) {
+            let Ok(destination) = self.destination(placed.topic()) else {
+                abort(lease.abort()).await;
+                return Err(PartitionError::Unverified(placed.topic()));
+            };
             outputs.push(Output {
-                destination: self.destination(placed.topic())?,
+                destination,
                 partition: placed.partition(),
                 offset: placed.offset(),
                 record: RecordFingerprint::from(&record.id),
@@ -218,21 +248,11 @@ where
         sends: Sends,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Prepared<F>, PartitionError>> + Send + 'a, Sends> {
-        Ok(async move {
-            // A stopped prepare drops its lease, which schedules the abort.
-            // The next prepare of the partition waits for that abort.
-            select! {
-                biased;
-                () = cancel.on_cancel() => Err(PartitionError::Stopped),
-                prepared = self.inner.open(sends.records()) => prepared,
-            }
-        })
+        Ok(async move { self.inner.open(sends.records(), cancel).await })
     }
 
     async fn abort(&self, prepared: Prepared<F>) {
-        // An unknown outcome discards the producer, and the next owner
-        // fences the transaction.
-        let _ = prepared.lease.abort().await;
+        abort(prepared.lease.abort()).await;
     }
 
     async fn decide<'a, L>(
@@ -251,7 +271,7 @@ where
             deadline,
         } = prepared;
         let Some(DecisionRun(mut run)) = session.decision_run(&stage) else {
-            drop(lease.abort().await);
+            abort(lease.abort()).await;
             return Err(Some(stage));
         };
         run.outputs = outputs;
@@ -264,14 +284,14 @@ where
 
         let mut guard = inner.writer.clone().lock_owned().await;
         let Some(writer) = inner.writer(&mut guard).await else {
-            drop(lease.abort().await);
+            abort(lease.abort()).await;
             return Err(Some(stage));
         };
         let update = match Update::decide(&decision) {
             Ok(update) => update,
             Err(encode) => {
                 *guard = Writer::Open(writer);
-                drop(lease.abort().await);
+                abort(lease.abort()).await;
                 error!(
                     segment = ?inner.segment,
                     %encode,
@@ -313,6 +333,18 @@ where
         if let Ok(writer) = clear.await {
             *guard = Writer::Open(writer);
         }
+    }
+}
+
+/// Waits for `abort`, the abort of a transaction, to end.
+async fn abort(abort: impl Future<Output = Result<(), TransactionError>>) {
+    if let Err(error) = abort.await {
+        warn!(
+            %error,
+            "Kafka did not confirm the abort of a transaction. Prosody discards the producer, and \
+             the next transaction of its transactional ID fences the open one. No record of the \
+             transaction becomes visible."
+        );
     }
 }
 
