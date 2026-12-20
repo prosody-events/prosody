@@ -24,6 +24,8 @@ use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
 use std::future::Future;
+#[cfg(test)]
+use std::iter::once;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -88,13 +90,14 @@ where
             StageResult::Clean(Clean(later)) => (Stage::Clean, later.clone()),
             StageResult::Rejected(_) | StageResult::Abandoned => return None,
         };
-        // A message names its effective dedup id, so a deferred reload keeps
-        // its identity override.
+        // A message names the effective dedup id of each completed call, so a
+        // deferred reload keeps its identity override.
         let source = match self.inner.event {
-            EventRef::Message { .. } => Source::Messages {
-                head: self.message_marker()?,
-                later,
-            },
+            EventRef::Message { .. } => Source::Messages(
+                once(self.message_marker()?)
+                    .chain(later.ids().map(MessageMarker::new))
+                    .collect(),
+            ),
             EventRef::Timer(fired) => Source::Timer {
                 fired,
                 reload: *self.inner.reload.lock(),

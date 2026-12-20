@@ -41,6 +41,7 @@ use color_eyre::eyre::{Result, bail, ensure, eyre};
 use crossbeam_utils::CachePadded;
 use serde_json::{Value, json};
 use std::num::NonZeroU16;
+use std::ops::RangeFrom;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -65,6 +66,10 @@ const EVENT: u128 = 7;
 
 /// The recovery window of the coordinator, in seconds.
 const WINDOW: u32 = 600;
+
+/// The bytes of the deadline in a saved decision: after the format byte and
+/// the 16-byte batch id.
+const DEADLINE: RangeFrom<usize> = 17..;
 
 /// The time that a test gives a retry to start while an abort waits.
 const RETRY_WINDOW: Duration = Duration::from_millis(200);
@@ -231,17 +236,19 @@ impl Dispatch {
     }
 
     /// Checks the saved recovery deadline: it counts from `start`, a clock
-    /// read before the dispatch, and not from the late delivery.
+    /// read before the dispatch, and not from the late delivery. The test
+    /// reads the deadline from the raw row: the frozen format puts it after
+    /// the format byte and the batch id.
     async fn deadline(&self, start: CompactDateTime) -> Result<()> {
-        let (_, pending) = DecisionWriter::open(self.decisions.clone(), self.segment).await?;
-        let Pending::Decided(decision) = pending else {
+        let row = self.decisions.read(self.segment).await?.unwrap_or_default();
+        let Some(&seconds) = row.get(DEADLINE).and_then(|bytes| bytes.first_chunk()) else {
             bail!("no decision is saved while the promotions wait");
         };
+        let saved = CompactDateTime::from(u32::from_be_bytes(seconds));
         let latest = start.add_duration(CompactDuration::new(WINDOW + 1))?;
         ensure!(
-            decision.deadline <= latest,
-            "the deadline {} is later than {latest}: the clock read followed the delivery",
-            decision.deadline
+            saved <= latest,
+            "the deadline {saved} is later than {latest}: the clock read followed the delivery"
         );
         Ok(())
     }

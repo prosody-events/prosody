@@ -100,6 +100,10 @@ impl Factory for Broker {
             open: Mutex::default(),
         })
     }
+
+    fn source_system(&self) -> &str {
+        "test"
+    }
 }
 
 impl Member for Producer {

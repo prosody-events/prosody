@@ -275,11 +275,21 @@ where
             return Err(Some(stage));
         };
         run.outputs = outputs;
-        let decision = Decision {
-            batch: BatchId::new(),
-            version: inner.version.clone(),
-            deadline,
-            runs: vec![run],
+
+        let decision = Decision::new(BatchId::new(), inner.version.clone(), deadline, vec![run]);
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(invalid) => {
+                abort(lease.abort()).await;
+                error!(
+                    segment = ?inner.segment,
+                    %invalid,
+                    "The decision of a transactional send breaks a batch limit. Prosody aborts \
+                     the send and restores its keyed state. Reduce the records or the \
+                     collections of one call."
+                );
+                return Err(Some(stage));
+            }
         };
 
         let mut guard = inner.writer.clone().lock_owned().await;
@@ -287,21 +297,7 @@ where
             abort(lease.abort()).await;
             return Err(Some(stage));
         };
-        let update = match Update::decide(&decision) {
-            Ok(update) => update,
-            Err(encode) => {
-                *guard = Writer::Open(writer);
-                abort(lease.abort()).await;
-                error!(
-                    segment = ?inner.segment,
-                    %encode,
-                    "The decision of a transactional send exceeds a batch limit. Prosody aborts \
-                     the send and restores its keyed state. Reduce the records or the \
-                     collections of one call."
-                );
-                return Err(Some(stage));
-            }
-        };
+        let update = Update::decide(&decision);
         // From this write on, the batch belongs to recovery until the clear.
         let alert = RetryAlert::default();
         let Ok(writer) = writer.write(update, &alert, || inner.lost()).await else {
