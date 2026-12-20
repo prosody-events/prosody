@@ -10,3 +10,4 @@ mod fixture;
 mod oracle;
 mod publish;
 mod visibility;
+mod workload;
