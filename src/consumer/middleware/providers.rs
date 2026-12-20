@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use crate::batch::{
     AttemptError, CallDiscarded, Flushed, HoldingContext, Outbox, Tables, abort_run, attempt,
-    clear_run, discard_call, end_run, may_join, run_call,
+    clear_run, discard_call, end_run, run_call,
 };
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
@@ -152,14 +152,9 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(
-            &self.tables,
-            &self.outbox,
-            self.floor,
-            may_join(demand_type),
-            context,
-            |context| self.handler.on_message(context, message, demand_type),
-        )
+        attempt(&self.tables, &self.outbox, self.floor, context, |context| {
+            self.handler.on_message(context, message, demand_type)
+        })
         .await
     }
 
@@ -172,14 +167,9 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(
-            &self.tables,
-            &self.outbox,
-            self.floor,
-            may_join(demand_type),
-            context,
-            |context| self.handler.on_excise(context, message, demand_type),
-        )
+        attempt(&self.tables, &self.outbox, self.floor, context, |context| {
+            self.handler.on_excise(context, message, demand_type)
+        })
         .await
     }
 
@@ -192,14 +182,9 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        attempt(
-            &self.tables,
-            &self.outbox,
-            self.floor,
-            may_join(demand_type),
-            context,
-            |context| self.handler.on_timer(context, trigger, demand_type),
-        )
+        attempt(&self.tables, &self.outbox, self.floor, context, |context| {
+            self.handler.on_timer(context, trigger, demand_type)
+        })
         .await
     }
 
@@ -281,7 +266,7 @@ where
     async fn end<C, R>(
         &self,
         context: C,
-        run: &R,
+        _run: &R,
         _ran: usize,
         first: Self::Output,
     ) -> Result<Self::Output, Self::Error>
@@ -290,16 +275,7 @@ where
         R: RunSource,
     {
         let (output, _objects) = first.into_parts();
-        let join = may_join(run.demand(0));
-        end_run(
-            &self.tables,
-            &self.outbox,
-            self.floor,
-            join,
-            context,
-            output,
-        )
-        .await
+        end_run(&self.tables, &self.outbox, self.floor, context, output).await
     }
 
     async fn discard<C>(&self, context: C) -> Option<CallDiscarded>

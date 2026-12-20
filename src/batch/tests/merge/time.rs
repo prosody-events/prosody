@@ -32,8 +32,6 @@ struct Case {
     uses: [bool; 2],
     /// Whether each definition `max_waits`, so it forms a merger.
     merger: bool,
-    /// Whether the attempt may join a merger.
-    join: bool,
     cancel: Option<u64>,
     shutdown: Option<u64>,
 }
@@ -43,9 +41,9 @@ struct Case {
 /// cancel, whichever comes first. A cancel counts only after the phase start
 /// plus the floor. Without a shutdown and a cancel, the signal never fires.
 ///
-/// The floor is the flush budget. Suppose the attempt can join the mergers of
-/// its definitions. Then the floor adds the longest `max_wait` of the used
-/// definitions, plus the flush budget of the merger.
+/// The floor is the flush budget. When the definitions have mergers, the
+/// floor adds the longest `max_wait` of the used definitions, plus the flush
+/// budget of the merger.
 #[test]
 fn prop_phase_floor() {
     QuickCheck::new().quickcheck((|case| paused(floor(case))) as fn(Case) -> TestResult);
@@ -58,7 +56,6 @@ async fn floor(case: Case) -> Result<()> {
         max_waits,
         uses,
         merger,
-        join,
         cancel,
         shutdown,
     } = case;
@@ -83,28 +80,21 @@ async fn floor(case: Case) -> Result<()> {
     // cancel, so the phases start at `work`.
     let context = Context::new();
     let start = Instant::now();
-    let attempt = attempt(
-        &tables,
-        &(),
-        limit,
-        join,
-        context.clone(),
-        |holding| async move {
-            let late = Fault {
-                late: true,
-                ..Fault::default()
-            };
-            for (handle, used) in [&first, &second].into_iter().zip(uses) {
-                if used {
-                    holding
-                        .batch(handle, |probe| probe.hold(0, late))
-                        .map_err(|_| FAILED)?;
-                }
+    let attempt = attempt(&tables, &(), limit, context.clone(), |holding| async move {
+        let late = Fault {
+            late: true,
+            ..Fault::default()
+        };
+        for (handle, used) in [&first, &second].into_iter().zip(uses) {
+            if used {
+                holding
+                    .batch(handle, |probe| probe.hold(0, late))
+                    .map_err(|_| FAILED)?;
             }
-            sleep(ms(work)).await;
-            Ok::<_, ProbeError>(())
-        },
-    );
+        }
+        sleep(ms(work)).await;
+        Ok::<_, ProbeError>(())
+    });
     let measured = async {
         select! {
             result = attempt => Some((result.is_ok(), start.elapsed())),
@@ -129,12 +119,7 @@ async fn floor(case: Case) -> Result<()> {
     let waits = (0..2)
         .filter(|&def| uses[def])
         .map(|def| max_waits[def] + limit);
-    let floor = limit
-        + if join && merger {
-            waits.max().unwrap_or(0)
-        } else {
-            0
-        };
+    let floor = limit + if merger { waits.max().unwrap_or(0) } else { 0 };
     let fired = [
         shutdown.map(|time| time.max(work)),
         cancel.map(|time| time.max(work + floor)),
@@ -162,7 +147,6 @@ impl Arbitrary for Case {
             max_waits: [grid(g, 250), grid(g, 250)],
             uses: [first, !first || bool::arbitrary(g)],
             merger: bool::arbitrary(g),
-            join: bool::arbitrary(g),
             cancel: time(g),
             shutdown: time(g),
         }
@@ -178,10 +162,6 @@ impl Arbitrary for Case {
             }),
             case.shutdown.is_some().then(|| Self {
                 shutdown: None,
-                ..case.clone()
-            }),
-            case.join.then(|| Self {
-                join: false,
                 ..case.clone()
             }),
             case.merger.then(|| Self {

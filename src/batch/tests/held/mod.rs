@@ -218,7 +218,7 @@ async fn run_script(script: Script) -> Result<()> {
             }
             Ok(())
         };
-        let result = batch_attempt(&tables, &model, Duration::ZERO, false, context, handler).await;
+        let result = batch_attempt(&tables, &model, Duration::ZERO, context, handler).await;
 
         if waits {
             let Poll::Ready(answer) = poll!(tail.as_mut()) else {

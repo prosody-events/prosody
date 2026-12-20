@@ -103,7 +103,6 @@ async fn a_failed_attempt_waits_for_its_committed_flush() -> Result<()> {
             &tables,
             &(),
             Duration::ZERO,
-            true,
             Context::new().with_session(session),
             move |holding| async move {
                 if uses[0] {
@@ -181,7 +180,6 @@ async fn a_stopped_approval_runs_its_member_alone() -> Result<()> {
             &tables,
             &(),
             Duration::ZERO,
-            true,
             Context::new().with_session(session),
             move |holding| async move {
                 holding.batch(merger, |_| ())?;

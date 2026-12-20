@@ -110,7 +110,7 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(HoldingContext<C, ()>) -> F,
 {
-    super::attempt(tables, &(), Duration::ZERO, false, context, call).await
+    super::attempt(tables, &(), Duration::ZERO, context, call).await
 }
 
 /// Runs `work` as the phases of the attempt of `context` run: after its

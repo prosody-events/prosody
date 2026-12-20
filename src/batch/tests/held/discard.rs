@@ -306,7 +306,6 @@ impl Run {
             &self.tables,
             &self.model,
             Duration::ZERO,
-            false,
             self.context.clone(),
             (),
         )

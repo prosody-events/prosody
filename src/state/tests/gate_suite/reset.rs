@@ -286,7 +286,7 @@ pub(super) fn set_queued_past_its_return_never_joins_the_attempt() -> Result<()>
         let (returned_tx, returned_rx) = oneshot::channel();
 
         fx.holds.read().arm(1);
-        let leaf = attempt(&(), &(), Duration::ZERO, false, context, |holding| {
+        let leaf = attempt(&(), &(), Duration::ZERO, context, |holding| {
             let fx = &fx;
             async move {
                 let handle = holding.state(Registered::new(value_state::<JsonCodec>("v")))?;

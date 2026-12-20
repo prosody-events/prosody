@@ -33,8 +33,7 @@ pub(crate) trait RunSource: Send + Sync {
     /// of one call allocates no list.
     fn limit(&self) -> usize;
 
-    /// The demand of call `call`, from zero. Every call of one source has
-    /// the same answer to `may_join`.
+    /// The demand of call `call`, from zero.
     fn demand(&self, call: usize) -> DemandType;
 
     /// The offset of call `call`, from zero, which ran.

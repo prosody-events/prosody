@@ -377,7 +377,7 @@ where
     F: Future<Output = Result<Out, E>>,
     K: FnOnce(HoldingContext<Context, ()>) -> F,
 {
-    attempt(tables, &(), Duration::ZERO, true, Context::new(), call).await
+    attempt(tables, &(), Duration::ZERO, Context::new(), call).await
 }
 
 /// Batch settings of `rows` rows whose mergers have room for every member.

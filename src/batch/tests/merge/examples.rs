@@ -284,17 +284,10 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     let handle = &handle;
     let attempt = |status, waits| {
         let context = Context::new().with_session(UnavailableState::new().with_status(status));
-        attempt(
-            &tables,
-            &(),
-            Duration::ZERO,
-            true,
-            context,
-            move |holding| {
-                let object = holding.batch(handle, |object| object.waits = waits);
-                ready(object.map_err(|_| FAILED))
-            },
-        )
+        attempt(&tables, &(), Duration::ZERO, context, move |holding| {
+            let object = holding.batch(handle, |object| object.waits = waits);
+            ready(object.map_err(|_| FAILED))
+        })
     };
     let ready_member = async {
         let begun = Instant::now();
@@ -439,7 +432,7 @@ where
     F: AsyncFactory<Batch = Probe>,
     T: Tables,
 {
-    let attempt = attempt(tables, &(), Duration::ZERO, true, context, |holding| {
+    let attempt = attempt(tables, &(), Duration::ZERO, context, |holding| {
         HANDLER.scope((), async move {
             let hold = async |probe: &mut Probe| probe.hold(id, Fault::default());
             holding.batch_async(handle, hold).await.map_err(|_| FAILED)
