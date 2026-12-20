@@ -21,7 +21,7 @@ use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 use lease::Held;
 pub(crate) use lease::{Failure, Lease};
 use member::{Blocking, Members};
-pub(crate) use member::{Factory, Member};
+pub(crate) use member::{Factory, KafkaFactory, Member};
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
