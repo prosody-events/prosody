@@ -92,11 +92,11 @@ impl EventHandler for GatedHandler {
 }
 
 /// Writes a free record and a held record on one key, an aborted transaction
-/// of two records, and a record on another key. The handler holds the second
-/// record while the last record finishes. The loader answers each gap offset
-/// with the offset of the last record. The committed offset equals the held
-/// record while the gate is closed, and passes the gap after it opens. No
-/// aborted record reaches the handler.
+/// of two records, and, after the abort marker, a record on another key. The
+/// handler holds the second record while the last record finishes. The loader
+/// answers each gap offset with the offset of the last record. The committed
+/// offset equals the held record while the gate is closed, and passes the gap
+/// after it opens. No aborted record reaches the handler.
 #[tokio::test]
 async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
     init_test_logging();
@@ -149,10 +149,13 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
         })
         .await??;
         send(&transactional, topic, "aborted", json!({})).await?;
-        send(&transactional, topic, "aborted", json!({})).await?;
+        let aborted = send(&transactional, topic, "aborted", json!({})).await?;
         let producer = transactional.clone();
         spawn_blocking(move || producer.abort_transaction(HANG_GUARD)).await??;
+        let marker = aborted + 1;
+        await_high_watermark(&committed, topic, marker + 1).await?;
         let last = send(&ordinary, topic, "after", json!({})).await?;
+        ensure!(last == marker + 1, "the abort marker is not before {last}");
 
         let readable = BTreeSet::from([free, held, last]);
         let mut seen = BTreeSet::new();
@@ -220,6 +223,35 @@ async fn load(
         Ok(ConsumerRecord::Excise(excise)) => bail!("offset {} loaded an excise", excise.offset()),
         Err(KafkaLoaderError::OffsetDeleted { next_offset, .. }) => Ok(Err(next_offset)),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits until the high watermark of the partition reaches `expected`. The
+/// broker can answer an abort before it writes the abort marker, so the test
+/// waits for the marker before it writes the next record.
+async fn await_high_watermark(
+    consumer: &Arc<BaseConsumer>,
+    topic: Topic,
+    expected: Offset,
+) -> Result<()> {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let reader = Arc::clone(consumer);
+        let (_, high) = spawn_blocking(move || {
+            reader.fetch_watermarks(topic.as_ref(), PARTITION, Timeout::After(HANG_GUARD))
+        })
+        .await??;
+        ensure!(
+            high <= expected,
+            "the high watermark {high} passed {expected}"
+        );
+        if high == expected {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the high watermark stayed at {high}, not {expected}"
+        );
     }
 }
 
