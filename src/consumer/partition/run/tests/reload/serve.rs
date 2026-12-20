@@ -1,4 +1,4 @@
-//! The fires of one owner, and the checks of the new owner after each fire.
+//! The fires of one owner, and the checks of that owner after each fire.
 
 use std::sync::atomic::Ordering;
 
@@ -30,13 +30,14 @@ use crate::{Key, Offset};
 
 /// What an owner checks after each fire: its defer queue, its timer events,
 /// its leaf, and the deferred messages of the trace. The checks stop once the
-/// first owner reaches its fault, because that fire never completes.
+/// owner reaches its requested fault. A stalled fire never completes, and a
+/// shutdown leaves the work of its fire unfinished.
 pub(super) struct Watch<'a> {
     pub(super) queue: &'a MemoryMessageDeferStore,
     pub(super) events: Receiver<TelemetryEvent>,
     pub(super) leaf: &'a Leaf,
     pub(super) entries: &'a [Entry],
-    pub(super) stop: Option<&'a Stop<'a>>,
+    pub(super) stop: &'a Stop<'a>,
 }
 
 /// The queue head of the key before a fire, and what the leaf did before it.
@@ -69,7 +70,7 @@ impl Watch<'_> {
     /// trigger. A fire emits at most one timer dispatch event and one result
     /// event, and a fire that called the handler emits both.
     async fn check(&mut self, fire: usize, before: Before) -> Result<()> {
-        if self.stop.is_some_and(Stop::reached) {
+        if self.stop.reached() {
             return Ok(());
         }
         let after = self
@@ -141,7 +142,7 @@ impl Watch<'_> {
 /// Fires the retry timers of the key through the strategy of the partition
 /// until none remains or the partition shuts down, and returns the count of
 /// fires. A `limit` of 1 dispatches each fire as a single reload, and a larger
-/// one as reload runs. With `watch`, checks each fire. Fails after `bound`
+/// one as reload runs. Checks each fire with `watch`. Fails after `bound`
 /// fires.
 pub(super) async fn serve<T, M>(
     stream: impl Stream<Item = PendingTimer<Adapter>>,
@@ -149,7 +150,7 @@ pub(super) async fn serve<T, M>(
     services: Services<'_, Adapter, M>,
     timers: &TimerManager<Adapter>,
     (bound, limit): (usize, usize),
-    mut watch: Option<Watch<'_>>,
+    mut watch: Watch<'_>,
 ) -> Result<usize>
 where
     T: RunHandler + FireHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
@@ -170,19 +171,14 @@ where
             return Ok(fire);
         }
         let timer = stream.next().await.ok_or_eyre("the timer stream ended")?;
-        let before = match &watch {
-            Some(watch) => Some(watch.before().await?),
-            None => None,
-        };
+        let before = watch.before().await?;
 
         let events = stream::iter([UncommittedEvent::Timer(timer)]);
         let heartbeat = Heartbeat::new("reload", Duration::from_hours(1));
         let spans = SpanRelation::default();
         Box::pin(strategy.process(handler, services, IDENTITY, spans, events, heartbeat)).await;
 
-        if let (Some(watch), Some(before)) = (&mut watch, before) {
-            watch.check(fire, before).await?;
-        }
+        watch.check(fire, before).await?;
     }
     bail!("the retry timers fired {bound} times and did not stop")
 }

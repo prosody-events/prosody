@@ -24,7 +24,7 @@ pub(super) enum Point {
     Read,
     /// The read of the offsets of a run after its head, after the head loads.
     Slice,
-    /// The dedup record of a message, after its promote.
+    /// The dedup record of a message, which settle or admission writes.
     Record,
     /// The removal of a completed prefix, before it runs.
     Remove,
@@ -34,6 +34,7 @@ pub(super) enum Point {
 
 /// Counts each store step that an owner passes, and stalls the owner forever
 /// at the injected occurrence. It records that the owner stopped there.
+#[derive(Debug)]
 pub(super) struct Gate {
     injected: Crash,
     passed: [AtomicUsize; Point::COUNT],
