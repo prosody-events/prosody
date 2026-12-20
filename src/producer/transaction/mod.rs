@@ -5,6 +5,7 @@
 //! to an ordinary send.
 
 mod capacity;
+mod header;
 mod idle;
 mod lease;
 mod member;
@@ -18,6 +19,7 @@ use crate::{Offset, Partition, Topic};
 pub(crate) use capacity::CapacityError;
 use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
+pub(crate) use header::header_bytes;
 use lease::Held;
 pub(crate) use lease::{Failure, Lease};
 use member::{Blocking, Members};

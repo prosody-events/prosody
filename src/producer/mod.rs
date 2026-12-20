@@ -39,6 +39,9 @@ mod outbox;
 #[cfg(test)]
 mod transaction;
 
+#[cfg(test)]
+pub(crate) use transaction::header_bytes;
+
 use config::client_config;
 pub use config::{
     ProducerConfiguration, ProducerConfigurationBuilder, ProducerConfigurationBuilderError,
