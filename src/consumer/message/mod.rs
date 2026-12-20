@@ -208,16 +208,6 @@ impl<P: Send + 'static> ProcessScope for UncommittedMessage<P> {
     }
 }
 
-impl<P> ConsumerRecord<P> {
-    /// The process scope of the record, per [`ConsumerMessage::process_scope`].
-    pub(crate) fn process_scope(&self) -> MessageProcessGuard {
-        match self {
-            Self::Message(message) => message.process_scope(),
-            Self::Excise(excise) => excise.process_scope(),
-        }
-    }
-}
-
 /// A lightweight, clonable Kafka message without offset tracking.
 ///
 /// Internally wraps its data in an `Arc<ConsumerMessageValue<P>>` with shared

@@ -8,7 +8,7 @@
 use educe::Educe;
 use tracing::{Span, debug};
 
-use super::{ConsumerMessage, UncommittedEvent, UncommittedMessage};
+use super::{ConsumerMessage, MessageProcessGuard, UncommittedEvent, UncommittedMessage};
 use crate::consumer::partition::offsets::UncommittedOffset;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::timers::store::TriggerStore;
@@ -74,6 +74,15 @@ impl<P> ConsumerRecord<P> {
         match self {
             Self::Message(message) => message.span(),
             Self::Excise(message) => message.span(),
+        }
+    }
+
+    /// The process scope of the record, per
+    /// [`ConsumerMessage::process_scope`].
+    pub(crate) fn process_scope(&self) -> MessageProcessGuard {
+        match self {
+            Self::Message(message) => message.process_scope(),
+            Self::Excise(excise) => excise.process_scope(),
         }
     }
 

@@ -88,8 +88,9 @@ pub trait Backstop: Clone + Send + Sync + 'static {
 /// backstop `B`.
 ///
 /// All clones share the memory tier, the permits, and the tiers' resources.
-/// The permits bound the loaded records that callers retain, whichever tier
-/// answered.
+/// Each loaded record holds one permit, whichever tier answered. A dispatch
+/// returns the permits of its records when it ends, also when a handler keeps
+/// a clone. Another caller holds its permit until its record drops.
 #[derive(Educe)]
 #[educe(Clone(bound = "T: Clone"))]
 pub struct TieredLoader<T, B: Backstop> {
