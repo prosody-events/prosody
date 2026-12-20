@@ -164,8 +164,10 @@ where
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
     let facts = facts.only_if(join);
+    // A transaction keeps its records only with its stage, so a rejected
+    // stage fails an attempt that sends transactionally.
     let stage = Stage {
-        run: !list.is_empty(),
+        rejects: !list.is_empty() || unflushed.transactional(context),
         start: || end_attempt(context, list),
         settles: true,
     };
@@ -221,7 +223,7 @@ where
             // result is `Ready`.
             let stage = Stage {
                 start: || ready(StageStatus::Ready),
-                run: false,
+                rejects: false,
                 settles: false,
             };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);

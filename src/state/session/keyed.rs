@@ -20,6 +20,7 @@ use futures::stream::{Stream, StreamExt};
 use parking_lot::Mutex as SyncMutex;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// The real per-event session over a partition's cell store.
 ///
@@ -89,6 +90,7 @@ where
             stage: SyncMutex::new(None),
             transactional,
             prepared: SyncMutex::new(None),
+            recovery: AtomicBool::new(false),
             overlay: Overlay::new(dirty, cell),
             dedup,
             loader,

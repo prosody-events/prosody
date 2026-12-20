@@ -157,7 +157,7 @@ where
 /// records the same ids that admission records from a Committed row.
 pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     lifecycle: &L,
-    persisted: Persisted,
+    persisted: &Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<Recorded> {
@@ -167,7 +167,7 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     if let Some(count) = NonZeroUsize::new(count) {
         let later = later.ids().map(MessageMarker::new);
         let markers = head.into_iter().chain(later).skip(recorded);
-        record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
+        record_all(lifecycle, markers, count, persisted, alert, shutdown).await?;
     }
     Some(Recorded(()))
 }

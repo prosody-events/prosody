@@ -39,7 +39,7 @@ mod sources;
 
 use crate::coordinator::Transactional;
 use futures::future::join;
-use publish::{Unpublished, abort_prepared, publish};
+use publish::{Unpublished, publish};
 pub(crate) use sources::{Many, One, RecordedAll};
 use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
 
@@ -132,6 +132,12 @@ pub(crate) async fn next_attempt<C: EventContext>(context: C) -> C {
     context.redispatch(DispatchProof(()))
 }
 
+/// Whether recovery owns the event of `context`. See
+/// [`StateLifecycle::give_to_recovery`].
+pub(crate) fn recovery_owns<C: EventContext>(context: &C) -> bool {
+    settle_lifecycle(context).is_ok_and(|lifecycle| lifecycle.recovery_owns())
+}
+
 /// The step between two calls of a run. See [`StateLifecycle::next_call`].
 pub(crate) async fn next_call<C: EventContext>(context: &C) {
     if let Ok(session) = settle_lifecycle(context) {
@@ -153,22 +159,28 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     let session = context.state(Registered::new(LifecycleAccess))?;
     let (steps, context) = (session.clone(), context.clone());
     run_to_end(&session, async move {
-        let checkpoint = steps.checkpoint().await?;
-        let Some((persisted, returned)) = checkpoint.completed else {
-            return Ok(());
-        };
-        let Some((markers, count)) = returned.unrecorded() else {
-            return Ok(());
-        };
-        // Each durability sequence has its own alert, as each settle does.
-        let alert = RetryAlert::default();
-        let shutdown = || context.is_shutdown();
-        let recorded_all = record_all(&steps, markers, count, &persisted, &alert, shutdown).await;
-        let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
-        steps
-            .attempt_view()
-            .run_view()
-            .recorded(returned, recorded_all);
+        // The checkpoint holds the session gate until it drops.
+        let mut checkpoint = steps.checkpoint().await?;
+        if let Some((persisted, returned)) = checkpoint.completed.take() {
+            // Each durability sequence has its own alert, as each settle does.
+            let alert = RetryAlert::default();
+            let shutdown = || context.is_shutdown();
+            let recorded = match returned.unrecorded() {
+                Some((markers, count)) => {
+                    Some(record_all(&steps, markers, count, &persisted, &alert, shutdown).await)
+                }
+                None => None,
+            };
+            if let Some(recorded) = recorded {
+                let recorded = recorded.ok_or(StateAccessError::Terminated)?;
+                steps.attempt_view().run_view().recorded(returned, recorded);
+            }
+        }
+        // The decision clears only after the records of the calls that it
+        // completes. A stopped record keeps it for recovery.
+        if let Some(batch) = checkpoint.batch.take() {
+            steps.transactional().retire(batch).await;
+        }
         Ok(())
     })
     .await
@@ -192,8 +204,8 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 /// A final success promotes the attempt's stage, records the session's dedup
 /// id and the later ids that the stage names, and commits the sources. A
 /// rejected stage restores, and the sources commit with no record. Only a
-/// single call can reach settle with a rejected stage: the end of a run of
-/// two or more calls fails on it, so the run splits before settle.
+/// single call with no transaction can reach settle with a rejected stage.
+/// The end of any other attempt fails on it.
 ///
 /// Every other result restores the stage first. A permanent failure then
 /// records dedup best-effort. A bypassed or transient result commits the
@@ -220,7 +232,9 @@ where
     // A terminal error abandons the sources, and the events run again after
     // redelivery. This check comes before the settlement, so a terminal error
     // abandons also when a wrapper classifies it `Bypassed`.
-    if category == Some(ErrorCategory::Terminal) {
+    // An event that recovery owns abandons too, so no handler call runs for
+    // it again.
+    if category == Some(ErrorCategory::Terminal) || recovery_owns(&context) {
         abandon(handler, context, sources.abort()).await;
         return Settled::Abandoned;
     }
@@ -255,12 +269,17 @@ where
             Ok((recorded, committed)) => Some((recorded, Some(committed))),
             // The event runs again after redelivery: admission or recovery
             // first resolves what it left.
-            Err(Unpublished::Restored | Unpublished::Stopped) => None,
+            Err(Unpublished::Restored) => None,
+            Err(Unpublished::Stopped) => {
+                lifecycle.give_to_recovery();
+                None
+            }
         },
         // Any other result aborts an open transaction beside the restore.
         (settlement, category, stage, prepared) => {
             let resolved = resolve(&lifecycle, settlement, category, stage, &alert, shutdown);
-            let ((), recorded) = join(abort_prepared(&lifecycle, prepared), resolved).await;
+            let abort = lifecycle.transactional().abort_open(prepared);
+            let ((), recorded) = join(abort, resolved).await;
             recorded.map(|recorded| (recorded, None))
         }
     };
@@ -270,10 +289,12 @@ where
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     };
-    let (results, discarded) = sources.commit(recorded).await;
+    // A published batch retires before its sources commit. The permit and
+    // the uncommitted sources stay held until the retire ends.
     if let Some(committed) = committed {
         lifecycle.transactional().retire(committed).await;
     }
+    let (results, discarded) = sources.commit(recorded).await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
     fire_apply_hooks(handler, &context, results, discarded).await;
@@ -298,12 +319,12 @@ where
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
             match staged.promote(alert, shutdown).await {
-                Some(proof) => record(lifecycle, proof, alert, shutdown).await,
+                Some(proof) => record(lifecycle, &proof, alert, shutdown).await,
                 None => None,
             }
         }
         (Settlement::Final, None, Some(StageResult::Clean(proof))) => {
-            record(lifecycle, Persisted::Clean(proof), alert, shutdown).await
+            record(lifecycle, &Persisted::Clean(proof), alert, shutdown).await
         }
         (Settlement::Final, None, Some(StageResult::Abandoned) | None) => {
             error!(
@@ -350,13 +371,19 @@ where
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_state().await;
+        if lifecycle.recovery_owns() {
+            let aborted = abort(guards, results);
+            abandon_closed(handler, context, aborted, &lifecycle, permit).await;
+            return None;
+        }
         let (prepared, stage) = (
             lifecycle.take_prepared(&permit),
             lifecycle.take_stage(&permit),
         );
         let alert = RetryAlert::default();
         let restored = restore(stage, &alert, || context.is_shutdown());
-        let ((), restored) = join(abort_prepared(&lifecycle, prepared), restored).await;
+        let aborted = lifecycle.transactional().abort_open(prepared);
+        let ((), restored) = join(aborted, restored).await;
         if restored.is_none() {
             let aborted = abort(guards, results);
             abandon_closed(handler, context, aborted, &lifecycle, permit).await;
@@ -408,7 +435,8 @@ async fn abandon_closed<'a, T, C, R>(
     C: EventContext<Payload = T::Payload>,
     R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 {
-    abort_prepared(lifecycle, lifecycle.take_prepared(&permit)).await;
+    let prepared = lifecycle.take_prepared(&permit);
+    lifecycle.transactional().abort_open(prepared).await;
     if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }

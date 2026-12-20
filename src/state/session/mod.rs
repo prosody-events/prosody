@@ -34,6 +34,7 @@ pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
 pub(crate) use sealed::{MessageMarker, OpPermit, Reload, SessionGate, StageResult, StageStatus};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
 
 mod access;
@@ -165,8 +166,10 @@ where
     transactional: B::Transactional,
     /// The open transaction of the current attempt's held sends, beside its
     /// stage result. Settle publishes it. Every other end of the attempt
-    /// drops it, which aborts the transaction.
+    /// awaits its abort.
     prepared: SyncMutex<Option<<B::Transactional as Transactional>::Prepared>>,
+    /// Whether recovery owns the event. See [`StateLifecycle::give_to_recovery`].
+    recovery: AtomicBool,
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,

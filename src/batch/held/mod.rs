@@ -246,6 +246,14 @@ impl CallSends {
 }
 
 impl Unflushed {
+    /// Whether settle publishes the sends in a transaction: the partition of
+    /// `context` sends transactionally, and the work holds a send.
+    pub(crate) fn transactional<C: EventContext>(&self, context: &C) -> bool {
+        !self.sends.is_empty()
+            && (context.state(Registered::new(LifecycleAccess)))
+                .is_ok_and(|lifecycle| lifecycle.transactional().selected())
+    }
+
     /// Delivers only the answers, and drops the other work. An attempt whose
     /// commit failed after an `Ok` call calls it, so that call still answers.
     pub(crate) async fn answer<P, O>(self, outbox: &O, cancel: CancelSignal<'_>)

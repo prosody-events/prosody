@@ -12,6 +12,8 @@ use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope, CancelSignal, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+#[cfg(test)]
+use crate::coordinator::Completes;
 use crate::coordinator::Transactional;
 #[cfg(test)]
 use crate::decision::{Run, Source, Stage};
@@ -26,6 +28,7 @@ use futures::future::join;
 use std::future::Future;
 #[cfg(test)]
 use std::iter::once;
+use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -74,8 +77,20 @@ where
         self.inner.prepared.lock().take()
     }
 
+    fn give_to_recovery(&self) {
+        self.inner.recovery.store(true, Ordering::Release);
+    }
+
+    fn recovery_owns(&self) -> bool {
+        self.inner.recovery.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
-    fn decision_run(&self, stage: &StageResult<B::Cell, B::Checks>) -> Option<DecisionRun> {
+    fn decision_run(
+        &self,
+        stage: &StageResult<B::Cell, B::Checks>,
+        completes: Completes<'_>,
+    ) -> Option<DecisionRun> {
         let (stage, later) = match stage {
             StageResult::Staged(staged) => {
                 let id = staged.collections.first()?.stage.marker().stage();
@@ -91,14 +106,23 @@ where
             StageResult::Rejected(_) | StageResult::Abandoned => return None,
         };
         // A message names the effective dedup id of each completed call, so a
-        // deferred reload keeps its identity override.
-        let source = match self.inner.event {
-            EventRef::Message { .. } => Source::Messages(
+        // deferred reload keeps its identity override. A context commit names
+        // only the earlier calls, also in a timer event.
+        let source = match (completes, self.inner.event) {
+            (Completes::Commit(earlier), _) => {
+                Source::Messages(earlier.map_or_else(Vec::new, |earlier| {
+                    let (head, later) = earlier.evidence();
+                    once(head)
+                        .chain(later.ids().map(MessageMarker::new))
+                        .collect()
+                }))
+            }
+            (Completes::Attempt, EventRef::Message { .. }) => Source::Messages(
                 once(self.message_marker()?)
                     .chain(later.ids().map(MessageMarker::new))
                     .collect(),
             ),
-            EventRef::Timer(fired) => Source::Timer {
+            (Completes::Attempt, EventRef::Timer(fired)) => Source::Timer {
                 fired,
                 reload: *self.inner.reload.lock(),
             },
@@ -174,7 +198,10 @@ where
         self.inner.attempt_gate.attempt_view(self.scope)
     }
 
-    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+    async fn checkpoint(
+        &self,
+    ) -> Result<Checkpoint<'_, <B::Transactional as Transactional>::Committed>, StateAccessError>
+    {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
         let emptied = self.attempt_view().flush(access, &permit).await?;
@@ -182,6 +209,7 @@ where
         Ok(Checkpoint {
             _permit: permit,
             completed,
+            batch: None,
         })
     }
 
@@ -223,12 +251,7 @@ where
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
         // The next attempt starts only after the abort and the restore end.
-        let prepared = self.take_prepared(&permit);
-        let abort = async {
-            if let Some(prepared) = prepared {
-                self.inner.transactional.abort(prepared).await;
-            }
-        };
+        let abort = (self.inner.transactional).abort_open(self.take_prepared(&permit));
         let alert = RetryAlert::default();
         let restore = restore(self.take_stage(&permit), &alert, || {
             self.inner.termination.is_shutdown()

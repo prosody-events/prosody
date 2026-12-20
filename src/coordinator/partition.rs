@@ -1,20 +1,23 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{Decide, SessionStage, Transactional};
+use super::{Completes, Decide, SessionStage, Transactional};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends};
-use crate::decision::store::{DecisionStore, DecisionWriter, OpenError, Pending, Update};
-use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint, SegmentKey};
+use crate::decision::limits::{DESTINATIONS, TRANSACTION};
+use crate::decision::store::{DecisionStore, DecisionWriter, Update};
+use crate::decision::{
+    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
+};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
     CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, TransactionError,
     Transactions,
 };
-use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::duration::CompactDuration;
-use std::error::Error as StdError;
+use smallvec::SmallVec;
 use std::future::Future;
 use std::mem::replace;
 use std::sync::Arc;
@@ -28,6 +31,11 @@ use tracing::{error, warn};
 /// Clones share the partition's lease requests and its decision writer. One
 /// batch runs at a time: a prepare waits until the transaction of the earlier
 /// batch ends, and a decide holds the writer until the batch retires.
+///
+/// **Invariant:** the writer slot is empty only while a batch holds the
+/// writer, or after a decided batch did not retire. In the second case the
+/// partition stops: each later prepare fails `Terminal` before it sends.
+/// Recovery finishes the batch after the next assignment.
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -38,8 +46,8 @@ struct Inner<F: Factory, O, S> {
     /// The ownership of the partition. A decision write stops retrying when
     /// the client loses the partition.
     owner: O,
-    store: S,
-    writer: Arc<Mutex<Writer<S>>>,
+    /// The writer of the idle segment row. See [`Coordinator`].
+    writer: Arc<Mutex<Option<DecisionWriter<S>>>>,
     segment: SegmentKey,
     /// The destinations whose recovery window the client verified. A record
     /// to another topic fails its prepare.
@@ -48,17 +56,6 @@ struct Inner<F: Factory, O, S> {
     version: Arc<str>,
     /// The time from the first send that recovery has to finish the batch.
     window: CompactDuration,
-}
-
-/// The decision writer of the partition.
-enum Writer<S> {
-    /// The owner did not read the segment row yet.
-    Unread,
-    /// The row is idle, and the owner can decide.
-    Open(DecisionWriter<S>),
-    /// A decided batch did not finish, or the row needs recovery. The owner
-    /// decides no other batch.
-    Lost,
 }
 
 /// An open transaction that delivered every record of one attempt.
@@ -81,7 +78,7 @@ pub(crate) struct Decided<F: Factory, S> {
 
 /// A decided batch whose transaction committed.
 pub(crate) struct Retiring<S> {
-    guard: OwnedMutexGuard<Writer<S>>,
+    guard: OwnedMutexGuard<Option<DecisionWriter<S>>>,
     writer: DecisionWriter<S>,
 }
 
@@ -93,13 +90,14 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
     }
 }
 
-impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore + Clone> Coordinator<F, O, S> {
+impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F, O, S> {
     /// The coordinator of the partition of `segment`, which `owner` tracks.
-    /// It reads the segment row from `store` at its first decide.
+    /// `writer` is the writer of the segment row, which the assignment read
+    /// and found idle.
     pub(crate) fn new(
         transactions: Arc<Transactions<F>>,
         owner: O,
-        store: S,
+        writer: DecisionWriter<S>,
         segment: SegmentKey,
         destinations: Arc<[Destination]>,
         version: Arc<str>,
@@ -111,8 +109,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore + Clone> Coord
                 transactions,
                 requester,
                 owner,
-                store,
-                writer: Arc::new(Mutex::new(Writer::Unread)),
+                writer: Arc::new(Mutex::new(Some(writer))),
                 segment,
                 destinations,
                 version,
@@ -122,39 +119,68 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore + Clone> Coord
     }
 }
 
-impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S> {
+impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     /// Whether the client lost the partition.
     fn lost(&self) -> bool {
         !self.owner.owned()
     }
 
-    /// The verified destination of `topic`.
-    fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
-        (self.destinations.iter())
-            .find(|destination| destination.name == topic)
-            .copied()
-            .ok_or(PartitionError::Unverified(topic))
+    /// Whether a decided batch did not retire. A held writer belongs to a
+    /// running batch, so the partition still runs.
+    fn stopped(&self) -> bool {
+        self.writer.try_lock().is_ok_and(|writer| writer.is_none())
+    }
+
+    /// The outputs of `records`, in call order, before Kafka places them.
+    /// Checks each destination and the limits that the records decide.
+    fn outputs(&self, records: &[Record]) -> Result<Vec<Output>, PartitionError> {
+        let mut destinations = SmallVec::<[Destination; 4]>::new();
+        let mut outputs = Vec::with_capacity(records.len());
+        for record in records {
+            let destination = (self.destinations.iter())
+                .find(|destination| destination.name == record.topic)
+                .copied()
+                .ok_or(PartitionError::Unverified(record.topic))?;
+            if !destinations.contains(&destination) {
+                destinations.push(destination);
+            }
+            outputs.push(Output {
+                destination,
+                partition: 0,
+                offset: 0,
+                record: RecordFingerprint::from(&record.id),
+            });
+        }
+        if destinations.len() > DESTINATIONS {
+            return Err(InvalidDecision::Destinations(destinations.len()).into());
+        }
+        if outputs.len() > TRANSACTION.records {
+            return Err(InvalidDecision::Records(outputs.len()).into());
+        }
+        Ok(outputs)
     }
 
     /// Reserves capacity for `records`, leases a producer, and sends them.
     ///
-    /// `cancel` stops only the wait for a lease. A started send runs to its
-    /// end, so a stopped or failed prepare returns only after its abort.
+    /// A stopped partition and a call over a batch limit fail before any
+    /// send. `cancel` stops only the wait for a lease. A started send runs to
+    /// its end, so a stopped or failed prepare returns only after its abort.
     async fn open(
         &self,
         records: &[Record],
         cancel: CancelSignal<'_>,
     ) -> Result<Prepared<F>, PartitionError> {
-        for record in records {
-            self.destination(record.topic)?;
+        if self.stopped() {
+            return Err(PartitionError::Stopped);
         }
+        let mut outputs = self.outputs(records)?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
         };
         let lease = select! {
             biased;
-            () = cancel.on_cancel() => return Err(PartitionError::Stopped),
+            () = cancel.on_cancel() => return Err(PartitionError::Cancelled),
             lease = lease => lease?,
         };
 
@@ -167,7 +193,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
                 return Err(clock.into());
             }
         };
-        let (lease, coordinates) = match lease.send(records).await {
+        let (lease, placed) = match lease.send(records).await {
             Ok(sent) => sent,
             Err(mut failed) => {
                 let error = replace(&mut failed.error, SendError::Unreserved);
@@ -177,20 +203,12 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
         };
         if cancel.should_cancel() {
             abort(lease.abort()).await;
-            return Err(PartitionError::Stopped);
+            return Err(PartitionError::Cancelled);
         }
-        let mut outputs = Vec::with_capacity(records.len());
-        for (placed, record) in coordinates.iter().zip(records) {
-            let Ok(destination) = self.destination(placed.topic()) else {
-                abort(lease.abort()).await;
-                return Err(PartitionError::Unverified(placed.topic()));
-            };
-            outputs.push(Output {
-                destination,
-                partition: placed.partition(),
-                offset: placed.offset(),
-                record: RecordFingerprint::from(&record.id),
-            });
+        // Kafka places each record on the topic of the record.
+        for (output, placed) in outputs.iter_mut().zip(&placed) {
+            output.partition = placed.partition();
+            output.offset = placed.offset();
         }
         Ok(Prepared {
             lease,
@@ -198,41 +216,13 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
             deadline,
         })
     }
-
-    /// Takes the writer of an idle segment row. It reads the row first if
-    /// the owner did not read it yet. Leaves [`Writer::Lost`] in its place.
-    async fn writer(&self, guard: &mut Writer<S>) -> Option<DecisionWriter<S>> {
-        match replace(guard, Writer::Lost) {
-            Writer::Open(writer) => Some(writer),
-            Writer::Lost => None,
-            Writer::Unread => match DecisionWriter::open(self.store.clone(), self.segment).await {
-                Ok((writer, Pending::Idle)) => Some(writer),
-                Ok((_, Pending::Decided(_))) => {
-                    error!(
-                        segment = ?self.segment,
-                        "The partition has a decided batch that recovery did not finish. \
-                         Prosody publishes no transactional send on the partition. Reassign the \
-                         partition to a release that recovers decided batches."
-                    );
-                    None
-                }
-                Err(open) => {
-                    log_unreadable(self.segment, &open);
-                    if open.classify_error() == ErrorCategory::Transient {
-                        *guard = Writer::Unread;
-                    }
-                    None
-                }
-            },
-        }
-    }
 }
 
 impl<F, O, S> Transactional for Coordinator<F, O, S>
 where
     F: Factory,
     O: Ownership + Clone + 'static,
-    S: DecisionStore + Clone,
+    S: DecisionStore,
 {
     type Committed = Retiring<S>;
     type Decided = Decided<F, S>;
@@ -260,6 +250,7 @@ where
         prepared: Prepared<F>,
         session: &'a L,
         stage: SessionStage<L>,
+        completes: Completes<'a>,
     ) -> Decide<Decided<F, S>, L>
     where
         L: StateLifecycle + MarkerIdentity,
@@ -270,12 +261,14 @@ where
             outputs,
             deadline,
         } = prepared;
-        let Some(DecisionRun(mut run)) = session.decision_run(&stage) else {
+        let Some(DecisionRun(mut run)) = session.decision_run(&stage, completes) else {
             abort(lease.abort()).await;
             return Err(Some(stage));
         };
         run.outputs = outputs;
 
+        // The prepare checked the limits that the records decide. The key,
+        // the sources and the collections can still exceed the size limit.
         let decision = Decision::new(BatchId::new(), inner.version.clone(), deadline, vec![run]);
         let decision = match decision {
             Ok(decision) => decision,
@@ -293,12 +286,12 @@ where
         };
 
         let mut guard = inner.writer.clone().lock_owned().await;
-        let Some(writer) = inner.writer(&mut guard).await else {
+        let Some(writer) = guard.take() else {
             abort(lease.abort()).await;
             return Err(Some(stage));
         };
-        let update = Update::decide(&decision);
         // From this write on, the batch belongs to recovery until the clear.
+        let update = Update::decide(&decision);
         let alert = RetryAlert::default();
         let Ok(writer) = writer.write(update, &alert, || inner.lost()).await else {
             return Err(None);
@@ -307,7 +300,7 @@ where
         Ok((Decided { lease, batch }, stage))
     }
 
-    async fn commit(&self, decided: Decided<F, S>) -> Option<Retiring<S>> {
+    async fn commit(&self, decided: Decided<F, S>, _promoted: &Persisted) -> Option<Retiring<S>> {
         let Decided { lease, batch } = decided;
         if let Err(failure) = lease.commit().await {
             error!(
@@ -327,7 +320,7 @@ where
         let alert = RetryAlert::default();
         let clear = writer.write(Update::CLEAR, &alert, || self.inner.lost());
         if let Ok(writer) = clear.await {
-            *guard = Writer::Open(writer);
+            *guard = Some(writer);
         }
     }
 }
@@ -344,23 +337,16 @@ async fn abort(abort: impl Future<Output = Result<(), TransactionError>>) {
     }
 }
 
-/// Logs a segment row that the owner cannot read.
-fn log_unreadable<E: StdError>(segment: SegmentKey, open: &OpenError<E>) {
-    error!(
-        ?segment,
-        %open,
-        "Prosody cannot read the pending batch of the partition. Prosody publishes no \
-         transactional send on the partition until it reads the row. Check the deduplication \
-         table."
-    );
-}
-
 /// A failed prepare.
 #[derive(Debug, Error)]
 pub(crate) enum PartitionError {
     /// The client did not verify the recovery window of the destination.
     #[error("the destination {0} has no verified recovery window")]
     Unverified(Topic),
+
+    /// The records break a limit of one batch decision.
+    #[error(transparent)]
+    Invalid(#[from] InvalidDecision),
 
     /// The records do not fit in the client capacity.
     #[error(transparent)]
@@ -380,6 +366,11 @@ pub(crate) enum PartitionError {
 
     /// The cancel signal of the attempt stopped the prepare.
     #[error("the attempt stopped before every record arrived")]
+    Cancelled,
+
+    /// A decided batch of the partition did not retire, so the partition
+    /// publishes nothing more until recovery finishes the batch.
+    #[error("a decided batch of the partition waits for recovery")]
     Stopped,
 }
 
@@ -387,14 +378,15 @@ impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Unverified(_)
+            | Self::Stopped
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
+            Self::Invalid(_)
+            | Self::Capacity(CapacityError::Exceeded)
+            | Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
             Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Clock(_)
-            | Self::Stopped
+            | Self::Cancelled
             | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
                 ErrorCategory::Transient
             }

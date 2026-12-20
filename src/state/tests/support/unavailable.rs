@@ -1,7 +1,7 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
 use crate::batch::{self, AttemptGate, CallScope, CancelSignal, HandleScope, Sends};
-use crate::coordinator::Transactional;
+use crate::coordinator::{Completes, Transactional};
 
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
@@ -325,7 +325,17 @@ where
         None
     }
 
-    fn decision_run(&self, _stage: &StageResult<MemoryCellStore, ()>) -> Option<DecisionRun> {
+    fn give_to_recovery(&self) {}
+
+    fn recovery_owns(&self) -> bool {
+        false
+    }
+
+    fn decision_run(
+        &self,
+        _stage: &StageResult<MemoryCellStore, ()>,
+        _completes: Completes<'_>,
+    ) -> Option<DecisionRun> {
         None
     }
 
@@ -349,13 +359,14 @@ where
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
-    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+    async fn checkpoint(&self) -> Result<Checkpoint<'_, Infallible>, StateAccessError> {
         let access = self.attempt_view().lock_accesses().await;
         let permit = MutatePermit::witness(self.gate.lock().await);
         drop(self.attempt_view().flush(access, &permit).await?);
         Ok(Checkpoint {
             _permit: permit,
             completed: None,
+            batch: None,
         })
     }
 

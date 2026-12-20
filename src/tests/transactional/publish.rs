@@ -174,7 +174,7 @@ impl Dispatch {
         let decisions = MemoryDecisionStore::default();
         let segment = SegmentKey::new(TOPIC.into(), 0, name);
         decisions.write(segment, Bytes::new()).await?;
-        let coordinator = coordinator(&broker, &decisions, segment)?;
+        let coordinator = coordinator(&broker, &decisions, segment).await?;
         let session = fixture.session(KEY, EVENT, coordinator);
         let context = MockEventContext::new()
             .with_timer_failures(usize::from(fails), ErrorCategory::Transient)
@@ -385,8 +385,9 @@ pub(super) fn call() -> Call {
     }
 }
 
-/// A coordinator over `broker` that saves its decisions in `decisions`.
-fn coordinator(
+/// A coordinator over `broker` that saves its decisions in the idle row
+/// `segment` of `decisions`.
+async fn coordinator(
     broker: &Broker,
     decisions: &MemoryDecisionStore,
     segment: SegmentKey,
@@ -401,10 +402,12 @@ fn coordinator(
         name: TOPIC.into(),
         id: TopicId::from(Uuid::new_v4()),
     };
+    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment).await?;
+    ensure!(pending == Pending::Idle, "the segment row is not idle");
     Ok(Coordinator::new(
         transactions,
         Owner,
-        decisions.clone(),
+        writer,
         segment,
         Arc::from([destination]),
         Arc::from("v1"),
