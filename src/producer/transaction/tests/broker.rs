@@ -4,10 +4,11 @@ use super::{Owner, record};
 use crate::Topic;
 use crate::batch::Record;
 use crate::codec::JsonCodec;
+use crate::decision::limits::CLIENT;
 use crate::kafka::base_config;
 use crate::producer::transaction::member::KafkaFactory;
 use crate::producer::transaction::{
-    Coordinates, LeaseError, Requester, TransactionConfiguration, Transactions, Weight,
+    Coordinates, LeaseError, Requester, TransactionConfiguration, Transactions,
 };
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
@@ -47,10 +48,7 @@ async fn read_committed_sees_only_committed_sends() -> Result<()> {
         let transactions = TransactionConfiguration {
             max_concurrent_transactions: NonZeroU16::MIN,
             timeout: Duration::from_secs(30),
-            capacity: Weight {
-                records: 64,
-                bytes: 1 << 20,
-            },
+            capacity: CLIENT,
         };
         let factory =
             KafkaFactory::<JsonCodec>::new(&config, &transactions, Telemetry::new().sender())?;

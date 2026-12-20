@@ -13,9 +13,10 @@ mod member;
 mod tests;
 
 use crate::batch::Record;
+use crate::decision::limits::Budget;
 use crate::{Offset, Partition, Topic};
 use capacity::Capacity;
-use capacity::{CapacityError, Reservation, Weight};
+use capacity::{CapacityError, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 use lease::{Held, Lease};
 use member::{Factory, Member, Members};
@@ -42,8 +43,8 @@ pub(crate) struct TransactionConfiguration {
     pub(crate) timeout: Duration,
 
     /// The most records and bytes that the transactions of the client hold at
-    /// once.
-    pub(crate) capacity: Weight,
+    /// once. Production uses [`CLIENT`](crate::decision::limits::CLIENT).
+    pub(crate) capacity: Budget,
 }
 
 /// The ownership of one source partition.

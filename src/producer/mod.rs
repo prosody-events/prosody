@@ -34,13 +34,9 @@ mod config;
 mod error;
 mod injector;
 mod outbox;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the consumer starts to use transactions in a later change"
-    )
-)]
+// The consumer will send transactions through this module. Until then, only
+// its tests compile it.
+#[cfg(test)]
 mod transaction;
 
 use config::client_config;

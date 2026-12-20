@@ -137,6 +137,7 @@ pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConf
 /// # Errors
 ///
 /// Returns an error if the hostname cannot be retrieved.
+#[cfg(test)]
 pub(super) fn transactional_config(
     config: &ProducerConfiguration,
     timeout: Duration,

@@ -3,6 +3,7 @@
 
 use super::SendError;
 use crate::batch::Record;
+use crate::decision::limits::Budget;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
@@ -16,28 +17,18 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 pub(super) struct Capacity {
     records: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
-    limit: Weight,
+    limit: Budget,
 }
 
 /// The capacity that one batch holds, and the part of it that no send used.
 pub(crate) struct Reservation {
     _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
-    unused: Weight,
-}
-
-/// The records and bytes of a batch.
-///
-/// It counts each record, an excise as one. Its bytes are the key, the
-/// value, and the identity, before compression.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Weight {
-    pub(crate) records: usize,
-    pub(crate) bytes: usize,
+    unused: Budget,
 }
 
 impl Capacity {
     /// Capacity for the records and bytes of `limit`.
-    pub(super) fn new(limit: Weight) -> Self {
+    pub(super) fn new(limit: Budget) -> Self {
         Self {
             records: Arc::new(Semaphore::new(limit.records)),
             bytes: Arc::new(Semaphore::new(limit.bytes)),
@@ -56,8 +47,8 @@ impl Capacity {
     /// Returns [`CapacityError::Exceeded`] when the batch is larger than the
     /// whole capacity, and [`CapacityError::Closed`] after the client stops.
     pub(super) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
-        let weight = Weight::of(records);
-        if !weight.fits(self.limit) {
+        let weight = weight(records);
+        if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
         }
         let permits = |count: usize| u32::try_from(count).map_err(|_| CapacityError::Exceeded);
@@ -92,11 +83,11 @@ impl Reservation {
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
     pub(super) fn consume(&mut self, records: &[Record]) -> Result<(), SendError> {
-        let weight = Weight::of(records);
-        if !weight.fits(self.unused) {
+        let weight = weight(records);
+        if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
         }
-        self.unused = Weight {
+        self.unused = Budget {
             records: self.unused.records - weight.records,
             bytes: self.unused.bytes - weight.bytes,
         };
@@ -104,27 +95,26 @@ impl Reservation {
     }
 }
 
-impl Weight {
-    /// The weight of `records`.
-    pub(super) fn of(records: &[Record]) -> Self {
-        let bytes = records
-            .iter()
-            .map(|record| {
-                record.key.len()
-                    + record.payload.as_ref().map_or(0, |payload| payload.len())
-                    + record.id.as_str().len()
-            })
-            .sum();
-        Self {
-            records: records.len(),
-            bytes,
-        }
+/// The budget of `records`. Its bytes are the key, the value, and the
+/// identity of each record.
+fn weight(records: &[Record]) -> Budget {
+    let bytes = records
+        .iter()
+        .map(|record| {
+            record.key.len()
+                + record.payload.as_ref().map_or(0, |payload| payload.len())
+                + record.id.as_str().len()
+        })
+        .sum();
+    Budget {
+        records: records.len(),
+        bytes,
     }
+}
 
-    /// Whether both counts are at most those of `limit`.
-    fn fits(self, limit: Self) -> bool {
-        self.records <= limit.records && self.bytes <= limit.bytes
-    }
+/// Whether both counts of `budget` are at most those of `limit`.
+fn fits(budget: Budget, limit: Budget) -> bool {
+    budget.records <= limit.records && budget.bytes <= limit.bytes
 }
 
 /// A failed reservation.

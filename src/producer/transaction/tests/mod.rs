@@ -3,11 +3,11 @@
 //! The in-memory tests use a scripted member. The broker tests use the Kafka
 //! broker of `docker-compose.yaml`.
 
-use super::capacity::Weight;
 use super::lease::Failure;
 use super::member::{Factory, Member};
 use super::{Ownership, SendError, TransactionConfiguration, Transactions};
 use crate::batch::{EnqueueError, Record};
+use crate::decision::limits::{Budget, CLIENT};
 use crate::record::RecordId;
 use crate::{Offset, Partition, Topic};
 use parking_lot::Mutex;
@@ -196,7 +196,7 @@ fn partition_of(key: &str) -> usize {
 }
 
 /// The settings of a test pool of `size` producers.
-fn config(size: u16, capacity: Weight) -> TransactionConfiguration {
+fn config(size: u16, capacity: Budget) -> TransactionConfiguration {
     TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::new(size).unwrap_or(NonZeroU16::MIN),
         timeout: Duration::from_secs(10),
@@ -204,19 +204,11 @@ fn config(size: u16, capacity: Weight) -> TransactionConfiguration {
     }
 }
 
-/// A capacity that no test reaches.
-fn ample() -> Weight {
-    Weight {
-        records: 1 << 20,
-        bytes: 1 << 30,
-    }
-}
-
 /// A pool of `size` scripted members.
 fn pool(size: u16, script: &Arc<Script>) -> color_eyre::Result<Transactions<Scripts>> {
     Ok(Transactions::new(
         Scripts(script.clone()),
-        config(size, ample()),
+        config(size, CLIENT),
     )?)
 }
 

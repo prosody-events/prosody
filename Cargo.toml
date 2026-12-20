@@ -36,7 +36,6 @@ bytes = "1"
 chrono = "0.4"
 crc32fast = "1"
 crossbeam-utils = "0.8"
-deadpool = { version = "0.13", default-features = false, features = ["managed"] }
 derive_builder = "0.20"
 dyn-clone = "1.0"
 educe = "0.8"
@@ -140,6 +139,7 @@ simd-json = { version = "0.19", features = ["serde_impl"] }
 
 [dev-dependencies]
 color-eyre = "0.6"
+deadpool = { version = "0.13", default-features = false, features = ["managed"] }
 derive-quickcheck-arbitrary = "0.1"
 itertools = "0.16"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

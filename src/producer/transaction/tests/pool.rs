@@ -3,7 +3,7 @@
 
 use super::{Call, Owner, Script, Scripts, config, pool, record};
 use crate::Topic;
-use crate::producer::transaction::capacity::Weight;
+use crate::decision::limits::Budget;
 use crate::producer::transaction::{CapacityError, Lease, LeaseError, SendError, Transactions};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
@@ -182,7 +182,7 @@ async fn cancelled_commit_keeps_ownership() -> Result<()> {
 #[tokio::test]
 async fn reservations_hold_capacity_until_the_end() -> Result<()> {
     let script = Arc::new(Script::default());
-    let capacity = Weight {
+    let capacity = Budget {
         records: 2,
         bytes: 128,
     };
