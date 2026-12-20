@@ -15,6 +15,7 @@ use crate::consumer::middleware::defer::message::store::tests::prop_defer_store:
 };
 use crate::tracing::init_test_logging;
 use quickcheck::{QuickCheck, TestResult};
+use std::num::NonZeroUsize;
 use tokio::runtime::Builder;
 use tracing::Instrument;
 
@@ -26,6 +27,35 @@ fn test_defer_store_i1_and_no_orphan_invariants() {
     init_test_logging();
     let _span = tracing::info_span!("test_i1_no_orphan").entered();
     QuickCheck::new().quickcheck(prop_i1_no_orphan as fn(DeferTestInput) -> TestResult);
+}
+
+/// A slice read of a legacy key reads only clustering rows, so the key
+/// stays unrepaired. The next head read repairs it, and I1 holds again.
+#[test]
+fn test_legacy_slice_read_holds_invariants() {
+    init_test_logging();
+    let key_components = vec![TestKeyComponents {
+        key: Arc::from("test-key-0"),
+    }];
+    let operations = vec![
+        DeferOperation::SeedLegacy {
+            key_index: 0,
+            clustering_offsets: vec![5, 10],
+            retry_count: Some(2),
+        },
+        DeferOperation::OffsetsAfter {
+            key_index: 0,
+            after: 5,
+            limit: NonZeroUsize::MIN,
+        },
+        DeferOperation::GetNext(0),
+    ];
+
+    let result = prop_i1_no_orphan(DeferTestInput {
+        key_components,
+        operations,
+    });
+    assert!(!result.is_failure(), "{result:?}");
 }
 
 fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
