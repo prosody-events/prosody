@@ -60,7 +60,8 @@ fn proves_the_outcome_of_each_transaction() -> Result<()> {
 /// An aborted record at the tail of an idle partition proves aborted. A
 /// producer that dies after its commit proves committed. A producer that dies
 /// with its transaction open proves nothing until the broker aborts it, and
-/// then proves aborted.
+/// then proves aborted. The broker holds each fetch of the reader, so a poll
+/// returns nothing before the records arrive. Such a poll proves nothing.
 #[tokio::test]
 async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
     with_topic(
@@ -68,7 +69,7 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
         PARTITIONS,
         async |name| {
             let topic = Topic::from(name);
-            let reader = reader()?;
+            let reader = held_reader()?;
 
             // An aborted record at the tail of a partition with no later
             // traffic.
@@ -346,6 +347,17 @@ fn records(written: &[Written]) -> Vec<RawRecord> {
         .iter()
         .map(|written| written.record.clone())
         .collect()
+}
+
+/// A reader whose broker holds each fetch for 500 ms, because the fetch
+/// asks for more bytes than the partition has.
+fn held_reader() -> Result<OutcomeReader> {
+    let mut reader = reader()?;
+    reader
+        .client
+        .set("fetch.min.bytes", "100000000")
+        .set("fetch.wait.max.ms", "500");
+    Ok(reader)
 }
 
 /// A reader for the local broker.
