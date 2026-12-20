@@ -1,4 +1,4 @@
-//! The cost baseline of sends: a Cassandra pipeline client under three
+//! The cost baseline of sends: a pipeline client under three
 //! workloads with the same state change per message.
 //!
 //! - `Ordinary`: the handler sends one record directly and waits for it.
@@ -11,44 +11,38 @@
 //! p99 visibility of the output to a `read_committed` reader.
 //!
 //! The record count comes from `INTEGRATION_TESTS`. Run the measurement alone
-//! on the machine, so that other tests do not change its times.
+//! on the machine, so that other tests do not change its times. Set
+//! `PROSODY_LOG=transactional=info` to see the numbers.
 
-#![recursion_limit = "512"]
-
+use crate::common::TEST_RUNTIME;
+use crate::common::integration_test_count_or;
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
-use crate::common::{TEST_RUNTIME, integration_test_count_or, test_cassandra_config};
+use crate::output::{GUARD, Output, client};
 use color_eyre::eyre::{Result, ensure, eyre};
+use futures::future::try_join;
 use futures::{StreamExt, TryStreamExt, stream};
 use prosody::JsonCodec;
 use prosody::Topic;
-use prosody::admin::ProsodyAdminClient;
 use prosody::codec::{JsonCodecError, UnitCodec};
 use prosody::consumer::event_context::{EventContext, StateAccessError};
 use prosody::consumer::message::ConsumerMessage;
 use prosody::consumer::middleware::FallibleHandler;
-use prosody::consumer::{ConsumerConfiguration, DemandType, Keyed};
+use prosody::consumer::{DemandType, Keyed};
 use prosody::error::{ClassifyError, ErrorCategory};
-use prosody::high_level::mode::Mode;
-use prosody::high_level::{CassandraHighLevelClient, ClientHandler, Codecs, ConsumerBuilders};
+use prosody::high_level::{ClientHandler, Codecs};
 use prosody::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
 use prosody::state::descriptor::{CellStateError, Registered, ValueDescriptor, value_state};
 use prosody::telemetry::Telemetry;
 use prosody::timers::Trigger;
 use prosody::tracing::init_test_logging;
-use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::{Message, Offset as KafkaOffset, TopicPartitionList};
 use serde_json::{Value, json};
 use std::future::{Future, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tokio::task::block_in_place;
 use tokio::time::timeout;
 use tracing::{debug, info};
 use uuid::Uuid;
-
-mod common;
 
 /// The default record count of one workload.
 const RECORDS: u64 = 200;
@@ -58,9 +52,6 @@ const KEYS: u64 = 8;
 
 /// The concurrent sends that write the source records.
 const SENDS: usize = 32;
-
-/// The hang-guard of each wait. It detects a hang and is never the assertion.
-const GUARD: Duration = Duration::from_mins(1);
 
 /// How a handler call sends its output record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +81,6 @@ struct Measurement {
     visibility_p99: Option<Duration>,
     /// The control markers on the output partition.
     transactions: i64,
-}
-
-/// The output partition and a reader of it that sees only committed records.
-struct Output {
-    topic: Topic,
-    admin: &'static ProsodyAdminClient,
-    reader: StreamConsumer,
 }
 
 /// A failure of the baseline handler.
@@ -183,51 +167,6 @@ impl ClientHandler for Writer {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
 }
 
-impl Output {
-    /// Creates a one-partition output topic and a `read_committed` reader of
-    /// it from the start.
-    async fn open() -> Result<Self> {
-        let (topic, admin) = create_topic_with_partitions(1).await?;
-        let reader: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", BOOTSTRAP)
-            .set("group.id", Uuid::new_v4().to_string())
-            .set("enable.auto.commit", "false")
-            .set("isolation.level", "read_committed")
-            .create()?;
-        let mut assignment = TopicPartitionList::new();
-        assignment.add_partition_offset(&topic, 0, KafkaOffset::Beginning)?;
-        reader.assign(&assignment)?;
-        Ok(Self {
-            topic,
-            admin,
-            reader,
-        })
-    }
-
-    /// Reads the payload of the next committed record.
-    async fn next(&self) -> Result<Value> {
-        let message = timeout(GUARD, self.reader.recv())
-            .await
-            .map_err(|_| eyre!("no output record arrived"))??;
-        let bytes = message
-            .payload()
-            .ok_or_else(|| eyre!("an output record has no payload"))?;
-        Ok(serde_json::from_slice(bytes)?)
-    }
-
-    /// The offset span of the partition: its data records plus its control
-    /// markers.
-    fn span(&self) -> Result<i64> {
-        let (low, high) = block_in_place(|| self.reader.fetch_watermarks(&self.topic, 0, GUARD))?;
-        Ok(high - low)
-    }
-
-    /// Deletes the output topic.
-    async fn close(self) -> Result<()> {
-        Ok(self.admin.delete_topic(&self.topic).await?)
-    }
-}
-
 impl ClassifyError for WriterError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
@@ -283,7 +222,7 @@ async fn run(
     source: Topic,
     output: &Output,
 ) -> Result<Measurement> {
-    let client = client(source).await?;
+    let client = client::<Writer>(&[source]).await?;
     let ledger = client.register(value_state("tx_ledger")).await?;
     let (settled, mut settles) = channel(usize::try_from(records)?);
     let writer = Writer {
@@ -313,12 +252,15 @@ async fn run(
 
     let measured = async {
         client.subscribe(writer).await?;
-        let throughput = throughput(&mut settles, records).await?;
-        let visibility_p99 = match workload {
-            Workload::Empty => None,
-            Workload::Ordinary | Workload::Held => Some(visibility_p99(output, records).await?),
+        let visibility = async {
+            match workload {
+                Workload::Empty => Ok(None),
+                Workload::Ordinary | Workload::Held => {
+                    Ok(Some(visibility_p99(output, records).await?))
+                }
+            }
         };
-        Ok::<_, color_eyre::Report>((throughput, visibility_p99))
+        try_join(throughput(&mut settles, records), visibility).await
     }
     .await;
     client.unsubscribe().await?;
@@ -335,32 +277,6 @@ async fn run(
         visibility_p99,
         transactions: output.span()? - i64::try_from(sent)?,
     })
-}
-
-/// A Cassandra pipeline client for `source`, in a fresh consumer group.
-async fn client(source: Topic) -> Result<CassandraHighLevelClient<Writer>> {
-    let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .source_system("tx-baseline");
-    let mut consumer = ConsumerConfiguration::builder();
-    consumer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .group_id(Uuid::new_v4().to_string())
-        .probe_port(None)
-        .subscribed_topics(&[source.to_string()]);
-    let consumers = ConsumerBuilders {
-        consumer,
-        peer: common::test_peer_config()?,
-        ..ConsumerBuilders::new()?
-    };
-    Ok(Box::pin(CassandraHighLevelClient::new(
-        test_cassandra_config(),
-        Mode::Pipeline,
-        &mut producer,
-        &consumers,
-    ))
-    .await?)
 }
 
 /// Waits for `records` settles. Returns the settles per second from the
@@ -385,7 +301,8 @@ async fn throughput(settles: &mut Receiver<Instant>, records: u64) -> Result<f64
 async fn visibility_p99(output: &Output, records: u64) -> Result<Duration> {
     let mut latencies = Vec::with_capacity(usize::try_from(records)?);
     for _ in 0..records {
-        let sent = output.next().await?["sent_us"]
+        let (_, payload) = output.next().await?;
+        let sent = payload["sent_us"]
             .as_u64()
             .ok_or_else(|| eyre!("an output record has no send time"))?;
         latencies.push(Duration::from_micros(now_micros().saturating_sub(sent)));
