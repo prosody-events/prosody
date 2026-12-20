@@ -210,7 +210,7 @@ where
                 };
                 let bytes = match &update {
                     Pending::Idle => Update::CLEAR,
-                    Pending::Decided(decision) => Update::decide(decision)?,
+                    Pending::Decided(decision) => Update::decide(decision),
                 };
                 let applied = faults.iter().any(|fault| matches!(fault, Fault::Lost));
                 let expected = faults.len() + usize::from(!interrupted);

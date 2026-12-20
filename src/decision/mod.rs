@@ -21,13 +21,15 @@ use std::sync::Arc;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_128;
 
+mod check;
 mod codec;
 pub(crate) mod limits;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use codec::{DecodeError, EncodeError};
+pub(crate) use check::InvalidDecision;
+pub(crate) use codec::DecodeError;
 
 /// The key of the segment row of a source partition in the deduplication
 /// table.
@@ -130,17 +132,23 @@ pub(crate) struct Run {
 ///
 /// The destinations of a decision are the distinct destinations of its
 /// outputs.
+///
+/// **Invariant:** a decision has at least one run and fits the batch limits.
+/// Each staged run names a collection, each output has a partition and an
+/// offset of zero or more, and each topic name has one topic id. Only
+/// [`Decision::new`] and the decoder create a decision, and both check this
+/// invariant, so recovery reads only checked values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Decision {
     /// The identity of the batch.
-    pub(crate) batch: BatchId,
+    batch: BatchId,
     /// The dedup version that derived the dedup ids of the runs.
-    pub(crate) version: Arc<str>,
+    version: Arc<str>,
     /// The recovery deadline of the first decision of the batch. A
     /// replacement after a resend keeps it.
-    pub(crate) deadline: CompactDateTime,
+    deadline: CompactDateTime,
     /// The runs of the batch.
-    pub(crate) runs: Vec<Run>,
+    runs: Vec<Run>,
 }
 
 impl SegmentKey {

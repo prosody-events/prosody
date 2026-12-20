@@ -6,7 +6,7 @@
 //! partition reads or writes it, through one [`DecisionWriter`]. The memory
 //! store and the Cassandra store share this contract.
 
-use super::{Decision, DecodeError, EncodeError, SegmentKey};
+use super::{Decision, DecodeError, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::retry::{Step, retry_until_done};
 use bytes::Bytes;
@@ -83,12 +83,8 @@ impl Update {
     pub(crate) const CLEAR: Self = Self(Bytes::new());
 
     /// The write that saves `decision`, a new decision or a replacement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EncodeError`] when the decision exceeds a batch limit.
-    pub(crate) fn decide(decision: &Decision) -> Result<Self, EncodeError> {
-        decision.encode().map(Self)
+    pub(crate) fn decide(decision: &Decision) -> Self {
+        Self(decision.encode())
     }
 }
 

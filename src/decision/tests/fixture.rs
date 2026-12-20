@@ -96,7 +96,7 @@ const FROZEN: &str = concat!(
 #[test]
 fn decision_format_2_frozen() -> Result<()> {
     let decision = decision()?;
-    let bytes = decision.encode()?;
+    let bytes = decision.encode();
     assert_eq!(hex(&bytes), FROZEN, "the encoding changed");
     assert_eq!(Decision::decode(bytes)?, decision, "the decoding changed");
     Ok(())
@@ -116,12 +116,6 @@ fn decision() -> Result<Decision> {
         name: Topic::from("audit"),
         id: TopicId(Uuid::from_u128(0x7002)),
     };
-    let output = |destination, partition, offset, record: &str| Output {
-        destination,
-        partition,
-        offset,
-        record: RecordFingerprint::from(&RecordId::from(record)),
-    };
     let staged = |id, names: &[&str]| -> Result<Stage> {
         let collections = names
             .iter()
@@ -132,64 +126,78 @@ fn decision() -> Result<Decision> {
             collections: collections.into(),
         })
     };
-    let timer =
-        |timer_type, time, tag| TimerEventRef::new(timer_type, CompactDateTime::from(time), tag);
 
-    Ok(Decision {
-        batch: BatchId(Uuid::from_u128(0xBA7C)),
-        version: "1".into(),
-        deadline: CompactDateTime::from(1_800_000_000),
-        runs: vec![
-            Run {
-                key: "k1".into(),
-                source: Source::Messages(
-                    [0xA1, 0xA2, 0xA3]
-                        .map(|id| MessageMarker::new(Uuid::from_u128(id)))
-                        .into(),
-                ),
-                stage: staged(0x5A, &["cart", "totals"])?,
-                outputs: vec![
-                    output(orders, 0, 42, "event-1"),
-                    output(orders, 0, 43, "event-2"),
-                ],
+    let runs = vec![
+        Run {
+            key: "k1".into(),
+            source: Source::Messages(
+                [0xA1, 0xA2, 0xA3]
+                    .map(|id| MessageMarker::new(Uuid::from_u128(id)))
+                    .into(),
+            ),
+            stage: staged(0x5A, &["cart", "totals"])?,
+            outputs: vec![
+                output(orders, 0, 42, "event-1"),
+                output(orders, 0, 43, "event-2"),
+            ],
+        },
+        Run {
+            key: "k2".into(),
+            source: Source::Timer {
+                fired: event(TimerType::DeferredMessage, 1_700_000_000, 7),
+                reload: Some(Reload::Message(MessageMarker::new(Uuid::from_u128(0xB1)))),
             },
-            Run {
-                key: "k2".into(),
-                source: Source::Timer {
-                    fired: timer(TimerType::DeferredMessage, 1_700_000_000, 7),
-                    reload: Some(Reload::Message(MessageMarker::new(Uuid::from_u128(0xB1)))),
-                },
-                stage: Stage::Clean,
-                outputs: vec![output(audit, 3, 9, "event-3")],
+            stage: Stage::Clean,
+            outputs: vec![output(audit, 3, 9, "event-3")],
+        },
+        Run {
+            key: "k3".into(),
+            source: Source::Timer {
+                fired: event(TimerType::DeferredTimer, 1_700_000_100, -1),
+                reload: Some(Reload::Timer(event(
+                    TimerType::Application,
+                    1_699_999_999,
+                    5,
+                ))),
             },
-            Run {
-                key: "k3".into(),
-                source: Source::Timer {
-                    fired: timer(TimerType::DeferredTimer, 1_700_000_100, -1),
-                    reload: Some(Reload::Timer(timer(
-                        TimerType::Application,
-                        1_699_999_999,
-                        5,
-                    ))),
-                },
-                stage: staged(0x5B, &["cleared"])?,
-                outputs: vec![output(orders, 1, 0, "event-4")],
+            stage: staged(0x5B, &["cleared"])?,
+            outputs: vec![output(orders, 1, 0, "event-4")],
+        },
+        Run {
+            key: "k4".into(),
+            source: Source::Timer {
+                fired: event(TimerType::Application, 1_700_000_200, 0),
+                reload: None,
             },
-            Run {
-                key: "k4".into(),
-                source: Source::Timer {
-                    fired: timer(TimerType::Application, 1_700_000_200, 0),
-                    reload: None,
-                },
-                stage: Stage::Clean,
-                outputs: Vec::new(),
-            },
-            Run {
-                key: "k5".into(),
-                source: Source::Messages(Vec::new()),
-                stage: Stage::Clean,
-                outputs: vec![output(audit, 2, Offset::MAX, "event-5")],
-            },
-        ],
-    })
+            stage: Stage::Clean,
+            outputs: Vec::new(),
+        },
+        Run {
+            key: "k5".into(),
+            source: Source::Messages(Vec::new()),
+            stage: Stage::Clean,
+            outputs: vec![output(audit, 2, Offset::MAX, "event-5")],
+        },
+    ];
+    Ok(Decision::new(
+        BatchId(Uuid::from_u128(0xBA7C)),
+        "1".into(),
+        CompactDateTime::from(1_800_000_000),
+        runs,
+    )?)
+}
+
+/// An output whose fingerprint is that of `record`.
+fn output(destination: Destination, partition: Partition, offset: Offset, record: &str) -> Output {
+    Output {
+        destination,
+        partition,
+        offset,
+        record: RecordFingerprint::from(&RecordId::from(record)),
+    }
+}
+
+/// A timer event at `time`, in epoch seconds.
+fn event(timer_type: TimerType, time: u32, tag: i32) -> TimerEventRef {
+    TimerEventRef::new(timer_type, CompactDateTime::from(time), tag)
 }
