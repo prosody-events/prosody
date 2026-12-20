@@ -30,6 +30,26 @@ each review handoff. Correct omissions before you advance the status.
 Check [Missing owners](https://github.com/orgs/prosody-events/projects/1/views/11)
 for active project items. A linked PR can be absent from the project.
 
+## Decisions and blockers
+
+Never ask a blocking question unless the maintainer explicitly requests one.
+Use the project to request a decision. Keep routine review in its review queue.
+
+1. Read the repository principles and the design first. Check prior decisions,
+   callers and tests. Choose the simplest reversible option that preserves
+   the guarantees and stays within your authority.
+2. Workers report unresolved decisions to the delivery lead. The lead pauses
+   only the action that needs a maintainer decision, permission or external
+   dependency. Never infer consent from silence.
+3. As the lead, record the blocker, evidence, recommendation, owner and
+   condition to resume on the affected issue. State why the work cannot proceed.
+   Use the PR if it stands alone. Set only that item's project status to
+   **Blocked** and verify it.
+   If access fails, save the details for handoff and retry when access returns.
+4. Continue all safe work in scope, including independent parts of that issue.
+   Put a time limit on waits. Check for decisions at each handoff and before
+   stopping. Resume the affected work and update its status when the blocker clears.
+
 ## Automated review
 
 For authorized delivery work, keep the PR in draft until the maintainer
@@ -45,10 +65,34 @@ Use the issue if it tracks the PR. Otherwise use the standalone PR.
    On the final integration PR, also require a [feature composition](#feature-composition) check.
 4. For confirmed findings or failed checks that need fixes, return to **In progress**.
    Resolve the cause. Repeat Automated review on the new head.
-   Use **Blocked** for an external dependency that prevents progress.
-5. Proceed to [Human review](#human-review) only after the applicable review
-   and required checks pass on the current head. Preserve explicit draft holds,
-   including validation against unreleased core.
+   Follow [Decisions and blockers](#decisions-and-blockers) for external dependencies.
+5. [Verify acceptance](#verify-acceptance) on the current head before
+   [Human review](#human-review). Require all applicable reviews and checks
+   to pass. Preserve explicit draft holds, including validation against unreleased core.
+
+## Verify acceptance
+
+Read the PR and each issue it implements. Check every acceptance criterion,
+including checked boxes and requirements in prose. Use the PR's stated
+outcome if it stands alone.
+
+1. During review, compare each criterion with the actual behavior at the
+   reviewed commit. Cite the relevant code, test result or measurement.
+   Check which cases ran. A green CI summary alone is insufficient.
+2. Separate requirements due now from work explicitly assigned to a later
+   PR, merge or release. If one box covers both, split it without changing
+   the requirements. Leave future boxes open. Name the owner and next
+   check. Never defer a failed check to make a PR ready.
+3. The delivery owner records the reviewed commit and evidence on the
+   original item. Read the latest text before editing. Check off each
+   fully verified criterion. Clear invalid checks with a reason. Preserve
+   unrelated edits and confirm the saved boxes on GitHub.
+4. Keep the PR in draft if any current criterion fails, lacks proof or
+   has an incomplete checklist update. After a change, recheck affected
+   criteria and confirm the other evidence still applies.
+
+After merge or release, verify the criteria due at that point.
+Update the original checklist before you close the issue.
 
 ## Feature composition
 
@@ -81,15 +125,16 @@ Never submit an approving review, enable auto-merge or merge the PR.
 Passing CI and an agent review cannot replace maintainer approval.
 Include this rule in each handoff.
 
-1. After [Automated review](#automated-review), verify [ownership](#ownership).
+1. After [Automated review](#automated-review), confirm [acceptance](#verify-acceptance)
+   and [ownership](#ownership).
    Mark the PR ready for review.
    Move the item to [Human review](https://github.com/orgs/prosody-events/projects/1/views/4)
    and send the maintainer the PR link.
 2. Leave the PR open. Check the latest reviews, inline threads and general
    comments when feedback arrives or work resumes.
 3. Respond in each original thread. Answer questions directly. Check proposed
-   changes against the code. Explain disagreements and ask for a decision
-   when necessary.
+   changes against the code. Explain disagreements. Record any required
+   [maintainer decision](#decisions-and-blockers) on the affected item.
 4. For requested fixes, return the PR to draft and the item to **In progress**.
    Push a new commit to the same branch. Reply with the fix and its evidence.
    Leave approval and final resolution to the maintainer.
