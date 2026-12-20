@@ -95,28 +95,26 @@ This limit never enables transactions.
 
 **Large calls.** One input can produce thousands of records with
 different keys. Set the largest number of sends that one call can make.
-Include every output of the call. For example, 10,000 updates and up to
-2,000 commands require room for 12,000 records.
+Include every record, even if two records have the same key.
 
 ```rust
 builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()])
-    .max_transactional_sends_per_call(12_000);
+    .max_transactional_sends_per_call(10_000);
 ```
 
 The default byte limit stays at 8 MiB. Set `max_transactional_bytes_per_call`
 only if the records need more space. Use the existing `ByteSize` type.
-Neither setting selects inputs or
-changes how Prosody groups small calls. A call that needs one transaction
-must hold its sends until settlement. An explicit [context commit](#context-commits)
-publishes its own flush.
+Neither setting selects inputs or changes the targets for small calls.
+For one transaction, hold all sends until settlement. An explicit
+[context commit](#context-commits) publishes its own flush.
 
 Before activation, read `transactional_send_limits()` on the resolved
-consumer configuration. Return the [effective limits](#batch-limits)
-as named counts and byte sizes. Let callers check a worst-case call with
-the same size calculation that admission uses. Include header allowances
-and the space left for metadata after the output pointers.
-Report the limiting field, required amount and available amount.
+consumer configuration. Expose the target, call, queue, destination
+and decision limits. Let the caller check a worst case without creating
+a producer. Include header allowances and the metadata budget for
+the requested record count. Use the same calculation at admission. Report the limiting field, required amount and available
+amount. A count alone cannot guarantee that a call fits.
 
 **Use the same rules with every store.** Memory and Cassandra run the
 same validation, decision, promotion, recovery and error paths. Never
@@ -213,6 +211,11 @@ send. Keep one entry per key and preserve send order within each run.
 
 ### Batch limits
 
+**Required outcome.** With the larger limit, one handler call can update
+state and send 10,000 small records with distinct keys. One decision
+covers all outputs. One Kafka transaction publishes them. A broker
+abort requires a new transaction for the whole batch.
+
 The **target** limits how much work Prosody combines. The **call limit**
 bounds one call that runs alone. Both default to 1,024 records, 8 MiB
 of output and a 64 KiB decision. A larger call never raises the target.
@@ -230,55 +233,76 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Keep the defaults as the minimum settings for this extension. Test up to
-16,384 records and 16 MiB together in [verification][verification].
-These are candidate ceilings. Publish only the range that passes the
-integrated checks. Require one call with 10,000 distinct keys to pass
-normal publication and recovery after a broker abort. Measure decision
-bytes, peak memory, transaction duration and delay to ordinary records
-on the same partition. Use a second partition as a control.
+Use the defaults as the minimum settings. Test a candidate maximum of
+16,384 records and 16 MiB together. Set the supported maximum from
+[integrated measurements](#verify-large-calls).
 
-Count each record, including tombstones and repeated keys. Count its
-key, nullable value and all header names and values before compression.
-Use the same header allowance for preflight, reservation and enqueue.
+Count the key, nullable value and all header names and values before
+compression. Include tombstones and framework headers. Measure each
+held record once. Reuse the counts for grouping and reservation.
+The header allowance must cover what the producer writes.
 Enforce individual producer and broker limits independently.
 
-Each pointer uses 32 bytes, including an eight-byte offset. At 10,000
-records the decision limit is 352,768 bytes. The pointers leave 32 KiB
-for source identities, destination names, stages and other metadata.
+Each pointer uses 32 bytes, including an eight-byte offset. With a limit
+of 10,000 sends the decision can use 352,768 bytes. The pointers leave
+32 KiB for source identities, destination names, stages and other metadata.
 Derive the pointer width from the codec. Count the entire
 [encoded decision](#decision-format) before allocation.
 Replacing every offset with its largest value must preserve the size.
 
 #### Keep a call intact
 
-1. Combine complete runs while all target limits hold. Leave the next
-   run queued if it would exceed a target.
-2. If one call exceeds a target but fits all call limits, run it alone.
-   Use one decision and one Kafka transaction, even across Kafka requests.
-   Never add another call to that transaction.
-3. If a growing run crosses a target, cut only between calls. Use the
-   existing split and retry rules before the decision. Finish the earlier
-   prefix first. Never publish part of a call or let later work pass it.
-4. Reject a call that cannot fit alone before the decision. Abort any
-   preparation and restore provisional state. Never split its outputs,
-   retry the same size indefinitely or fall back to ordinary sends.
+Use one admission rule for live and deferred messages, timers and
+context commits. First check the call alone. Then check the combined
+size, including the distinct destinations. Use the actual call boundary.
+A context commit can have no completed message IDs.
+
+| Result | Action before the first send |
+| --- | --- |
+| The call cannot fit alone | Reject it. Do not retry the same size. |
+| The call fits alone but exceeds a target | Finish the earlier prefix first. Run this call alone. Close the batch to further joins. |
+| Only the combination exceeds a target | Finish the current batch. Leave the next run queued. |
+| The combination fits | Add the complete run. |
+
+Use the existing split rule for a provisional run that crosses a target.
+Cut only between calls. Restore the attempt before replay if necessary.
+Never let later work pass the call. Never split its outputs, add an
+implicit context commit or fall back to ordinary sends.
+
+Represent these outcomes as alternatives. Carry the checked size with
+admitted work. Only admitted work can reserve capacity.
+Use the same prepare, decision and recovery paths for every
+size. If staging reveals excess metadata, abort before the decision.
+Restore provisional state. Retry a smaller group only if its individual
+calls fit. Never retry a decided handler.
 
 #### Bound memory before checkout
 
-Limit held sends as the handler adds them. Include active calls and
-waiters in the memory bound. A full queue must stop admission before
-more handlers can accumulate large buffers. Avoid a cycle in which
-calls each hold part of the capacity and wait for the rest.
-Bound the wait and release capacity on cancellation. A large request
-at the head of the queue must make progress as earlier work retires.
+- **While the handler runs**, check each [send and excise](../src/batch/context.rs)
+  synchronously. Stop retaining records at the call limit. A size error
+  fails that call even if the handler ignores it. Discard its counts
+  with its work. Bound each attempt by one prefix within the target
+  plus the current call. Count attempts between calls and in waits
+  against [input](../src/consumer/config/mod.rs) and
+  [timer](../src/timers/uncommitted/mod.rs) permits. A scheduler permit
+  covers only one call.
+- **At admission**, reserve records and bytes for the whole run before
+  checkout. Charge actual use. Never reserve the maximum for each small
+  call. Block new admissions at capacity. Let earlier work drain. Never
+  wait for space with a lease. Never hold capacity for one run while
+  waiting for another to join.
+  Release capacity when the records leave, including on cancellation.
+- **During recovery**, bound concurrent batches before copying raw
+  records. Check cumulative bytes before each copy. Keep the bound
+  until the last copy leaves, including while a resend waits for capacity.
+  Reserve the resend once. Preserve the decision on incompatible data.
+  Never truncate a batch.
 
-Reserve both counts for a complete run before checkout. Never wait for
-capacity with a lease. Release reservations when the records leave the
-coordinator, including on abort or cancellation. Bound recovery reads
-before they materialize a batch. Account separately for producer buffers,
-delivery reports, decisions and the per-call [record ID counts](../src/batch/held/mod.rs).
-Keep the small case inline. Avoid a scan of all earlier keys for each send.
+Account separately for producer buffers, delivery reports and decisions.
+Keep [record ID counts](../src/batch/held/mod.rs) inline for a few keys.
+For many keys, index the existing counts within the call. Preserve the
+same send positions across retries and explicit commits. Release the
+index at the end of the call.
 
 ### Execution order
 
@@ -350,6 +374,8 @@ receive the same logical output twice. A context commit gives at-least-once
 delivery across retries of that call. Recovery must still finish the
 original decision without another handler call.
 Reject a collection commit with held sends before it takes work.
+Count sends across explicit commits in the same call. A later rejection
+cannot undo an earlier successful commit.
 
 ## Deduplication and ownership
 
@@ -453,8 +479,9 @@ client's `transactional.id` to recover a partition. [librdkafka][producer]
 could fence that client during a transaction for another partition.
 
 1. Read the [pending sends row](#pending-sends). Resume admission if idle.
-   Decode within the supported format limits, independent of the target.
-   Keep the batch intact even if it exceeds the target.
+   Apply fixed format ceilings before allocation. A smaller grouping
+   target must never invalidate a stored decision. Keep the original
+   membership. Never apply the grouping rule during recovery.
    For a decision, validate the deadline, version and topic IDs.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
@@ -568,6 +595,22 @@ and its required IDs? Trace both sides of the decision on both stores.
 Include one large call between small calls. Verify the original order,
 one decision for that call and full recovery after a broker abort.
 When both features coexist, include the [deferred trace](deferred-key-runs.md#verification-boundaries).
+
+### Verify large calls
+
+Use the existing handler with two collections in [verification][verification].
+Compare uninterrupted publication with a broker abort after the decision.
+Verify all 10,000 keys, values, headers and replacement offsets. Check
+one visible copy per key, one handler call and ordered source progress.
+Measure decision bytes, peak memory, transaction duration and the delay
+to ordinary records on the same partition. Use a second partition as a
+control. Separate the wait for abort from the time to resend.
+
+Check each limit at equality and one unit over. Saturate the client
+with other partitions. Verify progress and permit return on cancellation.
+Require the 10,000-record case and the proposed maximum to pass before
+release. Reduce an unsupported maximum and repeat the affected checks.
+Never lower the required count to pass verification.
 
 ## Rollout and rollback
 
