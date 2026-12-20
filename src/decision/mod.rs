@@ -23,6 +23,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 mod codec;
 pub(crate) mod limits;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
