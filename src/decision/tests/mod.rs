@@ -1,9 +1,8 @@
 //! Tests of the decision codec: the frozen bytes, the round trip, the
-//! rejection of damaged bytes, and the separation of segment keys from
-//! message ids.
+//! limits, and the rejection of damaged bytes.
 
 use super::*;
-use crate::consumer::middleware::deduplication::dedup_uuid;
+use crate::decision::limits::Limits;
 use crate::timers::TimerType;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
@@ -50,40 +49,54 @@ impl Arbitrary for Decision {
 }
 
 /// A valid decision passes [`Decision::new`]. Its encoding has the size that
-/// [`Decision::encoded_len`] counts, and it decodes to the same decision.
-/// Each strict prefix and each longer encoding is corrupt, and another format
-/// is unsupported. Construction and decoding reject a decision that breaks an
-/// invariant with the same error, and decoding rejects each corrupt field.
+/// the byte limit checks, and it decodes to the same decision. Each strict
+/// prefix and each longer encoding is corrupt. A later format is unsupported,
+/// and an earlier format is corrupt. Construction and decoding reject a
+/// decision that breaks an invariant with the same error, and decoding rejects
+/// each corrupt field.
 #[quickcheck]
 fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
-    ensure!(rebuild(&decision)? == Ok(decision.clone()), "rejected");
+    ensure!(
+        rebuild(&decision, Limits::DEFAULT)? == Ok(decision.clone()),
+        "rejected"
+    );
     let bytes = decision.encode();
-    ensure!(bytes.len() == decision.encoded_len(), "size mismatch");
+    let size = decision.size(&decision.destinations());
+    ensure!(bytes.len() == size, "size mismatch");
 
     for end in 0..bytes.len() {
-        let prefix = Decision::decode(bytes.slice(..end));
+        let prefix = Decision::decode(bytes.slice(..end), Limits::DEFAULT);
         ensure!(prefix.is_err(), "a prefix of {end} bytes decoded");
     }
     let mut longer = bytes.to_vec();
     longer.push(0);
-    ensure!(Decision::decode(longer.into()) == Err(DecodeError::Trailing(1)));
+    ensure!(Decision::decode(longer.into(), Limits::DEFAULT) == Err(DecodeError::Trailing(1)));
     let mut later = bytes.to_vec();
     later[0] += 1;
     let format = later[0];
-    ensure!(Decision::decode(later.into()) == Err(DecodeError::Unsupported(format)));
+    ensure!(
+        Decision::decode(later.into(), Limits::DEFAULT) == Err(DecodeError::Unsupported(format))
+    );
+    for format in [0, bytes[0] - 1] {
+        let mut earlier = bytes.to_vec();
+        earlier[0] = format;
+        ensure!(
+            Decision::decode(earlier.into(), Limits::DEFAULT) == Err(DecodeError::Unknown(format))
+        );
+    }
 
     ensure!(
-        Decision::decode(bytes) == Ok(decision),
+        Decision::decode(bytes, Limits::DEFAULT) == Ok(decision),
         "round trip mismatch"
     );
 
     match malformed.damage() {
         Damage::Value(invalid, error) => {
-            let rebuilt = rebuild(&invalid)?;
+            let rebuilt = rebuild(&invalid, Limits::DEFAULT)?;
             ensure!(rebuilt == Err(error), "{invalid:?} gave {rebuilt:?}");
         }
         Damage::Bytes(bytes, error) => {
-            let decoded = Decision::decode(bytes);
+            let decoded = Decision::decode(bytes, Limits::DEFAULT);
             ensure!(decoded == Err(error), "decoded {decoded:?}, not {error:?}");
         }
     }
@@ -99,33 +112,17 @@ fn new_batches_have_distinct_ids() {
     assert_ne!(first, second, "two batches share an id");
 }
 
-/// A segment key is a `UUIDv5` and a message dedup id is a `UUIDv8`, so the
-/// two never share a row of the deduplication table.
-#[quickcheck]
-fn prop_segment_keys_never_meet_message_ids(
-    topic: String,
-    partition: Partition,
-    group: String,
-    key: String,
-    offset: Offset,
-) -> bool {
-    let group: Arc<str> = group.into();
-    let key = key.into_bytes();
-    let message = dedup_uuid("1", &group, &topic, partition, &key, None, offset);
-    let segment = SegmentKey::new(Topic::from(topic.into_boxed_str()), partition, &group);
-    segment.0.get_version_num() == 5 && message.get_version_num() == 8
-}
-
-/// Builds `decision` again with [`Decision::new`], and decodes its encoding.
-/// Both paths must give the same result.
-fn rebuild(decision: &Decision) -> Result<Result<Decision, InvalidDecision>> {
+/// Builds `decision` again with [`Decision::new`] under `limits`, and
+/// decodes its encoding under `limits`. Both paths must give the same result.
+fn rebuild(decision: &Decision, limits: Limits) -> Result<Result<Decision, InvalidDecision>> {
     let built = Decision::new(
         decision.batch(),
         decision.version.clone(),
         decision.deadline(),
         decision.runs().to_vec(),
+        limits,
     );
-    let decoded = Decision::decode(decision.encode());
+    let decoded = Decision::decode(decision.encode(), limits);
     ensure!(
         decoded == built.clone().map_err(DecodeError::Invalid),
         "construction returned {built:?}, decoding returned {decoded:?}"
@@ -147,7 +144,7 @@ fn run(g: &mut Gen, destinations: &[Destination]) -> Run {
         key: String::arbitrary(g).into(),
         source: source(g),
         stage: stage(g),
-        outputs: (0..below(g, 4))
+        outputs: (0..=below(g, 3))
             .map(|_| Output {
                 destination: destinations[below(g, destinations.len())],
                 partition: Partition::arbitrary(g) & Partition::MAX,

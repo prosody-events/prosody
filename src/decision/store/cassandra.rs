@@ -1,13 +1,14 @@
 //! The Cassandra decision store.
 //!
-//! Segment rows share the deduplication table with message rows. The store
-//! never uses the message cache. Each statement uses the session consistency,
-//! `LOCAL_QUORUM`, and the driver stamps each write. A write binds a blob,
-//! never `NULL`, so it writes no tombstone.
+//! Segment rows live in their own table, so the deduplication table keeps
+//! only message ids that expire. The store reads Cassandra directly, with no
+//! cache. Each statement uses the session consistency, `LOCAL_QUORUM`, and
+//! the driver stamps each write. A write binds a blob, never `NULL`, so it
+//! writes no tombstone.
 
 use super::DecisionStore;
 use crate::cassandra::errors::CassandraStoreError;
-use crate::cassandra::{CassandraStore, TABLE_DEDUPLICATION};
+use crate::cassandra::{CassandraStore, TABLE_PENDING_SENDS};
 use crate::cassandra_queries;
 use crate::decision::SegmentKey;
 use bytes::Bytes;
@@ -19,20 +20,20 @@ use std::sync::Arc;
 cassandra_queries! {
     /// The prepared statements of segment rows.
     pub(crate) struct DecisionQueries {
-        /// Reads the pending column of a row.
+        /// Reads the recovery data of a row.
         read: (
-            "SELECT pending FROM $keyspace.{} WHERE id = ?",
-            TABLE_DEDUPLICATION
+            "SELECT recovery_data FROM $keyspace.{} WHERE segment_id = ?",
+            TABLE_PENDING_SENDS
         ),
-        /// Writes the pending column of a row with no TTL.
+        /// Writes the recovery data of a row with no TTL.
         write: (
-            "INSERT INTO $keyspace.{} (id, pending) VALUES (?, ?)",
-            TABLE_DEDUPLICATION
+            "INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?)",
+            TABLE_PENDING_SENDS
         ),
     }
 }
 
-/// Segment rows in the deduplication table.
+/// Segment rows in the `pending_sends` table.
 #[derive(Clone, Debug)]
 pub(crate) struct CassandraDecisionStore {
     store: CassandraStore,
@@ -40,7 +41,7 @@ pub(crate) struct CassandraDecisionStore {
 }
 
 impl CassandraDecisionStore {
-    /// A store over the deduplication table of `keyspace`.
+    /// A store over the `pending_sends` table of `keyspace`.
     ///
     /// # Errors
     ///
