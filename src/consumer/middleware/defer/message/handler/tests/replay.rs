@@ -12,13 +12,17 @@ use crate::timers::duration::CompactDuration;
 /// A key holds two queued messages. The retry timer fires, the handler
 /// succeeds, and the timer write for the next message fails.
 ///
-/// A terminal error aborts the first pass, which leaves the head in place,
-/// and the redelivery commits. A transient error reaches another attempt
-/// inside the same dispatch, so one pass commits.
+/// A terminal or permanent error aborts the first pass, which leaves the head
+/// in place, and the redelivery commits. A transient error reaches another
+/// attempt inside the same dispatch, so one pass commits.
 #[test]
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
-        for (kind, expected_passes) in [(FaultKind::Terminal, 2), (FaultKind::Transient, 1)] {
+        for (kind, expected_passes) in [
+            (FaultKind::Terminal, 2),
+            (FaultKind::Permanent, 2),
+            (FaultKind::Transient, 1),
+        ] {
             let harness = TestHarness::new(1)?;
             harness
                 .execute_faulted(
@@ -58,7 +62,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
             assert_eq!(passes.len(), expected_passes, "{passes:?}");
             assert_eq!(passes[0].consumed, Some(kind), "{passes:?}");
             assert!(passes[expected_passes - 1].committed, "{passes:?}");
-            if kind == FaultKind::Terminal {
+            if expected_passes == 2 {
                 assert_eq!(passes[0].head, Some(1), "{passes:?}");
             }
 

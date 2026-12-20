@@ -3,12 +3,15 @@ use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::deduplication::DeduplicationError;
 use crate::consumer::middleware::defer::message::handler::{Completed, Reload};
 use crate::consumer::middleware::defer::message::store::MessageRetryCompletionResult;
-use crate::consumer::middleware::run::Outputs;
+use crate::consumer::middleware::run::{Again, Fire, FireHandler, Fired, Outputs, abandons};
 use crate::consumer::middleware::tests::test_support::faults::retry;
+use crate::consumer::partition::{Runs, ShutdownPhase};
 use crate::timers::datetime::CompactDateTimeError;
+use color_eyre::eyre::OptionExt;
 use std::convert::Infallible;
 use std::future::ready;
 use std::num::NonZeroUsize;
+use tokio::sync::watch;
 
 #[tokio::test]
 async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
@@ -45,54 +48,211 @@ async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
     Ok(())
 }
 
-/// A failed retry timer write leaves the queue head in place. The retry
-/// re-dispatch reloads that head again. The settle boundary records the head
-/// the final attempt loaded.
-#[tokio::test(start_paused = true)]
-async fn retry_redispatch_reloads_the_unchanged_head() -> Result<()> {
+/// A failure of the first replacement timer write after the handler
+/// succeeded. `applied` means the write applied before the error, as a write
+/// whose acknowledgment is lost does.
+#[derive(Clone, Copy, Debug)]
+struct WriteFault {
+    category: ErrorCategory,
+    applied: bool,
+}
+
+/// What one fire of the fixture key left behind.
+#[derive(Debug, PartialEq)]
+struct Left {
+    /// The queue head and its retry count.
+    head: Option<(Offset, u32)>,
+    /// The offsets that the leaf processed so far.
+    processed: Vec<Offset>,
+    /// The dedup ids that settle recorded.
+    recorded: Vec<Uuid>,
+    /// The replacement retry timers.
+    replacements: usize,
+    /// The commits and the aborts of the fired trigger.
+    commits: usize,
+    aborts: usize,
+}
+
+impl WriteFault {
+    /// Each category, with the write before and after it applied.
+    fn all() -> impl Iterator<Item = Self> {
+        [
+            ErrorCategory::Transient,
+            ErrorCategory::Permanent,
+            ErrorCategory::Terminal,
+        ]
+        .into_iter()
+        .flat_map(|category| [false, true].map(|applied| Self { category, applied }))
+    }
+
+    /// Only a transient failure retries. Any other failure abandons the fire.
+    fn abandons(self) -> bool {
+        self.category != ErrorCategory::Transient
+    }
+
+    /// `context`, whose first timer write fails with this fault.
+    fn inject(self, context: MockEventContext) -> MockEventContext {
+        if self.applied {
+            context.with_lost_timer_acks(1, self.category)
+        } else {
+            context.with_timer_failures(1, self.category)
+        }
+    }
+}
+
+/// A fixture whose queue holds `offsets`, each with a loaded message.
+async fn queued(offsets: [Offset; 2]) -> Result<Fixture> {
     let fx = Fixture::new()?;
-    let expected = fx.seed_message(0);
-    fx.seed_message(1);
+    let key = Key::from(KEY);
+    for offset in offsets {
+        fx.seed_message(offset);
+    }
+    fx.defer_store.defer_first_message(&key, offsets[0]).await?;
     fx.defer_store
-        .defer_first_message(&Key::from(KEY), 0)
+        .defer_additional_message(&key, offsets[1])
         .await?;
-    fx.defer_store
-        .defer_additional_message(&Key::from(KEY), 1)
-        .await?;
+    Ok(fx)
+}
 
-    let (session, _cell_store, _dirty, recorded) = fx.session(timer_event())?;
-    let scope = EventStateScope::new(session);
-    // Poison the FIRST timer op: attempt 1 reloads M1 and the leaf
-    // succeeds, then the cover fails Transient. The outer retry
-    // re-dispatches and attempt 2 reloads M1.
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_failures(1, ErrorCategory::Transient);
-    let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
+impl Fixture {
+    /// Fires the retry trigger of the key once as a single reload, through
+    /// the real outer retry and settle, on a context that `fault` prepares.
+    async fn fire_alone(&self, fault: Option<WriteFault>) -> Result<Left> {
+        let (session, _cells, _dirty, recorded) = self.session(timer_event())?;
+        let scope = EventStateScope::new(session);
+        let timers = fault.map_or_else(MockEventContext::new, |fault| {
+            fault.inject(MockEventContext::new())
+        });
+        let context = timers.clone().with_session(scope.handle());
+        let (timer, commits, aborts) = RecordingTimer::new(defer_trigger());
 
-    let retry_handler = retry(fx.handler.clone())?;
-    EventHandler::on_timer(&retry_handler, context, timer, DemandType::Normal).await;
+        EventHandler::on_timer(
+            &retry(self.handler.clone())?,
+            context,
+            timer,
+            DemandType::Normal,
+        )
+        .await;
+        scope.end().await;
 
-    assert_eq!(
-        fx.leaf.processed(),
-        vec![0, 0],
-        "the failed timer write kept the head, so attempt 2 reloaded M1",
-    );
-    assert_eq!(
-        recorded.lock().clone(),
-        vec![expected],
-        "the marker records under the head the final attempt loaded",
-    );
-    assert_eq!(
-        fx.defer_store
-            .get_next_deferred_message(&Key::from(KEY))
-            .await?,
-        Some((1, 0)),
-        "only the commit hook of the final attempt removes M1",
-    );
-    assert_eq!(committed.load(Ordering::SeqCst), 1, "the trigger commits");
+        let key = Key::from(KEY);
+        Ok(Left {
+            head: self.defer_store.get_next_deferred_message(&key).await?,
+            processed: self.leaf.processed(),
+            recorded: recorded.lock().clone(),
+            replacements: timers.durable_scheduled(TimerType::DeferredMessage).len(),
+            commits: commits.load(Ordering::SeqCst),
+            aborts: aborts.load(Ordering::SeqCst),
+        })
+    }
+}
+
+/// A failed replacement timer write never consumes the last trigger of a
+/// nonempty queue. A transient failure retries, and the final attempt
+/// commits. Any other failure abandons the fire, whether the write applied or
+/// not. Then a restart fires the kept trigger with no new live message, and
+/// the head completes.
+#[tokio::test(start_paused = true)]
+async fn failed_replacement_write_keeps_the_trigger() -> Result<()> {
+    for fault in WriteFault::all() {
+        let fx = queued([0, 1]).await?;
+        let completed = Left {
+            head: Some((1, 0)),
+            processed: vec![0, 0],
+            recorded: vec![message_id(0)],
+            replacements: 1,
+            commits: 1,
+            aborts: 0,
+        };
+
+        let left = fx.fire_alone(Some(fault)).await?;
+        if !fault.abandons() {
+            assert_eq!(left, completed, "{fault:?}");
+            continue;
+        }
+        let kept = Left {
+            head: Some((0, 0)),
+            processed: vec![0],
+            recorded: Vec::new(),
+            replacements: usize::from(fault.applied),
+            commits: 0,
+            aborts: 1,
+        };
+        assert_eq!(left, kept, "{fault:?}");
+        assert_eq!(fx.fire_alone(None).await?, completed, "{fault:?} restart");
+    }
     Ok(())
 }
+
+/// A reload run of two whose replacement timer write fails keeps the trigger.
+/// A transient failure runs the head alone, under the retry policy. Any other
+/// failure abandons the attempt with a terminal error, whether the write
+/// applied or not. The queue keeps both messages, and a restart with no new
+/// live message settles the run.
+#[tokio::test(start_paused = true)]
+async fn failed_run_replacement_write_keeps_the_trigger() -> Result<()> {
+    for fault in WriteFault::all() {
+        let fx = queued([0, 1]).await?;
+        let fired = fx.fire_run(Some(fault)).await?;
+        let kept = match fired {
+            Fired::Again(_, Again::Alone) => !fault.abandons(),
+            Fired::Abandoned(results) => fault.abandons() && results.iter().any(abandons),
+            Fired::Settle(_) | Fired::Again(..) => false,
+        };
+        assert!(
+            kept,
+            "{fault:?} did not keep the trigger as its category requires"
+        );
+        assert_eq!(
+            fx.defer_store
+                .get_next_deferred_message(&Key::from(KEY))
+                .await?,
+            Some((0, 0)),
+            "{fault:?}",
+        );
+        assert_eq!(fx.leaf.processed(), vec![0, 1], "{fault:?}");
+
+        let restart = fx.fire_run(None).await?;
+        assert!(
+            matches!(restart, Fired::Settle(Ok(MessageDeferOutput::Reloaded(_)))),
+            "{fault:?}: the restart settles the run",
+        );
+    }
+    Ok(())
+}
+
+impl Fixture {
+    /// One run attempt of up to two messages for a fire of the retry trigger
+    /// of the key, through the real outer retry, on a context that `fault`
+    /// prepares.
+    async fn fire_run(&self, fault: Option<WriteFault>) -> Result<Fired<PinOut, PinErr>> {
+        let (session, ..) = self.session(timer_event())?;
+        let scope = EventStateScope::new(session);
+        let context = fault
+            .map_or_else(MockEventContext::new, |fault| {
+                fault.inject(MockEventContext::new())
+            })
+            .with_session(scope.handle());
+        let trigger = defer_trigger();
+        let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
+        let fire = Fire {
+            trigger: &trigger,
+            runs: Runs::new(2).ok_or_eyre("a run needs a limit above 1")?,
+            before: None,
+            shutdown,
+        };
+
+        let fired = FireHandler::on_fire(&retry(self.handler.clone())?, context, fire).await;
+        scope.end().await;
+        Ok(fired)
+    }
+}
+
+/// The output of [`PinStack`].
+type PinOut = <PinStack as FallibleHandler>::Output;
+
+/// The error of [`PinStack`].
+type PinErr = <PinStack as FallibleHandler>::Error;
 
 /// Store double for the classification table only: its `Error` is
 /// constructible (unlike the memory store's `Infallible`), so the
