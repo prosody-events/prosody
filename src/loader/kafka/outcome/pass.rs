@@ -23,6 +23,9 @@ pub(super) trait Received {
     /// The value of the `record-id` header of the record.
     fn id(&self) -> Option<&[u8]>;
 
+    /// The bytes that [`Self::raw`] copies, as [`record_bytes`] counts them.
+    fn bytes(&self) -> Option<usize>;
+
     /// The record as the broker stores it.
     fn raw(&self) -> RawRecord;
 }
@@ -71,9 +74,15 @@ pub(super) struct Committed {
 /// The `read_uncommitted` pass, which follows [`Verdict::Skipped`]. It
 /// requires the exact record at each saved offset, and keeps the record in
 /// the slot of its output.
+///
+/// The copies never exceed `max_bytes` in total. The pass counts each record
+/// before it copies the record, so a batch over the limit allocates no more
+/// than the limit.
 pub(super) struct Uncommitted {
     cursors: Cursors,
     records: Vec<Option<RawRecord>>,
+    copied: usize,
+    max_bytes: usize,
 }
 
 /// One cursor for each partition of a batch.
@@ -132,12 +141,14 @@ impl Pass for Committed {
 }
 
 impl Uncommitted {
-    /// A pass with no records.
-    fn new(targets: Arc<Targets>) -> Self {
+    /// A pass with no records, which copies at most `max_bytes`.
+    fn new(targets: Arc<Targets>, max_bytes: usize) -> Self {
         let records = vec![None; targets.slots()];
         Self {
             cursors: Cursors::new(targets),
             records,
+            copied: 0,
+            max_bytes,
         }
     }
 
@@ -159,6 +170,13 @@ impl Pass for Uncommitted {
             if fingerprint(record.id()) != Some(target.record) {
                 return Err(self.cursors.stop(Reason::Mismatch, &target));
             }
+            let copied = record
+                .bytes()
+                .and_then(|bytes| self.copied.checked_add(bytes));
+            self.copied = match copied {
+                Some(copied) if copied <= self.max_bytes => copied,
+                _ => return Err(self.cursors.stop(Reason::Oversized, &target)),
+            };
             if let Some(slot) = self.records.get_mut(target.slot) {
                 *slot = Some(record.raw());
             }
@@ -208,8 +226,9 @@ impl Cursors {
 
 /// Concludes the outcome of `targets` from its reads. `committed` reads the
 /// `read_committed` log into a pass. `uncommitted` reads the
-/// `read_uncommitted` log, and runs only after every output was skipped.
-/// Each read returns `None` when its deadline passes first.
+/// `read_uncommitted` log, and runs only after every output was skipped. It
+/// copies at most `max_bytes` of raw records. Each read returns `None` when
+/// its deadline passes first.
 ///
 /// # Errors
 ///
@@ -217,17 +236,34 @@ impl Cursors {
 /// evidence contradicts itself.
 pub(super) fn conclude(
     targets: &Arc<Targets>,
+    max_bytes: usize,
     committed: impl FnOnce(Committed) -> Result<Option<Committed>, OutcomeError>,
     uncommitted: impl FnOnce(Uncommitted) -> Result<Option<Uncommitted>, OutcomeError>,
 ) -> Result<Outcome, OutcomeError> {
     let verdict = committed(Committed::new(Arc::clone(targets)))?.and_then(|pass| pass.verdict);
     Ok(match verdict {
         Some(Verdict::Found) => Outcome::Committed,
-        Some(Verdict::Skipped) => uncommitted(Uncommitted::new(Arc::clone(targets)))?
+        Some(Verdict::Skipped) => uncommitted(Uncommitted::new(Arc::clone(targets), max_bytes))?
             .and_then(|pass| pass.records.into_iter().collect())
             .map_or(Outcome::Unresolved, Outcome::Aborted),
         None => Outcome::Unresolved,
     })
+}
+
+/// The bytes of a record before compression: its key, its value, and the
+/// name and value of each header. A null key or value counts zero bytes.
+/// Returns `None` when the sum overflows.
+pub(super) fn record_bytes<'a>(
+    key: Option<&[u8]>,
+    payload: Option<&[u8]>,
+    headers: impl IntoIterator<Item = (&'a str, Option<&'a [u8]>)>,
+) -> Option<usize> {
+    let len = |bytes: Option<&[u8]>| bytes.map_or(0, <[u8]>::len);
+    headers
+        .into_iter()
+        .try_fold(len(key).checked_add(len(payload))?, |sum, (name, value)| {
+            sum.checked_add(name.len())?.checked_add(len(value))
+        })
 }
 
 /// The fingerprint of the identity in a `record-id` header value.

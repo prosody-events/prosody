@@ -21,6 +21,9 @@ const WAIT: Duration = Duration::from_secs(30);
 /// How long one proof of an open transaction waits.
 const SHORT_WAIT: Duration = Duration::from_secs(1);
 
+/// The byte limit of each proof: the default byte limit of a batch.
+const MAX_BYTES: usize = 8 << 20;
+
 /// The partitions of each test topic.
 const PARTITIONS: u16 = 4;
 
@@ -373,19 +376,22 @@ fn held_reader() -> Result<OutcomeReader> {
 
 /// A reader for the local broker.
 fn reader() -> Result<OutcomeReader> {
-    Ok(OutcomeReader::new(&LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
-        group_id: "prosody-test".to_owned(),
-        rack: None,
-        connections_max_idle: None,
-        max_permits: 1,
-        cache_size: 1,
-        cassandra_ttl: Duration::from_hours(1),
-        seek_timeout: Duration::from_secs(5),
-        discard_threshold: 0,
-        message_spans: SpanRelation::default(),
-        responder: None,
-    })?)
+    Ok(OutcomeReader::new(
+        &LoaderConfiguration {
+            bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+            group_id: "prosody-test".to_owned(),
+            rack: None,
+            connections_max_idle: None,
+            max_permits: 1,
+            cache_size: 1,
+            cassandra_ttl: Duration::from_hours(1),
+            seek_timeout: Duration::from_secs(5),
+            discard_threshold: 0,
+            message_spans: SpanRelation::default(),
+            responder: None,
+        },
+        MAX_BYTES,
+    )?)
 }
 
 /// The fresh low and high watermarks of the full log of `partition`. A

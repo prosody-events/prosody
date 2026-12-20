@@ -8,7 +8,7 @@
 //! caller stops waiting.
 
 use super::super::request::{assign_partition, unassign_partition};
-use super::pass::{Pass, Received, conclude};
+use super::pass::{Pass, Received, conclude, record_bytes};
 use super::targets::{PartitionTargets, Targets};
 use super::{Outcome, OutcomeError, RawRecord, Reason};
 use crate::kafka::{LogContext, is_connection_failure, log_error};
@@ -52,10 +52,12 @@ struct Window<'a> {
 
 /// Proves the outcome of `targets` by the deadline, on a thread of its own.
 /// Returns [`Outcome::Unresolved`] only when the deadline passes first. The
-/// thread holds `permit` until it closes its consumers.
+/// thread holds `permit` until it closes its consumers. The proof copies at
+/// most `max_bytes` of raw records.
 pub(super) async fn outcome(
     client: &ClientConfig,
     targets: &Arc<Targets>,
+    max_bytes: usize,
     permit: OwnedSemaphorePermit,
     deadline: Instant,
 ) -> Result<Outcome, OutcomeError> {
@@ -68,6 +70,7 @@ pub(super) async fn outcome(
             let outcome = prove(
                 &client,
                 &targets,
+                max_bytes,
                 &Window {
                     deadline,
                     answer: &answer,
@@ -85,6 +88,7 @@ pub(super) async fn outcome(
 fn prove(
     client: &ClientConfig,
     targets: &Arc<Targets>,
+    max_bytes: usize,
     window: &Window,
 ) -> Result<Outcome, OutcomeError> {
     let log = reader(client, "read_uncommitted")?;
@@ -111,6 +115,7 @@ fn prove(
     }
     conclude(
         targets,
+        max_bytes,
         |pass| read(&visible, targets, pass, window),
         |pass| read(&log, targets, pass, window),
     )
@@ -328,6 +333,14 @@ impl Received for BorrowedMessage<'_> {
             .iter()
             .find(|header| header.key == RECORD_ID_HEADER)?
             .value
+    }
+
+    fn bytes(&self) -> Option<usize> {
+        let headers = self
+            .headers()
+            .into_iter()
+            .flat_map(|headers| headers.iter().map(|header| (header.key, header.value)));
+        record_bytes(self.key(), self.payload(), headers)
     }
 
     fn raw(&self) -> RawRecord {

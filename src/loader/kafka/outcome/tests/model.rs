@@ -4,10 +4,11 @@
 //! the outputs of the batch. Each output committed or aborted, and
 //! compaction can remove it. The model derives what a `read_committed` and a
 //! `read_uncommitted` read observe, interleaves the partitions, and can cut
-//! either read short, as a timeout does. The proof must equal the model, or
-//! be [`Outcome::Unresolved`] when a read was cut.
+//! either read short, as a timeout does. The byte limit of the proof is the
+//! size of the batch, one byte less, or unbounded. The proof must equal the
+//! model, or be [`Outcome::Unresolved`] when a read was cut.
 
-use super::super::pass::{Pass, Received, conclude};
+use super::super::pass::{Pass, Received, conclude, record_bytes};
 use super::super::targets::PartitionTargets;
 use super::*;
 use crate::test_util::ModelProperty;
@@ -47,6 +48,9 @@ struct Case {
     committed_cut: Option<u8>,
     /// Where a timeout cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
+    /// Whether the byte limit is the size of the batch, one byte less, or
+    /// unbounded.
+    budget: u8,
 }
 
 /// One observation of a read.
@@ -75,6 +79,10 @@ struct Logs {
     committed_cut: Option<u8>,
     /// Where a timeout cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
+    /// The size of the records of every output.
+    size: usize,
+    /// The byte limit of the proof.
+    max_bytes: usize,
 }
 
 #[test]
@@ -109,6 +117,7 @@ fn matches_model(case: Case) -> Result<bool> {
 fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Outcome, OutcomeError> {
     conclude(
         targets,
+        logs.max_bytes,
         |pass| drive(pass, logs.events(targets, true), logs.committed_cut, cut),
         |pass| drive(pass, logs.events(targets, false), logs.uncommitted_cut, cut),
     )
@@ -202,12 +211,23 @@ impl Logs {
                 .map_or(0, |&choice| usize::from(choice) % open.len());
             slots.push(open.remove(choice));
         }
+        let size: usize = slots
+            .iter()
+            .map(|&(partition, offset)| size(&seen(partition, offset, ours(partition, offset)).raw))
+            .sum();
+        let max_bytes = match case.budget % 3 {
+            0 => size,
+            1 => size.saturating_sub(1),
+            _ => usize::MAX,
+        };
         Self {
             partitions: logs,
             slots,
             picks: case.picks,
             committed_cut: case.committed_cut,
             uncommitted_cut: case.uncommitted_cut,
+            size,
+            max_bytes,
         }
     }
 
@@ -249,6 +269,9 @@ impl Logs {
             )
         }) {
             return Err(Reason::Missing);
+        }
+        if self.size > self.max_bytes {
+            return Err(Reason::Oversized);
         }
         Ok(Outcome::Aborted(
             self.slots
@@ -327,6 +350,15 @@ impl Received for Seen {
         Some(self.id.as_str().as_bytes())
     }
 
+    fn bytes(&self) -> Option<usize> {
+        let raw = &self.raw;
+        let headers = raw
+            .headers
+            .iter()
+            .map(|(name, value)| (&**name, value.as_deref()));
+        record_bytes(raw.key.as_deref(), raw.payload.as_deref(), headers)
+    }
+
     fn raw(&self) -> RawRecord {
         self.raw.clone()
     }
@@ -348,6 +380,7 @@ impl Arbitrary for Case {
             order: Vec::arbitrary(g),
             committed_cut: cut(g),
             uncommitted_cut: cut(g),
+            budget: u8::arbitrary(g),
         }
     }
 
@@ -359,15 +392,17 @@ impl Arbitrary for Case {
             self.order.clone(),
             self.committed_cut,
             self.uncommitted_cut,
+            self.budget,
         );
         Box::new(raw.shrink().map(
-            |(logs, mode, picks, order, committed_cut, uncommitted_cut)| Self {
+            |(logs, mode, picks, order, committed_cut, uncommitted_cut, budget)| Self {
                 logs,
                 mode,
                 picks,
                 order,
                 committed_cut,
                 uncommitted_cut,
+                budget,
             },
         ))
     }
@@ -381,6 +416,17 @@ fn topic() -> Topic {
 /// The identity of the output at `partition` and `offset`.
 fn ours(partition: Partition, offset: Offset) -> RecordId {
     RecordId::from(&*format!("ours-{partition}-{offset}"))
+}
+
+/// The bytes of the key, the value, and each header name and value of `raw`.
+fn size(raw: &RawRecord) -> usize {
+    let len = |bytes: &Option<Box<[u8]>>| bytes.as_ref().map_or(0, |bytes| bytes.len());
+    let headers: usize = raw
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + len(value))
+        .sum();
+    len(&raw.key) + len(&raw.payload) + headers
 }
 
 /// The record `id` at `partition` and `offset`. An odd offset holds a

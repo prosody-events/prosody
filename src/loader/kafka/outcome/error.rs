@@ -21,8 +21,8 @@ pub(crate) struct At {
     pub(crate) offset: Offset,
 }
 
-/// Why a proof stopped. No transaction can give this evidence, so recovery
-/// must stop and keep the decision.
+/// Why a proof stopped. No transaction can give this evidence, or recovery
+/// cannot hold it. Recovery must stop and keep the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
     /// Some outputs committed and others did not.
@@ -38,6 +38,8 @@ pub(crate) enum Reason {
     Truncated,
     /// The recovery deadline of the decision passed.
     Expired,
+    /// The raw records of the batch exceed the byte limit of the reader.
+    Oversized,
 }
 
 /// The error of an outcome proof.
@@ -96,6 +98,7 @@ impl Display for Reason {
             Self::TopicChanged => "the topic has another Kafka id or no longer exists",
             Self::Truncated => "the log no longer holds the saved offset",
             Self::Expired => "the recovery deadline passed",
+            Self::Oversized => "the records of the batch exceed the byte limit of recovery",
         })
     }
 }

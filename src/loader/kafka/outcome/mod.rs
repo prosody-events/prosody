@@ -96,16 +96,22 @@ pub(crate) trait TopicIds {
 pub(crate) struct OutcomeReader {
     client: ClientConfig,
     proofs: Arc<Semaphore>,
+    max_bytes: usize,
 }
 
 impl OutcomeReader {
-    /// A reader for the brokers of `config`.
+    /// A reader for the brokers of `config`. Each proof copies at most
+    /// `max_bytes` of raw records: the key, value and headers of each
+    /// record. Pass the byte limit of one batch.
     ///
     /// # Errors
     ///
     /// Returns an error when the hostname for the client id is unavailable,
     /// or when librdkafka rejects the configuration.
-    pub(crate) fn new(config: &LoaderConfiguration) -> Result<Self, OutcomeError> {
+    pub(crate) fn new(
+        config: &LoaderConfiguration,
+        max_bytes: usize,
+    ) -> Result<Self, OutcomeError> {
         let client_id = hostname().map_err(|error| OutcomeError::Hostname(Arc::new(error)))?;
         let mut client = client_config(config, &client_id);
         client
@@ -115,6 +121,7 @@ impl OutcomeReader {
         Ok(Self {
             client,
             proofs: Arc::new(Semaphore::new(PROOFS)),
+            max_bytes,
         })
     }
 
@@ -130,7 +137,8 @@ impl OutcomeReader {
     /// # Errors
     ///
     /// Returns [`OutcomeError::Stopped`] for evidence that no transaction can
-    /// give, and a Kafka error when a broker request fails.
+    /// give or for records over the byte limit, and a Kafka error when a
+    /// broker request fails.
     pub(crate) async fn prove<I: TopicIds>(
         &self,
         targets: &Arc<Targets>,
@@ -144,7 +152,8 @@ impl OutcomeReader {
             .map_err(|_| OutcomeError::Closed)?;
         let deadline = Instant::now() + wait;
         targets.check(ids).await?;
-        let outcome = read::outcome(&self.client, targets, permit, deadline).await?;
+        let outcome =
+            read::outcome(&self.client, targets, self.max_bytes, permit, deadline).await?;
         targets.check(ids).await?;
         Ok(outcome)
     }
