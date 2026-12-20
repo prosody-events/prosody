@@ -31,6 +31,7 @@ use crate::state::tests::cell_suite::Poison;
 use owner::{Transfer, census, transfer};
 use store::{Gate, Point};
 
+mod costs;
 mod owner;
 mod serve;
 mod store;

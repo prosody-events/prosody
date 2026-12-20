@@ -39,6 +39,8 @@ pub(super) enum Step {
     Permanent,
     /// Increments the count, and fails `Transient` until this attempt.
     Heals(usize),
+    /// Increments the count, and fails `Transient` only at this attempt.
+    FailsAt(usize),
     /// Writes only the poisoned collection, so its stage is rejected.
     Poison,
     /// Increments the count, then commits it mid-handler.
@@ -294,6 +296,7 @@ impl Leaf {
             Step::Permanent => Err(TestError(ErrorCategory::Permanent)),
             Step::Terminal => Err(TestError(ErrorCategory::Terminal)),
             Step::Heals(at) if attempt < at => Err(TestError(ErrorCategory::Transient)),
+            Step::FailsAt(at) if attempt == at => Err(TestError(ErrorCategory::Transient)),
             Step::Commit | Step::Checkpoint => {
                 let records = self.dedup.recorded().lock().len();
                 let sent = self.producer.confirmed().len();

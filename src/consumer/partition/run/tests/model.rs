@@ -78,6 +78,7 @@ pub(super) fn model(script: &Script, ids: &[Uuid], poisoned: bool) -> Model {
         match step {
             Step::Count
             | Step::Heals(_)
+            | Step::FailsAt(_)
             | Step::Commit
             | Step::Checkpoint
             | Step::Repeat
@@ -112,7 +113,7 @@ fn reruns(script: &Script, index: usize) -> bool {
     script.batch.is_some()
         && script.messages[index + 1..]
             .iter()
-            .any(|&(by, step)| by == key && matches!(step, Step::Permanent | Step::Heals(_)))
+            .any(|&(by, step)| by == key && matches!(step, Step::Permanent | Step::Heals(_) | Step::FailsAt(_)))
 }
 
 /// Whether the record of the sending message at `index` can arrive a second

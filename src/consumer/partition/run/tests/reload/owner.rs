@@ -31,7 +31,7 @@ use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::run::tests::{
     Adapted, Adapter, COUNT, IDENTITY, Leaf, adapt, registry,
 };
-use crate::loader::MemoryLoader;
+use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
 use crate::state::manager::test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -45,14 +45,8 @@ use crate::{Key, Offset, Topic};
 
 /// The reload stack: retry, then the message defer layer over the dedup
 /// filter and the leaf handler.
-type ReloadStack<D> = RetryHandler<
-    MessageDeferHandler<
-        DeduplicationHandler<Adapted, D>,
-        Crashing,
-        MemoryLoader<Value>,
-        AlwaysDefer,
-    >,
->;
+pub(super) type ReloadStack<D, L> =
+    RetryHandler<MessageDeferHandler<DeduplicationHandler<Adapted, D>, Crashing, L, AlwaysDefer>>;
 
 /// The longest time that one owner runs. Only a crash reaches it.
 const CRASH: Duration = Duration::from_secs(600);
@@ -347,13 +341,13 @@ pub(super) async fn transfer(
 
 /// The reload stack over `leaf`, the dedup `store`, the defer `queue`, and
 /// the `loader` of the deferred messages. It emits to `telemetry`.
-fn reload<D: DeduplicationStore>(
+pub(super) fn reload<D: DeduplicationStore, L: MessageLoader>(
     leaf: Leaf,
     store: D,
     queue: Crashing,
-    loader: MemoryLoader<Value>,
+    loader: L,
     telemetry: &Telemetry,
-) -> Result<ReloadStack<D>> {
+) -> Result<ReloadStack<D, L>> {
     let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
     retry(MessageDeferHandler {
         handler: DeduplicationHandler {
