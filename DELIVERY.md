@@ -66,9 +66,32 @@ Use the issue if it tracks the PR. Otherwise use the standalone PR.
 4. For confirmed findings or failed checks that need fixes, return to **In progress**.
    Resolve the cause. Repeat Automated review on the new head.
    Follow [Decisions and blockers](#decisions-and-blockers) for external dependencies.
-5. Proceed to [Human review](#human-review) only after the applicable review
-   and required checks pass on the current head. Preserve explicit draft holds,
-   including validation against unreleased core.
+5. [Verify acceptance](#verify-acceptance) on the current head before
+   [Human review](#human-review). Require all applicable reviews and checks
+   to pass. Preserve explicit draft holds, including validation against unreleased core.
+
+## Verify acceptance
+
+Read the PR and each issue it implements. Check every acceptance criterion,
+including checked boxes and requirements in prose. Use the PR's stated
+outcome if it stands alone.
+
+1. During review, compare each criterion with the actual behavior at the
+   reviewed commit. Cite the relevant code, test result or measurement.
+   Check which cases ran. A green CI summary alone is insufficient.
+2. Separate requirements due now from work explicitly assigned to a later
+   PR, merge or release. Leave future boxes open. Name the owner and
+   next check. Never defer a failed check to make a PR ready.
+3. The delivery owner records the reviewed commit and evidence on the
+   original item. Read the latest text before editing. Check off each
+   fully verified criterion. Clear invalid checks with a reason. Preserve
+   unrelated edits and confirm the saved boxes on GitHub.
+4. Keep the PR in draft if any current criterion fails, lacks proof or
+   has an incomplete checklist update. After a change, recheck affected
+   criteria and confirm the other evidence still applies.
+
+After merge or release, verify the criteria due at that point.
+Update the original checklist before you close the issue.
 
 ## Feature composition
 
@@ -101,7 +124,8 @@ Never submit an approving review, enable auto-merge or merge the PR.
 Passing CI and an agent review cannot replace maintainer approval.
 Include this rule in each handoff.
 
-1. After [Automated review](#automated-review), verify [ownership](#ownership).
+1. After [Automated review](#automated-review), confirm [acceptance](#verify-acceptance)
+   and [ownership](#ownership).
    Mark the PR ready for review.
    Move the item to [Human review](https://github.com/orgs/prosody-events/projects/1/views/4)
    and send the maintainer the PR link.

@@ -75,8 +75,10 @@ Verify CI on the exact head. Investigate failures
 before retries. Preserve the reproducer and link the defect to the first
 affected check. Set the bug label and severity.
 
-Move to [Human review](../../../DELIVERY.md#human-review) only after the
-review and required checks pass. For the final feature PR, also verify
+Include [acceptance verification](../../../DELIVERY.md#verify-acceptance)
+in every PR review. Check off proven criteria on the original issues.
+Confirm the saved checklists before [Human review](../../../DELIVERY.md#human-review).
+Require all current criteria, reviews and checks to pass. For the final feature PR, also verify
 the composition result on the current commit. Keep explicit draft holds.
 Respond to feedback. Return fixes to **In progress** and repeat Automated
 review before you request another human review. Never count a
