@@ -2,23 +2,27 @@
 
 use super::TimerOperation;
 use super::capture::KeyedMockContext;
-use super::store::StoreOp;
+use super::store::{FailableTimerStore, StoreOp};
 use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, TimerTraceEvent};
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
 use crate::consumer::EventHandler;
+use crate::consumer::middleware::defer::decider::TraceBasedDecider;
+use crate::consumer::middleware::defer::timer::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
+use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::Fault as StoreFault;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
-use crate::consumer::middleware::{Settlement, SettlementHandler};
+use crate::consumer::middleware::{FallibleEventHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::WrapErr;
 use color_eyre::eyre::{bail, ensure};
 use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
+use serde_json::Value;
 use std::future::{Ready, ready};
 use std::sync::atomic::Ordering;
 
@@ -36,6 +40,15 @@ impl SettlementHandler for OutcomeHandler {
     fn settlement(_: Result<&Self::Output, &Self::Error>) -> Settlement {
         Settlement::Final
     }
+}
+
+impl FallibleEventHandler
+    for TimerDeferHandler<
+        OutcomeHandler,
+        FailableTimerStore<MemoryTimerDeferStore>,
+        TraceBasedDecider,
+    >
+{
 }
 
 impl Arbitrary for FaultedTrace {
@@ -66,14 +79,28 @@ impl Arbitrary for FaultedTrace {
     }
 }
 
-/// Runs one timer event through the settlement boundary.
-/// Redelivers an abandoned source once with the same trigger.
-/// Returns no record when the key has no deferred timer.
+/// Runs one timer event through the real retry handler, as
+/// [`dispatch_faulted`] does.
 pub(super) async fn execute_faulted(
     harness: &TestHarness,
     event: &TimerTraceEvent,
     fault: Option<Fault>,
 ) -> color_eyre::Result<Vec<Pass>> {
+    dispatch_faulted(harness, &retry(harness.handler.clone())?, event, fault).await
+}
+
+/// Runs one timer event through `handler` and the settlement boundary.
+/// Redelivers an abandoned source once with the same trigger.
+/// Returns no record when the key has no deferred timer.
+pub(super) async fn dispatch_faulted<H>(
+    harness: &TestHarness,
+    handler: &H,
+    event: &TimerTraceEvent,
+    fault: Option<Fault>,
+) -> color_eyre::Result<Vec<Pass>>
+where
+    H: EventHandler<Payload = Value>,
+{
     let index = match event {
         TimerTraceEvent::ApplicationTimer(e) => e.key_idx,
         TimerTraceEvent::DeferredTimer(e) => e.key_idx,
@@ -81,7 +108,6 @@ pub(super) async fn execute_faulted(
     let context = &harness.contexts[index];
     let phase = context.next_fault.phase().clone();
     phase.reassign();
-    let handler = retry(harness.handler.clone())?;
     harness.failable_store.next_fault.set(None);
     context.next_fault.set(None);
 
@@ -133,11 +159,9 @@ pub(super) async fn execute_faulted(
         };
         harness.inner_handler.set_outcome(outcome);
         let (timer, committed, _) = RecordingTimer::new(trigger.clone());
-        EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
+        EventHandler::on_timer(handler, context.clone(), timer, DemandType::Normal).await;
         let consumed = phase.take_consumed();
         let head = harness.store.get_next_deferred_timer(context.key()).await?;
-        let covered_at_settle = harness.store.is_deferred(context.key()).await?.is_none()
-            || !context.active_deferred_timers().is_empty();
         let committed = committed.load(Ordering::SeqCst) != 0;
         // A committed trigger that the dispatch did not re-arm never fires
         // again.
@@ -147,6 +171,8 @@ pub(super) async fn execute_faulted(
                 .lock()
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
         }
+        let covered_at_settle = harness.store.is_deferred(context.key()).await?.is_none()
+            || !context.active_deferred_timers().is_empty();
         passes.push(Pass {
             fired: kind == TimerType::DeferredTimer,
             consumed,

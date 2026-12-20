@@ -169,7 +169,7 @@ impl Site {
     ];
 
     /// A fixture whose step at this site fails with `fault`, and the context
-    /// of the attempt. A store step ignores whether the write applied.
+    /// of the attempt.
     async fn arm(self, fault: WriteFault) -> Result<(Fixture, MockEventContext)> {
         let store = |fx: &Fixture, op| {
             let kind = match fault.category {
@@ -208,6 +208,12 @@ impl Site {
         })
     }
 
+    /// Whether the step at this site is a store step, which ignores whether
+    /// the write applied.
+    fn stores(self) -> bool {
+        matches!(self, Self::HeadRead | Self::Orphan)
+    }
+
     /// The queue head that the failed step keeps, and the offsets that the
     /// leaf processed before it.
     fn kept(self) -> (Option<(Offset, u32)>, Vec<Offset>) {
@@ -227,7 +233,7 @@ impl Site {
 #[tokio::test(start_paused = true)]
 async fn failed_run_step_keeps_the_trigger() -> Result<()> {
     for site in Site::ALL {
-        for fault in WriteFault::all() {
+        for fault in WriteFault::all().filter(|fault| !(site.stores() && fault.applied)) {
             let (fx, context) = site.arm(fault).await?;
             let fired = fire_run(&fx, context).await?;
             let kept = match fired {
@@ -256,7 +262,7 @@ async fn failed_run_step_keeps_the_trigger() -> Result<()> {
 }
 
 /// One run attempt of up to two messages for a fire of the retry trigger
-/// of the key, on a context that `fault` prepares. It calls `on_fire` of
+/// of the key, on `context`. It calls `on_fire` of
 /// the real outer retry, which forwards to the defer layer, and returns
 /// the answer. The partition dispatch acts on that answer, so this attempt
 /// neither settles nor aborts the trigger.
