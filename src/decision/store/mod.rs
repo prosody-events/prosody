@@ -3,7 +3,7 @@
 //! Each source partition that sends transactionally has one segment row. Its
 //! `pending` column holds the encoded [`Decision`] of the partition, or empty
 //! bytes when the partition is idle. The row has no TTL. Only the owner of the
-//! partition reads or writes it, through one [`SegmentWriter`]. The memory
+//! partition reads or writes it, through one [`DecisionWriter`]. The memory
 //! store and the Cassandra store share this contract.
 
 use super::{Decision, DecodeError, EncodeError, SegmentKey};
@@ -19,8 +19,8 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cassandra::CassandraSegmentStore;
-pub(crate) use memory::MemorySegmentStore;
+pub(crate) use cassandra::CassandraDecisionStore;
+pub(crate) use memory::MemoryDecisionStore;
 
 /// The durable step that a write repeats.
 const WRITE: Step<'static> = Step {
@@ -30,8 +30,8 @@ const WRITE: Step<'static> = Step {
     on_rejection: "Later events of the partition wait while Prosody retries every second.",
 };
 
-/// The storage of segment rows.
-pub(crate) trait SegmentStore: Send + Sync + 'static {
+/// The storage of segment rows. Each row holds the decision of one segment.
+pub(crate) trait DecisionStore: Send + Sync + 'static {
     /// The error of a store operation.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
@@ -73,7 +73,7 @@ pub(crate) struct Update(Bytes);
 /// the writer is gone, so the owner cannot write again. Its partition must
 /// stop, and the next owner reads the row with [`Self::open`].
 #[derive(Debug)]
-pub(crate) struct SegmentWriter<S> {
+pub(crate) struct DecisionWriter<S> {
     store: S,
     key: SegmentKey,
 }
@@ -92,7 +92,7 @@ impl Update {
     }
 }
 
-impl<S: SegmentStore> SegmentWriter<S> {
+impl<S: DecisionStore> DecisionWriter<S> {
     /// Reads the row of a segment that sends transactionally, once, when the
     /// owner takes the partition.
     ///

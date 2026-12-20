@@ -1,5 +1,5 @@
-//! The segment contract, as a trace of owner operations checked against a
-//! model.
+//! The decision store contract, as a trace of owner operations checked against
+//! a model.
 //!
 //! Each write can meet scripted faults before it succeeds. A lost
 //! acknowledgment applies the write and then fails. A rejection fails with no
@@ -7,7 +7,9 @@
 //! owner must read the row, and a repeat of the same bytes resolves it.
 
 use crate::Topic;
-use crate::decision::store::{OpenError, Pending, SegmentStore, SegmentWriter, Unresolved, Update};
+use crate::decision::store::{
+    DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
+};
 use crate::decision::{Decision, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use bytes::Bytes;
@@ -119,7 +121,7 @@ impl Arbitrary for Trace {
     }
 }
 
-impl<S: SegmentStore> SegmentStore for Faulty<S> {
+impl<S: DecisionStore> DecisionStore for Faulty<S> {
     type Error = FaultError<S::Error>;
 
     async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
@@ -172,7 +174,7 @@ pub(super) async fn run_trace<S>(
     trace: Trace,
 ) -> Result<()>
 where
-    S: SegmentStore + Clone + Debug,
+    S: DecisionStore + Clone + Debug,
 {
     let script = Arc::new(Mutex::new(VecDeque::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -183,12 +185,12 @@ where
     };
     let alert = RetryAlert::default();
     let mut model: [Option<Pending>; KEYS] = Default::default();
-    let mut writers: [Option<SegmentWriter<Faulty<S>>>; KEYS] = Default::default();
+    let mut writers: [Option<DecisionWriter<Faulty<S>>>; KEYS] = Default::default();
 
     for (index, op) in trace.0.into_iter().enumerate() {
         match op {
             Op::Initialize(key) => {
-                let writer = SegmentWriter::initialize(store.clone(), keys[key], &alert, || false);
+                let writer = DecisionWriter::initialize(store.clone(), keys[key], &alert, || false);
                 writers[key] = Some(writer.await?);
                 model[key] = Some(Pending::Idle);
             }
@@ -246,12 +248,12 @@ where
 
 /// Opens the row at `key` as a new owner, and checks it against `expected`.
 /// Returns the writer when the row exists.
-async fn open<S: SegmentStore + Clone + Debug>(
+async fn open<S: DecisionStore + Clone + Debug>(
     store: &S,
     key: SegmentKey,
     expected: Option<&Pending>,
-) -> Result<Option<SegmentWriter<S>>> {
-    match (SegmentWriter::open(store.clone(), key).await, expected) {
+) -> Result<Option<DecisionWriter<S>>> {
+    match (DecisionWriter::open(store.clone(), key).await, expected) {
         (Err(OpenError::Missing), None) => Ok(None),
         (Ok((writer, pending)), Some(expected)) => {
             ensure!(

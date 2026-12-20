@@ -1,11 +1,11 @@
-//! The Cassandra segment store.
+//! The Cassandra decision store.
 //!
 //! Segment rows share the deduplication table with message rows. The store
 //! never uses the message cache. Each statement uses the session consistency,
 //! `LOCAL_QUORUM`, and the driver stamps each write. A write binds a blob,
 //! never `NULL`, so it writes no tombstone.
 
-use super::SegmentStore;
+use super::DecisionStore;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_DEDUPLICATION};
 use crate::cassandra_queries;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 cassandra_queries! {
     /// The prepared statements of segment rows.
-    pub(crate) struct SegmentQueries {
+    pub(crate) struct DecisionQueries {
         /// Reads the pending column of a row.
         read: (
             "SELECT pending FROM $keyspace.{} WHERE id = ?",
@@ -34,12 +34,12 @@ cassandra_queries! {
 
 /// Segment rows in the deduplication table.
 #[derive(Clone, Debug)]
-pub(crate) struct CassandraSegmentStore {
+pub(crate) struct CassandraDecisionStore {
     store: CassandraStore,
-    queries: Arc<SegmentQueries>,
+    queries: Arc<DecisionQueries>,
 }
 
-impl CassandraSegmentStore {
+impl CassandraDecisionStore {
     /// A store over the deduplication table of `keyspace`.
     ///
     /// # Errors
@@ -49,12 +49,12 @@ impl CassandraSegmentStore {
         store: CassandraStore,
         keyspace: &str,
     ) -> Result<Self, CassandraStoreError> {
-        let queries = Arc::new(SegmentQueries::new(store.session(), keyspace).await?);
+        let queries = Arc::new(DecisionQueries::new(store.session(), keyspace).await?);
         Ok(Self { store, queries })
     }
 }
 
-impl SegmentStore for CassandraSegmentStore {
+impl DecisionStore for CassandraDecisionStore {
     type Error = CassandraStoreError;
 
     async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {

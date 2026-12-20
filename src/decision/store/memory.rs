@@ -1,6 +1,6 @@
-//! The in-memory segment store, the oracle of the Cassandra store.
+//! The in-memory decision store, the oracle of the Cassandra store.
 
-use super::SegmentStore;
+use super::DecisionStore;
 use crate::decision::SegmentKey;
 use ahash::RandomState;
 use bytes::Bytes;
@@ -11,11 +11,11 @@ use std::sync::Arc;
 /// Segment rows in memory. Clones share the rows. A row stays until the store
 /// drops, and the store holds one row for each segment.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MemorySegmentStore {
+pub(crate) struct MemoryDecisionStore {
     rows: Arc<HashMap<SegmentKey, Bytes, RandomState>>,
 }
 
-impl SegmentStore for MemorySegmentStore {
+impl DecisionStore for MemoryDecisionStore {
     type Error = Infallible;
 
     async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {

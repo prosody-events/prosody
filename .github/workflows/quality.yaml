@@ -4,8 +4,6 @@ on:
     branches:
       - main
   pull_request:
-    branches:
-      - main
   # Rerun periodically to pick up new advisories
   schedule:
     - cron: '0 0 * * *'
