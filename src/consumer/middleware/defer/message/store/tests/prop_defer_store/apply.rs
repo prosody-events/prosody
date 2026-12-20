@@ -341,7 +341,7 @@ where
 }
 
 /// Applies a single operation to both store and model, verifying results.
-pub(super) async fn apply_operation<S>(
+pub(crate) async fn apply_operation<S>(
     store: &S,
     model: &mut DeferModel,
     op: &DeferOperation,
