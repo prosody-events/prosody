@@ -191,7 +191,7 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 pub enum Admission {
     /// The key can dispatch an event.
     Fresh,
-    /// Shutdown stopped admission.
+    /// Shutdown stopped admission, or a drain stopped the dispatch.
     Abandoned,
 }
 
