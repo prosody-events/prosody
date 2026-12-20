@@ -27,6 +27,7 @@
 use super::check::{
     InvalidDecision, check, check_bytes, check_destinations, check_records, check_runs,
 };
+use super::limits::Limits;
 use super::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, Source, Stage, TopicId,
 };
@@ -52,8 +53,9 @@ const ID: usize = 16;
 const LEN: usize = 4;
 /// The width of a timer identity.
 const TIMER: usize = 1 + 4 + 4;
-/// The width of an output.
-const OUTPUT: usize = LEN + 4 + 8 + ID;
+/// The width of an output: a pointer to one record. Its offset has a fixed
+/// width, so a new offset never changes the size.
+pub(super) const OUTPUT: usize = LEN + 4 + 8 + ID;
 /// The width of the fixed fields of a decision: the format, batch, deadline,
 /// version length, destination count, and run count.
 const HEADER: usize = 1 + ID + 4 + LEN + LEN + LEN;
@@ -64,17 +66,19 @@ pub(crate) type Destinations = SmallVec<[Destination; 4]>;
 impl Decision {
     /// A decision of `runs`, which batch `batch` publishes. `version` is the
     /// dedup version of the dedup ids of the runs, and `deadline` is the
-    /// recovery deadline of the first decision of the batch.
+    /// recovery deadline of the first decision of the batch. `limits` are the
+    /// limits of the client.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidDecision`] when the decision exceeds a batch limit or
+    /// Returns [`InvalidDecision`] when the decision exceeds a limit or
     /// breaks an invariant.
     pub(crate) fn new(
         batch: BatchId,
         version: Arc<str>,
         deadline: CompactDateTime,
         runs: Vec<Run>,
+        limits: Limits,
     ) -> Result<Self, InvalidDecision> {
         let decision = Self {
             batch,
@@ -82,7 +86,7 @@ impl Decision {
             deadline,
             runs,
         };
-        check(&decision)?;
+        check(&decision, limits)?;
         Ok(decision)
     }
 
@@ -143,16 +147,18 @@ impl Decision {
         buf.freeze()
     }
 
-    /// Decodes a decision. It accepts only the current format, in the exact
-    /// bytes that [`Self::encode`] writes. It checks each limit before it
-    /// allocates, and then the invariants of [`Decision::new`].
+    /// Decodes a decision under `limits`, the limits of the client. It accepts
+    /// only the current format, in the exact bytes that [`Self::encode`]
+    /// writes. It checks each limit before it allocates, and then the
+    /// invariants of [`Decision::new`]. A decision that a client with larger
+    /// limits wrote can exceed `limits`, and then it does not decode.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::Unsupported`] for a later format, and another
     /// [`DecodeError`] for corrupt bytes.
-    pub(crate) fn decode(mut bytes: Bytes) -> Result<Self, DecodeError> {
-        check_bytes(bytes.len())?;
+    pub(crate) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Self, DecodeError> {
+        check_bytes(bytes.len(), limits)?;
         let buf = &mut bytes;
         let format = buf.try_get_u8()?;
         if format > FORMAT {
@@ -187,7 +193,7 @@ impl Decision {
             let stage = take_stage(buf)?;
             let count = take_count(buf, OUTPUT)?;
             records += count;
-            check_records(records)?;
+            check_records(records, limits)?;
             let mut outputs = Vec::with_capacity(count);
             for _ in 0..count {
                 let index = buf.try_get_u32()?;
@@ -221,7 +227,7 @@ impl Decision {
         if decision.destinations() != destinations {
             return Err(DecodeError::DestinationList);
         }
-        check(&decision)?;
+        check(&decision, limits)?;
         Ok(decision)
     }
 
