@@ -5,16 +5,13 @@ use super::Answer;
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
-use crate::propagator::new_propagator;
-use crate::record::{RECORD_ID_HEADER, RecordId, Sender};
-use crate::{Key, SOURCE_SYSTEM_HEADER, Topic};
+use crate::record::{RecordId, Sender};
+use crate::{Key, Topic};
 use futures::FutureExt;
 use opentelemetry::Context;
-use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
 use smallvec::SmallVec;
 use std::future::{Ready, ready};
 use std::pin::pin;
-use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::select;
 use tokio::task::coop::cooperative;
@@ -168,7 +165,16 @@ impl Record {
     /// It always counts a trace parent and a trace state, because the send
     /// span can start a trace that the call context lacks, and a reservation
     /// must never undercount.
+    // The transactional producer measures records with it. Until the consumer
+    // sends transactions, only its tests compile it.
+    #[cfg(test)]
     pub(crate) fn bytes(&self, source_system: &str) -> usize {
+        use crate::SOURCE_SYSTEM_HEADER;
+        use crate::propagator::new_propagator;
+        use crate::record::RECORD_ID_HEADER;
+        use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
+        use std::sync::LazyLock;
+
         const TRACEPARENT: &str = "traceparent";
         const TRACEPARENT_VALUE: usize = 55;
         const TRACESTATE: &str = "tracestate";

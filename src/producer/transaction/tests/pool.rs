@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use tokio::runtime::Builder;
+use tokio::task::yield_now;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -24,8 +25,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// waits. A revoked waiter stops at once and leaves the others intact. A
 /// commit frees its producer for the next waiter, which reuses it.
 ///
-/// Falsify: build the pool without `max_size`, or ignore `revoked` while the
-/// request waits.
+/// Falsify: build the pool and its permits without the size, or ignore
+/// `revoked` while the request waits.
 #[quickcheck]
 fn leases_never_exceed_the_pool(size: u8, revoke: bool) -> Result<()> {
     let size = u16::from(size % 4) + 1;
@@ -53,6 +54,12 @@ fn leases_never_exceed_the_pool(size: u8, revoke: bool) -> Result<()> {
         assert!(
             poll!(waiting.as_mut()).is_pending(),
             "lease N + 1 did not wait"
+        );
+        yield_now().await;
+        assert_eq!(
+            transactions.pool.status().waiting,
+            1,
+            "lease N + 1 did not wait in the pool"
         );
         assert_eq!(script.created(), usize::from(size), "the pool grew past N");
 
@@ -86,8 +93,8 @@ fn leases_never_exceed_the_pool(size: u8, revoke: bool) -> Result<()> {
 /// lease that drops without an end aborts on the same producer, which then
 /// serves the next request.
 ///
-/// Falsify: skip the request lock in `checkout`, or drop the lease without
-/// an abort.
+/// Falsify: skip the request lock in `begin`, or drop the lease without an
+/// abort.
 #[tokio::test]
 async fn one_request_per_partition() -> Result<()> {
     let script = Arc::new(Script::default());
@@ -97,6 +104,12 @@ async fn one_request_per_partition() -> Result<()> {
     let lease = requester.begin(transactions.reserve(&[]).await?).await?;
     let mut second = pin!(requester.begin(transactions.reserve(&[]).await?));
     assert!(poll!(second.as_mut()).is_pending(), "a second request ran");
+    yield_now().await;
+    assert_eq!(
+        transactions.pool.status().waiting,
+        0,
+        "a second request reached the pool"
+    );
 
     drop(lease);
     second.await?.commit().await?;
@@ -106,28 +119,55 @@ async fn one_request_per_partition() -> Result<()> {
     Ok(())
 }
 
-/// A caller that stops its wait for a checkout does not free the pool slot.
-/// The checkout keeps the slot until its new producer is ready, so the pool
-/// never holds more producers than its size. The lease that nobody takes
-/// aborts, and its producer serves the next request.
+/// A caller that stops its wait for a checkout releases its reservation and
+/// the request of its partition at once. The checkout keeps only its pool
+/// slot. It runs to the end, and the lease that nobody takes aborts. Its
+/// producer then serves the next request, so no initialization is lost.
 ///
-/// Falsify: run the checkout inside the future of `begin`.
+/// Falsify: run the checkout inside the future of `begin`, or give the
+/// checkout task the reservation or the request lock.
 #[tokio::test]
-async fn cancelled_checkouts_keep_the_pool_size() -> Result<()> {
+async fn cancelled_checkouts_keep_only_the_slot() -> Result<()> {
     let script = Arc::new(Script::default());
-    let transactions = pool(1, &script)?;
-    let first = transactions.requester(Owner::default());
-    let second = transactions.requester(Owner::default());
+    let capacity = Budget {
+        records: 1,
+        bytes: 64 * 1024,
+    };
+    let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
+    let requester = transactions.requester(Owner::default());
+    let records = [record(Topic::from("orders"), "k", Some(1))];
+    let status = || transactions.pool.status();
 
     let init = script.init.write().await;
-    let cancelled = first.begin(transactions.reserve(&[]).await?).now_or_never();
-    assert!(cancelled.is_none(), "a lease began during initialization");
-    let mut next = pin!(second.begin(transactions.reserve(&[]).await?));
+    let cancelled = requester.begin(transactions.reserve(&records).await?);
+    drop(cancelled.now_or_never());
+    yield_now().await;
+    assert_eq!(status().waiting, 1, "the cancelled checkout stopped");
+
+    let Some(reservation) = transactions.reserve(&records).now_or_never() else {
+        bail!("the cancelled checkout kept its reservation");
+    };
+    let mut next = pin!(requester.begin(reservation?));
     assert!(poll!(next.as_mut()).is_pending(), "the next lease ran");
+    yield_now().await;
+    assert_eq!(
+        status().waiting,
+        2,
+        "the cancelled checkout kept the request"
+    );
     drop(init);
 
-    next.await?.commit().await?;
-    assert_eq!(script.created(), 1, "the pool grew past its size");
+    let (lease, _) = next
+        .await?
+        .send(&records)
+        .await
+        .map_err(|failed| failed.error)?;
+    lease.commit().await?;
+    assert_eq!(
+        script.created(),
+        1,
+        "the cancelled checkout lost its producer"
+    );
     let calls = [Call::Begin, Call::Abort, Call::Begin, Call::Commit];
     assert_eq!(script.calls_of(0), calls);
     Ok(())
@@ -229,6 +269,12 @@ fn joined_reservations_hold_capacity_until_the_end(
         let requester = transactions.requester(Owner::default());
         let mut waiting = pin!(requester.begin(transactions.reserve(run(0)).await?));
         assert!(poll!(waiting.as_mut()).is_pending(), "run A got a lease");
+        yield_now().await;
+        assert_eq!(
+            transactions.pool.status().waiting,
+            1,
+            "run A did not wait for the producer"
+        );
         let mut reservations = Vec::with_capacity(runs.len());
         for i in 1..runs.len() {
             reservations.push(transactions.reserve(run(i)).await?);
@@ -271,7 +317,7 @@ fn joined_reservations_hold_capacity_until_the_end(
 /// record counts its key, its value and all its headers. The first record is
 /// a tombstone in a call with a remote parent, a trace state and baggage.
 ///
-/// Falsify: count only the identity header, or skip the trace headers.
+/// Falsify: measure a reservation by its key, value and identity only.
 #[quickcheck]
 fn reservations_fit_at_the_byte_limit(
     sizes: Vec<Option<u8>>,
@@ -279,14 +325,15 @@ fn reservations_fit_at_the_byte_limit(
     baggage: Vec<String>,
 ) -> Result<()> {
     let topic = Topic::from("orders");
-    let parent = remote_context(state, &baggage[..baggage.len().min(4)])?;
+    let baggage = baggage.into_iter().take(4).collect::<Vec<_>>();
+    let parent = remote_context(state, &baggage)?;
     let mut records = Vec::new();
     traced(|| {
         let call = info_span!("call");
         call.set_parent(parent)?;
         records = call.in_scope(|| {
             once(None)
-                .chain(sizes.iter().take(4).copied())
+                .chain(sizes.into_iter().take(4))
                 .enumerate()
                 .map(|(n, size)| record(topic, &format!("k{n}"), size.map(usize::from)))
                 .collect::<Vec<_>>()

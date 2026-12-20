@@ -9,11 +9,21 @@ use crate::codec::JsonCodec;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use color_eyre::Result;
-use color_eyre::eyre::ensure;
+use color_eyre::eyre::{ensure, eyre};
 use quickcheck_macros::quickcheck;
 use rdkafka::message::{Headers, OwnedHeaders};
+use std::sync::LazyLock;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// A producer that builds records for `SOURCE`. It never connects.
+static PRODUCER: LazyLock<Result<ProsodyProducer<JsonCodec>>> = LazyLock::new(|| {
+    let config = ProducerConfiguration::builder()
+        .bootstrap_servers(vec!["localhost:9094".to_owned()])
+        .source_system(SOURCE)
+        .build()?;
+    Ok(ProsodyProducer::new(&config, Telemetry::new().sender())?)
+});
 
 /// The measure of each record equals the bytes of the record that the
 /// producer builds, when the send span exports its trace. That holds for a
@@ -30,20 +40,17 @@ fn measure_counts_the_built_record(
     state: u8,
     baggage: Vec<String>,
 ) -> Result<()> {
-    let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
-        .source_system(SOURCE)
-        .build()?;
-    let producer = ProsodyProducer::<JsonCodec>::new(&config, Telemetry::new().sender())?;
+    let producer = PRODUCER.as_ref().map_err(|error| eyre!("{error}"))?;
+    let baggage = baggage.into_iter().take(4).collect::<Vec<_>>();
     let parent = parent
-        .then(|| remote_context(state, &baggage[..baggage.len().min(4)]))
+        .then(|| remote_context(state, &baggage))
         .transpose()?;
     let topic = Topic::from("orders");
-    let hold = || {
+    let make = || {
         records
-            .iter()
+            .into_iter()
             .take(4)
-            .map(|&(key, size)| {
+            .map(|(key, size)| {
                 let key = "k".repeat(usize::from(key % 8) + 1);
                 record(topic, &key, size.map(usize::from))
             })
@@ -56,12 +63,12 @@ fn measure_counts_the_built_record(
             Some(parent) => {
                 let call = info_span!("call");
                 call.set_parent(parent)?;
-                call.in_scope(hold)
+                call.in_scope(make)
             }
-            None => hold(),
+            None => make(),
         };
         for record in &held {
-            let built = built(&producer, record)?;
+            let built = built(producer, record)?;
             ensure!(
                 record.bytes(SOURCE) == built,
                 "measured {}, built {built}",
@@ -72,7 +79,7 @@ fn measure_counts_the_built_record(
     })?;
 
     for record in &held {
-        let built = built(&producer, record)?;
+        let built = built(producer, record)?;
         ensure!(record.bytes(SOURCE) >= built, "the measure undercounts");
     }
     Ok(())

@@ -55,6 +55,11 @@ struct Script {
     hold: RwLock<()>,
     /// Notified when a commit or an abort starts.
     ending: Notify,
+    /// Each member waits to read it when it drops. A test holds its write
+    /// lock to stop the close.
+    close: RwLock<()>,
+    /// Notified when a member starts to close.
+    closing: Notify,
     /// Each call, with the number of its member.
     calls: Mutex<Vec<(usize, Call)>>,
     /// The delay of each delivery, by the sequence of its enqueue.
@@ -152,6 +157,17 @@ impl ScriptedMember {
             Some(Scripted::Retriable) => Err(Failure::Retriable(KafkaError::Canceled)),
             Some(Scripted::Abortable) => Err(Failure::Abortable(KafkaError::Canceled)),
             Some(Scripted::Unknown) => Err(Failure::Unknown(KafkaError::Canceled)),
+        }
+    }
+}
+
+impl Drop for ScriptedMember {
+    fn drop(&mut self) {
+        self.script.closing.notify_one();
+        // A drop on a runtime thread never waits: only a test that holds the
+        // lock stops a close, and that close runs on a blocking thread.
+        if self.script.close.try_read().is_err() {
+            drop(self.script.close.blocking_read());
         }
     }
 }
