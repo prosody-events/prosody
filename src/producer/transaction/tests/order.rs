@@ -2,7 +2,6 @@
 //! order of the deliveries.
 
 use super::{Owner, PARTITIONS, Script, partition_of, pool, record};
-use crate::producer::transaction::Coordinates;
 use crate::{Offset, Topic};
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
@@ -52,10 +51,14 @@ fn slots_keep_call_order(sends: Vec<(u8, Option<u8>)>, delays: Vec<u8>) -> Resul
                 let partition = partition_of(&record.key);
                 let offset = next[partition];
                 next[partition] += 1;
-                Coordinates::new(topic, partition as i32, offset)
+                (topic, partition as i32, offset)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(coordinates, expected, "the slots left call order");
+            .collect::<Vec<_>>();
+        let placed = coordinates
+            .iter()
+            .map(|placed| (placed.topic(), placed.partition(), placed.offset()))
+            .collect::<Vec<_>>();
+        assert_eq!(placed, expected, "the slots left call order");
         Ok(())
     })
 }
