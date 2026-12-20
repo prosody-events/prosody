@@ -72,8 +72,8 @@ fn checksums_match_baseline() -> Result<()> {
             "7dd68270cbd3609aa9b80c781cdb16c3af1112c4f95d59a58ed78c17091bfc09",
         ),
         (
-            "20261219_add_segment_decisions.cql",
-            "3c88860c3ffd855825b83b867bdce7e3500fe36d8e4810fa3c25744b928962ff",
+            "20261220_create_pending_sends.cql",
+            "43790b1f546d8cab1709b8760f50dae14062df20e316ec3b48a1da83b1702ac8",
         ),
     ]
     .into();

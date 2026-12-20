@@ -43,6 +43,8 @@ enum Invariant {
     Empty,
     /// The last run is staged with no collections.
     Collections,
+    /// The last run has no outputs.
+    Outputs,
     /// The first output of the last run has this negative partition.
     Partition(Partition),
     /// The first output of the last run has this negative offset.
@@ -95,7 +97,7 @@ pub(in crate::decision) enum Damage {
 
 impl Arbitrary for Malformed {
     fn arbitrary(g: &mut Gen) -> Self {
-        let defect = match below(g, 14) {
+        let defect = match below(g, 15) {
             0 => Defect::Value(Invariant::Empty),
             1 => Defect::Value(Invariant::Collections),
             2 => Defect::Value(Invariant::Partition(
@@ -111,7 +113,8 @@ impl Arbitrary for Malformed {
             10 => Defect::Bytes(Field::Name),
             11 => Defect::Bytes(Field::Text),
             12 => Defect::Bytes(Field::Destination(u32::arbitrary(g))),
-            _ => Defect::Bytes(Field::DestinationList),
+            13 => Defect::Bytes(Field::DestinationList),
+            _ => Defect::Value(Invariant::Outputs),
         };
         Self {
             decision: Decision::arbitrary(g),
@@ -225,6 +228,10 @@ fn break_invariant(last: &mut Run, invariant: Invariant) -> InvalidDecision {
                 collections: Vec::new().into(),
             };
             InvalidDecision::Collections
+        }
+        Invariant::Outputs => {
+            last.outputs.clear();
+            InvalidDecision::Outputs
         }
         Invariant::Partition(partition) => {
             first.partition = partition;
