@@ -84,6 +84,21 @@ impl Decision {
         Ok(decision)
     }
 
+    /// The identity of the batch.
+    pub(crate) fn batch(&self) -> BatchId {
+        self.batch
+    }
+
+    /// The recovery deadline of the first decision of the batch.
+    pub(crate) fn deadline(&self) -> CompactDateTime {
+        self.deadline
+    }
+
+    /// The runs of the batch, in their saved order.
+    pub(crate) fn runs(&self) -> &[Run] {
+        &self.runs
+    }
+
     /// Encodes the decision in the current format. It allocates once, at the
     /// exact size. [`Decision::new`] checked the limits, so the encoding
     /// always fits them.
