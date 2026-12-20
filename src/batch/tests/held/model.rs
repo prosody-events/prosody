@@ -125,6 +125,10 @@ impl Outbox<Value> for Model {
         Ok(Record::new(topic, key, None, id))
     }
 
+    fn bytes(&self, record: &Record) -> usize {
+        record.bytes("")
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         let mut broker = self.0.lock();
         broker.flushes.push(Vec::new());

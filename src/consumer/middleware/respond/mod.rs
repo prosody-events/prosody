@@ -291,6 +291,10 @@ where
         self.outbox.excise(topic, key, sender)
     }
 
+    fn bytes(&self, record: &Record) -> usize {
+        self.outbox.bytes(record)
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         self.outbox.send_timeout()
     }
