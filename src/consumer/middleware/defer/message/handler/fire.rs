@@ -16,6 +16,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 
+use parking_lot::Mutex;
 use tracing::{debug, info};
 
 use super::reload::{FailedCall, Head, ReloadRun};
@@ -30,6 +31,7 @@ use crate::consumer::middleware::run::{
     Again, Fire, FireHandler, Fired, Origin, Outputs, RunEnd, RunHandler, RunOutcome, RunSource,
     SplitCause, Stop, StopCause, record_length,
 };
+use crate::consumer::partition::RunBuf;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::timers::Trigger;
@@ -95,6 +97,12 @@ where
             Err(error) => return self.alone(key, error),
         };
         let id = self.set_reload(&context, &record);
+        // Each record that the fire loads releases its span and its loader
+        // permit when the fire ends or drops. A clone that the handler keeps
+        // after its call then holds no permit.
+        let mut scopes = RunBuf::with_capacity(fire.runs.limit());
+        scopes.push(record.process_scope());
+        let scopes = Mutex::new(scopes);
         let head = Head {
             record,
             id,
@@ -102,8 +110,14 @@ where
         };
 
         let load = |offset| {
-            self.loader
-                .try_load_message(self.topic, self.partition, offset)
+            let load = self
+                .loader
+                .try_load_message(self.topic, self.partition, offset);
+            let scopes = &scopes;
+            async move {
+                load.await
+                    .inspect(|record| scopes.lock().push(record.process_scope()))
+            }
         };
         let run = ReloadRun::new(fire, head, &self.store, self.identity(), load);
         let demand = run.demand(0);

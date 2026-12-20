@@ -146,10 +146,6 @@ impl<P> UncommittedMessage<P> {
     pub(crate) fn message(&self) -> &ConsumerMessage<P> {
         &self.inner
     }
-
-    fn processing_state(&self) -> Arc<ArcSwapOption<ProcessingState>> {
-        self.inner.processing_state.clone()
-    }
 }
 
 impl<P: Send + Sync + 'static> Uncommitted for UncommittedMessage<P> {
@@ -208,7 +204,17 @@ impl<P: Send + 'static> ProcessScope for UncommittedMessage<P> {
     type Guard = MessageProcessGuard;
 
     fn process_scope(&self) -> Self::Guard {
-        MessageProcessGuard(self.processing_state())
+        self.inner.process_scope()
+    }
+}
+
+impl<P> ConsumerRecord<P> {
+    /// The process scope of the record, per [`ConsumerMessage::process_scope`].
+    pub(crate) fn process_scope(&self) -> MessageProcessGuard {
+        match self {
+            Self::Message(message) => message.process_scope(),
+            Self::Excise(excise) => excise.process_scope(),
+        }
     }
 }
 
@@ -405,6 +411,14 @@ impl<P> ConsumerMessage<P> {
         state
             .as_deref()
             .map_or_else(Span::none, |state| state.span.clone())
+    }
+
+    /// A guard that releases the message's span and buffer permit when it
+    /// drops. Every clone shares the guarded state. So a dispatch that ends
+    /// the scope also releases a clone that a handler keeps after its call.
+    /// The clone keeps its payload.
+    pub(crate) fn process_scope(&self) -> MessageProcessGuard {
+        MessageProcessGuard(Arc::clone(&self.processing_state))
     }
 
     /// Releases the message's span and buffer permit.
