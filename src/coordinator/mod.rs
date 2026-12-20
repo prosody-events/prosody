@@ -36,7 +36,7 @@ use std::future::{Future, Pending, pending};
 mod partition;
 mod publish;
 #[cfg(test)]
-pub(crate) use partition::Coordinator;
+pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
 
 /// The stage result of the session `L`.

@@ -1,7 +1,7 @@
 //! The handler of the dispatch. Each call changes keyed state, holds its
 //! sends, and can schedule one timer.
 
-use super::dispatch::{KEY, TAG, TOPIC};
+use super::dispatch::{TAG, TOPIC};
 use super::fixture::{index, ledger};
 use super::oracle::Op;
 use crate::consumer::DemandType;
@@ -21,10 +21,23 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 use tokio::sync::watch;
 
+/// The keys of the records of a call.
+#[derive(Clone, Copy)]
+pub(super) enum Keys {
+    /// Each record has the key of the state.
+    State,
+    /// Each record has its own key: its index in the call.
+    Index,
+}
+
 /// The handler. Each call applies its state changes, sends its records, and
 /// can schedule one timer.
 #[derive(Clone)]
 pub(super) struct Writer {
+    /// The key of the state of each call and of its records.
+    pub(super) key: Arc<str>,
+    /// The keys of the records.
+    pub(super) keys: Keys,
     pub(super) calls: Arc<watch::Sender<usize>>,
     pub(super) ops: Arc<[Op]>,
     pub(super) sends: usize,
@@ -71,12 +84,16 @@ impl FallibleHandler for Writer {
                 Op::ClearIndex => index.clear().await.map_err(failed)?,
             }
         }
-        for _ in 0..self.sends {
+        for index in 0..self.sends {
             let payload = json!({ "tag": TAG });
-            context.send(TOPIC.into(), KEY, payload).map_err(failed)?;
+            let key = match self.keys {
+                Keys::State => self.key.to_string(),
+                Keys::Index => index.to_string(),
+            };
+            context.send(TOPIC.into(), &key, payload).map_err(failed)?;
         }
         if self.tombstone {
-            context.excise(TOPIC.into(), KEY).map_err(failed)?;
+            context.excise(TOPIC.into(), &self.key).map_err(failed)?;
         }
         if self.schedules {
             let time = CompactDateTime::from(1_000_u32);

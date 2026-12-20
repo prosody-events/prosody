@@ -7,7 +7,7 @@
 
 use super::broker::{Broker, Owner, Seen};
 use super::fixture::{Fixture, GUARD};
-use super::handler::Writer;
+use super::handler::{Keys, Writer};
 use super::oracle::{Call, Op, State};
 use super::probes::{Decisions, Seen as Observed, Watched};
 use crate::batch::tests::held::model::Model;
@@ -17,8 +17,8 @@ use crate::consumer::middleware::tests::test_support::{MockEventContext, create_
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::Coordinator;
-use crate::decision::limits::CLIENT;
+use crate::coordinator::{Coordinator, Settings};
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Destination, SegmentKey, TopicId};
 use crate::error::ErrorCategory;
@@ -84,6 +84,12 @@ pub(super) struct Setup<'a> {
     /// Whether the store loses the acknowledgment of each decision, and
     /// the client loses the partition at that write.
     pub(super) loses: bool,
+    /// The limits of the client.
+    pub(super) limits: Limits,
+    /// The key of the state and of the records.
+    pub(super) key: String,
+    /// The keys of the records.
+    pub(super) keys: Keys,
 }
 
 /// One dispatch of [`Writer`] over a fresh fixture, decision store and
@@ -93,10 +99,14 @@ pub(super) struct Dispatch {
     pub(super) broker: Broker,
     pub(super) decisions: Decisions,
     pub(super) segment: SegmentKey,
+    limits: Limits,
     pub(super) tracker: OffsetTracker,
     pub(super) calls: watch::Receiver<usize>,
     pub(super) seen: Arc<Observed>,
     pub(super) writer: Writer,
+    /// The outbox of ordinary sends. A transactional call sends nothing
+    /// here.
+    pub(super) outbox: Model,
     coordinator: Tx,
     pub(super) handle: JoinHandle<()>,
 }
@@ -120,13 +130,16 @@ impl<'a> Setup<'a> {
             gives_up: false,
             rejects: None,
             loses: false,
+            limits: Limits::DEFAULT,
+            key: KEY.to_owned(),
+            keys: Keys::State,
         }
     }
 
     /// The call of the event, for the oracle.
     pub(super) fn call(&self) -> Call {
         Call {
-            key: KEY.to_owned(),
+            key: self.key.clone(),
             ops: self.ops.clone(),
         }
     }
@@ -149,14 +162,17 @@ impl Dispatch {
         let decisions = Decisions::new(owner.clone());
         let segment = SegmentKey::new(TOPIC.into(), 0, setup.name);
         decisions.write(segment, Bytes::new()).await?;
-        let coordinator =
-            Watched::new(coordinator(&setup.broker, owner, &decisions, segment).await?);
+        let coordinator = Watched::new(
+            coordinator(&setup.broker, owner, &decisions, segment, setup.limits).await?,
+        );
         if setup.loses {
             decisions.lose_decisions();
         }
 
         let (calls, called) = watch::channel(0);
         let writer = Writer {
+            key: Arc::from(setup.key),
+            keys: setup.keys,
             calls: Arc::new(calls),
             ops: setup.ops.into(),
             sends: setup.sends,
@@ -173,11 +189,13 @@ impl Dispatch {
             Arc::new(CachePadded::new(AtomicUsize::new(0))),
         );
         let failures = setup.timer.map(|category| (1, category));
+        let outbox = Model::default();
         let handle = dispatch(
             &fixture,
             &coordinator,
             &tracker,
             writer.clone(),
+            &outbox,
             EVENT,
             failures,
         )
@@ -187,10 +205,12 @@ impl Dispatch {
             broker: setup.broker,
             decisions,
             segment,
+            limits: setup.limits,
             tracker,
             calls: called,
             seen: coordinator.seen(),
             writer,
+            outbox,
             coordinator,
             handle,
         })
@@ -205,6 +225,7 @@ impl Dispatch {
             &self.coordinator,
             &self.tracker,
             writer,
+            &self.outbox,
             event,
             None,
         )
@@ -218,7 +239,8 @@ impl Dispatch {
 
     /// The pending work of the segment row.
     pub(super) async fn pending(&self) -> Result<Pending> {
-        let (_, pending) = DecisionWriter::open(self.decisions.clone(), self.segment).await?;
+        let (_, pending) =
+            DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
         Ok(pending)
     }
 
@@ -328,15 +350,16 @@ async fn dispatch(
     coordinator: &Tx,
     tracker: &OffsetTracker,
     writer: Writer,
+    outbox: &Model,
     event: u128,
     failures: Option<(usize, ErrorCategory)>,
 ) -> Result<JoinHandle<()>> {
-    let session = fixture.session(KEY, event, coordinator.clone());
+    let session = fixture.session(&writer.key, event, coordinator.clone());
     let (count, category) = failures.unwrap_or((0, ErrorCategory::Transient));
     let context = MockEventContext::new()
         .with_timer_failures(count, category)
         .with_session(session);
-    let leaf = LeafHandler::with_tables(writer, (), Model::default(), FlushBudget::DEFAULT);
+    let leaf = LeafHandler::with_tables(writer, (), outbox.clone(), FlushBudget::DEFAULT);
     let handler = retry(leaf)?;
     let offset = i64::try_from(event.saturating_sub(EVENT))?;
     let message = create_test_message()?.into_uncommitted(tracker.take(offset).await?);
@@ -352,26 +375,31 @@ async fn coordinator(
     owner: Owner,
     decisions: &Decisions,
     segment: SegmentKey,
+    limits: Limits,
 ) -> Result<Coordinator<Broker, Owner, Decisions>> {
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: Duration::from_secs(10),
-        capacity: CLIENT,
+        capacity: limits.queue(),
     };
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
     let destination = Destination {
         name: TOPIC.into(),
         id: TopicId::from(Uuid::new_v4()),
     };
-    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment).await?;
+    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
+    let settings = Settings {
+        destinations: Arc::from([destination]),
+        version: Arc::from("v1"),
+        window: CompactDuration::new(WINDOW),
+        limits,
+    };
     Ok(Coordinator::new(
         transactions,
         owner,
         writer,
         segment,
-        Arc::from([destination]),
-        Arc::from("v1"),
-        CompactDuration::new(WINDOW),
+        settings,
     ))
 }
