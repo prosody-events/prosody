@@ -2,10 +2,10 @@
 //! transaction.
 
 use super::sources::{Recorded, record};
-use crate::coordinator::{Completes, Transactional};
+use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
 use crate::error::RetryAlert;
 use crate::state::session::StageResult;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle, restore};
+use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use futures::future::join;
 use tracing::error;
 
@@ -14,16 +14,6 @@ pub(super) type Committed<L> = <<L as StateLifecycle>::Transactional as Transact
 
 /// The open transaction of a session's partition.
 pub(super) type Prepared<L> = <<L as StateLifecycle>::Transactional as Transactional>::Prepared;
-
-/// A publish that did not reach the Kafka commit.
-pub(super) enum Unpublished {
-    /// No decision write started. The transaction aborted, and the stage
-    /// restored. Admission resolves the stage if the restore stopped.
-    Restored,
-    /// The decision write started, and a later step failed or stopped.
-    /// Recovery owns the batch.
-    Stopped,
-}
 
 /// Publishes `prepared`, the transaction of the final success of `lifecycle`,
 /// whose stage result is `stage`, in the order of [`crate::coordinator`].
@@ -41,26 +31,20 @@ where
     L: StateLifecycle + MarkerIdentity,
 {
     let transactional = lifecycle.transactional();
-    let (decided, stage) = match transactional
-        .decide(prepared, lifecycle, stage, Completes::Attempt)
-        .await
-    {
+    let completes = Completes::Attempt;
+    let decided = decide_and_promote(
+        transactional,
+        lifecycle,
+        prepared,
+        stage,
+        completes,
+        alert,
+        shutdown,
+    );
+    let (decided, persisted) = match decided.await {
         Ok(decided) => decided,
-        Err(Some(stage)) => {
-            // An incomplete restore leaves the residue to admission.
-            let _ = restore(Some(stage), alert, shutdown).await;
-            return Err(Unpublished::Restored);
-        }
-        Err(None) => return Err(stopped()),
-    };
-
-    let persisted = match stage {
-        StageResult::Staged(staged) => staged.promote(alert, shutdown).await,
-        StageResult::Clean(clean) => Some(Persisted::Clean(clean)),
-        StageResult::Rejected(_) | StageResult::Abandoned => None,
-    };
-    let Some(persisted) = persisted else {
-        return Err(stopped());
+        Err(Unpublished::Restored) => return Err(Unpublished::Restored),
+        Err(Unpublished::Stopped) => return Err(stopped()),
     };
 
     // Every promotion finished, so the commit can start. The dedup records of

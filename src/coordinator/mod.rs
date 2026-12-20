@@ -1,16 +1,20 @@
 //! The coordinator of transactional sends for one source partition.
 //!
 //! The handler of a selected input holds its sends. At the end of a successful
-//! attempt, the leaf calls [`Transactional::prepare`]. It sends the records in
-//! one Kafka transaction, beside the stage of keyed state. The session keeps
-//! the open transaction until the attempt ends.
+//! attempt or at a whole context commit, the leaf calls
+//! [`Transactional::prepare`]. It sends the records in one Kafka transaction,
+//! beside the stage of keyed state. The session keeps the open transaction
+//! until the attempt or the commit ends.
 //!
-//! The settle boundary publishes the transaction in this order:
+//! Two callers publish the transaction: the settle boundary for a final
+//! success, and a whole context commit. Both use this order:
 //!
 //! 1. [`Transactional::decide`] saves the decision of the batch.
-//! 2. Settle promotes each staged collection.
-//! 3. [`Transactional::commit`] commits the transaction. The dedup records of a
-//!    promoted stage run beside it.
+//! 2. The caller promotes each staged collection. [`decide_and_promote`] runs
+//!    the first two steps for both callers.
+//! 3. [`Transactional::commit`] commits the transaction. The dedup records of
+//!    the completed calls are written beside it for a promoted stage, and
+//!    after it for a clean stage.
 //! 4. [`Transactional::retire`] clears the decision.
 //! 5. Settle commits the sources.
 //!
@@ -30,8 +34,10 @@ use std::future::{Future, Pending, pending};
 
 #[cfg(test)]
 mod partition;
+mod publish;
 #[cfg(test)]
-pub(crate) use partition::Coordinator;
+pub(crate) use partition::{Coordinator, Settings};
+pub(crate) use publish::{Unpublished, decide_and_promote};
 
 /// The stage result of the session `L`.
 pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateLifecycle>::Checks>;
