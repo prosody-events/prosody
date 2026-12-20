@@ -8,8 +8,9 @@ use crate::consumer::startup::MaxUncommitted;
 /// The largest count of ready runs of one source partition.
 const READY_RUNS: usize = 64;
 
-/// A count of records and of their bytes. The bytes are the key, value, and
-/// header bytes before compression. A tombstone counts as one record.
+/// A count of records and of their bytes. The bytes of a record are its key,
+/// its value when it has one, and the name and value of each header, before
+/// compression. A tombstone counts as one record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
     /// The count of records.
