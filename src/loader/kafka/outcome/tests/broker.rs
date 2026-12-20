@@ -79,7 +79,18 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             let Some(&Written { offset, .. }) = aborted.first() else {
                 bail!("the fixture returned no record");
             };
-            let (_, end) = log_end(topic, 0).await?;
+            // The coordinator writes the abort marker after the abort
+            // returns, so the end can still exclude it.
+            let end = timeout(WAIT, async {
+                loop {
+                    let (_, end) = log_end(topic, 0).await?;
+                    if end > offset + 1 {
+                        return Ok::<_, color_eyre::Report>(end);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| eyre!("the abort marker never reached the partition"))??;
             assert_eq!(
                 end,
                 offset + 2,
