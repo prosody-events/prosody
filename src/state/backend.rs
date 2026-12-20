@@ -3,8 +3,8 @@
 
 use super::store::CellStore;
 use crate::Key;
-use crate::coordinator::Transactional;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
 use crate::state::memory::{MemoryDescriptorIdentityStore, MemoryPublicationStore};
@@ -142,9 +142,9 @@ pub trait StateBackendFactory<T>: Clone + Send + Sync + 'static {
 /// A backend with in-memory identity and publication stores.
 ///
 /// It has no admission checks. `C` can be any cell store, including
-/// `CassandraStore`.
-pub(crate) type MemoryBackend<D, C> =
-    PartitionBackend<D, MemoryDescriptorIdentityStore, C, (), MemoryPublicationStore>;
+/// `CassandraStore`. `T` gives the transactional sends of the partition.
+pub(crate) type MemoryBackend<D, C, T = ()> =
+    PartitionBackend<D, MemoryDescriptorIdentityStore, C, (), MemoryPublicationStore, T>;
 
 /// Clones shared test stores and routes for each partition.
 #[cfg(test)]

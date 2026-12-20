@@ -2,6 +2,8 @@
 
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, checkpoint};
+#[cfg(test)]
+use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
     StateLifecycle, restore,
@@ -71,7 +73,7 @@ where
     }
 
     #[cfg(test)]
-    fn decision_run(&self, stage: &StageResult<B::Cell, B::Checks>) -> Option<Run> {
+    fn decision_run(&self, stage: &StageResult<B::Cell, B::Checks>) -> Option<DecisionRun> {
         let (stage, later) = match stage {
             StageResult::Staged(staged) => {
                 let id = staged.collections.first()?.stage.marker().stage();
@@ -86,19 +88,24 @@ where
             StageResult::Clean(Clean(later)) => (Stage::Clean, later.clone()),
             StageResult::Rejected(_) | StageResult::Abandoned => return None,
         };
-        let source = match (self.inner.event, *self.inner.reload.lock()) {
-            (EventRef::Message { dedup_id }, _) => Source::Messages {
-                head: MessageMarker::new(dedup_id),
+        // A message names its effective dedup id, so a deferred reload keeps
+        // its identity override.
+        let source = match self.inner.event {
+            EventRef::Message { .. } => Source::Messages {
+                head: self.message_marker()?,
                 later,
             },
-            (EventRef::Timer(fired), reload) => Source::Timer { fired, reload },
+            EventRef::Timer(fired) => Source::Timer {
+                fired,
+                reload: *self.inner.reload.lock(),
+            },
         };
-        Some(Run {
+        Some(DecisionRun(Run {
             key: self.inner.state_key.key.clone(),
             source,
             stage,
             outputs: Vec::new(),
-        })
+        }))
     }
 
     async fn close_state(&self) -> OpPermit<'_> {

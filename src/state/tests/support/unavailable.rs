@@ -2,7 +2,7 @@
 
 use crate::batch::{self, AttemptGate, CallScope, CancelSignal, HandleScope, Sends};
 use crate::coordinator::Transactional;
-use crate::decision::Run;
+
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -13,7 +13,9 @@ use crate::state::descriptor::StructuralIdentity;
 use crate::state::marker::LaterIds;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{
+    Checkpoint, Clean, DecisionRun, MarkerIdentity, StateLifecycle,
+};
 use crate::state::session::{
     MessageMarker, MutatePermit, OpPermit, Reload, SessionGate, StageResult, StageStatus,
 };
@@ -323,7 +325,7 @@ where
         None
     }
 
-    fn decision_run(&self, _stage: &StageResult<MemoryCellStore, ()>) -> Option<Run> {
+    fn decision_run(&self, _stage: &StageResult<MemoryCellStore, ()>) -> Option<DecisionRun> {
         None
     }
 

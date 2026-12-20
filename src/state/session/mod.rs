@@ -20,8 +20,8 @@
 //! identity across that reset.
 
 use crate::batch::AttemptGate;
-use crate::coordinator::Transactional;
 use crate::consumer::partition::ShutdownPhase;
+use crate::coordinator::Transactional;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
 use crate::state::overlay::Overlay;

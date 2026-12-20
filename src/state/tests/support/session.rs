@@ -16,10 +16,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// A test session over the cell store `C`, the dedup store `D` and the
-/// loader `L`.
-pub(crate) type SessionOver<C, D = MemoryDeduplicationStore, L = MemoryLoader<Value>> =
-    KeyedStateSession<MemoryBackend<D, C>, L>;
+/// A test session over the cell store `C`, the dedup store `D`, the loader
+/// `L` and the transactional sends `T`.
+pub(crate) type SessionOver<C, D = MemoryDeduplicationStore, L = MemoryLoader<Value>, T = ()> =
+    KeyedStateSession<MemoryBackend<D, C, T>, L>;
 
 /// A session of `event` for `state_key` over `cell` and `dedup`, which writes
 /// its dirty state to `dirty`. Shutdown and cancellation never fire: a

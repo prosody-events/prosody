@@ -3,6 +3,9 @@
 //! state.
 
 use super::oracle::{Call, Field, Op, State};
+use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::ShutdownPhase;
+use crate::coordinator::Transactional;
 use crate::loader::MemoryLoader;
 use crate::state::cached::Cached;
 use crate::state::descriptor::map::entry_cell_for;
@@ -12,20 +15,25 @@ use crate::state::descriptor::{
 use crate::state::fjall::test_db;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{OrderedKeyCodec, Utf8KeyCodec};
+use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::StageResult;
 use crate::state::session::sealed::Staged;
+use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::tests::support::{
     HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe, promote_fully,
-    session_over, stage_one_attempt,
+    stage_one_attempt,
 };
-use crate::state::{CollectionId, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType};
+use crate::state::{
+    CollectionId, MemoryBackend, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType,
+};
+use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{Report, Result, bail, eyre};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use uuid::Uuid;
 
@@ -40,7 +48,7 @@ pub(super) const GUARD: Duration = Duration::from_mins(1);
 
 /// The cell store of the sessions: the production cache over the gates over
 /// the memory store.
-type Store = Cached<HoldingCellStore<MemoryCellStore>>;
+pub(super) type Store = Cached<HoldingCellStore<MemoryCellStore>>;
 
 /// Keyed-state sessions over the memory cell store for one fresh segment.
 pub(super) struct Fixture {
@@ -79,7 +87,7 @@ impl Fixture {
 
     /// Runs the state changes of `call` as event `event`, and stages them.
     pub(super) async fn stage(&self, call: &Call, event: u128) -> Result<Staged<Store, ()>> {
-        let session = self.session(&call.key, event);
+        let session = self.session(&call.key, event, ());
         let ledger = ledger()
             .bind(&session)
             .map_err(|error| eyre!("bind the ledger: {error}"))?;
@@ -141,17 +149,36 @@ impl Fixture {
             .transpose()?)
     }
 
-    /// A session of event `event` for `key`.
-    fn session(&self, key: &str, event: u128) -> SessionOver<Store> {
-        session_over(
-            self.store.clone(),
-            self.dedup.clone(),
-            MemoryLoader::new(),
-            &self.registry,
-            self.state_key(key),
-            probe(event),
-            Arc::default(),
-        )
+    /// A session of event `event` for `key`, whose partition sends
+    /// transactionally through `transactional`. Shutdown and cancellation
+    /// never fire.
+    pub(super) fn session<T: Transactional>(
+        &self,
+        key: &str,
+        event: u128,
+        transactional: T,
+    ) -> SessionOver<Store, MemoryDeduplicationStore, MemoryLoader<Value>, T> {
+        let (_shutdown, shutdown) = watch::channel(ShutdownPhase::default());
+        let (_cancel, cancel) = watch::channel(false);
+        KeyedStateSession::new(SessionParts::<MemoryBackend<_, _, T>, _> {
+            cell: self.store.clone(),
+            dirty: Arc::default(),
+            dedup: self.dedup.clone(),
+            loader: MemoryLoader::new(),
+            registry: self.registry.clone(),
+            state_key: self.state_key(key),
+            event: probe(event),
+            dedup_ttl: CompactDuration::new(30),
+            checks: (),
+            routes: TopicRoutes::Unpublished,
+            transactional,
+            termination: TerminationWatch::new(shutdown, cancel),
+        })
+    }
+
+    /// Whether the dedup store recorded event `event`.
+    pub(super) async fn recorded(&self, event: u128) -> Result<bool> {
+        Ok(self.dedup.exists(Uuid::from_u128(event)).await?)
     }
 
     /// The state key of `key` in the segment of the fixture.
@@ -161,11 +188,11 @@ impl Fixture {
 }
 
 /// The ledger collection.
-fn ledger() -> ValueDescriptor {
+pub(super) fn ledger() -> ValueDescriptor {
     value_state(LEDGER)
 }
 
 /// The index collection.
-fn index() -> MapDescriptor<Utf8KeyCodec> {
+pub(super) fn index() -> MapDescriptor<Utf8KeyCodec> {
     map_state(INDEX)
 }

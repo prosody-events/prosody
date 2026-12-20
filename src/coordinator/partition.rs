@@ -10,7 +10,7 @@ use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
     CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, Transactions,
 };
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::duration::CompactDuration;
 use std::error::Error as StdError;
@@ -250,7 +250,7 @@ where
             outputs,
             deadline,
         } = prepared;
-        let Some(mut run) = session.decision_run(&stage) else {
+        let Some(DecisionRun(mut run)) = session.decision_run(&stage) else {
             drop(lease.abort().await);
             return Err(Some(stage));
         };

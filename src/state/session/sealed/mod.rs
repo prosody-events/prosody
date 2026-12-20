@@ -2,8 +2,10 @@ use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
-use crate::coordinator::Transactional;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+use crate::coordinator::Transactional;
+#[cfg(test)]
+use crate::decision::Run;
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
@@ -62,6 +64,11 @@ pub struct StagedCollection {
     pub(super) collection: CollectionRef,
     pub(super) stage: FrozenStage,
 }
+
+/// The run of one session in a batch decision. It wraps [`Run`] because this
+/// public sealed trait cannot name a crate-private type.
+#[cfg(test)]
+pub struct DecisionRun(pub(crate) Run);
 
 /// Shows that a promote finished, so a Committed row names the messages of
 /// the attempt. It holds the later ids of its stage. Only `Staged::promote`
@@ -345,8 +352,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The run of a batch decision for the stage result `stage` of this
     /// attempt, with no outputs. `None` when the stage cannot be decided.
     #[cfg(test)]
-    fn decision_run(&self, stage: &StageResult<Self::Cell, Self::Checks>)
-    -> Option<crate::decision::Run>;
+    fn decision_run(&self, stage: &StageResult<Self::Cell, Self::Checks>) -> Option<DecisionRun>;
 
     /// Acquires the session's gate once, closes the state, and returns the
     /// permit. The batch `Lifecycle` says what each handle may then do. The
