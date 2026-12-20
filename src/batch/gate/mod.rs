@@ -59,11 +59,10 @@ pub struct AttemptGate {
 /// Whether the objects of the phases of one attempt may join a group, and the
 /// count of messages of the attempt.
 ///
-/// Only the end of an attempt may join, and a commit never joins. The demand
-/// of the attempt has no effect, so a retry joins by the same rule as a first
-/// attempt. A failed group never fails a member, because each member then
-/// flushes alone. An answer never waits for another key, because it flushes
-/// beside the group wait.
+/// Only the end of an attempt may join, and a commit never joins. A failed
+/// group never fails a member, because each member then flushes alone. An
+/// answer never waits for another key, because it flushes beside the group
+/// wait.
 ///
 /// Do not exclude a key with a backlog or a retry. Under load most keys have
 /// one, and their attempts gain most from a group flush.
