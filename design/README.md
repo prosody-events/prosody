@@ -6,6 +6,7 @@ The linked issue tracks implementation and verification.
 
 | Design | Status | Issue |
 | --- | --- | --- |
+| [Deferred key runs](deferred-key-runs.md) | Proposed | [#179](https://github.com/prosody-events/prosody/issues/179) |
 | [Transactional sends](transactional-sends.md) | Proposed | [#161](https://github.com/prosody-events/prosody/issues/161) |
 
 ## Add a design
