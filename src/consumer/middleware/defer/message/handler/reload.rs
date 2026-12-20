@@ -95,8 +95,8 @@ where
     offsets: RunBuf<Offset>,
     /// The records that the source gave, the head included.
     given: usize,
-    /// The process scope of each record that the source gave, sized once to
-    /// the run limit.
+    /// The process scope of each record that the source gave. `start` sizes
+    /// it once to the records that the run can give.
     scopes: RunBuf<MessageProcessGuard>,
     /// The pending loads. `None` before the first pull. Only `&mut self`
     /// reaches them, so the lock is never taken. It makes the source `Sync`,
@@ -123,8 +123,7 @@ where
             shutdown,
         } = fire;
         let offsets = smallvec![head.record.offset()];
-        let mut scopes = RunBuf::with_capacity(runs.limit());
-        scopes.push(head.record.process_scope());
+        let scopes = smallvec![head.record.process_scope()];
         Self {
             key: &trigger.key,
             store,
@@ -232,6 +231,7 @@ where
             .map(|&offset| cooperative((self.load)(offset)))
             .collect();
         self.limit = 1 + loads.len();
+        self.scopes.reserve_exact(loads.len());
         *self.loads.get_mut() = Some(loads);
     }
 }
