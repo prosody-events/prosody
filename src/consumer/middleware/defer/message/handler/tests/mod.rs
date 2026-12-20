@@ -12,6 +12,7 @@ mod loader;
 mod properties;
 mod reload;
 mod replay;
+mod retained;
 mod store;
 mod types;
 
