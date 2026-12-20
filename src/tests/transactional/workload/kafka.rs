@@ -1,11 +1,14 @@
 //! Transactional producers on the broker of `docker-compose.yaml`.
 //!
 //! The client factory of the crate is private to the transaction module. This
-//! factory makes the same librdkafka settings that the workload needs: a
+//! factory makes the librdkafka settings that the workload needs: a
 //! transactional ID for each producer, `acks=all`, idempotence, and the
 //! transaction timeout. Each record carries its key, its value, and the
-//! record id header. Replace this factory with the client factory when the
-//! client wiring exports it.
+//! record id header.
+//!
+//! No measurement counts until the workload uses the client factory. That
+//! factory also writes the source system and trace headers, which change the
+//! bytes of each record. Switch to its constructor when #171 exposes it.
 
 use crate::batch::{EnqueueError, Record};
 use crate::kafka::base_config;

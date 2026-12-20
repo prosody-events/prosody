@@ -66,6 +66,11 @@ impl Limits {
         bytes: TRANSACTION.bytes,
     });
 
+    /// The records and bytes of the limit.
+    pub(super) fn budget(self) -> Budget {
+        self.0
+    }
+
     /// The queued and in-flight outputs of one client: eight grouping
     /// targets, or one call when the call limit is larger.
     pub(super) fn client(self) -> Budget {

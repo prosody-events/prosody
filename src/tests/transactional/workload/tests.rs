@@ -1,8 +1,8 @@
 //! The release checks of large calls, over the memory decision store and the
 //! broker of `docker-compose.yaml`.
 //!
-//! Each test logs its measurements at info. Set
-//! `PROSODY_LOG=prosody::tests::transactional::workload=info` to see them.
+//! Each run writes one `tx-workload` line of measurements on stdout. The
+//! nextest configuration shows the output of these tests, so CI logs keep it.
 //! The numbers of a local run are rehearsal data only: they cannot set a
 //! supported limit.
 
@@ -16,7 +16,8 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
-use tracing::info;
+use std::fmt::Write as _;
+use std::io::{Write as _, stdout};
 
 /// A call at the record target publishes in one transaction under one
 /// decision. Each key is visible once, at the offset and with the fingerprint
@@ -266,29 +267,55 @@ fn transaction(case: Case, observed: &Observed, end: End) -> Result<()> {
     Ok(())
 }
 
-/// Logs the measurements of `observed`.
+/// Writes the measurements of `observed` as one line on stdout, which CI
+/// keeps. Each field is `key=value` with a stable key. Bytes are bytes, times
+/// are microseconds, and memory is KiB. A missing value is `-`.
 fn report(outcome: &str, case: Case, observed: &Observed) -> Result<()> {
-    let decision = observed.log.decisions().map(Bytes::len).max();
-    let [before, open, after] = observed.rss;
+    let limit = case.limits.budget();
     let transaction = observed.transactions.first();
-    info!(
-        outcome,
-        records = i64::try_from(case.records)?,
-        pad = i64::try_from(case.pad)?,
-        limit = ?case.limits,
-        decision_bytes = ?decision,
-        decision_limit = i64::try_from(case.limits.decision())?,
-        reserved_records = ?transaction.map(|transaction| transaction.records),
-        reserved_bytes = ?transaction.map(|transaction| transaction.bytes),
-        transaction = ?transaction.map(|transaction| transaction.duration),
-        ordinary_delay = ?observed.delay,
-        control_delay = ?observed.control,
-        rss_before_kib = i64::try_from(before)?,
-        rss_open_kib = i64::try_from(open)?,
-        rss_after_kib = i64::try_from(after)?,
-        row_writes = i64::try_from(observed.log.writes.len())?,
-        row_reads = i64::try_from(observed.log.reads)?,
-        "large-call workload"
-    );
+    let [before, open, after] = observed.rss;
+    let fields = [
+        ("outcome", outcome.to_owned()),
+        ("records", case.records.to_string()),
+        ("pad", case.pad.to_string()),
+        ("limit_records", limit.records.to_string()),
+        ("limit_bytes", limit.bytes.to_string()),
+        (
+            "decision_bytes",
+            value(observed.log.decisions().map(Bytes::len).max()),
+        ),
+        ("decision_limit", case.limits.decision().to_string()),
+        (
+            "reserved_records",
+            value(transaction.map(|done| done.records)),
+        ),
+        ("reserved_bytes", value(transaction.map(|done| done.bytes))),
+        (
+            "transaction_us",
+            value(transaction.map(|done| done.duration.as_micros())),
+        ),
+        (
+            "transaction_end",
+            value(transaction.map(|done| format!("{:?}", done.end))),
+        ),
+        ("ordinary_delay_us", observed.delay.as_micros().to_string()),
+        ("control_delay_us", observed.control.as_micros().to_string()),
+        ("rss_before_kib", before.to_string()),
+        ("rss_open_kib", open.to_string()),
+        ("rss_after_kib", after.to_string()),
+        ("row_writes", observed.log.writes.len().to_string()),
+        ("row_reads", observed.log.reads.to_string()),
+        ("calls", observed.calls.to_string()),
+    ];
+    let mut line = String::from("tx-workload");
+    for (key, value) in fields {
+        write!(line, " {key}={value}")?;
+    }
+    writeln!(stdout().lock(), "{line}")?;
     Ok(())
+}
+
+/// The text of `value`, or `-` when it is missing.
+fn value(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
