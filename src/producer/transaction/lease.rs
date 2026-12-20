@@ -63,7 +63,8 @@ pub(crate) enum Failure {
 pub(crate) struct Failed<F: Factory> {
     /// The failure of the send.
     pub(crate) error: SendError,
-    lease: Lease<F>,
+    /// Boxed, so a failed send returns a small error.
+    lease: Box<Lease<F>>,
 }
 
 /// How a transaction ends.
@@ -100,7 +101,10 @@ impl<F: Factory> Lease<F> {
     ) -> Result<(Self, Vec<Coordinates>), Failed<F>> {
         match self.deliver(records).await {
             Ok(coordinates) => Ok((self, coordinates)),
-            Err(error) => Err(Failed { error, lease: self }),
+            Err(error) => Err(Failed {
+                error,
+                lease: Box::new(self),
+            }),
         }
     }
 
