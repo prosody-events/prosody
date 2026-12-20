@@ -37,6 +37,28 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// Admits `key` before a dispatch. Returns `Abandoned` when the partition
+    /// drains, also when the drain starts while admission waits. A drain
+    /// halts dispatch, so the event that waits for admission never starts.
+    pub(super) async fn admit(self, key: Key) -> Admission {
+        if self.draining() {
+            return Admission::Abandoned;
+        }
+        let admission = self
+            .state_manager
+            .admit(key, self.timer_manager, self.shutdown_rx)
+            .await;
+        if self.draining() {
+            return Admission::Abandoned;
+        }
+        admission
+    }
+
+    /// Whether the partition drains.
+    pub(super) fn draining(self) -> bool {
+        *self.shutdown_rx.borrow() >= ShutdownPhase::Draining
+    }
+
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context through
     /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
@@ -89,11 +111,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let key = event.key().clone();
-    let admission = services
-        .state_manager
-        .admit(key, services.timer_manager, services.shutdown_rx)
-        .await;
+    let admission = services.admit(event.key().clone()).await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
@@ -391,3 +409,6 @@ async fn filter_event_type<P: Send + Sync + 'static + EventType>(
 
     Some(message)
 }
+
+#[cfg(test)]
+mod tests;
