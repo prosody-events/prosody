@@ -35,6 +35,9 @@ compatibility limits and the last safe rollback point.
    work, record the reason, owner and condition to resume.
 5. Use a project view filtered by the parent issue. Check the saved
    membership, fields and dependencies. Count each leaf once.
+6. Name the final integration PR and the verification issue in the work order.
+   Schedule one independent [composition review](../../../DELIVERY.md#feature-composition)
+   for the complete feature alongside final CI.
 
 ## Direct the work
 
@@ -67,7 +70,8 @@ before retries. Preserve the reproducer and link the defect to the first
 affected check. Set the bug label and severity.
 
 Move to [Human review](../../../DELIVERY.md#human-review) only after the
-review and required checks pass. Keep explicit draft holds.
+review and required checks pass. For the final feature PR, also verify
+the composition result on the current commit. Keep explicit draft holds.
 Respond to feedback. Return fixes to **In progress** and repeat Automated
 review before you request another human review. Never count a
 reviewed stack as merged. After the maintainer merges, verify inclusion,
