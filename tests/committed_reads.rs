@@ -91,12 +91,13 @@ impl EventHandler for GatedHandler {
     async fn shutdown(self) {}
 }
 
-/// Writes a free record and a held record on one key, an aborted transaction
-/// of two records, and, after the abort marker, a record on another key. The
-/// handler holds the second record while the last record finishes. The loader
-/// answers each gap offset with the offset of the last record. The committed
-/// offset equals the held record while the gate is closed, and passes the gap
-/// after it opens. No aborted record reaches the handler.
+/// Writes a free record and a held record on one key, then an aborted
+/// transaction of two records. After the abort marker, it writes a record on
+/// another key. The handler holds the second record while the last record
+/// finishes. The loader answers each gap offset with the offset of the last
+/// record. The committed offset equals the held record while the gate is
+/// closed, and passes the gap after it opens. No aborted record reaches the
+/// handler.
 #[tokio::test]
 async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
     init_test_logging();
@@ -155,7 +156,10 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
         let marker = aborted + 1;
         await_high_watermark(&committed, topic, marker + 1).await?;
         let last = send(&ordinary, topic, "after", json!({})).await?;
-        ensure!(last == marker + 1, "the abort marker is not before {last}");
+        ensure!(
+            last == marker + 1,
+            "record {last} is not the offset after the abort marker"
+        );
 
         let readable = BTreeSet::from([free, held, last]);
         let mut seen = BTreeSet::new();
