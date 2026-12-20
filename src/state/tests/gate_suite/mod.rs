@@ -143,7 +143,7 @@ impl GateFixture {
             self.dedup.clone(),
             MemoryLoader::new(),
             &self.registry,
-            &self.state_key,
+            self.state_key.clone(),
             probe(n),
             dirty,
         )

@@ -115,7 +115,7 @@ pub(super) fn counting_session(
         dedup.clone(),
         MemoryLoader::new(),
         registry,
-        state_key,
+        state_key.clone(),
         event,
         Arc::default(),
     )

@@ -153,7 +153,7 @@ fn make_session_with_dirty(
         dedup.clone(),
         MemoryLoader::new(),
         registry,
-        state_key,
+        state_key.clone(),
         event,
         dirty,
     )

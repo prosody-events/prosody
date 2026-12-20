@@ -148,7 +148,7 @@ impl Fixture {
             self.dedup.clone(),
             MemoryLoader::new(),
             &self.registry,
-            &self.state_key(key),
+            self.state_key(key),
             probe(event),
             Arc::default(),
         )

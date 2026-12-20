@@ -161,7 +161,7 @@ pub fn recording_session_with_loader(
         dedup,
         loader,
         &registry,
-        &state_key,
+        state_key,
         event,
         dirty.clone(),
     );

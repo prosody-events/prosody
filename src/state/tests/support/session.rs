@@ -29,7 +29,7 @@ pub(crate) fn session_over<C: CellStore, D: DeduplicationStore, L>(
     dedup: D,
     loader: L,
     registry: &Arc<CollectionDefRegistry>,
-    state_key: &StateKey,
+    state_key: StateKey,
     event: EventRef,
     dirty: Arc<DirtyStore>,
 ) -> SessionOver<C, D, L> {
@@ -41,7 +41,7 @@ pub(crate) fn session_over<C: CellStore, D: DeduplicationStore, L>(
         dedup,
         loader,
         registry: registry.clone(),
-        state_key: state_key.clone(),
+        state_key,
         event,
         dedup_ttl: CompactDuration::new(30),
         checks: (),

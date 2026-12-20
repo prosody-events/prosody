@@ -92,7 +92,7 @@ where
         MemoryDeduplicationStore::new(),
         MemoryLoader::new(),
         registry,
-        state_key,
+        state_key.clone(),
         probe(event),
         Arc::default(),
     );
@@ -142,7 +142,7 @@ where
         MemoryDeduplicationStore::new(),
         MemoryLoader::new(),
         registry,
-        state_key,
+        state_key.clone(),
         probe(event),
         Arc::default(),
     );

@@ -40,7 +40,7 @@ pub(super) fn resolve_session(
         dedup.clone(),
         loader,
         registry,
-        state_key,
+        state_key.clone(),
         event,
         Arc::default(),
     )

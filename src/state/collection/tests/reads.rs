@@ -18,7 +18,7 @@ fn warm_reads_perform_no_additional_lower_reads() -> Result<()> {
             MemoryDeduplicationStore::new(),
             MemoryLoader::<serde_json::Value>::new(),
             &Arc::new(registry),
-            &state_key,
+            state_key,
             probe(1),
             Arc::default(),
         );
