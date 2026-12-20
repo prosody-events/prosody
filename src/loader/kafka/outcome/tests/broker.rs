@@ -21,9 +21,6 @@ const WAIT: Duration = Duration::from_secs(30);
 /// How long one proof of an open transaction waits.
 const SHORT_WAIT: Duration = Duration::from_secs(1);
 
-/// The byte limit of each proof: the default byte limit of a batch.
-const MAX_BYTES: usize = 8 << 20;
-
 /// The partitions of each test topic.
 const PARTITIONS: u16 = 4;
 
@@ -392,7 +389,7 @@ fn reader() -> Result<OutcomeReader> {
             message_spans: SpanRelation::default(),
             responder: None,
         },
-        MAX_BYTES,
+        Limits::DEFAULT,
     )?)
 }
 

@@ -23,6 +23,7 @@
 
 use super::{LoaderConfiguration, client_config};
 use crate::decision::TopicId;
+use crate::decision::limits::Limits;
 use crate::{Partition, Topic};
 use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;
@@ -100,18 +101,15 @@ pub(crate) struct OutcomeReader {
 }
 
 impl OutcomeReader {
-    /// A reader for the brokers of `config`. Each proof copies at most
-    /// `max_bytes` of raw records: the key, value and headers of each
-    /// record. Pass the byte limit of one batch.
+    /// A reader for the brokers of `config`. Each proof copies at most the
+    /// call bytes of `limits` in raw records. No batch of the client holds
+    /// more.
     ///
     /// # Errors
     ///
     /// Returns an error when the hostname for the client id is unavailable,
     /// or when librdkafka rejects the configuration.
-    pub(crate) fn new(
-        config: &LoaderConfiguration,
-        max_bytes: usize,
-    ) -> Result<Self, OutcomeError> {
+    pub(crate) fn new(config: &LoaderConfiguration, limits: Limits) -> Result<Self, OutcomeError> {
         let client_id = hostname().map_err(|error| OutcomeError::Hostname(Arc::new(error)))?;
         let mut client = client_config(config, &client_id);
         client
@@ -121,7 +119,7 @@ impl OutcomeReader {
         Ok(Self {
             client,
             proofs: Arc::new(Semaphore::new(PROOFS)),
-            max_bytes,
+            max_bytes: limits.call().bytes,
         })
     }
 

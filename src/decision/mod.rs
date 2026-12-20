@@ -2,10 +2,10 @@
 //!
 //! A transactional batch publishes the sends of one or more key runs of one
 //! source partition in one Kafka transaction. Before the first promotion, the
-//! owner of the partition saves one [`Decision`] in the segment row of the
-//! deduplication table. After that write, the owner must finish the batch. It
-//! promotes each staged collection, publishes each output, and retires each
-//! source. A new owner reads the decision to recover the batch.
+//! owner of the partition saves one [`Decision`] in the row of the partition
+//! in the `pending_sends` table. After that write, the owner must finish the
+//! batch. It promotes each staged collection, publishes each output, and
+//! retires each source. A new owner reads the decision to recover the batch.
 //!
 //! A decision holds identities, coordinates, and fingerprints. It never holds
 //! a payload or a cell value. The `codec` module owns its frozen wire format.
@@ -31,12 +31,8 @@ mod tests;
 pub(crate) use check::InvalidDecision;
 pub(crate) use codec::DecodeError;
 
-/// The key of the segment row of a source partition in the deduplication
-/// table.
-///
-/// It is the `UUIDv5` [`partition_segment_id`] of the partition. A message row
-/// uses a `UUIDv8` dedup id, so a segment row and a message row never share a
-/// key.
+/// The key of the segment row of a source partition: the `UUIDv5`
+/// [`partition_segment_id`] of the partition.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct SegmentKey(Uuid);
 

@@ -68,6 +68,7 @@ fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Target
             stage: Stage::Clean,
             outputs,
         }],
+        Limits::DEFAULT,
     )?;
     let segment = SegmentKey::new(Topic::from("source"), 0, "group");
     Targets::new(segment, &decision)

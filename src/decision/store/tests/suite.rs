@@ -10,6 +10,7 @@
 //! owner must fail to open the row, and the row must keep the bytes.
 
 use crate::Topic;
+use crate::decision::limits::Limits;
 use crate::decision::store::{
     DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
 };
@@ -282,7 +283,10 @@ async fn open<S: DecisionStore + Clone + Debug>(
     key: SegmentKey,
     expected: Option<&Row>,
 ) -> Result<Option<DecisionWriter<S>>> {
-    match (DecisionWriter::open(store.clone(), key).await, expected) {
+    match (
+        DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await,
+        expected,
+    ) {
         (Err(OpenError::Missing), None) => Ok(None),
         (Ok((writer, pending)), Some(Row::Valid(expected))) => {
             ensure!(

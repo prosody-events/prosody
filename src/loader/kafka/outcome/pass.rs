@@ -250,9 +250,10 @@ pub(super) fn conclude(
     })
 }
 
-/// The bytes of a record before compression: its key, its value, and the
-/// name and value of each header. A null key or value counts zero bytes.
-/// Returns `None` when the sum overflows.
+/// The bytes of a record, as [`Budget`](crate::decision::limits::Budget)
+/// counts them: its key, its value, and the name and value of each header.
+/// A null key or value counts zero bytes. Returns `None` when the sum
+/// overflows.
 pub(super) fn record_bytes<'a>(
     key: Option<&[u8]>,
     payload: Option<&[u8]>,
