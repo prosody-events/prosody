@@ -6,7 +6,7 @@ use super::*;
 /// Called with a fresh (clean-overlay) session so every read falls through to
 /// the underlying store.
 pub(super) async fn drain_map_stream(
-    session: &KeyedStateSession<CountingBackend, MemoryLoader<Value>>,
+    session: &CountingSession,
     name: &str,
     dir: Direction,
 ) -> Result<Vec<(i64, Value)>> {

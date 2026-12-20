@@ -1,44 +1,25 @@
 //! Owner-session construction, and the committed or provisional state seeding
 //! that runs through the real keyed-state lifecycle.
 
-use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::segment::partition_segment_id;
 use crate::state::descriptor::StateDescriptor;
 use crate::state::identity::StateKey;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
+use crate::state::session::StageResult;
 use crate::state::store::CellStore;
 use crate::state::tests::support::{
-    MemoryDeduplicationStore, probe, promote_fully, stage_one_attempt,
+    MemoryDeduplicationStore, SessionOver, probe, promote_fully, session_over, stage_one_attempt,
 };
-use crate::state::{EventRef, MemoryBackend};
 use crate::state_reader::PartitionCount;
 use crate::state_reader::partition_for_key;
-use crate::timers::duration::CompactDuration;
 use crate::{Key, Topic};
 use color_eyre::eyre::{Result, eyre};
-use serde_json::Value;
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 // --- Owner-write harness ----------------------------------------------------
-
-/// The owner backend the seeding session runs over, generic over the cell
-/// store `C`. A seed leaves no unresolved residue. The identity type is
-/// phantom: the session never reads it. See [`SessionParts`] for why one type
-/// serves every backend. Only `C` varies: [`MemoryCellStore`] for the memory
-/// reader, `CassandraStore` for the live-Cassandra reader.
-pub(in crate::state_reader::tests) type OwnerBackend<C> =
-    MemoryBackend<MemoryDeduplicationStore, C>;
-
-/// The real per-event session the seeding handles bind over, generic over
-/// cell store `C`.
-pub(in crate::state_reader::tests) type OwnerSession<C> =
-    KeyedStateSession<OwnerBackend<C>, MemoryLoader<Value>>;
 
 /// A registry with `descriptor` registered under `def`.
 pub(crate) fn registry_of<D: StateDescriptor>(
@@ -69,33 +50,9 @@ pub(crate) fn source_state_key(
     ))
 }
 
-/// A fresh owner session over cell store `cell` for one event.
-fn owner_session<C: CellStore>(
-    cell: C,
-    registry: &Arc<CollectionDefRegistry>,
-    state_key: &StateKey,
-    event: EventRef,
-) -> OwnerSession<C> {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts::<OwnerBackend<C>, _> {
-        cell,
-        dirty: Arc::default(),
-        dedup: MemoryDeduplicationStore::new(),
-        loader: MemoryLoader::new(),
-        registry: registry.clone(),
-        state_key: state_key.clone(),
-        event,
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    })
-}
-
 /// Stages and promotes the event's staged cells.
 /// An incomplete promote fails the seed on both memory and Cassandra.
-async fn promote<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
+async fn promote<C: CellStore>(session: SessionOver<C>) -> Result<()> {
     if let StageResult::Staged(staged) = stage_one_attempt(&session).await? {
         promote_fully(staged).await?;
     }
@@ -107,7 +64,7 @@ async fn promote<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
 /// commit-to-promote window; a cross-group reader must read `prev` from it.
 /// Dropping the stage result leaves the write in the "committed step not yet
 /// applied" state.
-async fn stage_only<C: CellStore>(session: OwnerSession<C>) -> Result<()> {
+async fn stage_only<C: CellStore>(session: SessionOver<C>) -> Result<()> {
     let _staged = stage_one_attempt(&session).await?;
     Ok(())
 }
@@ -127,10 +84,18 @@ pub(in crate::state_reader::tests) async fn owner_commit_cell<C, D, F, Fut>(
 where
     C: CellStore,
     D: StateDescriptor,
-    F: FnOnce(D::Handle<OwnerSession<C>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<C>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let session = owner_session(cell, registry, state_key, probe(event));
+    let session = session_over(
+        cell,
+        MemoryDeduplicationStore::new(),
+        MemoryLoader::new(),
+        registry,
+        state_key.clone(),
+        probe(event),
+        Arc::default(),
+    );
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
     ops(handle).await?;
     promote(session).await
@@ -149,7 +114,7 @@ pub(crate) async fn owner_commit<D, F, Fut>(
 ) -> Result<()>
 where
     D: StateDescriptor,
-    F: FnOnce(D::Handle<OwnerSession<MemoryCellStore>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let cell = MemoryCellStore::new(cells.clone());
@@ -168,11 +133,19 @@ pub(in crate::state_reader::tests) async fn owner_stage<D, F, Fut>(
 ) -> Result<()>
 where
     D: StateDescriptor,
-    F: FnOnce(D::Handle<OwnerSession<MemoryCellStore>>) -> Fut,
+    F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let cell = MemoryCellStore::new(cells.clone());
-    let session = owner_session(cell, registry, state_key, probe(event));
+    let session = session_over(
+        cell,
+        MemoryDeduplicationStore::new(),
+        MemoryLoader::new(),
+        registry,
+        state_key.clone(),
+        probe(event),
+        Arc::default(),
+    );
     let handle = descriptor.bind(&session).map_err(|e| eyre!("bind: {e}"))?;
     ops(handle).await?;
     stage_only(session).await
