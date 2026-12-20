@@ -1,11 +1,11 @@
-//! The differential proof that the Cassandra segment store is identical to
+//! The differential proof that the Cassandra decision store is identical to
 //! the memory store.
 
 use super::suite::{Trace, keys, run_trace};
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::decision::SegmentKey;
-use crate::decision::store::{CassandraSegmentStore, MemorySegmentStore, SegmentStore};
+use crate::decision::store::{CassandraDecisionStore, DecisionStore, MemoryDecisionStore};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::{
     TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
@@ -22,8 +22,8 @@ use tokio::join;
 /// when their rows differ.
 #[derive(Clone, Debug)]
 struct Twin {
-    memory: MemorySegmentStore,
-    cassandra: CassandraSegmentStore,
+    memory: MemoryDecisionStore,
+    cassandra: CassandraDecisionStore,
 }
 
 /// The stores disagree, or Cassandra fails.
@@ -38,7 +38,7 @@ enum TwinError {
     Cassandra(#[from] CassandraStoreError),
 }
 
-impl SegmentStore for Twin {
+impl DecisionStore for Twin {
     type Error = TwinError;
 
     async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
@@ -85,16 +85,16 @@ fn prop_cassandra_matches_memory() {
 }
 
 async fn differential(trace: Trace) -> Result<()> {
-    let memory = MemorySegmentStore::default();
+    let memory = MemoryDecisionStore::default();
     let shared = test_cassandra_store().await?.clone();
     let store = Twin {
         memory: memory.clone(),
-        cassandra: CassandraSegmentStore::new(shared, TEST_KEYSPACE).await?,
+        cassandra: CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?,
     };
     let process = CassandraStore::new(&test_cassandra_config()).await?;
     let restarted = Twin {
         memory,
-        cassandra: CassandraSegmentStore::new(process, TEST_KEYSPACE).await?,
+        cassandra: CassandraDecisionStore::new(process, TEST_KEYSPACE).await?,
     };
     run_trace(store, restarted, keys(), trace).await
 }
