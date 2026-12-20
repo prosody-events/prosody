@@ -13,12 +13,6 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 /// Most transactions join a few runs.
 const INLINE: usize = 4;
 
-/// The least capacity of one client: eight full transactions.
-pub(super) const CLIENT: Budget = Budget {
-    records: 8_192,
-    bytes: 64 * 1024 * 1024,
-};
-
 /// The records and bytes that the transactions of one client can hold.
 ///
 /// Each run reserves both counts together before its batch requests a
@@ -129,15 +123,6 @@ impl Reservation {
             records: self.unused.records + other.unused.records,
             bytes: self.unused.bytes + other.unused.bytes,
         };
-    }
-}
-
-/// The capacity of a client whose calls send at most `call`: at least
-/// [`CLIENT`], and always room for one whole call.
-pub(super) fn bound(call: Budget) -> Budget {
-    Budget {
-        records: call.records.max(CLIENT.records),
-        bytes: call.bytes.max(CLIENT.bytes),
     }
 }
 

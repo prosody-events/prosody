@@ -2,8 +2,7 @@
 //! `max(64 MiB, S)` bytes for a call limit of R records and S bytes.
 
 use super::{Owner, PARTITIONS, SOURCE, Script, Scripts, config, partition_of, record};
-use crate::decision::limits::Budget;
-use crate::producer::transaction::capacity::{CLIENT, bound};
+use crate::decision::limits::{Budget, CLIENT, Limits, TRANSACTION};
 use crate::producer::transaction::{CapacityError, SendError, Transactions};
 use crate::{Offset, Topic};
 use color_eyre::Result;
@@ -15,8 +14,9 @@ use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
-/// The call limits around the record floor of the client.
-const CALLS: [usize; 6] = [1, 8_191, 8_192, 8_193, 10_000, 16_384];
+/// The call limits around the record floor of the client, from the least
+/// call limit to the candidate maximum.
+const CALLS: [usize; 6] = [TRANSACTION.records, 8_191, 8_192, 8_193, 10_000, 16_384];
 
 /// The longest wait for a released reservation. It only stops a hung test.
 const HANG: Duration = Duration::from_secs(30);
@@ -40,7 +40,7 @@ enum End {
 /// the slots in call order.
 ///
 /// Falsify: reserve the call limit for each run, drop the record floor or
-/// the whole call from `bound`, admit past the capacity, or keep the
+/// the whole call from [`Limits::queue`], admit past the capacity, or keep the
 /// reservation after the end.
 #[test]
 fn large_calls_hold_actual_records() -> Result<()> {
@@ -59,16 +59,17 @@ fn large_calls_hold_actual_records() -> Result<()> {
 /// `max(64 MiB, S)` bytes. One record of exactly that size fits, and one
 /// byte more fails at once.
 ///
-/// Falsify: drop the byte floor or the whole call from `bound`.
+/// Falsify: drop the byte floor or the whole call from [`Limits::queue`].
 #[tokio::test]
 async fn large_calls_hold_actual_bytes() -> Result<()> {
     let topic = Topic::from("orders");
     let headers = record(topic, "k", Some(0)).bytes(SOURCE);
     for call in [CLIENT.bytes - 1, CLIENT.bytes, CLIENT.bytes + 1] {
-        let limit = bound(Budget {
-            records: CLIENT.records,
+        let limit = Limits::new(Budget {
+            records: TRANSACTION.records,
             bytes: call,
-        });
+        })?
+        .queue();
         ensure!(limit.bytes == call.max(CLIENT.bytes), "call {call}");
         let transactions = Transactions::new(Scripts(Arc::default()), config(1, limit))?;
 
@@ -92,10 +93,11 @@ async fn large_calls_hold_actual_bytes() -> Result<()> {
 /// Fills the capacity of a client with call limit `call`, and ends its
 /// transaction by `end`.
 async fn hold(call: usize, end: End) -> Result<()> {
-    let limit = bound(Budget {
+    let limit = Limits::new(Budget {
         records: call,
-        bytes: CLIENT.bytes,
-    });
+        bytes: TRANSACTION.bytes,
+    })?
+    .queue();
     ensure!(
         limit.records == call.max(CLIENT.records),
         "the record bound"
