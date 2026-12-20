@@ -20,7 +20,9 @@ use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
-use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
+use crate::consumer::middleware::deduplication::{
+    DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore, dedup_uuid,
+};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::error::DeferError;
@@ -28,7 +30,7 @@ use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::providers::LeafHandler;
-use crate::consumer::middleware::run::{Fire, FireHandler, Fired};
+use crate::consumer::middleware::run::{Again, Fire, FireHandler, Fired};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, TestError, create_test_trigger_with, paused,
 };
@@ -62,6 +64,9 @@ enum Call {
     Fails(ErrorCategory),
     /// The call never returns, so the hang guard drops the fire.
     Hangs,
+    /// The dedup store holds the id of the record, so no call runs. A run
+    /// splits at a seen head, and the head then runs alone.
+    Seen,
 }
 
 /// The loader permits, the run limit, and the deferred records of a key.
@@ -73,13 +78,15 @@ struct Case {
 }
 
 /// A handler that keeps a clone of the last record that it got, until its
-/// next call replaces it. It logs the offset of each call.
+/// next call replaces it. It logs the offset of each call, and whether a
+/// call got a record that its dispatch already released.
 #[derive(Clone, Default)]
 struct Keeper {
     first: Arc<[Call]>,
     kept: Arc<Mutex<Option<ConsumerRecord<Value>>>>,
     calls: Arc<Mutex<Vec<Offset>>>,
     hung: Arc<AtomicBool>,
+    early: Arc<AtomicBool>,
 }
 
 type Stack = MessageDeferHandler<
@@ -106,6 +113,7 @@ impl Arbitrary for Case {
             Call::Fails(ErrorCategory::Permanent),
             Call::Fails(ErrorCategory::Terminal),
             Call::Hangs,
+            Call::Seen,
         ];
         let entries = (0..=usize::arbitrary(g) % 4)
             .map(|_| Entry {
@@ -142,6 +150,7 @@ impl Arbitrary for Case {
 impl Keeper {
     async fn call(&self, record: ConsumerRecord<Value>) -> Result<(), TestError> {
         let offset = record.offset();
+        self.early.fetch_or(released(&record), Ordering::SeqCst);
         let first = {
             let mut calls = self.calls.lock();
             let first = !calls.contains(&offset);
@@ -157,24 +166,26 @@ impl Keeper {
                 self.hung.store(true, Ordering::SeqCst);
                 pending().await
             }
-            Some(Call::Succeeds) | None => Ok(()),
+            Some(Call::Succeeds | Call::Seen) | None => Ok(()),
         }
     }
 
     /// Whether the kept record released its span and permit, with its
-    /// payload intact.
+    /// payload intact. Fails when a call got a released record, because the
+    /// dispatch must hold the span and the permit during the call.
     fn released(&self) -> Result<bool> {
-        Ok(match self.kept.lock().as_ref() {
-            None => true,
-            Some(ConsumerRecord::Excise(excise)) => excise.is_released(),
-            Some(ConsumerRecord::Message(message)) => {
-                ensure!(
-                    *message.payload() == json!(message.offset()),
-                    "the kept message lost its payload"
-                );
-                message.is_released()
-            }
-        })
+        ensure!(
+            !self.early.load(Ordering::SeqCst),
+            "a call got a record that its dispatch already released"
+        );
+        let kept = self.kept.lock();
+        if let Some(ConsumerRecord::Message(message)) = kept.as_ref() {
+            ensure!(
+                *message.payload() == json!(message.offset()),
+                "the kept message lost its payload"
+            );
+        }
+        Ok(kept.as_ref().is_none_or(released))
     }
 }
 
@@ -234,7 +245,12 @@ impl Fixture {
         };
         let loader = MemoryLoader::with_capacity(permits);
         let queue = MemoryMessageDeferStore::new();
+        let dedup = MemoryDeduplicationStore::new();
         for (offset, entry) in (0..).zip(entries) {
+            if entry.first == Call::Seen {
+                let id = dedup_uuid("1", "test", TOPIC, partition, KEY.as_bytes(), None, offset);
+                dedup.insert(id).await?;
+            }
             if entry.excise {
                 let excise = ConsumerMessageValue {
                     topic,
@@ -260,7 +276,7 @@ impl Fixture {
         let handler = MessageDeferHandler {
             handler: DeduplicationHandler {
                 inner: LeafHandler::new(keeper.clone()),
-                store: MemoryDeduplicationStore::new(),
+                store: dedup,
             },
             loader: loader.clone(),
             store: queue.clone(),
@@ -286,32 +302,43 @@ impl Fixture {
         })
     }
 
-    /// Runs one fire of the key within the hang guard, and commits a result
-    /// that settles. A run limit of 1 dispatches a single reload, as a
-    /// partition without runs does. Returns whether the fire settled. The
-    /// guard drops a fire whose call hung, and a stall reports the free
-    /// loader permits.
+    /// Runs one fire of the key within the hang guard, as the partition
+    /// does, and commits a result that settles. A run attempt that settles
+    /// nothing runs again, shorter or as a single reload. A run limit of 1
+    /// dispatches a single reload, as a partition without runs does. Returns
+    /// whether the fire settled. The guard drops a fire whose call hung, and
+    /// a stall reports the free loader permits.
+    ///
+    /// No run here reruns shorter. That needs a call output that does not
+    /// settle, or a batch object that blocks a discard, and this leaf has
+    /// neither.
     async fn fire(&self, limit: usize) -> Result<bool> {
-        let context = MockEventContext::new();
         let dispatch = async {
-            let Some(runs) = Runs::new(limit) else {
-                let trigger = self.trigger.clone();
-                let single = self
-                    .handler
-                    .on_timer(context.clone(), trigger, DemandType::Normal);
-                return Some(single.await);
-            };
-            let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
-            let fire = Fire {
-                trigger: &self.trigger,
-                runs,
-                before: None,
-                shutdown,
-            };
-            match self.handler.on_fire(context.clone(), fire).await {
-                Fired::Settle(result) => Some(result),
-                Fired::Again(..) | Fired::Abandoned(_) => None,
+            if let Some(runs) = Runs::new(limit) {
+                let mut before = None;
+                loop {
+                    let context = MockEventContext::new();
+                    let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
+                    let fire = Fire {
+                        trigger: &self.trigger,
+                        runs,
+                        before: before.take(),
+                        shutdown,
+                    };
+                    match self.handler.on_fire(context.clone(), fire).await {
+                        Fired::Settle(result) => return Some((context, result)),
+                        Fired::Again(_, Again::Shorter(end)) => before = Some(end),
+                        Fired::Again(_, Again::Alone) => break,
+                        Fired::Abandoned(_) => return None,
+                    }
+                }
             }
+            let context = MockEventContext::new();
+            let trigger = self.trigger.clone();
+            let single = self
+                .handler
+                .on_timer(context.clone(), trigger, DemandType::Normal);
+            Some((context, single.await))
         };
         let Ok(result) = timeout(HANG, Box::pin(dispatch)).await else {
             if self.keeper.hung.swap(false, Ordering::SeqCst) {
@@ -322,16 +349,24 @@ impl Fixture {
         };
 
         // A terminal error abandons a single reload, as it abandons a run.
-        let terminal = |result: &Result<_, DeferError<_, _, _, _>>| {
+        let terminal = |(_, result): &(_, Result<_, DeferError<_, _, _, _>>)| {
             result
                 .as_ref()
                 .is_err_and(|error| error.classify_error() == ErrorCategory::Terminal)
         };
-        let Some(result) = result.filter(|result| !terminal(result)) else {
+        let Some((context, result)) = result.filter(|settled| !terminal(settled)) else {
             return Ok(false);
         };
         self.handler.after_commit(context, result).await;
         Ok(true)
+    }
+}
+
+/// Whether `record` released its span and its loader permit.
+fn released(record: &ConsumerRecord<Value>) -> bool {
+    match record {
+        ConsumerRecord::Message(message) => message.is_released(),
+        ConsumerRecord::Excise(excise) => excise.is_released(),
     }
 }
 
@@ -348,23 +383,25 @@ fn a_kept_message_returns_its_permit() -> Result<()> {
     for limit in [1, 2] {
         paused(async {
             let fixture = Fixture::new(1, &[succeeds; 2]).await?;
-            for fire in 1..=2 {
+            for fire in 1_u8..=2 {
                 let settled = fixture
                     .fire(limit)
                     .await
                     .map_err(|error| eyre!("limit {limit}, fire {fire}: {error}"))?;
-                ensure!(settled, "limit {limit}: fire {fire} settled nothing");
+                let free = fixture.loader.available_permits();
+                ensure!(
+                    settled && free == 1 && fixture.keeper.released()?,
+                    "limit {limit}, fire {fire}: settled {settled}, {free} loader permits are free"
+                );
             }
 
             let calls = fixture.keeper.calls.lock().clone();
             ensure!(calls == [0, 1], "limit {limit}: the calls were {calls:?}");
             let left = fixture.queue.get_next_deferred_message(&KEY.into()).await?;
             ensure!(left.is_none(), "limit {limit}: the queue kept {left:?}");
-            let free = fixture.loader.available_permits();
-            ensure!(free == 1, "limit {limit}: {free} loader permits are free");
             ensure!(
-                fixture.keeper.kept.lock().is_some() && fixture.keeper.released()?,
-                "limit {limit}: the kept message kept its permit"
+                fixture.keeper.kept.lock().is_some(),
+                "limit {limit}: the handler kept no message"
             );
             Ok(())
         })?;
@@ -375,8 +412,9 @@ fn a_kept_message_returns_its_permit() -> Result<()> {
 /// Every fire ends, or drops only after a call that hangs. After each fire,
 /// every loader permit is free and the kept record keeps only its payload.
 /// This holds for single reloads and runs, messages and excises, failed and
-/// hung calls, splits and abandoned runs. The queue drains, because each fire
-/// completes its head or spends the fault of a first call.
+/// hung calls, seen heads that run alone after a split, and abandoned runs. The
+/// queue drains, because each fire completes its head or spends the fault of a
+/// first call.
 #[test]
 fn prop_a_fire_returns_every_permit() {
     QuickCheck::new().quickcheck((|case| paused(check(case))) as fn(Case) -> Result<()>);
@@ -411,7 +449,9 @@ async fn check(case: Case) -> Result<()> {
 }
 
 /// A record that a caller loads outside a fire keeps its permit across the
-/// fires, even at the coordinates of a deferred message.
+/// fires, even at the coordinates of a deferred message. This guards the
+/// loader bound: a fire releases only its own records, and every load holds
+/// a permit until its record drops or its dispatch ends.
 #[test]
 fn an_independent_load_keeps_its_permit() -> Result<()> {
     paused(async {
@@ -422,7 +462,7 @@ fn an_independent_load_keeps_its_permit() -> Result<()> {
         let fixture = Fixture::new(2, &[succeeds; 2]).await?;
         let (topic, partition) = (Topic::from(TOPIC), Partition::from(0_i32));
         let held = fixture.loader.load_message(topic, partition, 0).await?;
-        for _ in 1..=2 {
+        for _ in 0_u8..2 {
             fixture.fire(2).await?;
         }
 
