@@ -36,6 +36,9 @@ const PARTITIONS: usize = 3;
 struct Script {
     /// The number of members that the factory created.
     created: AtomicUsize,
+    /// Each creation waits to read it. A test holds its write lock to stop
+    /// them.
+    init: RwLock<()>,
     /// The failures of the next commits and aborts, in order. Each end
     /// succeeds when the queue is empty.
     failures: Mutex<VecDeque<Scripted>>,
@@ -116,6 +119,7 @@ impl Factory for Scripts {
 
     fn create(&self, n: usize) -> KafkaResult<ScriptedMember> {
         self.0.created.fetch_add(1, Ordering::SeqCst);
+        drop(self.0.init.blocking_read());
         Ok(ScriptedMember {
             n,
             script: self.0.clone(),
