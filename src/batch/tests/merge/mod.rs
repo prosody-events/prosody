@@ -19,8 +19,7 @@ mod subject;
 mod time;
 
 use super::super::{
-    AttemptError, BatchConfigurationError, BatchSettings, Flushed, HoldingContext, RunView, Tables,
-    attempt, with_run_view,
+    AttemptError, BatchConfigurationError, BatchSettings, Flushed, RunView, Tables, with_run_view,
 };
 use super::probe::{Fault, Log, ProbeError};
 use super::{no_failed_end, paused};
@@ -368,19 +367,6 @@ async fn run_call<S: Subject>(
         leaf.abort(context.clone()).await;
     }
     called
-}
-
-/// Runs one attempt on a fresh context, with no phase floor.
-async fn joined<T, Out, E, F, K>(
-    tables: &T,
-    call: K,
-) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
-where
-    T: Tables,
-    F: Future<Output = Result<Out, E>>,
-    K: FnOnce(HoldingContext<Context, ()>) -> F,
-{
-    attempt(tables, &(), Duration::ZERO, Context::new(), call).await
 }
 
 /// Batch settings of `rows` rows whose mergers have room for every member.

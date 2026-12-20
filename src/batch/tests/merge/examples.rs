@@ -1,10 +1,10 @@
 //! Example tests of narrow merger rules that the merger property cannot reach.
 
-use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups, joined};
-use crate::batch::tests::commit;
+use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups};
 use crate::batch::tests::probe::{
     Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
+use crate::batch::tests::{self, commit};
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, CancelSignal, Factory, Handle,
     Merge, Tables, attempt, batch, batch_async, register,
@@ -315,7 +315,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
 async fn commit_never_joins_a_merger() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());
     let (handle, tables, mergers) = register(batch(make).max_wait(MAX_WAIT), in_groups(1))?;
-    let result = joined(&tables, |holding| async move {
+    let result = tests::attempt(&tables, Context::new(), |holding| async move {
         holding
             .batch(&handle, |probe| probe.hold(0, Fault::default()))
             .map_err(|_| FAILED)?;
@@ -444,9 +444,8 @@ where
 /// Runs one attempt that accesses the object of `handle`. Returns whether
 /// the attempt succeeded.
 pub(super) async fn access<F: Factory, T: Tables>(tables: &T, handle: &Handle<F>) -> bool {
-    let attempt = joined(
-        tables,
-        |holding| async move { holding.batch(handle, |_| ()) },
-    );
+    let attempt = tests::attempt(tables, Context::new(), |holding| async move {
+        holding.batch(handle, |_| ())
+    });
     attempt.await.is_ok()
 }

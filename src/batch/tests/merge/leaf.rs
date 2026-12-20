@@ -18,7 +18,6 @@ use crate::{Key, Offset, Topic};
 use color_eyre::eyre::Result;
 use serde_json::Value;
 use std::future::ready;
-use std::marker::PhantomData;
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -32,7 +31,6 @@ pub(super) struct Scripted<S: Subject> {
     id: usize,
     attempt: Attempt,
     handles: S::Handles,
-    subject: PhantomData<fn() -> S>,
 }
 
 /// The records of one run, in call order. Each call has the demand of the
@@ -52,7 +50,6 @@ impl<S: Subject> Scripted<S> {
             id,
             attempt,
             handles,
-            subject: PhantomData,
         }
     }
 

@@ -3,10 +3,11 @@
 
 use super::script::{Attempt, Case, Key, Kind, Route};
 use super::subject::Subject;
-use super::{FAILED, GROUP_CAPACITY, MAX_WAIT, fault, in_groups, isolation, joined};
+use super::{Context, FAILED, GROUP_CAPACITY, MAX_WAIT, fault, in_groups, isolation};
 use crate::batch::erased::ErasedSet;
 use crate::batch::erased::{BatchMethods, DynBatch, DynFactory, ErasedDefinition, ErasedHandle};
 use crate::batch::set::Register;
+use crate::batch::tests;
 use crate::batch::tests::erased::{Fake, Maker, limits, method, scripted};
 use crate::batch::tests::guarded;
 use crate::batch::tests::probe::{
@@ -129,7 +130,7 @@ async fn a_failed_merge_fails_only_its_group() -> Result<()> {
     let (handles, tables, mergers) = Erased::register(&case, &log, in_groups(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
-        joined(tables, move |holding| {
+        tests::attempt(tables, Context::new(), move |holding| {
             HANDLER.scope((), async move {
                 Erased::hold(&holding, handles, 0, id, id == 1).await
             })
@@ -171,7 +172,7 @@ async fn a_stalled_merge_stops_at_the_group_signal() -> Result<()> {
     let (handles, tables, mergers) = Erased::register(&case, &log, in_groups(2))?;
     let (handles, tables) = (&handles, &tables);
     let attempt = |id: usize| {
-        joined(tables, move |holding| {
+        tests::attempt(tables, Context::new(), move |holding| {
             HANDLER.scope((), async move {
                 let lease = DynEventContext::batch(&holding, &handles[0]).await;
                 let lease = lease.map_err(|_| FAILED)?;

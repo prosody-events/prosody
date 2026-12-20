@@ -30,7 +30,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageStatus};
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::CapturedEvents;
-use color_eyre::eyre::{Report, bail, ensure};
+use color_eyre::eyre::{bail, ensure};
 use probe::{Call, Fault, Log, Make, Open, PLAIN, Probe, ProbeError, Script, limited};
 use quickcheck::{Gen, TestResult};
 use serde_json::Value;
@@ -149,16 +149,25 @@ fn guarded<F: Future>(work: F) -> impl Future<Output = color_eyre::Result<F::Out
     async move { Ok(timeout(HANG, work).await?) }
 }
 
-/// Runs `work` as one case of a property, on a fresh runtime with paused
-/// time, under the hang guard.
+/// Runs `work` as one case of a property. See [`on_paused`].
 fn paused(work: impl Future<Output = color_eyre::Result<()>>) -> TestResult {
-    let ran = Builder::new_current_thread()
+    verdict(on_paused(work))
+}
+
+/// Runs `work` on a fresh runtime with paused time, under the hang guard,
+/// and returns its output. Each runtime starts its clock and its random
+/// order of `select!` branches again.
+fn on_paused<T>(work: impl Future<Output = color_eyre::Result<T>>) -> color_eyre::Result<T> {
+    let runtime = Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
-        .build()
-        .map_err(Report::from)
-        .and_then(|runtime| runtime.block_on(guarded(work))?);
-    ran.map_or_else(
+        .build()?;
+    runtime.block_on(guarded(work))?
+}
+
+/// The result of a property case that `checked` gives.
+fn verdict(checked: color_eyre::Result<()>) -> TestResult {
+    checked.map_or_else(
         |error| TestResult::error(format!("{error:?}")),
         |()| TestResult::passed(),
     )

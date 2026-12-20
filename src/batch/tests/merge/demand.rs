@@ -6,14 +6,13 @@ use super::erased::Erased;
 use super::script::{Attempt, Case, Key, Kind, Route};
 use super::subject::{Subject, Typed};
 use super::{GROUP_CAPACITY, MAX_WAIT, run_case};
-use crate::batch::tests::paused;
 use crate::batch::tests::probe::{Call, Log, PLAIN, Script, Step};
+use crate::batch::tests::{on_paused, paused, verdict};
 use crate::state::session::StageStatus;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{QuickCheck, TestResult};
 use std::num::NonZeroUsize;
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tokio::time::Instant;
 
 /// What a case did. The objects have no numbers, and the calls of one
@@ -39,26 +38,26 @@ struct Logged {
     at: Duration,
 }
 
-/// Demand never changes a group. A case and the same case with the route of
-/// every attempt changed have the same group members, the same flushed work,
-/// and the same outcomes, at the same times on a paused clock.
+/// Demand never changes a group. The property runs a case twice on a paused
+/// clock, and the second run changes the route of every attempt. Both runs
+/// give the same group members, flushed work, outcomes, and times.
 #[test]
 fn prop_demand_never_changes_a_group() {
-    QuickCheck::new().quickcheck(same_trace::<Typed> as fn(Case) -> TestResult);
+    QuickCheck::new().quickcheck((|case| same_trace::<Typed>(&case)) as fn(Case) -> TestResult);
 }
 
 /// [`prop_demand_never_changes_a_group`] through the batch of a language
 /// client.
 #[test]
 fn prop_erased_demand_never_changes_a_group() {
-    QuickCheck::new().quickcheck(same_trace::<Erased> as fn(Case) -> TestResult);
+    QuickCheck::new().quickcheck((|case| same_trace::<Erased>(&case)) as fn(Case) -> TestResult);
 }
 
-/// Two keys share one group flush of each definition, whatever their demand:
-/// two live keys, a live key and a deferred key, and two deferred keys. The
-/// first key has a message, an excise, or a timer. The second key runs two
-/// messages, as a reload of a deferred key does. Each member merges into the
-/// group, and no member flushes alone.
+/// Two keys share one group flush of each definition, whatever their demand.
+/// The test runs two live keys, a live key and a deferred key, and two
+/// deferred keys. The first key has a message, an excise, or a timer. The
+/// second key runs two messages, as a reload of a deferred key does. Each
+/// member merges into the group, and no member flushes alone.
 #[test]
 fn live_and_deferred_keys_share_a_group() -> Result<()> {
     let routes = [
@@ -125,28 +124,29 @@ fn a_drop_at_the_end_of_the_work_gives_one_trace() -> Result<()> {
     };
     // The order of an unbiased tie changes with each runtime.
     for run in 0_u8..16 {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()?;
-        let trace = runtime.block_on(trace::<Typed>(&case))?;
+        let trace = on_paused(trace::<Typed>(&case))?;
         let held = (trace.calls.iter()).any(|logged| logged.def == 0 && logged.call == Call::Made);
         ensure!(held, "run {run} dropped before its work held: {trace:#?}");
     }
     Ok(())
 }
 
-/// Checks [`prop_demand_never_changes_a_group`] for one case.
-fn same_trace<S: Subject>(case: Case) -> TestResult {
-    paused(async move {
-        let first = trace::<S>(&case).await?;
-        let second = trace::<S>(&case.flipped()).await?;
+/// Checks [`prop_demand_never_changes_a_group`] for one case. Each trace runs
+/// on its own runtime, so both start from the same clock. A case with fewer
+/// than two member places runs no attempt, so the property discards it.
+fn same_trace<S: Subject>(case: &Case) -> TestResult {
+    if case.capacity < 2 {
+        return TestResult::discard();
+    }
+    let first = on_paused(trace::<S>(case));
+    verdict(first.and_then(|first| {
+        let second = on_paused(trace::<S>(&case.flipped()))?;
         ensure!(
             first == second,
             "the demand changed the case:\n{first:#?}\n{second:#?}"
         );
         Ok(())
-    })
+    }))
 }
 
 /// Runs `case`, checks every oracle of the merger property, and returns its
