@@ -7,8 +7,10 @@
 //! alone, and check the log of every object.
 
 mod committed;
+mod demand;
 mod erased;
 mod examples;
+mod leaf;
 mod mock;
 mod oracle;
 mod script;
@@ -18,12 +20,15 @@ mod time;
 
 use super::super::{
     AttemptError, BatchConfigurationError, BatchSettings, Flushed, HoldingContext, RunView, Tables,
-    abort_run, attempt, clear_run, end_run, may_join, run_call, with_run_view,
+    attempt, with_run_view,
 };
-use super::probe::{Fault, HANDLER, Log, ProbeError};
+use super::probe::{Fault, Log, ProbeError};
 use super::{no_failed_end, paused};
-use crate::batch::attempt as batch_attempt;
+use crate::consumer::DemandType;
+use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::next_call;
+use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::run::{CallHandler, RunSource};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::consumer::middleware::timeout::run_with_timeout;
 use crate::consumer::startup::FlushBudget;
@@ -31,7 +36,8 @@ use crate::error::ErrorCategory;
 use crate::state::tests::support::UnavailableState;
 use crate::test_util::capture_events;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
-use futures::future::{join, join_all};
+use futures::future::{join, try_join_all};
+use leaf::{Leaf, Records, Scripted};
 use quickcheck::{QuickCheck, TestResult};
 use script::{Attempt, Case, Key, PARTITIONS};
 use serde_json::Value;
@@ -117,10 +123,10 @@ struct Harness<'a, S: Subject> {
 /// - A merger with one member never makes a group object. A group of one member
 ///   never runs.
 /// - No group passes its limit, and no member at its limit joins one.
-/// - An attempt that may not join a merger never reaches a group.
 /// - A member that leaves a group without a pre-flush before its flush ends the
 ///   group.
-/// - A clean run flushes at least one group.
+/// - A clean run flushes at least one group, whatever the demand of its
+///   attempts.
 ///
 /// The time and close rules:
 /// - No attempt passes the timeout plus three flush budgets.
@@ -153,7 +159,7 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
         // A broken rule can stop the merge task from ever ending a group, so
         // a probe's report ends the case immediately.
         let checked = select! {
-            checked = timeout(GUARD, run_case::<S>(&case, &log)) => {
+            checked = timeout(GUARD, async { run_case::<S>(&case, &log).await.map(drop) }) => {
                 checked.unwrap_or_else(|_| Err(eyre!("the case hung")))
             }
             () = log.violated() => Err(eyre!("{:?}", log.violations())),
@@ -175,7 +181,8 @@ fn isolation<S: Subject>(case: Case) -> TestResult {
 }
 
 /// Runs every key of `case`, closes the mergers, and checks every oracle.
-async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
+/// Returns what each attempt did.
+async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<Vec<Ended>> {
     let settings = BatchSettings {
         rows: case.keys.iter().map(|key| key.attempts.len()).sum(),
         flush_budget: FlushBudget::of(TIMEOUT, STALL)?,
@@ -190,7 +197,7 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
             registered.map(drop) == refused,
             "a max_wait with {capacity} member capacity registered"
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
     let (handles, tables, mergers) = registered?;
     let harness = Harness::<S> {
@@ -207,7 +214,7 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
         first += key.attempts.len();
         harness.run_key(key, start, &partitions[key.partition])
     });
-    let keys = join(join_all(keys), async {
+    let keys = join(try_join_all(keys), async {
         if let Some((partition, at)) = case.revoke {
             sleep(at).await;
             partitions[partition].request_shutdown();
@@ -221,12 +228,12 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
         join(keys, closing)
             .await
             .0
-            .0
+            .0?
             .into_iter()
             .flatten()
             .collect()
     } else {
-        let ended = keys.await.0.into_iter().flatten().collect();
+        let ended = keys.await.0?.into_iter().flatten().collect();
         mergers.close().await;
         ended
     };
@@ -242,13 +249,13 @@ async fn run_case<S: Subject>(case: &Case, log: &Log) -> Result<()> {
         subscription.is_some_and(|subscription| subscription.unused() == subscription.capacity()),
         "a member place stayed taken after the mergers closed"
     );
-    Ok(())
+    Ok(ended)
 }
 
 impl<S: Subject> Harness<'_, S> {
     /// Runs the attempts of one key in order. `first` is the id of its first
     /// attempt.
-    async fn run_key(&self, key: &Key, first: usize, partition: &Context) -> Vec<Ended> {
+    async fn run_key(&self, key: &Key, first: usize, partition: &Context) -> Result<Vec<Ended>> {
         let mut ended = Vec::with_capacity(key.attempts.len());
         for (offset, attempt) in key.attempts.iter().enumerate() {
             let id = first + offset;
@@ -258,7 +265,7 @@ impl<S: Subject> Harness<'_, S> {
             self.log.stage(id, session.clone(), attempt.status);
             let context = partition.sibling().with_session(session);
             let begun = Instant::now();
-            let ok = self.run_attempt(id, attempt, &context).await;
+            let ok = self.run_attempt(id, attempt, &context).await?;
             ended.push(Ended {
                 attempt: *attempt,
                 partition: key.partition,
@@ -267,102 +274,100 @@ impl<S: Subject> Harness<'_, S> {
                 at: Instant::now(),
             });
         }
-        ended
+        Ok(ended)
     }
 
-    /// Runs one attempt under the handler timeout of the timeout layer.
-    /// Returns whether it succeeded, and `None` when its future dropped. A
-    /// dropped run is cleared in the same way as the guard of the dedup
-    /// middleware clears it.
-    async fn run_attempt(&self, id: usize, attempt: &Attempt, context: &Context) -> Option<bool> {
-        let objects = self.handles;
-        let join = may_join(attempt.demand());
-        let handler = |index: usize| {
-            move |holding: HoldingContext<Context, ()>| {
-                HANDLER.scope((), async move {
-                    sleep(attempt.work).await;
-                    for def in (0..2).filter(|&def| attempt.uses[def]) {
-                        S::hold(&holding, objects, def, id, attempt.poison[def]).await?;
-                    }
-                    let failed = attempt.fails && index + 1 == attempt.calls;
-                    if failed { Err(FAILED) } else { Ok(()) }
-                })
-            }
-        };
+    /// Runs one attempt through the leaf handler, under the handler timeout
+    /// of the timeout layer. Returns whether it succeeded, and `None` when
+    /// its future dropped. A dropped run is cleared in the same way as the
+    /// guard of the dedup middleware clears it.
+    async fn run_attempt(
+        &self,
+        id: usize,
+        attempt: &Attempt,
+        context: &Context,
+    ) -> Result<Option<bool>> {
+        let handler = Scripted::<S>::new(id, *attempt, self.handles.clone());
+        let budget = self.settings.flush_budget;
+        let leaf = LeafHandler::with_tables(handler, self.tables.clone(), (), budget);
         let timed = async {
-            let floor = self.settings.flush_budget.get();
             let ended = if attempt.calls == 1 {
-                let work =
-                    batch_attempt(self.tables, &(), floor, join, context.clone(), handler(0));
-                run_with_timeout(TIMEOUT, context.clone(), work, "message").await
+                let work = leaf::single(&leaf, attempt, context.clone());
+                run_with_timeout(TIMEOUT, context.clone(), work, "message").await?
             } else {
-                self.run_calls(attempt.calls, context.clone(), handler, join)
+                self.run_calls(&leaf, Records::new(attempt)?, context.clone())
                     .await
             };
-            match ended {
+            Ok::<_, color_eyre::Report>(match ended {
                 Ok(flushed) => {
                     self.tables.post_flush(flushed.into_parts().1).await;
                     true
                 }
                 Err(_) => false,
-            }
+            })
         };
-        match attempt.drop {
+        Ok(match attempt.drop {
             Some(after) => select! {
-                ok = timed => Some(ok),
+                ok = timed => Some(ok?),
                 () = sleep(after) => {
                     if attempt.calls > 1 {
-                        clear_run(self.tables, context);
+                        leaf.clear(context);
                     }
                     None
                 }
             },
-            None => Some(timed.await),
-        }
+            None => Some(timed.await?),
+        })
     }
 
-    /// Runs `calls` calls of a run, then its end, as the dedup middleware
-    /// does, with the run timeout of the timeout layer. A failed call aborts
-    /// the run. The test has no handler stack, so it repeats how the timeout
-    /// layer times a run. `run_end_gets_the_rest_of_the_timeout` tests that
-    /// layer.
-    async fn run_calls<F, K>(
+    /// Runs the calls of the run of `source` through `leaf`, then its end, as
+    /// the dedup middleware does, with the run timeout of the timeout layer.
+    /// A failed call aborts the run. The test has no handler stack, so it
+    /// repeats how the timeout layer times a run.
+    /// `run_end_gets_the_rest_of_the_timeout` tests that layer.
+    async fn run_calls(
         &self,
-        calls: usize,
+        leaf: &Leaf<S, S::Tables>,
+        mut source: Records,
         context: Context,
-        handler: impl Fn(usize) -> K,
-        join: bool,
-    ) -> Outcome<S::Tables>
-    where
-        F: Future<Output = Result<(), ProbeError>>,
-        K: FnOnce(HoldingContext<Context, ()>) -> F,
-    {
+    ) -> Outcome<S::Tables> {
         with_run_view(&context, |gate: RunView<'_>| {
             gate.open_run();
         });
-        for index in 0..calls {
-            if index > 0 {
-                next_call(&context).await;
-            }
-            let limit = with_run_view(&context, |gate| gate.call_allowance(TIMEOUT));
-            let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
-            let id = Uuid::from_u128(index as u128);
-            let called = run_call(self.tables, &(), context.clone(), id, handler(index));
-            let called = run_with_timeout(limit, context.clone(), called, "message").await;
-            with_run_view(&context, |gate| gate.record_call(start.elapsed()));
-            if let Err(error) = called {
-                abort_run(self.tables, &context).await;
-                return Err(error);
-            }
+        let (head, id) = source.head();
+        let first = run_call(leaf, &context, (head, id), source.demand(0)).await?;
+        let mut ran = 1;
+        while let Some(record) = source.next().await {
+            next_call(&context).await;
+            run_call(leaf, &context, record, source.demand(ran)).await?;
+            ran += 1;
         }
         let limit = with_run_view(&context, |gate| gate.end_allowance(TIMEOUT));
-        let floor = self.settings.flush_budget.get();
-        let work = end_run(self.tables, &(), floor, join, context.clone(), ());
+        let work = leaf.end(context.clone(), &source, ran, first);
         run_with_timeout(limit.unwrap_or(TIMEOUT), context, work, "run").await
     }
 }
 
-/// Runs one attempt that may join a merger, on a fresh context.
+/// Runs one call of a run through `leaf`, with the run's call allowance. A
+/// failed call aborts the run.
+async fn run_call<S: Subject>(
+    leaf: &Leaf<S, S::Tables>,
+    context: &Context,
+    (record, id): (ConsumerRecord<Value>, Uuid),
+    demand: DemandType,
+) -> Outcome<S::Tables> {
+    let limit = with_run_view(context, |gate| gate.call_allowance(TIMEOUT));
+    let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
+    let called = leaf.call(context.clone(), record, id, demand);
+    let called = run_with_timeout(limit, context.clone(), called, "message").await;
+    with_run_view(context, |gate| gate.record_call(start.elapsed()));
+    if called.is_err() {
+        leaf.abort(context.clone()).await;
+    }
+    called
+}
+
+/// Runs one attempt on a fresh context, with no phase floor.
 async fn joined<T, Out, E, F, K>(
     tables: &T,
     call: K,

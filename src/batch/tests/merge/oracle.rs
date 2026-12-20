@@ -83,10 +83,6 @@ pub(super) fn check_objects<S: Subject>(case: &Case, ended: &[Ended], log: &Log)
 
     for (id, end) in ended.iter().enumerate() {
         let mine = |entry: &&Entry| entry.records.contains(&id);
-        if !end.attempt.eligible() {
-            let shared = entries.iter().filter(mine).find(|entry| group(entry));
-            ensure!(shared.is_none(), "ineligible attempt {id} reached a group");
-        }
         let after = |entry: &&Entry| !case.defs[entry.def].pre_flushes && entry.at > end.at;
         let late = entries.iter().filter(ok_flush).filter(mine).find(after);
         ensure!(

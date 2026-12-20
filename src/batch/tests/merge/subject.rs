@@ -2,12 +2,12 @@
 //! of a language client.
 
 use super::script::Case;
-use super::{Context, FAILED, fault};
+use super::{FAILED, fault};
 use crate::batch::set::Register;
 use crate::batch::tests::probe::{Log, Make, Open, Probe, ProbeError, limited};
 use crate::batch::{
     BatchConfigurationError, BatchSettings, Definition, FromAsyncFactory, FromFactory, Grouped,
-    HoldingContext, Mergers, Tables, batch, batch_async, register,
+    Mergers, Tables, batch, batch_async, register,
 };
 use crate::consumer::event_context::EventContext;
 
@@ -19,9 +19,9 @@ type Definitions = (
 );
 /// The path from a handler to the merger probes: a Rust batch, or the batch of
 /// a language client over a fake client object.
-pub(super) trait Subject {
+pub(super) trait Subject: 'static {
     /// The handles of the two definitions.
-    type Handles;
+    type Handles: Clone + Send + Sync + 'static;
 
     /// The tables of the two definitions.
     type Tables: Tables;
@@ -38,13 +38,13 @@ pub(super) trait Subject {
     ) -> Result<(Self::Handles, Self::Tables, Mergers), BatchConfigurationError>;
 
     /// Adds the record of attempt `id` to its object of definition `def`.
-    async fn hold(
-        holding: &HoldingContext<Context, ()>,
+    fn hold<C: EventContext>(
+        holding: &C,
         handles: &Self::Handles,
         def: usize,
         id: usize,
         poison: bool,
-    ) -> Result<(), ProbeError>;
+    ) -> impl Future<Output = Result<(), ProbeError>> + Send;
 }
 
 /// The merger probes as Rust batches.
@@ -69,8 +69,8 @@ impl Subject for Typed {
         register(definitions, settings)
     }
 
-    async fn hold(
-        holding: &HoldingContext<Context, ()>,
+    async fn hold<C: EventContext>(
+        holding: &C,
         (a, b): &Self::Handles,
         def: usize,
         id: usize,

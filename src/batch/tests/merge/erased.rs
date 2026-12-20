@@ -1,9 +1,9 @@
 //! The merger probes as the batch objects of a language client, over fake
 //! client objects with every method.
 
-use super::script::{Attempt, Case, Key, Route};
+use super::script::{Attempt, Case, Key, Kind, Route};
 use super::subject::Subject;
-use super::{Context, FAILED, GROUP_CAPACITY, MAX_WAIT, fault, in_groups, isolation, joined};
+use super::{FAILED, GROUP_CAPACITY, MAX_WAIT, fault, in_groups, isolation, joined};
 use crate::batch::erased::ErasedSet;
 use crate::batch::erased::{BatchMethods, DynBatch, DynFactory, ErasedDefinition, ErasedHandle};
 use crate::batch::set::Register;
@@ -13,11 +13,14 @@ use crate::batch::tests::probe::{
     Call, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
 use crate::batch::{
-    AsyncFactory, BatchConfigurationError, BatchSettings, Factory, HoldingContext, Mergers,
-    erased_handles, erased_set, register,
+    AsyncFactory, BatchConfigurationError, BatchSettings, Factory, Mergers, erased_handles,
+    erased_set, register,
 };
-use crate::consumer::event_context::DynEventContext;
+use crate::consumer::event_context::{DynEventContext, EventContext};
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
 use crate::state::session::StageStatus;
+use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::{Result, ensure};
 use futures::FutureExt;
 use futures::future::{join, ready};
@@ -85,14 +88,18 @@ impl Subject for Erased {
         Ok((erased_handles(handles), tables, mergers))
     }
 
-    async fn hold(
-        holding: &HoldingContext<Context, ()>,
+    /// Leases the object as [`DynEventContext::batch`] does, because a
+    /// handler of any context reaches it.
+    async fn hold<C: EventContext>(
+        holding: &C,
         handles: &Self::Handles,
         def: usize,
         id: usize,
         poison: bool,
     ) -> Result<(), ProbeError> {
-        let lease = DynEventContext::batch(holding, &handles[def.min(1)])
+        let session = (holding.state(Registered::new(LifecycleAccess))).map_err(|_| FAILED)?;
+        let lease = handles[def.min(1)]
+            .lease(&session.attempt_view())
             .await
             .map_err(|_| FAILED)?;
         let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Probe>>();
@@ -227,6 +234,7 @@ fn an_own_make_survives_a_failing_group_make() {
                 stage: Duration::from_millis(150),
                 status: StageStatus::Ready,
                 route: Route::Normal,
+                kind: Kind::Message,
                 drop: None,
             }],
         }],
