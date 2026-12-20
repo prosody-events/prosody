@@ -70,6 +70,10 @@ pub(crate) enum Settlement {
     /// the source, and discards the dirty overlay. This dispatch records no
     /// dedup id.
     Bypassed,
+
+    /// Only a new delivery of the source can finish the work. Settle abandons
+    /// the sources for every error category, as for a terminal error.
+    Abandoned,
 }
 
 /// How one settle ended.
@@ -193,8 +197,8 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 ///
 /// Every other result restores the stage first. A permanent failure then
 /// records dedup best-effort. A bypassed or transient result commits the
-/// source without dedup. A terminal result abandons the sources before
-/// classification.
+/// source without dedup. A terminal or abandoned result abandons the sources
+/// first.
 ///
 /// A final success without a complete stage breaks an invariant. The leaf
 /// stages every successful attempt, and it fails an attempt whose stage
@@ -214,9 +218,9 @@ where
     let settlement = T::settlement(result);
     let category = result.err().map(ClassifyError::classify_error);
     // A terminal error abandons the sources, and the events run again after
-    // redelivery. This check comes before the settlement, so a terminal error
-    // abandons also when a wrapper classifies it `Bypassed`.
-    if category == Some(ErrorCategory::Terminal) {
+    // redelivery. This check comes before the other settlements, so a
+    // terminal error abandons also when a wrapper classifies it `Bypassed`.
+    if category == Some(ErrorCategory::Terminal) || settlement == Settlement::Abandoned {
         abandon(handler, context, sources.abort()).await;
         return Settled::Abandoned;
     }

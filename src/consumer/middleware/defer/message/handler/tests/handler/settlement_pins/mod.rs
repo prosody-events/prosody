@@ -420,6 +420,8 @@ async fn reload_records_the_reloaded_marker_and_redelivery_filters() -> Result<(
     Ok(())
 }
 
+/// A failed step of a fire of the retry timer keeps the trigger.
+mod coverage;
 /// Only the commit hook removes a deferred message.
 mod hooks;
 /// A reload that fails permanently records the reloaded message's id with no

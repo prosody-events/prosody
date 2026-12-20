@@ -158,10 +158,10 @@ where
             TimerDeferContext::new(context, self.store.clone(), trigger.key.clone());
 
         match trigger.timer_type {
-            TimerType::DeferredTimer => {
-                self.handle_deferred_timer(wrapped_context, trigger, demand_type)
-                    .await
-            }
+            TimerType::DeferredTimer => self
+                .handle_deferred_timer(wrapped_context, trigger, demand_type)
+                .await
+                .map_err(DeferError::uncovered),
             TimerType::Application => {
                 self.handle_application_timer(wrapped_context, trigger, demand_type)
                     .await
@@ -276,11 +276,15 @@ where
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
             Err(DeferError::Rejected(_, never)) => match *never {},
+            // A failed step of a fire of the queue's retry timer: the trigger
+            // must fire again, so settle never commits it.
+            Err(DeferError::Uncovered(_)) => Settlement::Abandoned,
             // `Deferred`/`NoInner` — parked for retry / queued behind /
             // orphan cleanup: the outcome lives in the defer queue, so
-            // nothing here may stage or record. The error rows are the defer
-            // layer's own rescue failing (store/timer/loader/backoff
-            // computation) — a layer failure, never the event's outcome.
+            // nothing here may stage or record. The error rows are a failed
+            // step of the defer layer on a live event (store/timer/loader/
+            // backoff computation) — a layer failure, never the event's
+            // outcome.
             Ok(TimerDeferOutput::Deferred(_) | TimerDeferOutput::NoInner)
             | Err(
                 DeferError::Store(_)

@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use tracing::debug;
 use uuid::Uuid;
 
-use super::{Completed, MessageDeferHandler, MessageDeferOutput, Reload};
+use super::{Completed, HandlerResult, MessageDeferHandler, MessageDeferOutput, Reload};
 use crate::EventIdentity;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -100,7 +100,7 @@ where
     }
 }
 
-impl<T, M, L, D> FallibleHandler for MessageDeferHandler<T, M, L, D>
+impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
 where
     T: FallibleHandler<Payload = L::Payload>,
     M: MessageDeferStore,
@@ -108,61 +108,16 @@ where
     D: DeferralDecider,
     L::Payload: EventIdentity,
 {
-    type Error = DeferError<M::Error, T::Error, L::Error, Completed>;
-    /// Encodes the inner's outcome; drives apply-hook routing. See
-    /// [`MessageDeferOutput`] and the module-level apply-hooks section.
-    type Output = MessageDeferOutput<T::Output, T::Error>;
-    type Payload = T::Payload;
-
-    async fn on_message<C>(
-        &self,
-        context: C,
-        message: ConsumerMessage<T::Payload>,
-        demand_type: DemandType,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        C: EventContext<Payload = T::Payload>,
-    {
-        self.handle::<OnMessage, _>(context, message, demand_type)
-            .await
-    }
-
-    /// Processes an excise record with the message defer policy.
-    async fn on_excise<C>(
-        &self,
-        context: C,
-        message: ConsumerMessage<()>,
-        demand_type: DemandType,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        C: EventContext<Payload = Self::Payload>,
-    {
-        self.handle::<OnExcise, _>(context, message, demand_type)
-            .await
-    }
-
-    /// Keeps each deferred-message trigger inside this middleware.
-    ///
-    /// An empty queue returns `NoInner`. It does not enter the application
-    /// timer path. This rule preserves the reload identity across attempts.
-    async fn on_timer<C>(
+    /// Reloads the queue head of the key of the retry timer `trigger`, alone.
+    async fn reload_head<C>(
         &self,
         context: C,
         trigger: Trigger,
         demand_type: DemandType,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> HandlerResult<MessageDeferOutput<T::Output, T::Error>, T, M, L>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        if trigger.timer_type != TimerType::DeferredMessage {
-            return self
-                .handler
-                .on_timer(context, trigger, demand_type)
-                .await
-                .map(MessageDeferOutput::Inner)
-                .map_err(DeferError::Handler);
-        }
-
         let message_key = &trigger.key;
 
         debug!(
@@ -242,6 +197,76 @@ where
             }
         }
     }
+}
+
+impl<T, M, L, D> FallibleHandler for MessageDeferHandler<T, M, L, D>
+where
+    T: FallibleHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: EventIdentity,
+{
+    type Error = DeferError<M::Error, T::Error, L::Error, Completed>;
+    /// Encodes the inner's outcome; drives apply-hook routing. See
+    /// [`MessageDeferOutput`] and the module-level apply-hooks section.
+    type Output = MessageDeferOutput<T::Output, T::Error>;
+    type Payload = T::Payload;
+
+    async fn on_message<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<T::Payload>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        self.handle::<OnMessage, _>(context, message, demand_type)
+            .await
+    }
+
+    /// Processes an excise record with the message defer policy.
+    async fn on_excise<C>(
+        &self,
+        context: C,
+        message: ConsumerMessage<()>,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = Self::Payload>,
+    {
+        self.handle::<OnExcise, _>(context, message, demand_type)
+            .await
+    }
+
+    /// Keeps each deferred-message trigger inside this middleware.
+    ///
+    /// An empty queue returns `NoInner`. It does not enter the application
+    /// timer path. This rule preserves the reload identity across attempts.
+    /// A failed step of the layer is [`DeferError::Uncovered`].
+    async fn on_timer<C>(
+        &self,
+        context: C,
+        trigger: Trigger,
+        demand_type: DemandType,
+    ) -> Result<Self::Output, Self::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        if trigger.timer_type != TimerType::DeferredMessage {
+            return self
+                .handler
+                .on_timer(context, trigger, demand_type)
+                .await
+                .map(MessageDeferOutput::Inner)
+                .map_err(DeferError::Handler);
+        }
+
+        self.reload_head(context, trigger, demand_type)
+            .await
+            .map_err(DeferError::uncovered)
+    }
 
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
     where
@@ -257,12 +282,11 @@ where
         //   (retry coming)
         // - Handler(e):     inner ran and surfaced an error    -> after_commit(Err)
         // - Rejected(e, c): remove the message, then           -> after_commit(Err)
-        // - Store/Timer/Loader: a step of the defer layer failed. Suppress the inner
-        //   hook, also when the inner ran on this dispatch. The outer retry repeats a
-        //   transient failure, and every other failure is terminal and abandons the
-        //   event (see `DeferError::classify_error`). The queue keeps its trigger
-        //   either way, so its safety never depends on a hook. Apply hooks are
-        //   best-effort: see the `FallibleHandler::after_commit` docs.
+        // - Store/Timer/Loader/Uncovered: a step of the defer layer failed. Suppress
+        //   the inner hook, also when the inner ran on this dispatch. A failed step of
+        //   a fire never commits its trigger (see `DeferError::Uncovered`), so the
+        //   safety of the queue never depends on a hook. Apply hooks are best-effort:
+        //   see the `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;

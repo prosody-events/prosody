@@ -51,9 +51,9 @@ pub(crate) struct Fire<'a> {
 /// How one run attempt of a fire ended.
 ///
 /// `Settle` never holds a transient error. The defer layer returns each
-/// transient error, and each nonterminal failed write of its own, through
-/// [`Again::Alone`]. The retry loop of the single reload then owns it. A
-/// terminal failed write of the layer abandons the fire.
+/// transient error, and each transient failed step of its own, through
+/// [`Again::Alone`]. The retry loop of the single reload then owns it. Any
+/// other failed step of the layer abandons the fire.
 pub(crate) enum Fired<O, E> {
     /// The fire has one result. Settle takes it with the trigger as its only
     /// source. An error is only the permanent error of the head, with its

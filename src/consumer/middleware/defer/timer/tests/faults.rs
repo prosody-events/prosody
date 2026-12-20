@@ -148,6 +148,7 @@ pub(super) async fn execute_faulted(
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
         }
         passes.push(Pass {
+            fired: kind == TimerType::DeferredTimer,
             consumed,
             committed,
             covered_at_settle,

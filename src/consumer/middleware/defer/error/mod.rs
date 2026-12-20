@@ -69,6 +69,13 @@ where
     /// Error encoding/decoding compact time values.
     #[error("compact time error: {0:#}")]
     CompactTime(CompactDateTimeError),
+
+    /// A failed step of the layer during a fire of the queue's own retry
+    /// timer. The fire holds the trigger that covers the queue, so the event
+    /// must never commit: Prosody retries a transient step, and abandons the
+    /// event otherwise. Only [`DeferError::uncovered`] makes it.
+    #[error("{0:#}")]
+    Uncovered(Box<Self>),
 }
 
 /// Errors that can occur during defer middleware initialization.
@@ -119,21 +126,37 @@ where
     L: StdError + ClassifyError + Send + Sync + 'static,
     K: Debug + Send,
 {
-    /// A handler error keeps its own category. A failed step of the defer
-    /// layer itself is never a rejection of the event: it retries when it is
-    /// transient, and it is terminal otherwise. So the event never commits
-    /// while the queue can lack its retry timer.
+    /// Each error takes the category of its source. An
+    /// [`Uncovered`](DeferError::Uncovered) step is transient or terminal,
+    /// never permanent.
     fn classify_error(&self) -> ErrorCategory {
-        let step = match self {
-            Self::Handler(error) | Self::Rejected(error, _) => return error.classify_error(),
+        match self {
             Self::Store(error) => error.classify_error(),
+            Self::Handler(error) | Self::Rejected(error, _) => error.classify_error(),
             Self::Timer(error) => error.classify_error(),
             Self::Loader(error) => error.classify_error(),
             Self::CompactTime(error) => error.classify_error(),
-        };
-        match step {
-            ErrorCategory::Transient => ErrorCategory::Transient,
-            ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
+            Self::Uncovered(step) => match step.classify_error() {
+                ErrorCategory::Transient => ErrorCategory::Transient,
+                ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
+            },
+        }
+    }
+}
+
+impl<S, H, L, K> DeferError<S, H, L, K>
+where
+    S: StdError + ClassifyError + Send + Sync + 'static,
+    H: StdError + ClassifyError + Send,
+    L: StdError + ClassifyError + Send + Sync + 'static,
+    K: Debug + Send,
+{
+    /// Marks a failed step of the layer as a step of a fire of the queue's own
+    /// retry timer. A handler error stays as it is.
+    pub(in crate::consumer::middleware::defer) fn uncovered(self) -> Self {
+        match self {
+            Self::Handler(_) | Self::Rejected(..) | Self::Uncovered(_) => self,
+            step => Self::Uncovered(Box::new(step)),
         }
     }
 }

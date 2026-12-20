@@ -15,24 +15,35 @@ impl ClassifyError for TestError {
 /// A `DeferError` whose completion `()` can build each variant.
 type Error = DeferError<TestError, TestError, TestError, ()>;
 
-/// A handler error keeps its category, for every category. A failed step of
-/// the layer retries only when it is transient, and is terminal otherwise.
+/// Each error takes the category of its source, for every category.
+/// `uncovered` keeps a handler error, and marks a failed step, which is then
+/// transient or terminal, never permanent.
 #[test]
-fn handler_errors_keep_their_category_and_failed_steps_never_reject() {
+fn errors_keep_their_category_and_uncovered_steps_never_reject() {
     for &category in ErrorCategory::VARIANTS {
         let step = match category {
             ErrorCategory::Transient => ErrorCategory::Transient,
             ErrorCategory::Permanent | ErrorCategory::Terminal => ErrorCategory::Terminal,
         };
-        let cases = [
-            (Error::Handler(TestError(category)), category),
-            (Error::Rejected(TestError(category), ()), category),
-            (Error::Store(TestError(category)), step),
-            (Error::Timer(Box::new(TestError(category))), step),
-            (Error::Loader(TestError(category)), step),
+        let handlers = [
+            Error::Handler(TestError(category)),
+            Error::Rejected(TestError(category), ()),
         ];
-        for (error, expected) in cases {
-            assert_eq!(error.classify_error(), expected, "{error:?}");
+        for error in handlers {
+            assert_eq!(error.classify_error(), category, "{error:?}");
+            let error = error.uncovered();
+            assert!(!matches!(error, Error::Uncovered(_)), "{error:?}");
+            assert_eq!(error.classify_error(), category, "{error:?}");
+        }
+        let steps = [
+            Error::Store(TestError(category)),
+            Error::Timer(Box::new(TestError(category))),
+            Error::Loader(TestError(category)),
+        ];
+        for error in steps {
+            assert_eq!(error.classify_error(), category, "{error:?}");
+            let error = error.uncovered().uncovered();
+            assert_eq!(error.classify_error(), step, "{error:?}");
         }
     }
     for error in [
@@ -40,6 +51,12 @@ fn handler_errors_keep_their_category_and_failed_steps_never_reject() {
         CompactDateTimeError::PastDateTime,
     ] {
         let error = Error::CompactTime(error);
+        assert_eq!(
+            error.classify_error(),
+            ErrorCategory::Permanent,
+            "{error:?}"
+        );
+        let error = error.uncovered();
         assert_eq!(error.classify_error(), ErrorCategory::Terminal, "{error:?}");
     }
 }

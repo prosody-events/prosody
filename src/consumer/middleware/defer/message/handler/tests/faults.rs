@@ -159,6 +159,7 @@ pub(super) async fn execute_faulted(
             harness.capture().record_clear(&key, time);
         }
         passes.push(Pass {
+            fired: trigger.is_some(),
             consumed,
             committed,
             covered_at_settle,

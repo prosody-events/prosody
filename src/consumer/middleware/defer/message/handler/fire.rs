@@ -146,15 +146,17 @@ where
 
     /// Answers a run attempt of the fire of `key` after a step of this layer
     /// failed with `error`. Each of `results` and the error get `after_abort`.
-    /// A terminal error abandons the fire, so the trigger stays and fires
-    /// again after redelivery. Any other error runs the fire as a single
-    /// reload, whose retry loop repeats the step.
+    /// A step error becomes [`DeferError::Uncovered`]. A terminal error
+    /// abandons the fire, so the trigger stays and fires again after
+    /// redelivery. A transient error runs the fire as a single reload, whose
+    /// retry loop repeats the step.
     fn failed(
         &self,
         key: &Key,
         mut results: Calls<T::Output, T::Error, M::Error, L::Error>,
         error: DeferError<M::Error, T::Error, L::Error, Completed>,
     ) -> FiredBy<T, M, L> {
+        let error = error.uncovered();
         if error.classify_error() == ErrorCategory::Terminal {
             results.push(Err(error));
             return Fired::Abandoned(results);
@@ -320,9 +322,10 @@ where
     }
 
     /// Emits the timer events of a run attempt that resolves its firing: a
-    /// result that settles after a call, or an abandoned attempt with call
-    /// results. An attempt that settles nothing emits none, because the
-    /// attempt after it resolves the firing.
+    /// result that settles after a call, or an attempt that a terminal
+    /// handler error abandoned. Any other attempt emits none, because a later
+    /// attempt resolves the firing. A failed step of the layer abandons the
+    /// fire before it resolves, so the fire after redelivery reports it.
     fn report(&self, trigger: &Trigger, demand: DemandType, fired: &FiredBy<T, M, L>) {
         let error = match fired {
             Fired::Settle(Ok(MessageDeferOutput::Reloaded(_))) => None,

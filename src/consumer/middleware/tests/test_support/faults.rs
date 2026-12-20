@@ -269,6 +269,8 @@ impl<E: ClassifyError> ClassifyError for FailableStoreError<E> {
 /// settlement boundary. An aborted pass must leave `head` unchanged.
 #[derive(Debug)]
 pub struct Pass {
+    /// Whether the source is a fire of the key's retry timer, not a live event.
+    pub fired: bool,
     pub consumed: Option<FaultKind>,
     pub committed: bool,
     pub covered_at_settle: bool,
@@ -277,12 +279,17 @@ pub struct Pass {
 
 /// Checks each settlement and the required redelivery. A committed source
 /// leaves its key's queue empty or covered, whatever fault the pass consumed.
+/// A live event that consumed a permanent fault commits.
 pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
     use color_eyre::eyre::ensure;
     for (index, pass) in passes.iter().enumerate() {
         ensure!(
             !pass.committed || pass.covered_at_settle,
             "A committed source must be covered_at_settle: {passes:?}"
+        );
+        ensure!(
+            pass.fired || pass.consumed != Some(FaultKind::Permanent) || pass.committed,
+            "A live event that consumed a permanent fault commits: {passes:?}"
         );
         ensure!(
             pass.committed || passes.get(index + 1).is_some_and(|next| next.committed),
