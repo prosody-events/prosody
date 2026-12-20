@@ -22,7 +22,9 @@
 //! next batch. Evidence that no transaction can give stops recovery, keeps
 //! the decision, and stops the partition.
 
+use crate::SegmentId;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::coordinator::Coordinator;
 use crate::decision::store::{
     DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
 };
@@ -32,12 +34,15 @@ use crate::loader::{Outcome, OutcomeError, RawRecord};
 use crate::producer::transaction::{
     CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, SendError, Transactions,
 };
+use crate::state::manager::Recover;
 use crate::state::resume::ResumeError;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
+use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
+use std::convert::Infallible;
 use std::error::Error;
-use std::future::Future;
+use std::future::{Future, ready};
 use std::mem::replace;
 use std::sync::Arc;
 use thiserror::Error;
@@ -52,7 +57,7 @@ const OPEN: Step<'static> = Step {
     action: "read the pending batch of a partition",
     key: None,
     collection: None,
-    on_rejection: "The partition processes no events. Check the deduplication table.",
+    on_rejection: "The partition processes no events. Check its row in the pending_sends table.",
 };
 
 /// The step that proves the Kafka outcome of a decided batch.
@@ -71,6 +76,32 @@ const RESEND: Step<'static> = Step {
     collection: None,
     on_rejection: "Recovery stops and keeps the decision. The partition processes no events.",
 };
+
+/// A coordinator holds the writer of a row that its assignment read and found
+/// idle, so its partition has no pending batch.
+impl<F, O, S> Recover for Coordinator<F, O, S>
+where
+    F: Factory,
+    O: Ownership + Clone + 'static,
+    S: DecisionStore,
+{
+    type Error = Infallible;
+
+    fn recover<'a, C, D, T>(
+        &'a self,
+        _cell: &'a C,
+        _segment: SegmentId,
+        _dedup: &'a D,
+        _timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send + 'a
+    where
+        C: CellStore,
+        D: DeduplicationStore,
+        T: TriggerStore,
+    {
+        ready(Ok(()))
+    }
+}
 
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {

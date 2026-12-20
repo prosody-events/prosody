@@ -11,9 +11,11 @@
 
 mod admission;
 mod provider;
+mod recover;
 
 use admission::{AdmissionScope, admission_step};
 pub use provider::{StateAcquireError, StateManagerProvider};
+pub(crate) use recover::Recover;
 #[cfg(test)]
 mod tests;
 
@@ -162,9 +164,9 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// An interrupted event can leave a Staged row and provisional cells in a
     /// collection. This happens when a stage of the event touched the
     /// collection and no promote or restore resolved it. Admission reads the
-    /// marker rows of every discovered collection and decides each Staged row. A Committed
-    /// row with the same stage id certifies a version 2 row. The old commit
-    /// point certifies a version 1 row.
+    /// marker rows of every discovered collection and decides each Staged row.
+    /// A Committed row with the same stage id certifies a version 2 row. The
+    /// old commit point certifies a version 1 row.
     ///
     /// - A certified row promotes, registered or not.
     /// - An uncertified row in a registered collection aborts with the registry
@@ -183,6 +185,23 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
         timers: &'a TimerManager<T>,
         shutdown: &'a watch::Receiver<ShutdownPhase>,
     ) -> impl Future<Output = Admission> + Send + use<'a, Self, T>
+    where
+        T: TriggerStore;
+
+    /// The error that stops the partition at [`Self::recover`].
+    type RecoverError: Error + Send + Sync + 'static;
+
+    /// Finishes the transactional batch that an earlier owner of the
+    /// partition decided and did not finish. See [`Recover`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Self::RecoverError`] when the batch cannot finish. The
+    /// partition must then process no events.
+    fn recover<'a, T>(
+        &'a self,
+        timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::RecoverError>> + Send + use<'a, Self, T>
     where
         T: TriggerStore;
 }
@@ -274,9 +293,10 @@ where
 
 impl<B, L> PartitionStateManager for StateManager<B, L>
 where
-    B: StateBackend,
+    B: StateBackend<Transactional: Recover>,
     L: Clone + Send + Sync + 'static,
 {
+    type RecoverError = <B::Transactional as Recover>::Error;
     type Session = KeyedStateSession<B, L>;
 
     fn session(
@@ -331,6 +351,19 @@ where
             Ok(_) => Admission::Fresh,
             Err(admission) => admission,
         }
+    }
+
+    fn recover<'a, T>(
+        &'a self,
+        timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::RecoverError>> + Send + use<'a, B, L, T>
+    where
+        T: TriggerStore,
+    {
+        let inner = &*self.inner;
+        inner
+            .transactional
+            .recover(&inner.cell, inner.segment_id, &inner.dedup, timers)
     }
 }
 
