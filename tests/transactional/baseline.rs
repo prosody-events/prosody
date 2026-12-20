@@ -10,6 +10,10 @@
 //! may exist for these workloads. The run also measures throughput and the
 //! p99 visibility of the output to a `read_committed` reader.
 //!
+//! The timed window starts at the first settle, so topic creation and the
+//! consumer group join stay outside it. A discarded warm-up run first opens
+//! the connections and prepares the statements of the process.
+//!
 //! The record count comes from `INTEGRATION_TESTS`. Run the measurement alone
 //! on the machine, so that other tests do not change its times. Set
 //! `PROSODY_LOG=transactional=info` to see the numbers.
@@ -178,13 +182,14 @@ impl ClassifyError for WriterError {
     }
 }
 
-/// Measures each workload in turn. Ordinary sends, an empty flush, and a held
-/// send add no Kafka transaction.
+/// Measures each workload in turn, after a warm-up run that it discards.
+/// Ordinary sends, an empty flush, and a held send add no Kafka transaction.
 #[test]
 fn baseline_adds_no_transactions() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let records = integration_test_count_or(RECORDS);
+        Box::pin(measure(Workload::Held, RECORDS)).await?;
         for workload in [Workload::Ordinary, Workload::Empty, Workload::Held] {
             let measurement = Box::pin(measure(workload, records)).await?;
             info!(
