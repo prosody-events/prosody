@@ -201,7 +201,7 @@ async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
     let relation = SpanRelation::default();
     process_event(event, &handler, services, IDENTITY, relation).await;
 
-    tally.check_commits(0, |_| Vec::new())?;
+    tally.check_commits(0, heals, |_| Vec::new())?;
     let source = reload.unwrap_or_else(|| timer_source(segment, &key, original));
     tally.check(1, |_| heals - 1, |_| source)?;
     if let Some(id) = reload {

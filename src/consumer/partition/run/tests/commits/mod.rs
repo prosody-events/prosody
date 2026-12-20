@@ -18,6 +18,7 @@ use std::sync::Arc;
 use color_eyre::eyre::{Result, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::COUNT;
@@ -96,6 +97,8 @@ struct Tally {
     calls: Arc<Mutex<Vec<usize>>>,
     /// What each commit of the committing call saw.
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Notified at the crash point of the committing call.
+    crashed: Arc<Notify>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection and sends
@@ -112,13 +115,24 @@ struct Publisher {
 }
 
 impl Tally {
-    /// Checks what each commit of the call of the event at `at` saw. The
-    /// commit retired the events of `retired(attempt)`. The broker confirmed
-    /// the record of each earlier event, and one copy of its own record for
-    /// each attempt of the call.
-    fn check_commits(&self, at: usize, retired: impl Fn(usize) -> Vec<usize>) -> Result<()> {
+    /// Checks that `commits` commits of the call of the event at `at`
+    /// returned, and what each saw. The commit retired the events of
+    /// `retired(attempt)`. The broker confirmed the record of each earlier
+    /// event, and one copy of its own record for each attempt of the call.
+    fn check_commits(
+        &self,
+        at: usize,
+        commits: usize,
+        retired: impl Fn(usize) -> Vec<usize>,
+    ) -> Result<()> {
         let own = u8::try_from(at)?;
-        for seen in self.seen.lock().iter() {
+        let seen = self.seen.lock();
+        ensure!(
+            seen.len() == commits,
+            "{} commits returned, expected {commits}",
+            seen.len()
+        );
+        for seen in seen.iter() {
             let expected = retired(seen.attempt);
             ensure!(
                 seen.retired == expected,
@@ -219,6 +233,7 @@ impl Publisher {
             published: self.tally.producer.published(),
         });
         if self.plan.crash && attempt == 1 {
+            self.tally.crashed.notify_one();
             pending::<()>().await;
         }
         if attempt < self.plan.heals {
