@@ -6,9 +6,9 @@ use crate::timers::datetime::CompactDateTimeError;
 use crate::{Offset, Partition, Topic};
 use rdkafka::error::KafkaError;
 use std::fmt::{self, Display, Formatter};
+use std::io;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::task::JoinError;
 
 /// The coordinates of one output. A report names them, never a payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +33,8 @@ pub(crate) enum Reason {
     Missing,
     /// A destination topic has another Kafka id, or no longer exists.
     TopicChanged,
-    /// Kafka deleted a saved offset, or the log ends before it.
+    /// The log no longer holds a saved offset. Kafka deleted it, or the log
+    /// ends before it.
     Truncated,
     /// The recovery deadline of the decision passed.
     Expired,
@@ -67,9 +68,13 @@ pub(crate) enum OutcomeError {
     #[error("cannot read the clock for the recovery deadline: {0:#}")]
     Clock(#[from] CompactDateTimeError),
 
-    /// A blocking read task did not finish.
-    #[error("a blocking read of the outcome did not finish: {0:#}")]
-    Task(#[from] JoinError),
+    /// The thread for the reads did not start.
+    #[error("failed to start the thread that reads the Kafka outcome: {0:#}")]
+    Thread(Arc<io::Error>),
+
+    /// The reads stopped with no answer, or the reader closed.
+    #[error("the reads of the Kafka outcome stopped with no answer")]
+    Closed,
 
     /// Failed to retrieve the hostname for the consumer client id.
     #[error("failed to get hostname: {0:#}")]
@@ -89,7 +94,7 @@ impl Display for Reason {
             Self::Mismatch => "the record at the saved offset has another identity",
             Self::Missing => "no record exists at the saved offset",
             Self::TopicChanged => "the topic has another Kafka id or no longer exists",
-            Self::Truncated => "Kafka deleted the saved offset",
+            Self::Truncated => "the log no longer holds the saved offset",
             Self::Expired => "the recovery deadline passed",
         })
     }
@@ -101,7 +106,7 @@ impl ClassifyError for OutcomeError {
             Self::Stopped { .. } => ErrorCategory::Permanent,
             Self::Kafka(error) => error.classify_error(),
             Self::Clock(error) => error.classify_error(),
-            Self::Task(_) => ErrorCategory::Transient,
+            Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
             Self::Hostname(_) => ErrorCategory::Terminal,
         }
     }

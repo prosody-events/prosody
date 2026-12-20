@@ -81,7 +81,17 @@ impl TestTransaction {
     ///
     /// Returns an error when the broker rejects a record.
     pub(super) async fn send(&self, records: Vec<RawRecord>) -> Result<Vec<Written>> {
-        try_join_all(records.into_iter().map(|record| self.write(record))).await
+        try_join_all(records.into_iter().map(|record| self.write(record, true))).await
+    }
+
+    /// Writes `record` with no `record-id` header. The identity in the
+    /// returned [`Written`] is one that the record does not carry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the broker rejects the record.
+    pub(super) async fn send_without_id(&self, record: RawRecord) -> Result<Written> {
+        self.write(record, false).await
     }
 
     /// Commits the transaction.
@@ -118,13 +128,16 @@ impl TestTransaction {
         Ok(())
     }
 
-    /// Writes one record, and returns it with its offset.
-    async fn write(&self, record: RawRecord) -> Result<Written> {
+    /// Writes one record, and returns it with its offset. The record carries
+    /// its new identity in a `record-id` header when `identify` is true.
+    async fn write(&self, record: RawRecord, identify: bool) -> Result<Written> {
         let id = RecordId::fresh();
         let mut stored = record;
-        stored
-            .headers
-            .push((RECORD_ID_HEADER.into(), Some(id.as_str().as_bytes().into())));
+        if identify {
+            stored
+                .headers
+                .push((RECORD_ID_HEADER.into(), Some(id.as_str().as_bytes().into())));
+        }
 
         let headers = stored
             .headers

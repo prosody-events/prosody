@@ -13,6 +13,7 @@ use super::*;
 use crate::test_util::ModelProperty;
 use color_eyre::Result;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
+use std::cell::Cell;
 
 /// The most partitions of one case.
 const PARTITIONS: usize = 3;
@@ -93,11 +94,11 @@ fn matches_model(case: Case) -> Result<bool> {
         color_eyre::eyre::bail!("a case always has an output");
     };
 
-    let proof = prove(&targets, &logs);
+    let cut = Cell::new(false);
+    let proof = prove(&targets, &logs, &cut);
     let expected = logs.expected();
-    let cut = logs.committed_cut.is_some() || logs.uncommitted_cut.is_some();
     Ok(match (&proof, expected) {
-        (Ok(Outcome::Unresolved), _) => cut,
+        (Ok(Outcome::Unresolved), _) => cut.get(),
         (Ok(outcome), Ok(expected)) => *outcome == expected,
         (Err(_), Err(expected)) => reason(&proof) == Some(expected),
         _ => false,
@@ -105,21 +106,25 @@ fn matches_model(case: Case) -> Result<bool> {
 }
 
 /// Proves the outcome from the reads of the model logs, as
-/// [`read::outcome`](super::super::read) does after its offset checks.
-fn prove(targets: &Arc<Targets>, logs: &Logs) -> Result<Outcome, OutcomeError> {
+/// [`read::outcome`](super::super::read) does after its offset checks. Sets
+/// `cut` when a read stops at its cut.
+fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Outcome, OutcomeError> {
     conclude(
         targets,
-        |pass| drive(pass, logs.events(targets, true), logs.committed_cut),
-        |pass| drive(pass, logs.events(targets, false), logs.uncommitted_cut),
+        |pass| drive(pass, logs.events(targets, true), logs.committed_cut, cut),
+        |pass| drive(pass, logs.events(targets, false), logs.uncommitted_cut, cut),
     )
 }
 
 /// Applies `events` to `pass` until every output has evidence. A cut stops
-/// the read before event `cut`, and returns `None` as a timeout does.
+/// the read before event `at`, sets `cut`, and returns `None` as a timeout
+/// does. A read that ends with no cut and no evidence also returns `None`,
+/// which the property rejects.
 fn drive<P: Pass>(
     mut pass: P,
     events: Vec<Event>,
-    cut: Option<u8>,
+    at: Option<u8>,
+    cut: &Cell<bool>,
 ) -> Result<Option<P>, OutcomeError> {
     let partitions = PARTITIONS;
     let done = |pass: &P| (0..partitions).all(|index| pass.done(index));
@@ -127,7 +132,8 @@ fn drive<P: Pass>(
         if done(&pass) {
             return Ok(Some(pass));
         }
-        if cut.is_some_and(|cut| count >= usize::from(cut)) {
+        if at.is_some_and(|at| count >= usize::from(at)) {
+            cut.set(true);
             return Ok(None);
         }
         match event {

@@ -12,6 +12,7 @@ use color_eyre::eyre::{bail, eyre};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use std::sync::OnceLock;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 /// How long one proof that must finish waits for its reads.
@@ -77,7 +78,7 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             let Some(&Written { offset, .. }) = aborted.first() else {
                 bail!("the fixture returned no record");
             };
-            let (_, end) = log_end(topic, 0)?;
+            let (_, end) = log_end(topic, 0).await?;
             assert_eq!(
                 end,
                 offset + 2,
@@ -164,8 +165,36 @@ async fn an_open_transaction_is_unresolved() -> Result<()> {
     .await
 }
 
-/// Mixed evidence, another identity, a missing record, a truncated log, a
-/// changed topic, and an expired deadline each stop the proof.
+/// A dropped proof stops its reads and returns its permit long before its
+/// wait ends.
+#[tokio::test]
+async fn a_dropped_proof_stops_its_reads() -> Result<()> {
+    with_topic(&format!("outcome_{}", Uuid::new_v4()), 1, async |name| {
+        let topic = Topic::from(name);
+        let reader = reader()?;
+        let open = TestTransaction::begin(LONG_TIMEOUT).await?;
+        let written = open
+            .send(vec![raw(topic, 0, Some(b"a"), Some(b"1"))])
+            .await?;
+        let targets = batch(&written)?;
+
+        let ids = ids();
+        let proof = reader.prove(&targets, &ids, LONG_TIMEOUT);
+        if timeout(SHORT_WAIT, proof).await.is_ok() {
+            bail!("an open transaction ended its proof");
+        }
+        let permits = timeout(WAIT, reader.proofs.acquire_many(u32::try_from(PROOFS)?))
+            .await
+            .map_err(|_| eyre!("the dropped proof kept its permit"))??;
+        drop(permits);
+        open.abort().await
+    })
+    .await
+}
+
+/// Mixed evidence, another identity or none in either log, a missing record,
+/// a truncated log, a changed topic, and an expired deadline each stop the
+/// proof.
 #[tokio::test]
 async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
     with_topic(
@@ -185,6 +214,11 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 .send(vec![raw(topic, 0, Some(b"b"), Some(b"2"))])
                 .await?;
             second.abort().await?;
+            let third = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let bare = third
+                .send_without_id(raw(topic, 0, Some(b"c"), Some(b"3")))
+                .await?;
+            third.abort().await?;
             let (Some(a), Some(b)) = (committed.first(), aborted.first()) else {
                 bail!("the fixture returned no record");
             };
@@ -197,6 +231,10 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                     Reason::Mixed,
                 ),
                 (vec![at(a, a.offset, &b.id)], Reason::Mismatch),
+                // The aborted record at the saved offset has another identity.
+                (vec![at(b, b.offset, &a.id)], Reason::Mismatch),
+                // The aborted record at the saved offset has no identity.
+                (vec![at(&bare, bare.offset, &bare.id)], Reason::Mismatch),
                 // The offset after an aborted record holds its abort marker.
                 (vec![at(b, b.offset + 1, &b.id)], Reason::Missing),
             ];
@@ -220,11 +258,11 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 assert_eq!(reason(&result), Some(Reason::TopicChanged), "{result:?}");
             }
 
-            let third = TestTransaction::begin(LONG_TIMEOUT).await?;
-            let deleted = third
-                .send(vec![raw(topic, 1, Some(b"c"), Some(b"3"))])
+            let fourth = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let deleted = fourth
+                .send(vec![raw(topic, 1, Some(b"d"), Some(b"4"))])
                 .await?;
-            third.commit().await?;
+            fourth.commit().await?;
             let Some(c) = deleted.first() else {
                 bail!("the fixture returned no record");
             };
@@ -331,11 +369,16 @@ fn reader() -> Result<OutcomeReader> {
     })?)
 }
 
-/// The fresh low and high watermarks of the full log of `partition`.
-fn log_end(topic: Topic, partition: Partition) -> Result<(Offset, Offset)> {
-    let consumer: BaseConsumer = base_config(BOOTSTRAP, None)
-        .set("group.id", "prosody-test-outcome")
-        .set("isolation.level", "read_uncommitted")
-        .create()?;
-    Ok(consumer.fetch_watermarks(topic.as_ref(), partition, Duration::from_secs(10))?)
+/// The fresh low and high watermarks of the full log of `partition`. A
+/// blocking thread creates, queries, and closes the consumer.
+async fn log_end(topic: Topic, partition: Partition) -> Result<(Offset, Offset)> {
+    let watermarks = spawn_blocking(move || {
+        let consumer: BaseConsumer = base_config(BOOTSTRAP, None)
+            .set("group.id", "prosody-test-outcome")
+            .set("isolation.level", "read_uncommitted")
+            .create()?;
+        consumer.fetch_watermarks(topic.as_ref(), partition, Duration::from_secs(10))
+    })
+    .await??;
+    Ok(watermarks)
 }

@@ -1,17 +1,17 @@
 //! The Kafka reads of a proof.
 //!
-//! One blocking task runs every read of a proof. Each read uses its own
-//! consumer with manual assignment and no offset reset. It reads the raw
-//! record before any decode. Offsets come from a fresh broker request each
-//! time, never from the local cache. A consumer close waits for librdkafka,
-//! so the task also drops both consumers, even after the caller stops
-//! waiting.
+//! One thread runs every read of a proof. Each read uses its own consumer
+//! with manual assignment and no offset reset. It reads the raw record before
+//! any decode. Offsets come from a fresh broker request each time, never from
+//! the local cache. A consumer close waits for librdkafka, so the thread also
+//! closes both consumers. The reads stop at the deadline, or soon after the
+//! caller stops waiting.
 
 use super::super::request::{assign_partition, unassign_partition};
 use super::pass::{Pass, Received, conclude};
 use super::targets::{PartitionTargets, Targets};
 use super::{Outcome, OutcomeError, RawRecord, Reason};
-use crate::kafka::{LogContext, log_error};
+use crate::kafka::LogContext;
 use crate::record::RECORD_ID_HEADER;
 use crate::{Offset, Topic};
 use rdkafka::config::ClientConfig;
@@ -22,13 +22,18 @@ use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::util::Timeout;
 use rdkafka::{Message, Offset as KafkaOffset, TopicPartitionList};
 use std::sync::Arc;
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
-use tokio::task::spawn_blocking;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::oneshot::{self, Sender};
 
 /// The longest wait of one poll. The read checks its deadline and its
 /// positions after each poll.
 const POLL: Duration = Duration::from_millis(100);
+
+/// The longest wait of one offsets request. The read asks again after a
+/// timeout, so it sees a stop between requests.
+const REQUEST: Duration = Duration::from_secs(1);
 
 /// The most partitions that one read assigns at a time. The consumer fetches
 /// them concurrently, and the read takes the next group after them.
@@ -37,16 +42,41 @@ const PARTITIONS: usize = 32;
 /// A consumer of one isolation level.
 type Reader = BaseConsumer<LogContext>;
 
-/// Proves the outcome of `targets` by the deadline, on a blocking thread.
-/// Returns [`Outcome::Unresolved`] only when the deadline passes first.
+/// The time that the reads of one proof have. It ends at the deadline, or
+/// when the caller drops the receiver of the answer.
+struct Window<'a> {
+    deadline: Instant,
+    answer: &'a Sender<Result<Outcome, OutcomeError>>,
+}
+
+/// Proves the outcome of `targets` by the deadline, on a thread of its own.
+/// Returns [`Outcome::Unresolved`] only when the deadline passes first. The
+/// thread holds `permit` until it closes its consumers.
 pub(super) async fn outcome(
     client: &ClientConfig,
     targets: &Arc<Targets>,
+    permit: OwnedSemaphorePermit,
     deadline: Instant,
 ) -> Result<Outcome, OutcomeError> {
-    let client = client.clone();
-    let targets = Arc::clone(targets);
-    spawn_blocking(move || prove(&client, &targets, deadline)).await?
+    let (answer, result) = oneshot::channel();
+    let (client, targets) = (client.clone(), Arc::clone(targets));
+    // Do not use `spawn_blocking`: a runtime drop waits for each blocking task.
+    thread::Builder::new()
+        .name("prosody-outcome".to_owned())
+        .spawn(move || {
+            let outcome = prove(
+                &client,
+                &targets,
+                &Window {
+                    deadline,
+                    answer: &answer,
+                },
+            );
+            let _ = answer.send(outcome);
+            drop(permit);
+        })
+        .map_err(|error| OutcomeError::Thread(Arc::new(error)))?;
+    result.await.map_err(|_| OutcomeError::Closed)?
 }
 
 /// Reads every partition with `read_committed` first, and with
@@ -54,16 +84,16 @@ pub(super) async fn outcome(
 fn prove(
     client: &ClientConfig,
     targets: &Arc<Targets>,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<Outcome, OutcomeError> {
     let log = reader(client, "read_uncommitted")?;
     let visible = reader(client, "read_committed")?;
 
     // The full log must still hold every saved offset.
-    let Some(starts) = offsets(&log, targets, KafkaOffset::Beginning, deadline)? else {
+    let Some(starts) = offsets(&log, targets, KafkaOffset::Beginning, window)? else {
         return Ok(Outcome::Unresolved);
     };
-    let Some(ends) = offsets(&log, targets, KafkaOffset::End, deadline)? else {
+    let Some(ends) = offsets(&log, targets, KafkaOffset::End, window)? else {
         return Ok(Outcome::Unresolved);
     };
     for ((partition, start), end) in targets.partitions().iter().zip(starts).zip(ends) {
@@ -75,13 +105,13 @@ fn prove(
         }
     }
 
-    if !committed_end_passes(&visible, targets, deadline)? {
+    if !committed_end_passes(&visible, targets, window)? {
         return Ok(Outcome::Unresolved);
     }
     conclude(
         targets,
-        |pass| read(&visible, targets, pass, deadline),
-        |pass| read(&log, targets, pass, deadline),
+        |pass| read(&visible, targets, pass, window),
+        |pass| read(&log, targets, pass, window),
     )
 }
 
@@ -93,7 +123,7 @@ fn reader(client: &ClientConfig, isolation: &str) -> Result<Reader, OutcomeError
 }
 
 /// Waits until the fresh committed end of each partition of `targets` passes
-/// its last saved offset. Returns `false` when the deadline passes first.
+/// its last saved offset. Returns `false` when the window ends first.
 ///
 /// The committed end passes a saved offset only after its transaction ended.
 /// Kafka gives no signal when the end moves, so the wait asks again after
@@ -101,10 +131,10 @@ fn reader(client: &ClientConfig, isolation: &str) -> Result<Reader, OutcomeError
 fn committed_end_passes(
     visible: &Reader,
     targets: &Targets,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<bool, OutcomeError> {
     loop {
-        let Some(ends) = offsets(visible, targets, KafkaOffset::End, deadline)? else {
+        let Some(ends) = offsets(visible, targets, KafkaOffset::End, window)? else {
             return Ok(false);
         };
         let passed = targets
@@ -115,7 +145,7 @@ fn committed_end_passes(
         if passed {
             return Ok(true);
         }
-        let Some(left) = left(deadline) else {
+        let Some(left) = window.left() else {
             return Ok(false);
         };
         sleep(left.min(POLL));
@@ -125,29 +155,36 @@ fn committed_end_passes(
 /// Asks the leaders for the `which` offset of each partition of `targets`,
 /// in partition order. `which` is [`KafkaOffset::Beginning`] for the log
 /// start, or [`KafkaOffset::End`] for the end at the isolation level of
-/// `reader`. Returns `None` when the deadline passes first.
+/// `reader`. Returns `None` when the window ends first.
 ///
-/// One request goes to each leader, for all of its partitions at once.
+/// One request goes to each leader, for all of its partitions at once. A
+/// request that times out proves nothing, so the read asks again.
 fn offsets(
     reader: &Reader,
     targets: &Targets,
     which: KafkaOffset,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<Option<Vec<Offset>>, OutcomeError> {
-    let Some(left) = left(deadline) else {
-        return Ok(None);
-    };
     let mut query = TopicPartitionList::with_capacity(targets.partitions().len());
     for partition in targets.partitions() {
         query.add_partition_offset(partition.topic.as_ref(), partition.partition, which)?;
     }
 
-    // A request that times out proves nothing, as the deadline does.
-    let answer = match reader.offsets_for_times(query, left) {
-        Err(KafkaError::MetadataFetch(RDKafkaErrorCode::OperationTimedOut)) => return Ok(None),
-        answer => answer?,
-    };
-    let offsets = targets
+    loop {
+        let Some(left) = window.left() else {
+            return Ok(None);
+        };
+        match reader.offsets_for_times(query.clone(), left.min(REQUEST)) {
+            Err(KafkaError::MetadataFetch(RDKafkaErrorCode::OperationTimedOut)) => {}
+            answer => return Ok(Some(answered(targets, &answer?)?)),
+        }
+    }
+}
+
+/// The offset of each partition of `targets` in `answer`, in partition
+/// order.
+fn answered(targets: &Targets, answer: &TopicPartitionList) -> Result<Vec<Offset>, KafkaError> {
+    targets
         .partitions()
         .iter()
         .map(|partition| {
@@ -162,21 +199,20 @@ fn offsets(
                 _ => Err(KafkaError::OffsetFetch(RDKafkaErrorCode::Fail)),
             }
         })
-        .collect::<Result<_, KafkaError>>()?;
-    Ok(Some(offsets))
+        .collect()
 }
 
 /// Reads each group of partitions of `targets` from their first saved
 /// offsets into `pass`. Returns the pass after each output has evidence, or
-/// `None` when the deadline passes first.
+/// `None` when the window ends first.
 fn read<P: Pass>(
     reader: &Reader,
     targets: &Targets,
     mut pass: P,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<Option<P>, OutcomeError> {
     for (group, partitions) in targets.partitions().chunks(PARTITIONS).enumerate() {
-        if !read_group(reader, partitions, group * PARTITIONS, &mut pass, deadline)? {
+        if !read_group(reader, partitions, group * PARTITIONS, &mut pass, window)? {
             return Ok(None);
         }
     }
@@ -185,13 +221,13 @@ fn read<P: Pass>(
 
 /// Reads `partitions` from their first saved offsets. `first` is the index
 /// of the first of `partitions` in the batch. Returns whether each output of
-/// the group has evidence before the deadline.
+/// the group has evidence before the window ends.
 fn read_group(
     reader: &Reader,
     partitions: &[PartitionTargets],
     first: usize,
     pass: &mut impl Pass,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<bool, OutcomeError> {
     for partition in partitions {
         assign_partition(
@@ -202,43 +238,43 @@ fn read_group(
         )?;
     }
 
-    let done = poll(reader, partitions, first, pass, deadline);
+    let done = poll(reader, partitions, first, pass, window)?;
 
     for partition in partitions {
         unassign_partition(reader, partition.topic, partition.partition)?;
     }
-    done
+    Ok(done)
 }
 
-/// Polls until each output of `partitions` has evidence or the deadline
-/// passes. `first` is the index of the first of `partitions` in the batch.
+/// Polls until each output of `partitions` has evidence or the window
+/// ends. `first` is the index of the first of `partitions` in the batch.
 fn poll(
     reader: &Reader,
     partitions: &[PartitionTargets],
     first: usize,
     pass: &mut impl Pass,
-    deadline: Instant,
+    window: &Window,
 ) -> Result<bool, OutcomeError> {
     let indexes = first..first + partitions.len();
     loop {
         if indexes.clone().all(|index| pass.done(index)) {
             return Ok(true);
         }
-        let Some(left) = left(deadline) else {
+        let Some(left) = window.left() else {
             return Ok(false);
         };
 
         match reader.poll(Timeout::After(left.min(POLL))) {
             Some(Ok(message)) => {
-                let topic = Topic::from(message.topic());
-                if let Some(index) = partitions
-                    .iter()
-                    .position(|p| p.topic == topic && p.partition == message.partition())
-                {
+                let position = partitions.iter().position(|p| {
+                    p.topic.as_ref() == message.topic() && p.partition == message.partition()
+                });
+                if let Some(index) = position {
                     pass.record(first + index, &message)?;
                 }
             }
-            Some(Err(error)) => log_error(&error, "a recovery read failed to poll Kafka"),
+            // A failed fetch can hide a record, so no later evidence counts.
+            Some(Err(error)) => return Err(error.into()),
             None => {}
         }
 
@@ -255,11 +291,17 @@ fn poll(
     }
 }
 
-/// The time left until `deadline`, or `None` when it passed.
-fn left(deadline: Instant) -> Option<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
+impl Window<'_> {
+    /// The time left, or `None` when the deadline passed or the caller
+    /// stopped waiting.
+    fn left(&self) -> Option<Duration> {
+        if self.answer.is_closed() {
+            return None;
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
 }
 
 impl Received for BorrowedMessage<'_> {

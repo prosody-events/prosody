@@ -111,7 +111,8 @@ pub(super) fn seek_to_first_active_offset<P>(
 
         // Avoid expensive seeks when close enough to read sequentially.
         // Seek (~10-100ms) vs sequential read of N messages (~1-10ms):
-        // - Don't seek: within threshold and before target (sequential read cheaper)
+        // - Don't seek: within threshold and before target (sequential read
+        //   cheaper)
         // - Seek: past target (backward), too far behind
         // - Seek: unknown position (Invalid). position() returns Invalid after
         //   incremental_assign() until the first message arrives.
@@ -193,9 +194,10 @@ pub(super) fn seek_to_first_active_offset<P>(
 
 /// Assigns a partition at the requested offset.
 ///
-/// If the offset has been deleted, rdkafka positions the consumer at the Log
-/// Start Offset (LSO). Lazy validation in [`process_poll_result`] detects this
-/// case by comparing requested and received offsets.
+/// The `auto.offset.reset` setting of `consumer` decides what happens when
+/// Kafka deleted the offset. The loader resets to the Log Start Offset (LSO),
+/// and lazy validation in [`process_poll_result`] detects this case by
+/// comparing requested and received offsets.
 ///
 /// `incremental_assign` adds to the existing assignments. It pairs with the
 /// `incremental_unassign` in [`unassign_partition`].
@@ -213,7 +215,7 @@ pub(super) fn assign_partition(
         topic = %topic,
         partition = partition,
         offset = offset,
-        "Assigned partition for message loading"
+        "Assigned partition"
     );
 
     Ok(())
@@ -221,9 +223,8 @@ pub(super) fn assign_partition(
 
 /// Unassigns a partition from the consumer.
 ///
-/// Removes the partition assignment since all requested offsets have been
-/// fulfilled. This keeps resource usage minimal by only holding assignments
-/// for partitions with active requests.
+/// The caller removes a partition when it needs no more records from it. This
+/// keeps assignments only for partitions with active reads.
 pub(super) fn unassign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
@@ -235,7 +236,7 @@ pub(super) fn unassign_partition(
     debug!(
         topic = %topic,
         partition = partition,
-        "Unassigned partition after fulfilling all deferred load requests"
+        "Unassigned partition"
     );
     Ok(())
 }

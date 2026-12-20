@@ -148,6 +148,9 @@ impl SegmentKey {
     }
 }
 
+// Only tests choose a batch id. The batch writer will own the production
+// source.
+#[cfg(test)]
 impl From<Uuid> for BatchId {
     fn from(id: Uuid) -> Self {
         Self(id)

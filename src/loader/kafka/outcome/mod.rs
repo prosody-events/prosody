@@ -28,6 +28,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use whoami::hostname;
 
 mod error;
@@ -38,6 +39,10 @@ mod targets;
 mod tests;
 
 pub(crate) use error::{At, OutcomeError, Reason};
+
+/// The most proofs that one reader runs at a time. Each proof holds a thread
+/// and two consumers until its reads stop. Later proofs wait for a permit.
+const PROOFS: usize = 8;
 pub(crate) use targets::Targets;
 
 /// The result of one proof.
@@ -86,6 +91,7 @@ pub(crate) trait TopicIds {
 #[derive(Clone, Debug)]
 pub(crate) struct OutcomeReader {
     client: ClientConfig,
+    proofs: Arc<Semaphore>,
 }
 
 impl OutcomeReader {
@@ -102,16 +108,20 @@ impl OutcomeReader {
             .set("auto.offset.reset", "error")
             .set("enable.partition.eof", "false");
         client.create_native_config()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            proofs: Arc::new(Semaphore::new(PROOFS)),
+        })
     }
 
-    /// Proves the outcome of the transaction of `targets`. The proof returns
+    /// Proves the outcome of the transaction of `targets`. The proof waits
+    /// for a permit, and then reads for up to `wait`. It returns
     /// [`Outcome::Unresolved`] only after `wait` passes with no complete
     /// evidence, so the caller can try again at once.
     ///
     /// The proof checks the recovery deadline and the id of each destination
-    /// before and after its reads. Its reads run on a blocking thread. If the
-    /// caller drops the proof, the reads stop when `wait` passes.
+    /// before and after its reads. Its reads run on a thread of their own. If
+    /// the caller drops the proof, the reads stop within about one second.
     ///
     /// # Errors
     ///
@@ -123,9 +133,13 @@ impl OutcomeReader {
         ids: &I,
         wait: Duration,
     ) -> Result<Outcome, OutcomeError> {
+        let permit = Arc::clone(&self.proofs)
+            .acquire_owned()
+            .await
+            .map_err(|_| OutcomeError::Closed)?;
         let deadline = Instant::now() + wait;
         targets.check(ids).await?;
-        let outcome = read::outcome(&self.client, targets, deadline).await?;
+        let outcome = read::outcome(&self.client, targets, permit, deadline).await?;
         targets.check(ids).await?;
         Ok(outcome)
     }
