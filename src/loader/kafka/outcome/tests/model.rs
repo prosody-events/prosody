@@ -90,9 +90,7 @@ fn matches_model(case: Case) -> Result<bool> {
         .iter()
         .map(|&(partition, offset)| output(topic(), partition, offset, &ours(partition, offset)))
         .collect();
-    let Some(targets) = targets(outputs, CompactDateTime::MAX) else {
-        color_eyre::eyre::bail!("a case always has an output");
-    };
+    let targets = targets(outputs, CompactDateTime::MAX)?;
 
     let cut = Cell::new(false);
     let proof = prove(&targets, &logs, &cut);

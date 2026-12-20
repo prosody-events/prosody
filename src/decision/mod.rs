@@ -12,7 +12,7 @@
 
 use crate::record::RecordId;
 use crate::segment::partition_segment_id;
-use crate::state::marker::{LaterIds, StageId};
+use crate::state::marker::StageId;
 use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::{StateName, StateType, TimerEventRef};
 use crate::timers::datetime::CompactDateTime;
@@ -21,13 +21,15 @@ use std::sync::Arc;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_128;
 
+mod check;
 mod codec;
 pub(crate) mod limits;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use codec::{DecodeError, EncodeError};
+pub(crate) use check::InvalidDecision;
+pub(crate) use codec::DecodeError;
 
 /// The key of the segment row of a source partition in the deduplication
 /// table.
@@ -74,17 +76,19 @@ pub(crate) struct Output {
     pub(crate) record: RecordFingerprint,
 }
 
-/// The events of a run, which retirement completes.
+/// The events that recovery may retire for a run.
+///
+/// A source never names the current message or the current timer of an
+/// unfinished event, so recovery never retires an event that can still run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// One message, or a run of messages.
-    Messages {
-        /// The dedup id of the first message.
-        head: MessageMarker,
-        /// The dedup ids of the later messages, in offset order.
-        later: LaterIds,
-    },
-    /// A timer that fired.
+    /// The effective dedup ids of the completed calls, in offset order. A
+    /// deferred reload keeps its identity override. The list is empty when a
+    /// context commit in the first call publishes, so recovery retires no
+    /// message. A context commit in a timer call also uses this form.
+    Messages(Vec<MessageMarker>),
+    /// A timer that fired. Only the final settlement of the timer event
+    /// writes this form.
     Timer {
         /// The timer as it fired, with its tag. Retirement removes the timer
         /// only while it keeps this tag.
@@ -113,7 +117,7 @@ pub(crate) enum Stage {
 /// One key run of a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Run {
-    /// The key of the run.
+    /// The key of the run. A run keeps its key also when no call completed.
     pub(crate) key: Key,
     /// The events of the run.
     pub(crate) source: Source,
@@ -128,17 +132,23 @@ pub(crate) struct Run {
 ///
 /// The destinations of a decision are the distinct destinations of its
 /// outputs.
+///
+/// **Invariant:** a decision has at least one run and fits the batch limits.
+/// Each staged run names a collection, each output has a partition and an
+/// offset of zero or more, and each topic name has one topic id. Only
+/// [`Decision::new`] and the decoder create a decision, and both check this
+/// invariant, so recovery reads only checked values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Decision {
     /// The identity of the batch.
-    pub(crate) batch: BatchId,
+    batch: BatchId,
     /// The dedup version that derived the dedup ids of the runs.
-    pub(crate) version: Arc<str>,
+    version: Arc<str>,
     /// The recovery deadline of the first decision of the batch. A
     /// replacement after a resend keeps it.
-    pub(crate) deadline: CompactDateTime,
+    deadline: CompactDateTime,
     /// The runs of the batch.
-    pub(crate) runs: Vec<Run>,
+    runs: Vec<Run>,
 }
 
 impl SegmentKey {

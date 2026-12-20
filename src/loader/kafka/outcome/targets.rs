@@ -56,7 +56,7 @@ impl Targets {
     /// has no output. A batch without outputs has no Kafka transaction.
     pub(crate) fn new(segment: SegmentKey, decision: &Decision) -> Option<Self> {
         let mut outputs: Vec<_> = decision
-            .runs
+            .runs()
             .iter()
             .flat_map(|run| &run.outputs)
             .enumerate()
@@ -107,8 +107,8 @@ impl Targets {
 
         Some(Self {
             segment,
-            batch: decision.batch,
-            deadline: decision.deadline,
+            batch: decision.batch(),
+            deadline: decision.deadline(),
             first,
             destinations,
             partitions,

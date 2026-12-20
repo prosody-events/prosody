@@ -239,16 +239,12 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 (vec![at(b, b.offset + 1, &b.id)], Reason::Missing),
             ];
             for (outputs, expected) in cases {
-                let Some(targets) = targets(outputs, CompactDateTime::MAX) else {
-                    bail!("a case always has an output");
-                };
+                let targets = targets(outputs, CompactDateTime::MAX)?;
                 let result = reader.prove(&targets, &ids(), WAIT).await;
                 assert_eq!(reason(&result), Some(expected), "{result:?}");
             }
 
-            let Some(targets) = targets(vec![at(a, a.offset, &a.id)], CompactDateTime::MIN) else {
-                bail!("a case always has an output");
-            };
+            let targets = targets(vec![at(a, a.offset, &a.id)], CompactDateTime::MIN)?;
             let result = reader.prove(&targets, &ids(), WAIT).await;
             assert_eq!(reason(&result), Some(Reason::Expired), "{result:?}");
 
@@ -341,7 +337,7 @@ fn batch(written: &[Written]) -> Result<Arc<Targets>> {
             )
         })
         .collect();
-    targets(outputs, CompactDateTime::MAX).ok_or_else(|| eyre!("a batch has no output"))
+    targets(outputs, CompactDateTime::MAX)
 }
 
 /// The records of `written`, in order.

@@ -7,9 +7,9 @@ use crate::decision::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, SegmentKey, Source, Stage,
 };
 use crate::record::RecordId;
-use crate::state::marker::LaterIds;
 use crate::state::session::sealed::MessageMarker;
 use crate::timers::datetime::CompactDateTime;
+use color_eyre::eyre::{OptionExt, Result};
 use std::future::ready;
 use uuid::Uuid;
 
@@ -53,23 +53,26 @@ fn output(topic: Topic, partition: Partition, offset: Offset, id: &RecordId) -> 
 
 /// The targets of a decision with one run that sent `outputs` in this order,
 /// with the recovery deadline `deadline`.
-fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Option<Arc<Targets>> {
-    let decision = Decision {
-        batch: BatchId::from(Uuid::from_u128(0xba7c)),
-        version: "1".into(),
+///
+/// # Errors
+///
+/// Returns an error when the decision is invalid or has no output.
+fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Targets>> {
+    let decision = Decision::new(
+        BatchId::from(Uuid::from_u128(0xba7c)),
+        "1".into(),
         deadline,
-        runs: vec![Run {
+        vec![Run {
             key: "key".into(),
-            source: Source::Messages {
-                head: MessageMarker::new(Uuid::from_u128(0xa1)),
-                later: LaterIds::default(),
-            },
+            source: Source::Messages(vec![MessageMarker::new(Uuid::from_u128(0xa1))]),
             stage: Stage::Clean,
             outputs,
         }],
-    };
+    )?;
     let segment = SegmentKey::new(Topic::from("source"), 0, "group");
-    Targets::new(segment, &decision).map(Arc::new)
+    Targets::new(segment, &decision)
+        .map(Arc::new)
+        .ok_or_eyre("a batch has no output")
 }
 
 /// The reason of a stopped proof, or `None` for any other result.
