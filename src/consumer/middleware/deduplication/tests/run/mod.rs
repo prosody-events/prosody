@@ -58,6 +58,8 @@ impl Arbitrary for Case {
             Step::Terminal,
             Step::DrainBefore,
             Step::DrainAfter,
+            Step::DrainInRead,
+            Step::DrainInPermit,
             Step::Seen,
             Step::Unreadable,
             Step::Repeat,
@@ -106,6 +108,14 @@ impl Case {
         let ids = steps.filter(|&(&at, _)| at == step);
         ids.map(|(_, id)| id).collect()
     }
+
+    /// The ids of the later records with `DrainInPermit` that the source does
+    /// not know. The fold reads each one alone, before its call.
+    fn held(&self) -> Arc<[Uuid]> {
+        let steps = self.steps.iter().zip(self.ids()).skip(1 + self.known);
+        let ids = steps.filter(|&(&at, _)| at == Step::DrainInPermit);
+        ids.map(|(_, id)| id).collect()
+    }
 }
 
 /// The fold reads the head's id and the known ids in one wave, and reads
@@ -114,18 +124,71 @@ impl Case {
 /// and it pulls no record after the run stops. Each call gets the id of its
 /// own record. A cut before the pull, a cut after the pull, a failed call,
 /// a failed read, and an output that does not settle each stop the run where
-/// the model says.
+/// the model says. No call starts after a drain starts, also when the drain
+/// starts during a read or during the call transition.
 #[test]
 fn prop_fold_pulls_after_each_settled_call() {
     let property = |case: Case| paused(fold(case));
     QuickCheck::new().quickcheck(property as fn(Case) -> Result<()>);
 }
 
+/// A drain that starts while the fold waits for the session gate starts no
+/// call for the next record. The call before it settles.
+#[test]
+fn drain_during_the_call_transition_starts_no_call() -> Result<()> {
+    paused(drained_once(&Case {
+        steps: vec![Step::Pass, Step::DrainInPermit],
+        known: 0,
+    }))
+}
+
+/// A drain that starts during the read of a later id starts no call for
+/// that record. The call before it settles. With no drain, both calls run.
+#[test]
+fn drain_during_a_later_read_starts_no_call() -> Result<()> {
+    paused(async {
+        let drained = Case {
+            steps: vec![Step::Pass, Step::DrainInRead],
+            known: 0,
+        };
+        drained_once(&drained).await?;
+
+        let control = Case {
+            steps: vec![Step::Pass, Step::Pass],
+            known: 0,
+        };
+        let (_, shape) = run(&control).await?;
+        ensure!(shape == Shape::Ended(2, None), "the run ended as {shape:?}");
+        Ok(())
+    })
+}
+
+/// Runs `case`, whose second record sees a drain, and checks that only the
+/// head's call ran and settled.
+async fn drained_once(case: &Case) -> Result<()> {
+    let (log, shape) = run(case).await?;
+    let calls = log.iter().filter(|event| matches!(event, Event::Call(..)));
+    ensure!(calls.count() == 1, "a drained run made the calls {log:?}");
+    let cut = Shape::Ended(1, Some(Stopped::Cut(Cut::Draining)));
+    ensure!(shape == cut, "a drained run ended as {shape:?}");
+    Ok(())
+}
+
 /// Runs `case` through the fold, and checks its log and its outcome against
 /// the model.
 async fn fold(case: Case) -> Result<()> {
+    let (log, shape) = run(&case).await?;
+    let (model_log, model_shape) = model(&case);
+    ensure!(log == model_log, "log {log:?}, model {model_log:?}");
+    ensure!(shape == model_shape, "end {shape:?}, model {model_shape:?}");
+    Ok(())
+}
+
+/// Runs `case` through the fold, and returns its log and how it ended.
+async fn run(case: &Case) -> Result<(Vec<Event>, Shape)> {
     let steps: Arc<[Step]> = Arc::from(case.steps.as_slice());
     let shared = Arc::new(Mutex::new(Shared::default()));
+    let state = UnavailableState::new();
     let key: Key = Arc::from("key");
     let records = (0..steps.len())
         .map(|index| {
@@ -154,11 +217,14 @@ async fn fold(case: Case) -> Result<()> {
         store: Reads {
             seen: case.with(Step::Seen),
             unreadable: case.with(Step::Unreadable),
+            draining: case.with(Step::DrainInRead),
+            held: case.held(),
+            state: state.clone(),
             shared: Arc::clone(&shared),
         },
     };
 
-    let context = MockEventContext::new().with_session(UnavailableState::new());
+    let context = MockEventContext::new().with_session(state);
     let shape = match handler.on_run(context, source).await {
         RunOutcome::Ended { outputs, stop, .. } => {
             let stopped = stop.map(|stop| match stop {
@@ -172,22 +238,22 @@ async fn fold(case: Case) -> Result<()> {
         RunOutcome::Abandoned { results, .. } => Shape::Abandoned(results.len()),
     };
     let log = shared.lock().log.clone();
-    let (model_log, model_shape) = model(&case);
-    ensure!(log == model_log, "log {log:?}, model {model_log:?}");
-    ensure!(shape == model_shape, "end {shape:?}, model {model_shape:?}");
-    Ok(())
+    Ok((log, shape))
 }
 
-/// The log and the outcome of `case`, by the rules of the fold.
+/// The log and the outcome of `case`, by the rules of the fold. No call
+/// starts after the partition drains.
 fn model(case: &Case) -> (Vec<Event>, Shape) {
     let ids = case.ids();
     let (seen, unreadable) = (case.with(Step::Seen), case.with(Step::Unreadable));
     let filtered = |id: &Uuid| seen.contains(id) || unreadable.contains(id);
+    let (drains, held) = (case.with(Step::DrainInRead), case.held());
     let wave = &ids[..=case.known];
     let mut log: Vec<_> = wave.iter().copied().map(Event::Read).collect();
     if wave.iter().any(filtered) {
         return (log, Shape::Split(SplitCause::Dedup, 0));
     }
+    let mut drained = wave.iter().any(|id| drains.contains(id));
     log.extend([Event::Call(0, ids[0]), Event::Return(0)]);
     match case.steps[0] {
         Step::Discarded | Step::Kept => return (log, Shape::Split(SplitCause::CallFailed, 1)),
@@ -196,6 +262,8 @@ fn model(case: &Case) -> (Vec<Event>, Shape) {
         Step::Pass
         | Step::DrainBefore
         | Step::DrainAfter
+        | Step::DrainInRead
+        | Step::DrainInPermit
         | Step::Seen
         | Step::Unreadable
         | Step::Repeat => {}
@@ -203,22 +271,29 @@ fn model(case: &Case) -> (Vec<Event>, Shape) {
 
     for (index, &step) in case.steps.iter().enumerate().skip(1) {
         let id = ids[index];
-        let cut = if step == Step::DrainBefore {
+        drained |= step == Step::DrainBefore;
+        let cut = if drained {
             Some(Cut::Draining)
         } else {
             log.push(Event::Next(index));
+            drained |= step == Step::DrainAfter;
             let read = !wave[1..].contains(&id);
-            if read && step != Step::DrainAfter {
-                log.push(Event::Read(id));
-            }
-            if step == Step::DrainAfter {
+            if drained {
                 Some(Cut::Draining)
-            } else if read && filtered(&id) {
-                Some(Cut::DedupCheck)
-            } else if ids[..index].contains(&id) {
-                Some(Cut::Repeated)
             } else {
-                None
+                if read {
+                    log.push(Event::Read(id));
+                    drained |= drains.contains(&id) || held.contains(&id);
+                }
+                if read && filtered(&id) {
+                    Some(Cut::DedupCheck)
+                } else if ids[..index].contains(&id) {
+                    Some(Cut::Repeated)
+                } else if drained {
+                    Some(Cut::Draining)
+                } else {
+                    None
+                }
             }
         };
         if let Some(cut) = cut {
@@ -240,6 +315,8 @@ fn model(case: &Case) -> (Vec<Event>, Shape) {
             Step::Pass
             | Step::DrainBefore
             | Step::DrainAfter
+            | Step::DrainInRead
+            | Step::DrainInPermit
             | Step::Seen
             | Step::Unreadable
             | Step::Repeat => {}
@@ -247,5 +324,6 @@ fn model(case: &Case) -> (Vec<Event>, Shape) {
     }
     let ran = case.steps.len();
     log.push(Event::End(ran));
-    (log, Shape::Ended(ran, None))
+    let stop = drained.then_some(Stopped::Cut(Cut::Draining));
+    (log, Shape::Ended(ran, stop))
 }
