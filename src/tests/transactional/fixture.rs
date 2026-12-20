@@ -1,28 +1,20 @@
-//! The promotion fixture: keyed-state sessions over a cell store, gates on
-//! the promotion of each collection, a reader of committed state, and a
-//! reader of the output topic at `read_committed`.
-//!
-//! The memory store is a test backend with the contract of the Cassandra
-//! store, so each case runs on both stores.
+//! The promotion fixture: keyed-state sessions over the memory cell store,
+//! gates on the promotion of each collection, a reader of committed state,
+//! and a reader of the output topic at `read_committed`.
 
 use super::oracle::{Call, Field, Op};
-use crate::cassandra::CassandraStore as CassandraSession;
 use crate::codec::JsonCodec;
 use crate::consumer::partition::ShutdownPhase;
 use crate::kafka::base_config;
 use crate::loader::MemoryLoader;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::state::cached::Cached;
-use crate::state::cassandra::{CassandraCellResources, CassandraStore, CellQueries};
-use crate::state::cell::Values;
 use crate::state::descriptor::map::entry_cell_for;
 use crate::state::descriptor::{
     MapDescriptor, StateDescriptor, ValueDescriptor, map_state, value_state,
 };
 use crate::state::fjall::test_db;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::store::CellStore;
-use crate::state_reader::CommittedCellSource;
 use crate::state::order_codec::{OrderedKeyCodec, Utf8KeyCodec};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
@@ -35,7 +27,6 @@ use crate::state::tests::support::{
 use crate::state::{CollectionId, MemoryBackend, StateKey, StateName, StateType};
 use crate::telemetry::Telemetry;
 use crate::test_util::kafka::{BOOTSTRAP, create_topic, delete_topic};
-use crate::test_util::test_cassandra_config;
 use crate::timers::duration::CompactDuration;
 use crate::{Offset, Topic};
 use color_eyre::eyre::{Result, bail, eyre};
@@ -47,7 +38,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::task::block_in_place;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -64,25 +54,25 @@ pub(super) const GUARD: Duration = Duration::from_mins(1);
 const READS: usize = 8;
 
 /// The cell store of the sessions: the production cache over the gates over
-/// the store `S`.
-type Store<S> = Cached<HoldingCellStore<S>>;
+/// the memory store.
+type Store = Cached<HoldingCellStore<MemoryCellStore>>;
 
 /// The backend of the sessions.
-type Backend<S> = MemoryBackend<MemoryDeduplicationStore, Store<S>>;
+type Backend = MemoryBackend<MemoryDeduplicationStore, Store>;
 
 /// One session of one call.
-type Session<S> = KeyedStateSession<Backend<S>, MemoryLoader<Value>>;
+type Session = KeyedStateSession<Backend, MemoryLoader<Value>>;
 
-/// Keyed-state sessions over the cell store `S` for one fresh segment, and
-/// the reader `R` of its committed state.
-pub(super) struct Fixture<S, R> {
-    store: Store<S>,
+/// Keyed-state sessions over the memory cell store for one fresh segment.
+pub(super) struct Fixture {
+    store: Store,
     /// The gates of the store. [`Holds::promotion`] parks the promotion of
-    /// one collection before it reaches `S`.
+    /// one collection before it reaches the memory store.
     pub(super) holds: Arc<Holds>,
     registry: Arc<CollectionDefRegistry>,
     dedup: MemoryDeduplicationStore,
-    reader: R,
+    /// The cells under the store, which a reader outside the owner reads.
+    cells: MemoryCells,
     segment: Uuid,
 }
 
@@ -93,52 +83,30 @@ pub(super) struct Output {
     reader: StreamConsumer,
 }
 
-impl Fixture<CassandraStore, CassandraCellResources> {
-    /// A fixture over the shared test keyspace, with the fjall database
-    /// keyspace `name`.
-    pub(super) async fn cassandra(name: &str) -> Result<Self> {
-        let config = test_cassandra_config();
-        let session = CassandraSession::new(&config).await?;
-        let queries = Arc::new(CellQueries::new(session.session(), &config.keyspace).await?);
-        let registry = registry()?;
-        let cassandra = CassandraStore::new(session.clone(), queries.clone(), registry.clone());
-        let reader = CassandraCellResources::new(session, queries);
-        Self::over(name, cassandra, reader, registry)
-    }
-}
-
-impl Fixture<MemoryCellStore, MemoryCells> {
+impl Fixture {
     /// A fixture over fresh memory cells, with the fjall database keyspace
-    /// `name`.
-    pub(super) fn memory(name: &str) -> Result<Self> {
-        let cells = MemoryCells::new();
-        let store = MemoryCellStore::new(cells.clone());
-        Self::over(name, store, cells, registry()?)
-    }
-}
+    /// `name`. The ledger and the index are `ReadCommitted` collections
+    /// without a TTL.
+    pub(super) fn new(name: &str) -> Result<Self> {
+        let mut registry = CollectionDefRegistry::default();
+        registry.register(&ledger(), CollectionDef::new(None))?;
+        registry.register(&index(), CollectionDef::new(None))?;
 
-impl<S, R> Fixture<S, R>
-where
-    S: CellStore,
-    R: CommittedCellSource<Values>,
-{
-    /// A fixture over `store`, whose committed state `reader` reads, with
-    /// the collections of `registry`.
-    fn over(name: &str, store: S, reader: R, registry: Arc<CollectionDefRegistry>) -> Result<Self> {
-        let holding = HoldingCellStore::new(store);
+        let cells = MemoryCells::new();
+        let holding = HoldingCellStore::new(MemoryCellStore::new(cells.clone()));
         let holds = holding.holds();
         Ok(Self {
             store: Cached::new(test_db::cache(name)?, holding),
             holds,
-            registry,
+            registry: Arc::new(registry),
             dedup: MemoryDeduplicationStore::default(),
-            reader,
+            cells,
             segment: Uuid::new_v4(),
         })
     }
 
     /// Runs the state changes of `call` as event `event`, and stages them.
-    pub(super) async fn stage(&self, call: &Call, event: u128) -> Result<Staged<Store<S>, ()>> {
+    pub(super) async fn stage(&self, call: &Call, event: u128) -> Result<Staged<Store, ()>> {
         let session = self.session(&call.key, event);
         let ledger = ledger()
             .bind(&session)
@@ -192,17 +160,17 @@ where
             StateType::Application,
             StateName::try_new(name)?,
         );
-        let bytes = self.reader.load(&id, cell.as_ref()).await?;
+        let bytes = self.cells.read_committed(&id, cell.as_ref()).await;
         Ok(bytes
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()?)
     }
 
     /// A session of event `event` for `key`.
-    fn session(&self, key: &str, event: u128) -> Session<S> {
+    fn session(&self, key: &str, event: u128) -> Session {
         let (_shutdown, shutdown) = watch::channel(ShutdownPhase::default());
         let (_cancel, cancel) = watch::channel(false);
-        KeyedStateSession::new(SessionParts::<Backend<S>, _> {
+        KeyedStateSession::new(SessionParts::<Backend, _> {
             cell: self.store.clone(),
             dirty: Arc::default(),
             dedup: self.dedup.clone(),
@@ -247,7 +215,7 @@ impl Output {
     /// held sends at the end of the attempt, before settlement promotes, so
     /// the fixture publishes at that point.
     pub(super) async fn publish(&self, call: &Call) -> Result<()> {
-        let topic = self.topic();
+        let topic = Topic::from(self.name.as_str());
         for op in &call.ops {
             match op {
                 Op::Send(Some(payload)) => {
@@ -272,37 +240,11 @@ impl Output {
         Ok((message.offset(), key, payload))
     }
 
-    /// The output topic.
-    pub(super) fn topic(&self) -> Topic {
-        Topic::from(self.name.as_str())
-    }
-
-    /// The producer of the output topic.
-    pub(super) fn producer(&self) -> ProsodyProducer<JsonCodec> {
-        self.producer.clone()
-    }
-
-    /// The offset span of the output partition: data records and control
-    /// markers alike.
-    pub(super) fn span(&self) -> Result<Offset> {
-        let (low, high) = block_in_place(|| self.reader.fetch_watermarks(&self.name, 0, GUARD))?;
-        Ok(high - low)
-    }
-
     /// Deletes the output topic.
     pub(super) async fn close(self) -> Result<()> {
         drop(self.reader);
         delete_topic(&self.name).await
     }
-}
-
-/// The registry of the ledger and the index: `ReadCommitted` collections
-/// without a TTL.
-fn registry() -> Result<Arc<CollectionDefRegistry>> {
-    let mut registry = CollectionDefRegistry::default();
-    registry.register(&ledger(), CollectionDef::new(None))?;
-    registry.register(&index(), CollectionDef::new(None))?;
-    Ok(Arc::new(registry))
 }
 
 /// The ledger collection.

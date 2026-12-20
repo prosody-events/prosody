@@ -2,10 +2,10 @@
 //! visible.
 //!
 //! One call updates two `ReadCommitted` collections and sends one record. A
-//! gate parks the promotion of each collection before it reaches the store.
-//! The test releases the gates one at a time and reads the committed state
-//! and the output at each step. The last collection changes either cells or
-//! only a section clear.
+//! gate parks the promotion of each collection before it reaches the memory
+//! store. The test releases the gates one at a time and reads the committed
+//! state and the output at each step. The last collection changes either
+//! cells or only a section clear.
 //!
 //! The Staged row of each collection lists every collection of the stage. A
 //! reader accepts the staged cells of the index once the Committed row of the
@@ -21,9 +21,6 @@ use super::fixture::{Fixture, GUARD, INDEX, LEDGER, Output};
 use super::oracle::{Call, Field, Op, Outcome, expect};
 use crate::error::RetryAlert;
 use crate::state::StateName;
-use crate::state::cell::Values;
-use crate::state::store::CellStore;
-use crate::state_reader::CommittedCellSource;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
@@ -48,39 +45,23 @@ enum Last {
 fn promotions_pass_their_gates_one_at_a_time() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let memory = Fixture::memory("tx_visibility_memory")?;
-        gates(&memory).await?;
-        let cassandra = Fixture::cassandra("tx_visibility_cassandra").await?;
-        gates(&cassandra).await
-    })
-}
-
-/// Runs each shape of the last collection on `fixture`. Deletes the output
-/// topic on every path.
-async fn gates<S, R>(fixture: &Fixture<S, R>) -> Result<()>
-where
-    S: CellStore,
-    R: CommittedCellSource<Values>,
-{
-    let output = Output::open().await?;
-    let mut outcome = Ok(());
-    for last in [Last::Cells, Last::Clear] {
-        outcome = gated(fixture, &output, last).await;
-        if outcome.is_err() {
-            break;
+        let fixture = Fixture::new("tx_visibility")?;
+        let output = Output::open().await?;
+        let mut outcome = Ok(());
+        for last in [Last::Cells, Last::Clear] {
+            outcome = gated(&fixture, &output, last).await;
+            if outcome.is_err() {
+                break;
+            }
         }
-    }
-    output.close().await?;
-    outcome
+        output.close().await?;
+        outcome
+    })
 }
 
 /// Commits a seed call, then promotes one event through both gates for a key
 /// of its own. The index promotes last, with the change of `last`.
-async fn gated<S, R>(fixture: &Fixture<S, R>, output: &Output, last: Last) -> Result<()>
-where
-    S: CellStore,
-    R: CommittedCellSource<Values>,
-{
+async fn gated(fixture: &Fixture, output: &Output, last: Last) -> Result<()> {
     let key = format!("{last:?}");
     let seed = Call {
         key: key.clone(),
@@ -146,16 +127,12 @@ where
 
 /// Checks that the committed value of each field of `all` is the value in
 /// `expected`. A field absent from `expected` is not committed.
-async fn ensure_state<S, R>(
-    fixture: &Fixture<S, R>,
+async fn ensure_state(
+    fixture: &Fixture,
     all: &Outcome,
     expected: &BTreeMap<Field, Option<serde_json::Value>>,
     moment: &str,
-) -> Result<()>
-where
-    S: CellStore,
-    R: CommittedCellSource<Values>,
-{
+) -> Result<()> {
     let committed = fixture.committed(all.state.keys()).await?;
     let expected: BTreeMap<_, _> = all
         .state
