@@ -1,7 +1,8 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{PublishResult, Transactional};
+use super::{Decide, SessionStage, Transactional};
+use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends};
 use crate::decision::store::{DecisionStore, DecisionWriter, OpenError, Pending, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint, SegmentKey};
@@ -9,12 +10,10 @@ use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
     CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, Transactions,
 };
-use crate::state::session::StageResult;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::duration::CompactDuration;
-use crate::Topic;
-use futures::future::join;
+use std::error::Error as StdError;
 use std::future::Future;
 use std::mem::replace;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use tracing::error;
 ///
 /// Clones share the partition's lease requests and its decision writer. One
 /// batch runs at a time: a prepare waits until the transaction of the earlier
-/// batch ends, and a publish holds the writer from the decision to the clear.
+/// batch ends, and a decide holds the writer until the batch retires.
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -35,6 +34,9 @@ pub(crate) struct Coordinator<F: Factory, O, S> {
 struct Inner<F: Factory, O, S> {
     transactions: Arc<Transactions<F>>,
     requester: Requester<F, O>,
+    /// The ownership of the partition. A decision write stops retrying when
+    /// the client loses the partition.
+    owner: O,
     store: S,
     writer: Arc<Mutex<Writer<S>>>,
     segment: SegmentKey,
@@ -43,7 +45,7 @@ struct Inner<F: Factory, O, S> {
     destinations: Arc<[Destination]>,
     /// The dedup version that derives the dedup ids of the sources.
     version: Arc<str>,
-    /// The time after the decision that recovery has to finish the batch.
+    /// The time from the first send that recovery has to finish the batch.
     window: CompactDuration,
 }
 
@@ -63,11 +65,21 @@ pub(crate) struct Prepared<F: Factory> {
     lease: Lease<F>,
     /// The address of each record, in call order.
     outputs: Vec<Output>,
+    /// The recovery deadline of the batch. The clock read that sets it comes
+    /// before the first enqueue, so no record is older than the deadline
+    /// allows.
+    deadline: CompactDateTime,
 }
 
-/// A batch whose decision is durable. It holds the writer of the partition
-/// until [`Transactional::retire`] clears the decision.
-pub(crate) struct Decided<S> {
+/// A decided batch with an open transaction. It holds the writer of the
+/// partition until the batch retires.
+pub(crate) struct Decided<F: Factory, S> {
+    lease: Lease<F>,
+    batch: Retiring<S>,
+}
+
+/// A decided batch whose transaction committed.
+pub(crate) struct Retiring<S> {
     guard: OwnedMutexGuard<Writer<S>>,
     writer: DecisionWriter<S>,
 }
@@ -80,9 +92,9 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
     }
 }
 
-impl<F: Factory, O: Ownership, S: DecisionStore + Clone> Coordinator<F, O, S> {
+impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore + Clone> Coordinator<F, O, S> {
     /// The coordinator of the partition of `segment`, which `owner` tracks.
-    /// It reads the segment row from `store` at its first publish.
+    /// It reads the segment row from `store` at its first decide.
     pub(crate) fn new(
         transactions: Arc<Transactions<F>>,
         owner: O,
@@ -92,11 +104,12 @@ impl<F: Factory, O: Ownership, S: DecisionStore + Clone> Coordinator<F, O, S> {
         version: Arc<str>,
         window: CompactDuration,
     ) -> Self {
-        let requester = transactions.requester(owner);
+        let requester = transactions.requester(owner.clone());
         Self {
             inner: Arc::new(Inner {
                 transactions,
                 requester,
+                owner,
                 store,
                 writer: Arc::new(Mutex::new(Writer::Unread)),
                 segment,
@@ -109,6 +122,11 @@ impl<F: Factory, O: Ownership, S: DecisionStore + Clone> Coordinator<F, O, S> {
 }
 
 impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S> {
+    /// Whether the client lost the partition.
+    fn lost(&self) -> bool {
+        !self.owner.owned()
+    }
+
     /// The verified destination of `topic`.
     fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
         (self.destinations.iter())
@@ -124,11 +142,17 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
         }
         let reservation = self.transactions.reserve(records).await?;
         let lease = self.requester.begin(reservation).await?;
-        // A failed send drops its lease, which aborts the transaction.
-        let (lease, coordinates) = lease
-            .send(records)
-            .await
-            .map_err(|failed| PartitionError::Send(failed.error))?;
+        let deadline = CompactDateTime::now()?.add_duration(self.window)?;
+        let (lease, coordinates) = match lease.send(records).await {
+            Ok(sent) => sent,
+            Err(mut failed) => {
+                let error = replace(&mut failed.error, SendError::Unreserved);
+                // An unknown abort outcome discards the producer, and the
+                // next owner fences the transaction.
+                let _ = failed.abort().await;
+                return Err(PartitionError::Send(error));
+            }
+        };
         let mut outputs = Vec::with_capacity(records.len());
         for (placed, record) in coordinates.iter().zip(records) {
             outputs.push(Output {
@@ -138,10 +162,14 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
                 record: RecordFingerprint::from(&record.id),
             });
         }
-        Ok(Prepared { lease, outputs })
+        Ok(Prepared {
+            lease,
+            outputs,
+            deadline,
+        })
     }
 
-    /// Takes the writer of an idle segment row, and reads the row first if
+    /// Takes the writer of an idle segment row. It reads the row first if
     /// the owner did not read it yet. Leaves [`Writer::Lost`] in its place.
     async fn writer(&self, guard: &mut Writer<S>) -> Option<DecisionWriter<S>> {
         match replace(guard, Writer::Lost) {
@@ -173,10 +201,11 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore + Clone> Inner<F, O, S
 impl<F, O, S> Transactional for Coordinator<F, O, S>
 where
     F: Factory,
-    O: Ownership + 'static,
+    O: Ownership + Clone + 'static,
     S: DecisionStore + Clone,
 {
-    type Decided = Decided<S>;
+    type Committed = Retiring<S>;
+    type Decided = Decided<F, S>;
     type Error = PartitionError;
     type Prepared = Prepared<F>;
 
@@ -190,7 +219,8 @@ where
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Prepared<F>, PartitionError>> + Send + 'a, Sends> {
         Ok(async move {
-            // A stopped prepare drops its lease, which aborts the transaction.
+            // A stopped prepare drops its lease, which schedules the abort.
+            // The next prepare of the partition waits for that abort.
             select! {
                 biased;
                 () = cancel.on_cancel() => Err(PartitionError::Stopped),
@@ -199,30 +229,32 @@ where
         })
     }
 
-    async fn publish<'a, L, R, Fut, T>(
+    async fn abort(&self, prepared: Prepared<F>) {
+        // An unknown outcome discards the producer, and the next owner
+        // fences the transaction.
+        let _ = prepared.lease.abort().await;
+    }
+
+    async fn decide<'a, L>(
         &'a self,
         prepared: Prepared<F>,
         session: &'a L,
-        stage: StageResult<L::Cell, L::Checks>,
-        record: R,
-        alert: &'a RetryAlert,
-        shutdown: impl Fn() -> bool + Copy + Send + Sync + 'a,
-    ) -> PublishResult<T, Decided<S>, L>
+        stage: SessionStage<L>,
+    ) -> Decide<Decided<F, S>, L>
     where
         L: StateLifecycle + MarkerIdentity,
-        R: FnOnce(Persisted) -> Fut + Send + 'a,
-        Fut: Future<Output = Option<T>> + Send + 'a,
-        T: Send + 'a,
     {
         let inner = &*self.inner;
-        let Prepared { lease, outputs } = prepared;
+        let Prepared {
+            lease,
+            outputs,
+            deadline,
+        } = prepared;
         let Some(mut run) = session.decision_run(&stage) else {
+            drop(lease.abort().await);
             return Err(Some(stage));
         };
         run.outputs = outputs;
-        let Ok(deadline) = deadline(inner.window) else {
-            return Err(Some(stage));
-        };
         let decision = Decision {
             batch: BatchId::new(),
             version: inner.version.clone(),
@@ -232,12 +264,14 @@ where
 
         let mut guard = inner.writer.clone().lock_owned().await;
         let Some(writer) = inner.writer(&mut guard).await else {
+            drop(lease.abort().await);
             return Err(Some(stage));
         };
         let update = match Update::decide(&decision) {
             Ok(update) => update,
             Err(encode) => {
                 *guard = Writer::Open(writer);
+                drop(lease.abort().await);
                 error!(
                     segment = ?inner.segment,
                     %encode,
@@ -249,54 +283,41 @@ where
             }
         };
         // From this write on, the batch belongs to recovery until the clear.
-        let Ok(writer) = writer.write(update, alert, shutdown).await else {
+        let alert = RetryAlert::default();
+        let Ok(writer) = writer.write(update, &alert, || inner.lost()).await else {
             return Err(None);
         };
-
-        let persisted = match stage {
-            StageResult::Staged(staged) => staged.promote(alert, shutdown).await,
-            StageResult::Clean(clean) => Some(Persisted::Clean(clean)),
-            StageResult::Rejected(_) | StageResult::Abandoned => None,
-        };
-        let Some(persisted) = persisted else {
-            return Err(None);
-        };
-        // Every promotion finished, so the commit can start. The dedup records
-        // of a promoted stage run beside it. A clean stage records in offset
-        // order after Kafka succeeds.
-        let output = if matches!(persisted, Persisted::Promoted(_)) {
-            let (committed, recorded) = join(lease.commit(), record(persisted)).await;
-            committed.map_err(|failure| log_uncommitted(inner.segment, &failure))?;
-            recorded
-        } else {
-            let committed = lease.commit().await;
-            committed.map_err(|failure| log_uncommitted(inner.segment, &failure))?;
-            record(persisted).await
-        };
-        let output = output.ok_or(None)?;
-        Ok((output, Decided { guard, writer }))
+        let batch = Retiring { guard, writer };
+        Ok((Decided { lease, batch }, stage))
     }
 
-    async fn retire<'a>(
-        &'a self,
-        decided: Decided<S>,
-        alert: &'a RetryAlert,
-        shutdown: impl Fn() -> bool + Send + Sync + 'a,
-    ) {
-        let Decided { mut guard, writer } = decided;
-        if let Ok(writer) = writer.write(Update::CLEAR, alert, shutdown).await {
+    async fn commit(&self, decided: Decided<F, S>) -> Option<Retiring<S>> {
+        let Decided { lease, batch } = decided;
+        if let Err(failure) = lease.commit().await {
+            error!(
+                segment = ?self.inner.segment,
+                %failure,
+                "Kafka did not commit a decided transaction. Prosody stops the transactional \
+                 sends of the partition. Recovery publishes the batch again when the partition \
+                 is reassigned."
+            );
+            return None;
+        }
+        Some(batch)
+    }
+
+    async fn retire(&self, committed: Retiring<S>) {
+        let Retiring { mut guard, writer } = committed;
+        let alert = RetryAlert::default();
+        let clear = writer.write(Update::CLEAR, &alert, || self.inner.lost());
+        if let Ok(writer) = clear.await {
             *guard = Writer::Open(writer);
         }
     }
 }
 
-/// The recovery deadline of a decision that starts now.
-fn deadline(window: CompactDuration) -> Result<CompactDateTime, CompactDateTimeError> {
-    CompactDateTime::now()?.add_duration(window)
-}
-
 /// Logs a segment row that the owner cannot read.
-fn log_unreadable<E: std::error::Error>(segment: SegmentKey, open: &OpenError<E>) {
+fn log_unreadable<E: StdError>(segment: SegmentKey, open: &OpenError<E>) {
     error!(
         ?segment,
         %open,
@@ -304,18 +325,6 @@ fn log_unreadable<E: std::error::Error>(segment: SegmentKey, open: &OpenError<E>
          transactional send on the partition until it reads the row. Check the deduplication \
          table."
     );
-}
-
-/// Logs a decided transaction that Kafka did not commit. Returns the error of
-/// a publish whose decision started.
-fn log_uncommitted<E: std::error::Error, R>(segment: SegmentKey, failure: &E) -> Option<R> {
-    error!(
-        ?segment,
-        %failure,
-        "Kafka did not commit a decided transaction. Prosody stops the transactional sends of \
-         the partition. Recovery publishes the batch again when the partition is reassigned."
-    );
-    None
 }
 
 /// A failed prepare.
@@ -333,6 +342,10 @@ pub(crate) enum PartitionError {
     #[error(transparent)]
     Lease(#[from] LeaseError),
 
+    /// The clock cannot give the recovery deadline.
+    #[error(transparent)]
+    Clock(#[from] CompactDateTimeError),
+
     /// A record failed.
     #[error(transparent)]
     Send(SendError),
@@ -345,15 +358,19 @@ pub(crate) enum PartitionError {
 impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Unverified(_) | Self::Lease(LeaseError::Revoked) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) => ErrorCategory::Permanent,
-            Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_)) | Self::Stopped => {
+            Self::Unverified(_)
+            | Self::Lease(LeaseError::Revoked)
+            | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
+            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
+                ErrorCategory::Permanent
+            }
+            Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
+            | Self::Clock(_)
+            | Self::Stopped
+            | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
                 ErrorCategory::Transient
             }
             Self::Send(SendError::Kafka(error)) => error.classify_error(),
-            Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => ErrorCategory::Transient,
-            Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
         }
     }
 }

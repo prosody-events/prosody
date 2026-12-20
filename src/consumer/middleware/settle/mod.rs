@@ -38,7 +38,8 @@ mod publish;
 mod sources;
 
 use crate::coordinator::Transactional;
-use publish::publish;
+use futures::future::join;
+use publish::{Unpublished, abort_prepared, publish};
 pub(crate) use sources::{Many, One, RecordedAll};
 use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
 
@@ -93,7 +94,8 @@ pub(crate) enum Settled {
 /// [`LeafHandler`](super::providers::LeafHandler) returns `Final` without a
 /// check. Each framework wrapper has one explicit impl.
 pub(crate) trait SettlementHandler: FallibleHandler {
-    /// Classifies the final result of the stack, `Ok` and `Err`, for [`settle`].
+    /// Classifies the final result of the stack, `Ok` and `Err`, for
+    /// [`settle`].
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement;
 }
 
@@ -112,7 +114,8 @@ pub struct MarkerWrite(());
 pub struct DispatchProof(());
 
 impl DispatchProof {
-    /// Makes a proof for tests that call `reset`, `in_middleware`, or `redispatch`.
+    /// Makes a proof for tests that call `reset`, `in_middleware`, or
+    /// `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
@@ -140,8 +143,8 @@ pub(crate) async fn next_call<C: EventContext>(context: &C) {
 
 /// Checkpoints the whole attempt of `context`. Then records the dedup ids of
 /// the earlier messages that the checkpoint completed. The records follow the
-/// order of the [`Persisted`] proof. It skips the ids that an earlier checkpoint of
-/// the run recorded.
+/// order of the [`Persisted`] proof. It skips the ids that an earlier
+/// checkpoint of the run recorded.
 ///
 /// # Errors
 ///
@@ -241,30 +244,37 @@ where
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);
-    let (recorded, decided) = match (settlement, category, stage, lifecycle.take_prepared(&permit)) {
-        // Held sends wait in a transaction, which publishes after every
-        // promotion.
+    let prepared = lifecycle.take_prepared(&permit);
+    // The proof that the sources can commit, with the batch of a published
+    // transaction. Only a publish gives a batch, and always with its proof.
+    let proof = match (settlement, category, stage, prepared) {
         (
             Settlement::Final,
             None,
             Some(stage @ (StageResult::Staged(_) | StageResult::Clean(_))),
             Some(prepared),
-        ) => publish(&lifecycle, prepared, stage, &alert, shutdown).await,
-        // A transaction of any other result aborts when it drops.
-        (settlement, category, stage, _) => {
-            let recorded = resolve(&lifecycle, settlement, category, stage, &alert, shutdown).await;
-            (recorded, None)
+        ) => match publish(&lifecycle, prepared, stage, &alert, shutdown).await {
+            Ok((recorded, committed)) => Some((recorded, Some(committed))),
+            // The event runs again after redelivery: admission or recovery
+            // first resolves what it left.
+            Err(Unpublished::Restored | Unpublished::Stopped) => None,
+        },
+        // Any other result aborts an open transaction beside the restore.
+        (settlement, category, stage, prepared) => {
+            let resolved = resolve(&lifecycle, settlement, category, stage, &alert, shutdown);
+            let ((), recorded) = join(abort_prepared(&lifecycle, prepared), resolved).await;
+            recorded.map(|recorded| (recorded, None))
         }
     };
 
-    let Some(recorded) = recorded else {
+    let Some((recorded, committed)) = proof else {
         // Admission completes any residue after source redelivery.
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     };
     let (results, discarded) = sources.commit(recorded).await;
-    if let Some(decided) = decided {
-        lifecycle.transactional().retire(decided, &alert, shutdown).await;
+    if let Some(committed) = committed {
+        lifecycle.transactional().retire(committed).await;
     }
     lifecycle.discard_dirty(&permit);
     drop(permit);
@@ -342,13 +352,14 @@ where
 {
     if let Ok(lifecycle) = settle_lifecycle(&context) {
         let permit = lifecycle.close_state().await;
-        // An open transaction aborts when it drops.
-        drop(lifecycle.take_prepared(&permit));
-        let stage = lifecycle.take_stage(&permit);
-        if restore(stage, &RetryAlert::default(), || context.is_shutdown())
-            .await
-            .is_none()
-        {
+        let (prepared, stage) = (
+            lifecycle.take_prepared(&permit),
+            lifecycle.take_stage(&permit),
+        );
+        let alert = RetryAlert::default();
+        let restored = restore(stage, &alert, || context.is_shutdown());
+        let ((), restored) = join(abort_prepared(&lifecycle, prepared), restored).await;
+        if restored.is_none() {
             let aborted = abort(guards, results);
             abandon_closed(handler, context, aborted, &lifecycle, permit).await;
             return None;
@@ -386,8 +397,8 @@ where
 /// Abandons the sources under the session-gate permit of the close. Leaves
 /// the attempt's stage result to admission, awaits `aborted`, and discards
 /// the dirty overlay. Then it releases the permit and calls `after_abort` for
-/// each result. The permit proves that the caller holds a session gate, which is
-/// not reentrant.
+/// each result. The permit proves that the caller holds a session gate, which
+/// is not reentrant.
 async fn abandon_closed<'a, T, C, R>(
     handler: &T,
     context: C,
@@ -399,8 +410,7 @@ async fn abandon_closed<'a, T, C, R>(
     C: EventContext<Payload = T::Payload>,
     R: IntoIterator<Item = Result<T::Output, T::Error>, IntoIter: DoubleEndedIterator>,
 {
-    // An open transaction aborts when it drops.
-    drop(lifecycle.take_prepared(&permit));
+    abort_prepared(lifecycle, lifecycle.take_prepared(&permit)).await;
     if let Some(stage) = lifecycle.take_stage(&permit) {
         stage.abandon().await;
     }
@@ -436,8 +446,8 @@ fn record_required<L: StateLifecycle>(
 /// fires an apply hook.
 ///
 /// Each hook gets the context with the middleware scope of the current
-/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
-/// the final context can have an old scope, and each hook read would fail
+/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts,
+/// so the final context can have an old scope, and each hook read would fail
 /// `Terminated`. A leaked clone keeps its old scope.
 async fn fire_apply_hooks<T, C>(
     handler: &T,

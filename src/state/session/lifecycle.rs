@@ -8,9 +8,11 @@ use super::sealed::{
 };
 use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope, CancelSignal, HandleScope, Sends};
-use crate::coordinator::Transactional;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+use crate::coordinator::Transactional;
+#[cfg(test)]
+use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
 use crate::state::access::StateAccessError;
@@ -18,8 +20,7 @@ use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
-#[cfg(test)]
-use crate::decision::{Run, Source, Stage};
+use futures::future::join;
 use std::future::Future;
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -211,13 +212,18 @@ where
         let permit = self.inner.gate.lock().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
-        // A dropped transaction aborts, and the next prepare of the partition
-        // waits for that abort to end.
-        drop(self.take_prepared(&permit));
-        let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
+        // The next attempt starts only after the abort and the restore end.
+        let prepared = self.take_prepared(&permit);
+        let abort = async {
+            if let Some(prepared) = prepared {
+                self.inner.transactional.abort(prepared).await;
+            }
+        };
+        let alert = RetryAlert::default();
+        let restore = restore(self.take_stage(&permit), &alert, || {
             self.inner.termination.is_shutdown()
-        })
-        .await;
+        });
+        let _ = join(abort, restore).await;
         self.discard_dirty(&permit);
         self.inner.attempt_gate.reset(&permit);
     }
