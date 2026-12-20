@@ -28,7 +28,9 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::cell::Cell::Provisional;
 use crate::state::marker::MarkerState;
-use crate::state::tests::support::{admit_collection, evidence, seed_commit_evidence};
+use crate::state::tests::support::{
+    admit_collection, evidence, seed_commit_evidence, write_evidence,
+};
 use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
 use color_eyre::eyre::eyre;
@@ -54,6 +56,7 @@ mod listed;
 mod overlay;
 mod overwrite;
 mod raw;
+mod resume;
 mod scan;
 pub(crate) use apply::{ApplyTrace, run_apply_idempotence};
 use batch::{BatchCellState, seed_batch};
@@ -76,6 +79,8 @@ pub(crate) use raw::{
     RawBatchTrace, run_raw_batch_ascending_output, run_raw_batch_no_side_effects,
     run_raw_batch_parity_trace,
 };
+use resume::Cut;
+pub(crate) use resume::{Fault, ResumeCase, run_resume_equivalence, run_resume_stops};
 use scan::{
     ScanReq, SeedClear, collect_scan, collect_scan_coordinates, scan_oracle, seed_section_clear,
 };
