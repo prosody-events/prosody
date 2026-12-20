@@ -421,7 +421,7 @@ impl Codec for IndexCodec {
     }
 }
 
-mod boundary;
+mod commits;
 mod crash;
 mod failure;
 mod gates;
