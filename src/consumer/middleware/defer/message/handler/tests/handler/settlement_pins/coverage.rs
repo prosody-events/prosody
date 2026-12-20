@@ -3,8 +3,12 @@
 //! write or queue step never settles it.
 
 use super::*;
+use crate::batch::AttemptError;
+use crate::consumer::middleware::deduplication::DeduplicationError;
+use crate::consumer::middleware::defer::message::handler::fire::mark_fired;
 use crate::consumer::middleware::defer::message::handler::tests::store::StoreOp;
 use crate::consumer::middleware::run::{Again, Fire, FireHandler, Fired, abandons};
+use crate::consumer::middleware::tests::test_support::faults::FailableStoreError;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
 use crate::consumer::partition::{Runs, ShutdownPhase};
 use color_eyre::eyre::OptionExt;
@@ -261,11 +265,11 @@ async fn failed_run_step_keeps_the_trigger() -> Result<()> {
     Ok(())
 }
 
-/// One run attempt of up to two messages for a fire of the retry trigger
-/// of the key, on `context`. It calls `on_fire` of
-/// the real outer retry, which forwards to the defer layer, and returns
-/// the answer. The partition dispatch acts on that answer, so this attempt
-/// neither settles nor aborts the trigger.
+/// One run attempt of up to two messages for a fire of the retry trigger of
+/// the key, on `context`. It calls `on_fire` of the real outer retry, which
+/// forwards to the defer layer, and returns the answer. The partition
+/// dispatch acts on that answer, so this attempt neither settles nor aborts
+/// the trigger.
 async fn fire_run(fx: &Fixture, context: MockEventContext) -> Result<Fired<PinOut, PinErr>> {
     let (session, ..) = fx.session(timer_event())?;
     let scope = EventStateScope::new(session);
@@ -289,3 +293,42 @@ type PinOut = <PinStack as FallibleHandler>::Output;
 
 /// The error of [`PinStack`].
 type PinErr = <PinStack as FallibleHandler>::Error;
+
+/// The exit of a run attempt marks a failed step of the layer in each kind
+/// of answer, and keeps a handler error as it is.
+#[test]
+fn the_answer_marks_each_failed_step() {
+    let step = || Err(DeferError::Store(FailableStoreError::Transient));
+    let error = || AttemptError::Handler(StagingError(ErrorCategory::Transient));
+    let handler = || Err(DeferError::Handler(DeduplicationError::Inner(error())));
+    let cases: [(&str, Fired<PinOut, PinErr>, &[bool]); 3] = [
+        ("Settle", Fired::Settle(step()), &[true]),
+        (
+            "Again",
+            Fired::Again(vec![handler(), step()], Again::Alone),
+            &[false, true],
+        ),
+        (
+            "Abandoned",
+            Fired::Abandoned(vec![handler(), step()]),
+            &[false, true],
+        ),
+    ];
+    for (name, answer, expected) in cases {
+        let results = match mark_fired::<PinInner, PinDeferStore, MemoryLoader<Value>>(answer) {
+            Fired::Settle(result) => vec![result],
+            Fired::Again(results, _) | Fired::Abandoned(results) => results,
+        };
+        let marked: Vec<_> = results
+            .iter()
+            .map(|result| matches!(result, Err(DeferError::Fire(_))))
+            .collect();
+        assert_eq!(marked, expected, "{name}");
+    }
+}
+
+/// The inner handler of [`PinStack`].
+type PinInner = DeduplicationHandler<LeafHandler<StagingLeaf>, MemoryDeduplicationStore>;
+
+/// The defer store of [`PinStack`].
+type PinDeferStore = FailableStore<MemoryMessageDeferStore>;

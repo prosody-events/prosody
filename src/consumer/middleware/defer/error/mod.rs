@@ -189,7 +189,7 @@ where
     K: Debug + Send,
 {
     /// Marks a failed step of the layer as a step of a fire of the queue's own
-    /// retry timer. A handler error stays as it is.
+    /// retry timer. A handler error or a fire step stays as it is.
     pub(in crate::consumer::middleware::defer) fn in_fire(self) -> Self {
         let step = match self {
             Self::Store(error) => Step::Store(error),

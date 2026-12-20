@@ -11,8 +11,7 @@
 //! not transient abandons the fire. Each other outcome that settles nothing
 //! runs the fire again: alone through `on_timer`, or as a shorter run that
 //! ends before the message whose call failed. The answer marks each failed
-//! step of the layer as [`DeferError::Fire`], so no step settles the
-//! trigger.
+//! step of the layer as [`DeferError::Fire`].
 
 use std::error::Error as StdError;
 use std::future::Future;
@@ -72,7 +71,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        in_fire::<T, M, L>(self.reload_run(context, fire).await)
+        mark_fired::<T, M, L>(self.reload_run(context, fire).await)
     }
 
     /// The outermost retry layer owns the alert.
@@ -158,16 +157,17 @@ where
 
     /// Answers a run attempt of the fire of `key` after a step of this layer
     /// failed with `error`. Each of `results` and the error get `after_abort`.
-    /// An error that is not transient abandons the fire, so the trigger stays
-    /// and fires again after redelivery. A transient error runs the fire as a
-    /// single reload, whose retry loop repeats the step.
+    /// The marked error decides. A terminal error abandons the fire, so the
+    /// trigger stays and fires again after redelivery. A transient error runs
+    /// the fire as a single reload, whose retry loop repeats the step.
     fn failed(
         &self,
         key: &Key,
         mut results: Calls<T::Output, T::Error, M::Error, L::Error>,
         error: DeferError<M::Error, T::Error, L::Error, Completed>,
     ) -> FiredBy<T, M, L> {
-        if error.classify_error() != ErrorCategory::Transient {
+        let error = error.in_fire();
+        if error.classify_error() == ErrorCategory::Terminal {
             results.push(Err(error));
             return Fired::Abandoned(results);
         }
@@ -382,7 +382,7 @@ fn end<R, O, E>(ran: &RunOutcome<R, O, E>) -> RunEnd {
 
 /// Marks each failed step of the layer in the answer `fired` as a step of the
 /// fire. This is the one exit of a run attempt, so no step leaves unmarked.
-fn in_fire<T, M, L>(fired: FiredBy<T, M, L>) -> FiredBy<T, M, L>
+pub(super) fn mark_fired<T, M, L>(fired: FiredBy<T, M, L>) -> FiredBy<T, M, L>
 where
     T: FallibleHandler,
     M: MessageDeferStore,
