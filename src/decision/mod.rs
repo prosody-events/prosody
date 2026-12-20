@@ -165,6 +165,14 @@ impl BatchId {
     }
 }
 
+/// Only tests choose a batch id.
+#[cfg(test)]
+impl From<Uuid> for BatchId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
 impl From<Uuid> for TopicId {
     fn from(id: Uuid) -> Self {
         Self(id)
