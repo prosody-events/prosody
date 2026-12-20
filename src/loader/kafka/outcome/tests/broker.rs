@@ -125,9 +125,11 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
                 .await?;
             killed.kill().await?;
             let targets = batch(&written)?;
+            // The broker holds each fetch for 500 ms, and the proof of an
+            // abort makes two reads, so it needs more than SHORT_WAIT.
             let resolved = timeout(Duration::from_mins(2), async {
                 loop {
-                    match reader.prove(&targets, &ids(), SHORT_WAIT).await? {
+                    match reader.prove(&targets, &ids(), WAIT).await? {
                         Outcome::Unresolved => {}
                         outcome => return Ok::<_, OutcomeError>(outcome),
                     }
