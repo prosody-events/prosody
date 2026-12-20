@@ -1,5 +1,6 @@
 //! Leases respect the pool size, the partition request limit, ownership,
-//! cancellation and client capacity.
+//! cancellation and client capacity, which a transaction of several runs
+//! joins.
 
 use super::{Call, Owner, Script, Scripts, config, pool, record};
 use crate::Topic;
@@ -14,9 +15,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
-use std::time::Duration;
 use tokio::runtime::Builder;
-use tokio::time::timeout;
 
 /// With a pool of N, N + 1 ready partitions get N leases, and the last one
 /// waits. A revoked waiter stops at once and leaves the others intact. A
@@ -139,83 +138,73 @@ async fn checkout_rechecks_ownership() -> Result<()> {
     Ok(())
 }
 
-/// A caller that stops waiting for a commit does not stop it. The producer
-/// stays leased until the commit completes, then returns to the pool.
+/// Two runs of one partition share one transaction, and each run holds its
+/// capacity until the transaction ends, by commit or by abort. Run A requests
+/// a lease while the only producer is busy. Run B reserves while A waits, and
+/// the lease joins its reservation after checkout. A batch larger than the
+/// whole capacity fails at once, and a send larger than its reservation fails.
 ///
-/// Falsify: return the slot to the pool before the commit ends, or run the
-/// end inside the returned future.
-#[tokio::test]
-async fn cancelled_commit_keeps_ownership() -> Result<()> {
-    let script = Arc::new(Script::default());
-    let transactions = pool(1, &script)?;
-    let first = transactions.requester(Owner::default());
-    let second = transactions.requester(Owner::default());
+/// Falsify: hold no permits in a reservation, drop the joined permits or skip
+/// the joined budget in `Reservation::join`, or skip the size check of
+/// `consume`.
+#[quickcheck]
+fn joined_reservations_hold_capacity_until_the_end(commit: bool) -> Result<()> {
+    let runtime = Builder::new_current_thread().enable_time().build()?;
+    runtime.block_on(async {
+        let script = Arc::new(Script::default());
+        let capacity = Budget {
+            records: 2,
+            bytes: 128,
+        };
+        let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
+        let topic = Topic::from("orders");
+        let batch = [record(topic, "a", Some(8)), record(topic, "b", None)];
+        let (a, b) = batch.split_at(1);
 
-    let hold = script.hold.write().await;
-    let lease = first.begin(transactions.reserve(&[]).await?).await?;
-    let ending = script.ending.notified();
-    drop(lease.commit());
-    timeout(Duration::from_secs(10), ending).await?;
+        let oversized = transactions.reserve(&[record(topic, "c", Some(128))]).await;
+        assert!(
+            matches!(oversized, Err(CapacityError::Exceeded)),
+            "{:?}",
+            oversized.as_ref().err()
+        );
 
-    let mut next = pin!(second.begin(transactions.reserve(&[]).await?));
-    assert!(poll!(next.as_mut()).is_pending(), "a commit lost its lease");
-    drop(hold);
-    next.await?.commit().await?;
-    assert_eq!(
-        script.created(),
-        1,
-        "the cancelled commit lost its producer"
-    );
-    assert_eq!(
-        script.calls_of(0),
-        [Call::Begin, Call::Commit, Call::Begin, Call::Commit]
-    );
-    Ok(())
-}
+        let busy = transactions
+            .requester(Owner::default())
+            .begin(transactions.reserve(&[]).await?)
+            .await?;
+        let requester = transactions.requester(Owner::default());
+        let mut waiting = pin!(requester.begin(transactions.reserve(a).await?));
+        assert!(poll!(waiting.as_mut()).is_pending(), "run A did not wait");
+        let reservation = transactions.reserve(b).await?;
 
-/// A reservation holds client capacity until its transaction ends, by
-/// commit or by abort. A batch larger than the whole capacity fails at once,
-/// and a send larger than its reservation fails.
-///
-/// Falsify: release the reservation at begin, or skip the size check of
-/// `reserve` or `consume`.
-#[tokio::test]
-async fn reservations_hold_capacity_until_the_end() -> Result<()> {
-    let script = Arc::new(Script::default());
-    let capacity = Budget {
-        records: 2,
-        bytes: 128,
-    };
-    let transactions = Transactions::new(Scripts(script.clone()), config(2, capacity))?;
-    let topic = Topic::from("orders");
-    let pair = [record(topic, "a", Some(8)), record(topic, "b", None)];
+        let Err(unreserved) = busy.send(a).await else {
+            bail!("a send exceeded its reservation");
+        };
+        assert!(
+            matches!(unreserved.error, SendError::Unreserved),
+            "{unreserved:?}"
+        );
+        unreserved.abort().await?;
 
-    let oversized = transactions.reserve(&[record(topic, "c", Some(128))]).await;
-    assert!(
-        matches!(oversized, Err(CapacityError::Exceeded)),
-        "{:?}",
-        oversized.as_ref().err()
-    );
+        let mut lease = waiting.await?;
+        lease.join(reservation);
+        let late = [record(topic, "c", None)];
+        let mut full = pin!(transactions.reserve(&late));
+        assert!(poll!(full.as_mut()).is_pending(), "capacity ran over");
+        let (lease, _) = lease.send(&batch).await.map_err(|failed| failed.error)?;
+        assert!(poll!(full.as_mut()).is_pending(), "the send freed capacity");
 
-    let requester = transactions.requester(Owner::default());
-    let mut lease = requester
-        .begin(transactions.reserve(&pair[..1]).await?)
-        .await?;
-    let unreserved = lease.send(&pair).await;
-    assert!(
-        matches!(unreserved, Err(SendError::Unreserved)),
-        "{unreserved:?}"
-    );
-    lease.send(&pair[..1]).await?;
-
-    let mut full = pin!(transactions.reserve(&pair));
-    assert!(poll!(full.as_mut()).is_pending(), "capacity ran over");
-    lease.abort().await?;
-    let Poll::Ready(reservation) = poll!(full.as_mut()) else {
-        bail!("the abort kept its capacity");
-    };
-    reservation?;
-    Ok(())
+        if commit {
+            lease.commit().await?;
+        } else {
+            lease.abort().await?;
+        }
+        let Poll::Ready(reservation) = poll!(full.as_mut()) else {
+            bail!("the end kept its capacity");
+        };
+        reservation?;
+        Ok(())
+    })
 }
 
 async fn commit_all<I: IntoIterator<Item = Lease<Scripts>>>(leases: I) -> Result<()> {

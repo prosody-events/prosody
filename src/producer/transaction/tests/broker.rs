@@ -59,8 +59,8 @@ async fn read_committed_sees_only_committed_sends() -> Result<()> {
         let aborted = (0_u8..4)
             .map(|n| record(topic, &format!("aborted-{n}"), Some(16)))
             .collect::<Vec<_>>();
-        let mut lease = requester.begin(pool.reserve(&aborted).await?).await?;
-        lease.send(&aborted).await?;
+        let lease = requester.begin(pool.reserve(&aborted).await?).await?;
+        let (lease, _) = lease.send(&aborted).await.map_err(|failed| failed.error)?;
 
         let waiter = Owner::default();
         let waiting_requester = pool.requester(waiter.clone());
@@ -114,8 +114,8 @@ async fn send_and_commit(
     pool: &Transactions<KafkaFactory<JsonCodec>>,
     records: &[Record],
 ) -> Result<Vec<Coordinates>> {
-    let mut lease = requester.begin(pool.reserve(records).await?).await?;
-    let coordinates = lease.send(records).await?;
+    let lease = requester.begin(pool.reserve(records).await?).await?;
+    let (lease, coordinates) = lease.send(records).await.map_err(|failed| failed.error)?;
     lease.commit().await?;
     Ok(coordinates)
 }

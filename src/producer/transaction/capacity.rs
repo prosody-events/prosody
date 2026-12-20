@@ -4,25 +4,39 @@
 use super::SendError;
 use crate::batch::Record;
 use crate::decision::limits::Budget;
+use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
+/// The reservations that one reservation holds without a heap allocation.
+/// Most transactions join a few runs.
+const INLINE: usize = 4;
+
 /// The records and bytes that the transactions of one client can hold.
 ///
-/// A batch reserves both counts together before it requests a producer, so a
-/// lease never waits for queue space. The reservation stays with the lease
-/// until Kafka ends its transaction, by commit or by abort. This count is
-/// separate from the buffers of librdkafka.
+/// Each run reserves both counts together before its batch requests a
+/// producer, so a lease never waits for queue space. The reservation stays
+/// with the lease until Kafka ends its transaction, by commit or by abort. This
+/// count is separate from the buffers of librdkafka.
 pub(super) struct Capacity {
     records: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     limit: Budget,
 }
 
-/// The capacity that one batch holds, and the part of it that no send used.
+/// The capacity that the runs of one transaction hold, and the part of it
+/// that no send used.
+///
+/// It keeps the permits of each reservation that joined it until it drops.
+/// So the capacity of every joined run stays reserved until the transaction
+/// ends. The unused part never exceeds the capacity that the permits hold.
+///
+/// A join never waits and cannot fail. Do not merge the permits: tokio
+/// panics when they come from different semaphores.
 pub(crate) struct Reservation {
-    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    /// The record and byte permits of each joined reservation.
+    permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
     unused: Budget,
 }
 
@@ -63,7 +77,7 @@ impl Capacity {
             .acquire_many_owned(permits(weight.bytes)?)
             .await?;
         Ok(Reservation {
-            _permits: (records, bytes),
+            permits: smallvec![(records, bytes)],
             unused: weight,
         })
     }
@@ -92,6 +106,15 @@ impl Reservation {
             bytes: self.unused.bytes - weight.bytes,
         };
         Ok(())
+    }
+
+    /// Adds `other` to this reservation: its permits, and its unused part.
+    pub(super) fn join(&mut self, other: Self) {
+        self.permits.extend(other.permits);
+        self.unused = Budget {
+            records: self.unused.records + other.unused.records,
+            bytes: self.unused.bytes + other.unused.bytes,
+        };
     }
 }
 

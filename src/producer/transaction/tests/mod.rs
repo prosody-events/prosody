@@ -11,7 +11,7 @@ use crate::decision::limits::{Budget, CLIENT};
 use crate::record::RecordId;
 use crate::{Offset, Partition, Topic};
 use parking_lot::Mutex;
-use rdkafka::error::{KafkaError, KafkaResult};
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -48,6 +48,8 @@ struct Script {
     calls: Mutex<Vec<(usize, Call)>>,
     /// The delay of each delivery, by the sequence of its enqueue.
     delays: Vec<Duration>,
+    /// The sequence of the enqueue that the full queue refuses.
+    refuse: Option<usize>,
 }
 
 /// A scripted failure of a commit or an abort.
@@ -160,6 +162,10 @@ impl Member for ScriptedMember {
         EnqueueError<SendError>,
     > {
         let sequence = self.enqueued.fetch_add(1, Ordering::SeqCst);
+        if self.script.refuse == Some(sequence) {
+            let full = KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull);
+            return Err(EnqueueError::Full(full.into()));
+        }
         let delay = self
             .script
             .delays

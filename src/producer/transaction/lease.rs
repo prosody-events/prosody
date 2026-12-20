@@ -8,6 +8,7 @@ use deadpool::managed::Object;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use rdkafka::error::KafkaError;
+use std::fmt::{self, Debug, Formatter};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::OwnedMutexGuard;
@@ -17,8 +18,10 @@ use tokio::task::spawn_blocking;
 /// One transaction on a producer that the lease owns alone.
 ///
 /// [`Requester::begin`](super::Requester::begin) creates it. Each send of the
-/// transaction needs it. [`Lease::commit`] and [`Lease::abort`] consume it. A
-/// lease that drops without either aborts its transaction.
+/// transaction consumes it, and a complete send returns it. A failed send
+/// returns a [`Failed`] lease, which can only abort. [`Lease::commit`] and
+/// [`Lease::abort`] consume it. A lease that drops without either aborts its
+/// transaction.
 ///
 /// The end runs on a blocking thread, which owns the producer until Kafka
 /// confirms the outcome. A caller that stops its wait does not stop the end.
@@ -54,6 +57,15 @@ pub(crate) enum Failure {
     Unknown(KafkaError),
 }
 
+/// A lease whose send failed. Its transaction can only abort.
+///
+/// When it drops, its lease drops and aborts the transaction.
+pub(crate) struct Failed<F: Factory> {
+    /// The failure of the send.
+    pub(crate) error: SendError,
+    lease: Lease<F>,
+}
+
 /// How a transaction ends.
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -66,19 +78,42 @@ impl<F: Factory> Lease<F> {
         Self { held: Some(held) }
     }
 
-    /// Sends `records` in the transaction. Returns the coordinates of each
-    /// record, in the order of `records`.
+    /// Sends `records` in the transaction. Returns the lease and the
+    /// coordinates of each record, in the order of `records`.
     ///
     /// It enqueues every record in call order before it waits for a delivery.
     /// The idempotent producer keeps that order in each partition. Deliveries
     /// can complete in any order, and each one fills the slot of its record.
     ///
+    /// The send owns the lease. Only a send that delivers every record returns
+    /// it, so a commit always follows a complete send. A cancelled send drops
+    /// the lease, which aborts the transaction.
+    ///
     /// # Errors
     ///
-    /// Returns [`SendError::Unreserved`] when the records do not fit in the
-    /// rest of the reservation, and otherwise the first failure. After a
-    /// failure, the transaction can only abort.
-    pub(crate) async fn send(&mut self, records: &[Record]) -> Result<Vec<Coordinates>, SendError> {
+    /// Returns [`Failed`] with [`SendError::Unreserved`] when the records do
+    /// not fit in the rest of the reservation, and otherwise with the first
+    /// failure. The transaction can then only abort.
+    pub(crate) async fn send(
+        mut self,
+        records: &[Record],
+    ) -> Result<(Self, Vec<Coordinates>), Failed<F>> {
+        match self.deliver(records).await {
+            Ok(coordinates) => Ok((self, coordinates)),
+            Err(error) => Err(Failed { error, lease: self }),
+        }
+    }
+
+    /// Adds the capacity of `reservation` to the transaction. It never waits,
+    /// because the reservation already holds its capacity. That capacity
+    /// stays reserved until the transaction ends, by commit or by abort.
+    pub(crate) fn join(&mut self, reservation: Reservation) {
+        if let Some(held) = &mut self.held {
+            held.reservation.join(reservation);
+        }
+    }
+
+    async fn deliver(&mut self, records: &[Record]) -> Result<Vec<Coordinates>, SendError> {
         let held = self.held.as_mut().ok_or(SendError::Ended)?;
         held.reservation.consume(records)?;
 
@@ -142,6 +177,25 @@ impl<F: Factory> Lease<F> {
             task.await
                 .unwrap_or(Err(TransactionError::Unresolved(KafkaError::Canceled)))
         }
+    }
+}
+
+impl<F: Factory> Failed<F> {
+    /// Aborts the transaction, as [`Lease::abort`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::Unresolved`] when the outcome is unknown.
+    pub(crate) fn abort(self) -> impl Future<Output = Result<(), TransactionError>> + Send {
+        self.lease.abort()
+    }
+}
+
+impl<F: Factory> Debug for Failed<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Failed")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
