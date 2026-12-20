@@ -31,7 +31,7 @@
 //!   delivers the next surviving message after the hole.
 //! - **Transaction gap**: the loader reads committed records only, so it never
 //!   delivers an aborted record or a transaction marker. Seeking to one
-//!   delivers the next committed message. A load behind an open transaction
+//!   delivers the next readable message. A load behind an open transaction
 //!   waits until the transaction ends.
 //!
 //! The loader handles all three cases identically:
@@ -42,8 +42,8 @@
 //!    requests in `[pending_seek, M)` are classified as deleted.
 //! 3. **Explicit errors**: returns [`KafkaLoaderError::OffsetDeleted`] carrying
 //!    `next_offset` — the offset of the first message the broker actually
-//!    delivered. For truncation this equals the LSO. For a compaction hole or
-//!    a transaction gap, it is the next readable message after the gap.
+//!    delivered. For truncation this equals the LSO. For a compaction hole or a
+//!    transaction gap, it is the next readable message after the gap.
 //!
 //! This approach avoids upfront offset validation (which requires metadata
 //! queries) and lets rdkafka handle offset recovery automatically.
@@ -222,13 +222,7 @@ where
     /// reaches Kafka. It uses manual partition assignment (`assign()`) and
     /// never commits offsets, so it does not participate in consumer group
     /// coordination.
-    ///
-    /// The consumer is configured with:
-    /// - `client.id`: hostname or UUID (unique per instance)
-    /// - `group.id`: `{config.group_id}.loader`
-    /// - `auto.offset.reset=earliest` for recovery from deleted offsets
-    /// - `enable.auto.commit=false` (manual offset management)
-    /// - `enable.auto.offset.store=false` (manual seek/assign)
+    /// The private `client_config` function gives its settings.
     ///
     /// # Errors
     ///

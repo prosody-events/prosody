@@ -38,15 +38,14 @@ pub enum KafkaLoaderError {
     ///   next surviving message, so `next_offset` is that message's offset. The
     ///   LSO is unchanged and may be much lower.
     /// - **Transaction gap**: the offset holds an aborted record or a
-    ///   transaction marker. The broker delivers the next committed message,
-    ///   so `next_offset` is that message's offset.
+    ///   transaction marker. The broker delivers the next readable message, so
+    ///   `next_offset` is that message's offset.
     ///
     /// In each case `next_offset` is the lowest offset that can currently be
     /// read from this partition at or after `requested_offset`.
     #[error(
-        "Offset {requested_offset} has been deleted from partition {topic}/{partition} (next \
-         offset: {next_offset}). Retention, compaction, or a transaction gap removed the \
-         requested message."
+        "Offset {requested_offset} of partition {topic}/{partition} holds no readable record \
+         (next offset: {next_offset}). Retention, compaction, or a transaction gap caused this."
     )]
     OffsetDeleted {
         /// The topic containing the deleted offset.

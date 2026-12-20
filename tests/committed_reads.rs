@@ -94,8 +94,9 @@ impl EventHandler for GatedHandler {
 /// Writes a free record and a held record on one key, an aborted transaction
 /// of two records, and a record on another key. The handler holds the second
 /// record while the last record finishes. The loader answers each gap offset
-/// with the offset of the last record. The committed offset stays at the held
-/// record until the gate opens, and then passes the gap.
+/// with the offset of the last record. The committed offset equals the held
+/// record while the gate is closed, and passes the gap after it opens. No
+/// aborted record reaches the handler.
 #[tokio::test]
 async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
     init_test_logging();
@@ -172,10 +173,18 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
 
         await_committed(&committed, topic, held).await?;
         gate.notify_one();
-        await_committed(&committed, topic, last + 1).await
+        await_committed(&committed, topic, last + 1).await?;
+
+        // The handler sends each offset before it commits, so every delivered
+        // record is in the channel once the commit passes `last`.
+        let extra = offsets.try_recv();
+        ensure!(extra.is_err(), "the handler got {extra:?}");
+        Ok(())
     }
     .await;
 
+    // Release a held handler after a failure, so that shutdown does not wait.
+    gate.notify_one();
     env.shutdown().await;
     outcome
 }
