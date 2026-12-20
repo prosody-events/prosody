@@ -269,6 +269,11 @@ pub struct ConsumerConfiguration {
     /// enables transactional sends, and never enlarges a batch of small calls.
     /// The value is at least 1,024. See
     /// [`transactional_send_limits`](Self::transactional_send_limits).
+    ///
+    /// Upgrade every owner to a release that reads larger decisions before
+    /// you raise this limit. Drain pending work before you lower it. A
+    /// decision written under a larger limit does not decode under a smaller
+    /// one. Dispatch then stops on that partition and keeps the decision.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL\", \
                    MIN_SENDS_PER_CALL)?",
