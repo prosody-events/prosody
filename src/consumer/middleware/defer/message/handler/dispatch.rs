@@ -98,16 +98,7 @@ where
         self.sender
             .emit_timer(failed, key, *time, *timer_type, source);
     }
-}
 
-impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
-where
-    T: FallibleHandler<Payload = L::Payload>,
-    M: MessageDeferStore,
-    L: MessageLoader + 'static,
-    D: DeferralDecider,
-    L::Payload: EventIdentity,
-{
     /// Reloads the queue head of the key of the retry timer `trigger`, alone.
     async fn reload_head<C>(
         &self,
@@ -116,6 +107,9 @@ where
         demand_type: DemandType,
     ) -> HandlerResult<MessageDeferOutput<T::Output, T::Error>, T, M, L>
     where
+        T: FallibleHandler<Payload = L::Payload>,
+        L: 'static,
+        L::Payload: EventIdentity,
         C: EventContext<Payload = T::Payload>,
     {
         let message_key = &trigger.key;

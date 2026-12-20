@@ -73,7 +73,7 @@ where
     /// A failed step of the layer during a fire of the queue's own retry
     /// timer. The fire holds the trigger that covers the queue, so the event
     /// must never commit: Prosody retries a transient step, and abandons the
-    /// event otherwise. Only [`DeferError::uncovered`] makes it.
+    /// event otherwise. Only `DeferError::uncovered` makes it.
     #[error("{0:#}")]
     Uncovered(Box<Self>),
 }
