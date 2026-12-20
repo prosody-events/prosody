@@ -404,9 +404,9 @@ impl<P> ConsumerMessage<P> {
     }
 
     /// A guard that releases the message's span and buffer permit when it
-    /// drops. Every clone shares the guarded state. So a dispatch that ends
-    /// the scope also releases a clone that a handler keeps after its call.
-    /// The clone keeps its payload.
+    /// drops. Every clone shares the guarded state. When a dispatch ends the
+    /// scope, a clone that a handler keeps is released too. The clone keeps
+    /// its payload.
     pub(crate) fn process_scope(&self) -> MessageProcessGuard {
         MessageProcessGuard(Arc::clone(&self.processing_state))
     }

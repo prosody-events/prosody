@@ -173,7 +173,7 @@ impl Keeper {
     /// Whether the kept record released its span and permit, with its
     /// payload intact. Fails when a call got a released record, because the
     /// dispatch must hold the span and the permit during the call.
-    fn released(&self) -> Result<bool> {
+    fn kept_released(&self) -> Result<bool> {
         ensure!(
             !self.early.load(Ordering::SeqCst),
             "a call got a record that its dispatch already released"
@@ -388,10 +388,15 @@ fn a_kept_message_returns_its_permit() -> Result<()> {
                     .fire(limit)
                     .await
                     .map_err(|error| eyre!("limit {limit}, fire {fire}: {error}"))?;
+                ensure!(settled, "limit {limit}: fire {fire} settled nothing");
                 let free = fixture.loader.available_permits();
                 ensure!(
-                    settled && free == 1 && fixture.keeper.released()?,
-                    "limit {limit}, fire {fire}: settled {settled}, {free} loader permits are free"
+                    free == 1,
+                    "limit {limit}, fire {fire}: {free} loader permits are free"
+                );
+                ensure!(
+                    fixture.keeper.kept_released()?,
+                    "limit {limit}, fire {fire}: the kept message holds its permit"
                 );
             }
 
@@ -438,7 +443,7 @@ async fn check(case: Case) -> Result<()> {
             .map_err(|error| eyre!("fire {fire}: {error}"))?;
         let free = fixture.loader.available_permits();
         ensure!(
-            free == case.permits && fixture.keeper.released()?,
+            free == case.permits && fixture.keeper.kept_released()?,
             "fire {fire}: {free} of {} loader permits are free",
             case.permits
         );
@@ -467,9 +472,8 @@ fn an_independent_load_keeps_its_permit() -> Result<()> {
         }
 
         let free = fixture.loader.available_permits();
-        let released = matches!(&held, ConsumerRecord::Message(held) if held.is_released());
         ensure!(
-            free == 1 && !released,
+            free == 1 && !released(&held),
             "the fires released the independent load: {free} loader permits are free"
         );
         drop(held);

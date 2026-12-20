@@ -9,10 +9,10 @@
 //! next fire. The end of the run consumes the source, so every pending load
 //! and every record that no call took drops with it.
 //!
-//! The source holds the process scope of each record that it gave. So the
-//! end of the run releases their spans and loader permits, also when a
-//! handler keeps a clone of its record after its call. The clone keeps its
-//! payload.
+//! The source holds the process scope of each record that it gives. The end
+//! of the run releases these scopes, and with them the spans and the loader
+//! permits. This holds when a handler keeps a clone of its record. The clone
+//! keeps its payload.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -95,7 +95,8 @@ where
     offsets: RunBuf<Offset>,
     /// The records that the source gave, the head included.
     given: usize,
-    /// The process scope of each record that the source gave.
+    /// The process scope of each record that the source gave, sized once to
+    /// the run limit.
     scopes: RunBuf<MessageProcessGuard>,
     /// The pending loads. `None` before the first pull. Only `&mut self`
     /// reaches them, so the lock is never taken. It makes the source `Sync`,
@@ -122,7 +123,8 @@ where
             shutdown,
         } = fire;
         let offsets = smallvec![head.record.offset()];
-        let scopes = smallvec![head.record.process_scope()];
+        let mut scopes = RunBuf::with_capacity(runs.limit());
+        scopes.push(head.record.process_scope());
         Self {
             key: &trigger.key,
             store,
