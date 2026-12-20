@@ -58,8 +58,12 @@ not support this protocol. librdkafka does not fall back to the classic
 protocol. A consumer that connects to an older broker logs a fatal error
 and gets no partitions, so its readiness probe stays unready.
 
-The broker chooses the assignor. Set the broker property
-`group.consumer.assignors` to change it.
+A consumer of two or more topics, or of a pattern, asks the broker for the
+`range` assignor, which gives each consumer an equal share of each topic. A
+consumer of one topic asks for `uniform`, which moves fewer partitions when
+the group changes. Set `PROSODY_PARTITION_ASSIGNOR` to choose one yourself.
+The broker must list the assignor in `group.consumer.assignors`, as it does
+for both by default.
 
 ### Build prerequisites
 
