@@ -15,10 +15,13 @@ mod tests;
 use crate::batch::Record;
 use crate::decision::limits::Budget;
 use crate::{Offset, Partition, Topic};
-use capacity::{Capacity, CapacityError, Reservation};
+pub(crate) use capacity::CapacityError;
+use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
-use lease::Lease;
-use member::{Factory, Member, Members};
+use lease::Held;
+pub(crate) use lease::{Failure, Lease};
+use member::Members;
+pub(crate) use member::{Factory, Member};
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -26,7 +29,7 @@ use std::time::{Duration, SystemTimeError};
 use thiserror::Error;
 use tokio::select;
 use tokio::sync::Mutex;
-use tokio::task::{spawn, spawn_blocking};
+use tokio::task::spawn_blocking;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// The settings of the transactional producers of one client.
@@ -74,7 +77,7 @@ pub(crate) struct Transactions<F: Factory> {
 /// at a time.
 pub(crate) struct Requester<F: Factory, O> {
     pool: Pool<Members<F>>,
-    owner: Arc<O>,
+    owner: O,
     request: Arc<Mutex<()>>,
     timeout: Duration,
 }
@@ -106,7 +109,7 @@ impl<F: Factory> Transactions<F> {
             .queue_mode(QueueMode::Lifo)
             .build()?;
         let stop = CancellationToken::new();
-        spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
+        tokio::spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
         Ok(Self {
             pool,
             capacity,
@@ -134,14 +137,14 @@ impl<F: Factory> Transactions<F> {
     pub(crate) fn requester<O: Ownership>(&self, owner: O) -> Requester<F, O> {
         Requester {
             pool: self.pool.clone(),
-            owner: Arc::new(owner),
+            owner,
             request: Arc::default(),
             timeout: self.timeout,
         }
     }
 }
 
-impl<F: Factory, O: Ownership + 'static> Requester<F, O> {
+impl<F: Factory, O: Ownership> Requester<F, O> {
     /// Leases a producer, and begins a transaction on it for the records of
     /// `reservation`.
     ///
@@ -153,35 +156,58 @@ impl<F: Factory, O: Ownership + 'static> Requester<F, O> {
     /// free producer. It stops when the client loses the partition, and it
     /// checks ownership again after checkout.
     ///
-    /// The checkout runs on its own task. A caller that stops its wait does
-    /// not stop the checkout. The task keeps the pool slot until its producer
-    /// is ready or discarded. A lease that no caller takes aborts. The caller
-    /// keeps the reservation and the request of the partition, so a stopped
-    /// wait releases both at once.
+    /// A caller that stops its wait releases the reservation and the request
+    /// at once. A producer that the checkout created or began then closes on
+    /// its blocking thread.
     ///
     /// # Errors
     ///
     /// Returns [`LeaseError::Revoked`] when the client lost the partition, and
     /// otherwise the failure of the pool or of the begin.
     pub(crate) async fn begin(&self, reservation: Reservation) -> Result<Lease<F>, LeaseError> {
-        let lease = async {
-            let request = self.request.clone().lock_owned().await;
-            let checkout = spawn(checkout(
-                self.pool.clone(),
-                self.owner.clone(),
-                self.timeout,
-            ));
-            let mut lease = checkout
-                .await
-                .unwrap_or(Err(LeaseError::Begin(KafkaError::Canceled)))?;
-            lease.claim(reservation, request);
-            Ok(lease)
-        };
         select! {
             biased;
             () = self.owner.revoked() => Err(LeaseError::Revoked),
-            lease = lease => lease,
+            lease = self.checkout(reservation) => lease,
         }
+    }
+
+    async fn checkout(&self, reservation: Reservation) -> Result<Lease<F>, LeaseError> {
+        let request = self.request.clone().lock_owned().await;
+        let (slot, member) = loop {
+            let mut slot = self.pool.get().await?;
+            if !self.owner.owned() {
+                // A closed pool drops a returned producer in place, which can
+                // block.
+                drop(spawn_blocking(move || drop(slot)).await);
+                return Err(LeaseError::Revoked);
+            }
+            // Recycling rejects an empty slot, so this always holds a member.
+            if let Some(member) = slot.take() {
+                break (slot, member);
+            }
+        };
+
+        // The blocking thread owns the member and its slot until the begin
+        // ends. A failed or abandoned begin drops the member there first, so
+        // the permit of its slot returns only after the producer has closed.
+        let (member, slot) = spawn_blocking(move || match member.begin() {
+            Ok(()) => Ok((member, slot)),
+            Err(error) => {
+                drop(member);
+                drop(slot);
+                Err(error)
+            }
+        })
+        .await
+        .map_err(|_| KafkaError::Canceled)??;
+        Ok(Lease::new(Held {
+            member,
+            slot,
+            reservation,
+            request,
+            timeout: self.timeout,
+        }))
     }
 }
 
@@ -206,35 +232,21 @@ impl Coordinates {
             offset,
         })
     }
-}
 
-/// Takes a producer from `pool`, and begins a transaction on it. It runs to
-/// the end, also when its caller stops its wait.
-async fn checkout<F: Factory, O: Ownership>(
-    pool: Pool<Members<F>>,
-    owner: Arc<O>,
-    timeout: Duration,
-) -> Result<Lease<F>, LeaseError> {
-    let (slot, member) = loop {
-        let mut slot = pool.get().await?;
-        if !owner.owned() {
-            // A closed pool drops a returned producer in place, which can
-            // block.
-            drop(spawn_blocking(move || drop(slot)).await);
-            return Err(LeaseError::Revoked);
-        }
-        // Recycling rejects an empty slot, so this always holds a member.
-        if let Some(member) = slot.take() {
-            break (slot, member);
-        }
-    };
+    /// The topic of the record.
+    pub(crate) fn topic(&self) -> Topic {
+        self.topic
+    }
 
-    // A failed begin drops the member on the blocking thread. Its slot
-    // stays empty, so the pool discards it.
-    let member = spawn_blocking(move || member.begin().map(|()| member))
-        .await
-        .map_err(|_| KafkaError::Canceled)??;
-    Ok(Lease::new(member, slot, timeout))
+    /// The partition of the record.
+    pub(crate) fn partition(&self) -> Partition {
+        self.partition
+    }
+
+    /// The offset of the record.
+    pub(crate) fn offset(&self) -> Offset {
+        self.offset
+    }
 }
 
 /// A failed request for a lease.
