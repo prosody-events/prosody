@@ -21,6 +21,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
@@ -83,8 +84,9 @@ pub(crate) trait Factory: Send + Sync + 'static {
 /// One place in the pool.
 ///
 /// It holds a member between leases. A lease moves the member out, and puts it
-/// back only after Kafka confirms the end of its transaction. So an empty slot
-/// holds a member with an unknown outcome, and the pool never lends it again.
+/// back only after Kafka confirms the end of its transaction. A member with an
+/// unknown outcome or a failed begin never returns. The pool discards its
+/// empty slot.
 pub(crate) struct Slot<M> {
     member: Option<M>,
     /// When the member last returned to the slot.
@@ -96,14 +98,19 @@ pub(crate) struct Slot<M> {
 /// The deadpool manager of the members of one client.
 pub(crate) struct Members<F> {
     factory: Arc<F>,
-    /// The number of the next member.
-    next: AtomicUsize,
+    /// The number of the next member: the count of started creations.
+    pub(super) next: AtomicUsize,
     /// One permit for each producer that can exist. A producer holds its
     /// permit from before its creation until it has closed, so the client
     /// never holds more producers than the pool size. That includes the
     /// producers that the pool removed and that still close.
     pub(super) producers: Arc<Semaphore>,
 }
+
+/// A value whose drop can block, such as a producer. It always drops on a
+/// blocking thread, also when the caller of a blocking task stops its wait
+/// after the task completed.
+pub(super) struct Blocking<T: Send + 'static>(Option<T>);
 
 /// Creates transactional Kafka producers with the client's producer settings.
 pub(crate) struct KafkaFactory<C> {
@@ -136,6 +143,30 @@ impl<M> Slot<M> {
     }
 }
 
+impl<T: Send + 'static> Blocking<T> {
+    pub(super) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// The value. `None` only after the drop started.
+    pub(super) fn into_inner(mut self) -> Option<T> {
+        self.0.take()
+    }
+}
+
+impl<T: Send + 'static> Drop for Blocking<T> {
+    /// Without a runtime, it drops the value on the current thread.
+    fn drop(&mut self) {
+        let Some(value) = self.0.take() else {
+            return;
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
+            Err(_) => drop(value),
+        }
+    }
+}
+
 impl<F> Members<F> {
     /// The members that `factory` creates, at most `size` at once.
     pub(super) fn new(factory: F, size: usize) -> Self {
@@ -151,9 +182,9 @@ impl<F: Factory> Manager for Members<F> {
     type Error = KafkaError;
     type Type = Slot<F::Member>;
 
-    /// A cancelled creation runs to the end on its blocking thread. That
-    /// thread then drops the slot, so the permit returns only after the
-    /// producer has closed.
+    /// A cancelled creation runs to the end on its blocking thread. A
+    /// blocking thread then drops the slot, so the permit returns only after
+    /// the producer has closed.
     async fn create(&self) -> Result<Slot<F::Member>, KafkaError> {
         let permit = self
             .producers
@@ -164,14 +195,18 @@ impl<F: Factory> Manager for Members<F> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let factory = self.factory.clone();
         spawn_blocking(move || {
-            Ok(Slot {
-                member: Some(factory.create(n)?),
-                returned: Instant::now(),
-                _permit: permit,
+            factory.create(n).map(|member| {
+                Blocking::new(Slot {
+                    member: Some(member),
+                    returned: Instant::now(),
+                    _permit: permit,
+                })
             })
         })
         .await
-        .map_err(|_| KafkaError::Canceled)?
+        .map_err(|_| KafkaError::Canceled)??
+        .into_inner()
+        .ok_or(KafkaError::Canceled)
     }
 
     fn recycle(
