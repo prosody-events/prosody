@@ -151,6 +151,10 @@ flush. An excise counts as a send.
 6. Return to the common commit hook. Keep the replacement until the
    store confirms an empty queue.
 
+Apply the same [call limits](transactional-sends.md#batch-limits) to
+deferred work. Finish the earlier prefix before a large call runs alone.
+Keep the remaining entries reachable. Never split the outputs of a call.
+
 After a crash, resolve the decision before admission or another fire.
 Follow [batch recovery](transactional-sends.md#recovery-before-dispatch).
 A committed transaction needs no resend. After an abort, recover state and
