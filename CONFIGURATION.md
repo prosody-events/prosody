@@ -29,6 +29,7 @@ the setting for services in that mode.
 | `PROSODY_KAFKA_RACK`        | Fetch from a replica in this rack (see [Rack affinity](#rack-affinity)) | - | ✓ |          |
 | `PROSODY_KAFKA_CONNECTIONS_MAX_IDLE` | Close a broker connection after this long without traffic (see [Idle broker connections](#idle-broker-connections)) | - | ✓ | ✓ |
 | `PROSODY_SUBSCRIBED_TOPICS` | Topics to read from                                | -            | ✓        |          |
+| `PROSODY_PARTITION_ASSIGNOR` | Partition assignor to ask the broker for: `range` or `uniform` (see [Partition assignor](#partition-assignor)) | derived | ✓ |          |
 | `PROSODY_ALLOWED_EVENTS`    | Only process events matching these prefixes        | (all)        | ✓        |          |
 | `PROSODY_SOURCE_SYSTEM`     | Tag for outgoing messages (prevents reprocessing)  | `<group id>` |          | ✓        |
 | `PROSODY_SUBSYSTEM`         | This consumer's request and published-state subsystem | - | ✓ |          |
@@ -240,6 +241,32 @@ connection that waits for a reply.
 The consumer, the producer, and each client that they create use the limit. An admin client
 uses it only when the admin configuration comes from its builder. `AdminConfiguration::new`
 sets no limit.
+
+## Partition assignor
+
+The broker assigns partitions to the consumers of a group (KIP-848). Each consumer asks for an
+assignor by name:
+
+- `uniform` gives each consumer an equal count of partitions, and moves few partitions when a
+  consumer joins or leaves. It ignores topics, so one consumer can get most of the partitions of
+  a busy topic and do much more work than the others.
+- `range` gives each consumer an equal share of the partitions of each topic, so the work of
+  each topic spreads evenly. It moves more partitions when a consumer joins or leaves, because a
+  new consumer process gets a new member id. Each moved partition loads its state again on the
+  new consumer.
+
+If you do not set `PROSODY_PARTITION_ASSIGNOR`, a consumer of two or more topics uses `range`.
+A consumer that subscribes to a pattern also uses `range`, because the pattern can match many
+topics. A topic that starts with `^` is a pattern. A consumer of one topic uses `uniform`. With
+one topic, both give the same balance, so `uniform` is better. The start log of each consumer
+states the assignor, and whether Prosody chose it.
+
+When the consumers of a group ask for different assignors, the broker uses the one that most of
+them ask for. So a deploy that changes the topic count of a group changes its assignor when
+most consumers run the new version. That change moves partitions once.
+
+The broker must list the assignor in its `group.consumer.assignors` property. Kafka lists both
+by default.
 
 ## Telemetry
 

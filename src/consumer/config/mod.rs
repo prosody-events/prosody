@@ -11,14 +11,16 @@ use crate::util::{
     from_vec_env, validate_at_least, validate_non_zero,
 };
 use derive_builder::Builder;
-use std::env::var;
 use std::time::Duration;
-use thiserror::Error;
 use validator::{Validate, ValidationError};
 
+mod assignor;
+mod builder;
 mod modes;
 pub(crate) mod startup;
 
+pub use assignor::{Assignor, ParseAssignorError};
+pub use builder::MockConfigurationError;
 pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
@@ -138,6 +140,22 @@ pub struct ConsumerConfiguration {
         setter(into)
     )]
     pub subscribed_topics: Vec<String>,
+
+    /// The partition assignor that the consumer asks the broker to use:
+    /// `range` or `uniform`.
+    ///
+    /// Environment variable: `PROSODY_PARTITION_ASSIGNOR`
+    /// Default: derived
+    ///
+    /// If you do not set it, the consumer uses `range` for two or more
+    /// distinct subscribed topics or for a pattern, and `uniform` otherwise.
+    /// When the consumers of a group ask for different assignors, the broker
+    /// uses the one that most of them ask for. See [`Assignor`].
+    #[builder(
+        default = "from_option_env(\"PROSODY_PARTITION_ASSIGNOR\")?",
+        setter(into)
+    )]
+    pub assignor: Option<Assignor>,
 
     /// Allowed event type prefixes.
     ///
@@ -440,28 +458,12 @@ impl ConsumerConfiguration {
     pub fn builder() -> ConsumerConfigurationBuilder {
         ConsumerConfigurationBuilder::default()
     }
-}
 
-impl ConsumerConfigurationBuilder {
-    /// Resolves only the configured mock mode.
-    ///
-    /// This does not build or validate unrelated consumer fields. High-level
-    /// clients use it to select a concrete backend while retaining consumer
-    /// configuration failures until subscription.
-    pub(crate) fn configured_mock(&self) -> Result<bool, MockConfigurationError> {
-        match self.mock {
-            Some(mock) => Ok(mock),
-            None => from_env_with_fallback("PROSODY_MOCK", false).map_err(MockConfigurationError),
-        }
-    }
-
-    /// Retrieves the currently configured consumer group.
-    ///
-    /// Checks both the explicitly configured group ID and the environment
-    /// variable.
-    #[must_use]
-    pub(crate) fn configured_consumer_group(&self) -> Option<String> {
-        self.group_id.clone().or_else(|| var(PROSODY_GROUP_ID).ok())
+    /// The assignor that the user set, or else the one that
+    /// [`Assignor::for_topics`] derives from the subscribed topics.
+    pub(crate) fn assignor(&self) -> Assignor {
+        self.assignor
+            .unwrap_or_else(|| Assignor::for_topics(&self.subscribed_topics))
     }
 }
 
@@ -482,11 +484,6 @@ fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
     let reason = "Timer storage counts whole seconds";
     validate_at_least("PROSODY_SLAB_SIZE", *size, Duration::from_secs(1), reason)
 }
-
-/// The `PROSODY_MOCK` environment value is not a boolean.
-#[derive(Debug, Error)]
-#[error("invalid mock-mode configuration: {0}")]
-pub struct MockConfigurationError(String);
 
 #[cfg(test)]
 mod tests;
