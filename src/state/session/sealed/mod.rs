@@ -3,6 +3,8 @@ use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+#[cfg(test)]
+use crate::coordinator::Completes;
 use crate::coordinator::Transactional;
 #[cfg(test)]
 use crate::decision::Run;
@@ -21,8 +23,12 @@ use tracing::warn;
 use uuid::Uuid;
 
 mod gate;
+mod result;
 
 pub use gate::{MutatePermit, OpPermit, SessionGate};
+pub(crate) use result::restore;
+pub(super) use result::unmark;
+pub use result::{Rejection, StageResult, StageStatus, Staged};
 
 /// The message dedup id that settlement records and the duplicate filter
 /// reads. Message sessions use their event id. A deferred message reload
@@ -95,13 +101,16 @@ pub enum Persisted {
 /// so the records of the messages that it completed end before any later
 /// keyed-state change. Only keyed state creates this value.
 #[must_use]
-pub struct Checkpoint<'a> {
+pub struct Checkpoint<'a, B> {
     /// The session gate, which the checkpoint holds until it drops.
     pub(in crate::state) _permit: MutatePermit<'a>,
     /// The earlier messages of a run that the checkpoint completed, messages
     /// 1 to k − 1, and a `Persisted` value. `None` outside a run and in its
     /// first call.
     pub(crate) completed: Option<(Persisted, EarlierCalls)>,
+    /// The committed batch of the held sends that the checkpoint published.
+    /// Settle retires it only after the records of the completed messages.
+    pub(crate) batch: Option<B>,
 }
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
@@ -110,148 +119,6 @@ pub struct Checkpoint<'a> {
 /// with its [`Checkpoint`].
 pub struct Restored(());
 
-/// The result of one attempt's stage.
-///
-/// Prosody promotes or restores every stage result once, or leaves it to
-/// admission. A result that a panic or a dropped dispatch discards keeps the
-/// admission proof. So does a checkpoint stage that stops when its event ends.
-/// That is safe only because both exits end the partition task, and the next
-/// owner starts with an empty check set.
-///
-/// The session holds at most one result at a time. Only the attempt stage at
-/// the end of an attempt fills the slot, and it checks first that the slot is
-/// empty. Settle, the attempt reset, and an abandon each take the result out.
-#[must_use]
-pub enum StageResult<S: CellStore, K: AdmissionChecks> {
-    /// The attempt buffered no `ReadCommitted` change, so its state is
-    /// durable with no promote.
-    Clean(Clean),
-    /// The stage wrote provisional cells and a Staged row for each collection.
-    Staged(Staged<S, K>),
-    /// The store rejected the stage. The touched collections need a restore
-    /// before the source commits.
-    Rejected(Rejection<S>),
-    /// Shutdown stopped the stage. Admission resolves its residue.
-    Abandoned,
-}
-
-/// The status of keyed state at the end of an attempt. See
-/// [`StageResult::status`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StageStatus {
-    /// The attempt staged its changes, or had none.
-    Ready,
-    /// The store rejected the stage.
-    Rejected,
-    /// Shutdown stopped the stage.
-    Abandoned,
-}
-
-/// One attempt's staged collections. Only a stage creates this value.
-#[must_use]
-pub struct Staged<S: CellStore, K: AdmissionChecks> {
-    pub(super) store: S,
-    // `Vec`, not `SmallVec`: four inline entries make `Staged` 408 bytes, and
-    // clippy's `large_enum_variant` then fires on `StageResult`. A boxed
-    // variant would allocate once per staged event, as the `Vec` does. The
-    // fold at the build site sizes the `Vec` once.
-    pub(super) collections: Vec<StagedCollection>,
-    pub(super) checks: K,
-    pub(super) key: Key,
-    /// The later ids of the stage, for the [`Promoted`] proof.
-    pub(super) later: LaterIds,
-}
-
-/// The touched collections of a stage that the store rejected, with the
-/// store's error. Its fields are private, so only [`Self::restore`] gives the
-/// error, and only after a restore that finished.
-#[must_use]
-pub struct Rejection<S: CellStore> {
-    store: S,
-    registry: Arc<CollectionDefRegistry>,
-    key: StateKey,
-    touched: Arc<[(StateType, StateName)]>,
-    error: StateAccessError,
-}
-
-impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
-    /// The status of this result at the end of an attempt.
-    pub(crate) fn status(&self) -> StageStatus {
-        match self {
-            Self::Clean(_) | Self::Staged(_) => StageStatus::Ready,
-            Self::Rejected(_) => StageStatus::Rejected,
-            Self::Abandoned => StageStatus::Abandoned,
-        }
-    }
-
-    /// Leaves the stage to admission. A staged attempt removes its admission
-    /// proof, so admission resolves the residue before the next event for the
-    /// key. A failed stage removed the proof already.
-    pub(crate) async fn abandon(self) {
-        if let Self::Staged(staged) = self {
-            unmark(&staged.checks, &staged.key).await;
-        }
-    }
-}
-
-impl<S: CellStore> Rejection<S> {
-    /// The store's rejection `error` of a stage of `session` that touched
-    /// the collections `touched`.
-    pub(super) fn new<B: StateBackend<Cell = S>, L>(
-        session: &SessionInner<B, L>,
-        touched: Arc<[(StateType, StateName)]>,
-        error: StateAccessError,
-    ) -> Self {
-        Self {
-            store: session.overlay.lower().clone(),
-            registry: Arc::clone(&session.registry),
-            key: session.state_key.clone(),
-            touched,
-            error,
-        }
-    }
-
-    /// Restores the touched collections. Returns the store's rejection when
-    /// the restore finished, and `None` when shutdown stopped it. Admission
-    /// then resolves the residue.
-    pub(crate) async fn restore(
-        self,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Sync,
-    ) -> Option<StateAccessError> {
-        let Self {
-            store,
-            registry,
-            key,
-            touched,
-            error,
-        } = self;
-        abort_stages(&store, &registry, &key, &touched, alert, &shutdown)
-            .await
-            .then_some(error)
-    }
-}
-
-impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
-    /// Commits every staged collection. Promote writes only framework evidence
-    /// and the cells that the stage wrote, so it repeats each failure until
-    /// the store accepts it. Returns a [`Persisted`] value. Returns `None` when
-    /// shutdown stopped the promote, after it removes the admission proof.
-    #[must_use]
-    pub(crate) async fn promote(
-        self,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool + Sync,
-    ) -> Option<Persisted> {
-        if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
-            return Some(Persisted::Promoted(Promoted(self.later)));
-        }
-        unmark(&self.checks, &self.key).await;
-        None
-    }
-}
-
 impl Persisted {
     /// The dedup ids of the later messages of a run that the stage names.
     /// A single event has none.
@@ -259,49 +126,6 @@ impl Persisted {
         match self {
             Self::Promoted(Promoted(later)) | Self::Clean(Clean(later)) => later,
         }
-    }
-}
-
-/// Restores the committed state of each collection that an attempt's stage
-/// touched. An attempt that never staged left no stage result, so it has
-/// nothing to restore. Returns `None` when shutdown stopped the restore or the
-/// stage. Admission then resolves the residue.
-///
-/// A [`Restored`] value does not show that no residue exists. A failed stage
-/// write can still arrive after the restore. Such a write carries a stage id
-/// that no `Committed` row certifies.
-#[must_use]
-pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
-    stage: Option<StageResult<S, K>>,
-    alert: &RetryAlert,
-    shutdown: impl Fn() -> bool + Sync,
-) -> Option<Restored> {
-    let complete = match stage {
-        None | Some(StageResult::Clean(_)) => true,
-        Some(StageResult::Staged(staged)) => {
-            let complete =
-                abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
-            unmark(&staged.checks, &staged.key).await;
-            complete
-        }
-        Some(StageResult::Rejected(rejection)) => {
-            rejection.restore(alert, &shutdown).await.is_some()
-        }
-        Some(StageResult::Abandoned) => false,
-    };
-    complete.then_some(Restored(()))
-}
-
-/// Removes the admission proof of the key. A failed removal still disables
-/// the proof, so this function only logs.
-pub(super) async fn unmark<K: AdmissionChecks>(checks: &K, key: &Key) {
-    if let Err(error) = checks.unmark(key).await {
-        warn!(
-            %error,
-            key = %key,
-            "Prosody cannot remove the admission proof of the key. Admission still runs before \
-             the next event for the key. No action is needed unless this repeats for many keys."
-        );
     }
 }
 
@@ -341,18 +165,32 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     >;
 
     /// Takes the open transaction of the current attempt and leaves the slot
-    /// empty. Dropping it aborts the transaction. The permit shows that the
-    /// caller holds a session gate.
+    /// empty. Dropping it only schedules the abort, so the caller awaits
+    /// [`Transactional::abort_open`]. The permit shows that the caller holds a
+    /// session gate.
     #[must_use]
     fn take_prepared(
         &self,
         permit: &OpPermit<'_>,
     ) -> Option<<Self::Transactional as Transactional>::Prepared>;
 
-    /// The run of a batch decision for the stage result `stage` of this
-    /// attempt, with no outputs. `None` when the stage cannot be decided.
+    /// Gives the event to recovery: a batch of the event failed after its
+    /// decision write. Retry, the run dispatch and settle then abandon the
+    /// event, so no handler call runs for it again.
+    fn give_to_recovery(&self);
+
+    /// Whether recovery owns the event. See [`Self::give_to_recovery`].
+    fn recovery_owns(&self) -> bool;
+
+    /// The run of a batch decision for the stage result `stage`, with no
+    /// outputs. Its source names the calls of `completes`. `None` when the
+    /// stage cannot be decided.
     #[cfg(test)]
-    fn decision_run(&self, stage: &StageResult<Self::Cell, Self::Checks>) -> Option<DecisionRun>;
+    fn decision_run(
+        &self,
+        stage: &StageResult<Self::Cell, Self::Checks>,
+        completes: Completes<'_>,
+    ) -> Option<DecisionRun>;
 
     /// Acquires the session's gate once, closes the state, and returns the
     /// permit. The batch `Lifecycle` says what each handle may then do. The
@@ -395,7 +233,13 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// the stage after a restore, or `Terminated` at shutdown.
     fn checkpoint(
         &self,
-    ) -> impl Future<Output = Result<Checkpoint<'_>, StateAccessError>> + Send + use<'_, Self>;
+    ) -> impl Future<
+        Output = Result<
+            Checkpoint<'_, <Self::Transactional as Transactional>::Committed>,
+            StateAccessError,
+        >,
+    > + Send
+    + use<'_, Self>;
 
     /// Takes the stage result of the current attempt and leaves the slot
     /// empty. The permit shows that the caller holds a session gate.

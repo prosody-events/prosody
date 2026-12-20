@@ -11,7 +11,7 @@ use super::{RetryHandler, RetryWaitResult, wait_with_cancellation};
 use crate::Offset;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt};
+use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt, recovery_owns};
 use crate::error::{RetryAlert, log_at};
 use crate::timers::Trigger;
 
@@ -212,7 +212,9 @@ impl<T> RetryHandler<T> {
             // Shutdown returns Abort *without* firing apply_abort here — the
             // outer layer will fire the inner's after_abort exactly once for
             // this final attempt.
-            if current.is_shutdown() {
+            // An event that recovery owns abandons too, so no handler call
+            // runs for it after a decision write.
+            if current.is_shutdown() || recovery_owns(&current) {
                 return (Resolution::Abort(error), current);
             }
 
