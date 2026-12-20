@@ -128,7 +128,9 @@ pub enum TimerType {
     /// Internal: timer scheduled by defer middleware to retry a failed timer.
     DeferredTimer = 2,
     /// Internal: legacy timer from an older layout. No new event arms it.
-    /// An old timer runs admission and commits its trigger for every result.
+    /// An old timer runs admission and then commits its trigger. When
+    /// shutdown abandons the admission, the trigger stays for its next
+    /// delivery.
     StateRecovery = 3,
 }
 

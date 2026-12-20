@@ -192,13 +192,14 @@ async fn process_timer<T, S, M, P>(
 
 /// Fires `timer` after the admission of its key. Returns `None` when the
 /// admission was abandoned, when admission retired the trigger, or after a
-/// `StateRecovery` timer committed, because nothing dispatches then.
+/// `StateRecovery` timer committed, because nothing dispatches then. An
+/// abandoned timer stays for its next delivery, which admits the key again.
 pub(super) async fn fire<S: TriggerStore>(
     timer: PendingTimer<S>,
     timer_spans: SpanRelation,
     admission: Admission,
 ) -> Option<FiringTimer<S>> {
-    if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
+    if admission == Admission::Abandoned {
         timer.abandon();
         return None;
     }
