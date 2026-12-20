@@ -8,6 +8,7 @@
 //! again. A Committed row of another stage, also of the same input, never
 //! shows that the decided stage finished.
 
+use super::STATE_FANOUT_CONCURRENCY;
 use super::cell::ProvisionalWrite;
 use super::cell_key::CellKey;
 use super::identity::{CollectionId, CollectionRef, StateKey, StateName};
@@ -15,9 +16,8 @@ use super::marker::{EventMarker, MarkerState, StageId};
 use super::registry::CollectionDefRegistry;
 use super::resolve::marker_cells;
 use super::store::CellStore;
-use super::{EventRef, STATE_FANOUT_CONCURRENCY};
 use crate::SegmentId;
-use crate::decision::{Run, Source, Stage};
+use crate::decision::{Run, Stage};
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::error::Error;
@@ -59,8 +59,16 @@ impl DecidedStage {
     /// Reads the markers of each collection of the stage of `run` and
     /// classifies them by the exact stage id. A collection with only a
     /// Staged row must still hold every listed cell as a provisional value of
-    /// the event of the run. One read of each cell serves this check and the
-    /// promote. A clean run has nothing to finish and reads nothing.
+    /// the event that the row names. One read of each cell serves this check
+    /// and the promote. A clean run has nothing to finish and reads nothing.
+    ///
+    /// The stage id is unique for each attempt, so it alone identifies the
+    /// stage. A checkpoint stage names its own stage id as its event, not the
+    /// message of the run.
+    ///
+    /// Inspect before any later event of the key runs. A later event can
+    /// replace the Committed row of the decided stage, and inspection then
+    /// reports [`Stop::Missing`] for a stage that finished.
     ///
     /// # Errors
     ///
@@ -79,7 +87,6 @@ impl DecidedStage {
             });
         };
         let key = StateKey::new(segment_id, run.key.clone());
-        let event = staged_event(&run.source);
 
         // Indices keep the closure free of a higher-ranked borrow.
         let pending = stream::iter(0..collections.len())
@@ -89,7 +96,7 @@ impl DecidedStage {
                     CollectionId::new(key.clone(), *kind, name.clone()),
                     registry.ttl_for(*kind, name),
                 );
-                cooperative(inspect_collection(store, collection, *id, event))
+                cooperative(inspect_collection(store, collection, *id))
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_filter_map(|pending| ready(Ok(pending)))
@@ -126,7 +133,6 @@ async fn inspect_collection<S: CellStore>(
     store: &S,
     collection: CollectionRef,
     stage: StageId,
-    event: EventRef,
 ) -> Result<Option<Pending>, ResumeError<S::Error>> {
     let stopped = |stop| ResumeError::Stopped {
         collection: collection.id().name().clone(),
@@ -136,7 +142,7 @@ async fn inspect_collection<S: CellStore>(
         .marker_state(collection.id())
         .await
         .map_err(ResumeError::Store)?;
-    let (marker, promoting) = match progress(rows, stage, event).map_err(stopped)? {
+    let (marker, promoting) = match progress(rows, stage).map_err(stopped)? {
         Progress::Staged(marker) => (marker, false),
         Progress::Promoting(marker) => (marker, true),
         Progress::Finished => return Ok(None),
@@ -165,42 +171,14 @@ async fn inspect_collection<S: CellStore>(
 /// Classifies the marker rows of one collection by the exact `stage` id. A
 /// Staged row of another stage beside a Committed row of the decided stage
 /// is later residue, which admission owns.
-fn progress(rows: MarkerState, stage: StageId, event: EventRef) -> Result<Progress, Stop> {
+fn progress(rows: MarkerState, stage: StageId) -> Result<Progress, Stop> {
     let committed = rows.committed.filter(|marker| marker.stage == stage);
     match (rows.staged, committed) {
-        (Some(staged), committed) if staged.stage() == stage => {
-            same_event(staged.event(), event)?;
-            Ok(match committed {
-                Some(_) => Progress::Promoting(staged),
-                None => Progress::Staged(staged),
-            })
-        }
-        (_, Some(committed)) => {
-            same_event(committed.event, event)?;
-            Ok(Progress::Finished)
-        }
+        (Some(staged), Some(_)) if staged.stage() == stage => Ok(Progress::Promoting(staged)),
+        (Some(staged), None) if staged.stage() == stage => Ok(Progress::Staged(staged)),
+        (_, Some(_)) => Ok(Progress::Finished),
         (Some(other), None) => Err(Stop::Conflict(other.stage())),
         (None, None) => Err(Stop::Missing),
-    }
-}
-
-/// Requires that a marker of the decided stage names the event of its run.
-fn same_event(found: EventRef, expected: EventRef) -> Result<(), Stop> {
-    if found == expected {
-        Ok(())
-    } else {
-        Err(Stop::Event(found))
-    }
-}
-
-/// The event that the stage of a run names. A message run names its first
-/// message. A timer run names the timer that fired, also after a reload.
-fn staged_event(source: &Source) -> EventRef {
-    match source {
-        Source::Messages { head, .. } => EventRef::Message {
-            dedup_id: head.into_uuid(),
-        },
-        Source::Timer { fired, .. } => EventRef::Timer(*fired),
     }
 }
 
@@ -216,9 +194,6 @@ pub(crate) enum Stop {
     /// decided stage.
     #[error("the Staged row holds the other stage {0:?}")]
     Conflict(StageId),
-    /// A marker row of the decided stage names another event.
-    #[error("a marker row of the decided stage names the other event {0:?}")]
-    Event(EventRef),
     /// A listed cell does not hold a provisional value of the event.
     #[error("the staged cell {0:?} has no provisional value of the event")]
     Cell(CellKey),

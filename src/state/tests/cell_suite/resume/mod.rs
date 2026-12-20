@@ -53,8 +53,6 @@ pub(crate) enum Fault {
     /// One listed cell of the first collection holds a provisional value of
     /// another event.
     Foreign(u8),
-    /// The Staged row of the decided stage names another event.
-    Event(u8),
 }
 
 /// One generated decided stage and the crashes that interrupt it.
@@ -98,7 +96,7 @@ impl Cut {
                 Some(_) => {
                     store
                         .mark_resolved(collection, slice::from_ref(cell))
-                        .await?
+                        .await?;
                 }
                 None => {
                     store
@@ -128,9 +126,7 @@ impl Fault {
     fn target(self) -> usize {
         match self {
             Self::Missing(_) | Self::Foreign(_) => 0,
-            Self::Neither(target) | Self::Conflict(target) | Self::Event(target) => {
-                usize::from(target % 2)
-            }
+            Self::Neither(target) | Self::Conflict(target) => usize::from(target % 2),
         }
     }
 }
@@ -157,12 +153,11 @@ impl Arbitrary for Cut {
 impl Arbitrary for Fault {
     fn arbitrary(g: &mut Gen) -> Self {
         let value = u8::arbitrary(g);
-        match u8::arbitrary(g) % 5 {
+        match u8::arbitrary(g) % 4 {
             0 => Self::Neither(value),
             1 => Self::Conflict(value),
             2 => Self::Missing(value),
-            3 => Self::Foreign(value),
-            _ => Self::Event(value),
+            _ => Self::Foreign(value),
         }
     }
 }

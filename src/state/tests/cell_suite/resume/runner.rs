@@ -58,6 +58,16 @@ where
     let dedup = MemoryDeduplicationStore::default();
     ensure!(admit_registered(&store, &dedup, fixture.refs()).await? == Admission::Fresh);
     fixture.check(&store, probe).await?;
+
+    // A later stage over a finished collection is residue that admission
+    // owns. Recovery still finds the decided stage finished.
+    fixture.seed_fault(&store, Fault::Conflict(0)).await?;
+    let counted = CountingCellStore::new(store.clone());
+    fixture.inspect(&counted).await?.finish(&counted).await?;
+    ensure!(
+        counted.durable_writes() == 0,
+        "a later stage reopened a finished stage"
+    );
     Ok(true)
 }
 

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::decision::{Run, Source, Stage};
-use crate::state::marker::{EventEvidence, LaterIds, ProvisionalStage};
+use crate::state::marker::{LaterIds, ProvisionalStage};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::MessageMarker;
 
@@ -216,29 +216,6 @@ impl DecidedFixture {
                     .write_provisional(collection, ProvisionalStage::marker_only(marker))
                     .await?;
                 Stop::Cell(cell.clone())
-            }
-            Fault::Event(_) => {
-                let renamed: Vec<_> = writes
-                    .iter()
-                    .map(|(cell, write)| {
-                        let prev = Committed::new(write.prev().cloned());
-                        let write = ProvisionalWrite::new(write.data().cloned(), prev, other);
-                        (cell.clone(), write)
-                    })
-                    .collect();
-                let evidence = EventEvidence {
-                    stage: marker.stage(),
-                    touched: marker.touched().into(),
-                    evidence_ttl: marker.evidence_ttl(),
-                    dedup: marker.dedup(),
-                    run: LaterIds::default(),
-                };
-                let renamed_marker =
-                    EventMarker::frozen(other, &renamed, marker.clears().to_vec(), &evidence);
-                store
-                    .write_provisional(collection, listed(&renamed_marker, &renamed)?)
-                    .await?;
-                Stop::Event(other)
             }
         };
         Ok((collection.id().name().clone(), stop))
