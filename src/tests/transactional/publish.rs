@@ -40,6 +40,7 @@ use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use crossbeam_utils::CachePadded;
 use serde_json::{Value, json};
+use std::future::{Future, ready};
 use std::num::NonZeroU16;
 use std::ops::RangeFrom;
 use std::sync::Arc;
@@ -128,28 +129,28 @@ impl FallibleHandler for Writer {
         Ok(())
     }
 
-    async fn on_excise<C>(
+    fn on_excise<C>(
         &self,
         _context: C,
         _message: ConsumerMessage<()>,
         _demand_type: DemandType,
-    ) -> Result<(), TestError>
+    ) -> impl Future<Output = Result<(), TestError>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        Err(TestError(ErrorCategory::Permanent))
+        ready(Err(TestError(ErrorCategory::Permanent)))
     }
 
-    async fn on_timer<C>(
+    fn on_timer<C>(
         &self,
         _context: C,
         _trigger: Trigger,
         _demand_type: DemandType,
-    ) -> Result<(), TestError>
+    ) -> impl Future<Output = Result<(), TestError>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        Err(TestError(ErrorCategory::Permanent))
+        ready(Err(TestError(ErrorCategory::Permanent)))
     }
 
     async fn shutdown(self) {}

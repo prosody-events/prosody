@@ -29,6 +29,8 @@ pub(super) struct Broker(Arc<Log>);
 
 #[derive(Default)]
 struct Log {
+    /// The source system of each record. The test leaves it empty.
+    source_system: Box<str>,
     /// The time from the enqueue of a record to its delivery.
     delay: Duration,
     /// The commit requests that reached the broker.
@@ -102,7 +104,7 @@ impl Factory for Broker {
     }
 
     fn source_system(&self) -> &str {
-        "test"
+        &self.0.source_system
     }
 }
 
@@ -145,7 +147,7 @@ impl Member for Producer {
         let delay = self.broker.0.delay;
         Ok(async move {
             sleep(delay).await;
-            Ok((0, offset))
+            Ok((0_i32, offset))
         })
     }
 }
