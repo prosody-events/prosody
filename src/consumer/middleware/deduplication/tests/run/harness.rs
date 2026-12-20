@@ -47,9 +47,9 @@ pub(super) enum Step {
     /// the read returns a miss. A read in the wave drains before the head's
     /// call.
     DrainInRead,
-    /// The partition drains while the fold waits for the session gate before
-    /// the call of this record. Its id must not be a known id.
-    DrainInPermit,
+    /// The partition drains while the fold waits for the session gate at the
+    /// call transition before this record. At the head, it acts as `Pass`.
+    DrainInTransition,
     /// The dedup store holds the id of this record.
     Seen,
     /// The read of the id of this record fails.
@@ -87,6 +87,8 @@ pub(super) struct Shared {
 }
 
 /// A source over the records of a case. It logs each record that it gives.
+/// Before it gives a `DrainInTransition` record, a task holds the session
+/// gate of `state`, so the fold waits for the gate at its call transition.
 pub(super) struct Source {
     pub(super) steps: Arc<[Step]>,
     pub(super) records: Vec<ConsumerRecord<Value>>,
@@ -95,20 +97,18 @@ pub(super) struct Source {
     pub(super) known: usize,
     pub(super) given: usize,
     pub(super) key: Key,
+    pub(super) state: UnavailableState<Value>,
     pub(super) shared: Arc<Mutex<Shared>>,
 }
 
 /// A dedup store that logs each read when the fold asks for it. It holds
-/// the `seen` ids, and fails each read of an `unreadable` id. A read of a
-/// `draining` id yields, and then drains the partition before it returns. A
-/// read of a `held` id returns once a task holds the session gate of `state`.
+/// the `seen` ids, and fails each read of an `unreadable` id. A read of an
+/// id in `drains` yields, and then drains the partition before it returns.
 #[derive(Clone)]
 pub(super) struct Reads {
     pub(super) seen: Arc<[Uuid]>,
     pub(super) unreadable: Arc<[Uuid]>,
-    pub(super) draining: Arc<[Uuid]>,
-    pub(super) held: Arc<[Uuid]>,
-    pub(super) state: UnavailableState<Value>,
+    pub(super) drains: Arc<[Uuid]>,
     pub(super) shared: Arc<Mutex<Shared>>,
 }
 
@@ -175,7 +175,14 @@ impl RunSource for Source {
             shared.draining |= self.steps[index] == Step::DrainAfter;
             (record, self.ids[index])
         });
-        ready(next)
+        let held = self.steps.get(index) == Some(&Step::DrainInTransition);
+        let held = held.then(|| (self.state.clone(), Arc::clone(&self.shared)));
+        async move {
+            if let Some((state, shared)) = held {
+                hold(state, shared).await?;
+            }
+            next
+        }
     }
 }
 
@@ -191,16 +198,12 @@ impl DeduplicationStore for Reads {
         } else {
             Ok(self.seen.contains(&id))
         };
-        let drains = self.draining.contains(&id);
-        let held = self.held.contains(&id).then(|| self.state.clone());
+        let drains = self.drains.contains(&id);
         let shared = Arc::clone(&self.shared);
         async move {
             if drains {
                 yield_now().await;
                 shared.lock().draining = true;
-            }
-            if let Some(state) = held {
-                hold(state, shared).await?;
             }
             result
         }
@@ -286,7 +289,7 @@ impl CallHandler for Calls {
             | Step::DrainBefore
             | Step::DrainAfter
             | Step::DrainInRead
-            | Step::DrainInPermit
+            | Step::DrainInTransition
             | Step::Seen
             | Step::Unreadable
             | Step::Repeat => Ok(Settles(true)),
@@ -346,8 +349,8 @@ impl CallHandler for Calls {
 /// Holds the session gate of `state` on a task, and returns once the task
 /// holds it. The task yields, so the fold reaches its call transition and
 /// waits for the gate. Then the task drains the partition and releases the
-/// gate.
-async fn hold(state: UnavailableState<Value>, shared: Arc<Mutex<Shared>>) -> Result<(), Fault> {
+/// gate. Returns `None` when the task stopped before it held the gate.
+async fn hold(state: UnavailableState<Value>, shared: Arc<Mutex<Shared>>) -> Option<()> {
     let (held_tx, held_rx) = oneshot::channel();
     spawn(async move {
         let permit = state.gate().lock().await;
@@ -357,7 +360,7 @@ async fn hold(state: UnavailableState<Value>, shared: Arc<Mutex<Shared>>) -> Res
         }
         drop(permit);
     });
-    held_rx.await.map_err(|_| Fault(ErrorCategory::Terminal))
+    held_rx.await.ok()
 }
 
 impl ClassifyError for Fault {

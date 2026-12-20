@@ -3,7 +3,8 @@
 //! The filter reads the head's id and the known ids of the source, in one
 //! wave. A seen id splits the run, so each record meets the single-event
 //! filter alone. A store read error also splits the run, and each record then
-//! meets the single-event filter, which returns the error.
+//! meets the single-event filter, which returns the error. A drain that
+//! starts before the wave returns abandons the run before the head's call.
 //!
 //! The fold calls the inner handler once for each record, in offset order,
 //! on one session. It pulls each later record from the source only after the
@@ -26,8 +27,8 @@
 //!   repeats an id of the run. The fold reads the store here only for an id
 //!   that is not a known id.
 //! - The read and the call transition can wait, and a drain can start during
-//!   either wait. So the fold checks for a drain again after the transition.
-//!   No call starts after a drain starts.
+//!   either wait. So the fold checks for a drain again after the transition,
+//!   which is the last wait of the fold before a call.
 //!
 //! The calls that ran before a cut settle, and the rest starts a new attempt.
 //! Each call takes the dedup id of its record, and the gate stages the ids of
@@ -111,6 +112,12 @@ where
             .await;
         if seen {
             return RunOutcome::split(SplitCause::Dedup, run);
+        }
+        if run.draining() {
+            return RunOutcome::Abandoned {
+                run,
+                results: Vec::new(),
+            };
         }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
             return RunOutcome::split(SplitCause::NoSession, run);
