@@ -141,59 +141,7 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
         let Some(saved) = dispatch.decisions.read(segment).await? else {
             bail!("the first owner saved no decision");
         };
-        let mut unsupported = saved.to_vec();
-        if let Some(format) = unsupported.first_mut() {
-            *format = 99;
-        }
-        let rows: [(&str, Option<Bytes>, &str, &str); 5] = [
-            ("missing", None, VERSION, "the segment row is missing"),
-            (
-                "truncated",
-                Some(saved.slice(..saved.len() / 2)),
-                VERSION,
-                "the batch decision is truncated",
-            ),
-            (
-                "unsupported",
-                Some(unsupported.into()),
-                VERSION,
-                "the batch decision has format 99",
-            ),
-            (
-                "trailing",
-                Some([&saved[..], &[0]].concat().into()),
-                VERSION,
-                "the batch decision has 1 bytes after its last field",
-            ),
-            (
-                "version",
-                Some(saved.clone()),
-                "v2",
-                "the decided batch uses dedup version v1",
-            ),
-        ];
-        for (case, row, version, reason) in rows {
-            let store = Gated::default();
-            if let Some(row) = &row {
-                store.inner.write(segment, row.clone()).await?;
-            }
-            let never = pending::<Result<()>>();
-            let name = format!("{name}_{case}");
-            let Err(error) = recover(&dispatch, &owner, &store, &name, version, never).await else {
-                bail!("{case}: the recovery did not stop");
-            };
-            ensure!(
-                format!("{error:#}").contains(reason),
-                "{case}: the recovery stopped with {error:#}, not {reason}"
-            );
-            let writes = store.writes.load(Ordering::SeqCst);
-            ensure!(
-                writes == 0,
-                "{case}: the stopped recovery wrote the row {writes} times"
-            );
-            let kept = store.inner.read(segment).await?;
-            ensure!(kept == row, "{case}: the stopped recovery changed the row");
-        }
+        stops(&dispatch, &owner, &saved).await?;
 
         let store = Gated {
             inner: dispatch.decisions.clone(),
@@ -223,6 +171,66 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
     })
 }
 
+/// Recovers `saved`, the decision of `dispatch`, from rows that no batch can
+/// explain, and checks that each recovery stops without a write.
+async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()> {
+    let segment = dispatch.segment;
+    let mut unsupported = saved.to_vec();
+    if let Some(format) = unsupported.first_mut() {
+        *format = 99;
+    }
+    let rows: [(&str, Option<Bytes>, &str, &str); 5] = [
+        ("missing", None, VERSION, "the segment row is missing"),
+        (
+            "truncated",
+            Some(saved.slice(..saved.len() / 2)),
+            VERSION,
+            "the batch decision is truncated",
+        ),
+        (
+            "unsupported",
+            Some(unsupported.into()),
+            VERSION,
+            "the batch decision has format 99",
+        ),
+        (
+            "trailing",
+            Some([&saved[..], &[0]].concat().into()),
+            VERSION,
+            "the batch decision has 1 bytes after its last field",
+        ),
+        (
+            "version",
+            Some(saved.clone()),
+            "v2",
+            "the decided batch uses dedup version v1",
+        ),
+    ];
+    for (case, row, version, reason) in rows {
+        let store = Gated::default();
+        if let Some(row) = &row {
+            store.inner.write(segment, row.clone()).await?;
+        }
+        let never = pending::<Result<()>>();
+        let name = format!("tx_restart_stops_{case}");
+        let Err(error) = recover(dispatch, owner, &store, &name, version, never).await else {
+            bail!("{case}: the recovery did not stop");
+        };
+        ensure!(
+            format!("{error:#}").contains(reason),
+            "{case}: the recovery stopped with {error:#}, not {reason}"
+        );
+        let writes = store.writes.load(Ordering::SeqCst);
+        ensure!(
+            writes == 0,
+            "{case}: the stopped recovery wrote the row {writes} times"
+        );
+        let kept = store.inner.read(segment).await?;
+        ensure!(kept == row, "{case}: the stopped recovery changed the row");
+    }
+    Ok(())
+}
+
 /// Runs the first owner until `crash`. With `interrupt`, the next owner
 /// crashes in its recovery there. The last owner then recovers the batch.
 async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
@@ -250,49 +258,8 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         inner: dispatch.decisions.clone(),
         ..Gated::default()
     };
-    let saved = decided(&store, dispatch.segment).await?;
     if let Some(interrupt) = interrupt {
-        let stop = async {
-            let held = match interrupt {
-                Interrupt::BeforeUpdate => {
-                    let held = store.hold.clone().write_owned().await;
-                    store.writing.notified().await;
-                    held
-                }
-                Interrupt::AfterUpdate => {
-                    let held = owner.hold_commits().await;
-                    owner.committing().await;
-                    held
-                }
-            };
-            Ok::<_, color_eyre::Report>(held)
-        };
-        let crashed = recover(
-            &dispatch,
-            &owner,
-            &store,
-            &format!("{name}_1"),
-            VERSION,
-            stop,
-        )
-        .await?;
-        let Some(held) = crashed else {
-            bail!("the recovery finished before the crash");
-        };
-        // The producers of the interrupted owner die before its waits end.
-        owner = owner.restarted();
-        drop(held);
-        let row = decided(&store, dispatch.segment).await?;
-        ensure!(
-            (row.batch(), row.deadline()) == (saved.batch(), saved.deadline()),
-            "the row after the interrupted recovery has another batch or deadline"
-        );
-        let moved = row.runs() != saved.runs();
-        ensure!(
-            moved == matches!(interrupt, Interrupt::AfterUpdate),
-            "the interrupted recovery {} the offsets",
-            if moved { "saved" } else { "did not save" }
-        );
+        owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
     }
 
     let before = store.writes.load(Ordering::SeqCst);
@@ -345,6 +312,53 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
     Ok(())
+}
+
+/// Recovers the batch of `dispatch` as `owner`, and crashes the recovery at
+/// `interrupt`. Checks the row that the crash leaves, and returns the next
+/// owner.
+async fn interrupted(
+    dispatch: &Dispatch,
+    owner: &Broker,
+    store: &Gated,
+    name: &str,
+    interrupt: Interrupt,
+) -> Result<Broker> {
+    let saved = decided(store, dispatch.segment).await?;
+    let stop = async {
+        let held = match interrupt {
+            Interrupt::BeforeUpdate => {
+                let held = store.hold.clone().write_owned().await;
+                store.writing.notified().await;
+                held
+            }
+            Interrupt::AfterUpdate => {
+                let held = owner.hold_commits().await;
+                owner.committing().await;
+                held
+            }
+        };
+        Ok::<_, color_eyre::Report>(held)
+    };
+    let crashed = recover(dispatch, owner, store, &format!("{name}_1"), VERSION, stop).await?;
+    let Some(held) = crashed else {
+        bail!("the recovery finished before the crash");
+    };
+    // The producers of the interrupted owner die before its waits end.
+    let next = owner.restarted();
+    drop(held);
+    let row = decided(store, dispatch.segment).await?;
+    ensure!(
+        (row.batch(), row.deadline()) == (saved.batch(), saved.deadline()),
+        "the row after the interrupted recovery has another batch or deadline"
+    );
+    let moved = row.runs() != saved.runs();
+    ensure!(
+        moved == matches!(interrupt, Interrupt::AfterUpdate),
+        "the interrupted recovery {} the offsets",
+        if moved { "saved" } else { "did not save" }
+    );
+    Ok(next)
 }
 
 /// Recovers the batch of `dispatch` as the owner that sees `broker`, with
