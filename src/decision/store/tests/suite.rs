@@ -5,12 +5,16 @@
 //! acknowledgment applies the write and then fails. A rejection fails with no
 //! effect. A write that shutdown interrupts has an unknown outcome. The next
 //! owner must read the row, and a repeat of the same bytes resolves it.
+//!
+//! Damage writes malformed bytes into a row outside any owner. Each later
+//! owner must fail to open the row, and the row must keep the bytes.
 
 use crate::Topic;
 use crate::decision::store::{
     DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
 };
-use crate::decision::{Decision, SegmentKey};
+use crate::decision::tests::malformed::Malformed;
+use crate::decision::{Decision, DecodeError, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use bytes::Bytes;
 use color_eyre::Result;
@@ -52,6 +56,19 @@ pub(super) enum Op {
         faults: Vec<Fault>,
         interrupted: bool,
     },
+    /// Writes malformed bytes into the row, as corrupt storage or another
+    /// release can.
+    Damage(usize, Malformed),
+}
+
+/// The row that the model expects.
+#[derive(Clone, Debug)]
+enum Row {
+    /// A row that holds a pending batch or an idle segment.
+    Valid(Pending),
+    /// A row that holds malformed bytes, which the decoder rejects with the
+    /// error.
+    Damaged(Bytes, DecodeError),
 }
 
 /// A valid sequence of owner operations.
@@ -77,19 +94,24 @@ enum FaultError<E> {
 
 impl Arbitrary for Trace {
     /// Writes only through a writer that exists, initializes only a missing
-    /// row, and after an interrupted write often repeats its update.
+    /// row, and after an interrupted write often repeats its update. A
+    /// damaged row stays damaged, so each later operation on it opens it.
     fn arbitrary(g: &mut Gen) -> Self {
         let mut exists = [false; KEYS];
+        let mut damaged = [false; KEYS];
         let mut owned = [false; KEYS];
         let mut unresolved: [Option<Pending>; KEYS] = Default::default();
         let mut ops = Vec::new();
         for _ in 0..=below(g, 10) {
             let key = below(g, KEYS);
-            let op = if !exists[key] && bool::arbitrary(g) {
+            let op = if !damaged[key] && below(g, 8) == 0 {
+                (exists[key], damaged[key], owned[key]) = (true, true, false);
+                Op::Damage(key, Malformed::arbitrary(g))
+            } else if !exists[key] && bool::arbitrary(g) {
                 (exists[key], owned[key]) = (true, true);
                 Op::Initialize(key)
             } else if !owned[key] || below(g, 4) == 0 {
-                owned[key] = exists[key];
+                owned[key] = exists[key] && !damaged[key];
                 Op::Open(key)
             } else {
                 let update = match unresolved[key].take() {
@@ -184,7 +206,7 @@ where
         attempts: attempts.clone(),
     };
     let alert = RetryAlert::default();
-    let mut model: [Option<Pending>; KEYS] = Default::default();
+    let mut model: [Option<Row>; KEYS] = Default::default();
     let mut writers: [Option<DecisionWriter<Faulty<S>>>; KEYS] = Default::default();
 
     for (index, op) in trace.0.into_iter().enumerate() {
@@ -192,7 +214,7 @@ where
             Op::Initialize(key) => {
                 let writer = DecisionWriter::initialize(store.clone(), keys[key], &alert, || false);
                 writers[key] = Some(writer.await?);
-                model[key] = Some(Pending::Idle);
+                model[key] = Some(Row::Valid(Pending::Idle));
             }
             Op::Open(key) => {
                 writers[key] = open(&store, keys[key], model[key].as_ref())
@@ -227,15 +249,21 @@ where
                 match (result, interrupted) {
                     (Ok(writer), false) => {
                         writers[key] = Some(writer);
-                        model[key] = Some(update);
+                        model[key] = Some(Row::Valid(update));
                     }
                     (Err(Unresolved(_)), true) => {
                         if applied {
-                            model[key] = Some(update);
+                            model[key] = Some(Row::Valid(update));
                         }
                     }
                     (result, _) => bail!("op {index}: the write returned {result:?}"),
                 }
+            }
+            Op::Damage(key, malformed) => {
+                let (bytes, error) = malformed.bytes();
+                store.inner.write(keys[key], bytes.clone()).await?;
+                writers[key] = None;
+                model[key] = Some(Row::Damaged(bytes, error));
             }
         }
     }
@@ -247,20 +275,30 @@ where
 }
 
 /// Opens the row at `key` as a new owner, and checks it against `expected`.
-/// Returns the writer when the row exists.
+/// Returns the writer when the row is valid. A damaged row gives no writer,
+/// so the owner cannot admit an event or write the row.
 async fn open<S: DecisionStore + Clone + Debug>(
     store: &S,
     key: SegmentKey,
-    expected: Option<&Pending>,
+    expected: Option<&Row>,
 ) -> Result<Option<DecisionWriter<S>>> {
     match (DecisionWriter::open(store.clone(), key).await, expected) {
         (Err(OpenError::Missing), None) => Ok(None),
-        (Ok((writer, pending)), Some(expected)) => {
+        (Ok((writer, pending)), Some(Row::Valid(expected))) => {
             ensure!(
                 pending == *expected,
                 "read {pending:?}, expected {expected:?}"
             );
             Ok(Some(writer))
+        }
+        (Err(OpenError::Decode(error)), Some(Row::Damaged(bytes, expected))) => {
+            ensure!(
+                error == *expected,
+                "rejected with {error:?}, not {expected:?}"
+            );
+            let row = store.read(key).await?;
+            ensure!(row.as_ref() == Some(bytes), "the damaged row changed");
+            Ok(None)
         }
         (result, expected) => bail!("open returned {result:?}, expected {expected:?}"),
     }

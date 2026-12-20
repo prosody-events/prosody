@@ -7,12 +7,14 @@ use crate::consumer::middleware::deduplication::dedup_uuid;
 use crate::timers::TimerType;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
+use malformed::{Damage, Malformed};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
 use strum::VariantArray;
 
 mod fixture;
 mod limits;
+pub(in crate::decision) mod malformed;
 
 impl Arbitrary for Decision {
     fn arbitrary(g: &mut Gen) -> Self {
@@ -50,9 +52,10 @@ impl Arbitrary for Decision {
 /// A valid decision passes [`Decision::new`]. Its encoding has the size that
 /// [`Decision::encoded_len`] counts, and it decodes to the same decision.
 /// Each strict prefix and each longer encoding is corrupt, and another format
-/// is unsupported.
+/// is unsupported. Construction and decoding reject a decision that breaks an
+/// invariant with the same error, and decoding rejects each corrupt field.
 #[quickcheck]
-fn prop_codec(decision: Decision) -> Result<()> {
+fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
     ensure!(rebuild(&decision)? == Ok(decision.clone()), "rejected");
     let bytes = decision.encode();
     ensure!(bytes.len() == decision.encoded_len(), "size mismatch");
@@ -73,6 +76,17 @@ fn prop_codec(decision: Decision) -> Result<()> {
         Decision::decode(bytes) == Ok(decision),
         "round trip mismatch"
     );
+
+    match malformed.damage() {
+        Damage::Value(invalid, error) => {
+            let rebuilt = rebuild(&invalid)?;
+            ensure!(rebuilt == Err(error), "{invalid:?} gave {rebuilt:?}");
+        }
+        Damage::Bytes(bytes, error) => {
+            let decoded = Decision::decode(bytes);
+            ensure!(decoded == Err(error), "decoded {decoded:?}, not {error:?}");
+        }
+    }
     Ok(())
 }
 
