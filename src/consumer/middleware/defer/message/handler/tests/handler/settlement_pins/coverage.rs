@@ -76,37 +76,35 @@ async fn queued(offsets: [Offset; 2]) -> Result<Fixture> {
     Ok(fx)
 }
 
-impl Fixture {
-    /// Fires the retry trigger of the key once as a single reload, through
-    /// the real outer retry and settle, on a context that `fault` prepares.
-    async fn fire_alone(&self, fault: Option<WriteFault>) -> Result<Left> {
-        let (session, _cells, _dirty, recorded) = self.session(timer_event())?;
-        let scope = EventStateScope::new(session);
-        let timers = fault.map_or_else(MockEventContext::new, |fault| {
-            fault.inject(MockEventContext::new())
-        });
-        let context = timers.clone().with_session(scope.handle());
-        let (timer, commits, aborts) = RecordingTimer::new(defer_trigger());
+/// Fires the retry trigger of the key once as a single reload, through
+/// the real outer retry and settle, on a context that `fault` prepares.
+async fn fire_alone(fx: &Fixture, fault: Option<WriteFault>) -> Result<Left> {
+    let (session, _cells, _dirty, recorded) = fx.session(timer_event())?;
+    let scope = EventStateScope::new(session);
+    let timers = fault.map_or_else(MockEventContext::new, |fault| {
+        fault.inject(MockEventContext::new())
+    });
+    let context = timers.clone().with_session(scope.handle());
+    let (timer, commits, aborts) = RecordingTimer::new(defer_trigger());
 
-        EventHandler::on_timer(
-            &retry(self.handler.clone())?,
-            context,
-            timer,
-            DemandType::Normal,
-        )
-        .await;
-        scope.end().await;
+    EventHandler::on_timer(
+        &retry(fx.handler.clone())?,
+        context,
+        timer,
+        DemandType::Normal,
+    )
+    .await;
+    scope.end().await;
 
-        let key = Key::from(KEY);
-        Ok(Left {
-            head: self.defer_store.get_next_deferred_message(&key).await?,
-            processed: self.leaf.processed(),
-            recorded: recorded.lock().clone(),
-            replacements: timers.durable_scheduled(TimerType::DeferredMessage).len(),
-            commits: commits.load(Ordering::SeqCst),
-            aborts: aborts.load(Ordering::SeqCst),
-        })
-    }
+    let key = Key::from(KEY);
+    Ok(Left {
+        head: fx.defer_store.get_next_deferred_message(&key).await?,
+        processed: fx.leaf.processed(),
+        recorded: recorded.lock().clone(),
+        replacements: timers.durable_scheduled(TimerType::DeferredMessage).len(),
+        commits: commits.load(Ordering::SeqCst),
+        aborts: aborts.load(Ordering::SeqCst),
+    })
 }
 
 /// A failed replacement timer write never consumes the last trigger of a
@@ -127,7 +125,7 @@ async fn failed_replacement_write_keeps_the_trigger() -> Result<()> {
             aborts: 0,
         };
 
-        let left = fx.fire_alone(Some(fault)).await?;
+        let left = fire_alone(&fx, Some(fault)).await?;
         if !fault.abandons() {
             assert_eq!(left, completed, "{fault:?}");
             continue;
@@ -141,7 +139,7 @@ async fn failed_replacement_write_keeps_the_trigger() -> Result<()> {
             aborts: 1,
         };
         assert_eq!(left, kept, "{fault:?}");
-        assert_eq!(fx.fire_alone(None).await?, completed, "{fault:?} restart");
+        assert_eq!(fire_alone(&fx, None).await?, completed, "{fault:?} restart");
     }
     Ok(())
 }
@@ -231,7 +229,7 @@ async fn failed_run_step_keeps_the_trigger() -> Result<()> {
     for site in Site::ALL {
         for fault in WriteFault::all() {
             let (fx, context) = site.arm(fault).await?;
-            let fired = fx.fire_run(context).await?;
+            let fired = fire_run(&fx, context).await?;
             let kept = match fired {
                 Fired::Again(_, Again::Alone) => !fault.abandons(),
                 Fired::Abandoned(results) => fault.abandons() && results.iter().any(abandons),
@@ -247,7 +245,7 @@ async fn failed_run_step_keeps_the_trigger() -> Result<()> {
             assert_eq!(left, head, "{site:?}, {fault:?}");
             assert_eq!(fx.leaf.processed(), processed, "{site:?}, {fault:?}");
 
-            let restart = fx.fire_run(MockEventContext::new()).await?;
+            let restart = fire_run(&fx, MockEventContext::new()).await?;
             assert!(
                 matches!(restart, Fired::Settle(Ok(_))),
                 "{site:?}, {fault:?}: the restart settles",
@@ -257,29 +255,27 @@ async fn failed_run_step_keeps_the_trigger() -> Result<()> {
     Ok(())
 }
 
-impl Fixture {
-    /// One run attempt of up to two messages for a fire of the retry trigger
-    /// of the key, on a context that `fault` prepares. It calls `on_fire` of
-    /// the real outer retry, which forwards to the defer layer, and returns
-    /// the answer. The partition dispatch acts on that answer, so this attempt
-    /// neither settles nor aborts the trigger.
-    async fn fire_run(&self, context: MockEventContext) -> Result<Fired<PinOut, PinErr>> {
-        let (session, ..) = self.session(timer_event())?;
-        let scope = EventStateScope::new(session);
-        let context = context.with_session(scope.handle());
-        let trigger = defer_trigger();
-        let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
-        let fire = Fire {
-            trigger: &trigger,
-            runs: Runs::new(2).ok_or_eyre("a run needs a limit above 1")?,
-            before: None,
-            shutdown,
-        };
+/// One run attempt of up to two messages for a fire of the retry trigger
+/// of the key, on a context that `fault` prepares. It calls `on_fire` of
+/// the real outer retry, which forwards to the defer layer, and returns
+/// the answer. The partition dispatch acts on that answer, so this attempt
+/// neither settles nor aborts the trigger.
+async fn fire_run(fx: &Fixture, context: MockEventContext) -> Result<Fired<PinOut, PinErr>> {
+    let (session, ..) = fx.session(timer_event())?;
+    let scope = EventStateScope::new(session);
+    let context = context.with_session(scope.handle());
+    let trigger = defer_trigger();
+    let (_running, shutdown) = watch::channel(ShutdownPhase::Running);
+    let fire = Fire {
+        trigger: &trigger,
+        runs: Runs::new(2).ok_or_eyre("a run needs a limit above 1")?,
+        before: None,
+        shutdown,
+    };
 
-        let fired = FireHandler::on_fire(&retry(self.handler.clone())?, context, fire).await;
-        scope.end().await;
-        Ok(fired)
-    }
+    let fired = FireHandler::on_fire(&retry(fx.handler.clone())?, context, fire).await;
+    scope.end().await;
+    Ok(fired)
 }
 
 /// The output of [`PinStack`].
