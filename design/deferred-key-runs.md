@@ -336,6 +336,19 @@ IDs and progress of 42. Repeat with a context commit inside call 19.
 Check a failed replacement, an empty flush and an unselected input.
 Run the same cases on both stores.
 
+## Feature composition
+
+For the [independent review](../DELIVERY.md#feature-composition), follow
+one fire from the queue head through a cross-key flush and settlement.
+Trace a drain during a later read and a crash during timer replacement.
+Can a call start after drain? Can a retained message prevent the next
+load? Check that only the settled prefix can disappear and that a trigger
+can still reach the first unfinished entry.
+
+The second feature to integrate includes the [combined trace](#verification-boundaries)
+in its review. Share that evidence across both features. Keep the first
+feature independent until both implementations coexist.
+
 ## Compatibility and release
 
 Verify both directions with retained data from version 0.10.0. Check

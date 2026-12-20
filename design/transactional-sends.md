@@ -459,6 +459,14 @@ partition changes and destructive operations while work remains pending.
 Stop after known log truncation. Keep one ordered writer per compacted
 destination key. A late tombstone could erase a newer writer's value.
 
+## Feature composition
+
+In the [independent review](../DELIVERY.md#feature-composition), trace one
+held send across two collections. Can recovery repeat a decided handler,
+publish before the last promotion or retire a source before Kafka success
+and its required IDs? Trace both sides of the decision on both stores.
+When both features coexist, include the [deferred trace](deferred-key-runs.md#verification-boundaries).
+
 ## Rollout and rollback
 
 Deploy committed readers first. Verify retention and key order on
