@@ -56,14 +56,13 @@ use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
-use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::StageResult;
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
 use crate::state::tests::support::seed_commit_evidence;
 use crate::state::tests::support::{admit_collection, promote_fully, stage_one_attempt};
 use crate::state::{
-    CollectionId, CollectionRef, CommitMode, Direction, EventRef, StateKey,
-    StateName, StateType,
+    CollectionId, CollectionRef, CommitMode, Direction, EventRef, StateKey, StateName, StateType,
 };
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
