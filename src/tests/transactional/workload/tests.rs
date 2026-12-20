@@ -80,7 +80,6 @@ fn a_call_over_the_limit_is_rejected_before_the_decision() -> Result<()> {
 /// keeps that decision. One record over the call limit fails before the
 /// decision.
 #[test]
-#[ignore = "needs the call limit of #170 and #171 and the decision size of #194"]
 fn ten_thousand_outputs_publish_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
@@ -107,7 +106,6 @@ fn ten_thousand_outputs_publish_in_one_transaction() -> Result<()> {
 /// to 16 MiB together, each publish in one transaction under the candidate
 /// limit.
 #[test]
-#[ignore = "needs the call limit of #170 and #171 and the decision size of #194"]
 fn the_candidate_maximum_publishes_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
@@ -215,13 +213,14 @@ fn decision(case: Case, observed: &Observed) -> Result<Decision> {
     let (Some(bytes), None) = (decisions.next(), decisions.next()) else {
         bail!("the run did not save exactly one decision");
     };
-    let limit = case.limits.decision();
+    let limits = case.limits()?;
+    let limit = limits.decision();
     ensure!(
         bytes.len() <= limit,
         "the decision has {} bytes, over the limit of {limit}",
         bytes.len()
     );
-    Ok(Decision::decode(bytes.clone())?)
+    Ok(Decision::decode(bytes.clone(), limits)?)
 }
 
 /// Checks that the destination shows each output of `case` once, in call
@@ -271,20 +270,19 @@ fn transaction(case: Case, observed: &Observed, end: End) -> Result<()> {
 /// keeps. Each field is `key=value` with a stable key. Bytes are bytes, times
 /// are microseconds, and memory is KiB. A missing value is `-`.
 fn report(outcome: &str, case: Case, observed: &Observed) -> Result<()> {
-    let limit = case.limits.budget();
     let transaction = observed.transactions.first();
     let [before, open, after] = observed.rss;
     let fields = [
         ("outcome", outcome.to_owned()),
         ("records", case.records.to_string()),
         ("pad", case.pad.to_string()),
-        ("limit_records", limit.records.to_string()),
-        ("limit_bytes", limit.bytes.to_string()),
+        ("limit_records", case.call.records.to_string()),
+        ("limit_bytes", case.call.bytes.to_string()),
         (
             "decision_bytes",
             value(observed.log.decisions().map(Bytes::len).max()),
         ),
-        ("decision_limit", case.limits.decision().to_string()),
+        ("decision_limit", case.limits()?.decision().to_string()),
         (
             "reserved_records",
             value(transaction.map(|done| done.records)),

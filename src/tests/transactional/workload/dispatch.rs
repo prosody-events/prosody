@@ -26,7 +26,8 @@ use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, Settings};
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Destination, SegmentKey, TopicId};
 use crate::error::ErrorCategory;
@@ -209,7 +210,8 @@ where
     if abort {
         probe.abort_next();
     }
-    let coordinator = coordinator(case, topic, &probe, &decisions, segment).await?;
+    let limits = case.limits()?;
+    let coordinator = coordinator(limits, topic, &probe, &decisions, segment).await?;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let writer = Writer {
@@ -265,7 +267,7 @@ where
     read.retain(|seen| seen.key != ORDINARY);
 
     let log = decisions.log();
-    let (_, pending) = DecisionWriter::open(decisions, segment).await?;
+    let (_, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     let expected = expect([&call(case)]);
     Ok(Observed {
         calls: calls.load(Ordering::SeqCst),
@@ -283,10 +285,10 @@ where
     })
 }
 
-/// A coordinator for `case` that publishes to `topic` and saves its
+/// A coordinator under `limits` that publishes to `topic` and saves its
 /// decisions in the idle row `segment` of `decisions`.
 async fn coordinator<S: DecisionStore + Clone>(
-    case: Case,
+    limits: Limits,
     topic: Topic,
     probe: &Arc<Probe>,
     decisions: &Counted<S>,
@@ -295,7 +297,7 @@ async fn coordinator<S: DecisionStore + Clone>(
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: TIMEOUT,
-        capacity: case.limits.client(),
+        capacity: limits.queue(),
     };
     let factory = Timed::new(Kafka::new(TIMEOUT), probe.clone());
     let transactions = Arc::new(Transactions::new(factory, config)?);
@@ -303,18 +305,22 @@ async fn coordinator<S: DecisionStore + Clone>(
         name: topic,
         id: TopicId::from(Uuid::new_v4()),
     };
-    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment).await?;
+    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
     if pending != Pending::Idle {
         return Err(eyre!("the segment row is not idle"));
     }
+    let settings = Settings {
+        destinations: Arc::from([destination]),
+        version: Arc::from("v1"),
+        window: CompactDuration::new(WINDOW),
+        limits,
+    };
     Ok(Coordinator::new(
         transactions,
-        Owner,
+        Owner::default(),
         writer,
         segment,
-        Arc::from([destination]),
-        Arc::from("v1"),
-        CompactDuration::new(WINDOW),
+        settings,
     ))
 }
 
