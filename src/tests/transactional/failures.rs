@@ -7,8 +7,8 @@
 //! waits for the signal or for the step that must not come first.
 
 use super::broker::Broker;
-use super::dispatch::{Dispatch, EVENT, Setup, sent};
-use super::fixture::{GUARD, LEDGER};
+use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
+use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::{State, expect};
 use crate::error::ErrorCategory;
 use crate::test_util::TEST_RUNTIME;
@@ -174,7 +174,8 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
 /// A decision write whose outcome is unknown leaves the batch to recovery.
 /// The write landed, and the client lost the partition at it. No commit
 /// request reaches Kafka, the handler does not run again, and the source
-/// stays uncommitted. The partition then stops.
+/// stays uncommitted. The staged cells of both collections stay for
+/// recovery, and no collection promoted. The partition then stops.
 #[test]
 fn an_unresolved_decision_write_stops_dispatch() -> Result<()> {
     init_test_logging();
@@ -182,11 +183,23 @@ fn an_unresolved_decision_write_stops_dispatch() -> Result<()> {
         let broker = Broker::default();
         let mut setup = Setup::new("tx_failure_decision", broker.clone());
         setup.loses = true;
+        let before: State = (expect([&setup.call()]).keys())
+            .map(|field| (field.clone(), None))
+            .collect();
         let mut dispatch = Dispatch::start(setup).await?;
         dispatch.abandoned().await?;
         ensure!(
             broker.commits() == 0,
             "a commit request followed the lost decision"
+        );
+        for name in [LEDGER, INDEX] {
+            let staged = dispatch.fixture.provisional(KEY, name).await?;
+            ensure!(staged > 0, "the staged cells of {name} are gone");
+        }
+        let committed = dispatch.fixture.committed(before.keys()).await?;
+        ensure!(
+            committed == before,
+            "the state is {committed:?} and not {before:?}"
         );
         stops(&dispatch).await
     })

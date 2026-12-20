@@ -130,6 +130,17 @@ impl Fixture {
         promote_fully(self.stage(call, event).await?).await
     }
 
+    /// The count of the provisional cells of the collection `name` of
+    /// `key`: the staged evidence that recovery promotes.
+    pub(super) async fn provisional(&self, key: &str, name: &str) -> Result<usize> {
+        let id = CollectionId::new(
+            self.state_key(key),
+            StateType::Application,
+            StateName::try_new(name)?,
+        );
+        Ok(self.cells.provisional_coordinates(&id).await.len())
+    }
+
     /// The committed value of each field of `fields`, as a reader outside
     /// the owner sees it. The reads run concurrently.
     pub(super) async fn committed<'a>(
