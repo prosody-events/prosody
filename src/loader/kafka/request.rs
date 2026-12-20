@@ -199,7 +199,7 @@ pub(super) fn seek_to_first_active_offset<P>(
 ///
 /// `incremental_assign` adds to the existing assignments. It pairs with the
 /// `incremental_unassign` in [`unassign_partition`].
-fn assign_partition(
+pub(super) fn assign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
     partition: Partition,

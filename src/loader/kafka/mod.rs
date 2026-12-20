@@ -136,6 +136,10 @@ impl<P> Waiter<P> {
 
 mod config;
 mod error;
+// Partition recovery will call this module. Until then, only its tests compile
+// it, as with `crate::decision`.
+#[cfg(test)]
+mod outcome;
 mod request;
 mod worker;
 

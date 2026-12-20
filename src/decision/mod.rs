@@ -148,6 +148,18 @@ impl SegmentKey {
     }
 }
 
+impl From<Uuid> for BatchId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl From<Uuid> for TopicId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
 impl From<&RecordId> for RecordFingerprint {
     fn from(id: &RecordId) -> Self {
         Self(xxh3_128(id.as_str().as_bytes()))
