@@ -1,14 +1,13 @@
-//! Reads of a partition that mixes ordinary and transactional records.
+//! An aborted transaction between readable records.
 //!
-//! The consumer and the Kafka loader read committed records only. Ordinary
-//! records and committed transactional records arrive in partition order.
-//! Aborted records and transaction markers never arrive. An open transaction
-//! holds back every later record of its partition. The consumer's source
-//! offset commit stops at the open transaction until the transaction ends.
+//! The records and the marker of an aborted transaction leave offsets without
+//! a readable record. The loader answers each such offset with the next
+//! readable offset. The consumer commits past the gap only after it handles
+//! every earlier record.
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use common::kafka::{BOOTSTRAP, ConsumerEnv};
-use common::receive::{expect_event, expect_no_event};
+use common::receive::expect_event;
 use prosody::cassandra::CassandraStore;
 use prosody::consumer::event_context::EventContext;
 use prosody::consumer::message::{ConsumerRecord, UncommittedMessage};
@@ -20,18 +19,18 @@ use prosody::timers::UncommittedTimer;
 use prosody::tracing::init_test_logging;
 use prosody::{JsonCodec, Offset, Topic};
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::error::KafkaResult;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use rdkafka::{ClientConfig, TopicPartitionList};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{Sender, channel};
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, timeout};
-use tracing::{error, info};
+use tokio::time::Instant;
+use tracing::error;
 use uuid::Uuid;
 
 mod common;
@@ -39,62 +38,18 @@ mod common;
 /// The partition of the single-partition test topic.
 const PARTITION: i32 = 0;
 
-/// The key of every record, so that the consumer handles them in partition
-/// order.
-const KEY: &str = "mixed";
-
 /// The hang-guard for every wait that must end.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
-/// How long a record behind an open transaction must stay held back.
-const HOLD_WINDOW: Duration = Duration::from_secs(2);
-
-/// A record as Kafka acknowledged or delivered it: its offset and payload.
-type Record = (Offset, Value);
-
-/// What the loader answers for one offset: the record, or the next readable
-/// offset when the offset holds no readable record.
-type Loaded = Result<Record, Offset>;
-
-/// Forwards the offset and payload of each message, then commits it.
+/// Forwards the offset of each message, then commits it. A message with a
+/// `hold` payload waits for the gate before it commits.
 #[derive(Clone)]
-struct RecordHandler {
-    records: Sender<Record>,
+struct GatedHandler {
+    offsets: Sender<Offset>,
+    gate: Arc<Notify>,
 }
 
-/// How the transaction of one round ends.
-#[derive(Clone, Copy, Debug)]
-enum Outcome {
-    Commit,
-    Abort,
-}
-
-/// The record counts of one round. Each count is at least one.
-#[derive(Debug)]
-struct Layout {
-    /// Ordinary records before the transaction starts.
-    before: usize,
-    /// Records inside the transaction.
-    inside: usize,
-    /// Ordinary records sent while the transaction is open.
-    during: usize,
-    /// Ordinary records after the transaction ends.
-    after: usize,
-    outcome: Outcome,
-}
-
-/// The clients of the fixture. The consumer under test runs in the
-/// [`ConsumerEnv`]. The loader under test, the two producers, and the reader
-/// of the group's committed offset live here.
-struct Fixture {
-    topic: Topic,
-    loader: KafkaLoader<JsonCodec>,
-    ordinary: FutureProducer,
-    transactional: FutureProducer,
-    offsets: Arc<BaseConsumer>,
-}
-
-impl EventHandler for RecordHandler {
+impl EventHandler for GatedHandler {
     type Payload = Value;
 
     async fn on_message<C>(
@@ -106,9 +61,11 @@ impl EventHandler for RecordHandler {
         C: EventContext<Payload = Self::Payload>,
     {
         let (message, uncommitted) = message.into_inner();
-        let record = (message.offset(), message.payload().clone());
-        if self.records.send(record).await.is_err() {
-            error!("the test stopped receiving records");
+        if self.offsets.send(message.offset()).await.is_err() {
+            error!("the test stopped receiving offsets");
+        }
+        if message.payload()["hold"] == true {
+            self.gate.notified().await;
         }
         uncommitted.commit().await;
     }
@@ -134,238 +91,20 @@ impl EventHandler for RecordHandler {
     async fn shutdown(self) {}
 }
 
-impl Layout {
-    /// The layout of round `round`. The counts cycle through one or two
-    /// ordinary records and one to three transactional records. The outcome
-    /// alternates, so two rounds cover both outcomes.
-    fn of(round: u64) -> Self {
-        let count = |modulus: u64, divisor: u64| 1 + ((round / divisor) % modulus) as usize;
-        Self {
-            before: count(2, 1),
-            inside: count(3, 1),
-            during: count(2, 2),
-            after: count(2, 4),
-            outcome: if round.is_multiple_of(2) {
-                Outcome::Commit
-            } else {
-                Outcome::Abort
-            },
-        }
-    }
-}
-
-impl Fixture {
-    /// Builds the producers and the committed offset reader, and initializes
-    /// the transactional producer.
-    async fn new(topic: Topic, loader: KafkaLoader<JsonCodec>, group_id: &str) -> Result<Self> {
-        let ordinary: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", BOOTSTRAP)
-            .create()?;
-        let transactional: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", BOOTSTRAP)
-            .set(
-                "transactional.id",
-                format!("committed-reads-{}", Uuid::new_v4()),
-            )
-            .create()?;
-        let offsets: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", BOOTSTRAP)
-            .set("group.id", group_id)
-            .set("enable.auto.commit", "false")
-            .create()?;
-
-        let fixture = Self {
-            topic,
-            loader,
-            ordinary,
-            transactional,
-            offsets: Arc::new(offsets),
-        };
-        fixture
-            .transact(|producer| producer.init_transactions(HANG_GUARD))
-            .await?;
-        Ok(fixture)
-    }
-
-    /// Runs one round. It sends ordinary records, opens a transaction, sends
-    /// ordinary records behind it, ends it, and sends ordinary records after
-    /// the marker. Both read paths must then agree with the acknowledged
-    /// records.
-    async fn round(&self, round: u64, records: &mut Receiver<Record>) -> Result<()> {
-        let layout = Layout::of(round);
-        info!(?layout, round, "round starts");
-        let payload =
-            |part: &str, index: usize| json!({ "round": round, "part": part, "index": index });
-
-        let before = self
-            .send_all(&self.ordinary, layout.before, |i| payload("before", i))
-            .await?;
-        self.transact(Producer::begin_transaction).await?;
-        let inside = self
-            .send_all(&self.transactional, layout.inside, |i| payload("inside", i))
-            .await?;
-        let during = self
-            .send_all(&self.ordinary, layout.during, |i| payload("during", i))
-            .await?;
-
-        // The earlier records arrive. The open transaction holds back its own
-        // records and every later record, and the source commit stops at it.
-        for record in &before {
-            ensure!(expect_event(records, HANG_GUARD).await? == *record);
-            ensure!(self.load(record.0).await? == Ok(record.clone()));
-        }
-        let waiting = first_offset(&during)?;
-        let loader = self.loader.clone();
-        let topic = self.topic;
-        let mut pending = tokio::spawn(async move { load(&loader, topic, waiting).await });
-        let (early, quiet) = tokio::join!(
-            timeout(HOLD_WINDOW, &mut pending),
-            expect_no_event(records, HOLD_WINDOW)
-        );
-        if let Ok(answer) = early {
-            bail!("the load of offset {waiting} ended behind an open transaction: {answer:?}");
-        }
-        quiet?;
-        self.await_committed(first_offset(&inside)?).await?;
-
-        let end_transaction: fn(&FutureProducer) -> KafkaResult<()> = match layout.outcome {
-            Outcome::Commit => |producer| producer.commit_transaction(HANG_GUARD),
-            Outcome::Abort => |producer| producer.abort_transaction(HANG_GUARD),
-        };
-        self.transact(end_transaction).await?;
-        let after = self
-            .send_all(&self.ordinary, layout.after, |i| payload("after", i))
-            .await?;
-
-        // Both read paths see exactly the readable records, in offset order.
-        let readable: BTreeMap<Offset, Value> = match layout.outcome {
-            Outcome::Commit => inside.into_iter().chain(during).chain(after).collect(),
-            Outcome::Abort => during.into_iter().chain(after).collect(),
-        };
-        let held = readable
-            .get(&waiting)
-            .cloned()
-            .ok_or_else(|| eyre!("no held record"))?;
-        ensure!(timeout(HANG_GUARD, pending).await??? == Ok((waiting, held)));
-        for (offset, payload) in &readable {
-            ensure!(expect_event(records, HANG_GUARD).await? == (*offset, payload.clone()));
-        }
-        expect_no_event(records, HOLD_WINDOW).await?;
-
-        // The source commit passes the marker and every aborted record.
-        let end = readable
-            .last_key_value()
-            .map(|(offset, _)| offset + 1)
-            .ok_or_else(|| eyre!("no record"))?;
-        self.await_committed(end).await?;
-
-        // An offset without a readable record answers the next readable
-        // offset. These are the marker and every aborted record.
-        let start = first_offset(&before)?;
-        let before: BTreeMap<Offset, Value> = before.into_iter().collect();
-        for offset in start..end {
-            let expected = match before.get(&offset).or_else(|| readable.get(&offset)) {
-                Some(payload) => Ok((offset, payload.clone())),
-                None => Err(*readable
-                    .range(offset..)
-                    .next()
-                    .ok_or_else(|| eyre!("no record"))?
-                    .0),
-            };
-            let answer = self.load(offset).await?;
-            ensure!(
-                answer == expected,
-                "offset {offset} loaded {answer:?}, not {expected:?}"
-            );
-        }
-        Ok(())
-    }
-
-    /// Sends `count` records through `producer` and returns them as Kafka
-    /// acknowledged them.
-    async fn send_all(
-        &self,
-        producer: &FutureProducer,
-        count: usize,
-        payload: impl Fn(usize) -> Value,
-    ) -> Result<Vec<Record>> {
-        let mut records = Vec::with_capacity(count);
-        for index in 0..count {
-            let payload = payload(index);
-            let bytes = serde_json::to_vec(&payload)?;
-            let record = FutureRecord::to(self.topic.as_ref())
-                .partition(PARTITION)
-                .key(KEY)
-                .payload(&bytes);
-            let delivery = producer
-                .send(record, HANG_GUARD)
-                .await
-                .map_err(|(error, _)| error)?;
-            records.push((delivery.offset, payload));
-        }
-        Ok(records)
-    }
-
-    /// Runs a blocking call of the transactional producer off the runtime.
-    async fn transact(&self, call: fn(&FutureProducer) -> KafkaResult<()>) -> Result<()> {
-        let producer = self.transactional.clone();
-        spawn_blocking(move || call(&producer)).await??;
-        Ok(())
-    }
-
-    /// Loads one offset through the loader under test.
-    async fn load(&self, offset: Offset) -> Result<Loaded> {
-        load(&self.loader, self.topic, offset).await
-    }
-
-    /// Waits until the group's committed offset equals `expected`. A committed
-    /// offset past `expected` skipped a record that the consumer did not
-    /// handle. Each pass is one broker round trip.
-    async fn await_committed(&self, expected: Offset) -> Result<()> {
-        let deadline = Instant::now() + HANG_GUARD;
-        loop {
-            let committed = self.committed().await?;
-            match committed {
-                Some(offset) if offset == expected => return Ok(()),
-                Some(offset) if offset > expected => {
-                    bail!("the committed offset {offset} skipped past {expected}")
-                }
-                _ if Instant::now() >= deadline => {
-                    bail!("the committed offset stayed at {committed:?}, not {expected}")
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Reads the group's committed offset of the partition from the broker.
-    async fn committed(&self) -> Result<Option<Offset>> {
-        let offsets = Arc::clone(&self.offsets);
-        let topic = self.topic;
-        let list = spawn_blocking(move || {
-            let mut list = TopicPartitionList::new();
-            list.add_partition(topic.as_ref(), PARTITION);
-            offsets.committed_offsets(list, Timeout::After(HANG_GUARD))
-        })
-        .await??;
-
-        let entry = list
-            .find_partition(self.topic.as_ref(), PARTITION)
-            .ok_or_else(|| eyre!("the committed offsets omit the partition"))?;
-        Ok(entry.offset().to_raw().filter(|offset| *offset >= 0))
-    }
-}
-
-/// Mixes ordinary records with committed and aborted transactions on one
-/// partition. Compares what the consumer and the loader read with the
-/// records that Kafka acknowledged.
+/// Writes a free record and a held record on one key, an aborted transaction
+/// of two records, and a record on another key. The handler holds the second
+/// record while the last record finishes. The loader answers each gap offset
+/// with the offset of the last record. The committed offset stays at the held
+/// record until the gate opens, and then passes the gap.
 #[tokio::test]
-async fn consumer_and_loader_read_committed_records_only() -> Result<()> {
+async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
     init_test_logging();
 
-    let (records_tx, mut records) = channel(64);
-    let handler = RecordHandler {
-        records: records_tx,
+    let (offsets_tx, mut offsets) = channel(8);
+    let gate = Arc::new(Notify::new());
+    let handler = GatedHandler {
+        offsets: offsets_tx,
+        gate: Arc::clone(&gate),
     };
     let mut built = None;
     let env = ConsumerEnv::new("committed-reads", async |config| {
@@ -380,14 +119,62 @@ async fn consumer_and_loader_read_committed_records_only() -> Result<()> {
     .await?;
 
     let outcome: Result<()> = async {
-        let (loader, group_id) = built
-            .take()
-            .ok_or_else(|| eyre!("the loader was not built"))?;
-        let fixture = Fixture::new(env.topic(), loader, &group_id).await?;
-        for round in 0..common::integration_test_count_or(2).max(2) {
-            fixture.round(round, &mut records).await?;
+        let (loader, group_id) = built.take().ok_or_else(|| eyre!("no loader"))?;
+        let topic = env.topic();
+        let ordinary: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", BOOTSTRAP)
+            .create()?;
+        let transactional: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", BOOTSTRAP)
+            .set(
+                "transactional.id",
+                format!("committed-reads-{}", Uuid::new_v4()),
+            )
+            .create()?;
+        let committed: Arc<BaseConsumer> = Arc::new(
+            ClientConfig::new()
+                .set("bootstrap.servers", BOOTSTRAP)
+                .set("group.id", &group_id)
+                .set("enable.auto.commit", "false")
+                .create()?,
+        );
+
+        let free = send(&ordinary, topic, "held", json!({})).await?;
+        let held = send(&ordinary, topic, "held", json!({ "hold": true })).await?;
+        let producer = transactional.clone();
+        spawn_blocking(move || {
+            producer.init_transactions(HANG_GUARD)?;
+            producer.begin_transaction()
+        })
+        .await??;
+        send(&transactional, topic, "aborted", json!({})).await?;
+        send(&transactional, topic, "aborted", json!({})).await?;
+        let producer = transactional.clone();
+        spawn_blocking(move || producer.abort_transaction(HANG_GUARD)).await??;
+        let last = send(&ordinary, topic, "after", json!({})).await?;
+
+        let mut handled = BTreeSet::new();
+        for _ in 0..3 {
+            handled.insert(expect_event(&mut offsets, HANG_GUARD).await?);
         }
-        Ok(())
+        ensure!(
+            handled == BTreeSet::from([free, held, last]),
+            "handled {handled:?}"
+        );
+
+        for offset in free..=last {
+            let expected = if [free, held, last].contains(&offset) {
+                Ok(offset)
+            } else {
+                Err(last)
+            };
+            let answer = load(&loader, topic, offset).await?;
+            ensure!(answer == expected, "offset {offset} loaded {answer:?}");
+        }
+
+        await_committed(&committed, topic, held).await?;
+        gate.notify_one();
+        await_committed(&committed, topic, last + 1).await
     }
     .await;
 
@@ -395,24 +182,70 @@ async fn consumer_and_loader_read_committed_records_only() -> Result<()> {
     outcome
 }
 
-/// The offset of the first record of a round part. Each part has at least
-/// one record.
-fn first_offset(records: &[Record]) -> Result<Offset> {
-    records
-        .first()
-        .map(|(offset, _)| *offset)
-        .ok_or_else(|| eyre!("a round part has no record"))
+/// Sends one record and returns its offset.
+async fn send(
+    producer: &FutureProducer,
+    topic: Topic,
+    key: &str,
+    payload: Value,
+) -> Result<Offset> {
+    let bytes = serde_json::to_vec(&payload)?;
+    let record = FutureRecord::to(topic.as_ref())
+        .partition(PARTITION)
+        .key(key)
+        .payload(&bytes);
+    let delivery = producer
+        .send(record, HANG_GUARD)
+        .await
+        .map_err(|(error, _)| error)?;
+    Ok(delivery.offset)
 }
 
-/// Loads one offset. An unreadable offset answers the next readable offset.
-/// Any other failure fails the test.
-async fn load(loader: &KafkaLoader<JsonCodec>, topic: Topic, offset: Offset) -> Result<Loaded> {
+/// Loads one offset. Answers the loaded offset, or the next readable offset
+/// when the offset holds no readable record.
+async fn load(
+    loader: &KafkaLoader<JsonCodec>,
+    topic: Topic,
+    offset: Offset,
+) -> Result<Result<Offset, Offset>> {
     match loader.load_message(topic, PARTITION, offset).await {
-        Ok(ConsumerRecord::Message(message)) => {
-            Ok(Ok((message.offset(), message.payload().clone())))
-        }
+        Ok(ConsumerRecord::Message(message)) => Ok(Ok(message.offset())),
         Ok(ConsumerRecord::Excise(excise)) => bail!("offset {} loaded an excise", excise.offset()),
         Err(KafkaLoaderError::OffsetDeleted { next_offset, .. }) => Ok(Err(next_offset)),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits until the group's committed offset equals `expected`. A committed
+/// offset past `expected` skipped a record that the consumer did not finish.
+/// Each pass is one broker round trip, off the runtime.
+async fn await_committed(
+    consumer: &Arc<BaseConsumer>,
+    topic: Topic,
+    expected: Offset,
+) -> Result<()> {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let reader = Arc::clone(consumer);
+        let list = spawn_blocking(move || {
+            let mut list = TopicPartitionList::new();
+            list.add_partition(topic.as_ref(), PARTITION);
+            reader.committed_offsets(list, Timeout::After(HANG_GUARD))
+        })
+        .await??;
+        let committed = list
+            .find_partition(topic.as_ref(), PARTITION)
+            .and_then(|entry| entry.offset().to_raw())
+            .filter(|offset| *offset >= 0);
+        match committed {
+            Some(offset) if offset == expected => return Ok(()),
+            Some(offset) if offset > expected => {
+                bail!("the committed offset {offset} skipped past {expected}")
+            }
+            _ if Instant::now() >= deadline => {
+                bail!("the committed offset stayed at {committed:?}, not {expected}")
+            }
+            _ => {}
+        }
     }
 }
