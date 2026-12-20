@@ -7,7 +7,7 @@ use crate::decision::limits::{CLIENT, DECISION_BYTES, DESTINATIONS, TRANSACTION,
 
 /// A decision of one run whose version text pads the encoding to `size`
 /// bytes, and whose outputs go to `destinations` distinct topics with
-/// `records` outputs in all.
+/// `records` outputs in all. It is unchecked, so it can exceed a limit.
 fn padded(size: usize, records: usize, destinations: usize) -> Decision {
     let topics: Vec<Destination> = (0..destinations)
         .map(|index| Destination {
@@ -29,10 +29,7 @@ fn padded(size: usize, records: usize, destinations: usize) -> Decision {
         deadline: CompactDateTime::from(0_u32),
         runs: vec![Run {
             key: "k".into(),
-            source: Source::Messages {
-                head: MessageMarker::new(Uuid::from_u128(2)),
-                later: LaterIds::default(),
-            },
+            source: Source::Messages(vec![MessageMarker::new(Uuid::from_u128(2))]),
             stage: Stage::Clean,
             outputs,
         }],
@@ -42,17 +39,17 @@ fn padded(size: usize, records: usize, destinations: usize) -> Decision {
     decision
 }
 
-/// A decision of exactly [`DECISION_BYTES`] encodes, and one byte more is
-/// rejected before any allocation.
+/// A decision of exactly [`DECISION_BYTES`] is valid, and one byte more is
+/// rejected. The decoder checks the size before it reads a field.
 #[test]
 fn decision_bytes_limit() -> Result<()> {
-    let full = padded(DECISION_BYTES, 1, 1);
-    assert_eq!(full.encode()?.len(), DECISION_BYTES, "the full decision");
+    let full = rebuild(&padded(DECISION_BYTES, 1, 1))??;
+    assert_eq!(full.encode().len(), DECISION_BYTES, "the full decision");
 
-    let over = padded(DECISION_BYTES + 1, 1, 1);
+    let over = rebuild(&padded(DECISION_BYTES + 1, 1, 1))?;
     assert_eq!(
-        over.encode(),
-        Err(EncodeError::Bytes(DECISION_BYTES + 1)),
+        over,
+        Err(InvalidDecision::Bytes(DECISION_BYTES + 1)),
         "one byte over"
     );
     Ok(())
@@ -63,15 +60,15 @@ fn decision_bytes_limit() -> Result<()> {
 #[test]
 fn offset_replacement_fits_full_decision() -> Result<()> {
     let mut decision = padded(DECISION_BYTES, TRANSACTION.records, 1);
-    let original = decision.encode()?;
+    let original = rebuild(&decision)??.encode();
     for (output, offset) in decision.runs[0]
         .outputs
         .iter_mut()
-        .zip([Offset::MAX, Offset::MIN].into_iter().cycle())
+        .zip([Offset::MAX, 0].into_iter().cycle())
     {
         output.offset = offset;
     }
-    let replacement = decision.encode()?;
+    let replacement = rebuild(&decision)??.encode();
     assert_eq!(replacement.len(), original.len(), "the replacement size");
     assert_eq!(
         replacement.len(),
@@ -84,11 +81,11 @@ fn offset_replacement_fits_full_decision() -> Result<()> {
 /// A decision holds at most the records of one transaction.
 #[test]
 fn records_limit() -> Result<()> {
-    padded(0, TRANSACTION.records, 1).encode()?;
-    let over = padded(0, TRANSACTION.records + 1, 1).encode();
+    rebuild(&padded(0, TRANSACTION.records, 1))??;
+    let over = rebuild(&padded(0, TRANSACTION.records + 1, 1))?;
     assert_eq!(
         over,
-        Err(EncodeError::Records(TRANSACTION.records + 1)),
+        Err(InvalidDecision::Records(TRANSACTION.records + 1)),
         "one record over"
     );
     Ok(())
@@ -97,11 +94,11 @@ fn records_limit() -> Result<()> {
 /// A decision sends to at most [`DESTINATIONS`] distinct topics.
 #[test]
 fn destinations_limit() -> Result<()> {
-    padded(0, DESTINATIONS, DESTINATIONS).encode()?;
-    let over = padded(0, DESTINATIONS + 1, DESTINATIONS + 1).encode();
+    rebuild(&padded(0, DESTINATIONS, DESTINATIONS))??;
+    let over = rebuild(&padded(0, DESTINATIONS + 1, DESTINATIONS + 1))?;
     assert_eq!(
         over,
-        Err(EncodeError::Destinations(DESTINATIONS + 1)),
+        Err(InvalidDecision::Destinations(DESTINATIONS + 1)),
         "one topic over"
     );
     Ok(())

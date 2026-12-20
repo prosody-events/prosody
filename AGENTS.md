@@ -2,6 +2,22 @@
 
 Distributed Kafka consumer framework with a timer system and pluggable storage backends. This file documents the patterns and practices coding agents should follow when working in this repository.
 
+## Reviews and delivery
+
+For maintainer delivery, [assign the owner](DELIVERY.md#ownership) when work starts.
+Verify the GitHub assignee on both the issue and the PR before review.
+
+Keep the PR in draft during [Automated review](DELIVERY.md#automated-review).
+Complete [Decomplect](DELIVERY.md#decomplect-review) for nontrivial code, including fixes.
+Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
+
+Move to [Human review](DELIVERY.md#human-review) only after the review and required checks pass on the current commit.
+Respond to maintainer feedback. Preserve explicit draft holds.
+Leave approval and merge to the maintainer. Never approve a PR, enable auto-merge or merge a PR.
+
+The [maintainer workflows](DELIVERY.md#maintainer-workflows) are optional.
+Contributors can use their own tools and do not need project access.
+
 ## Design Principles
 
 These come before everything else. Every change is judged against them.

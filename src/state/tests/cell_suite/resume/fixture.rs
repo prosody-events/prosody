@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::decision::{Run, Source, Stage};
-use crate::state::marker::{LaterIds, ProvisionalStage};
+use crate::state::marker::ProvisionalStage;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::MessageMarker;
 
@@ -99,10 +99,7 @@ impl DecidedFixture {
 
         let run = Run {
             key: state_key.key.clone(),
-            source: Source::Messages {
-                head: MessageMarker::new(dedup_id),
-                later: LaterIds::default(),
-            },
+            source: Source::Messages(vec![MessageMarker::new(dedup_id)]),
             stage: Stage::Staged {
                 id: evidence.stage,
                 collections: touched,

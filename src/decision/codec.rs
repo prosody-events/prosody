@@ -1,10 +1,10 @@
 //! The frozen wire format of a [`Decision`].
 //!
-//! The first byte selects the format. Format 1 uses big-endian fixed-width
+//! The first byte selects the format. Format 2 uses big-endian fixed-width
 //! fields and `u32` counts and lengths:
 //!
 //! ```text
-//! [format: u8 = 1][batch: 16][deadline: u32][version_len: u32][version]
+//! [format: u8 = 2][batch: 16][deadline: u32][version_len: u32][version]
 //! [destination_count: u32]
 //!   destination_count × [topic_id: 16][name_len: u32][name]
 //! [run_count: u32]
@@ -12,7 +12,7 @@
 //!               [output_count: u32]
 //!               output_count × [destination: u32][partition: i32]
 //!                              [offset: i64][fingerprint: 16]
-//! source: [0][head: 16][later_count: u32][later_count × 16]
+//! source: [0][completed_count: u32][completed_count × dedup: 16]
 //!       | [1][timer] then [0] | [1][dedup: 16] | [2][timer]
 //! timer:  [timer_type: i8][time: u32][tag: i32]
 //! stage:  [0]
@@ -24,13 +24,13 @@
 //! order of first use. The encoder never writes empty bytes, because empty
 //! bytes mean an idle segment.
 
-use super::limits::{DECISION_BYTES, DESTINATIONS, TRANSACTION};
+use super::check::{InvalidDecision, check, check_bytes, check_destinations, check_records};
 use super::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, Source, Stage, TopicId,
 };
 use crate::Topic;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::marker::{LaterIds, StageId};
+use crate::state::marker::StageId;
 use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::{StateName, StateType, TimerEventRef};
 use crate::timers::TimerType;
@@ -43,7 +43,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 /// The format byte that this codec writes.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 /// The width of an id, a fingerprint, or a stage id.
 const ID: usize = 16;
 /// The width of a count or a length.
@@ -60,25 +60,36 @@ const HEADER: usize = 1 + ID + 4 + LEN + LEN + LEN;
 pub(crate) type Destinations = SmallVec<[Destination; 4]>;
 
 impl Decision {
-    /// Encodes the decision in the current format. It checks the limits
-    /// before it allocates, and it allocates once, at the exact size.
+    /// A decision of `runs`, which batch `batch` publishes. `version` is the
+    /// dedup version of the dedup ids of the runs, and `deadline` is the
+    /// recovery deadline of the first decision of the batch.
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError`] when the decision exceeds a limit.
-    pub(crate) fn encode(&self) -> Result<Bytes, EncodeError> {
+    /// Returns [`InvalidDecision`] when the decision exceeds a batch limit or
+    /// breaks an invariant.
+    pub(crate) fn new(
+        batch: BatchId,
+        version: Arc<str>,
+        deadline: CompactDateTime,
+        runs: Vec<Run>,
+    ) -> Result<Self, InvalidDecision> {
+        let decision = Self {
+            batch,
+            version,
+            deadline,
+            runs,
+        };
+        check(&decision)?;
+        Ok(decision)
+    }
+
+    /// Encodes the decision in the current format. It allocates once, at the
+    /// exact size. [`Decision::new`] checked the limits, so the encoding
+    /// always fits them.
+    pub(crate) fn encode(&self) -> Bytes {
         let destinations = self.destinations();
-        if destinations.len() > DESTINATIONS {
-            return Err(EncodeError::Destinations(destinations.len()));
-        }
-        let records = self.runs.iter().map(|run| run.outputs.len()).sum();
-        if records > TRANSACTION.records {
-            return Err(EncodeError::Records(records));
-        }
         let size = self.size(&destinations);
-        if size > DECISION_BYTES {
-            return Err(EncodeError::Bytes(size));
-        }
 
         // Each count and length is less than the size, so it fits a `u32`.
         let mut buf = BytesMut::with_capacity(size);
@@ -112,16 +123,19 @@ impl Decision {
                 buf.put_u128(output.record.0);
             }
         }
-        Ok(buf.freeze())
+        buf.freeze()
     }
 
-    /// Decodes a decision. It accepts only the current format.
+    /// Decodes a decision. It accepts only the current format, in the exact
+    /// bytes that [`Self::encode`] writes. It checks each limit before it
+    /// allocates, and then the invariants of [`Decision::new`].
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::Unsupported`] for another format, and another
     /// [`DecodeError`] for corrupt bytes.
     pub(crate) fn decode(mut bytes: Bytes) -> Result<Self, DecodeError> {
+        check_bytes(bytes.len())?;
         let buf = &mut bytes;
         let format = buf.try_get_u8()?;
         if format != FORMAT {
@@ -133,20 +147,26 @@ impl Decision {
         let version = take_text(buf)?;
 
         let count = take_count(buf, ID + LEN)?;
-        let mut destinations = Vec::with_capacity(count);
+        check_destinations(count)?;
+        let mut destinations = Destinations::with_capacity(count);
         for _ in 0..count {
             let id = TopicId(take_uuid(buf)?);
             let name = Topic::from(&*take_text(buf)?);
             destinations.push(Destination { name, id });
         }
 
-        let count = take_count(buf, LEN + 1 + 1 + LEN)?;
+        // The smallest run has an empty key, an empty list of completed
+        // calls, a clean stage, and no outputs.
+        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
         let mut runs = Vec::with_capacity(count);
+        let mut records = 0;
         for _ in 0..count {
             let key = take_text(buf)?;
             let source = take_source(buf)?;
             let stage = take_stage(buf)?;
             let count = take_count(buf, OUTPUT)?;
+            records += count;
+            check_records(records)?;
             let mut outputs = Vec::with_capacity(count);
             for _ in 0..count {
                 let index = buf.try_get_u32()?;
@@ -171,12 +191,17 @@ impl Decision {
         if buf.has_remaining() {
             return Err(DecodeError::Trailing(buf.remaining()));
         }
-        Ok(Self {
+        let decision = Self {
             batch,
             version,
             deadline,
             runs,
-        })
+        };
+        if decision.destinations() != destinations {
+            return Err(DecodeError::DestinationList);
+        }
+        check(&decision)?;
+        Ok(decision)
     }
 
     /// The distinct destinations of the outputs, in the order of first use.
@@ -191,13 +216,14 @@ impl Decision {
     }
 
     /// The exact size of the encoding, in bytes. Batch formation compares it
-    /// with [`DECISION_BYTES`] before it adds a run.
+    /// with [`DECISION_BYTES`](super::limits::DECISION_BYTES) before it adds a
+    /// run.
     pub(crate) fn encoded_len(&self) -> usize {
         self.size(&self.destinations())
     }
 
     /// The exact size of the encoding with `destinations`.
-    fn size(&self, destinations: &[Destination]) -> usize {
+    pub(super) fn size(&self, destinations: &[Destination]) -> usize {
         let destinations: usize = destinations.iter().map(Destination::encoded_len).sum();
         let runs: usize = self.runs.iter().map(Run::encoded_len).sum();
         HEADER + self.version.len() + destinations + runs
@@ -216,7 +242,7 @@ impl Run {
     /// run adds [`Destination::encoded_len`].
     pub(crate) fn encoded_len(&self) -> usize {
         let source = match &self.source {
-            Source::Messages { later, .. } => 1 + ID + LEN + ID * later.len(),
+            Source::Messages(completed) => 1 + LEN + ID * completed.len(),
             Source::Timer { reload, .. } => {
                 let reload = match reload {
                     None => 0,
@@ -243,11 +269,12 @@ impl Run {
 /// Writes the source of a run.
 fn put_source(buf: &mut BytesMut, source: &Source) {
     match source {
-        Source::Messages { head, later } => {
+        Source::Messages(completed) => {
             buf.put_u8(0);
-            buf.put_u128(head.into_uuid().as_u128());
-            buf.put_u32(later.len() as u32);
-            buf.put_slice(later.as_bytes());
+            buf.put_u32(completed.len() as u32);
+            for marker in completed {
+                buf.put_u128(marker.into_uuid().as_u128());
+            }
         }
         Source::Timer { fired, reload } => {
             buf.put_u8(1);
@@ -297,13 +324,12 @@ fn put_text(buf: &mut BytesMut, text: &str) {
 fn take_source(buf: &mut Bytes) -> Result<Source, DecodeError> {
     match buf.try_get_u8()? {
         0 => {
-            let head = MessageMarker::new(take_uuid(buf)?);
             let count = take_count(buf, ID)?;
-            // The count check keeps the length a multiple of 16 within the
-            // remaining bytes, so the conversion cannot fail.
-            let later =
-                LaterIds::try_from(take(buf, ID * count)?).map_err(|_| DecodeError::Truncated)?;
-            Ok(Source::Messages { head, later })
+            let mut completed = Vec::with_capacity(count);
+            for _ in 0..count {
+                completed.push(MessageMarker::new(take_uuid(buf)?));
+            }
+            Ok(Source::Messages(completed))
         }
         1 => {
             let fired = take_timer(buf)?;
@@ -330,7 +356,13 @@ fn take_stage(buf: &mut Bytes) -> Result<Stage, DecodeError> {
                 let raw = buf.try_get_i8()?;
                 let state_type = StateType::try_from(raw)
                     .map_err(|_| DecodeError::Tag("state type", raw.cast_unsigned()))?;
-                let name = StateName::try_new(take_text(buf)?).map_err(|_| DecodeError::Name)?;
+                let text = take_text(buf)?;
+                let name = StateName::try_new(&*text).map_err(|_| DecodeError::Name)?;
+                // The encoder writes a trimmed name, so other bytes are
+                // corrupt.
+                if name.as_str() != &*text {
+                    return Err(DecodeError::Name);
+                }
                 collections.push((state_type, name));
             }
             Ok(Stage::Staged {
@@ -381,21 +413,6 @@ fn take(buf: &mut Bytes, len: usize) -> Result<Bytes, DecodeError> {
     Ok(buf.split_to(len))
 }
 
-/// A decision that exceeds a batch limit. Each variant holds the count of
-/// the decision.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub(crate) enum EncodeError {
-    /// The encoding exceeds [`DECISION_BYTES`].
-    #[error("a batch decision needs {0} bytes, more than the limit of {DECISION_BYTES}")]
-    Bytes(usize),
-    /// The outputs exceed the records of a [`TRANSACTION`].
-    #[error("a batch has {0} outputs, more than the limit of {max}", max = TRANSACTION.records)]
-    Records(usize),
-    /// The distinct destinations exceed [`DESTINATIONS`].
-    #[error("a batch sends to {0} topics, more than the limit of {DESTINATIONS}")]
-    Destinations(usize),
-}
-
 /// Stored bytes that are not a decision of the current format.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub(crate) enum DecodeError {
@@ -418,16 +435,16 @@ pub(crate) enum DecodeError {
     /// A text field is not UTF-8.
     #[error("a batch decision text field is not UTF-8")]
     Text,
-    /// A collection name is empty.
-    #[error("a batch decision collection name is empty")]
+    /// A collection name is empty or has whitespace at an end.
+    #[error("a batch decision collection name is empty or not trimmed")]
     Name,
-}
-
-impl ClassifyError for EncodeError {
-    /// A batch over a limit stays over it, so a retry cannot fix it.
-    fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
-    }
+    /// The destination list does not hold each destination of the outputs
+    /// once, in the order of first use.
+    #[error("the destination list of a batch decision does not match its outputs")]
+    DestinationList,
+    /// The decision breaks an invariant or exceeds a batch limit.
+    #[error(transparent)]
+    Invalid(#[from] InvalidDecision),
 }
 
 impl ClassifyError for DecodeError {
@@ -442,7 +459,9 @@ impl ClassifyError for DecodeError {
             | Self::Tag(..)
             | Self::Destination(_)
             | Self::Text
-            | Self::Name => ErrorCategory::Permanent,
+            | Self::Name
+            | Self::DestinationList
+            | Self::Invalid(_) => ErrorCategory::Permanent,
         }
     }
 }
