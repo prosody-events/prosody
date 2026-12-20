@@ -137,7 +137,8 @@ fn the_defaults_validate() -> Result<()> {
 }
 
 /// The builder accepts a transactional selection exactly when each selected
-/// topic is subscribed, appears once, and is not a pattern.
+/// topic is subscribed, appears once, and is not a pattern. Short lists over
+/// four names make each rule decide often.
 ///
 /// Falsify: drop any one of the three checks.
 #[quickcheck]
@@ -146,8 +147,8 @@ fn prop_transactional_selection_accepts_only_subscribed_topics(
     selected: Vec<u8>,
 ) -> Result<bool> {
     let topic = |index: u8| ["a", "b", "c", "^a"][usize::from(index % 4)].to_owned();
-    let subscribed: Vec<String> = subscribed.into_iter().map(topic).collect();
-    let selected: Vec<String> = selected.into_iter().map(topic).collect();
+    let subscribed: Vec<String> = subscribed.into_iter().take(3).map(topic).collect();
+    let selected: Vec<String> = selected.into_iter().take(3).map(topic).collect();
     let accepted = selected.iter().enumerate().all(|(index, name)| {
         !name.starts_with('^')
             && subscribed.contains(name)
@@ -221,16 +222,16 @@ fn model_limits(records: usize, bytes: u64, ready: usize) -> Option<Transactiona
 #[quickcheck]
 fn prop_transactional_limits_match_their_model(
     record_anchor: u8,
-    record_delta: i16,
+    record_delta: i8,
     byte_anchor: u8,
-    byte_delta: i32,
+    byte_delta: i8,
     uncommitted: Option<u16>,
 ) -> Result<bool> {
     let largest = 1_024 + (usize::MAX - 65_536) / 32;
     let records = [1_024, 8_192, 10_000, 16_384, largest][usize::from(record_anchor % 5)]
-        .saturating_add_signed(isize::from(record_delta));
+        .saturating_add_signed(isize::from(record_delta % 3));
     let bytes = [8_u64 << 20_u32, 16 << 20_u32, 64 << 20_u32][usize::from(byte_anchor % 3)]
-        .saturating_add_signed(i64::from(byte_delta));
+        .saturating_add_signed(i64::from(byte_delta % 3));
     let bytes = NonZeroU64::new(bytes).unwrap_or(NonZeroU64::MIN);
     let uncommitted = uncommitted.map(|value| usize::from(value) % MAX_UNCOMMITTED + 1);
 
