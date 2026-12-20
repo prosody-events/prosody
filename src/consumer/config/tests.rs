@@ -1,6 +1,8 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::{ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits};
+use super::{
+    CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits,
+};
 use crate::ByteSize;
 use crate::decision::limits::{CLIENT, DECISION_BYTES, DESTINATIONS, TRANSACTION};
 use crate::test_util::kafka::{consumer, near_bound};
@@ -243,6 +245,50 @@ fn prop_transactional_limits_match_their_model(
     let model = model_limits(records, bytes.get(), uncommitted.unwrap_or(64));
     Ok(config.validate().is_ok() == model.is_some()
         && config.transactional_send_limits().ok() == model)
+}
+
+/// `check_call` accepts a call exactly when its records, bytes and
+/// destinations each fit, and otherwise names the first limit in that order
+/// with the required and available amounts. Each amount sits at a limit, one
+/// unit over, or below it, so a call can fit by count and fail by bytes.
+///
+/// Falsify: drop or loosen any one comparison in `check_call`.
+#[quickcheck]
+fn prop_call_check_reports_the_first_exceeded_limit(
+    extra_records: u16,
+    deltas: (i8, i8, i8),
+) -> Result<bool> {
+    let records = 1_024 + usize::from(extra_records);
+    let limits = consumer()
+        .max_transactional_sends_per_call(records)
+        .build()?
+        .transactional_send_limits()?;
+    let near = |limit: usize, delta: i8| limit.saturating_add_signed(isize::from(delta % 3));
+    let call = (
+        near(records, deltas.0),
+        near(8 << 20_u32, deltas.1),
+        near(32, deltas.2),
+    );
+
+    let model = if call.0 > records {
+        Err(CallLimitError::Records {
+            required: call.0,
+            available: records,
+        })
+    } else if call.1 > 8 << 20_u32 {
+        Err(CallLimitError::Bytes {
+            required: call.1,
+            available: 8 << 20_u32,
+        })
+    } else if call.2 > 32 {
+        Err(CallLimitError::Destinations {
+            required: call.2,
+            available: 32,
+        })
+    } else {
+        Ok(())
+    };
+    Ok(limits.check_call(call.0, call.1, call.2) == model)
 }
 
 /// The design figures: 10,000 sends allow a decision of 352,768 bytes, and the

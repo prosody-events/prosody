@@ -20,7 +20,7 @@ pub use modes::{
     PipelineMiddlewareConfiguration,
 };
 pub use startup::StartupError;
-pub use transactional::{TransactionalLimitError, TransactionalSendLimits};
+pub use transactional::{CallLimitError, TransactionalLimitError, TransactionalSendLimits};
 
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";

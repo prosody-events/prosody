@@ -127,6 +127,47 @@ impl TransactionalSendLimits {
             ready_runs: READY_RUNS.min(max_uncommitted.get()),
         })
     }
+
+    /// Checks whether one call with `records` records of `bytes` bytes and
+    /// `destinations` distinct topics fits these limits, before any producer
+    /// exists. Count bytes as [`TransactionalSendLimits`] states, with every
+    /// framework header that the producer adds. Admission applies the same
+    /// limits. A call that fits by count can still fail by bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CallLimitError`] for the first limit that the call exceeds, in the
+    /// order records, bytes, destinations. It reports the required and the
+    /// available amount.
+    pub fn check_call(
+        &self,
+        records: usize,
+        bytes: usize,
+        destinations: usize,
+    ) -> Result<(), CallLimitError> {
+        let (available, required) = (self.call_records, records);
+        if required > available {
+            return Err(CallLimitError::Records {
+                required,
+                available,
+            });
+        }
+        let (available, required) = (self.call_bytes, bytes);
+        if required > available {
+            return Err(CallLimitError::Bytes {
+                required,
+                available,
+            });
+        }
+        let (available, required) = (self.destinations, destinations);
+        if required > available {
+            return Err(CallLimitError::Destinations {
+                required,
+                available,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The decision limit of a call of `records` sends: the target decision plus
@@ -201,5 +242,46 @@ pub enum TransactionalLimitError {
         setting: &'static str,
         /// The value of the setting.
         value: u64,
+    },
+}
+
+/// A call that exceeds a limit of [`TransactionalSendLimits`]. Prosody rejects
+/// such a call before its decision. A retry of the same size fails again.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum CallLimitError {
+    /// The call has more records than `max_transactional_sends_per_call`.
+    #[error(
+        "one call sends {required} records, but PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL allows \
+         {available}. Raise the setting, or send fewer records from one call."
+    )]
+    Records {
+        /// The records of the call.
+        required: usize,
+        /// The records that one call can send.
+        available: usize,
+    },
+
+    /// The call has more bytes than `max_transactional_bytes_per_call`.
+    #[error(
+        "one call sends {required} bytes, but PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL allows \
+         {available}. Raise the setting, or send fewer bytes from one call."
+    )]
+    Bytes {
+        /// The bytes of the call, with all headers.
+        required: usize,
+        /// The bytes that one call can send.
+        available: usize,
+    },
+
+    /// The call sends to more distinct topics than one transaction allows.
+    #[error(
+        "one call sends to {required} topics, but one transaction allows {available}. Send to \
+         fewer topics from one call."
+    )]
+    Destinations {
+        /// The distinct destination topics of the call.
+        required: usize,
+        /// The distinct destination topics of one transaction.
+        available: usize,
     },
 }
