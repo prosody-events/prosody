@@ -3,6 +3,8 @@
 Prosody is designed to provide efficient and parallel processing of Kafka messages while maintaining order for messages
 with the same key. Here's an overview of its architecture:
 
+See the [design index](design/README.md) for proposed changes and the decisions behind them.
+
 ## Consumer Architecture
 
 The consumer in Prosody is built around the concept of partition-level parallelism and key-based ordering.

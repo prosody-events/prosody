@@ -1,0 +1,95 @@
+# Prosody delivery
+
+The review standards apply to Prosody code. Contributors can use their
+own tools. No skill installation or project access is necessary.
+
+## Maintainer workflows
+
+Choose a workflow explicitly when you want help with a feature or release.
+Use the linked instructions directly or invoke a skill in a trusted checkout.
+
+| Task | Claude Code | Codex |
+| --- | --- | --- |
+| [Plan or coordinate a feature](.agents/skills/prosody-feature-delivery/SKILL.md) | `/prosody-feature-delivery` | `$prosody-feature-delivery` |
+| [Promote a core release to clients](#client-promotion) | `/prosody-promote-clients` | `$prosody-promote-clients` |
+| [Review nontrivial code](#decomplect-review) | `/prosody-decomplect` | `$prosody-decomplect` |
+
+The review skill can also run during a code review. The other two skills
+require explicit invocation. No skill grants permission to publish changes.
+
+## Ownership
+
+For maintainer delivery, assign the issue on GitHub when work starts.
+Assign the same owner to each PR as soon as you open or resume it.
+Assign standalone PRs directly. Use the designated owner or the authenticated
+maintainer for work that you perform on their behalf. Preserve existing
+assignments. Report conflicting ownership or missing permissions.
+
+Read back the assignees on each issue and PR after assignment and before
+each review handoff. Correct omissions before you advance the status.
+Check [Missing owners](https://github.com/orgs/prosody-events/projects/1/views/11)
+for active project items. A linked PR can be absent from the project.
+
+## Automated review
+
+For authorized delivery work, keep the PR in draft until the maintainer
+can review it. Update the existing project item when you have access.
+Use the issue if it tracks the PR. Otherwise use the standalone PR.
+
+1. Verify [ownership](#ownership). Use **In progress** for implementation and fixes.
+2. Move the item to [Automated review](https://github.com/orgs/prosody-events/projects/1/views/10)
+   when the change is ready for checks. Verify the status after you link a PR.
+   A link alone never signals readiness for human review.
+3. Run [Decomplect](#decomplect-review) on nontrivial code while CI runs.
+   Record the reviewed commit. Check required jobs in GitHub Checks on the same commit.
+4. For confirmed findings or failed checks that need fixes, return to **In progress**.
+   Resolve the cause. Repeat Automated review on the new head.
+   Use **Blocked** for an external dependency that prevents progress.
+5. Proceed to [Human review](#human-review) only after the applicable review
+   and required checks pass on the current head. Preserve explicit draft holds,
+   including validation against unreleased core.
+
+## Human review
+
+The maintainer owns approval and merge for every Prosody delivery PR.
+Never submit an approving review, enable auto-merge or merge the PR.
+Passing CI and an agent review cannot replace maintainer approval.
+Include this rule in each handoff.
+
+1. After [Automated review](#automated-review), verify [ownership](#ownership).
+   Mark the PR ready for review.
+   Move the item to [Human review](https://github.com/orgs/prosody-events/projects/1/views/4)
+   and send the maintainer the PR link.
+2. Leave the PR open. Check the latest reviews, inline threads and general
+   comments when feedback arrives or work resumes.
+3. Respond in each original thread. Answer questions directly. Check proposed
+   changes against the code. Explain disagreements and ask for a decision
+   when necessary.
+4. For requested fixes, return the PR to draft and the item to **In progress**.
+   Push a new commit to the same branch. Reply with the fix and its evidence.
+   Leave approval and final resolution to the maintainer.
+5. Repeat Automated review, including Decomplect on nontrivial fixes.
+   Request another human review only after the new head passes.
+   Keep the issue open until its completion criteria hold.
+
+Use **Integrated** for reviewed work on a held branch. Keep it out of
+both review queues. Confirm inclusion on `main` before you mark code **Done**.
+
+## Decomplect review
+
+Run this review whenever a change affects behavior, APIs, invariants,
+data layout, concurrency, persistence or resource use. Include test logic
+that determines whether a defect can escape. A small diff can qualify.
+Skip this pass for prose, formatting and purely mechanical edits.
+
+Follow the [shared Decomplect skill](.agents/skills/prosody-decomplect/SKILL.md).
+For a review request, report findings. A review alone grants no permission
+to edit, push, comment or change review state.
+
+## Client promotion
+
+Use the [shared client upgrade skill](.agents/skills/prosody-promote-clients/SKILL.md)
+only for a requested upgrade or validation. Track client updates in the
+release milestone. Keep core publication, client PRs and client publication
+separate. Leave PRs open for the maintainer. Never publish a package as
+part of this workflow.
