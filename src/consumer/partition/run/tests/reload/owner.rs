@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, ensure};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -15,9 +15,7 @@ use uuid::Uuid;
 use super::serve::{Watch, serve};
 use super::store::{Crashing, CrashingDedup, Gate};
 use super::{Census, Crash, Entry, KEY, REJECTIONS, ReloadTrace, model};
-use crate::consumer::middleware::deduplication::{
-    DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
-};
+use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
@@ -45,9 +43,9 @@ use crate::{Key, Offset, Topic};
 
 /// The reload stack: retry, then the message defer layer over the dedup
 /// filter and the leaf handler.
-type ReloadStack<D> = RetryHandler<
+type ReloadStack = RetryHandler<
     MessageDeferHandler<
-        DeduplicationHandler<Adapted, D>,
+        DeduplicationHandler<Adapted, CrashingDedup>,
         Crashing,
         MemoryLoader<Value>,
         AlwaysDefer,
@@ -57,17 +55,25 @@ type ReloadStack<D> = RetryHandler<
 /// The longest time that one owner runs. Only a crash reaches it.
 const CRASH: Duration = Duration::from_secs(600);
 
-/// The evidence that the first owner reached its requested fault.
+/// The evidence that an owner reached its requested fault.
 pub(super) struct Stop<'a> {
     requested: Crash,
     gate: &'a Gate,
-    poison: &'a PoisonHandle,
+    handle: &'a PoisonHandle,
     shutdown: &'a watch::Sender<ShutdownPhase>,
 }
 
-/// What the first owner left: its leaf, the steps that it passed, and its
-/// fires when it finished.
-struct First {
+/// The fault of a first owner: the crash that it must reach, the crash that
+/// its stores inject, and the poison of the count.
+struct Fault {
+    requested: Crash,
+    injected: Crash,
+    poison: Option<Poison>,
+}
+
+/// What an owner left: its leaf, the steps that it passed, and its fires
+/// when it finished.
+struct Owner {
     leaf: Leaf,
     gate: Arc<Gate>,
     fires: Option<usize>,
@@ -91,19 +97,40 @@ struct Stores {
 }
 
 impl Stop<'_> {
-    /// Whether the first owner reached the requested fault. A stall reaches
-    /// its step, a shutdown is sent by the leaf at its call, and a poison
-    /// rejects a write.
+    /// Whether the owner reached the requested fault. A stall reaches its
+    /// step, a shutdown is sent by the leaf at its call, and a poison rejects
+    /// a write. A function that names the fault that ran would add no
+    /// evidence: it would still read the shutdown call and the poison kind
+    /// from the injected fault.
     pub(super) fn reached(&self) -> bool {
         match self.requested {
             Crash::Never => false,
             Crash::Stall(..) => self.gate.stopped() == Some(self.requested),
             Crash::Shutdown(_) => *self.shutdown.borrow() != ShutdownPhase::Running,
             Crash::Stage | Crash::Promote => matches!(
-                &*self.poison.lock(),
+                &*self.handle.lock(),
                 Some(Poison::Limited(_, left)) if *left < REJECTIONS
             ),
         }
+    }
+}
+
+impl Fault {
+    /// The fault of a new owner: none, and no transient promote failure.
+    const NONE: Self = Self {
+        requested: Crash::Never,
+        injected: Crash::Never,
+        poison: None,
+    };
+
+    /// The fault of a first owner of `trace` that stops at the `injected`
+    /// crash, and must reach the `requested` one.
+    fn new(trace: &ReloadTrace, requested: Crash, injected: Crash) -> Result<Self> {
+        Ok(Self {
+            requested,
+            injected,
+            poison: injected.poison(trace.flaky)?,
+        })
     }
 }
 
@@ -143,96 +170,14 @@ impl Stores {
 /// What a clean first owner of `trace` reaches, over fresh stores.
 pub(super) async fn census(trace: &ReloadTrace) -> Result<Census> {
     let stores = Stores::seed(&trace.entries, trace.permits).await?;
-    let clean = first(trace, &stores, Crash::Never, Crash::Never).await?;
+    let clean = Fault::new(trace, Crash::Never, Crash::Never)?;
+    let clean = owner(trace, &stores, Some(clean)).await?;
     let commits = clean.leaf.commits.lock().len();
     Ok(Census {
         gate: clean.gate,
         calls: clean.leaf.calls.load(Ordering::SeqCst),
         writes: commits > 0,
     })
-}
-
-/// Runs the first owner of `trace` over `stores`, with the `injected` crash,
-/// until it finishes or stalls. Checks each fire before the `requested` fault,
-/// and checks that the owner reached that fault. An owner with a fault other
-/// than a shutdown never finishes.
-async fn first(
-    trace: &ReloadTrace,
-    stores: &Stores,
-    requested: Crash,
-    injected: Crash,
-) -> Result<First> {
-    let poison = PoisonHandle::default();
-    let cells = FailingCellStore::with_handle(stores.cells.clone(), poison.clone());
-    cells.set_poison(Some(injected.poison(trace.flaky)?));
-    let gate = Gate::new(injected);
-    let dedup = CrashingDedup {
-        inner: stores.dedup.clone(),
-        gate: gate.clone(),
-    };
-    let queue = Crashing {
-        inner: stores.queue.clone(),
-        gate: gate.clone(),
-    };
-
-    let telemetry = Telemetry::new();
-    let events = telemetry.subscribe();
-    let (stream, timers, shutdown) =
-        setup_timer_manager_with_store(stores.timers.clone(), ShutdownPhase::Running, &telemetry)
-            .await?;
-    let shutdown = Arc::new(shutdown);
-    let leaf = Leaf::new(trace.script(), injected.signal(&shutdown));
-    let handler = reload(
-        leaf.clone(),
-        dedup.clone(),
-        queue,
-        stores.loader.clone(),
-        &telemetry,
-    )?;
-    let loader = stores.loader.clone();
-    let manager = test_manager(cells, dedup, registry()?, stores.segment, (), loader);
-    let fire = Trigger::new(
-        Key::from(KEY),
-        CompactDateTime::now()?,
-        TimerType::DeferredMessage,
-        Span::current(),
-    );
-    timers.schedule_trigger(fire).await?;
-
-    let stop = Stop {
-        requested,
-        gate: &gate,
-        poison: &poison,
-        shutdown: &shutdown,
-    };
-    let watch = Watch {
-        queue: &stores.queue,
-        events,
-        leaf: &leaf,
-        entries: &trace.entries,
-        stop: Some(&stop),
-    };
-    let shutdown_rx = shutdown.subscribe();
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timers,
-        state_manager: &manager,
-    };
-    let limits = (trace.bound(), trace.limit);
-    let served = serve(stream, &handler, services, &timers, limits, Some(watch));
-    let fires = match Box::pin(timeout(CRASH, served)).await {
-        Ok(fires) => Some(fires?),
-        Err(_) => None,
-    };
-
-    let reached = stop.reached();
-    let finishes = matches!(requested, Crash::Never | Crash::Shutdown(_));
-    ensure!(
-        reached == (requested != Crash::Never) && fires.is_some() == finishes,
-        "the first owner reached {requested:?}: {reached}, and it finished: {fires:?}"
-    );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
-    Ok(First { leaf, gate, fires })
 }
 
 /// Runs the first owner of `trace` with the `injected` crash, and requires
@@ -246,53 +191,11 @@ pub(super) async fn transfer(
 ) -> Result<Transfer> {
     let key = Key::from(KEY);
     let stores = Stores::seed(&trace.entries, trace.permits).await?;
-    let first = first(trace, &stores, requested, injected).await?;
-
-    // The new owner, over the same stores.
-    let telemetry = Telemetry::new();
-    let events = telemetry.subscribe();
-    let (stream, timers, _shutdown) =
-        setup_timer_manager_with_store(stores.timers.clone(), ShutdownPhase::Running, &telemetry)
-            .await?;
-    let leaf = Leaf::new(trace.script(), None);
-    let queue = Crashing {
-        inner: stores.queue.clone(),
-        gate: Gate::new(Crash::Never),
-    };
-    let watch = Watch {
-        queue: &stores.queue,
-        events,
-        leaf: &leaf,
-        entries: &trace.entries,
-        stop: None,
-    };
-    let (loader, dedup) = (stores.loader.clone(), stores.dedup.clone());
-    let handler = reload(
-        leaf.clone(),
-        dedup.clone(),
-        queue,
-        loader.clone(),
-        &telemetry,
-    )?;
-    let manager = test_manager(
-        stores.cells.clone(),
-        dedup,
-        registry()?,
-        stores.segment,
-        (),
-        loader,
-    );
-    let (_running, running) = watch::channel(ShutdownPhase::Running);
-    let services = Services {
-        shutdown_rx: &running,
-        timer_manager: &timers,
-        state_manager: &manager,
-    };
-    let limits = (trace.bound(), trace.limit);
-    let served = serve(stream, &handler, services, &timers, limits, Some(watch));
-    Box::pin(timeout(CRASH, served))
-        .await
-        .map_err(|_| eyre!("the new owner stalled"))??;
+    let fault = Fault::new(trace, requested, injected)?;
+    let first = owner(trace, &stores, Some(fault)).await;
+    let first = first.wrap_err("the first owner failed")?;
+    let next = owner(trace, &stores, None).await;
+    let next = next.wrap_err("the new owner failed")?;
 
     let state = StateKey::new(stores.segment, key.clone());
     let count = committed_json_value(&stores.cells, state, COUNT).await?;
@@ -314,7 +217,7 @@ pub(super) async fn transfer(
         index.and_then(|index| trace.entries.get(index)) == Some(&Entry::Rejects)
     };
     let mut failed = first.leaf.failed.lock().clone();
-    failed.extend(leaf.failed.lock().iter());
+    failed.extend(next.leaf.failed.lock().iter());
     failed.sort_unstable();
     ensure!(
         failed.iter().all(rejected) && failed.windows(2).all(|pair| pair[0] != pair[1]),
@@ -334,10 +237,12 @@ pub(super) async fn transfer(
         }
         _ => Vec::new(),
     };
-    let next = leaf.failed.lock();
+    let refailed = next.leaf.failed.lock();
     ensure!(
-        abandoned.iter().all(|&offset| next.contains(&Some(offset))),
-        "the shutdown abandoned the calls of {abandoned:?}, and the new owner failed {next:?}"
+        abandoned
+            .iter()
+            .all(|&offset| refailed.contains(&Some(offset))),
+        "the shutdown abandoned the calls of {abandoned:?}, and the new owner failed {refailed:?}"
     );
     Ok(Transfer {
         fires: first.fires,
@@ -345,15 +250,110 @@ pub(super) async fn transfer(
     })
 }
 
+/// Runs an owner of `trace` over `stores` until it finishes or stalls. A
+/// first owner has a `fault`, which can be `Crash::Never`. It schedules the
+/// retry timer of the key. A new owner has no fault, and fires the timers
+/// that it finds. Checks each fire before the requested fault, and checks
+/// that the owner reached that fault. An owner finishes only when its
+/// requested fault is `Crash::Never` or a shutdown.
+///
+/// Only a first owner schedules the timer, because the stores cannot hold it
+/// before an owner starts: `timers::slab` is private. A two-variant role type
+/// would only rename this `Option`.
+async fn owner(trace: &ReloadTrace, stores: &Stores, fault: Option<Fault>) -> Result<Owner> {
+    let first = fault.is_some();
+    let Fault {
+        requested,
+        injected,
+        poison,
+    } = fault.unwrap_or(Fault::NONE);
+    let handle = PoisonHandle::default();
+    let cells = FailingCellStore::with_handle(stores.cells.clone(), handle.clone());
+    cells.set_poison(poison);
+    let gate = Gate::new(injected);
+    let dedup = CrashingDedup {
+        inner: stores.dedup.clone(),
+        gate: gate.clone(),
+    };
+    let queue = Crashing {
+        inner: stores.queue.clone(),
+        gate: gate.clone(),
+    };
+
+    let telemetry = Telemetry::new();
+    let events = telemetry.subscribe();
+    let (stream, timers, shutdown) =
+        setup_timer_manager_with_store(stores.timers.clone(), ShutdownPhase::Running, &telemetry)
+            .await?;
+    let shutdown = Arc::new(shutdown);
+    let leaf = Leaf::new(trace.script(), injected.signal(&shutdown));
+    let loader = stores.loader.clone();
+    let handler = reload(
+        leaf.clone(),
+        dedup.clone(),
+        queue,
+        loader.clone(),
+        &telemetry,
+    )?;
+    let manager = test_manager(cells, dedup, registry()?, stores.segment, (), loader);
+    if first {
+        let now = CompactDateTime::now()?;
+        let fire = Trigger::new(
+            Key::from(KEY),
+            now,
+            TimerType::DeferredMessage,
+            Span::current(),
+        );
+        timers.schedule_trigger(fire).await?;
+    }
+
+    let stop = Stop {
+        requested,
+        gate: &gate,
+        handle: &handle,
+        shutdown: &shutdown,
+    };
+    let watch = Watch {
+        queue: &stores.queue,
+        events,
+        leaf: &leaf,
+        entries: &trace.entries,
+        stop: &stop,
+    };
+    let shutdown_rx = shutdown.subscribe();
+    let services = Services {
+        shutdown_rx: &shutdown_rx,
+        timer_manager: &timers,
+        state_manager: &manager,
+    };
+    let limits = (trace.bound(), trace.limit);
+    let served = serve(stream, &handler, services, &timers, limits, watch);
+    let fires = match Box::pin(timeout(CRASH, served)).await {
+        Ok(fires) => Some(fires?),
+        Err(_) => None,
+    };
+
+    let reached = stop.reached();
+    let finishes = matches!(requested, Crash::Never | Crash::Shutdown(_));
+    let called = leaf.calls.load(Ordering::SeqCst);
+    ensure!(
+        reached == (requested != Crash::Never) && fires.is_some() == finishes,
+        "the owner reached {requested:?}: {reached}, and it finished: {fires:?}, after {called} \
+         calls and the steps of {gate:?}"
+    );
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(Owner { leaf, gate, fires })
+}
+
 /// The reload stack over `leaf`, the dedup `store`, the defer `queue`, and
 /// the `loader` of the deferred messages. It emits to `telemetry`.
-fn reload<D: DeduplicationStore>(
+fn reload(
     leaf: Leaf,
-    store: D,
+    store: CrashingDedup,
     queue: Crashing,
     loader: MemoryLoader<Value>,
     telemetry: &Telemetry,
-) -> Result<ReloadStack<D>> {
+) -> Result<ReloadStack> {
     let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
     retry(MessageDeferHandler {
         handler: DeduplicationHandler {

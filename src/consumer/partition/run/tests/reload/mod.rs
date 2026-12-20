@@ -1,5 +1,8 @@
-//! A crash at any point of a deferred reload or a reload run loses no message
-//! and applies none twice.
+//! A crash at any gated step of a deferred reload or a reload run loses no
+//! message and applies none twice. The gated steps are each [`Point`], each
+//! stage and promote of the count, and a shutdown at each call.
+//! `set_retry_count` and `delete_key` of the defer store have no gate yet
+//! (#182).
 //!
 //! The first owner fires the retry timer of one key until its defer queue
 //! drains. A run limit of 1 processes each fire as a single reload, and a
@@ -14,7 +17,7 @@
 
 use std::sync::Arc;
 
-use color_eyre::eyre::{Result, WrapErr, ensure};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::{Value, json};
 use strum::{EnumCount, VariantArray};
@@ -129,8 +132,8 @@ impl Crash {
     }
 
     /// The fault of the count collection: the crash of a stage or a promote,
-    /// or else `flaky` transient promote failures.
-    fn poison(self, flaky: u8) -> Result<Poison> {
+    /// or else `flaky` transient promote failures, if any.
+    fn poison(self, flaky: u8) -> Result<Option<Poison>> {
         let count = StateName::try_new(COUNT)?;
         let (poison, limit) = match self {
             Self::Stage => (
@@ -141,18 +144,19 @@ impl Crash {
                 Poison::Collection(count, ErrorCategory::Terminal),
                 REJECTIONS,
             ),
+            _ if flaky == 0 => return Ok(None),
             _ => (
                 Poison::Collection(count, ErrorCategory::Transient),
                 flaky.into(),
             ),
         };
-        Ok(Poison::Limited(Box::new(poison), limit))
+        Ok(Some(Poison::Limited(Box::new(poison), limit)))
     }
 }
 
 impl Census {
-    /// The faults that the first owner can reach, grouped by kind. No fault
-    /// is always one kind.
+    /// The faults that the first owner can reach, grouped by kind.
+    /// `Crash::Never` is always a kind of its own.
     fn kinds(&self) -> Vec<Vec<Crash>> {
         let mut kinds = vec![vec![Crash::Never]];
         kinds.extend(Point::VARIANTS.iter().map(|&point| {
@@ -251,6 +255,7 @@ fn prop_crashed_reload_applies_each_message_once() {
 #[test]
 fn a_fire_runs_the_queue_of_its_key() -> Result<()> {
     let trace = ReloadTrace {
+        entries: vec![Entry::Counts; 3],
         limit: 3,
         permits: 1000,
         ..pair(Entry::Counts)
@@ -260,22 +265,39 @@ fn a_fire_runs_the_queue_of_its_key() -> Result<()> {
     Ok(())
 }
 
-/// The first owner must reach its requested fault. With no requested fault,
-/// a stall at the first read of the queue fails the trace, although the new
-/// owner then drains the queue. Without the stall, the first owner drains the
-/// queue in two fires.
+/// The first owner must reach its requested fault, and no other. Without a
+/// fault, it drains the queue in two calls and two fires. The first owner
+/// fails when it stalls at the first read of the queue with no requested
+/// fault, or before its requested removal, stage, or promote. It also fails
+/// when the requested shutdown is at a third call, which never runs.
 #[test]
-fn an_unrequested_stall_fails() -> Result<()> {
+fn an_unreached_fault_fails() -> Result<()> {
     let trace = pair(Entry::Counts);
     let fires = paused(transfer(&trace, Crash::Never, Crash::Never))?.fires;
     ensure!(fires == Some(2), "the queue took {fires:?} fires");
 
-    let stall = Crash::Stall(Point::Read, 1);
-    let stalled = paused(transfer(&trace, Crash::Never, stall)).map(|transfer| transfer.fires);
-    ensure!(
-        stalled.is_err(),
-        "a stall at the first read passed with {stalled:?}"
-    );
+    let read = Crash::Stall(Point::Read, 1);
+    let cases = [
+        (Crash::Never, read),
+        (Crash::Stall(Point::Remove, 1), read),
+        (Crash::Stage, read),
+        (Crash::Promote, read),
+        (Crash::Shutdown(3), Crash::Shutdown(3)),
+    ];
+    for (requested, injected) in cases {
+        let error = match paused(transfer(&trace, requested, injected)) {
+            Ok(transfer) => bail!(
+                "{requested:?} passed with {injected:?} after {:?} fires",
+                transfer.fires
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        let expected = format!("the first owner failed: the owner reached {requested:?}: false");
+        ensure!(
+            error.starts_with(&expected),
+            "{requested:?} with {injected:?} failed with: {error}"
+        );
+    }
     Ok(())
 }
 
@@ -286,24 +308,22 @@ fn an_unrequested_stall_fails() -> Result<()> {
 #[test]
 fn every_fault_is_reached() -> Result<()> {
     let trace = pair(Entry::Rejects);
-    paused(async {
-        let kinds = census(&trace).await?.kinds();
-        ensure!(
-            kinds.len() == Point::COUNT + 4,
-            "a clean first owner reaches only {kinds:?}"
-        );
-        let mut abandoned = Vec::new();
-        for fault in kinds.into_iter().flatten() {
-            let transfer = transfer(&trace, fault, fault).await;
-            let transfer = transfer.wrap_err_with(|| format!("the fault {fault:?} failed"))?;
-            abandoned.extend(transfer.abandoned);
-        }
-        ensure!(
-            abandoned.contains(&1),
-            "no shutdown abandoned the rejected message: {abandoned:?}"
-        );
-        Ok(())
-    })
+    let kinds = paused(census(&trace))?.kinds();
+    ensure!(
+        kinds.len() == Point::COUNT + 4,
+        "a clean first owner reaches only {kinds:?}"
+    );
+    let mut abandoned = Vec::new();
+    for fault in kinds.into_iter().flatten() {
+        let transfer = paused(transfer(&trace, fault, fault));
+        let transfer = transfer.wrap_err_with(|| format!("the fault {fault:?} failed"))?;
+        abandoned.extend(transfer.abandoned);
+    }
+    ensure!(
+        abandoned.contains(&1),
+        "no shutdown abandoned the rejected message: {abandoned:?}"
+    );
+    Ok(())
 }
 
 /// A message that counts, then a message of the `second` entry, in runs of
@@ -322,11 +342,16 @@ fn pair(second: Entry) -> ReloadTrace {
     }
 }
 
-/// Runs `trace` with the fault that its choice selects.
+/// Runs `trace` with the fault that its choice selects. The error of a
+/// failed trace names the trace. Quickcheck prints no input when no shrink
+/// of the trace fails.
 async fn crash(trace: ReloadTrace) -> Result<Transfer> {
-    let fault = census(&trace).await?.select(trace.fault);
+    let census = census(&trace).await;
+    let fault = census
+        .wrap_err_with(|| format!("the clean first owner of {trace:?} failed"))?
+        .select(trace.fault);
     let transfer = transfer(&trace, fault, fault).await;
-    transfer.wrap_err_with(|| format!("the first owner stopped at {fault:?}"))
+    transfer.wrap_err_with(|| format!("the first owner stopped at {fault:?} in {trace:?}"))
 }
 
 /// The count after every message processed once, in offset order: each

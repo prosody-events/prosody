@@ -11,21 +11,52 @@
 
 use super::*;
 use crate::consumer::middleware::defer::message::store::tests::prop_defer_store::{
-    DeferModel, DeferOperation, DeferTestInput, TestKeyComponents,
+    DeferModel, DeferOperation, DeferTestInput, TestKeyComponents, apply_operation,
 };
 use crate::tracing::init_test_logging;
 use quickcheck::{QuickCheck, TestResult};
+use std::num::NonZeroUsize;
 use tokio::runtime::Builder;
 use tracing::Instrument;
 
 /// Drives a random operation sequence through the store and the reference
-/// model, asserting I1 and the no-orphan invariant after each operation. See
-/// the module docs for the invariant definitions.
+/// model. Compares each result with the model, and asserts I1 and the
+/// no-orphan invariant after each operation. See the module docs for the
+/// invariant definitions.
 #[test]
 fn test_defer_store_i1_and_no_orphan_invariants() {
     init_test_logging();
     let _span = tracing::info_span!("test_i1_no_orphan").entered();
     QuickCheck::new().quickcheck(prop_i1_no_orphan as fn(DeferTestInput) -> TestResult);
+}
+
+/// A slice read of a legacy key reads only clustering rows, so the key
+/// stays unrepaired. The next head read repairs it, and I1 holds again.
+#[test]
+fn test_legacy_slice_read_holds_invariants() {
+    init_test_logging();
+    let key_components = vec![TestKeyComponents {
+        key: Arc::from("test-key-0"),
+    }];
+    let operations = vec![
+        DeferOperation::SeedLegacy {
+            key_index: 0,
+            clustering_offsets: vec![5, 10],
+            retry_count: Some(2),
+        },
+        DeferOperation::OffsetsAfter {
+            key_index: 0,
+            after: 5,
+            limit: NonZeroUsize::MIN,
+        },
+        DeferOperation::GetNext(0),
+    ];
+
+    let result = prop_i1_no_orphan(DeferTestInput {
+        key_components,
+        operations,
+    });
+    assert!(!result.is_failure(), "{result:?}");
 }
 
 fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
@@ -42,36 +73,43 @@ fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
     match runtime.block_on(
         async move {
             let mut model = DeferModel::new();
-            let mut pending_legacy: ahash::HashSet<Key> = ahash::HashSet::default();
+            let mut legacy: ahash::HashSet<&Key> = ahash::HashSet::default();
             for (op_idx, op) in input.operations.iter().enumerate() {
-                let key_index = key_index_of(op);
-                let key = input.key_components[key_index].key.clone();
+                let key = &input.key_components[key_index_of(op)].key;
 
-                model.apply(op, &input.key_components);
-                apply_op(&store, op, &input.key_components).await?;
-
-                // Legacy partitions seeded with clustering rows but no
-                // `next_offset` only get repaired lazily, the first time an op
-                // reaches the read path. Until then I1 cannot hold (`next_offset`
-                // is still NULL), so we hold the key pending and skip its checks.
-                if matches!(op, DeferOperation::SeedLegacy { .. }) {
-                    pending_legacy.insert(key);
-                    continue;
+                // A legacy key has no `next_offset` until an operation reads
+                // its head, which repairs the key. The seed writes raw rows,
+                // and a slice read gets only clustering rows, so the key
+                // stays legacy after each of them.
+                if let DeferOperation::SeedLegacy {
+                    clustering_offsets,
+                    retry_count,
+                    ..
+                } = op
+                {
+                    model.apply(op, &input.key_components);
+                    store
+                        .seed_legacy_for_test(key, clustering_offsets, *retry_count)
+                        .await?;
+                    legacy.insert(key);
+                } else {
+                    apply_operation(&store, &mut model, op, op_idx, &input.key_components).await?;
+                    if !matches!(op, DeferOperation::OffsetsAfter { .. }) {
+                        legacy.remove(key);
+                    }
                 }
 
-                // Any op after `SeedLegacy` reaches the store's read path and
-                // triggers the lazy repair that synthesizes `next_offset` —
-                // the two retry-only ops included, since setting `retry_count`
-                // first resolves the static columns. So the key's legacy NULL
-                // state is cleared and its invariants can be checked from here.
-                pending_legacy.remove(&key);
-
-                // I1: the static `next_offset` equals the model minimum.
+                // I1: the static `next_offset` equals the model minimum. A
+                // legacy key has none.
                 let db_next = store
-                    .read_next_offset_for_invariant_check(&key)
+                    .read_next_offset_for_invariant_check(key)
                     .await
                     .map_err(|e| color_eyre::eyre::eyre!("op #{op_idx}: {e}"))?;
-                let model_min = model.get_next(&key).map(|(o, _)| o);
+                let model_min = if legacy.contains(key) {
+                    None
+                } else {
+                    model.get_next(key).map(|(o, _)| o)
+                };
 
                 if db_next != model_min {
                     return Err(color_eyre::eyre::eyre!(
@@ -82,9 +120,9 @@ fn prop_i1_no_orphan(input: DeferTestInput) -> TestResult {
                 // no-orphan: if the model says the key has no logical state,
                 // the Cassandra partition must also be empty — no clustering
                 // rows, no static `next_offset`, no static `retry_count`.
-                if model.has_no_state(&key) {
+                if model.has_no_state(key) {
                     let (has_clustering, next_set, rc_set) = store
-                        .read_partition_liveness_for_invariant_check(&key)
+                        .read_partition_liveness_for_invariant_check(key)
                         .await
                         .map_err(|e| color_eyre::eyre::eyre!("op #{op_idx}: {e}"))?;
                     if has_clustering || next_set || rc_set {
@@ -119,82 +157,4 @@ fn key_index_of(op: &DeferOperation) -> usize {
         | DeferOperation::SetRetryCount { key_index, .. }
         | DeferOperation::SeedLegacy { key_index, .. } => *key_index,
     }
-}
-
-async fn apply_op(
-    store: &CassandraMessageDeferStore,
-    op: &DeferOperation,
-    kcs: &[TestKeyComponents],
-) -> color_eyre::Result<()> {
-    match op {
-        DeferOperation::GetNext(i) => {
-            store.get_next_deferred_message(&kcs[*i].key).await?;
-        }
-        DeferOperation::IsDeferred(i) => {
-            store.is_deferred(&kcs[*i].key).await?;
-        }
-        DeferOperation::OffsetsAfter {
-            key_index,
-            after,
-            limit,
-        } => {
-            let mut offsets = Vec::new();
-            store
-                .offsets_after(&kcs[*key_index].key, *after, *limit, &mut offsets)
-                .await?;
-        }
-        DeferOperation::DeferFirst { key_index, offset } => {
-            store
-                .defer_first_message(&kcs[*key_index].key, *offset)
-                .await?;
-        }
-        DeferOperation::DeferAdditional { key_index, offset } => {
-            store
-                .defer_additional_message(&kcs[*key_index].key, *offset)
-                .await?;
-        }
-        DeferOperation::CompleteThrough {
-            key_index,
-            through,
-            retry_count,
-        } => {
-            store
-                .complete_through(&kcs[*key_index].key, *through, *retry_count)
-                .await?;
-        }
-        DeferOperation::IncrementRetryCount {
-            key_index,
-            current_retry_count,
-        } => {
-            store
-                .increment_retry_count(&kcs[*key_index].key, *current_retry_count)
-                .await?;
-        }
-        DeferOperation::Append { key_index, offset } => {
-            store
-                .append_deferred_message(&kcs[*key_index].key, *offset)
-                .await?;
-        }
-        DeferOperation::SetRetryCount {
-            key_index,
-            retry_count,
-        } => {
-            store
-                .set_retry_count(&kcs[*key_index].key, *retry_count)
-                .await?;
-        }
-        DeferOperation::DeleteKey(i) => {
-            store.delete_key(&kcs[*i].key).await?;
-        }
-        DeferOperation::SeedLegacy {
-            key_index,
-            clustering_offsets,
-            retry_count,
-        } => {
-            store
-                .seed_legacy_for_test(&kcs[*key_index].key, clustering_offsets, *retry_count)
-                .await?;
-        }
-    }
-    Ok(())
 }
