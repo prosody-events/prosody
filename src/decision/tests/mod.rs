@@ -22,7 +22,7 @@ impl Arbitrary for Decision {
         let destinations: Vec<Destination> = (0..=below(g, 3))
             .map(|index| Destination {
                 name: Topic::from(&*format!("{index}{}", String::arbitrary(g))),
-                id: TopicId(uuid(g)),
+                id: TopicId::from(uuid(g)),
             })
             .collect();
         Self {
@@ -88,6 +88,15 @@ fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Each new batch gets a fresh random `UUIDv4`, so two batches never share
+/// an identity.
+#[test]
+fn new_batches_have_distinct_ids() {
+    let (first, second) = (BatchId::new(), BatchId::new());
+    assert_eq!(first.0.get_version_num(), 4, "the version of the id");
+    assert_ne!(first, second, "two batches share an id");
 }
 
 /// A segment key is a `UUIDv5` and a message dedup id is a `UUIDv8`, so the

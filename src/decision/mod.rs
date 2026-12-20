@@ -158,6 +158,20 @@ impl SegmentKey {
     }
 }
 
+impl BatchId {
+    /// The identity of a new batch: a fresh random UUID, so no two batches
+    /// share an identity.
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl From<Uuid> for TopicId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
 impl From<&RecordId> for RecordFingerprint {
     fn from(id: &RecordId) -> Self {
         Self(xxh3_128(id.as_str().as_bytes()))
