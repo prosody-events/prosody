@@ -80,8 +80,9 @@ outcome if it stands alone.
    reviewed commit. Cite the relevant code, test result or measurement.
    Check which cases ran. A green CI summary alone is insufficient.
 2. Separate requirements due now from work explicitly assigned to a later
-   PR, merge or release. Leave future boxes open. Name the owner and
-   next check. Never defer a failed check to make a PR ready.
+   PR, merge or release. If one box covers both, split it without changing
+   the requirements. Leave future boxes open. Name the owner and next
+   check. Never defer a failed check to make a PR ready.
 3. The delivery owner records the reviewed commit and evidence on the
    original item. Read the latest text before editing. Check off each
    fully verified criterion. Clear invalid checks with a reason. Preserve
