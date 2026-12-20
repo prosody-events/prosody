@@ -251,6 +251,7 @@ where
             durable_timers: self.durable_timers.clone(),
             timer_fail_count: self.timer_fail_count.clone(),
             timer_fail_category: self.timer_fail_category,
+            timer_fail_applies: self.timer_fail_applies,
             session: self.session.in_middleware(proof),
             _payload: PhantomData,
         }
