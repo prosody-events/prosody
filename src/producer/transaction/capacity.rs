@@ -3,7 +3,7 @@
 
 use super::SendError;
 use crate::batch::Record;
-use crate::decision::limits::Budget;
+use crate::decision::limits::{Budget, CLIENT};
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
 use thiserror::Error;
@@ -123,6 +123,15 @@ impl Reservation {
             records: self.unused.records + other.unused.records,
             bytes: self.unused.bytes + other.unused.bytes,
         };
+    }
+}
+
+/// The capacity of a client whose calls send at most `call`: at least
+/// [`CLIENT`], and always room for one whole call.
+pub(super) fn bound(call: Budget) -> Budget {
+    Budget {
+        records: call.records.max(CLIENT.records),
+        bytes: call.bytes.max(CLIENT.bytes),
     }
 }
 

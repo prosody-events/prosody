@@ -46,7 +46,8 @@ pub(crate) struct TransactionConfiguration {
     pub(crate) timeout: Duration,
 
     /// The most records and bytes that the transactions of the client hold at
-    /// once. Production uses [`CLIENT`](crate::decision::limits::CLIENT).
+    /// once. Production derives it from the call limit with
+    /// [`capacity::bound`].
     pub(crate) capacity: Budget,
 }
 
