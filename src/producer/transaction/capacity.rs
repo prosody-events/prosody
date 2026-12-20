@@ -23,6 +23,9 @@ pub(super) struct Capacity {
     records: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     limit: Budget,
+    /// The source system of the client, which each record carries in a
+    /// header.
+    source_system: Arc<str>,
 }
 
 /// The capacity that the runs of one transaction hold, and the part of it
@@ -38,15 +41,19 @@ pub(crate) struct Reservation {
     /// The record and byte permits of each joined reservation.
     permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
     unused: Budget,
+    /// The source system of the client that reserved it.
+    source_system: Arc<str>,
 }
 
 impl Capacity {
-    /// Capacity for the records and bytes of `limit`.
-    pub(super) fn new(limit: Budget) -> Self {
+    /// Capacity for the records and bytes of `limit`, for the records of
+    /// `source_system`.
+    pub(super) fn new(limit: Budget, source_system: Arc<str>) -> Self {
         Self {
             records: Arc::new(Semaphore::new(limit.records)),
             bytes: Arc::new(Semaphore::new(limit.bytes)),
             limit,
+            source_system,
         }
     }
 
@@ -61,7 +68,7 @@ impl Capacity {
     /// Returns [`CapacityError::Exceeded`] when the batch is larger than the
     /// whole capacity, and [`CapacityError::Closed`] after the client stops.
     pub(super) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
-        let weight = weight(records);
+        let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
         }
@@ -79,6 +86,7 @@ impl Capacity {
         Ok(Reservation {
             permits: smallvec![(records, bytes)],
             unused: weight,
+            source_system: self.source_system.clone(),
         })
     }
 
@@ -97,7 +105,7 @@ impl Reservation {
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
     pub(super) fn consume(&mut self, records: &[Record]) -> Result<(), SendError> {
-        let weight = weight(records);
+        let weight = weight(records, &self.source_system);
         if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
         }
@@ -118,20 +126,14 @@ impl Reservation {
     }
 }
 
-/// The budget of `records`. Its bytes are the key, the value, and the
-/// identity of each record.
-fn weight(records: &[Record]) -> Budget {
-    let bytes = records
-        .iter()
-        .map(|record| {
-            record.key.len()
-                + record.payload.as_ref().map_or(0, |payload| payload.len())
-                + record.id.as_str().len()
-        })
-        .sum();
+/// The budget of `records`. Its bytes are those of [`Record::bytes`].
+fn weight(records: &[Record], source_system: &str) -> Budget {
     Budget {
         records: records.len(),
-        bytes,
+        bytes: records
+            .iter()
+            .map(|record| record.bytes(source_system))
+            .sum(),
     }
 }
 

@@ -96,11 +96,14 @@ impl<F: Factory> Transactions<F> {
     ///
     /// Returns an error if deadpool rejects the pool settings.
     pub(crate) fn new(factory: F, config: TransactionConfiguration) -> Result<Self, BuildError> {
+        let capacity = Arc::new(Capacity::new(
+            config.capacity,
+            factory.source_system().into(),
+        ));
         let pool = Pool::builder(Members::new(factory))
             .max_size(config.max_concurrent_transactions.get().into())
             .queue_mode(QueueMode::Lifo)
             .build()?;
-        let capacity = Arc::new(Capacity::new(config.capacity));
         let stop = CancellationToken::new();
         spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
         Ok(Self {

@@ -73,6 +73,10 @@ pub(crate) trait Factory: Send + Sync + 'static {
     ///
     /// Returns the error of the creation or of the initialization.
     fn create(&self, n: usize) -> KafkaResult<Self::Member>;
+
+    /// The source system that each record of its members carries in a
+    /// header.
+    fn source_system(&self) -> &str;
 }
 
 /// One place in the pool.
@@ -203,6 +207,10 @@ impl<C: Codec> Factory for KafkaFactory<C> {
             telemetry: self.telemetry.clone(),
             _codec: PhantomData,
         })
+    }
+
+    fn source_system(&self) -> &str {
+        &self.source_system
     }
 }
 

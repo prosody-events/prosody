@@ -2,7 +2,7 @@
 //! cancellation and client capacity, which a transaction of several runs
 //! joins.
 
-use super::{Call, Owner, Script, Scripts, config, pool, record};
+use super::{Call, Owner, SOURCE, Script, Scripts, config, pool, record, remote_context, traced};
 use crate::Topic;
 use crate::decision::limits::Budget;
 use crate::producer::transaction::{CapacityError, Lease, LeaseError, SendError, Transactions};
@@ -11,11 +11,14 @@ use color_eyre::eyre::bail;
 use futures::future::join_all;
 use futures::{FutureExt, poll};
 use quickcheck_macros::quickcheck;
+use std::iter::once;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use tokio::runtime::Builder;
+use tracing::info_span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// With a pool of N, N + 1 ready partitions get N leases, and the last one
 /// waits. A revoked waiter stops at once and leaves the others intact. A
@@ -260,6 +263,68 @@ fn joined_reservations_hold_capacity_until_the_end(
             bail!("the end kept its capacity");
         };
         reservation?;
+        Ok(())
+    })
+}
+
+/// A reservation fits at the byte limit and fails one byte over it. Each
+/// record counts its key, its value and all its headers. The first record is
+/// a tombstone in a call with a remote parent, a trace state and baggage.
+///
+/// Falsify: count only the identity header, or skip the trace headers.
+#[quickcheck]
+fn reservations_fit_at_the_byte_limit(
+    sizes: Vec<Option<u8>>,
+    state: u8,
+    baggage: Vec<String>,
+) -> Result<()> {
+    let topic = Topic::from("orders");
+    let parent = remote_context(state, &baggage[..baggage.len().min(4)])?;
+    let mut records = Vec::new();
+    traced(|| {
+        let call = info_span!("call");
+        call.set_parent(parent)?;
+        records = call.in_scope(|| {
+            once(None)
+                .chain(sizes.iter().take(4).copied())
+                .enumerate()
+                .map(|(n, size)| record(topic, &format!("k{n}"), size.map(usize::from)))
+                .collect::<Vec<_>>()
+        });
+        Ok(())
+    })?;
+    let bytes = records
+        .iter()
+        .map(|record| record.bytes(SOURCE))
+        .sum::<usize>();
+
+    let runtime = Builder::new_current_thread().enable_time().build()?;
+    runtime.block_on(async {
+        let script = Arc::new(Script::default());
+        let over = Budget {
+            records: records.len(),
+            bytes: bytes - 1,
+        };
+        let refused = Transactions::new(Scripts(script.clone()), config(1, over))?
+            .reserve(&records)
+            .await;
+        assert!(
+            matches!(refused, Err(CapacityError::Exceeded)),
+            "{:?}",
+            refused.as_ref().err()
+        );
+
+        let limit = Budget {
+            records: records.len(),
+            bytes,
+        };
+        let transactions = Transactions::new(Scripts(script), config(1, limit))?;
+        let lease = transactions
+            .requester(Owner::default())
+            .begin(transactions.reserve(&records).await?)
+            .await?;
+        let (lease, _) = lease.send(&records).await.map_err(|failed| failed.error)?;
+        lease.commit().await?;
         Ok(())
     })
 }
