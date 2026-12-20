@@ -1,16 +1,18 @@
 //! Checkpoints: the stage and the promote of keyed state inside a handler
 //! call.
 
-use super::SessionInner;
-use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
+use super::sealed::{Clean, Persisted, StageResult, StateLifecycle, restore};
 use super::stage::{new_evidence, stage};
+use super::{KeyedStateSession, SessionInner};
 use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
+use crate::coordinator::{Completes, Transactional};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
 use crate::state::retry::Step;
+use futures::future::join;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
 use tracing::Instrument;
@@ -59,10 +61,12 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     emptied: Emptied<'_>,
     extent: Extent,
 ) -> Result<Option<(Persisted, EarlierCalls)>, StateAccessError> {
-    let dirty = inner.overlay.dirty();
     let (names, returned) = match extent {
         Extent::Whole => (
-            dirty.touched_collections(&inner.state_key.key),
+            inner
+                .overlay
+                .dirty()
+                .touched_collections(&inner.state_key.key),
             emptied.returned,
         ),
         Extent::Collection(id) => (
@@ -70,16 +74,9 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             None,
         ),
     };
-    let (head, run) = returned.as_ref().map(EarlierCalls::evidence).unzip();
-    let run = run.unwrap_or_default();
-    if names.is_empty() {
-        return Ok(returned.map(|returned| (Persisted::Clean(Clean(run)), returned)));
-    }
-    let evidence = new_evidence(inner, &names, head, run);
-    let event = evidence.stage.event();
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
-    let persisted = match stage(inner, event, &names, evidence, STAGE, &alert).await {
+    let persisted = match stage_extent(inner, &names, returned.as_ref(), &alert).await {
         StageResult::Clean(clean) => Persisted::Clean(clean),
         StageResult::Staged(staged) => staged
             .promote(&alert, shutdown)
@@ -91,7 +88,108 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
         }
         StageResult::Abandoned => return Err(StateAccessError::Terminated),
     };
+    drain(inner, names);
+    Ok(returned.map(|returned| (persisted, returned)))
+}
 
+/// Publishes `prepared`, the open transaction of the held sends that the
+/// flush of a whole commit of `session` sent, as [`checkpoint`] commits the
+/// whole attempt.
+///
+/// The decision is durable before the promote, and Kafka commits after it.
+/// The decision names only the earlier calls of `emptied`, so the current
+/// call can run again and recovery never retires it. Returns what
+/// [`checkpoint`] returns, and the committed batch. Settle retires the batch
+/// after the records of the completed calls.
+///
+/// # Errors
+///
+/// The store's rejection of the stage, after the abort and a restore.
+/// `Terminated` when the decision write does not start or shutdown stops a
+/// step. A failure after the decision write gives the event to recovery.
+pub(super) async fn publish<B, L>(
+    session: &KeyedStateSession<B, L>,
+    prepared: <B::Transactional as Transactional>::Prepared,
+    emptied: Emptied<'_>,
+) -> Result<
+    (
+        Option<(Persisted, EarlierCalls)>,
+        <B::Transactional as Transactional>::Committed,
+    ),
+    StateAccessError,
+>
+where
+    B: StateBackend,
+    L: Clone + Send + Sync + 'static,
+{
+    let inner = &*session.inner;
+    let transactional = &inner.transactional;
+    let names = (inner.overlay.dirty()).touched_collections(&inner.state_key.key);
+    let returned = emptied.returned;
+    let alert = RetryAlert::default();
+    let shutdown = || inner.termination.is_shutdown();
+    let staged = match stage_extent(inner, &names, returned.as_ref(), &alert).await {
+        staged @ (StageResult::Staged(_) | StageResult::Clean(_)) => staged,
+        StageResult::Rejected(rejection) => {
+            let restore = rejection.restore(&alert, shutdown);
+            let ((), error) = join(transactional.abort(prepared), restore).await;
+            return Err(error.unwrap_or(StateAccessError::Terminated));
+        }
+        StageResult::Abandoned => {
+            transactional.abort(prepared).await;
+            return Err(StateAccessError::Terminated);
+        }
+    };
+
+    let completes = Completes::Commit(returned.as_ref());
+    let (decided, staged) = match transactional
+        .decide(prepared, session, staged, completes)
+        .await
+    {
+        Ok(decided) => decided,
+        Err(Some(staged)) => {
+            // An incomplete restore leaves the residue to admission.
+            let _ = restore(Some(staged), &alert, shutdown).await;
+            return Err(StateAccessError::Terminated);
+        }
+        Err(None) => return Err(to_recovery(session)),
+    };
+    let persisted = match staged {
+        StageResult::Staged(staged) => staged.promote(&alert, shutdown).await,
+        StageResult::Clean(clean) => Some(Persisted::Clean(clean)),
+        StageResult::Rejected(_) | StageResult::Abandoned => None,
+    };
+    let Some(persisted) = persisted else {
+        return Err(to_recovery(session));
+    };
+    let Some(committed) = transactional.commit(decided, &persisted).await else {
+        return Err(to_recovery(session));
+    };
+    drain(inner, names);
+    Ok((returned.map(|returned| (persisted, returned)), committed))
+}
+
+/// Stages the collections `names` under a new stage id, whose markers name
+/// the calls of `returned`. A clean result when no collection changed.
+async fn stage_extent<B: StateBackend, L: Send + Sync>(
+    inner: &SessionInner<B, L>,
+    names: &TouchedCollectionNames,
+    returned: Option<&EarlierCalls>,
+    alert: &RetryAlert,
+) -> StageResult<B::Cell, B::Checks> {
+    let (head, run) = returned.map(EarlierCalls::evidence).unzip();
+    let run = run.unwrap_or_default();
+    if names.is_empty() {
+        return StageResult::Clean(Clean(run));
+    }
+    let evidence = new_evidence(inner, names, head, run);
+    let event = evidence.stage.event();
+    stage(inner, event, names, evidence, STAGE, alert).await
+}
+
+/// Drains the collections `names` from both layers of the buffer.
+fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectionNames) {
+    let dirty = inner.overlay.dirty();
     for (state_type, name) in names {
         dirty.remove_collection(&CollectionId::new(
             inner.state_key.clone(),
@@ -99,7 +197,17 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
             name,
         ));
     }
-    Ok(returned.map(|returned| (persisted, returned)))
+}
+
+/// Gives the event of `session` to recovery after a failure that followed its
+/// decision write. Returns the error for the handler.
+fn to_recovery<B, L>(session: &KeyedStateSession<B, L>) -> StateAccessError
+where
+    B: StateBackend,
+    L: Clone + Send + Sync + 'static,
+{
+    session.give_to_recovery();
+    StateAccessError::Terminated
 }
 
 /// Runs the steps of a checkpoint of `session` on their own task, and waits

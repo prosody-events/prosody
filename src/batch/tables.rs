@@ -24,9 +24,10 @@ pub(super) struct Stage<S> {
     /// Whether a rejected stage fails the attempt. It does in a run of two
     /// or more calls, and when the attempt sends transactionally.
     pub(super) rejects: bool,
-    /// Whether settle ends the attempt after this stage. A checkpoint stages
-    /// after its flush, and settle does not follow it.
-    pub(super) settles: bool,
+    /// Whether a transaction can publish the held sends of this flush: at
+    /// the end of an attempt and for a whole commit, not for a collection
+    /// commit.
+    pub(super) publishes: bool,
 }
 
 /// The tables of one subscription's definitions, as a list: `()`, or a

@@ -3,19 +3,20 @@
 //! An attempt usually publishes its held sends at its end. A whole context
 //! commit and a collection commit publish them earlier, and a deferred message
 //! and a timer publish them for an event that is not the message. These
-//! fixtures check those callers on the memory stores. A next owner gets the
+//! fixtures check those callers on the memory stores, for an ordinary source
+//! partition and for one that sends transactionally. A next owner gets the
 //! same stores, as after a reassignment.
 //!
-//! Each check counts two kinds of extra copies apart. A recovery resend is a
-//! copy that no handler call caused. A retry duplicate is a copy that a later
-//! call of the same event caused, after a commit published the first copy.
-//! Recovery must never resend. A retry of the current call after a commit can
-//! publish again, so each event has a known number of retry duplicates.
+//! Each check counts the calls and the copies of each record apart. A retry
+//! of the current call is an extra call, and it can publish an extra copy.
+//! A flush that publishes twice, or a recovery resend, is an extra copy with
+//! no call. Each event has a known number of calls and copies.
 
 use std::future::{pending, ready};
+use std::ops::Range;
 use std::sync::Arc;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -35,12 +36,16 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::startup::FlushBudget;
+use crate::decision::Decision;
 use crate::error::ErrorCategory;
 use crate::record::{RecordId, Sender};
 use crate::state::descriptor::{Registered, value_state};
+use crate::tests::transactional::broker::Broker;
 use crate::timers::{TimerType, Trigger};
+use selected::{Log, check_commit_run};
 
 mod checkpoint;
+mod selected;
 mod timer;
 
 /// The topic of the records that the calls send.
@@ -80,6 +85,10 @@ struct Plan {
 struct Seen {
     /// The attempt of the committing call.
     attempt: usize,
+    /// Whether the commit succeeded.
+    committed: bool,
+    /// The decisions that the coordinator saved during the commit.
+    decisions: Vec<Decision>,
     /// The indices of the events whose dedup id had a record.
     retired: Vec<usize>,
     /// The tag and the identity of each record that the broker confirmed.
@@ -90,7 +99,12 @@ struct Seen {
 /// partition.
 #[derive(Clone, Default)]
 struct Tally {
+    /// The outbox of an ordinary partition.
     producer: Producer,
+    /// The broker of a partition that sends transactionally.
+    broker: Broker,
+    /// The decisions of a partition that sends transactionally.
+    decisions: Log,
     /// The event index of each handler call, in call order. Each call
     /// publishes its record once: at its commit, or at the end of its
     /// attempt.
@@ -114,16 +128,37 @@ struct Publisher {
     tally: Tally,
 }
 
+/// What one commit of the committing call must see.
+struct Expect {
+    committed: bool,
+    /// The events whose dedup ids have a record.
+    retired: Vec<usize>,
+    /// The copies of the call's own record.
+    own: usize,
+    /// Whether the record of each earlier event is visible.
+    earlier: bool,
+    /// The events that the decision of the commit names, and its record
+    /// count. `None` when the commit saves no decision.
+    decision: Option<(Range<usize>, usize)>,
+}
+
 impl Tally {
+    /// The tag and the identity of each published record.
+    fn published(&self) -> Vec<(u8, RecordId)> {
+        let mut published = self.producer.published();
+        published.extend(self.broker.published());
+        published
+    }
+
     /// Checks that `commits` commits of the call of the event at `at`
-    /// returned, and what each saw. The commit retired the events of
-    /// `retired(attempt)`. The broker confirmed the record of each earlier
-    /// event, and one copy of its own record for each attempt of the call.
+    /// returned, and that each saw what `expect(attempt)` says. `ids` are the
+    /// dedup ids of the events.
     fn check_commits(
         &self,
         at: usize,
         commits: usize,
-        retired: impl Fn(usize) -> Vec<usize>,
+        ids: &[Uuid],
+        expect: impl Fn(usize) -> Expect,
     ) -> Result<()> {
         let own = u8::try_from(at)?;
         let seen = self.seen.lock();
@@ -133,54 +168,69 @@ impl Tally {
             seen.len()
         );
         for seen in seen.iter() {
-            let expected = retired(seen.attempt);
+            let expect = expect(seen.attempt);
             ensure!(
-                seen.retired == expected,
-                "a commit retired {:?}, expected {expected:?}",
-                seen.retired
+                seen.committed == expect.committed && seen.retired == expect.retired,
+                "a commit returned {} and retired {:?}, expected {} and {:?}",
+                seen.committed,
+                seen.retired,
+                expect.committed,
+                expect.retired
             );
             let copies = seen.published.iter().filter(|(tag, _)| *tag == own).count();
             ensure!(
-                copies == seen.attempt,
-                "a commit returned before the record of its attempt: {seen:?}"
+                copies == expect.own,
+                "a commit returned with {copies} copies of its record, expected {}: {seen:?}",
+                expect.own
             );
             for tag in 0..own {
                 ensure!(
-                    seen.published.iter().any(|(by, _)| *by == tag),
-                    "a commit returned before the record of event {tag}: {seen:?}"
+                    seen.published.iter().any(|(by, _)| *by == tag) == expect.earlier,
+                    "a commit returned with the wrong visibility of event {tag}: {seen:?}"
                 );
+            }
+            match (expect.decision, seen.decisions.as_slice()) {
+                (None, []) => {}
+                (Some((named, outputs)), [decision]) => {
+                    let [run] = decision.runs() else {
+                        bail!("a commit decided {decision:?}");
+                    };
+                    check_commit_run(run, ids, named, outputs)?;
+                }
+                (expected, decisions) => {
+                    bail!("a commit saved {decisions:?}, expected {expected:?}")
+                }
             }
         }
         Ok(())
     }
 
-    /// Checks the copies of each record of the events `0..events`.
-    ///
-    /// Each copy has a handler call, so recovery resent nothing. The event at
-    /// `index` has `retries(index)` retry duplicates. `source(index)` is the
-    /// send source of the event: each copy carries the identity that it
-    /// derives.
+    /// Checks the calls and the copies of each record of the events
+    /// `0..events`. The event at `index` has `expect(index)` calls and
+    /// copies. `source(index)` is the send source of the event: each copy
+    /// carries the identity that it derives.
     fn check(
         &self,
         events: usize,
-        retries: impl Fn(usize) -> usize,
+        expect: impl Fn(usize) -> (usize, usize),
         source: impl Fn(usize) -> Uuid,
     ) -> Result<()> {
-        let published = self.producer.published();
+        let published = self.published();
         let calls = self.calls.lock().clone();
         for index in 0..events {
             let tag = u8::try_from(index)?;
+            let (want_calls, want_copies) = expect(index);
             let copies = published.iter().filter(|(by, _)| *by == tag).count();
             let calls = calls.iter().filter(|&&by| by == index).count();
             ensure!(
-                copies == calls,
-                "event {index}: {copies} copies for {calls} calls, so a recovery resent or lost \
-                 its record"
+                calls == want_calls,
+                "event {index}: {calls} calls, expected {want_calls}, so the current call ran \
+                 again a wrong number of times"
             );
             ensure!(
-                calls == retries(index) + 1,
-                "event {index}: {calls} calls, expected {} retry duplicates",
-                retries(index)
+                copies == want_copies,
+                "event {index}: {copies} copies for {calls} calls, expected {want_copies}, so a \
+                 flush published twice or lost its record"
             );
             let identity = identity(source(index), tag);
             for (_, id) in published.iter().filter(|(by, _)| *by == tag) {
@@ -217,10 +267,15 @@ impl Publisher {
             return Ok(index);
         }
 
-        match self.plan.commit {
-            Commit::Whole => context.commit().await.map_err(terminal)?,
-            Commit::Collection => count.commit().await.map(drop).map_err(terminal)?,
-        }
+        let logged = self.tally.decisions.lock().len();
+        let committed = match self.plan.commit {
+            Commit::Whole => context.commit().await.is_ok(),
+            Commit::Collection => count.commit().await.is_ok(),
+        };
+        let decisions = self.tally.decisions.lock()[logged..]
+            .iter()
+            .map(|logged| logged.decision.clone())
+            .collect();
         let mut retired = Vec::with_capacity(self.ids.len());
         for (by, id) in self.ids.iter().enumerate() {
             if self.dedup.exists(*id).await.map_err(terminal)? {
@@ -229,8 +284,10 @@ impl Publisher {
         }
         self.tally.seen.lock().push(Seen {
             attempt,
+            committed,
+            decisions,
             retired,
-            published: self.tally.producer.published(),
+            published: self.tally.published(),
         });
         if self.plan.crash && attempt == 1 {
             self.tally.crashed.notify_one();

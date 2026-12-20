@@ -8,7 +8,7 @@
 //! the dedup record, and the source offset. They share no step with the
 //! coordinator.
 
-use super::broker::{Broker, Owner, Seen};
+use super::broker::{Broker, Seen, coordinator};
 use super::fixture::{Fixture, GUARD, INDEX, LEDGER, index, ledger};
 use super::oracle::{Call, Op, State, expect};
 use crate::batch::tests::held::model::Model;
@@ -22,12 +22,9 @@ use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::Coordinator;
-use crate::decision::limits::CLIENT;
+use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, DecisionWriter, MemoryDecisionStore, Pending};
-use crate::decision::{Destination, SegmentKey, TopicId};
 use crate::error::ErrorCategory;
-use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::state::StateName;
 use crate::state::descriptor::Registered;
 use crate::state::tests::support::Hold;
@@ -41,7 +38,6 @@ use color_eyre::eyre::{Result, bail, ensure, eyre};
 use crossbeam_utils::CachePadded;
 use serde_json::{Value, json};
 use std::future::{Future, ready};
-use std::num::NonZeroU16;
 use std::ops::RangeFrom;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -50,7 +46,6 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use uuid::Uuid;
 
 /// The topic of the held record.
 const TOPIC: &str = "effects";
@@ -169,7 +164,7 @@ impl Dispatch {
         let decisions = MemoryDecisionStore::default();
         let segment = SegmentKey::new(TOPIC.into(), 0, name);
         decisions.write(segment, Bytes::new()).await?;
-        let coordinator = coordinator(&broker, &decisions, segment).await?;
+        let coordinator = coordinator(&broker, decisions.clone(), segment, TOPIC, WINDOW).await?;
         let session = fixture.session(KEY, EVENT, coordinator);
         let context = MockEventContext::new()
             .with_timer_failures(usize::from(fails), ErrorCategory::Transient)
@@ -378,36 +373,6 @@ fn call() -> Call {
             Op::Index("event".to_owned(), json!(1_i32)),
         ],
     }
-}
-
-/// A coordinator over `broker` that saves its decisions in the idle row
-/// `segment` of `decisions`.
-async fn coordinator(
-    broker: &Broker,
-    decisions: &MemoryDecisionStore,
-    segment: SegmentKey,
-) -> Result<Coordinator<Broker, Owner, MemoryDecisionStore>> {
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: CLIENT,
-    };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let destination = Destination {
-        name: TOPIC.into(),
-        id: TopicId::from(Uuid::new_v4()),
-    };
-    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment).await?;
-    ensure!(pending == Pending::Idle, "the segment row is not idle");
-    Ok(Coordinator::new(
-        transactions,
-        Owner,
-        writer,
-        segment,
-        Arc::from([destination]),
-        Arc::from("v1"),
-        CompactDuration::new(WINDOW),
-    ))
 }
 
 /// Maps a failure of the handler call to a permanent test error.

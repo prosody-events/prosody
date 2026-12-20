@@ -4,8 +4,10 @@
 //! The sends of a timer derive their identities from the timer as it first
 //! fired, with its tag. The sends of a reloaded message derive them from the
 //! message. A context commit publishes the held sends and retires no source.
-//! The settle then records the dedup id of a reloaded message and retires
-//! only the attempt that fired. A replacement timer at the same time stays.
+//! On a partition that sends transactionally, its decision names no message
+//! and no timer, so the current timer stays eligible. The settle then records
+//! the dedup id of a reloaded message and retires only the attempt that
+//! fired. A replacement timer at the same time stays.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -17,7 +19,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::{IDENTITY, registry};
-use super::{Commit, KEY, Plan, Publisher, Tally, filter};
+use super::selected::{self, Decisions, check_log};
+use super::{Commit, Expect, KEY, Plan, Publisher, Tally, filter};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -130,7 +133,9 @@ impl<T: SettlementHandler> SettlementHandler for Reloading<T> {
 /// - With `deferred`, each commit leaves the message without a dedup record, so
 ///   it retires no source.
 /// - Each commit returns after the broker confirmed a copy of the record for
-///   each attempt.
+///   each attempt. With `selected`, it first saves a decision that names an
+///   empty list of messages, so it retires neither the timer nor the message.
+///   The end of the attempt then flushes no send and adds no Kafka transaction.
 /// - Each attempt publishes the record, so it gets one retry duplicate for each
 ///   attempt after the first. No copy lacks a handler call. Each copy has the
 ///   identity of the message, or of the timer with its first tag.
@@ -141,13 +146,13 @@ impl<T: SettlementHandler> SettlementHandler for Reloading<T> {
 /// dispatches it.
 #[test]
 fn prop_a_timer_commit_keeps_its_identity() {
-    fn property(heals: u8, deferred: bool) -> Result<()> {
-        paused(timer_commit(usize::from(heals % 3 + 1), deferred))
+    fn property(heals: u8, deferred: bool, selected: bool) -> Result<()> {
+        paused(timer_commit(usize::from(heals % 3 + 1), deferred, selected))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, bool) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, bool, bool) -> Result<()>);
 }
 
-async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
+async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()> {
     let key = Key::from(KEY);
     let store = memory_store(test_segment("commits", 300_u32));
     let past = own_past_slabs(&store).await?;
@@ -179,31 +184,52 @@ async fn timer_commit(heals: usize, deferred: bool) -> Result<()> {
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
-    let manager = test_manager(
-        MemoryCellStore::new(MemoryCells::new()),
-        dedup.clone(),
-        registry()?,
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-    );
+    let raw = MemoryCellStore::new(MemoryCells::new());
     let shutdown_rx = shutdown.subscribe();
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timers,
-        state_manager: &manager,
-    };
     let handler = retry(Reloading {
         inner: filter(publisher, dedup.clone()),
         reload,
     })?;
     let event = UncommittedEvent::Timer(pending);
     let relation = SpanRelation::default();
-    process_event(event, &handler, services, IDENTITY, relation).await;
+    if selected {
+        let decisions = Decisions::new(&raw, segment, tally.decisions.clone()).await?;
+        let manager = selected::owner(&raw, dedup.clone(), segment, &tally.broker, decisions);
+        let manager = manager.await?;
+        let services = Services {
+            shutdown_rx: &shutdown_rx,
+            timer_manager: &timers,
+            state_manager: &manager,
+        };
+        process_event(event, &handler, services, IDENTITY, relation).await;
+    } else {
+        let loader = MemoryLoader::<Value>::new();
+        let manager = test_manager(raw, dedup.clone(), registry()?, segment, (), loader);
+        let services = Services {
+            shutdown_rx: &shutdown_rx,
+            timer_manager: &timers,
+            state_manager: &manager,
+        };
+        process_event(event, &handler, services, IDENTITY, relation).await;
+    }
 
-    tally.check_commits(0, heals, |_| Vec::new())?;
+    tally.check_commits(0, heals, &[], |attempt| Expect {
+        committed: true,
+        retired: Vec::new(),
+        own: attempt,
+        earlier: true,
+        decision: selected.then_some((0..0, 1)),
+    })?;
+    if selected {
+        let commits = tally.broker.commits();
+        ensure!(
+            commits == heals,
+            "{commits} Kafka transactions for {heals} commits, so the final empty flush added one"
+        );
+        check_log(&tally.decisions, commits)?;
+    }
     let source = reload.unwrap_or_else(|| timer_source(segment, &key, original));
-    tally.check(1, |_| heals - 1, |_| source)?;
+    tally.check(1, |_| (heals, heals), |_| source)?;
     if let Some(id) = reload {
         ensure!(
             dedup.exists(id).await?,

@@ -343,6 +343,6 @@ mod view;
 pub(crate) use locks::{AccessLocks, Accesses};
 pub(crate) use run::{EarlierCalls, RunView, with_run_view};
 pub(crate) use scope::{Access, CallScope, HandleScope, LiveCall};
-pub(crate) use serve::Emptied;
 pub(in crate::batch) use serve::ServeView;
+pub(crate) use serve::{CommitKind, Emptied};
 pub(crate) use view::AttemptView;

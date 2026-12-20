@@ -26,10 +26,29 @@ pub(crate) struct Emptied<'p> {
     pub(super) permit: PhantomData<&'p ()>,
 }
 
+/// The commit that asks for a serve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    /// A whole context commit. A transaction can publish its held sends.
+    #[default]
+    Whole,
+    /// The commit of one collection. No transaction can publish its held
+    /// sends. When `transactional`, held sends refuse the commit before it
+    /// takes work.
+    Collection {
+        /// Whether the partition sends transactionally.
+        transactional: bool,
+    },
+}
+
 /// The ticket of the latest commit that asked for a serve. Only the gate makes
 /// one, from the count of asked tickets, and a serve answers it by value. A
 /// serve therefore answers only the ticket that it took, and only once.
-pub(in crate::batch) struct Ticket(pub(super) u32);
+pub(in crate::batch) struct Ticket {
+    id: u32,
+    /// The commit of the ticket.
+    pub(in crate::batch) kind: CommitKind,
+}
 
 /// The view of the attempt gate that the serve of commits uses.
 #[derive(Clone, Copy)]
@@ -57,7 +76,10 @@ impl ServeView<'_> {
                     // The serve retires each current object, so no object
                     // holds work of the call after it.
                     open.call_used = 0;
-                    let ticket = Ticket(tickets.asked);
+                    let ticket = Ticket {
+                        id: tickets.asked,
+                        kind: tickets.kind,
+                    };
                     let (_, access) = take(&mut state.access);
                     return (open.used(), state.held.take_unflushed(), ticket, access);
                 }
@@ -70,7 +92,11 @@ impl ServeView<'_> {
     /// `failed`. Releases the access locks that no later serve takes. Wakes
     /// the commits that wait. The leaf handler ends each serve
     /// before it takes the attempt, so the attempt is still open.
-    pub(in crate::batch) fn served(self, Ticket(ticket): Ticket, failed: Option<FlushError>) {
+    pub(in crate::batch) fn served(
+        self,
+        Ticket { id: ticket, .. }: Ticket,
+        failed: Option<FlushError>,
+    ) {
         let mut state = self.0.state.lock();
         let mut ends = state.access.0 <= ticket;
         if let AttemptStatus::Open(open) = &mut state.status {
