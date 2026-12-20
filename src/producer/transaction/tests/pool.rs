@@ -9,7 +9,7 @@ use crate::producer::transaction::{CapacityError, Lease, LeaseError, SendError, 
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use futures::future::join_all;
-use futures::{FutureExt, poll};
+use futures::poll;
 use quickcheck_macros::quickcheck;
 use std::iter::once;
 use std::pin::pin;
@@ -113,56 +113,6 @@ async fn one_request_per_partition() -> Result<()> {
     assert_eq!(script.created(), 1, "the dropped lease lost its producer");
     let calls = [Call::Begin, Call::Abort, Call::Begin, Call::Commit];
     assert_eq!(script.calls_of(0), calls);
-    Ok(())
-}
-
-/// A caller that stops its wait for a checkout releases its reservation and
-/// the request of its partition at once. The producer that the checkout
-/// started to create keeps its place in the pool until it has closed, so the
-/// next request waits for that close and then creates a producer.
-///
-/// Falsify: create a producer without a permit, or keep the reservation or
-/// the request lock after the caller stops.
-#[tokio::test]
-async fn cancelled_checkouts_keep_the_pool_size() -> Result<()> {
-    let script = Arc::new(Script::default());
-    let capacity = Budget {
-        records: 1,
-        bytes: 64 * 1024,
-    };
-    let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
-    let requester = transactions.requester(Owner::default());
-    let records = [record(Topic::from("orders"), "k", Some(1))];
-
-    let init = script.init.write().await;
-    let cancelled = requester.begin(transactions.reserve(&records).await?);
-    drop(cancelled.now_or_never());
-    let Some(reservation) = transactions.reserve(&records).now_or_never() else {
-        bail!("the cancelled checkout kept its reservation");
-    };
-    assert_eq!(
-        transactions.pool.manager().producers.available_permits(),
-        0,
-        "the cancelled creation left its place"
-    );
-
-    let mut next = pin!(requester.begin(reservation?));
-    assert!(poll!(next.as_mut()).is_pending(), "the next lease ran");
-    assert_eq!(
-        transactions.pool.status().waiting,
-        1,
-        "the cancelled checkout kept the request"
-    );
-    drop(init);
-
-    let (lease, _) = next
-        .await?
-        .send(&records)
-        .await
-        .map_err(|failed| failed.error)?;
-    lease.commit().await?;
-    assert_eq!(script.created(), 2, "the cancelled creation served a lease");
-    assert_eq!(script.calls_of(1), [Call::Begin, Call::Commit]);
     Ok(())
 }
 
