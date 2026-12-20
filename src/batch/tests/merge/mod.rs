@@ -307,7 +307,10 @@ impl<S: Subject> Harness<'_, S> {
             })
         };
         Ok(match attempt.drop {
+            // The attempt polls first, so a drop at the instant that its work
+            // ends gives one outcome.
             Some(after) => select! {
+                biased;
                 ok = timed => Some(ok?),
                 () = sleep(after) => {
                     if attempt.calls > 1 {

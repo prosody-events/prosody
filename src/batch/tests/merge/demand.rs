@@ -7,11 +7,13 @@ use super::script::{Attempt, Case, Key, Kind, Route};
 use super::subject::{Subject, Typed};
 use super::{GROUP_CAPACITY, MAX_WAIT, run_case};
 use crate::batch::tests::paused;
-use crate::batch::tests::probe::{Call, Log, PLAIN};
+use crate::batch::tests::probe::{Call, Log, PLAIN, Script, Step};
 use crate::state::session::StageStatus;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{QuickCheck, TestResult};
+use std::num::NonZeroUsize;
 use std::time::Duration;
+use tokio::runtime::Builder;
 use tokio::time::Instant;
 
 /// What a case did. The objects have no numbers, and the calls of one
@@ -71,6 +73,54 @@ fn live_and_deferred_keys_share_a_group() -> Result<()> {
                 ensure!(!result.is_failure(), "{case:?}: {result:?}");
             }
         }
+    }
+    Ok(())
+}
+
+/// A drop of an attempt at the instant that its work ends gives one trace.
+/// The attempt polls first, so it holds its record before it drops. This is
+/// a shrunk failure of [`prop_demand_never_changes_a_group`]: its two runs
+/// once broke this tie in different orders.
+#[test]
+fn a_drop_at_the_end_of_the_work_gives_one_trace() -> Result<()> {
+    let script = |pre_flushes, size, messages, fails, late| Script {
+        pre_flushes,
+        max_size: NonZeroUsize::new(size),
+        max_messages: NonZeroUsize::new(messages),
+        fails,
+        late,
+    };
+    let mut attempt = key(1, Route::Normal, Kind::Excise, 1);
+    attempt.attempts[0] = Attempt {
+        uses: [true, false],
+        poison: [false, true],
+        work: Duration::from_millis(50),
+        stage: Duration::from_millis(100),
+        status: StageStatus::Rejected,
+        drop: Some(Duration::from_millis(50)),
+        ..attempt.attempts[0]
+    };
+    let case = Case {
+        defs: [
+            script(false, 3, 0, Some(Step::PreFlush), true),
+            script(true, 4, 1, None, false),
+        ],
+        max_waits: [Duration::from_millis(50), Duration::from_millis(250)],
+        capacity: 2,
+        keys: vec![attempt],
+        close: None,
+        revoke: None,
+        joins: false,
+    };
+    // The order of an unbiased tie changes with each runtime.
+    for run in 0..16 {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let trace = runtime.block_on(trace::<Typed>(&case))?;
+        let held = (trace.calls.iter()).any(|&(def, call, ..)| def == 0 && call == Call::Made);
+        ensure!(held, "run {run} dropped before its work held: {trace:#?}");
     }
     Ok(())
 }
