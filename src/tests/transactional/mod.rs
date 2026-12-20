@@ -9,4 +9,5 @@ mod broker;
 mod fixture;
 mod oracle;
 mod publish;
+mod restart;
 mod visibility;

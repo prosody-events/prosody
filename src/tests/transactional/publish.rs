@@ -63,7 +63,7 @@ const KEY: &str = "test-key";
 const TAG: u8 = 9;
 
 /// The event of the dispatch.
-const EVENT: u128 = 7;
+pub(super) const EVENT: u128 = 7;
 
 /// The recovery window of the coordinator, in seconds.
 const WINDOW: u32 = 600;
@@ -89,14 +89,14 @@ struct Writer {
 
 /// One dispatch of [`Writer`] over a fresh fixture, decision store and
 /// source offset.
-struct Dispatch {
-    fixture: Fixture,
-    broker: Broker,
-    decisions: MemoryDecisionStore,
-    segment: SegmentKey,
-    tracker: OffsetTracker,
-    calls: watch::Receiver<usize>,
-    handle: JoinHandle<()>,
+pub(super) struct Dispatch {
+    pub(super) fixture: Fixture,
+    pub(super) broker: Broker,
+    pub(super) decisions: MemoryDecisionStore,
+    pub(super) segment: SegmentKey,
+    pub(super) tracker: OffsetTracker,
+    pub(super) calls: watch::Receiver<usize>,
+    pub(super) handle: JoinHandle<()>,
 }
 
 impl FallibleHandler for Writer {
@@ -161,7 +161,12 @@ impl Dispatch {
     /// `name`. Each collection of `gated` parks its first promotion. When
     /// `fails` is set, the timer of the first attempt fails `Transient`
     /// after its send prepared, so retry runs the call again.
-    async fn start(name: &str, broker: Broker, gated: &[&str], fails: bool) -> Result<Self> {
+    pub(super) async fn start(
+        name: &str,
+        broker: Broker,
+        gated: &[&str],
+        fails: bool,
+    ) -> Result<Self> {
         let fixture = Fixture::new(name)?;
         for name in gated {
             fixture.holds.promotion(&StateName::try_new(*name)?).arm(1);
@@ -205,7 +210,7 @@ impl Dispatch {
     }
 
     /// The promotion gate of the collection `name`.
-    fn gate(&self, name: &str) -> Result<Arc<Hold>> {
+    pub(super) fn gate(&self, name: &str) -> Result<Arc<Hold>> {
         Ok(self.fixture.holds.promotion(&StateName::try_new(name)?))
     }
 
@@ -370,7 +375,7 @@ fn a_retry_waits_for_the_abort_of_its_transaction() -> Result<()> {
 }
 
 /// The state change of one handler call.
-fn call() -> Call {
+pub(super) fn call() -> Call {
     Call {
         key: KEY.to_owned(),
         ops: vec![

@@ -6,6 +6,8 @@ use super::{SendError, TransactionConfiguration};
 use crate::Codec;
 use crate::batch::{EnqueueError, Record};
 use crate::kafka::LogContext;
+#[cfg(test)]
+use crate::loader::RawRecord;
 use crate::producer::config::transactional_config;
 use crate::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
 use crate::propagator::new_propagator;
@@ -13,7 +15,13 @@ use crate::telemetry::sender::TelemetrySender;
 use crate::{Offset, Partition};
 use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
 use rdkafka::ClientConfig;
+#[cfg(test)]
+use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::error::{KafkaError, KafkaResult};
+#[cfg(test)]
+use rdkafka::message::{Header, OwnedHeaders};
+#[cfg(test)]
+use rdkafka::producer::FutureRecord;
 use rdkafka::producer::{FutureProducer, Producer};
 use rdkafka::util::Timeout;
 use std::future::ready;
@@ -55,6 +63,24 @@ pub(crate) trait Member: Send + Sync + 'static {
     fn enqueue<'a>(
         &'a self,
         record: &'a Record,
+        span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    >;
+
+    /// Enqueues `record`, an aborted record of a decided batch, in the
+    /// transaction now. The record keeps its partition, key, value and
+    /// headers. The member adds no header and no trace context, so the copy
+    /// carries the same bytes as the aborted record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnqueueError::Full`] when the producer queue has no room.
+    #[cfg(test)]
+    fn resend<'a>(
+        &'a self,
+        record: &'a RawRecord,
         span: &Span,
     ) -> Result<
         impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
@@ -261,6 +287,46 @@ impl<C: Codec> Member for ProsodyProducer<C> {
         let delivery = self.enqueue_held(record, span)?;
         Ok(async move {
             let delivery = delivery.await?;
+            Ok((delivery.partition, delivery.offset))
+        })
+    }
+
+    #[cfg(test)]
+    fn resend<'a>(
+        &'a self,
+        record: &'a RawRecord,
+        _span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    > {
+        let headers = OwnedHeaders::new_with_capacity(record.headers.len());
+        let headers = (record.headers.iter()).fold(headers, |headers, (key, value)| {
+            headers.insert(Header {
+                key,
+                value: value.as_deref(),
+            })
+        });
+        let mut built = FutureRecord::<[u8], [u8]>::to(&record.topic)
+            .partition(record.partition)
+            .headers(headers);
+        built.key = record.key.as_deref();
+        built.payload = record.payload.as_deref();
+        let delivery = self.producer.send_result(built).map_err(|(error, _)| {
+            if matches!(
+                error,
+                KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull)
+            ) {
+                EnqueueError::Full(error.into())
+            } else {
+                EnqueueError::Failed(error.into())
+            }
+        })?;
+        Ok(async move {
+            let delivery = delivery
+                .await
+                .map_err(|_| KafkaError::Canceled)?
+                .map_err(|(error, _)| error)?;
             Ok((delivery.partition, delivery.offset))
         })
     }
