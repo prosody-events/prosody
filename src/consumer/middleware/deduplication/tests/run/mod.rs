@@ -137,7 +137,7 @@ fn prop_fold_pulls_after_each_settled_call() {
 #[test]
 fn drain_during_the_call_transition_starts_no_call() -> Result<()> {
     paused(async {
-        for known in [0, 1] {
+        for known in [1, 0] {
             let steps = vec![Step::Pass, Step::DrainInTransition];
             drained_once(&Case { steps, known }).await?;
         }
@@ -191,9 +191,9 @@ fn drain_during_a_later_read_starts_no_call() -> Result<()> {
 async fn drained_once(case: &Case) -> Result<()> {
     let (log, shape) = run(case).await?;
     let calls = log.iter().filter(|event| matches!(event, Event::Call(..)));
-    ensure!(calls.count() == 1, "a drained run made the calls {log:?}");
+    ensure!(calls.count() == 1, "{case:?} made the calls {log:?}");
     let cut = Shape::Ended(1, Some(Stopped::Cut(Cut::Draining)));
-    ensure!(shape == cut, "a drained run ended as {shape:?}");
+    ensure!(shape == cut, "{case:?} ended as {shape:?}");
     Ok(())
 }
 

@@ -30,6 +30,10 @@
 //!   either wait. So the fold checks for a drain again after the transition,
 //!   which is the last wait of the fold before a call.
 //!
+//! A drain never stops a call that the fold handed to the layers below it.
+//! That call finishes, also when it first waits for a scheduler permit. The
+//! fold itself abandons a run before its head call.
+//!
 //! The calls that ran before a cut settle, and the rest starts a new attempt.
 //! Each call takes the dedup id of its record, and the gate stages the ids of
 //! the calls that returned. Then the fold ends the attempt of those calls,
