@@ -258,9 +258,10 @@ impl Broker {
         self.log.early.load(Ordering::SeqCst)
     }
 
-    /// Fails each later commit with an unknown outcome.
-    pub(super) fn fail_commits(&self) {
-        self.log.failing.store(true, Ordering::SeqCst);
+    /// Fails each later commit with an unknown outcome while `failing` is
+    /// set. The flag is in the log, so a restarted broker keeps it.
+    pub(crate) fn fail_commits(&self, failing: bool) {
+        self.log.failing.store(failing, Ordering::SeqCst);
     }
 
     /// Fails the next enqueue of a record with `error`, once.

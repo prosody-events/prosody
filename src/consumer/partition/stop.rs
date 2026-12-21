@@ -1,4 +1,4 @@
-//! The stop of a partition whose pending transactional batch cannot finish.
+//! The stop of a partition whose transactional batch cannot finish.
 
 use std::fmt::Display;
 use std::pin::pin;
@@ -9,11 +9,12 @@ use tracing::error;
 
 use crate::{Partition, Topic};
 
-/// The stop of one partition assignment. A recovery that cannot finish the
-/// pending transactional batch of the partition sets it. The partition then
-/// processes no events until its next assignment, and the batch stays for
-/// the next owner. Its heartbeat never beats again, so the stall detection
-/// reports it.
+/// The stop of one partition assignment. A recovery that fails sets it. It
+/// fails when it cannot finish the pending transactional batch of an earlier
+/// owner, and when the coordinator stopped the partition after a batch of
+/// this assignment gave up. The partition then processes no events until its
+/// next assignment, and the batch stays for the next owner. Its heartbeat
+/// never beats again, so the stall detection reports it.
 ///
 /// **Invariant:** a set stop stays set. Each dispatch reads it before its
 /// admission, so no event admits after the stop. The partition loop takes no
@@ -48,9 +49,9 @@ impl Stop {
             error!(
                 topic = %self.topic,
                 partition = self.partition,
-                "Prosody cannot finish the pending transactional batch of the partition: \
-                 {error:#}. The partition processes no events until its next assignment, and the \
-                 batch stays for the next owner. Inspect the batch."
+                "Prosody stops the partition: {error:#}. The partition processes no more events \
+                 in this assignment. The stall detection reports it, and the next owner finishes \
+                 a pending transactional batch. If the next owner stops too, inspect the batch."
             );
         }
         self.notify.notify_waiters();

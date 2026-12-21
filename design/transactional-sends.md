@@ -360,7 +360,9 @@ After the decision, never return a failure to handler retry.
 
 Bound each blocking call and keep it off Tokio workers. A caller timeout
 cannot release a lease while a blocking call still uses the producer.
-If a promotion fails after the decision, recover before new dispatch.
+If a step fails after the decision, stop the partition. The next owner
+recovers before its first dispatch. A member that gives up before the
+decision stops the partition too, so its key keeps offset order.
 
 ### Context commits
 

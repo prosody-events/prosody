@@ -1,9 +1,10 @@
 //! The ready runs of several keys of one partition share one batch: one
 //! Kafka transaction and one decision. A batch that fails before its
 //! decision releases its other members, and they publish in a later batch
-//! with no second handler call. A member that holds its promotion holds the
-//! Kafka commit of the batch. A batch whose Kafka commit fails keeps its
-//! decision, and the next batch makes none.
+//! with no second handler call. A member that gives up its decision stops
+//! the partition. A member that holds its promotion holds the Kafka commit
+//! of the batch. A batch whose Kafka commit fails keeps its decision, and the
+//! next batch makes none.
 //!
 //! Each test holds the first lease or the first commit of the partition, so
 //! the later members join while it waits.
@@ -143,6 +144,50 @@ fn a_failed_member_releases_the_others() -> Result<()> {
     })
 }
 
+/// A member that gives up its decision stops the partition. Member 1 fails
+/// after its records arrived, so member 0 joins a later batch. The client
+/// loses the partition before that batch begins, so member 0 gives up with
+/// one handler call and leaves its source uncommitted.
+#[test]
+fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let begins = broker.hold_begins().await;
+        let aborts = broker.hold_aborts().await;
+        let mut dispatch =
+            Dispatch::start(Setup::new("tx_batches_gives_up", broker.clone())).await?;
+        let others = join(&dispatch, 2, Some(1)).await?;
+        let aborting = broker.aborting();
+        drop(begins);
+        timeout(GUARD, aborting)
+            .await
+            .map_err(|_| eyre!("the first batch never aborted"))?;
+
+        // The abort releases member 0, and the later batch waits to begin.
+        let begins = broker.hold_begins().await;
+        drop(aborts);
+        dispatch.placed(3).await?;
+        dispatch.owner.revoke();
+        drop(begins);
+
+        let handled = finish(&mut dispatch, others).await?;
+        ensure!(
+            handled.first() == Some(&1),
+            "the handler calls are {handled:?}"
+        );
+        ensure!(
+            dispatch.tracker.watermark().is_none(),
+            "the source of member 0 committed"
+        );
+        ensure!(
+            dispatch.coordinator.inner().stopped(),
+            "the coordinator stop is false after member 0 gave up"
+        );
+        Ok(())
+    })
+}
+
 /// Batch A fails its Kafka commit while batch B of another key waits for
 /// it. B sends, but it makes no decision, and its transaction aborts. B
 /// restores its staged cells. The row keeps the decision of A for recovery,
@@ -161,7 +206,7 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
             .map_err(|_| eyre!("batch A never reached its promotion"))?;
         let (later, _) = dispatch.other(&key(1), event(1)?, None).await?;
         dispatch.placed(2).await?;
-        broker.fail_commits();
+        broker.fail_commits(true);
         gate.release();
 
         dispatch.abandoned().await?;

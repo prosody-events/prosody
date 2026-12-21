@@ -17,7 +17,7 @@ use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
-use crate::timers::store::{SegmentVersion, TriggerStore};
+use crate::timers::store::TriggerStore;
 use std::error::Error;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -43,8 +43,9 @@ pub(crate) enum Sending<F: Factory> {
 ///
 /// **Invariant:** the coordinator exists only after recovery succeeded. Until
 /// then, each prepare fails, so no new decision can replace the pending one.
-/// A later recovery runs only when a batch lost the writer, and it refills
-/// the writer before the next decide.
+/// Recovery runs at most once in an assignment, before the first dispatch. So
+/// no member of a batch promotes, and no delivery of a timer runs, while
+/// recovery finishes that batch.
 pub(crate) struct Recovering<F: Factory, O, P, S> {
     parts: Arc<Parts<F, O, P, S>>,
 }
@@ -108,9 +109,8 @@ where
 }
 
 /// The first call recovers the partition. A later call costs one load for a
-/// partition that is not selected, and one atomic load for a selected one
-/// whose writer is in its slot. Only a batch that lost the writer makes it
-/// recover again.
+/// partition that is not selected, and one more atomic load for a selected
+/// one. It fails when the coordinator stopped the partition.
 impl<F, O, P, S, C, D> Recover<C, D> for Recovering<F, O, P, S>
 where
     F: Factory,
@@ -130,6 +130,13 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
+        match parts.recovered.get() {
+            Some(Some(coordinator)) if coordinator.stopped() => {
+                return Err(RecoveryError::Stopped);
+            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
         let transactions = match &parts.sending {
             Sending::NoProducer => None,
             Sending::Unselected(transactions) | Sending::Selected(transactions) => {
@@ -141,10 +148,7 @@ where
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
-            version: match parts.recovered.get() {
-                None => timers.version(),
-                Some(_) => SegmentVersion::V6,
-            },
+            version: timers.version(),
             keyed: Keyed {
                 cell,
                 registry: &parts.registry,
@@ -153,14 +157,7 @@ where
                 timers,
             },
         };
-        let recover = || recovery.recover(parts.store.clone(), parts.segment);
-
-        match parts.recovered.get() {
-            Some(Some(coordinator)) => return coordinator.refill(recover).await,
-            Some(None) => return Ok(()),
-            None => {}
-        }
-        let writer = recover().await?;
+        let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
         let coordinator = match &parts.sending {
             Sending::Selected(transactions) => Some(Coordinator::new(
                 transactions.clone(),

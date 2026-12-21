@@ -23,8 +23,8 @@ use crate::consumer::{DemandType, EventHandler};
 use crate::coordinator::Coordinator;
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Update};
-use crate::error::{ErrorCategory, RetryAlert};
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
+use crate::error::ErrorCategory;
 use crate::producer::transaction::Transactions;
 use crate::state::StateName;
 use crate::state::tests::support::Hold;
@@ -116,6 +116,8 @@ pub(super) struct Dispatch {
     /// here.
     pub(super) outbox: Model,
     pub(super) coordinator: Tx,
+    /// The owner of the partition, which a test can revoke.
+    pub(super) owner: Owner,
     pub(super) handle: JoinHandle<()>,
 }
 
@@ -181,7 +183,7 @@ impl Dispatch {
         let coordinator = Watched::new(
             coordinator(
                 transactions,
-                owner,
+                owner.clone(),
                 decisions.clone(),
                 segment,
                 WINDOW,
@@ -239,6 +241,7 @@ impl Dispatch {
             writer,
             outbox,
             coordinator,
+            owner,
             handle,
         })
     }
@@ -324,20 +327,6 @@ impl Dispatch {
         let (_, pending) =
             DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
         Ok(pending)
-    }
-
-    /// Recovers the segment row in place of the recovery of a partition: it
-    /// checks that the row holds a decision, and clears it.
-    pub(super) async fn recover(&self) -> Result<DecisionWriter<Decisions>> {
-        let (writer, pending) =
-            DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
-        ensure!(
-            matches!(pending, Pending::Decided(_)),
-            "recovery found no decision"
-        );
-        Ok(writer
-            .write(Update::CLEAR, &RetryAlert::default(), || false)
-            .await?)
     }
 
     /// Checks that no part of the event is visible at `moment`: the broker

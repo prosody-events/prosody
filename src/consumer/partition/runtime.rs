@@ -251,7 +251,6 @@ where
 
     // The pending batch of an earlier owner finishes before the first
     // admission. A revoke stops recovery, and the next owner recovers again.
-    // A batch that loses its writer later recovers before the next admission.
     // The heartbeat starts first, so the stall detection reports a recovery
     // that does not end.
     let heartbeat = heartbeats.register("event processor");
