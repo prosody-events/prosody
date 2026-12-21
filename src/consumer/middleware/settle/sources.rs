@@ -185,18 +185,14 @@ pub(super) async fn record_completed<L: StateLifecycle>(
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<Recorded> {
-    if let Some((persisted, returned)) = completed {
-        // The ids borrow `returned`, so the match ends before the note moves it.
-        let all = match returned.unrecorded() {
-            Some((markers, count)) => {
-                Some(record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?)
-            }
-            None => None,
-        };
-        if let Some(all) = all {
-            lifecycle.attempt_view().run_view().recorded(returned, all);
-        }
-    }
+    let Some((persisted, returned)) = completed else {
+        return Some(Recorded(()));
+    };
+    let Some((markers, count)) = returned.unrecorded() else {
+        return Some(Recorded(()));
+    };
+    let all = record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
+    lifecycle.attempt_view().run_view().recorded(returned, all);
     Some(Recorded(()))
 }
 

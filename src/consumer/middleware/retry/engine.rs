@@ -212,9 +212,7 @@ impl<T> RetryHandler<T> {
             // Shutdown returns Abort *without* firing apply_abort here — the
             // outer layer will fire the inner's after_abort exactly once for
             // this final attempt.
-            // An event that recovery owns abandons too, so no handler call
-            // runs for it after a decision write.
-            if current.is_shutdown() || recovery_owns(&current) {
+            if current.is_shutdown() {
                 return (Resolution::Abort(error), current);
             }
 
@@ -256,6 +254,13 @@ impl<T> RetryHandler<T> {
                     // counts as transient.
                     let expired = current.clone();
                     current = next_attempt(current).await;
+                    // The reset waited for each step of the failed attempt,
+                    // also a commit that gave the event to recovery after its
+                    // decision write. Such an event abandons, so no handler
+                    // call runs for it again.
+                    if recovery_owns(&current) {
+                        return (Resolution::Abort(error), current);
+                    }
                     apply_abort(expired, error).await;
                 }
                 ErrorCategory::Permanent => {

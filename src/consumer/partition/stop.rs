@@ -12,7 +12,8 @@ use crate::{Partition, Topic};
 /// The stop of one partition assignment. A recovery that cannot finish the
 /// pending transactional batch of the partition sets it. The partition then
 /// processes no events until its next assignment, and the batch stays for
-/// the next owner.
+/// the next owner. Its heartbeat never beats again, so the stall detection
+/// reports it.
 ///
 /// **Invariant:** a set stop stays set. Each dispatch reads it before its
 /// admission, so no event admits after the stop. The partition loop takes no

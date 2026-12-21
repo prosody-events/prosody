@@ -1,13 +1,21 @@
 //! The coordinator of one source partition over the broker of the test.
 
 use super::{Broker, Owner};
+use crate::SegmentId;
+use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::{Coordinator, Destinations, Settings};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::producer::transaction::{Factory, TransactionConfiguration, Transactions};
+use crate::state::manager::Recover;
+use crate::state::store::CellStore;
+use crate::timers::TimerManager;
 use crate::timers::duration::CompactDuration;
+use crate::timers::store::TriggerStore;
 use color_eyre::eyre::{Result, ensure};
+use std::convert::Infallible;
+use std::future::{Future, ready};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,4 +53,28 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         segment,
         settings,
     ))
+}
+
+/// A coordinator of a test starts over the writer of an idle row, so it has
+/// no batch to recover. Production recovers through
+/// [`Recovering`](crate::recovery::Recovering).
+impl<F, O, S, C, D> Recover<C, D> for Coordinator<F, O, S>
+where
+    F: Factory,
+    O: Send + Sync,
+    S: DecisionStore,
+    C: CellStore,
+    D: DeduplicationStore,
+{
+    type Error = Infallible;
+
+    fn recover<'a, T: TriggerStore>(
+        &'a self,
+        _cell: &'a C,
+        _segment: SegmentId,
+        _dedup: &'a D,
+        _timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a {
+        ready(Ok(()))
+    }
 }

@@ -18,14 +18,10 @@ use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::{SegmentVersion, TriggerStore};
-use std::convert::Infallible;
 use std::error::Error;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
-
-/// The coordinator of a partition.
-type Inner<F, O, S> = Coordinator<F, O, S>;
 
 /// The transactional producers of a client, and whether the handlers of
 /// one source partition send through them.
@@ -64,7 +60,7 @@ struct Parts<F: Factory, O, P, S> {
     registry: Arc<CollectionDefRegistry>,
     /// Set by the first recovery that succeeds: the coordinator of a
     /// selected partition, and `None` for any other partition.
-    recovered: OnceLock<Option<Inner<F, O, S>>>,
+    recovered: OnceLock<Option<Coordinator<F, O, S>>>,
 }
 
 impl<F: Factory, O, P, S> Clone for Recovering<F, O, P, S> {
@@ -106,7 +102,7 @@ where
     }
 
     /// The coordinator of a selected partition, after recovery succeeded.
-    fn coordinator(&self) -> Option<&Inner<F, O, S>> {
+    fn coordinator(&self) -> Option<&Coordinator<F, O, S>> {
         self.parts.recovered.get()?.as_ref()
     }
 }
@@ -183,29 +179,6 @@ where
     }
 }
 
-/// A coordinator starts over the writer of an idle row, so it has no batch
-/// to recover.
-impl<F, O, S, C, D> Recover<C, D> for Coordinator<F, O, S>
-where
-    F: Factory,
-    O: Send + Sync,
-    S: DecisionStore,
-    C: CellStore,
-    D: DeduplicationStore,
-{
-    type Error = Infallible;
-
-    fn recover<'a, T: TriggerStore>(
-        &'a self,
-        _cell: &'a C,
-        _segment: SegmentId,
-        _dedup: &'a D,
-        _timers: &'a TimerManager<T>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a {
-        ready(Ok(()))
-    }
-}
-
 /// Each method that takes a transaction or a batch delegates to the
 /// coordinator. Only the coordinator creates them, so it exists.
 impl<F, O, P, S> Transactional for Recovering<F, O, P, S>
@@ -215,10 +188,10 @@ where
     P: Send + Sync + 'static,
     S: DecisionStore + Clone,
 {
-    type Committed = <Inner<F, O, S> as Transactional>::Committed;
-    type Decided = <Inner<F, O, S> as Transactional>::Decided;
-    type Error = Unrecovered<<Inner<F, O, S> as Transactional>::Error>;
-    type Prepared = <Inner<F, O, S> as Transactional>::Prepared;
+    type Committed = <Coordinator<F, O, S> as Transactional>::Committed;
+    type Decided = <Coordinator<F, O, S> as Transactional>::Decided;
+    type Error = Unrecovered<<Coordinator<F, O, S> as Transactional>::Error>;
+    type Prepared = <Coordinator<F, O, S> as Transactional>::Prepared;
 
     fn call_limit(&self) -> Option<Weight> {
         self.coordinator()?.call_limit()
