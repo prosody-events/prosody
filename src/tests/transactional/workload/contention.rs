@@ -91,6 +91,7 @@ impl Lanes {
             case: Case {
                 records,
                 pad: 0,
+                rest: 0,
                 call: self.call,
             },
             lane,

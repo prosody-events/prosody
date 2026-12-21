@@ -30,6 +30,7 @@ mod dispatch;
 mod lanes;
 mod member;
 mod reader;
+mod resend;
 mod tests;
 
 /// The bytes of one decision pointer: the destination index, the partition,
@@ -56,6 +57,8 @@ pub(super) struct Case {
     pub(super) records: usize,
     /// The padding bytes of each output value.
     pub(super) pad: usize,
+    /// The extra padding bytes of the last output value.
+    pub(super) rest: usize,
     /// The call limit of the client. The client settings
     /// `max_transactional_sends_per_call` and
     /// `max_transactional_bytes_per_call` set it.
@@ -70,6 +73,7 @@ impl Case {
     pub(super) const CORNER: Self = Self {
         records: CANDIDATE.records,
         pad: 768,
+        rest: 0,
         call: CANDIDATE,
     };
     /// One record over the default call limit. Admission rejects it before
@@ -85,6 +89,7 @@ impl Case {
         Self {
             records,
             pad: 0,
+            rest: 0,
             call,
         }
     }

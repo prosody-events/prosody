@@ -40,7 +40,7 @@ pub use kafka::{
     LoaderConfiguration,
 };
 #[cfg(test)]
-pub(crate) use kafka::{Outcome, OutcomeError, RawRecord, Reason, Replay, Targets};
+pub(crate) use kafka::{Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Replay, Targets};
 pub use memory::{MemoryLoader, MemoryLoaderError};
 
 #[derive(Clone, Copy)]

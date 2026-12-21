@@ -9,8 +9,10 @@
 //! decision.
 
 use crate::batch::{EnqueueError, Record};
+use crate::coordinator::DestinationError;
+use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Failure, Member, SendError};
-use crate::{Offset, Partition};
+use crate::{Offset, Partition, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::Future;
@@ -139,6 +141,14 @@ impl<F: Factory> Factory for Timed<F> {
     fn source_system(&self) -> &str {
         self.factory.source_system()
     }
+
+    fn verify(
+        &self,
+        topic: Topic,
+        window: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
+        self.factory.verify(topic, window)
+    }
 }
 
 impl<M: Member> Member for TimedMember<M> {
@@ -186,5 +196,18 @@ impl<M: Member> Member for TimedMember<M> {
     > {
         self.enqueued(record.bytes(&self.source_system));
         self.member.enqueue(record, span)
+    }
+
+    fn resend<'a>(
+        &'a self,
+        record: &'a RawRecord,
+        span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    > {
+        let length = |bytes: &Option<Box<[u8]>>| bytes.as_deref().map_or(0, <[u8]>::len);
+        self.enqueued(length(&record.key) + length(&record.payload));
+        self.member.resend(record, span)
     }
 }

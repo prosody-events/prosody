@@ -99,7 +99,7 @@ pub(super) struct Writer {
 
 /// The client factory of transactional producers, which writes the source
 /// system and trace headers of each record.
-type Factory = KafkaFactory<JsonCodec>;
+pub(super) type Factory = KafkaFactory<JsonCodec>;
 
 /// The transactional producers of one client.
 pub(super) type Pool = Arc<Transactions<Timed<Factory>>>;
@@ -156,8 +156,14 @@ impl FallibleHandler for Writer {
         index.set(ENTRY, count).await.map_err(failed)?;
 
         let pad = Value::from("x".repeat(self.case.pad));
+        let last = Value::from("x".repeat(self.case.pad + self.case.rest));
         for n in 0..self.case.records {
-            let payload = json!({ "n": n, "pad": pad.clone() });
+            let padding = if n + 1 == self.case.records {
+                &last
+            } else {
+                &pad
+            };
+            let payload = json!({ "n": n, "pad": padding.clone() });
             context
                 .send(self.destination, &output_key(self.lane, n), payload)
                 .map_err(failed)?;
@@ -392,24 +398,28 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
     decisions: &Counted<S>,
     segment: SegmentKey,
 ) -> Result<Coordinator<Timed<Factory>, Owner, Counted<S>>> {
-    let destination = Destination { name: topic };
     let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
     if pending != Pending::Idle {
         return Err(eyre!("the segment row is not idle"));
     }
-    let settings = Settings {
-        destinations: Arc::from([destination]),
-        version: Arc::from("v1"),
-        window: CompactDuration::new(WINDOW),
-        limits,
-    };
     Ok(Coordinator::new(
         transactions,
         Owner::default(),
         writer,
         segment,
-        settings,
+        settings(limits, topic),
     ))
+}
+
+/// The coordinator settings of every owner of a workload partition under
+/// `limits` that publishes to `topic`.
+pub(super) fn settings(limits: Limits, topic: Topic) -> Settings {
+    Settings {
+        destinations: Arc::from([Destination { name: topic }]),
+        version: Arc::from("v1"),
+        window: CompactDuration::new(WINDOW),
+        limits,
+    }
 }
 
 /// Waits for the dispatch `handle` under the hang-guard.
