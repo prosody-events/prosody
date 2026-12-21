@@ -8,6 +8,7 @@
 //! only after the decision and both promotions, so the abort follows the
 //! decision.
 
+use super::super::fixture::GUARD;
 use crate::batch::{EnqueueError, Record};
 use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
@@ -18,7 +19,9 @@ use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::Span;
 
 /// A factory whose producers report to one [`Probe`].
@@ -46,6 +49,10 @@ pub(super) struct Probe {
     abort_next: AtomicBool,
     /// The transactions that ended, in end order.
     ended: Mutex<Vec<Transaction>>,
+    /// The next commit waits until its sender sends or drops.
+    hold: Mutex<Option<Receiver<()>>>,
+    /// Notified when a held commit starts to wait.
+    committing: Notify,
 }
 
 /// One transaction of a producer.
@@ -94,6 +101,19 @@ impl Probe {
     /// The transactions that ended, in end order.
     pub(super) fn ended(&self) -> Vec<Transaction> {
         self.ended.lock().clone()
+    }
+
+    /// Holds the next commit open until the returned sender sends or drops,
+    /// or until the hang-guard passes.
+    pub(super) fn hold_commit(&self) -> SyncSender<()> {
+        let (release, held) = sync_channel(1);
+        *self.hold.lock() = Some(held);
+        release
+    }
+
+    /// Completes when a held commit waits.
+    pub(super) async fn committing(&self) {
+        self.committing.notified().await;
     }
 }
 
@@ -166,6 +186,12 @@ impl<M: Member> Member for TimedMember<M> {
             self.aborted.store(true, Ordering::SeqCst);
             self.end(End::Injected);
             return Err(Failure::Abortable(KafkaError::Canceled));
+        }
+        let held = self.probe.hold.lock().take();
+        if let Some(held) = held {
+            self.probe.committing.notify_one();
+            // A timeout lets the commit go on, and the caller's guard fails.
+            let _released = held.recv_timeout(GUARD);
         }
         let committed = self.member.commit();
         let end = if committed.is_ok() {

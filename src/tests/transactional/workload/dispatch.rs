@@ -55,10 +55,10 @@ use tokio::{pin, select};
 use uuid::Uuid;
 
 /// The key of the source event and of its state.
-const KEY: &str = "test-key";
+pub(super) const KEY: &str = "test-key";
 
 /// The event of the dispatch.
-const EVENT: u128 = 11;
+pub(super) const EVENT: u128 = 11;
 
 /// The source system of the workload records.
 const SOURCE: &str = "tx-workload";
@@ -447,7 +447,7 @@ fn producer() -> Result<ProducerConfiguration> {
 }
 
 /// The state change of the call of `case`.
-fn call(case: Case) -> Call {
+pub(super) fn call(case: Case) -> Call {
     let count = json!(case.records);
     Call {
         key: KEY.to_owned(),
@@ -464,7 +464,7 @@ pub(super) fn output_key(lane: usize, n: usize) -> String {
 }
 
 /// The resident memory of this process, in KiB.
-fn rss() -> Result<u64> {
+pub(super) fn rss() -> Result<u64> {
     let output = block_in_place(|| {
         Command::new("ps")
             .args(["-o", "rss=", "-p", &id().to_string()])
