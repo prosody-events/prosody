@@ -1,23 +1,20 @@
 //! The admission rule at each boundary, at equality and one unit over.
 
-use super::{Admission, Admitted, Limits, Size};
+use super::{Admission, Admitted, Size, admit};
 use crate::Topic;
-use crate::batch::held::Weight;
-use crate::decision::limits::DESTINATIONS;
-use color_eyre::eyre::{Result, ensure, eyre};
+use crate::decision::limits::{Budget, DESTINATIONS, Limits, TRANSACTION};
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
 
-/// The target of the boundary cases: small, so each count is cheap to build.
-const TARGET: Weight = Weight {
-    records: 8,
-    bytes: 800,
-};
+/// The grouping target.
+const TARGET: Budget = TRANSACTION;
 
-/// The call limit of the boundary cases, above the target in both counts.
-const CALL: Weight = Weight {
-    records: 20,
-    bytes: 5_000,
+/// The call limit of the boundary cases: 10,000 records, the release
+/// requirement, and twice the target bytes.
+const CALL: Budget = Budget {
+    records: 10_000,
+    bytes: 2 * TRANSACTION.bytes,
 };
 
 /// What admission must do, by name, so a failure message reads well.
@@ -29,11 +26,10 @@ enum Outcome {
     Join,
 }
 
-/// A batch and a run whose counts sit near the limits, and the limits.
+/// A batch and a run whose counts sit near the limits, and the call limit.
 #[derive(Clone, Debug)]
 struct Case {
-    target: Weight,
-    call: Weight,
+    call: Budget,
     /// The records, bytes, and topics of the batch. Its topics are `b0`,
     /// `b1`, and so on.
     batch: (usize, usize, usize),
@@ -46,13 +42,10 @@ struct Case {
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let pick = |g: &mut Gen, values: &[usize]| *g.choose(values).unwrap_or(&0);
-        let target = Weight {
-            records: 1 + usize::arbitrary(g) % 16,
-            bytes: 1 + usize::arbitrary(g) % 2_000,
-        };
-        let call = Weight {
-            records: target.records + pick(g, &[0, 1, 7]),
-            bytes: target.bytes + pick(g, &[0, 1, 900]),
+        let target = TARGET;
+        let call = Budget {
+            records: target.records + pick(g, &[0, 1, 8_976]),
+            bytes: target.bytes + pick(g, &[0, 1, target.bytes]),
         };
         // Each count is zero, one, or a limit with one unit less or more.
         let near = |g: &mut Gen, limits: [usize; 2]| {
@@ -72,7 +65,6 @@ impl Arbitrary for Case {
         );
         let shared = usize::arbitrary(g) % (1 + run.2.min(batch.2));
         Self {
-            target,
             call,
             batch,
             run,
@@ -93,7 +85,7 @@ impl Case {
     /// What admission must do, from the limits as the design states them.
     fn expected(&self) -> Outcome {
         let (batch, run) = self.topics();
-        let within = |(records, bytes): (usize, usize), topics: usize, limit: Weight| {
+        let within = |(records, bytes): (usize, usize), topics: usize, limit: Budget| {
             records <= limit.records && bytes <= limit.bytes && topics <= DESTINATIONS
         };
         let alone = (self.run.0, self.run.1);
@@ -101,9 +93,9 @@ impl Case {
         let joined = (self.batch.0 + self.run.0, self.batch.1 + self.run.1);
         if !within(alone, self.run.2, self.call) {
             Outcome::Reject
-        } else if !within(alone, self.run.2, self.target) {
+        } else if !within(alone, self.run.2, TARGET) {
             Outcome::Alone
-        } else if !within(joined, union.len(), self.target) {
+        } else if !within(joined, union.len(), TARGET) {
             Outcome::Queue
         } else {
             Outcome::Join
@@ -122,12 +114,11 @@ fn prop_admission_follows_the_limits() {
 
 fn check(case: &Case) -> TestResult {
     let result = (|| {
-        let limits = Limits::new(case.target, case.call)
-            .ok_or_else(|| eyre!("the target exceeds the call"))?;
+        let limits = Limits::new(case.call)?;
         let (batch, run) = case.topics();
         let batch = size(case.batch.0, case.batch.1, batch);
         let run = size(case.run.0, case.run.1, run);
-        let admitted = limits.admit(&batch, run.clone());
+        let admitted = admit(limits, &batch, run.clone());
         let expected = case.expected();
         ensure!(
             outcome(&admitted) == expected,
@@ -151,8 +142,8 @@ fn check(case: &Case) -> TestResult {
 /// combination with a batch.
 #[test]
 fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
-    let limits = Limits::new(TARGET, CALL).ok_or_else(|| eyre!("the target exceeds the call"))?;
-    let empty = Size::default();
+    let limits = Limits::new(CALL)?;
+    let empty = size(0, 0, Vec::new());
     let one = |count: usize, prefix| (0..count).map(move |at| topic(prefix, at)).collect();
     let cases = [
         // The call limit, alone.
@@ -189,7 +180,7 @@ fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
         ),
     ];
     for (batch, run, expected) in cases {
-        let admitted = limits.admit(batch, run.clone());
+        let admitted = admit(limits, batch, run.clone());
         ensure!(
             outcome(&admitted) == expected,
             "{run:?} alone gave {admitted:?}, not {expected:?}"
@@ -210,22 +201,13 @@ fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
         (size(1, 1, one(DESTINATIONS - 1, "b")), Outcome::Join),
     ];
     for (run, expected) in combined {
-        let admitted = limits.admit(&batch, run.clone());
+        let admitted = admit(limits, &batch, run.clone());
         ensure!(
             outcome(&admitted) == expected,
             "{run:?} after {batch:?} gave {admitted:?}, not {expected:?}"
         );
     }
     Ok(())
-}
-
-/// A call limit below the target in either count is no limit.
-#[test]
-fn a_call_limit_below_the_target_is_refused() {
-    let below = |records, bytes| Limits::new(TARGET, Weight { records, bytes }).is_none();
-    assert!(below(TARGET.records - 1, TARGET.bytes));
-    assert!(below(TARGET.records, TARGET.bytes - 1));
-    assert!(!below(TARGET.records, TARGET.bytes));
 }
 
 /// The name of `admission`.
@@ -241,7 +223,7 @@ fn outcome(admission: &Admission) -> Outcome {
 /// The size of `records` records of `bytes` bytes in all, to `topics`.
 fn size(records: usize, bytes: usize, topics: Vec<Topic>) -> Size {
     Size {
-        weight: Weight { records, bytes },
+        budget: Budget { records, bytes },
         topics: topics.into_iter().collect(),
     }
 }

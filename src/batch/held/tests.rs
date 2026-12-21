@@ -95,10 +95,10 @@ impl Arbitrary for Trace {
 /// when the layer started, and clears the refusal.
 #[test]
 fn prop_calls_count_their_sends_within_the_limit() {
-    QuickCheck::new().quickcheck(check as fn(Trace) -> TestResult);
+    QuickCheck::new().quickcheck((|trace| check(&trace)) as fn(Trace) -> TestResult);
 }
 
-fn check(trace: Trace) -> TestResult {
+fn check(trace: &Trace) -> TestResult {
     let mut held = HeldWork::default();
     let mut call = CallModel::default();
     let mut source = 0_u128;

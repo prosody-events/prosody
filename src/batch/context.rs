@@ -2,7 +2,7 @@
 
 use super::BatchAccessError;
 use super::gate::CallScope;
-use super::held::{CALL_LIMIT, HeldWork, Outbox, Record};
+use super::held::{HeldWork, Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
@@ -86,7 +86,7 @@ impl<C: EventContext, O> HoldingContext<C, O> {
     {
         let session = self.session().map_err(|_| BatchAccessError::Terminated)?;
         let limit =
-            (session.transactional().selected()).then(|| (CALL_LIMIT, self.outbox.bytes(&record)));
+            (session.transactional().call_limit()).map(|limit| (limit, self.outbox.bytes(&record)));
         session
             .attempt_view()
             .held_work(|held| held.push(record, limit))?

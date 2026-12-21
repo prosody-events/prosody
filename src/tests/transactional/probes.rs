@@ -3,7 +3,7 @@
 //! counts prepares and signals each awaited abort.
 
 use super::broker::Owner;
-use crate::batch::{CancelSignal, Sends};
+use crate::batch::{CancelSignal, Sends, Weight};
 use crate::coordinator::{Completes, Decide, SessionStage, Transactional};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
@@ -137,8 +137,8 @@ impl<T: Transactional> Transactional for Watched<T> {
     type Error = T::Error;
     type Prepared = T::Prepared;
 
-    fn selected(&self) -> bool {
-        self.inner.selected()
+    fn call_limit(&self) -> Option<Weight> {
+        self.inner.call_limit()
     }
 
     fn prepare<'a>(

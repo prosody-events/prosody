@@ -15,7 +15,7 @@ mod tests;
 
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
-pub(crate) use call::{CALL_LIMIT, Weight};
+pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 

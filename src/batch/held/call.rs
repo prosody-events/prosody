@@ -13,14 +13,6 @@ use xxhash_rust::xxh3::Xxh3Default;
 /// A call with more moves its counts into an index.
 const LISTED: usize = 64;
 
-/// The records and bytes that one call of a partition that sends
-/// transactionally can hold when the client sets no other limit. It equals
-/// the target of one transaction.
-pub(crate) const CALL_LIMIT: Weight = Weight {
-    records: 1_024,
-    bytes: 8 * 1024 * 1024,
-};
-
 /// A count of records and of their bytes. The bytes of a record are those of
 /// [`Outbox::bytes`](super::Outbox::bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
