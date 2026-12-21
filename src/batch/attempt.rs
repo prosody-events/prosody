@@ -12,6 +12,7 @@ use super::{CommitKind, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
+use crate::coordinator::Plan;
 use crate::error::ClassifyError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
@@ -168,8 +169,8 @@ where
     // stage fails an attempt that sends transactionally.
     let stage = Stage {
         rejects: !list.is_empty() || unflushed.transactional(context),
+        publish: Some(Plan::Attempt { later: list.len() }),
         start: || end_attempt(context, list),
-        publishes: true,
     };
     let failure =
         flush_all::<T, _, _, _, _>(&mut held, unflushed, facts, context, outbox, floor, stage)
@@ -224,7 +225,9 @@ where
             let stage = Stage {
                 start: || ready(StageStatus::Ready),
                 rejects: false,
-                publishes: ticket.kind == CommitKind::Whole,
+                publish: (ticket.kind == CommitKind::Whole).then_some(Plan::Commit {
+                    calls: ticket.calls,
+                }),
             };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);
             let failure = flush_all::<T, _, _, _, _>(
@@ -281,7 +284,7 @@ where
     let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publishes));
+    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publish));
     let phases = pin!(phases::<T, _, _, _>(
         held,
         facts,

@@ -109,6 +109,16 @@ fn client_limits() -> Result<()> {
         bytes: CLIENT.bytes,
     };
     assert_eq!(large.queue(), queue, "the queue of the candidate maximum");
+    let bytes = 128 * 1024 * 1024;
+    let wide = Limits::new(Budget {
+        records: TRANSACTION.records,
+        bytes,
+    })?;
+    let queue = Budget {
+        records: CLIENT.records,
+        bytes,
+    };
+    assert_eq!(wide.queue(), queue, "the queue of a call above 64 MiB");
     assert_eq!(call(10_000)?.queue().records, 10_000, "a queue of one call");
 
     for below in [

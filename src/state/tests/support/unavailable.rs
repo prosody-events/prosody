@@ -1,7 +1,7 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
 use crate::batch::{self, AttemptGate, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
-use crate::coordinator::{Completes, Transactional};
+use crate::coordinator::{Completes, Plan, Transactional};
 
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
@@ -315,9 +315,10 @@ where
     fn prepare<'a>(
         &'a self,
         sends: Sends,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<(), Infallible>> + Send + 'a, Sends> {
-        let prepare = ().prepare(sends, cancel)?;
+        let prepare = ().prepare(sends, self, plan, cancel)?;
         Ok(async move { prepare.await.map(drop) })
     }
 
@@ -329,6 +330,10 @@ where
 
     fn recovery_owns(&self) -> bool {
         false
+    }
+
+    fn planned_len(&self, _plan: Plan) -> usize {
+        0
     }
 
     fn decision_run(

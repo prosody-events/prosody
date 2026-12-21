@@ -1,11 +1,12 @@
 //! The capacity of one client for transactional records that wait for the
 //! end of their transaction.
 
-use super::SendError;
-use crate::batch::Record;
+use super::{Outgoing, SendError};
 use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
@@ -26,6 +27,10 @@ pub(super) struct Capacity {
     /// The source system of the client, which each record carries in a
     /// header.
     source_system: Arc<str>,
+    /// The count of the calls to [`Self::reserve`]. Tests read it to prove
+    /// that a refusal comes before any reservation.
+    #[cfg(test)]
+    pub(super) reservations: AtomicUsize,
 }
 
 /// The capacity that the runs of one transaction hold, and the part of it
@@ -54,6 +59,8 @@ impl Capacity {
             bytes: Arc::new(Semaphore::new(limit.bytes)),
             limit,
             source_system,
+            #[cfg(test)]
+            reservations: AtomicUsize::new(0),
         }
     }
 
@@ -67,7 +74,12 @@ impl Capacity {
     ///
     /// Returns [`CapacityError::Exceeded`] when the batch is larger than the
     /// whole capacity, and [`CapacityError::Closed`] after the client stops.
-    pub(super) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
+    pub(super) async fn reserve<R: Outgoing>(
+        &self,
+        records: &[R],
+    ) -> Result<Reservation, CapacityError> {
+        #[cfg(test)]
+        self.reservations.fetch_add(1, Ordering::SeqCst);
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
@@ -104,7 +116,7 @@ impl Reservation {
     ///
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
-    pub(super) fn consume(&mut self, records: &[Record]) -> Result<(), SendError> {
+    pub(super) fn consume<R: Outgoing>(&mut self, records: &[R]) -> Result<(), SendError> {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
@@ -126,13 +138,13 @@ impl Reservation {
     }
 }
 
-/// The budget of `records`. Its bytes are those of [`Record::bytes`].
-fn weight(records: &[Record], source_system: &str) -> Budget {
+/// The budget of `records`. Its bytes are those of [`Outgoing::size`].
+fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
     Budget {
         records: records.len(),
         bytes: records
             .iter()
-            .map(|record| record.bytes(source_system))
+            .map(|record| record.size(source_system))
             .sum(),
     }
 }

@@ -51,6 +51,19 @@ pub(super) const GUARD: Duration = Duration::from_mins(1);
 /// a store that can reject stages, over the memory store.
 pub(super) type Store = Cached<HoldingCellStore<FailingCellStore<MemoryCellStore>>>;
 
+/// The keyed state of the next owner of the segment of a [`Fixture`]. It
+/// shares the durable memory cells and the dedup store, as after a crash.
+pub(super) struct Restarted<'a> {
+    /// A cell store with a cold cache over the same cells.
+    pub(super) cell: Cached<MemoryCellStore>,
+    /// The collections of the fixture.
+    pub(super) registry: Arc<CollectionDefRegistry>,
+    /// The segment of the fixture.
+    pub(super) segment: Uuid,
+    /// The dedup store of the fixture.
+    pub(super) dedup: &'a MemoryDeduplicationStore,
+}
+
 /// Keyed-state sessions over the memory cell store for one fresh segment.
 pub(super) struct Fixture {
     store: Store,
@@ -205,6 +218,21 @@ impl Fixture {
     /// Whether the dedup store recorded event `event`.
     pub(super) async fn recorded(&self, event: u128) -> Result<bool> {
         Ok(self.dedup.exists(Uuid::from_u128(event)).await?)
+    }
+
+    /// The keyed state of a new owner of the segment: the dedup store and a
+    /// cell store over the same memory cells, with a cold cache in the fjall
+    /// keyspace `name`.
+    pub(super) fn restarted(&self, name: &str) -> Result<Restarted<'_>> {
+        Ok(Restarted {
+            cell: Cached::new(
+                test_db::cache(name)?,
+                MemoryCellStore::new(self.cells.clone()),
+            ),
+            registry: self.registry.clone(),
+            segment: self.segment,
+            dedup: &self.dedup,
+        })
     }
 
     /// The state key of `key` in the segment of the fixture.

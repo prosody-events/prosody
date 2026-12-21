@@ -69,6 +69,10 @@ pub mod prelude;
 pub mod producer;
 pub mod propagator;
 mod record;
+// Partition startup will call this module. Until then, only its tests compile
+// it, as with `crate::decision`.
+#[cfg(test)]
+mod recovery;
 pub mod requester {
     //! Request types.
 

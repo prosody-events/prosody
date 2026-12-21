@@ -240,14 +240,21 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     };
     let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
 
-    let oversized = transactions
-        .reserve(&[record(topic, "c", Some(capacity.bytes))])
-        .await;
-    ensure!(
-        matches!(oversized, Err(CapacityError::Exceeded)),
-        "an oversized batch got {:?}",
-        oversized.err()
-    );
+    // A batch one byte or one record over the whole capacity fails at once.
+    let bytes_over = [record(topic, "c", Some(capacity.bytes))];
+    let records_over = (0..=batch.len())
+        .map(|n| record(topic, &format!("o{n}"), None))
+        .collect::<Vec<_>>();
+    for over in [&bytes_over[..], &records_over[..]] {
+        ensure!(
+            matches!(
+                transactions.reserve(over).now_or_never(),
+                Some(Err(CapacityError::Exceeded))
+            ),
+            "a batch of {} records over the capacity did not fail at once",
+            over.len()
+        );
+    }
 
     let busy = transactions
         .requester(Owner::default())
@@ -269,11 +276,9 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     let Err(unreserved) = busy.send(run(0), drop).await else {
         bail!("a send exceeded its reservation");
     };
-    ensure!(
-        matches!(unreserved.error, SendError::Unreserved),
-        "{unreserved:?}"
-    );
-    unreserved.abort().await?;
+    let (error, aborted) = unreserved.abort().await;
+    ensure!(matches!(error, SendError::Unreserved), "{error:?}");
+    aborted?;
 
     let mut lease = waiting.await?;
     ensure!(script.created() == 1, "run A did not wait for the producer");
@@ -288,7 +293,7 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     let sent = lease.send(&batch, |placed| coordinates.push(placed)).await;
     match (end, sent) {
         (End::Full, Err(failed)) if matches!(failed.error, SendError::Kafka(_)) => {
-            failed.abort().await?;
+            failed.abort().await.1?;
         }
         (End::Commit | End::Abort | End::Drop, Ok(lease)) => {
             ensure!(

@@ -14,7 +14,9 @@ use tokio::time::sleep;
 
 use super::dispatch::{Services, build_message_stream};
 use super::strategy::Strategy;
-use super::{PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, metrics};
+use super::{
+    PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, Stop, metrics,
+};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
 use crate::consumer::middleware::deduplication::DedupIdentity;
@@ -226,6 +228,27 @@ async fn run_partition<T, D, S, M, P, Q>(
         return;
     };
 
+    let stop = Stop::new(partition_info.topic, partition_info.partition);
+    let services = Services {
+        shutdown_rx: &shutdown_rx,
+        timer_manager: &timer_manager,
+        state_manager: &state_manager,
+        stop: &stop,
+    };
+
+    // The pending batch of an earlier owner finishes before the first
+    // admission. A revoke stops recovery, and the next owner recovers again.
+    // A batch that loses its writer later recovers before the next admission.
+    let mut drain = shutdown_rx.clone();
+    tokio::select! {
+        recovered = services.recover() => {
+            if !recovered {
+                return;
+            }
+        }
+        _ = drain.wait_for(|phase| *phase >= ShutdownPhase::Draining) => return,
+    }
+
     spawn(metrics::run(
         timer_manager.clone(),
         group_id.clone(),
@@ -241,11 +264,6 @@ async fn run_partition<T, D, S, M, P, Q>(
         }
     };
 
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timer_manager,
-        state_manager: &state_manager,
-    };
     let identity = DedupIdentity {
         version: version.as_ref(),
         group_id: group_id.as_ref(),
@@ -258,7 +276,7 @@ async fn run_partition<T, D, S, M, P, Q>(
             services,
             identity,
             timer_spans,
-            select(message_events, timer_events),
+            select(message_events, timer_events).take_until(stop.wait()),
             heartbeats.register("event processor"),
         )
         .await;

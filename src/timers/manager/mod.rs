@@ -16,6 +16,8 @@
 //! The manager ensures timers survive restarts, supports distributed ownership,
 //! and provides at-least-once delivery semantics for timer events.
 
+mod inner;
+
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
@@ -27,6 +29,8 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
+#[cfg(test)]
+use crate::timers::store::SegmentVersion;
 use crate::timers::store::TriggerStore;
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
@@ -34,6 +38,7 @@ use crate::timers::{
 use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
+pub use inner::TimerManagerInner;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -68,23 +73,6 @@ pub struct TimerManagerConfig<T> {
 #[educe(Debug(bound = ""), Clone(bound()))]
 pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManagerInner<T>>);
 
-/// Internal shared state for the [`TimerManager`].
-///
-/// The bound `T: TriggerStore` is required because `scheduler` is typed on
-/// the store's error variant.
-pub struct TimerManagerInner<T: TriggerStore> {
-    /// Persistent trigger store. The manager writes trigger rows, and the
-    /// scheduler actor writes slab metadata with its own clone.
-    store: T,
-    /// In-memory scheduler actor handle. Owns slab metadata writes, slab
-    /// loading, slab cleanup, and the trigger queue.
-    scheduler: TriggerScheduler<T::Error>,
-    /// Partition-scoped telemetry sender for timer lifecycle events.
-    telemetry: TelemetryPartitionSender,
-    /// Consumer group ID used as the `source` field in telemetry events.
-    source: Arc<str>,
-}
-
 impl<T> TimerManager<T>
 where
     T: TriggerStore,
@@ -114,11 +102,16 @@ where
     {
         // Ensure the segment exists in persistent storage.
         let segment = get_or_create_segment(&config.store).await?;
+        #[cfg(test)]
+        let version = segment.version();
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
+        #[cfg(test)]
+        let manager = Self::assemble(config, scheduler, version);
+        #[cfg(not(test))]
         let manager = Self::assemble(config, scheduler);
         let cloned_manager = manager.clone();
 
@@ -144,12 +137,15 @@ where
     pub(in crate::timers) fn assemble(
         config: TimerManagerConfig<T>,
         scheduler: TriggerScheduler<T::Error>,
+        #[cfg(test)] version: SegmentVersion,
     ) -> Self {
         Self(Arc::new(TimerManagerInner {
             store: config.store,
             scheduler,
             telemetry: config.telemetry,
             source: config.source,
+            #[cfg(test)]
+            version,
         }))
     }
 
@@ -397,6 +393,26 @@ where
         self.0.telemetry.source()
     }
 
+    /// The segment version that the acquisition of the partition read.
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> SegmentVersion {
+        self.0.version
+    }
+
+    /// Writes `version` as the segment version. The value that
+    /// [`Self::version`] returns stays the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerManagerError::Store`] when the write fails.
+    #[cfg(test)]
+    pub(crate) async fn raise_version(
+        &self,
+        version: SegmentVersion,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        (self.0.store.update_segment_version(version).await).map_err(TimerManagerError::Store)
+    }
+
     /// Aborts a timer delivery, or its delivered attempt with `tag` that
     /// never fired.
     ///
@@ -451,43 +467,6 @@ where
             .remove(key, timer.time, timer.timer_type)
             .await
             .map(drop)
-    }
-}
-
-impl<T: TriggerStore> TimerManagerInner<T> {
-    /// Deletes the row of a timer and removes it from memory. Returns whether
-    /// it deleted the row: a delivery in progress keeps its row.
-    async fn remove(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        timer_type: TimerType,
-    ) -> Result<bool, TimerManagerError<T::Error>> {
-        let id = TriggerId::new(key, time, timer_type);
-        let Some(ticket) = self.scheduler.unschedule(id).await? else {
-            return Ok(false);
-        };
-        ticket
-            .run(self.store.remove_trigger(key, time, timer_type))
-            .await
-            .map_err(TimerManagerError::Store)?;
-        Ok(true)
-    }
-
-    /// Reports a scheduled timer to telemetry.
-    fn scheduled(&self, trigger: &Trigger) {
-        self.telemetry.timer_scheduled(
-            trigger.key.clone(),
-            trigger.time,
-            trigger.timer_type,
-            self.source.clone(),
-        );
-    }
-
-    /// Reports a cancelled timer to telemetry.
-    fn cancelled(&self, key: &Key, time: CompactDateTime, timer_type: TimerType) {
-        self.telemetry
-            .timer_cancelled(key.clone(), time, timer_type, self.source.clone());
     }
 }
 

@@ -328,5 +328,6 @@ async fn test_partition_manager_is_stalled() -> color_eyre::Result<()> {
     Ok(())
 }
 
+mod recover;
 mod runtime;
 mod unwind;

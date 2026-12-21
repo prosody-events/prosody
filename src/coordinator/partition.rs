@@ -1,14 +1,13 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{Completes, SessionStage, Transactional, Undecided};
+use super::{Completes, Plan, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::decision::limits::{DESTINATIONS, Limits};
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
-    BatchId, Decision, Destination, InvalidDecision, Output, OverLimit, RecordFingerprint,
-    SegmentKey,
+    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
@@ -20,7 +19,6 @@ use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::duration::CompactDuration;
 use smallvec::SmallVec;
 use std::future::Future;
-use std::mem::replace;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
@@ -35,9 +33,10 @@ use tracing::{error, warn};
 /// batch ends, and a decide holds the writer until the batch retires.
 ///
 /// **Invariant:** the writer slot is empty only while a batch holds the
-/// writer, or after a decided batch did not retire. In the second case the
-/// partition stops: each later prepare fails `Terminal` before it sends.
-/// Recovery finishes the batch and fills the slot through [`Self::refill`].
+/// writer, or after a decided batch lost it: the batch released the slot
+/// lock without putting the writer back. In the second case the partition
+/// stops: each later prepare fails `Terminal` before it sends. Recovery
+/// finishes the batch and fills the slot through [`Self::refill`].
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -64,9 +63,10 @@ struct Inner<F: Factory, O, S> {
     owner: O,
     /// The writer of the idle segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<DecisionWriter<S>>>>,
-    /// Whether a batch took the writer and did not put it back. Only a holder
-    /// of the slot lock changes it, so a clear flag shows a full slot.
-    taken: AtomicBool,
+    /// Whether a batch lost the writer. Only a holder of the slot lock changes
+    /// it, so a clear flag shows a slot that is full or that a running batch
+    /// holds.
+    lost: Arc<AtomicBool>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -80,6 +80,9 @@ pub(crate) struct Prepared<F: Factory> {
     /// before the first enqueue, so no record is older than the deadline
     /// allows.
     deadline: CompactDateTime,
+    /// The size of the run of the decision without its outputs, as the
+    /// prepare checked it.
+    run: usize,
 }
 
 /// A decided batch with an open transaction. It holds the writer of the
@@ -91,8 +94,15 @@ pub(crate) struct Decided<F: Factory, S> {
 
 /// A decided batch whose transaction committed.
 pub(crate) struct Retiring<S> {
-    guard: OwnedMutexGuard<Option<DecisionWriter<S>>>,
+    slot: Slot<S>,
     writer: DecisionWriter<S>,
+}
+
+/// The slot lock that a batch holds while it takes the writer. Its release
+/// with an empty slot marks the writer lost, so the next refill recovers.
+struct Slot<S> {
+    guard: OwnedMutexGuard<Option<DecisionWriter<S>>>,
+    lost: Arc<AtomicBool>,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -104,28 +114,36 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
 }
 
 impl<F: Factory, O, S> Coordinator<F, O, S> {
-    /// Fills an empty writer slot with the writer that `recover` returns.
+    /// The count of the reservations of the client that started, for tests.
+    #[cfg(test)]
+    pub(crate) fn reservations(&self) -> usize {
+        self.inner.transactions.reservations()
+    }
+
+    /// Fills the writer slot that a batch lost with the writer that `recover`
+    /// returns.
     ///
-    /// A full slot costs one atomic load, with no lock and no I/O. While a
-    /// batch holds the writer, the call waits for the slot lock until the
-    /// batch retires. An empty slot then runs `recover`, which must finish
-    /// the batch that left the slot empty. The call holds the slot lock
-    /// throughout, so a concurrent decide waits for recovery.
+    /// Unless a batch lost the writer, the call costs one atomic load, with
+    /// no lock and no I/O. A running batch that holds the writer does not
+    /// make it wait. After a loss, the call takes the slot lock and runs
+    /// `recover`, which must finish the batch that lost the writer. The call
+    /// holds the slot lock throughout, so a concurrent decide or refill waits
+    /// for recovery.
     ///
     /// # Errors
     ///
-    /// Returns the error of `recover`. The slot then stays empty.
+    /// Returns the error of `recover`. The writer then stays lost.
     pub(crate) async fn refill<E, Fut>(&self, recover: impl FnOnce() -> Fut) -> Result<(), E>
     where
         Fut: Future<Output = Result<DecisionWriter<S>, E>>,
     {
-        if !self.inner.taken.load(Ordering::Acquire) {
+        if !self.inner.lost.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut slot = self.inner.writer.lock().await;
         if slot.is_none() {
             *slot = Some(recover().await?);
-            self.inner.taken.store(false, Ordering::Release);
+            self.inner.lost.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -149,7 +167,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 requester,
                 owner,
                 writer: Arc::new(Mutex::new(Some(writer))),
-                taken: AtomicBool::new(false),
+                lost: Arc::new(AtomicBool::new(false)),
                 segment,
                 settings,
             }),
@@ -159,14 +177,14 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
 
 impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     /// Whether the client lost the partition.
-    fn lost(&self) -> bool {
+    fn revoked(&self) -> bool {
         !self.owner.owned()
     }
 
-    /// Whether a decided batch did not retire. A held writer belongs to a
+    /// Whether a decided batch lost the writer. A held writer belongs to a
     /// running batch, so the partition still runs.
     fn stopped(&self) -> bool {
-        self.writer.try_lock().is_ok_and(|writer| writer.is_none())
+        self.lost.load(Ordering::Acquire)
     }
 
     /// The verified destination of `topic`.
@@ -178,17 +196,14 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     }
 
     /// The distinct destinations of `records`, in the order of first use.
-    /// Checks each destination and the limits that the records decide. A
-    /// call over its limits fails before it reserves capacity.
+    /// Checks each destination, and the limits of the decision of the
+    /// records with a run of `run` bytes before its outputs. A decision over
+    /// a limit fails before any capacity is reserved.
     fn destinations(
         &self,
         records: &[Record],
+        run: usize,
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
-        let limit = self.settings.limits.call().records;
-        if records.len() > limit {
-            let needed = records.len();
-            return Err(InvalidDecision::from(OverLimit { needed, limit }).into());
-        }
         let mut destinations = SmallVec::new();
         for record in records {
             let destination = self.destination(record.topic)?;
@@ -199,23 +214,41 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if destinations.len() > DESTINATIONS {
             return Err(InvalidDecision::Destinations(destinations.len()).into());
         }
+        let Settings {
+            version, limits, ..
+        } = &self.settings;
+        Decision::check_planned(version, &destinations, run, records.len(), *limits)
+            .inspect_err(|over| {
+                error!(
+                    segment = ?self.segment,
+                    %over,
+                    "The batch decision of a transactional send is larger than the call limit \
+                     of the client allows. Prosody refuses the send before any record goes to \
+                     Kafka, and retries the event. Raise the call limit, or send fewer records \
+                     or change fewer collections in one call or run."
+                );
+            })
+            .map_err(InvalidDecision::from)?;
         Ok(destinations)
     }
 
     /// Reserves capacity for `records`, leases a producer, and sends them.
+    /// `run` is the size of the run of their decision before its outputs.
     ///
-    /// A stopped partition and a call over a batch limit fail before any
-    /// send. `cancel` stops only the wait for a lease. A started send runs to
-    /// its end, so a stopped or failed prepare returns only after its abort.
+    /// A stopped partition and a decision over a batch limit fail before
+    /// any send. `cancel` stops only the wait for a lease. A started send
+    /// runs to its end, so a stopped or failed prepare returns only after its
+    /// abort.
     async fn open(
         &self,
         records: &[Record],
+        run: usize,
         cancel: CancelSignal<'_>,
     ) -> Result<Prepared<F>, PartitionError> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
-        let destinations = self.destinations(records)?;
+        let destinations = self.destinations(records, run)?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
@@ -232,7 +265,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
             match CompactDateTime::now().and_then(|now| now.add_duration(self.settings.window)) {
                 Ok(deadline) => deadline,
                 Err(clock) => {
-                    abort(lease.abort()).await;
+                    confirm(lease.abort().await);
                     return Err(clock.into());
                 }
             };
@@ -255,24 +288,25 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         };
         let lease = match lease.send(records, place).await {
             Ok(lease) => lease,
-            Err(mut failed) => {
-                let error = replace(&mut failed.error, SendError::Unreserved);
-                abort(failed.abort()).await;
+            Err(failed) => {
+                let (error, aborted) = failed.abort().await;
+                confirm(aborted);
                 return Err(PartitionError::Send(error));
             }
         };
         if cancel.should_cancel() {
-            abort(lease.abort()).await;
+            confirm(lease.abort().await);
             return Err(PartitionError::Cancelled);
         }
         if outputs.len() != records.len() {
-            abort(lease.abort()).await;
+            confirm(lease.abort().await);
             return Err(PartitionError::Unplaced);
         }
         Ok(Prepared {
             lease,
             outputs,
             deadline,
+            run,
         })
     }
 }
@@ -296,16 +330,19 @@ where
         })
     }
 
-    fn prepare<'a>(
+    fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
+        session: &'a L,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Prepared<F>, PartitionError>> + Send + 'a, Sends> {
-        Ok(async move { self.inner.open(sends.records(), cancel).await })
+        let run = session.planned_len(plan);
+        Ok(async move { self.inner.open(sends.records(), run, cancel).await })
     }
 
     async fn abort(&self, prepared: Prepared<F>) {
-        abort(prepared.lease.abort()).await;
+        confirm(prepared.lease.abort().await);
     }
 
     async fn decide<'a, L>(
@@ -323,15 +360,16 @@ where
             lease,
             outputs,
             deadline,
+            run: planned,
         } = prepared;
         let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
-            abort(lease.abort()).await;
+            confirm(lease.abort().await);
             return Err(Undecided::Aborted);
         };
+        // The prepare checked a run of this size, so the decision fits its
+        // limits. A run of another size or an invalid decision is a defect.
+        let sized = run.encoded_len() == planned;
         run.outputs = outputs;
-
-        // The prepare checked the limits that the records decide. The key,
-        // the sources and the collections can still exceed the size limit.
         let settings = &inner.settings;
         let version = settings.version.clone();
         let decision = Decision::new(
@@ -342,30 +380,32 @@ where
             settings.limits,
         );
         let decision = match decision {
-            Ok(decision) => decision,
-            Err(invalid) => {
-                abort(lease.abort()).await;
+            Ok(decision) if sized => decision,
+            invalid => {
+                confirm(lease.abort().await);
                 error!(
                     segment = ?inner.segment,
-                    %invalid,
-                    "The decision of a transactional send breaks a batch limit. Prosody aborts \
-                     the send and restores its keyed state. Reduce the records or the \
-                     collections of one call."
+                    invalid = ?invalid.err(),
+                    "The decision of a transactional send does not match the decision that its \
+                     prepare checked. This is a defect. Prosody aborts the send, restores its \
+                     keyed state, and abandons the event. Report this defect."
                 );
                 return Err(Undecided::Aborted);
             }
         };
 
-        let mut guard = inner.writer.clone().lock_owned().await;
-        let Some(writer) = guard.take() else {
-            abort(lease.abort()).await;
+        let mut slot = Slot {
+            guard: inner.writer.clone().lock_owned().await,
+            lost: inner.lost.clone(),
+        };
+        let Some(writer) = slot.guard.take() else {
+            confirm(lease.abort().await);
             return Err(Undecided::Aborted);
         };
-        inner.taken.store(true, Ordering::Release);
         // From this write on, the batch belongs to recovery until the clear.
         let update = Update::decide(&decision);
         let alert = RetryAlert::default();
-        let Ok(writer) = writer.write(update, &alert, || inner.lost()).await else {
+        let Ok(writer) = writer.write(update, &alert, || inner.revoked()).await else {
             warn!(
                 segment = ?inner.segment,
                 "The client lost the partition during the decision write of a transactional \
@@ -373,7 +413,7 @@ where
             );
             return Err(Undecided::Lost);
         };
-        let batch = Retiring { guard, writer };
+        let batch = Retiring { slot, writer };
         Ok(Decided { lease, batch })
     }
 
@@ -393,19 +433,26 @@ where
     }
 
     async fn retire(&self, committed: Retiring<S>) {
-        let Retiring { mut guard, writer } = committed;
+        let Retiring { mut slot, writer } = committed;
         let alert = RetryAlert::default();
-        let clear = writer.write(Update::CLEAR, &alert, || self.inner.lost());
+        let clear = writer.write(Update::CLEAR, &alert, || self.inner.revoked());
         if let Ok(writer) = clear.await {
-            *guard = Some(writer);
-            self.inner.taken.store(false, Ordering::Release);
+            *slot.guard = Some(writer);
         }
     }
 }
 
-/// Waits for `abort`, the abort of a transaction, to end.
-async fn abort(abort: impl Future<Output = Result<(), TransactionError>>) {
-    if let Err(error) = abort.await {
+impl<S> Drop for Slot<S> {
+    fn drop(&mut self) {
+        if self.guard.is_none() {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Warns when Kafka did not confirm `aborted`, the abort of a transaction.
+fn confirm(aborted: Result<(), TransactionError>) {
+    if let Err(error) = aborted {
         warn!(
             %error,
             "Kafka did not confirm the abort of a transaction. Prosody discards the producer, and \

@@ -8,12 +8,16 @@ mod capacity;
 mod idle;
 mod lease;
 mod member;
+mod outgoing;
 
 #[cfg(test)]
 mod tests;
 
 use crate::batch::Record;
+use crate::coordinator::DestinationError;
 use crate::decision::limits::Budget;
+#[cfg(test)]
+use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
 pub(crate) use capacity::CapacityError;
 use capacity::{Capacity, Reservation};
@@ -22,9 +26,12 @@ use lease::Held;
 pub(crate) use lease::{Failure, Lease};
 pub(crate) use member::{Factory, KafkaFactory, Member};
 use member::{Members, run_blocking};
+pub(crate) use outgoing::Outgoing;
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTimeError};
 use thiserror::Error;
 use tokio::select;
@@ -132,6 +139,41 @@ impl<F: Factory> Transactions<F> {
     /// the client stops.
     pub(crate) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
         self.capacity.reserve(records).await
+    }
+
+    /// Reserves client capacity for `records`, the aborted records of a
+    /// decided batch that recovery sends again, as [`Self::reserve`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the records exceed the whole capacity, or after
+    /// the client stops.
+    #[cfg(test)]
+    pub(crate) async fn reserve_raw(
+        &self,
+        records: &[RawRecord],
+    ) -> Result<Reservation, CapacityError> {
+        self.capacity.reserve(records).await
+    }
+
+    /// The count of the reservations that started, for tests.
+    #[cfg(test)]
+    pub(crate) fn reservations(&self) -> usize {
+        self.capacity.reservations.load(Ordering::SeqCst)
+    }
+
+    /// Checks through the factory that `topic` keeps each record for at
+    /// least `window`. See [`Factory::verify`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`DestinationError`] of the check.
+    pub(crate) async fn verify(
+        &self,
+        topic: Topic,
+        window: Duration,
+    ) -> Result<(), DestinationError> {
+        self.pool.manager().factory.verify(topic, window).await
     }
 
     /// The requests of the source partition that `owner` tracks.
