@@ -2,12 +2,14 @@
 //! write keeps the `next_timer` static column equal to the minimum live timer
 //! row, and updates the write-through cache.
 
+use super::queue::Queue;
 use super::{CassandraTimerDeferStore, StoredSuccessor};
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::timer::store::{
-    CachedTimerEntry, Retry, Successor, TimerConflict, TimerDeferStore, TimerRetryCompletionResult,
+    CachedTimerEntry, Head, Retry, Successor, TimerConflict, TimerDeferStore,
+    TimerRetryCompletionResult,
 };
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
@@ -15,23 +17,25 @@ use futures::TryStreamExt;
 use std::future::Future;
 use tokio::task::coop::cooperative;
 use tracing::{debug, instrument};
+use uuid::Uuid;
 
 impl TimerDeferStore for CassandraTimerDeferStore {
     type Error = CassandraDeferStoreError;
 
+    fn assignment(&self) -> Uuid {
+        self.assignment
+    }
+
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        self.queue(&trigger.key)
+        Queue::new(self, &trigger.key)
             .await?
             .insert(trigger, Retry::Reset)
             .await
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn read_head(
-        &self,
-        key: &Key,
-    ) -> Result<Option<(Trigger, u32, Successor, bool)>, Self::Error> {
+    async fn read_head(&self, key: &Key) -> Result<Option<Head>, Self::Error> {
         // Cache hit — a fresh span is created from the cached Context and
         // attributed as cached
         if let Some(cached) = self.cache.get(key) {
@@ -66,7 +70,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     }
 
     async fn pending(&self, key: &Key) -> Result<Option<(Trigger, Successor)>, Self::Error> {
-        let queue = self.queue(key).await?;
+        let queue = Queue::new(self, key).await?;
         let Some(time) = queue.pending() else {
             return Ok(None);
         };
@@ -79,7 +83,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     }
 
     async fn has_pending(&self, key: &Key) -> Result<bool, Self::Error> {
-        let queue = self.queue(key).await?;
+        let queue = Queue::new(self, key).await?;
         let Some(head) = queue.head() else {
             return Ok(false);
         };
@@ -98,7 +102,9 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             .await
             .map_err(CassandraStoreError::from)?
         {
-            if value.is_some_and(|saved| saved.delivery.is_some() || saved.cancelling.is_some()) {
+            if let Some(saved) = value
+                && !matches!(saved.decode(self)?, Successor::Empty)
+            {
                 return Ok(true);
             }
         }
@@ -145,7 +151,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         time: CompactDateTime,
         tag: i32,
     ) -> Result<TimerRetryCompletionResult, Self::Error> {
-        let queue = self.queue(key).await?;
+        let queue = Queue::new(self, key).await?;
         let Some(row) = queue.row(time).await?.filter(|row| row.tag == tag) else {
             return Ok(if queue.head().is_some() {
                 TimerRetryCompletionResult::MoreTimers
@@ -164,7 +170,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         tag: i32,
         next: &Successor,
     ) -> Result<(), Self::Error> {
-        let queue = self.queue(key).await?;
+        let queue = Queue::new(self, key).await?;
         let row = queue
             .row(time)
             .await?
@@ -175,7 +181,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn append_deferred_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        self.queue(&trigger.key)
+        Queue::new(self, &trigger.key)
             .await?
             .insert(trigger, Retry::Keep)
             .await
@@ -187,7 +193,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         key: &Key,
         time: CompactDateTime,
     ) -> Result<(), Self::Error> {
-        let queue = self.queue(key).await?;
+        let queue = Queue::new(self, key).await?;
         queue.guard(time)?;
         queue.remove(time, Retry::Keep).await?;
         Ok(())
@@ -231,6 +237,6 @@ impl TimerDeferStore for CassandraTimerDeferStore {
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
-        self.queue(key).await?.delete().await
+        Queue::new(self, key).await?.delete().await
     }
 }

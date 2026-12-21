@@ -200,6 +200,10 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         false
     }
 
+    /// Preserve a deferred timer when the dedup lookup fails.
+    #[doc(hidden)]
+    fn timer_lookup_failed(&self) {}
+
     /// Restores a deferred timer before its handler runs again.
     ///
     /// # Errors

@@ -125,7 +125,7 @@ where
                 .await?;
             states.extend(loaded);
 
-            for state in states.iter().filter_map(|(_, state)| state.as_ref()) {
+            for (_, state) in known(&states) {
                 let touched = state.staged.iter().flat_map(EventMarker::touched).chain(
                     state
                         .committed
@@ -156,13 +156,8 @@ where
         scope: &AdmissionScope<'_>,
     ) -> Result<(), Admission> {
         let states = self.load_markers(key, scope).await?;
-        let known = || {
-            states
-                .iter()
-                .filter_map(|(id, state)| state.as_ref().map(|state| (id, state)))
-        };
         let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
-        for marker in known().filter_map(|(_, state)| state.staged.as_ref()) {
+        for marker in known(&states).filter_map(|(_, state)| state.staged.as_ref()) {
             if marker.version() == MarkerVersion::V1 && !legacy_events.contains(&marker.event()) {
                 legacy_events.push(marker.event());
             }
@@ -188,7 +183,7 @@ where
         // The markers of one run repeat the same sources, so admission sizes
         // and retains each distinct set of sources once.
         let mut distinct: SmallVec<[Origin<'_>; 16]> = SmallVec::with_capacity(states.len() * 2);
-        for (_, state) in known() {
+        for (_, state) in known(&states) {
             let committed = state.committed.as_ref();
             let committed = committed.map(|marker| (marker.event, marker.dedup, &marker.run));
             let staged = state.staged.as_ref();
@@ -203,7 +198,7 @@ where
         let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
         let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
-        for (collection, state) in known() {
+        for (collection, state) in known(&states) {
             if let Some(marker) = &state.committed {
                 let origin = (marker.event, marker.dedup, &marker.run);
                 retain_sources(&mut sources, &mut retained, origin);
@@ -216,7 +211,7 @@ where
                     .iter()
                     .any(|(event, decision)| *event == marker.event() && *decision == Some(true))
             } else {
-                known()
+                known(&states)
                     .filter_map(|(_, state)| state.committed.as_ref())
                     .any(|entry| entry.certifies(marker))
             };
@@ -414,6 +409,12 @@ where
             }
         }
     }
+}
+
+fn known(states: &Markers) -> impl Iterator<Item = (&CollectionRef, &MarkerState)> {
+    states
+        .iter()
+        .filter_map(|(id, state)| state.as_ref().map(|state| (id, state)))
 }
 
 /// An unread sibling might hold the only commit record for this stage.

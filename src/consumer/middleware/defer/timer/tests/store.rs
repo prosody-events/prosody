@@ -1,10 +1,11 @@
 //! Store faults for deferred-timer traces.
 
-use super::super::store::{Successor, TimerDeferStore, TimerRetryCompletionResult};
+use super::super::store::{Head, Successor, TimerDeferStore, TimerRetryCompletionResult};
 use super::capture::TimerCapture;
 use crate::Key;
 use crate::timers::{Trigger, datetime::CompactDateTime};
 use std::future::Future;
+use uuid::Uuid;
 
 use crate::consumer::middleware::tests::test_support::faults::{
     FailableStoreError, FaultKind, FaultSlot,
@@ -125,6 +126,10 @@ impl<S> FailableTimerStore<S> {
 impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
     type Error = FailableStoreError<S::Error>;
 
+    fn assignment(&self) -> Uuid {
+        self.inner.assignment()
+    }
+
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
         self.write(
             StoreOp::DeferFirst,
@@ -200,10 +205,7 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
         Ok(result)
     }
 
-    async fn read_head(
-        &self,
-        key: &Key,
-    ) -> Result<Option<(Trigger, u32, Successor, bool)>, Self::Error> {
+    async fn read_head(&self, key: &Key) -> Result<Option<Head>, Self::Error> {
         self.check(StoreOp::GetNext)?;
         self.inner
             .read_head(key)

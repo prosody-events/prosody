@@ -1,6 +1,7 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
 use super::sealed::{MarkerIdentity, MessageMarker, Reload};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::state::access::StateAccessError;
 use crate::state::collection::StateSession;
@@ -77,6 +78,10 @@ impl StateDescriptor for LifecycleAccess {
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
+    pub(crate) fn timer_key(&self) -> Option<Key> {
+        self.0.timer_key()
+    }
+
     pub(crate) async fn recorded_timer(
         &self,
         timer: TimerEventRef,

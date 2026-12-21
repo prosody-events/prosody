@@ -78,6 +78,19 @@ struct Release<P> {
     released: usize,
 }
 
+impl<P> Resolved<P> {
+    /// The number of records to release and the label for the run length.
+    fn summary(&self, length: usize) -> (usize, &'static str) {
+        match self {
+            Self::Committed(ended, None) => (*ended, "complete"),
+            Self::Committed(ended, Some((stop, _))) => (*ended, stop.label()),
+            Self::Split(cause, _) => (0, cause.into()),
+            Self::Rerun(..) => (0, "rerun"),
+            Self::Abandoned(_) => (length, "abandoned"),
+        }
+    }
+}
+
 impl<P> Drop for Release<P> {
     fn drop(&mut self) {
         for record in self.records.iter().take(self.released) {
@@ -249,13 +262,7 @@ where
         })
         .await;
 
-    let (released, end) = match &resolved {
-        Resolved::Committed(ended, None) => (*ended, "complete"),
-        Resolved::Committed(ended, Some((stop, _))) => (*ended, stop.label()),
-        Resolved::Split(cause, _) => (0, <&str>::from(cause)),
-        Resolved::Rerun(..) => (0, "rerun"),
-        Resolved::Abandoned(_) => (length, "abandoned"),
-    };
+    let (released, end) = resolved.summary(length);
     kept.released = released;
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
     debug!(length, released, "Prosody processed a run of records");

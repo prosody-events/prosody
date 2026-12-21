@@ -1,7 +1,7 @@
 //! The key owner writes the clustering row, the minimum hint and the retry
 //! count in one mutation. A failed write leaves the cache empty.
 
-use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor, probed};
+use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor, WaitingHint, probed};
 use crate::Key;
 use crate::cassandra::bind_ttl;
 use crate::cassandra::errors::CassandraStoreError;
@@ -23,21 +23,6 @@ pub(super) struct Queue<'a> {
     cached: Cached<Option<CachedTimerEntry>>,
 }
 
-impl CassandraTimerDeferStore {
-    pub(super) async fn queue<'a>(
-        &'a self,
-        key: &'a Key,
-    ) -> Result<Queue<'a>, CassandraDeferStoreError> {
-        let (segment, cached) = self.resolve_cache_or_read(key).await?;
-        Ok(Queue {
-            store: self,
-            segment,
-            key,
-            cached,
-        })
-    }
-}
-
 impl Retry {
     fn bind(self) -> MaybeUnset<i32> {
         match self {
@@ -47,7 +32,20 @@ impl Retry {
     }
 }
 
-impl Queue<'_> {
+impl<'a> Queue<'a> {
+    pub(super) async fn new(
+        store: &'a CassandraTimerDeferStore,
+        key: &'a Key,
+    ) -> Result<Self, CassandraDeferStoreError> {
+        let (segment, cached) = store.resolve_cache_or_read(key).await?;
+        Ok(Self {
+            store,
+            segment,
+            key,
+            cached,
+        })
+    }
+
     pub(super) fn head(&self) -> Option<&CachedTimerEntry> {
         self.cached.value.as_ref()
     }
@@ -80,11 +78,11 @@ impl Queue<'_> {
         let Some((row, _)) = probed(result)? else {
             return Ok(None);
         };
-        Ok(Some(self.store.entry(
-            &row,
+        Ok(Some(row.entry(
+            self.store,
             head.retry_count,
             head.pending,
-            head.waiting_ttl,
+            head.waiting,
         )?))
     }
 
@@ -102,13 +100,20 @@ impl Queue<'_> {
         Ok(())
     }
 
+    /// Only a time at or before the last possible request needs a probe.
+    fn may_wait(&self, time: CompactDateTime) -> bool {
+        self.head()
+            .and_then(|head| head.waiting)
+            .is_some_and(|(_, latest)| time <= latest)
+    }
+
     pub(super) async fn insert(
         &self,
         trigger: &Trigger,
         retry: Retry,
     ) -> Result<(), CassandraDeferStoreError> {
         self.guard(trigger.time)?;
-        if self.head().is_some_and(|head| head.waiting_ttl.is_some())
+        if self.may_wait(trigger.time)
             && self
                 .row(trigger.time)
                 .await?
@@ -140,7 +145,7 @@ impl Queue<'_> {
             time: row.time,
             tag: Some(row.tag),
             span: self.store.span_map_from_context(&row.context),
-            successor: Some(self.store.encode(next)),
+            successor: Some(StoredSuccessor::new(self.store, next)),
         };
         self.put(&row, Retry::Keep, pending).await
     }
@@ -172,25 +177,25 @@ impl Queue<'_> {
         let store = self.store;
         let ttl = store.store.calculate_ttl(row.time);
 
-        let previous = self.head().and_then(|head| head.waiting_ttl);
-        let waiting = row
+        let previous = self.head().and_then(|head| head.waiting);
+        let update = row
             .successor
             .as_ref()
             .filter(|saved| saved.delivery.is_some() && saved.cancelling.is_none())
-            .map(|_| waiting_ttl(previous, ttl));
-        let waiting_ttl = waiting.or(previous);
+            .map(|_| waiting_hint(previous, ttl, row.time));
+        let waiting = update.or(previous);
         let count = self.retry_count(retry);
         let (head, hint) = match self.head() {
             Some(head) if head.time < row.time => (
                 CachedTimerEntry {
                     retry_count: count,
                     pending,
-                    waiting_ttl,
+                    waiting,
                     ..head.clone()
                 },
                 None,
             ),
-            _ => (store.entry(row, count, pending, waiting_ttl)?, Some(row)),
+            _ => (row.entry(store, count, pending, waiting)?, Some(row)),
         };
         let cached = self.cached.then(Some(head), ttl);
         let key = self.key.as_ref();
@@ -206,14 +211,14 @@ impl Queue<'_> {
             MaybeUnset::Unset
         };
         let write = async {
-            if let Some(limit) = waiting {
+            if let Some(limit) = update {
                 store
                     .store
                     .execute_unpaged_discard(
                         &store.queries.put_waiting,
                         (
                             segment, key, row.time, &row.span, row.tag, successor, hint, locator,
-                            ttl, limit, limit, segment, key,
+                            ttl, limit.0, limit, segment, key,
                         ),
                     )
                     .await
@@ -260,8 +265,8 @@ impl Queue<'_> {
             };
             let ttl = store.hint_ttl(&next, remaining, probe);
             (
-                store.entry(&next, count, pending, head.waiting_ttl)?,
-                MaybeUnset::Set((ttl != 1).then_some(next)),
+                next.entry(store, count, pending, head.waiting)?,
+                MaybeUnset::Set((ttl != 1_i32).then_some(next)),
                 ttl,
             )
         } else {
@@ -332,13 +337,16 @@ impl Queue<'_> {
     }
 }
 
-/// The duplicate check must outlive every waiting row. Start the longest
-/// retention again with each new request. A TTL of zero never expires.
-fn waiting_ttl(previous: Option<i32>, ttl: i32) -> i32 {
-    match previous {
-        None => ttl,
-        Some(0) => 0,
-        Some(_) if ttl == 0 => 0,
-        Some(old) => bind_ttl(Some(old.max(ttl).into())),
-    }
+/// Both bounds must cover all waiting rows, even when their times and
+/// expiry dates differ. A TTL of zero never expires.
+fn waiting_hint(previous: Option<WaitingHint>, ttl: i32, time: CompactDateTime) -> WaitingHint {
+    let Some((old, latest)) = previous else {
+        return (ttl, time);
+    };
+    let limit = if old == 0_i32 || ttl == 0_i32 {
+        0_i32
+    } else {
+        bind_ttl(Some(old.max(ttl).into()))
+    };
+    (limit, latest.max(time))
 }

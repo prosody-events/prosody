@@ -8,6 +8,7 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
+use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
@@ -327,6 +328,10 @@ impl<B, L> MarkerIdentity for KeyedStateSession<B, L>
 where
     B: StateBackend,
 {
+    fn timer_key(&self) -> Option<Key> {
+        Some(self.inner.state_key.key.clone())
+    }
+
     fn recorded_timer(
         &self,
         timer: TimerEventRef,

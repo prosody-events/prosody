@@ -172,6 +172,13 @@ successor with a new tag. After a crash, the next owner checks the original
 dedup ID before it retries or completes the delivery. A completion can
 replace only the original tag.
 
+A missing ID proves an abort only while the ID must still exist. Within
+one assignment, use the shorter of the stored and configured retention
+times. A previous owner could have recovered with a shorter retention
+time. After reassignment, accept a miss only in the first minute after
+the request. Allow the clock margin in the minimum retention time. Stop
+the partition on a late miss. A recorded ID still proves completion.
+
 ### Commit inside a call
 
 A [context commit](transactional-sends.md#context-commits) can publish a

@@ -187,11 +187,7 @@ where
     }
 }
 
-impl<C, S> Keyed for TimerDeferContext<C, S>
-where
-    C: EventContext,
-    S: TimerDeferStore,
-{
+impl<C, S> Keyed for TimerDeferContext<C, S> {
     type Key = Key;
 
     fn key(&self) -> &Self::Key {
@@ -199,11 +195,7 @@ where
     }
 }
 
-impl<C, S> TerminationSignals for TimerDeferContext<C, S>
-where
-    C: EventContext,
-    S: TimerDeferStore,
-{
+impl<C: TerminationSignals, S> TerminationSignals for TimerDeferContext<C, S> {
     fn is_shutdown(&self) -> bool {
         self.inner.is_shutdown()
     }
@@ -391,11 +383,18 @@ where
         }
     }
 
+    fn timer_lookup_failed(&self) {
+        if let Some(row) = &self.replacement {
+            row.read_failed();
+        }
+    }
+
     async fn retry_timer(&self, _miss: TimerMiss) -> Result<(), Self::Error> {
         if let Some(replacement) = &self.replacement {
             replacement
                 .retry(&self.store, &self.key)
                 .await
+                .inspect_err(|_| replacement.read_failed())
                 .map_err(TimerDeferContextError::Replacement)?;
         }
         Ok(())

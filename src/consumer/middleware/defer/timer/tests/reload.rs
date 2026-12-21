@@ -335,6 +335,20 @@ impl FallibleHandler for Reject {
         Err(TestError(ErrorCategory::Permanent))
     }
 
+    async fn after_commit<C: EventContext<Payload = Value>>(
+        &self,
+        context: C,
+        result: Result<(), TestError>,
+    ) {
+        assert!(result.is_err());
+        assert!(
+            context
+                .unschedule(CompactDateTime::from(3_u32), APPLICATION)
+                .await
+                .is_ok()
+        );
+    }
+
     async fn shutdown(self) {}
 }
 
@@ -366,6 +380,11 @@ async fn a_permanent_failure_keeps_the_committed_successor() -> Result<()> {
     ensure!(
         tag == active.tag.wrapping_add(1) && matches!(successor, Successor::Empty),
         "the failed cancellation removed the committed timer"
+    );
+    handler.after_commit(context, result).await;
+    ensure!(
+        store.deferred_times(&key).await?.is_empty(),
+        "the hook could not cancel the committed successor"
     );
     scope.end().await;
     Ok(())

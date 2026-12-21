@@ -1,42 +1,47 @@
 //! Encode a successor in both the clustering row and the minimum hint.
 
-use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor};
+use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor, WaitingHint};
 use crate::consumer::middleware::defer::timer::store::{
     CachedTimerEntry, Next, Successor, TimerConflict, Window,
 };
 use crate::timers::datetime::CompactDateTime;
 
-impl CassandraTimerDeferStore {
+impl DeferredNextTimer {
     pub(super) fn entry(
         &self,
-        row: &DeferredNextTimer,
+        store: &CassandraTimerDeferStore,
         retry_count: u32,
         pending: Option<CompactDateTime>,
-        waiting_ttl: Option<i32>,
+        waiting: Option<WaitingHint>,
     ) -> Result<CachedTimerEntry, TimerConflict> {
-        let tag = row.tag.unwrap_or_default();
-        let successor = self.decode(row.successor.as_ref())?;
+        let tag = self.tag.unwrap_or_default();
+        let successor = match &self.successor {
+            Some(saved) => saved.decode(store)?,
+            None => Successor::Empty,
+        };
         successor.validate(tag)?;
-        if successor.pending() != (pending == Some(row.time)) {
+        if successor.pending() != (pending == Some(self.time)) {
             return Err(TimerConflict::Invalid);
         }
         Ok(CachedTimerEntry {
-            time: row.time,
+            time: self.time,
             tag,
-            context: self.extract_context(&row.span),
+            context: store.extract_context(&self.span),
             successor,
             pending,
-            waiting_ttl,
+            waiting,
             retry_count,
         })
     }
+}
 
-    fn decode(&self, stored: Option<&StoredSuccessor>) -> Result<Successor, TimerConflict> {
-        let Some(stored) = stored else {
-            return Ok(Successor::Empty);
-        };
-        let Some((tag, span, written, ttl)) = &stored.delivery else {
-            return if stored.cancelling.is_none() {
+impl StoredSuccessor {
+    pub(super) fn decode(
+        &self,
+        store: &CassandraTimerDeferStore,
+    ) -> Result<Successor, TimerConflict> {
+        let Some((tag, span, written, ttl)) = &self.delivery else {
+            return if self.cancelling.is_none() && self.assignment.is_none() {
                 Ok(Successor::Empty)
             } else {
                 Err(TimerConflict::Invalid)
@@ -44,34 +49,36 @@ impl CassandraTimerDeferStore {
         };
         let next = Next {
             tag: *tag,
-            context: self.extract_context(span),
+            context: store.extract_context(span),
         };
         let window = Window {
+            assignment: self.assignment.ok_or(TimerConflict::Invalid)?,
             written: *written,
             ttl: *ttl,
         };
-        Ok(match stored.cancelling {
+        Ok(match self.cancelling {
             None => Successor::Waiting(next, window),
             Some(false) => Successor::Adding(next, window),
             Some(true) => Successor::Cancelling(next, window),
         })
     }
 
-    pub(super) fn encode(&self, successor: &Successor) -> StoredSuccessor {
+    pub(super) fn new(store: &CassandraTimerDeferStore, successor: &Successor) -> Self {
         let (next, window, cancelling) = match successor {
-            Successor::Empty => return StoredSuccessor::default(),
+            Successor::Empty => return Self::default(),
             Successor::Waiting(next, window) => (next, window, None),
             Successor::Adding(next, window) => (next, window, Some(false)),
             Successor::Cancelling(next, window) => (next, window, Some(true)),
         };
-        StoredSuccessor {
+        Self {
             delivery: Some((
                 next.tag,
-                self.span_map_from_context(&next.context),
+                store.span_map_from_context(&next.context),
                 window.written,
                 window.ttl,
             )),
             cancelling,
+            assignment: Some(window.assignment),
         }
     }
 }

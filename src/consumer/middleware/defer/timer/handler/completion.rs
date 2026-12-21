@@ -36,11 +36,7 @@ impl Completion {
 
     /// Advance the queue once. If the reply is lost, the covering retry
     /// reads the eligible tag again.
-    pub(super) async fn finish<T, S, D, C>(
-        self,
-        handler: &TimerDeferHandler<T, S, D>,
-        context: &C,
-    ) -> Key
+    pub(super) async fn finish<T, S, D, C>(self, handler: &TimerDeferHandler<T, S, D>, context: &C)
     where
         T: FallibleHandler,
         S: TimerDeferStore,
@@ -58,6 +54,5 @@ impl Completion {
                  The retry reads the queue again. Error: {error:#}"
             );
         }
-        key
     }
 }

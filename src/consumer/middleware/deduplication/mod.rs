@@ -388,7 +388,11 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        match self.lookup(&context).await? {
+        match self
+            .lookup(&context)
+            .await
+            .inspect_err(|_| context.timer_lookup_failed())?
+        {
             Lookup::Hit => {
                 info_span!(parent: trigger.span(), "timer.filtered", reason = "deduplicated")
                     .in_scope(|| debug!("timer deduplicated"));

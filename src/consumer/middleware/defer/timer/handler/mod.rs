@@ -46,10 +46,12 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::RetryAlert;
+use crate::error::{ClassifyError, RetryAlert};
+use crate::state::session::MarkerAccessExt;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
+use std::error::Error;
 use std::sync::Arc;
 
 mod completion;
@@ -103,27 +105,6 @@ where
     pub(crate) source: Arc<str>,
 }
 
-impl<T: FallibleHandler, S: TimerDeferStore, D: DeferralDecider> TimerDeferHandler<T, S, D> {
-    /// A later dispatch can overwrite the last marker of a committed timer.
-    /// Check the queue before any call if admission skipped evidence.
-    async fn check_admission<C: EventContext>(
-        &self,
-        context: &C,
-        key: &Key,
-    ) -> Result<(), DeferError<S::Error, T::Error>> {
-        if !context.incomplete_admission() {
-            return Ok(());
-        }
-        let error = match self.store.has_pending(key).await {
-            Ok(false) => return Ok(()),
-            Ok(true) => DeferError::Timer(Box::new(TimerConflict::Pending)),
-            Err(error) => DeferError::Store(error),
-        };
-        stop(context);
-        Err(error)
-    }
-}
-
 impl<T, S, D> FallibleHandler for TimerDeferHandler<T, S, D>
 where
     T: FallibleHandler,
@@ -145,7 +126,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.check_admission(&context, message.key()).await?;
+        check_admission(&self.store, &context, message.key()).await?;
         let wrapped_context =
             TimerDeferContext::new(context, self.store.clone(), message.key().clone());
 
@@ -165,7 +146,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.check_admission(&context, message.key()).await?;
+        check_admission(&self.store, &context, message.key()).await?;
         let key = message.key().clone();
         let context = TimerDeferContext::new(context, self.store.clone(), key);
         self.handler
@@ -184,7 +165,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.check_admission(&context, &trigger.key).await?;
+        check_admission(&self.store, &context, &trigger.key).await?;
         let key = trigger.key.clone();
         let wrap = |context| TimerDeferContext::new(context, self.store.clone(), key);
 
@@ -216,32 +197,25 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Apply-hook routing (see module docs):
-        // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
-        // - Reloaded(o):  a reload succeeded              -> dequeue,
-        //   after_commit(Ok)
-        // - NoInner:      no inner dispatch happened      -> suppress
-        // - Deferred(e):  inner ran, transient err swallowed by defer ->
-        //   after_abort(Err(e)) (a retry is coming)
-        // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no
-        //   inner apply work to forward -> suppress.
-        match result {
-            Ok(TimerDeferOutput::Inner(output)) => {
-                self.handler.after_commit(context, Ok(output)).await;
-            }
+        let result = match result {
+            Ok(TimerDeferOutput::Inner(output)) => Ok(output),
             Ok(TimerDeferOutput::Reloaded(output, completion)) => {
-                let key = completion.finish(self, &context).await;
-                let context = TimerDeferContext::new(context, self.store.clone(), key);
-                self.handler.after_commit(context, Ok(output)).await;
+                completion.finish(self, &context).await;
+                Ok(output)
             }
-            Ok(TimerDeferOutput::Deferred(inner_err)) => {
-                self.handler.after_abort(context, Err(inner_err)).await;
+            Ok(deferred @ TimerDeferOutput::Deferred(_)) => {
+                return self.after_abort(context, Ok(deferred)).await;
             }
-            Err(DeferError::Handler(error)) => {
-                self.handler.after_commit(context, Err(error)).await;
-            }
-            Ok(TimerDeferOutput::NoInner) | Err(_) => {}
+            Err(DeferError::Handler(error)) => Err(error),
+            Ok(TimerDeferOutput::NoInner) | Err(_) => return,
+        };
+        if let Ok(marker) = context.marker_identity()
+            && let Some(key) = marker.timer_key()
+        {
+            let context = TimerDeferContext::new(context, self.store.clone(), key);
+            self.handler.after_commit(context, result).await;
+        } else {
+            self.handler.after_commit(context, result).await;
         }
     }
 
@@ -249,22 +223,20 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Symmetric to after_commit. The only twist: Deferred(e) still
-        // routes to after_abort(Err(e)) on the inner — the inner's prior
-        // dispatch is being rolled back regardless of whether the outer
-        // commit/abort decision advanced this dispatch's own commit.
-        // `Reloaded` drops its completion, so the entry runs again.
-        match result {
+        let result = match result {
             Ok(TimerDeferOutput::Inner(output) | TimerDeferOutput::Reloaded(output, _)) => {
-                self.handler.after_abort(context, Ok(output)).await;
+                Ok(output)
             }
-            Ok(TimerDeferOutput::Deferred(inner_err)) => {
-                self.handler.after_abort(context, Err(inner_err)).await;
-            }
-            Err(DeferError::Handler(error)) => {
-                self.handler.after_abort(context, Err(error)).await;
-            }
-            Ok(TimerDeferOutput::NoInner) | Err(_) => {}
+            Ok(TimerDeferOutput::Deferred(error)) | Err(DeferError::Handler(error)) => Err(error),
+            Ok(TimerDeferOutput::NoInner) | Err(_) => return,
+        };
+        if let Ok(marker) = context.marker_identity()
+            && let Some(key) = marker.timer_key()
+        {
+            let context = TimerDeferContext::new(context, self.store.clone(), key);
+            self.handler.after_abort(context, result).await;
+        } else {
+            self.handler.after_abort(context, result).await;
         }
     }
 
@@ -333,4 +305,23 @@ where
             ) => Settlement::Bypassed,
         }
     }
+}
+
+/// A later dispatch can overwrite the last marker of a committed timer.
+/// Check the queue before any call if admission skipped evidence.
+async fn check_admission<C: EventContext, S: TimerDeferStore, E: Error + ClassifyError + Send>(
+    store: &S,
+    context: &C,
+    key: &Key,
+) -> Result<(), DeferError<S::Error, E>> {
+    if !context.incomplete_admission() {
+        return Ok(());
+    }
+    let error = match store.has_pending(key).await {
+        Ok(false) => return Ok(()),
+        Ok(true) => DeferError::Timer(Box::new(TimerConflict::Pending)),
+        Err(error) => DeferError::Store(error),
+    };
+    stop(context);
+    Err(error)
 }

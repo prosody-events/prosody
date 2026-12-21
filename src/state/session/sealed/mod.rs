@@ -1,3 +1,4 @@
+use crate::Key;
 use crate::SegmentId;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
@@ -12,7 +13,7 @@ use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::store::CellStore;
 use crate::timers::duration::CompactDuration;
-use std::future::Future;
+use std::future::{Future, ready};
 use uuid::Uuid;
 
 mod gate;
@@ -337,12 +338,17 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 /// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
 /// lifecycle session.
 pub trait MarkerIdentity {
+    /// The partition key lets hooks use the same timer queue as their call.
+    fn timer_key(&self) -> Option<Key> {
+        None
+    }
+
     /// Read the record of another timer without changing this event's identity.
     fn recorded_timer(
         &self,
         _timer: TimerEventRef,
     ) -> impl Future<Output = Result<bool, StateAccessError>> + Send {
-        std::future::ready(Err(StateAccessError::Terminated))
+        ready(Err(StateAccessError::Terminated))
     }
 
     /// The retention of the dedup record that certifies a timer reload.

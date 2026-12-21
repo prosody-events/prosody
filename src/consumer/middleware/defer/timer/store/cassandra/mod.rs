@@ -17,11 +17,11 @@ use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::cache::{AssignmentCache, Cached, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
-use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::{
     DeferredNextTimer, Queries, StoredSuccessor,
 };
 use crate::consumer::middleware::defer::timer::store::provider::TimerDeferStoreProvider;
+use crate::consumer::middleware::defer::timer::store::{CachedTimerEntry, WaitingHint};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::datetime::CompactDateTime;
@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
 
 pub(crate) mod queries;
 
@@ -60,7 +61,7 @@ type StaticRow = (
     Option<CompactDateTime>,
     Option<i32>,
     Option<CompactDateTime>,
-    Option<i32>,
+    Option<WaitingHint>,
 );
 
 /// A queue per segment and key. Each row holds the current tag, its
@@ -72,6 +73,7 @@ type StaticRow = (
 /// the head without a change to either value.
 #[derive(Clone)]
 pub struct CassandraTimerDeferStore {
+    assignment: Uuid,
     store: CassandraStore,
     queries: Arc<Queries>,
     segment: LazySegment<CassandraSegmentStore>,
@@ -95,6 +97,7 @@ impl CassandraTimerDeferStore {
         cache: AssignmentCache<Option<CachedTimerEntry>>,
     ) -> Self {
         Self {
+            assignment: Uuid::new_v4(),
             store,
             queries,
             segment,
@@ -111,7 +114,7 @@ impl CassandraTimerDeferStore {
         self.store.propagator()
     }
 
-    async fn segment_id(&self) -> Result<uuid::Uuid, CassandraDeferStoreError> {
+    async fn segment_id(&self) -> Result<Uuid, CassandraDeferStoreError> {
         let segment = self.segment.get().await?;
         Ok(segment.id())
     }
@@ -160,7 +163,7 @@ impl CassandraTimerDeferStore {
     /// requires repair, even when the retry count also expired.
     async fn read_next_static(
         &self,
-        segment_id: &uuid::Uuid,
+        segment_id: &Uuid,
         key: &Key,
     ) -> Result<Cached<Option<CachedTimerEntry>>, CassandraDeferStoreError> {
         let start = Instant::now();
@@ -176,14 +179,15 @@ impl CassandraTimerDeferStore {
             .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
-        let Some((hint, count, next_ttl, retry_ttl, pending, pending_ttl, Some(_), waiting_ttl)) =
+        let Some((hint, count, next_ttl, retry_ttl, pending, pending_ttl, Some(_), waiting)) =
             row_opt
         else {
             return Ok(Cached::lasting(None));
         };
         let count = u32::try_from(count.unwrap_or_default()).unwrap_or_default();
-        let (row, ttl) = if let Some(row) = hint {
-            (row, next_ttl)
+        let decode = |row: &DeferredNextTimer| row.entry(self, count, pending, waiting);
+        let (entry, ttl) = if let Some(row) = hint {
+            (decode(&row)?, next_ttl)
         } else {
             // Old rows have no hint. A later row can outlive the hint.
             let probe = Instant::now();
@@ -195,8 +199,9 @@ impl CassandraTimerDeferStore {
             let Some((row, remaining)) = probed(result)? else {
                 return Ok(Cached::lasting(None));
             };
+            let entry = decode(&row)?;
             let ttl = self.hint_ttl(&row, remaining, probe);
-            if ttl != 1 {
+            if ttl != 1_i32 {
                 self.store
                     .execute_unpaged_discard(
                         &self.queries.repair_next_timer,
@@ -204,9 +209,8 @@ impl CassandraTimerDeferStore {
                     )
                     .await?;
             }
-            (row, Some(ttl))
+            (entry, Some(ttl))
         };
-        let entry = self.entry(&row, count, pending, waiting_ttl)?;
         Ok(Cached::read(
             Some(entry),
             start,
@@ -221,8 +225,8 @@ impl CassandraTimerDeferStore {
         let ttl = self.store.calculate_ttl(row.time);
         remaining.map_or(ttl, |seconds| {
             let elapsed = i32::try_from(probe.elapsed().as_secs()).unwrap_or(i32::MAX);
-            let limit = seconds.saturating_sub(elapsed).saturating_sub(1).max(1);
-            if ttl == 0 { limit } else { ttl.min(limit) }
+            let limit = seconds.saturating_sub(elapsed).saturating_sub(1).max(1_i32);
+            if ttl == 0_i32 { limit } else { ttl.min(limit) }
         })
     }
 
@@ -230,7 +234,7 @@ impl CassandraTimerDeferStore {
     async fn resolve_cache_or_read(
         &self,
         key: &Key,
-    ) -> Result<(uuid::Uuid, Cached<Option<CachedTimerEntry>>), CassandraDeferStoreError> {
+    ) -> Result<(Uuid, Cached<Option<CachedTimerEntry>>), CassandraDeferStoreError> {
         let segment_id = self.segment_id().await?;
         let read = self.read_next_static(&segment_id, key);
         let cached = self.cache.read(key, read).await?;

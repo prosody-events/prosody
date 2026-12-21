@@ -1,20 +1,18 @@
 //! Admission repairs residue before a dispatch.
 
 use super::*;
+use crate::codec::JsonCodec;
+use crate::consumer::Keyed;
+use crate::consumer::message::UncommittedEvent;
+use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
 use crate::consumer::partition::Stop;
-use crate::consumer::partition::dispatch::Services;
+use crate::consumer::partition::dispatch::{Services, process_event};
+use crate::state::descriptor::value_state;
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
 
 /// A failed marker read preserves uncertified sibling stages. An ordinary
 /// dispatch can continue, but the next event must repeat admission.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
-    use crate::codec::JsonCodec;
-    use crate::consumer::Keyed;
-    use crate::consumer::message::UncommittedEvent;
-    use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
-    use crate::consumer::partition::dispatch::process_event;
-    use crate::state::descriptor::value_state;
-    use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
-
     let cell =
         FailingCellStore::with_handle(MemoryCellStore::new(MemoryCells::new()), Arc::default());
     let dedup = MemoryDeduplicationStore::new();
@@ -48,7 +46,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     let session = scope.handle();
     for name in &names {
         session
-            .seed(StateType::Application, name, &value_cell(), Some(&[1]))
+            .seed(StateType::Application, name, &value_cell(), Some(&[1_u8]))
             .await;
     }
     ensure!(matches!(

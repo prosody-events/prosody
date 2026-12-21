@@ -1,13 +1,18 @@
 //! A new owner resolves the previous delivery before it changes the row.
 
-use super::super::{FailableTimerStore, TimerCapture, store::StoreOp};
+use super::super::{
+    FailableTimerStore, HandlerOutcome, OutcomeHandler, TimerCapture, store::StoreOp,
+};
 use super::*;
 use crate::consumer::middleware::deduplication::{
     DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
 };
+use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::defer::timer::replacement::ReplacementError;
 use crate::consumer::middleware::defer::timer::store::{Next, Window};
 use crate::consumer::middleware::tests::test_support::faults::FaultKind;
 use crate::state::session::sealed::StateLifecycle;
+use color_eyre::eyre::bail;
 
 /// The owner stopped after the timer write. The next call makes no timer calls.
 /// A miss can undo the tentative change only within both retention windows.
@@ -36,6 +41,7 @@ async fn a_retry_resolves_only_a_confirmed_miss() -> Result<()> {
                 context: Context::new(),
             };
             let window = Window {
+                assignment: Uuid::new_v4(),
                 written,
                 ttl: CompactDuration::new(ttl),
             };
@@ -116,6 +122,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
     let active = Trigger::with_tag(key.clone(), first, APPLICATION, 1, Span::none());
     store.defer_first_timer(&active).await?;
     let window = Window {
+        assignment: Uuid::new_v4(),
         written: CompactDateTime::now()?,
         ttl: CompactDuration::new(60),
     };
@@ -152,7 +159,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
     ensure!(probe.call_count() == 0, "the committed handler ran again");
     let retries = context.durable_scheduled(TimerType::DeferredTimer);
     let [time] = retries.as_slice() else {
-        color_eyre::eyre::bail!("the replacement needs one retry, got {retries:?}");
+        bail!("the replacement needs one retry, got {retries:?}");
     };
     store
         .complete_retry_success(&key, first, active.tag)
@@ -197,6 +204,7 @@ async fn scheduled_omits_a_committed_cancellation() -> Result<()> {
         context: Context::new(),
     };
     let window = Window {
+        assignment: Uuid::new_v4(),
         written: CompactDateTime::now()?,
         ttl: CompactDuration::new(60),
     };
@@ -222,6 +230,99 @@ async fn scheduled_omits_a_committed_cancellation() -> Result<()> {
     ensure!(
         context.scheduled(APPLICATION).await?.is_empty(),
         "a later event saw a cancelled timer"
+    );
+    scope.end().await;
+    Ok(())
+}
+
+/// Another owner can recover a decision with a one-hour TTL and stop
+/// before it reads the queue. After two hours its record can be absent.
+/// The original owner can still retry after a long transient failure.
+#[tokio::test]
+async fn a_late_miss_needs_the_original_assignment() -> Result<()> {
+    let key = Key::from("owners");
+    let time = CompactDateTime::from(7_u32);
+    let written = CompactDateTime::from(CompactDateTime::now()?.epoch_seconds() - 7_200_u32);
+    let ttl = CompactDuration::new(604_800);
+    for make in [
+        Successor::Adding as fn(Next, Window) -> Successor,
+        Successor::Waiting,
+        Successor::Cancelling,
+    ] {
+        for same in [true, false] {
+            let store = MemoryTimerDeferStore::default();
+            let active = Trigger::with_tag(key.clone(), time, APPLICATION, 1, Span::none());
+            store.defer_first_timer(&active).await?;
+            let next = Next {
+                tag: 2,
+                context: Context::new(),
+            };
+            let assignment = if same {
+                store.assignment()
+            } else {
+                Uuid::new_v4()
+            };
+            let request = make(
+                next,
+                Window {
+                    assignment,
+                    written,
+                    ttl,
+                },
+            );
+            store
+                .set_successor(&key, time, active.tag, &request)
+                .await?;
+            let delivery = Replacement::new(time, active.tag, ttl, request);
+            let result = delivery.retry(&store, &key).await;
+            if same {
+                result?;
+            } else {
+                ensure!(
+                    matches!(result, Err(ReplacementError::Uncertain)),
+                    "a late miss undid a possible commit"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The monopolization filter can reject the retry before the dedup lookup.
+#[tokio::test]
+async fn a_rejection_before_the_lookup_keeps_the_waiting_delivery() -> Result<()> {
+    let key = Key::from("rejected");
+    let time = CompactDateTime::from(8_u32);
+    let active = Trigger::with_tag(key.clone(), time, APPLICATION, 1, Span::none());
+    let store = MemoryTimerDeferStore::default();
+    store.defer_first_timer(&active).await?;
+    let next = Next {
+        tag: 2,
+        context: Context::new(),
+    };
+    let window = Window {
+        assignment: store.assignment(),
+        written: CompactDateTime::now()?,
+        ttl: CompactDuration::new(60),
+    };
+    store
+        .set_successor(&key, time, active.tag, &Successor::Waiting(next, window))
+        .await?;
+    let reject = OutcomeHandler::new();
+    reject.set_outcome(HandlerOutcome::Transient);
+    let handler = defer_handler(reject, store.clone(), "reload".into(), 0)?;
+    let (scope, retry) = dispatch(&key, Uuid::new_v4(), time);
+    let context = MockEventContext::new().with_session(scope.handle());
+    let output = handler.on_timer(context, retry, DemandType::Normal).await?;
+    ensure!(
+        matches!(output, TimerDeferOutput::Deferred(_)) && !scope.handle().recovery_owns(),
+        "an early rejection stopped the owner"
+    );
+    ensure!(
+        matches!(store.read_head(&key).await?,
+        Some((timer, 1, Successor::Waiting(next, kept), _))
+            if timer.tag == active.tag && next.tag == 2 && kept == window),
+        "an early rejection changed the waiting delivery"
     );
     scope.end().await;
     Ok(())

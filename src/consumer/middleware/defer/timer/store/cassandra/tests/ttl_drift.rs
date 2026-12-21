@@ -1,6 +1,8 @@
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
 use crate::timers::duration::CompactDuration;
+use color_eyre::eyre::eyre;
+use uuid::Uuid;
 
 /// Tolerance for the gap between our local clock reading of `target` and
 /// the wall-clock the cluster used when it bound the TTL: request latency
@@ -39,10 +41,7 @@ async fn read_next_timer_ttl(
     store: &CassandraTimerDeferStore,
     key: &Key,
 ) -> color_eyre::Result<Option<i32>> {
-    let segment_id = store
-        .segment_id()
-        .await
-        .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+    let segment_id = store.segment_id().await.map_err(|e| eyre!("{e}"))?;
     let cql = format!(
         "SELECT TTL(next_timer) FROM prosody_test.{TABLE_DEFERRED_TIMERS} WHERE segment_id = ? \
          AND key = ?"
@@ -69,7 +68,7 @@ async fn assert_next_timer_ttl_anchored(
 ) -> color_eyre::Result<()> {
     let ttl = read_next_timer_ttl(store, k)
         .await?
-        .ok_or_else(|| color_eyre::eyre::eyre!("{site}: expected TTL on next_timer"))?;
+        .ok_or_else(|| eyre!("{site}: expected TTL on next_timer"))?;
     let base_ttl_secs: i32 = store.store.base_ttl().seconds().try_into()?;
     let expected = store.store.calculate_ttl(target);
 
@@ -142,6 +141,7 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
     let saved = StoredSuccessor {
         delivery: Some((32, span.clone(), time, CompactDuration::new(600))),
         cancelling: Some(false),
+        assignment: Some(Uuid::from_u128(2)),
     };
     let ttl = 180_i32;
     store
@@ -182,15 +182,15 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
         let (head, _, next) = store
             .get_next_deferred_timer(&key)
             .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("the live pending timer disappeared"))?;
+            .ok_or_else(|| eyre!("the live pending timer disappeared"))?;
         assert_eq!(
             (head.time, head.tag),
-            (time, 31),
+            (time, 31_i32),
             "the hint changed the delivery"
         );
         assert_eq!(
             next.replacement().map(|saved| saved.tag),
-            Some(32),
+            Some(32_i32),
             "the hint lost the successor"
         );
         let remaining = read_next_timer_ttl(&store, &key).await?;

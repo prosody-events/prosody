@@ -13,6 +13,11 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use opentelemetry::trace::TraceContextExt;
 use quickcheck::{Arbitrary, Gen};
+use uuid::Uuid;
+
+const LOW: u32 = 99;
+const CURRENT: u32 = 100;
+const HIGH: u32 = 101;
 
 pub(crate) trait Reload: TimerDeferStore {
     fn evict(&self, key: &Key);
@@ -41,6 +46,7 @@ impl Arbitrary for Case {
             window: Window {
                 written: CompactDateTime::from(u32::arbitrary(g)),
                 ttl: CompactDuration::from(u32::arbitrary(g)),
+                assignment: Uuid::from_u128(u128::from(u64::arbitrary(g))),
             },
             earlier: bool::arbitrary(g),
             later: bool::arbitrary(g),
@@ -51,14 +57,10 @@ impl Arbitrary for Case {
 }
 
 impl Case {
-    pub(super) async fn check<S: Reload>(&self, store: &S, key: &Key) -> Result<()> {
-        let low = CompactDateTime::from(99_u32);
-        let time = CompactDateTime::from(100_u32);
-        let high = CompactDateTime::from(101_u32);
-        let next = Next {
-            tag: self.tag.wrapping_add(1),
-            context: sampled_remote_context(),
-        };
+    async fn prepare<S: Reload>(&self, store: &S, key: &Key, next: &Next) -> Result<Successor> {
+        let low = CompactDateTime::from(LOW);
+        let time = CompactDateTime::from(CURRENT);
+        let high = CompactDateTime::from(HIGH);
         let current = create_test_trigger(key, time, self.tag);
         store.defer_first_timer(&current).await?;
         store.set_retry_count(key, self.retry).await?;
@@ -67,7 +69,7 @@ impl Case {
                 .append_deferred_timer(&create_test_trigger(key, high, 7))
                 .await?;
         }
-        let change = if self.cancel {
+        Ok(if self.cancel {
             store
                 .set_successor(
                     key,
@@ -110,8 +112,21 @@ impl Case {
             Successor::Cancelling(next.clone(), self.window)
         } else {
             Successor::Adding(next.clone(), self.window)
-        };
-        store.set_successor(key, time, self.tag, &change).await?;
+        })
+    }
+
+    async fn check_pending<S: Reload>(
+        &self,
+        store: &S,
+        key: &Key,
+        next: &Next,
+        change: &Successor,
+    ) -> Result<()> {
+        let low = CompactDateTime::from(LOW);
+        let time = CompactDateTime::from(CURRENT);
+        let high = CompactDateTime::from(HIGH);
+        let current = create_test_trigger(key, time, self.tag);
+        store.set_successor(key, time, self.tag, change).await?;
         for cold in [false, true] {
             if cold {
                 store.evict(key);
@@ -192,6 +207,20 @@ impl Case {
                 "an external change could erase a tentative row"
             );
         }
+        Ok(())
+    }
+
+    pub(super) async fn check<S: Reload>(&self, store: &S, key: &Key) -> Result<()> {
+        let next = Next {
+            tag: self.tag.wrapping_add(1),
+            context: sampled_remote_context(),
+        };
+        let change = self.prepare(store, key, &next).await?;
+        self.check_pending(store, key, &next, &change).await?;
+
+        let low = CompactDateTime::from(LOW);
+        let time = CompactDateTime::from(CURRENT);
+        let high = CompactDateTime::from(HIGH);
         if self.abort {
             let previous = if self.cancel {
                 Successor::Waiting(next.clone(), self.window)
@@ -223,7 +252,7 @@ impl Case {
                 .ok_or_else(|| eyre!("the earlier timer disappeared"))?;
             assert_eq!(
                 (head.time, head.tag, count),
-                (low, 5, 0),
+                (low, 5_i32, 0_u32),
                 "the replacement moved the earlier head"
             );
             assert!(!pending, "the earlier head kept a completed change");

@@ -6,6 +6,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
+use uuid::Uuid;
 
 /// Only a final change sets the cancellation flag. Every request keeps
 /// its original tag, trace and dedup window.
@@ -18,6 +19,7 @@ pub(super) struct StoredSuccessor {
         CompactDuration,
     )>,
     pub cancelling: Option<bool>,
+    pub assignment: Option<Uuid>,
 }
 
 /// The `next_timer` hint keeps the time, trace, tag and successor together.
@@ -40,7 +42,7 @@ cassandra_queries! {
         /// The live tail proves that a timer remains after the hint expires.
         /// The reverse scan skips tombstones at earlier times.
         get_next_static: (
-            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), pending_change, TTL(pending_change), original_time, waiting_ttl FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
+            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), pending_change, TTL(pending_change), original_time, waiting FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
@@ -78,7 +80,7 @@ cassandra_queries! {
         put_waiting: (
             "BEGIN UNLOGGED BATCH \
              INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, next_timer, pending_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
-             UPDATE $keyspace.{} USING TTL ? SET waiting_ttl = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET waiting = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
         ),

@@ -3,7 +3,7 @@
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
 use super::provider::TimerDeferStoreProvider;
-use super::{Retry, Successor, TimerConflict, TimerDeferStore, TimerRetryCompletionResult};
+use super::{Head, Retry, Successor, TimerConflict, TimerDeferStore, TimerRetryCompletionResult};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::datetime::CompactDateTime;
@@ -15,6 +15,7 @@ use scc::HashMap;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Timer entry with span context for reconstruction.
 #[derive(Clone, Debug)]
@@ -72,6 +73,7 @@ struct Queue {
 /// One store per segment. The last removal drops the queue for that key.
 #[derive(Clone, Debug)]
 pub struct MemoryTimerDeferStore {
+    assignment: Uuid,
     queues: Arc<HashMap<Key, Queue, RandomState>>,
     timer_spans: SpanRelation,
 }
@@ -107,6 +109,7 @@ impl MemoryTimerDeferStore {
     #[must_use]
     pub fn new(timer_spans: SpanRelation) -> Self {
         Self {
+            assignment: Uuid::new_v4(),
             queues: Arc::new(HashMap::with_hasher(RandomState::new())),
             timer_spans,
         }
@@ -121,6 +124,10 @@ impl Default for MemoryTimerDeferStore {
 
 impl TimerDeferStore for MemoryTimerDeferStore {
     type Error = TimerConflict;
+
+    fn assignment(&self) -> Uuid {
+        self.assignment
+    }
 
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
         self.insert(trigger, Retry::Reset).await
@@ -177,10 +184,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         Ok(TimerRetryCompletionResult::MoreTimers)
     }
 
-    async fn read_head(
-        &self,
-        key: &Key,
-    ) -> Result<Option<(Trigger, u32, Successor, bool)>, Self::Error> {
+    async fn read_head(&self, key: &Key) -> Result<Option<Head>, Self::Error> {
         let linking = self.timer_spans;
         let result = self.queues.get_async(key.as_ref()).await.and_then(|entry| {
             let queue = entry.get();

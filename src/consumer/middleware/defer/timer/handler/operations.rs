@@ -4,7 +4,7 @@ use tracing::{Instrument, debug, error, info};
 
 use super::super::context::TimerDeferContext;
 use super::super::replacement::{Replacement, ReplacementError, resolve_other, stop};
-use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
+use super::super::store::{Successor, TimerDeferStore, TimerRetryCompletionResult};
 use super::{Completion, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
@@ -85,31 +85,17 @@ where
         Err(DeferError::Handler(error))
     }
 
-    /// Handles a `DeferredTimer` retry event.
-    pub(super) async fn handle_deferred_timer<C>(
+    /// The retry covers the head until the next successful completion.
+    async fn load<C: EventContext>(
         &self,
-        context: C,
-        trigger: Trigger,
-        demand: DemandType,
-    ) -> Result<TimerDeferOutput<T::Output, T::Error>, DeferError<S::Error, T::Error>>
-    where
-        C: EventContext<Payload = T::Payload>,
-    {
-        let key = &trigger.key;
-
-        debug!(
-            key = %key,
-            scheduled_time = %trigger.time,
-            topic = %self.topic,
-            partition = self.partition,
-            "The retry timer of a deferred timer fired"
-        );
-
+        context: &C,
+        key: &Key,
+    ) -> Result<Option<(Trigger, u32, Successor)>, DeferError<S::Error, T::Error>> {
         let head = self.store.read_head(key).await.map_err(|error| {
             if error.classify_error() == ErrorCategory::Transient {
                 return DeferError::Store(error);
             }
-            stop(&context);
+            stop(context);
             DeferError::Timer(Box::new(ReplacementError::Store(error)))
         })?;
         let Some((stored_trigger, retry_count, next, pending)) = head else {
@@ -127,16 +113,35 @@ where
                 .await
                 .map_err(DeferError::Store)?;
 
-            return Ok(TimerDeferOutput::NoInner);
+            return Ok(None);
         };
 
         let retry_count = if next.pending() {
             retry_count
         } else {
-            resolve_other(&context, &self.store, key, retry_count, pending)
+            resolve_other(context, &self.store, key, retry_count, pending)
                 .await
                 .map_err(|e| DeferError::Timer(Box::new(e)))?
                 .unwrap_or_default()
+        };
+
+        Ok(Some((stored_trigger, retry_count, next)))
+    }
+
+    /// Handles a `DeferredTimer` retry event.
+    pub(super) async fn handle_deferred_timer<C>(
+        &self,
+        context: C,
+        trigger: Trigger,
+        demand: DemandType,
+    ) -> Result<TimerDeferOutput<T::Output, T::Error>, DeferError<S::Error, T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let key = &trigger.key;
+
+        let Some((stored_trigger, retry_count, next)) = self.load(&context, key).await? else {
+            return Ok(TimerDeferOutput::NoInner);
         };
 
         debug!(

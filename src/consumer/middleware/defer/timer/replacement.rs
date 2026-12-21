@@ -2,9 +2,11 @@
 
 use super::store::{Next, Successor, TimerDeferStore, TimerRetryCompletionResult, Window};
 use crate::Key;
+use crate::consumer::config::startup::TRANSACTION_TIMEOUT;
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::TimerEventRef;
+use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::MarkerAccessExt;
@@ -35,7 +37,7 @@ pub(super) struct Replacement {
 enum State {
     Loaded(Successor),
     Applied(Successor),
-    Writing,
+    Uncertain,
 }
 
 impl Replacement {
@@ -85,6 +87,7 @@ impl Replacement {
                         context,
                     };
                     let window = Window {
+                        assignment: store.assignment(),
                         written: CompactDateTime::now().map_err(|_| ReplacementError::Uncertain)?,
                         ttl: self.ttl,
                     };
@@ -102,6 +105,15 @@ impl Replacement {
             }
         };
         self.write(store, key, change).await
+    }
+
+    /// An outer rejection can skip the lookup. A failed read must stop the
+    /// owner.
+    pub(super) fn read_failed(&self) {
+        let mut state = self.state.lock();
+        if matches!(&*state, State::Loaded(next) if !matches!(next, Successor::Empty)) {
+            *state = State::Uncertain;
+        }
     }
 
     /// The dedup filter confirmed a miss. A miss after expiry or a clock
@@ -125,7 +137,17 @@ impl Replacement {
             let age = CompactDateTime::now()
                 .and_then(|now| now.compact_duration_since(window.written))
                 .map_err(|_| ReplacementError::Uncertain)?;
-            if age >= self.ttl.min(window.ttl) {
+            // Another assignment could have restored the dedup ID with a
+            // shorter TTL. Every consumer must retain it for at least one
+            // transaction timeout plus the clock margin.
+            let mut limit = self.ttl.min(window.ttl);
+            if window.assignment != store.assignment() {
+                limit = limit.min(
+                    CompactDuration::try_from(TRANSACTION_TIMEOUT)
+                        .map_err(|_| ReplacementError::Uncertain)?,
+                );
+            }
+            if age >= limit {
                 return Err(ReplacementError::Uncertain);
             }
             match next {
@@ -137,8 +159,8 @@ impl Replacement {
                 Successor::Cancelling(next, window) | Successor::Waiting(next, window) => {
                     // Keep the shortest retention across all assignments.
                     let window = Window {
-                        written: window.written,
                         ttl: window.ttl.min(self.ttl),
+                        ..*window
                     };
                     Successor::Waiting(next.clone(), window)
                 }
@@ -156,9 +178,7 @@ impl Replacement {
         store: &S,
         key: &Key,
     ) -> Result<(), ReplacementError<S::Error>> {
-        self.abort(store, key).await.inspect_err(|_| {
-            stop(context);
-        })
+        self.abort(store, key).await.inspect_err(|_| stop(context))
     }
 
     /// Undo only a final change of this attempt, before any failure marker.
@@ -168,10 +188,7 @@ impl Replacement {
         key: &Key,
     ) -> Result<(), ReplacementError<S::Error>> {
         let restore = match &*self.state.lock() {
-            State::Writing => return Err(ReplacementError::Uncertain),
-            State::Loaded(next) if !matches!(next, Successor::Empty) => {
-                return Err(ReplacementError::Uncertain);
-            }
+            State::Uncertain => return Err(ReplacementError::Uncertain),
             State::Applied(Successor::Adding(..)) => Successor::Empty,
             State::Applied(Successor::Cancelling(next, window)) => {
                 Successor::Waiting(next.clone(), *window)
@@ -187,7 +204,7 @@ impl Replacement {
         key: &Key,
         next: Successor,
     ) -> Result<(), ReplacementError<S::Error>> {
-        *self.state.lock() = State::Writing;
+        *self.state.lock() = State::Uncertain;
         store
             .set_successor(key, self.time, self.tag, &next)
             .await
@@ -248,7 +265,7 @@ pub(super) fn stop(context: &impl EventContext) {
 pub enum ReplacementError<E> {
     /// The dedup store could not confirm the outcome.
     #[error("cannot read the record of the deferred timer: {0}")]
-    Evidence(#[source] crate::state::access::StateAccessError),
+    Evidence(#[source] StateAccessError),
 
     /// The successor write has no confirmed outcome.
     #[error("the deferred timer successor write failed: {0}")]

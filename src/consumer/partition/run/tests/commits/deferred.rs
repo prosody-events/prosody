@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{Stream, StreamExt};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::select;
 use tokio::sync::watch;
@@ -339,10 +340,8 @@ impl<S: TriggerStore> Fixture<S> {
             broker.expire();
             if retry == TimerType::DeferredTimer && stall == Some(Stall::Deciding) {
                 let poison = Poison::MarkerRead(ErrorCategory::Permanent);
-                let failing = FailingCellStore::with_handle(
-                    raw.clone(),
-                    Arc::new(parking_lot::Mutex::new(Some(poison))),
-                );
+                let failing =
+                    FailingCellStore::with_handle(raw.clone(), Arc::new(Mutex::new(Some(poison))));
                 let incomplete = selected::Cells::new(failing);
                 let blocked = selected::owner(
                     &incomplete,
@@ -352,6 +351,7 @@ impl<S: TriggerStore> Fixture<S> {
                     decisions.clone(),
                 )?;
                 let event = fired(stream.as_mut(), retry).await?;
+                let retry = event.trigger().clone();
                 self.dispatch(event, handler, &blocked, &stop).await?;
                 ensure!(
                     stop.is_set() && incomplete.marker_reads() > 0,
@@ -361,6 +361,16 @@ impl<S: TriggerStore> Fixture<S> {
                     queued().await?,
                     "incomplete admission changed the waiting delivery"
                 );
+                // The abort removes the delivery from this scheduler.
+                // Reload the same durable tag as a new owner would.
+                ensure!(
+                    self.timers
+                        .current_timer_tag(&self.key, retry.time, retry.timer_type)
+                        .await?
+                        == Some(retry.tag),
+                    "incomplete admission lost the durable retry"
+                );
+                self.timers.schedule_trigger(retry).await?;
             }
             if matches!(stall, Some(Stall::Decided | Stall::Cleared)) {
                 let partial = selected::owner(

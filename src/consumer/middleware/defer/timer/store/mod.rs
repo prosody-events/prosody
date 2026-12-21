@@ -18,6 +18,7 @@ use crate::timers::duration::CompactDuration;
 use opentelemetry::Context;
 use std::error::Error;
 use std::future::Future;
+use uuid::Uuid;
 
 pub use cassandra::{CassandraTimerDeferStore, CassandraTimerDeferStoreProvider};
 pub use memory::{MemoryTimerDeferStore, MemoryTimerDeferStoreProvider};
@@ -35,6 +36,8 @@ pub struct Next {
 /// The dedup retention that applied when the attempt wrote its timer change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
+    /// The assignment that established this recovery window.
+    pub assignment: Uuid,
     /// The original write time. Retries keep this time.
     pub written: CompactDateTime,
     /// Maximum age at which a missing record can prove an abort.
@@ -102,6 +105,10 @@ impl Successor {
     }
 }
 
+/// The earliest delivery, its retry count, its successor and whether
+/// any row of this key has a tentative change.
+pub type Head = (Trigger, u32, Successor, bool);
+
 /// How the mutation affects the shared retry count.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retry {
@@ -137,6 +144,9 @@ pub enum TimerRetryCompletionResult {
 pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     /// Error type. Must implement [`ClassifyError`] for retry decisions.
     type Error: Error + ClassifyError + Send + Sync + 'static;
+
+    /// Each new partition assignment has a unique ID. Store clones share it.
+    fn assignment(&self) -> Uuid;
 
     /// Defers a timer on a fresh key (initializes retry count to 0).
     ///
@@ -191,12 +201,11 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         }
     }
 
-    /// Read the head, its retry count and its successor together. The last
-    /// value tells whether any row of this key has a tentative change.
+    /// Read the [`Head`] in one operation.
     fn read_head(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Option<(Trigger, u32, Successor, bool)>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Head>, Self::Error>> + Send;
 
     /// Returns the oldest timer with its retry count and successor.
     fn get_next_deferred_timer(
@@ -276,6 +285,9 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     fn delete_key(&self, key: &Key) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// Cassandra stores the TTL and the latest original time together.
+type WaitingHint = (i32, CompactDateTime);
+
 /// Cached timer state: time, trace context, and retry count.
 ///
 /// Caches `Context` rather than `Trigger` because spans get replaced with
@@ -292,9 +304,8 @@ pub struct CachedTimerEntry {
     pub successor: Successor,
     /// Original time of the one tentative change of this key.
     pub(super) pending: Option<CompactDateTime>,
-    /// A waiting successor can exist only while this hint exists.
-    /// A stale hint costs one point read on a later append.
-    pub(super) waiting_ttl: Option<i32>,
+    /// The longest TTL and the latest possible time of a waiting successor.
+    pub(super) waiting: Option<WaitingHint>,
     /// Parent trace context for span reconstruction.
     pub context: Context,
     /// Retry count for backoff calculation.
