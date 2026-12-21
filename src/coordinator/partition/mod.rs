@@ -26,10 +26,9 @@ use batch::{Link, Outcome};
 use futures::future::try_join_all;
 use join::{Open, Planned};
 use smallvec::SmallVec;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::select;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -196,21 +195,6 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         self.inner.stopped()
     }
 
-    /// Joins batches with `sends` until a batch delivers them. A member that
-    /// another member's failure releases before it reads the send joins again
-    /// here. A failure then fails the prepare, and the partition does not stop.
-    async fn join_until_sent(
-        &self,
-        sends: &Arc<Sends>,
-        planned: Planned,
-    ) -> Result<Link, PartitionError> {
-        loop {
-            if let Some(link) = self.inner.join(sends, planned).await? {
-                return Ok(link);
-            }
-        }
-    }
-
     /// Joins a later batch after another member's failure released this
     /// member before its decision. The handler of the member does not run
     /// again. A `Transient` failure retries after a delay. Any other failure
@@ -218,8 +202,11 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// settle abandons the event.
     async fn rejoin(&self, sends: &Arc<Sends>, planned: Planned) -> Result<Link, Undecided> {
         loop {
-            let error = match self.join_until_sent(sends, planned).await {
-                Ok(link) => return Ok(link),
+            let joined = self
+                .inner
+                .join_until_sent(sends.clone(), planned, pending());
+            let error = match joined.await {
+                Ok(prepared) => return Ok(prepared.link),
                 Err(error) => error,
             };
             match error.classify_error() {
@@ -275,15 +262,13 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
             planned,
         } = prepared;
         let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
-            drop(sends);
-            link.abort().await;
+            link.abort(sends).await;
             return Err(Undecided::Aborted);
         };
         // The prepare checked a run of this size, so the batch fits its
         // limits. A run of another size is a defect.
         if run.encoded_len() != planned.bytes() {
-            drop(sends);
-            link.abort().await;
+            link.abort(sends).await;
             error!(
                 segment = ?self.inner.segment,
                 "The decision of a transactional send does not match the decision that its \
@@ -411,30 +396,20 @@ where
     ) -> Result<impl Future<Output = Result<Prepared, PartitionError>> + Send + 'a, Sends> {
         let planned = Planned::new(plan, session.planned_len(plan));
         Ok(async move {
-            let sends = Arc::new(sends);
-            // `cancel` stops the wait of the member. A batch whose member left
-            // after the freeze aborts its transaction.
-            let link = select! {
-                biased;
-                () = cancel.on_cancel() => return Err(PartitionError::Cancelled),
-                link = self.join_until_sent(&sends, planned) => link?,
-            };
+            let prepared = self
+                .inner
+                .join_until_sent(Arc::new(sends), planned, cancel.on_cancel())
+                .await?;
             if cancel.should_cancel() {
-                drop(sends);
-                link.abort().await;
+                self.abort(prepared).await;
                 return Err(PartitionError::Cancelled);
             }
-            Ok(Prepared {
-                link,
-                sends,
-                planned,
-            })
+            Ok(prepared)
         })
     }
 
     async fn abort(&self, prepared: Prepared) {
-        drop(prepared.sends);
-        prepared.link.abort().await;
+        prepared.link.abort(prepared.sends).await;
     }
 
     /// A member that gives up its decision stops the partition before its

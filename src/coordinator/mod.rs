@@ -138,8 +138,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The future first sizes the decision of the transaction. It then
     /// reserves capacity for the records and leases a producer. It reads the
     /// clock for the recovery deadline before the first enqueue, and then
-    /// waits for each delivery. It stops when `cancel` fires. A failed
-    /// prepare aborts its transaction, so no part of it commits.
+    /// waits for each delivery. Before the batch freezes, cancellation
+    /// returns the reservation immediately. After the freeze, a cancelled
+    /// prepare waits for the transaction to abort before it returns.
     ///
     /// # Errors
     ///
