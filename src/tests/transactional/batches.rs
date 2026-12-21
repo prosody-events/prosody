@@ -21,6 +21,7 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use serde_json::json;
+use std::fmt::{self, Display, Formatter};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -35,6 +36,24 @@ const BATCHES: usize = 3;
 /// The dispatch of each member after the first, with the count of its
 /// handler calls.
 type Members = Vec<(JoinHandle<()>, watch::Receiver<usize>)>;
+
+/// How member A of the held promotion test ends.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// A leaves its batch while the gate holds its promotion.
+    Leave,
+    /// The gate releases A, and A promotes.
+    Release,
+}
+
+impl Display for Ending {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Leave => "leave",
+            Self::Release => "release",
+        })
+    }
+}
 
 /// The calls of several keys, ready while the first lease waits, share one
 /// batch. The batch begins one transaction, writes one decision with one run
@@ -168,72 +187,19 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
 /// A member that holds its promotion holds the Kafka commit of its batch.
 /// The gate holds the ledger of member A. Member B of another key changes
 /// only its index, and promotes while A waits. Until A promoted, no record
-/// is visible, no source commits, no member settles, and the batch requests
-/// no commit.
+/// is visible, no source commits, and no member settles. If A then leaves,
+/// the batch requests no commit. If A promotes, both members publish in the
+/// one transaction.
 #[test]
 fn a_held_promotion_holds_the_commit_of_its_batch() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let begins = broker.hold_begins().await;
-        let mut setup = Setup::new("tx_batches_held_promotion", broker.clone());
-        setup.ops = vec![Op::Ledger(json!(1_i32))];
-        setup.gated = &[LEDGER];
-        let held = setup.call();
-        let other = Call {
-            key: key(1),
-            ops: vec![Op::Index("event".to_owned(), json!(1_i32))],
-        };
-        let mut dispatch = Dispatch::start(setup).await?;
-        // The hold parks each promotion after it landed, and before the
-        // member reports it.
-        let landed = dispatch.fixture.holds.clone();
-        landed.commit_provisional().arm(2);
-        dispatch.placed(1).await?;
-        let ops = other.ops.clone().into();
-        let (member, called) = dispatch.member(&other.key, ops, event(1)?, None).await?;
-        dispatch.placed(2).await?;
-        drop(begins);
-
-        let gate = dispatch.gate(LEDGER)?;
-        timeout(GUARD, gate.entered())
-            .await
-            .map_err(|_| eyre!("member A never reached its promotion"))?;
-        timeout(GUARD, landed.commit_provisional().entered())
-            .await
-            .map_err(|_| eyre!("member B never promoted"))?;
-        let promoted = expect([&other]);
-        let committed = dispatch.fixture.committed(promoted.keys()).await?;
-        ensure!(
-            committed == promoted,
-            "member B has the state {committed:?} while A holds its promotion"
-        );
-        let settled = dispatch.handle.is_finished() || member.is_finished();
-        ensure!(
-            !settled
-                && broker.commits() == 0
-                && broker.visible().is_empty()
-                && dispatch.tracker.watermark().is_none(),
-            "the batch published while member A held its promotion"
-        );
-
-        landed.commit_provisional().release();
-        timeout(GUARD, dispatch.seen.committing())
-            .await
-            .map_err(|_| eyre!("member B never reported its promotion"))?;
-        gate.release();
-        timeout(GUARD, landed.commit_provisional().entered())
-            .await
-            .map_err(|_| eyre!("member A never promoted"))?;
-        ensure!(
-            broker.commits() == 0,
-            "the batch requested its Kafka commit before member A reported its promotion"
-        );
-        landed.commit_provisional().release();
-
-        let handled = finish(&mut dispatch, vec![(member, called)]).await?;
-        ensure!(handled == [1, 1], "the handler calls are {handled:?}");
-        published(&dispatch, &[held, other], 1, Keys::State).await
+        for ending in [Ending::Leave, Ending::Release] {
+            held(ending)
+                .await
+                .map_err(|error| eyre!("member A ends with a {ending}: {error:#}"))?;
+        }
+        Ok(())
     })
 }
 
@@ -296,6 +262,86 @@ async fn one_batch(members: usize, clean: bool) -> Result<()> {
         dispatch.decisions.writes()
     );
     published(&dispatch, &calls, 1, Keys::State).await
+}
+
+/// Holds the promotion of member A while member B promotes, then ends A
+/// with `ending`.
+async fn held(ending: Ending) -> Result<()> {
+    let name = format!("tx_batches_held_{ending}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    setup.ops = vec![Op::Ledger(json!(1_i32))];
+    setup.gated = &[LEDGER];
+    let held = setup.call();
+    let other = Call {
+        key: key(1),
+        ops: vec![Op::Index("event".to_owned(), json!(1_i32))],
+    };
+    let mut dispatch = Dispatch::start(setup).await?;
+    // The hold parks the promotion of member B after it landed, and before
+    // B reports it.
+    let landed = dispatch.fixture.holds.clone();
+    landed.commit_provisional().arm(1);
+    dispatch.placed(1).await?;
+    let ops = other.ops.clone().into();
+    let (member, called) = dispatch.member(&other.key, ops, event(1)?, None).await?;
+    dispatch.placed(2).await?;
+    drop(begins);
+
+    let gate = dispatch.gate(LEDGER)?;
+    timeout(GUARD, gate.entered())
+        .await
+        .map_err(|_| eyre!("member A never reached its promotion"))?;
+    timeout(GUARD, landed.commit_provisional().entered())
+        .await
+        .map_err(|_| eyre!("member B never promoted"))?;
+    let promoted = expect([&other]);
+    let committed = dispatch.fixture.committed(promoted.keys()).await?;
+    ensure!(
+        committed == promoted,
+        "member B has the state {committed:?} while A holds its promotion"
+    );
+    let settled = dispatch.handle.is_finished() || member.is_finished();
+    ensure!(
+        !settled
+            && broker.commits() == 0
+            && broker.visible().is_empty()
+            && dispatch.tracker.watermark().is_none(),
+        "the batch published while member A held its promotion"
+    );
+    landed.commit_provisional().release();
+    timeout(GUARD, dispatch.seen.committing())
+        .await
+        .map_err(|_| eyre!("member B never requested the commit of its batch"))?;
+
+    match ending {
+        // A never reports its promotion. Member B ends only after its batch
+        // stopped or committed, so a commit request for B alone shows here.
+        Ending::Leave => {
+            dispatch.handle.abort();
+            ensure!(
+                (&mut dispatch.handle)
+                    .await
+                    .is_err_and(|error| error.is_cancelled()),
+                "member A finished while the gate held its promotion"
+            );
+            timeout(GUARD, member)
+                .await
+                .map_err(|_| eyre!("member B never finished after member A left"))??;
+            ensure!(
+                broker.commits() == 0,
+                "the batch requested its Kafka commit before member A reported its promotion"
+            );
+            Ok(())
+        }
+        Ending::Release => {
+            gate.release();
+            let handled = finish(&mut dispatch, vec![(member, called)]).await?;
+            ensure!(handled == [1, 1], "the handler calls are {handled:?}");
+            published(&dispatch, &[held, other], 1, Keys::State).await
+        }
+    }
 }
 
 /// The key of member `index`. Member 0 is the call of the dispatch.
