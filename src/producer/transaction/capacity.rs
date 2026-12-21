@@ -132,10 +132,20 @@ impl Reservation {
     /// Adds `other` to this reservation: its permits, and its unused part.
     #[cfg(test)]
     pub(super) fn join(&mut self, other: Self) {
-        self._permits.extend(other._permits);
-        self.unused = Budget {
-            records: self.unused.records + other.unused.records,
-            bytes: self.unused.bytes + other.unused.bytes,
+        let Self {
+            _permits: permits,
+            unused,
+            ..
+        } = self;
+        let Self {
+            _permits: joined,
+            unused: added,
+            ..
+        } = other;
+        permits.extend(joined);
+        *unused = Budget {
+            records: unused.records + added.records,
+            bytes: unused.bytes + added.bytes,
         };
     }
 }
