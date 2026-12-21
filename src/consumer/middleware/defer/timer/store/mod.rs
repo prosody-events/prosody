@@ -285,10 +285,6 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     fn delete_key(&self, key: &Key) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// A single waiting time limits duplicate checks to that time. If more
-/// than one time can have a request, the second field is null.
-type WaitingHint = (i32, Option<CompactDateTime>);
-
 /// Cached timer state: time, trace context, and retry count.
 ///
 /// Caches `Context` rather than `Trigger` because spans get replaced with
@@ -305,8 +301,8 @@ pub struct CachedTimerEntry {
     pub successor: Successor,
     /// Original time of the one tentative change of this key.
     pub(super) pending: Option<CompactDateTime>,
-    /// The longest TTL and the time of a single waiting successor.
-    pub(super) waiting: Option<WaitingHint>,
+    /// The duplicate check for committed requests behind the queue head.
+    waiting: Option<cassandra::WaitingHint>,
     /// Parent trace context for span reconstruction.
     pub context: Context,
     /// Retry count for backoff calculation.

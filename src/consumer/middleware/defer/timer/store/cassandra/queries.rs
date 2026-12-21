@@ -42,7 +42,7 @@ cassandra_queries! {
         /// The live tail proves that a timer remains after the hint expires.
         /// The reverse scan skips tombstones at earlier times.
         get_next_static: (
-            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), pending_change, TTL(pending_change), original_time, waiting FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
+            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), pending_change, TTL(pending_change), original_time, waiting, TTL(waiting) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
@@ -101,9 +101,10 @@ cassandra_queries! {
         remove: (
             "BEGIN UNLOGGED BATCH \
              DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ?, pending_change = ?, waiting = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ?, pending_change = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET waiting = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
-            TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
+            TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
         ),
 
         /// Removes a specific clustering row (primitive, non-min removal).

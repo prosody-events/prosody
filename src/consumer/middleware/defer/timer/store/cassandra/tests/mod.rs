@@ -1,5 +1,6 @@
 mod invariant;
 mod legacy_repair;
+mod overlap;
 mod tombstone_reverse_scan;
 mod ttl_drift;
 

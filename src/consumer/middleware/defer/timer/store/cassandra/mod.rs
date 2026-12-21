@@ -17,11 +17,11 @@ use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::cache::{AssignmentCache, Cached, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
+use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::{
     DeferredNextTimer, Queries, StoredSuccessor,
 };
 use crate::consumer::middleware::defer::timer::store::provider::TimerDeferStoreProvider;
-use crate::consumer::middleware::defer::timer::store::{CachedTimerEntry, WaitingHint};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::datetime::CompactDateTime;
@@ -42,6 +42,9 @@ pub(crate) mod queries;
 mod ops;
 mod queue;
 mod row;
+mod waiting;
+
+pub(super) use waiting::WaitingHint;
 
 /// A clustering row. A static row can have a null original time.
 type ProbedRow = (
@@ -61,7 +64,8 @@ type StaticRow = (
     Option<CompactDateTime>,
     Option<i32>,
     Option<CompactDateTime>,
-    Option<WaitingHint>,
+    Option<(i32, i32)>,
+    Option<i32>,
 );
 
 /// A queue per segment and key. Each row holds the current tag, its
@@ -179,12 +183,24 @@ impl CassandraTimerDeferStore {
             .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
-        let Some((hint, count, next_ttl, retry_ttl, pending, pending_ttl, Some(_), waiting)) =
-            row_opt
+        let Some((
+            hint,
+            count,
+            next_ttl,
+            retry_ttl,
+            pending,
+            pending_ttl,
+            Some(_),
+            waiting,
+            retention,
+        )) = row_opt
         else {
             return Ok(Cached::lasting(None));
         };
         let count = u32::try_from(count.unwrap_or_default()).unwrap_or_default();
+        let waiting = waiting
+            .map(|value| WaitingHint::new(value, retention))
+            .transpose()?;
         let decode = |row: &DeferredNextTimer| row.entry(self, count, pending, waiting);
         let (entry, ttl) = if let Some(row) = hint {
             (decode(&row)?, next_ttl)
@@ -214,7 +230,7 @@ impl CassandraTimerDeferStore {
         Ok(Cached::read(
             Some(entry),
             start,
-            [ttl, retry_ttl, pending_ttl],
+            [ttl, retry_ttl, pending_ttl, retention],
         ))
     }
 
