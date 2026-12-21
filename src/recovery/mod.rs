@@ -91,8 +91,11 @@ const RESEND: Step<'static> = Step {
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {
     /// Proves the outcome of the transaction of `targets`, the outputs of a
-    /// decision. Every valid decision has an output, so `targets` is never
-    /// empty. The proof uses no producer, and reads for up to `wait`.
+    /// decision. The proof uses no producer, and reads for up to `wait`.
+    ///
+    /// `targets` is never empty. A valid decision always has an output, so a
+    /// decision without one is corrupt data. Recovery then stops before any
+    /// proof and keeps the row. It never takes such a decision as aborted.
     ///
     /// [`Outcome::Aborted`] holds one record for each output, in run order
     /// and then call order. Its replay keeps a proof permit until it drops.
