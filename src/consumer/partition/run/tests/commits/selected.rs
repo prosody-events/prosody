@@ -240,7 +240,7 @@ pub(super) fn check_log(log: &Log, broker: &Broker) -> Result<()> {
         let promoted = logged.cleared.map(|cleared| cleared > logged.written);
         ensure!(
             !matches!(run.stage, Stage::Staged { .. }) || promoted != Some(false),
-            "a decision was written after the promotion of its stage: {logged:?}"
+            "the stage of a decision did not promote between its write and its clear: {logged:?}"
         );
     }
     let commits = broker.commits();

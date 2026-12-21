@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::super::crash::{owner, redeliver};
 use super::super::leaf::{Script, Step};
 use super::super::{Adapter, drain, events, tracker};
-use super::selected::{self, Decisions, check_log};
+use super::selected::{self, Decisions, Stall, check_log};
 use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
@@ -38,6 +38,7 @@ use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::error::ErrorCategory;
+use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::tests::transactional::broker::Broker;
 use crate::timers::TimerManager;
@@ -54,15 +55,25 @@ struct Case {
     plan: Plan,
     /// Whether the partition sends transactionally.
     selected: bool,
-    /// With a crash of a whole commit, the index of an earlier message whose
-    /// dedup record never finishes. The commit then never returns.
-    stalls: Option<usize>,
+    /// With a crash of a whole commit, the point inside the commit where its
+    /// first attempt stops. The commit then never returns.
+    stalls: Option<Point>,
     /// On a selected partition, whether the store rejects the first stage, so
     /// the first whole commit aborts after it takes the transaction.
     rejects: bool,
     /// Whether the broker delivers each record after a delay, so a serve is
     /// still open when a call leaves its commit.
     delays: bool,
+}
+
+/// Where the first attempt of a whole commit stops, as at a crash.
+#[derive(Clone, Copy, Debug)]
+enum Point {
+    /// At the dedup record of the earlier message at this index.
+    Record(usize),
+    /// On a selected partition, after the coordinator saved the decision.
+    /// Its Kafka transaction stays open, and Kafka aborts it at the restart.
+    Decision,
 }
 
 /// The dedup store of the first owner. The insert of the id `stalls`
@@ -122,9 +133,16 @@ impl Arbitrary for Case {
             },
             crash,
         };
-        let stalls = (crash && plan.commit == Commit::Whole && plan.at > 0 && bool::arbitrary(g))
-            .then(|| usize::arbitrary(g) % plan.at);
         let selected = bool::arbitrary(g);
+        let stalls = if crash && plan.commit == Commit::Whole {
+            match u8::arbitrary(g) % 3 {
+                1 if plan.at > 0 => Some(Point::Record(usize::arbitrary(g) % plan.at)),
+                2 if selected => Some(Point::Decision),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // A run of one message is a single attempt, which a permanent failure
         // settles without a retry. A call that leaves fails as `Transient`.
         let aborts = match commit {
@@ -170,10 +188,13 @@ impl Arbitrary for Case {
 ///   id from the Committed row. On a selected partition, the next owner
 ///   recovers the saved decision of the commit first: it records the ids of the
 ///   decision and clears the row, and it resends nothing that Kafka committed.
-///   The last owner leaves the row idle.
+///   A crash after the decision write leaves its Kafka transaction open, and
+///   Kafka aborts it. Recovery then sends its records again. After recovery,
+///   each event of a whole commit has exactly one visible copy. The last owner
+///   leaves the row idle.
 /// - Each event has its expected calls and its expected copies. A retry of the
-///   current call adds a call. Only a call adds a copy, so a flush never
-///   publishes twice and recovery resends nothing.
+///   current call adds a call. Only a call adds a visible copy, so a flush
+///   never publishes twice and recovery resends only what Kafka aborted.
 /// - Every copy of a message's record has the identity that its dedup id
 ///   derives.
 ///
@@ -205,7 +226,10 @@ async fn commit_in_run(case: Case) -> Result<()> {
     };
     let stalling = Stalling {
         inner: dedup.clone(),
-        stalls: stalls.map(|index| ids[index]),
+        stalls: match stalls {
+            Some(Point::Record(index)) => Some(ids[index]),
+            Some(Point::Decision) | None => None,
+        },
         crashed: tally.crashed.clone(),
     };
     let publisher = Publisher {
@@ -225,7 +249,11 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
     if selected {
-        let manager = selected::owner(&cells, stalling, segment, &tally.broker, decisions.clone())?;
+        let store = match stalls {
+            Some(Point::Decision) => decisions.stalling(Stall::Decided, tally.crashed.clone()),
+            Some(Point::Record(_)) | None => decisions.clone(),
+        };
+        let manager = selected::owner(&cells, stalling, segment, &tally.broker, store)?;
         let process = drain(queue, runs, &handler, shared.services(&manager));
         until_crash(process, &tally, plan).await?;
     } else {
@@ -246,7 +274,10 @@ async fn commit_in_run(case: Case) -> Result<()> {
         let handler = retry(filter(healed, dedup.clone()))?;
         if selected {
             let broker = tally.broker.restarted();
+            broker.expire();
             let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
+            timeout(GUARD, next.recover(&shared.timers)).await??;
+            check_recovered(&case, &tally, &ids)?;
             redeliver(&script, None, &handler, shared.services(&next)).await?;
         } else {
             let next = owner(&raw, dedup.clone(), segment)?;
@@ -366,6 +397,21 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
     tally.check(
         length,
         |index| (calls(index), copies(index)),
+        |index| ids[index],
+    )
+}
+
+/// Checks the calls and the copies of a selected `case` after the next owner
+/// recovered and before it dispatches. The first owner called each event up
+/// to the committing call once. A whole commit leaves exactly one visible copy
+/// of each of their records: Kafka committed it, or recovery sent it again
+/// after an abort. A refused collection commit leaves none.
+fn check_recovered(case: &Case, tally: &Tally, ids: &[Uuid]) -> Result<()> {
+    let refused = case.plan.commit == Commit::Collection;
+    let calls = |index| usize::from(index <= case.plan.at);
+    tally.check(
+        case.length,
+        |index| (calls(index), if refused { 0 } else { calls(index) }),
         |index| ids[index],
     )
 }
