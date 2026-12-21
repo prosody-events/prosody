@@ -2,7 +2,7 @@
 //! Kafka transaction markers.
 
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use prosody::Topic;
 use prosody::admin::ProsodyAdminClient;
 use rdkafka::config::ClientConfig;
@@ -35,6 +35,16 @@ impl Output {
     /// start.
     pub(crate) async fn open() -> Result<Self> {
         let (topic, admin) = create_topic_with_partitions(1).await?;
+        match Self::new(topic, admin) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                admin.delete_topic(&topic).await?;
+                Err(error)
+            }
+        }
+    }
+
+    fn new(topic: Topic, admin: &'static ProsodyAdminClient) -> Result<Self> {
         let reader: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", BOOTSTRAP)
             .set("group.id", Uuid::new_v4().to_string())
@@ -66,13 +76,14 @@ impl Output {
     }
 
     /// The offsets of the partition that a `read_committed` reader never
-    /// sees. Call it after every writer stops.
+    /// sees. Wait for each writer to settle and read all expected records
+    /// first.
     ///
     /// Each transaction writes one control marker, which takes an offset and
     /// never reaches a reader. Each record of an aborted transaction also
     /// stays hidden, so the count equals the markers only when no
-    /// transaction aborted. The count writes a sentinel record, reads up to
-    /// it, and subtracts every data record read from the sentinel offset.
+    /// transaction aborted. Each count includes all previous markers.
+    /// The next record must be the sentinel. An extra record fails the test.
     pub(crate) async fn markers(&mut self) -> Result<i64> {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", BOOTSTRAP)
@@ -86,7 +97,8 @@ impl Output {
             .await
             .map_err(|(error, _)| error)?
             .offset;
-        while self.next().await?.0 != SENTINEL {}
+        let (key, _) = self.next().await?;
+        ensure!(key == SENTINEL, "unexpected output record for {key}");
         Ok(sentinel + 1 - self.read)
     }
 

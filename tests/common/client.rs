@@ -11,7 +11,11 @@ use prosody::{EventIdentity, Topic};
 use uuid::Uuid;
 
 /// A pipeline client that subscribes to `sources` in a fresh consumer group.
-pub(crate) async fn pipeline_client<T>(sources: &[Topic]) -> Result<CassandraHighLevelClient<T>>
+/// Leave the default selection in place unless the test selects an input.
+pub(crate) async fn pipeline_client<T>(
+    sources: &[Topic],
+    selected: Option<Topic>,
+) -> Result<CassandraHighLevelClient<T>>
 where
     T: ClientHandler,
     T::Payload: EventIdentity + Clone,
@@ -26,6 +30,9 @@ where
         .group_id(Uuid::new_v4().to_string())
         .probe_port(None)
         .subscribed_topics(sources.iter().map(Topic::to_string).collect::<Vec<_>>());
+    if let Some(input) = selected {
+        consumer.transactional_sends_from_topics(vec![input.to_string()]);
+    }
     let consumers = ConsumerBuilders {
         consumer,
         peer: test_peer_config()?,
