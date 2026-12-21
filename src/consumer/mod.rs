@@ -133,7 +133,7 @@ pub use crate::consumer::config::{
     TransactionalSendLimits,
 };
 pub(crate) use crate::consumer::config::{
-    MAX_UNCOMMITTED, TransactionalProducer, TypedConsumerSetup, startup,
+    MAX_UNCOMMITTED, TransactionalProducer, TypedConsumerSetup, decision_limits, startup,
 };
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,

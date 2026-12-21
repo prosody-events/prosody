@@ -20,6 +20,7 @@ pub use modes::{
 };
 pub(crate) use modes::{TransactionalProducer, TypedConsumerSetup};
 pub use startup::StartupError;
+pub(crate) use transactional::decision_limits;
 pub use transactional::{CallLimitError, TransactionalLimitError, TransactionalSendLimits};
 
 /// Environment variable name for the Kafka consumer group ID.

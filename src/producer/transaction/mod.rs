@@ -21,9 +21,9 @@ use crate::{Offset, Partition, Topic};
 pub(crate) use capacity::CapacityError;
 use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
-use lease::Held;
 #[cfg(test)]
 pub(crate) use lease::Failure;
+use lease::Held;
 pub(crate) use lease::Lease;
 pub(crate) use member::{Factory, FactoryError, KafkaFactory, Member};
 use member::{Members, run_blocking};
@@ -268,6 +268,7 @@ impl Coordinates {
     }
 
     /// The topic of the record.
+    #[cfg(test)]
     pub(crate) fn topic(&self) -> Topic {
         self.topic
     }

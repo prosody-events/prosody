@@ -16,8 +16,7 @@ use crate::consumer::middleware::defer::timer::store::CassandraTimerDeferStorePr
 use crate::consumer::middleware::defer::timer::store::TimerDeferStoreProvider;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::Queries as TimerQueries;
 use crate::consumer::wiring::state::{
-    CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, cassandra_state_provider,
-    memory_state_provider,
+    CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, memory_state_provider,
 };
 use crate::decision::store::CassandraDecisionStore;
 use crate::loader::MessageLoader;
@@ -28,6 +27,7 @@ use crate::state::cassandra::{
 };
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
+use crate::state::production::CassandraStateBackendFactory;
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
@@ -161,16 +161,10 @@ where
         inputs.dedup_ttl,
         inputs.dedup_cache_capacity,
     );
-    let state = cassandra_state_provider::<C>(
-        keyed_state,
-        dedup.clone(),
-        cells,
-        identities,
-        cache,
-        loader.clone(),
-        routes,
-        decisions,
-    )?;
+    let sends = keyed_state.sends(decisions)?;
+    let backend =
+        CassandraStateBackendFactory::new(cache, cells, identities, dedup.clone(), routes, sends);
+    let state = keyed_state.provider(backend, loader.clone());
     Ok(ConsumerComponents {
         trigger,
         dedup,

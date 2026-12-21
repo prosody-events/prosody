@@ -8,13 +8,11 @@ use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
     CassandraDeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
 };
-use crate::decision::store::{CassandraDecisionStore, DecisionStore, MemoryDecisionStore};
+use crate::decision::store::{DecisionStore, MemoryDecisionStore};
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaLoader, MemoryLoader};
-use crate::state::cassandra::{
-    CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
-};
+use crate::state::cassandra::CassandraPublicationStore;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::{FjallClient, OwnedPartitions};
 use crate::state::manager::StateManagerProvider;
@@ -109,7 +107,7 @@ impl KeyedStateInputs {
     }
 
     /// The transactional sends of the client over the decision store `store`.
-    fn sends<C: Codec, S: DecisionStore + Clone>(
+    pub(in crate::consumer) fn sends<C: Codec, S: DecisionStore + Clone>(
         &self,
         store: S,
     ) -> Result<ClientSends<C, S>, ConsumerError> {
@@ -131,7 +129,11 @@ impl KeyedStateInputs {
     /// backend and loader. The partition loop acquires one state manager
     /// per assignment from it; the pending-index scanner travels inside
     /// the backend the factory mints.
-    fn provider<B, L>(&self, backend: B, loader: L) -> StateManagerProvider<B, L> {
+    pub(in crate::consumer) fn provider<B, L>(
+        &self,
+        backend: B,
+        loader: L,
+    ) -> StateManagerProvider<B, L> {
         StateManagerProvider::new(
             backend,
             loader,
@@ -234,35 +236,6 @@ where
     // the same bundle observes this consumer's committed writes.
     let sends = keyed_state.sends(MemoryDecisionStore::default())?;
     let backend = MemoryStateBackendFactory::new(cells, identities, dedup_provider, routes, sends);
-    Ok(keyed_state.provider(backend, loader))
-}
-
-/// Builds the keyed-state provider for a Cassandra backend: the backend
-/// factory over the opened cache and the caller's Kafka loader, wrapped in the
-/// partition state provider. The pipeline hands the same loader to its
-/// message-defer middleware.
-pub(in crate::consumer) fn cassandra_state_provider<C: Codec>(
-    keyed_state: &KeyedStateInputs,
-    dedup_provider: CassandraDeduplicationStoreProvider,
-    cell_store: CassandraCellResources,
-    identity_store: CassandraDescriptorIdentityStore,
-    cache: FjallClient,
-    loader: KafkaLoader<C>,
-    routes: Routes<CassandraPublicationStore>,
-    decisions: CassandraDecisionStore,
-) -> Result<CassandraStateProvider<C>, ConsumerError>
-where
-    C::Payload: EventType + Clone + EventIdentity + Send + Sync + 'static,
-{
-    let sends = keyed_state.sends(decisions)?;
-    let backend = CassandraStateBackendFactory::new(
-        cache,
-        cell_store,
-        identity_store,
-        dedup_provider,
-        routes,
-        sends,
-    );
     Ok(keyed_state.provider(backend, loader))
 }
 

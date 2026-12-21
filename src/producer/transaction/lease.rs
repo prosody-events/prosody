@@ -115,6 +115,7 @@ impl<F: Factory> Lease<F> {
     /// Adds the capacity of `reservation` to the transaction. It never waits,
     /// because the reservation already holds its capacity. That capacity
     /// stays reserved until the transaction ends, by commit or by abort.
+    #[cfg(test)]
     pub(crate) fn join(&mut self, reservation: Reservation) {
         if let Some(held) = &mut self.held {
             held.reservation.join(reservation);

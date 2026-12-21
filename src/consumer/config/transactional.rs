@@ -115,14 +115,19 @@ impl TransactionalSendLimits {
     }
 }
 
-impl ConsumerConfiguration {
-    /// The limits of one batch decision of this consumer.
-    pub(crate) fn decision_limits(&self) -> Result<Limits, TransactionalLimitError> {
-        limits(
-            self.max_transactional_sends_per_call,
-            self.max_transactional_bytes_per_call,
-        )
-    }
+/// The limits of one batch decision of `consumer`.
+///
+/// # Errors
+///
+/// [`TransactionalLimitError`] for a per-call setting that Prosody does not
+/// support.
+pub(crate) fn decision_limits(
+    consumer: &ConsumerConfiguration,
+) -> Result<Limits, TransactionalLimitError> {
+    limits(
+        consumer.max_transactional_sends_per_call,
+        consumer.max_transactional_bytes_per_call,
+    )
 }
 
 /// The limits of a consumer that allows `records` and `bytes` for one call.

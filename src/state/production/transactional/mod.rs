@@ -2,7 +2,9 @@
 
 use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::consumer::startup::{MaxUncommitted, TRANSACTION_TIMEOUT};
-use crate::consumer::{ConsumerConfiguration, TransactionalLimitError, TransactionalProducer};
+use crate::consumer::{
+    ConsumerConfiguration, TransactionalLimitError, TransactionalProducer, decision_limits,
+};
 use crate::coordinator::{Destinations, Settings};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
@@ -173,7 +175,7 @@ impl SendInputs {
             selected,
             loader: LoaderConfiguration::for_consumer(consumer, max_uncommitted, None),
             window: CompactDuration::try_from(consumer.transactional_recovery_window)?,
-            limits: consumer.decision_limits()?,
+            limits: decision_limits(consumer)?,
         })
     }
 
@@ -202,7 +204,7 @@ pub(crate) enum SendsInitError {
     #[error(transparent)]
     Limits(#[from] TransactionalLimitError),
 
-    /// PROSODY_TRANSACTIONAL_RECOVERY_WINDOW does not fit a timer duration.
+    /// `PROSODY_TRANSACTIONAL_RECOVERY_WINDOW` does not fit a timer duration.
     #[error("PROSODY_TRANSACTIONAL_RECOVERY_WINDOW is out of range: {0:#}")]
     Window(#[from] CompactDurationError),
 }
