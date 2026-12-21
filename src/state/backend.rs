@@ -4,6 +4,7 @@
 use super::store::CellStore;
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -14,6 +15,7 @@ use crate::{Partition, Topic};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, ready};
+use tokio::sync::watch;
 
 /// Bundles partition dependencies behind one type parameter.
 /// This trait exists for type-parameter compression across managers and
@@ -86,6 +88,30 @@ impl<D, I, C, K, P> PartitionBackend<D, I, C, K, P> {
             transactional: (),
         }
     }
+
+    /// The backend whose partition sends through `transactional`.
+    #[must_use]
+    pub(crate) fn with_transactional<T>(
+        self,
+        transactional: T,
+    ) -> PartitionBackend<D, I, C, K, P, T> {
+        let Self {
+            dedup,
+            identity,
+            cell,
+            checks,
+            routes,
+            transactional: (),
+        } = self;
+        PartitionBackend {
+            dedup,
+            identity,
+            cell,
+            checks,
+            routes,
+            transactional,
+        }
+    }
 }
 
 impl<D, I, C, K, P, T> StateBackend for PartitionBackend<D, I, C, K, P, T>
@@ -136,7 +162,14 @@ pub trait StateBackendFactory<T>: Clone + Send + Sync + 'static {
     type Backend: StateBackend;
 
     /// Creates the backend for the partition without waiting for any I/O.
-    fn for_partition(&self, topic: Topic, partition: Partition, triggers: T) -> Self::Backend;
+    /// `phase` reports the shutdown phase of the partition.
+    fn for_partition(
+        &self,
+        topic: Topic,
+        partition: Partition,
+        triggers: T,
+        phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend;
 }
 
 /// A backend with in-memory identity and publication stores.
@@ -181,7 +214,13 @@ where
 {
     type Backend = PartitionBackend<D, I, S, (), P>;
 
-    fn for_partition(&self, _topic: Topic, _partition: Partition, _triggers: T) -> Self::Backend {
+    fn for_partition(
+        &self,
+        _topic: Topic,
+        _partition: Partition,
+        _triggers: T,
+        _phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend {
         PartitionBackend::new(
             self.dedup.clone(),
             self.identity.clone(),
@@ -195,9 +234,9 @@ where
 /// Stores admission proofs for one partition assignment.
 /// A checked key has completed admission, including local repairs for Permanent
 /// errors. Each later settle resolves its collections or removes the proof.
-/// The attempt stage removes it after a failed stage. A staged result removes it when
-/// it restores, when shutdown stops its promote, or when the event abandons. A
-/// failed unmark must disable the proof before it returns an error.
+/// The attempt stage removes it after a failed stage. A staged result removes
+/// it when it restores, when shutdown stops its promote, or when the event
+/// abandons. A failed unmark must disable the proof before it returns an error.
 pub trait AdmissionChecks: Clone + Send + Sync + 'static {
     /// The classified storage error.
     type Error: ClassifyError + Error + Send + Sync + 'static;

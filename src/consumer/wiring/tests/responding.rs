@@ -83,6 +83,7 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
         consumer: &consumer_config,
         common: &common,
         deps,
+        producer: None,
     };
     let router = prepare_router(&peer, typed.deps.backend().as_ref()).await?;
     let consumer = ProsodyConsumer::<JsonCodec>::pipeline_consumer_with_policy::<_, _, _>(

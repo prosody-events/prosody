@@ -317,7 +317,7 @@ where
     type Dedup = MemoryDeduplicationStoreProvider;
     type EventLoader = MemoryLoader<C::Payload>;
     type Messages = MemoryMessageDeferStoreProvider;
-    type State = MemoryStateProvider<C::Payload>;
+    type State = MemoryStateProvider<C>;
     type Timers = MemoryTimerDeferStoreProvider;
     type Trigger = InMemoryTriggerStoreProvider;
 

@@ -16,15 +16,16 @@ mod tests;
 use crate::batch::Record;
 use crate::coordinator::DestinationError;
 use crate::decision::limits::Budget;
-#[cfg(test)]
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
 pub(crate) use capacity::CapacityError;
 use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
+#[cfg(test)]
+pub(crate) use lease::Failure;
 use lease::Held;
-pub(crate) use lease::{Failure, Lease};
-pub(crate) use member::{Factory, KafkaFactory, Member};
+pub(crate) use lease::Lease;
+pub(crate) use member::{Factory, FactoryError, KafkaFactory, Member};
 use member::{Members, run_blocking};
 pub(crate) use outgoing::Outgoing;
 use rdkafka::error::KafkaError;
@@ -148,7 +149,6 @@ impl<F: Factory> Transactions<F> {
     ///
     /// Returns an error when the records exceed the whole capacity, or after
     /// the client stops.
-    #[cfg(test)]
     pub(crate) async fn reserve_raw(
         &self,
         records: &[RawRecord],
@@ -283,6 +283,7 @@ impl Coordinates {
     }
 
     /// The topic of the record.
+    #[cfg(test)]
     pub(crate) fn topic(&self) -> Topic {
         self.topic
     }

@@ -169,7 +169,6 @@ impl Dispatch {
                 owner,
                 decisions.clone(),
                 segment,
-                TOPIC,
                 WINDOW,
                 setup.limits,
             )

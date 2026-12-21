@@ -133,6 +133,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
                 partition_info.topic,
                 partition_info.partition,
                 trigger_store.clone(),
+                context.shutdown_rx.clone(),
             )
         },
     )

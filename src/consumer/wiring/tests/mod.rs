@@ -352,7 +352,7 @@ fn retain_manager(
             MemoryDescriptorIdentityStore::new(),
             MemoryLoader::new(),
             Routes::Unpublished,
-        ),
+        )?,
         timer_slab_size: CompactDuration::new(30),
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(1)))),
         telemetry_sender: Telemetry::new().sender(),
@@ -439,7 +439,7 @@ async fn start(
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
         Routes::Unpublished,
-    );
+    )?;
     Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
         config,
         RecordingProvider::new(log),

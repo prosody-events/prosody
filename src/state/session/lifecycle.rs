@@ -2,7 +2,6 @@
 
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, checkpoint, publish};
-#[cfg(test)]
 use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
@@ -12,10 +11,8 @@ use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-#[cfg(test)]
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
-#[cfg(test)]
 use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
@@ -26,7 +23,6 @@ use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
 use std::future::Future;
-#[cfg(test)]
 use std::iter::once;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
@@ -89,7 +85,6 @@ where
         self.inner.recovery.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     fn planned_len(&self, plan: Plan) -> usize {
         let inner = &*self.inner;
         // The same sources as `decision_run`, by count.
@@ -104,7 +99,6 @@ where
         Run::planned_len(key, source, stage)
     }
 
-    #[cfg(test)]
     fn decision_run(
         &self,
         stage: &StageResult<B::Cell, B::Checks>,

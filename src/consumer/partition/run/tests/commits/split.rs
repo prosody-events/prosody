@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::super::leaf::{Script, Step};
 use super::super::{COUNT, drain, events, registry, tracker};
 use super::selected::{Decisions, WINDOW, row};
-use super::{Commit, Plan, Publisher, SENDS, Tally, filter};
+use super::{Commit, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
@@ -71,7 +71,6 @@ async fn split_run() -> Result<()> {
         owner,
         decisions,
         row(),
-        SENDS,
         WINDOW,
         Limits::DEFAULT,
     );

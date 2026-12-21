@@ -191,7 +191,6 @@ impl Sends {
     }
 
     /// The held records, in call order.
-    #[cfg(test)]
     pub(crate) fn records(&self) -> &[Record] {
         &self.0
     }

@@ -44,8 +44,9 @@ pub(super) struct Capacity {
 /// A join never waits and cannot fail. Do not merge the permits: tokio
 /// panics when they come from different semaphores.
 pub(crate) struct Reservation {
-    /// The record and byte permits of each joined reservation.
-    permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
+    /// The record and byte permits of each joined reservation. They release
+    /// when the reservation drops.
+    _permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
     unused: Budget,
     /// The source system of the client that reserved it.
     source_system: Arc<str>,
@@ -97,7 +98,7 @@ impl Capacity {
             .acquire_many_owned(permits(weight.bytes)?)
             .await?;
         Ok(Reservation {
-            permits: smallvec![(records, bytes)],
+            _permits: smallvec![(records, bytes)],
             unused: weight,
             source_system: self.source_system.clone(),
         })
@@ -144,11 +145,22 @@ impl Reservation {
     }
 
     /// Adds `other` to this reservation: its permits, and its unused part.
+    #[cfg(test)]
     pub(super) fn join(&mut self, other: Self) {
-        self.permits.extend(other.permits);
-        self.unused = Budget {
-            records: self.unused.records + other.unused.records,
-            bytes: self.unused.bytes + other.unused.bytes,
+        let Self {
+            _permits: permits,
+            unused,
+            ..
+        } = self;
+        let Self {
+            _permits: joined,
+            unused: added,
+            ..
+        } = other;
+        permits.extend(joined);
+        *unused = Budget {
+            records: unused.records + added.records,
+            bytes: unused.bytes + added.bytes,
         };
     }
 }

@@ -1,13 +1,15 @@
-//! The check of a destination topic for transactional sends.
+//! The destination topics that a client verified for transactional sends.
 //!
 //! Recovery reads the records of a batch at their saved offsets until the
 //! deadline of the batch. So each destination must keep its records for the
-//! recovery window. A check reads the settings of one topic and rejects a
-//! topic that can remove a record before recovery reads it.
+//! recovery window. A client checks each topic at its first send, and then
+//! keeps the name in a bounded cache. A send to a cached topic does no I/O.
+//! Recovery checks the destinations of a decided batch again, past the cache.
 
 use crate::Topic;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::kafka::LogContext;
+use quick_cache::sync::Cache;
 use rdkafka::admin::{AdminClient, AdminOptions, ConfigResource, ResourceSpecifier};
 use rdkafka::error::KafkaError;
 use std::sync::Arc;
@@ -15,8 +17,16 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::task::spawn_blocking;
 
+/// The most topic names that one client keeps as verified. A miss checks the
+/// topic again, so the bound limits only memory.
+const CAPACITY: usize = 1_024;
+
 /// The longest wait of one request of a check.
 pub(crate) const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// The destination topics that the client verified. Clones share the cache.
+#[derive(Clone)]
+pub(crate) struct Destinations(Arc<Cache<Topic, ()>>);
 
 /// The settings of one destination topic that its check reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +41,23 @@ pub(crate) struct TopicSettings {
     pub(crate) min_compaction_lag_ms: Option<i64>,
     /// The partition count from the topic metadata.
     pub(crate) partitions: usize,
+}
+
+impl Destinations {
+    /// An empty cache.
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Cache::new(CAPACITY)))
+    }
+
+    /// Whether the client verified `topic`.
+    pub(crate) fn verified(&self, topic: Topic) -> bool {
+        self.0.get(&topic).is_some()
+    }
+
+    /// Records that `topic` passed its check.
+    pub(crate) fn insert(&self, topic: Topic) {
+        self.0.insert(topic, ());
+    }
 }
 
 impl TopicSettings {

@@ -3,7 +3,7 @@
 use super::{common_config, consumer_config, pipeline_config};
 use crate::JsonCodec;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
-use crate::consumer::startup::{MaxUncommitted, StartupRule};
+use crate::consumer::startup::{MaxUncommitted, StartupRule, TRANSACTION_TIMEOUT};
 use crate::consumer::{
     ConsumerError, ConsumerSetup, MAX_UNCOMMITTED, ProsodyConsumer, StartupError, startup,
 };
@@ -29,6 +29,10 @@ struct Startup {
     concurrency: usize,
     /// `None` derives `max_uncommitted`.
     max_uncommitted: Option<usize>,
+    /// The transactional recovery window.
+    window: Duration,
+    /// The dedup TTL.
+    ttl: Duration,
 }
 
 impl Arbitrary for Startup {
@@ -72,12 +76,26 @@ impl Arbitrary for Startup {
             _ => Some(usize::from(u16::arbitrary(g))),
         }
         .map(|value| value.clamp(1, MAX_UNCOMMITTED));
+        let ttl = match u8::arbitrary(g) % 3 {
+            0 => Duration::from_hours(7 * 24),
+            1 => TRANSACTION_TIMEOUT,
+            _ => Duration::from_secs(u64::from(u32::arbitrary(g))),
+        };
+        let window = match u8::arbitrary(g) % 5 {
+            0 => Duration::from_hours(24),
+            1 => TRANSACTION_TIMEOUT.saturating_sub(near(g)),
+            2 => ttl.saturating_sub(near(g)),
+            3 => ttl.saturating_add(near(g)),
+            _ => any(g),
+        };
         Self {
             stall,
             timeout,
             run_length,
             concurrency,
             max_uncommitted,
+            window,
+            ttl,
         }
     }
 }
@@ -86,7 +104,8 @@ impl Arbitrary for Startup {
 /// budget must be above zero. A passed limit is the largest duration whose
 /// four times fits in the timeout and in the stall threshold less the
 /// timeout. When the run length is above 1, the resolved `max_uncommitted`
-/// must be at least twice the run length.
+/// must be at least twice the run length. The recovery window must be at
+/// least the transaction timeout and below the dedup TTL.
 ///
 /// The error lists each rule that fails, one line each, in rule order. Each
 /// line names its variables, and each value follows its name. An unset
@@ -97,7 +116,9 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     let mut consumer = consumer_config("startup-check")?;
     consumer.stall_threshold = input.stall;
     consumer.max_uncommitted = input.max_uncommitted;
+    consumer.transactional_recovery_window = input.window;
     let mut common = common_config(None)?;
+    common.dedup.ttl = input.ttl;
     common.timeout.timeout = input.timeout;
     common.scheduler.max_run_length = input.run_length;
     common.scheduler.max_concurrency = input.concurrency;
@@ -122,6 +143,12 @@ fn prop_startup_check(input: Startup) -> Result<()> {
             value: resolved,
             run_length,
         }),
+        (input.window < TRANSACTION_TIMEOUT || input.window >= input.ttl).then_some(
+            StartupRule::RecoveryWindow {
+                window: input.window,
+                ttl: input.ttl,
+            },
+        ),
     ]
     .into_iter()
     .flatten()
@@ -218,6 +245,16 @@ fn named(rule: &StartupRule) -> [String; 3] {
                 format!("timeout {timeout} and the stall threshold {stall} "),
             ]
         }
+        StartupRule::RecoveryWindow { window, ttl } => [
+            "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW".to_owned(),
+            "PROSODY_IDEMPOTENCE_TTL".to_owned(),
+            format!(
+                "WINDOW {} must be at least {} and below PROSODY_IDEMPOTENCE_TTL {},",
+                format_duration(window),
+                format_duration(TRANSACTION_TIMEOUT),
+                format_duration(ttl)
+            ),
+        ],
         StartupRule::MaxUncommitted { value, run_length } => [
             "PROSODY_MAX_UNCOMMITTED".to_owned(),
             "PROSODY_MAX_RUN_LENGTH".to_owned(),

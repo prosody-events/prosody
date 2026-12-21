@@ -6,7 +6,6 @@ use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::TriggerScheduler;
-#[cfg(test)]
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::TriggerStore;
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -28,9 +27,6 @@ pub struct TimerManagerInner<T: TriggerStore> {
     /// Consumer group ID used as the `source` field in telemetry events.
     pub(super) source: Arc<str>,
     /// The segment version that the acquisition of the partition read.
-    // Partition recovery reads it. Until partition startup recovers, only
-    // its tests compile it.
-    #[cfg(test)]
     pub(super) version: SegmentVersion,
 }
 

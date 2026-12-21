@@ -13,7 +13,6 @@ mod send;
 mod tests;
 
 pub use admission::CallLimitError;
-#[cfg(test)]
 pub(crate) use admission::check_call;
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};

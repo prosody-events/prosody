@@ -64,6 +64,7 @@ pub(crate) const DECISION_BYTES: usize = 64 * 1024;
 
 impl Limits {
     /// The limits of a client with the default call limit.
+    #[cfg(test)]
     pub(crate) const DEFAULT: Self = Self {
         call: TRANSACTION,
         decision: DECISION_BYTES,
