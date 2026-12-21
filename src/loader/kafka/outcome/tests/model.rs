@@ -4,10 +4,13 @@
 //! the outputs of the batch. Each output committed or aborted, and
 //! compaction can remove it. The model derives what a `read_committed` and a
 //! `read_uncommitted` read observe, interleaves the partitions, and can cut
-//! either read short, as a timeout does. The proof must equal the model, or
-//! be [`Outcome::Unresolved`] when a read was cut.
+//! either read short, as a timeout does. The byte limit of the proof is the
+//! size of the batch, one byte less, or unbounded. The proof must equal the
+//! model, or be [`Proof::Unresolved`] when a read was cut. The copies never
+//! pass the byte limit, so the pass must count each record before it copies
+//! the record.
 
-use super::super::pass::{Pass, Received, conclude};
+use super::super::pass::{Pass, Proof, Received, conclude};
 use super::super::targets::PartitionTargets;
 use super::*;
 use crate::test_util::ModelProperty;
@@ -20,6 +23,11 @@ const PARTITIONS: usize = 3;
 
 /// The most entries of one partition log.
 const ENTRIES: usize = 8;
+
+thread_local! {
+    /// The bytes that the copies of the current proof hold.
+    static COPIED: Cell<usize> = const { Cell::new(0) };
+}
 
 /// One entry of a model log.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +55,18 @@ struct Case {
     committed_cut: Option<u8>,
     /// Where a timeout cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
+    /// Whether the byte limit is the size of the batch, one byte less, or
+    /// unbounded.
+    budget: u8,
+}
+
+/// Why the model expects a proof to stop.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// The evidence stops the proof for this reason.
+    Stopped(Reason),
+    /// The records pass the byte limit.
+    Oversized,
 }
 
 /// One observation of a read.
@@ -75,6 +95,10 @@ struct Logs {
     committed_cut: Option<u8>,
     /// Where a timeout cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
+    /// The size of the records of every output.
+    size: usize,
+    /// The byte limit of the proof.
+    max_bytes: usize,
 }
 
 #[test]
@@ -93,22 +117,34 @@ fn matches_model(case: Case) -> Result<bool> {
     let targets = targets(outputs, CompactDateTime::MAX)?;
 
     let cut = Cell::new(false);
+    COPIED.set(0);
     let proof = prove(&targets, &logs, &cut);
     let expected = logs.expected();
-    Ok(match (&proof, expected) {
-        (Ok(Outcome::Unresolved), _) => cut.get(),
-        (Ok(outcome), Ok(expected)) => *outcome == expected,
-        (Err(_), Err(expected)) => reason(&proof) == Some(expected),
+    let matches = match (&proof, expected) {
+        (Ok(Proof::Unresolved), _) => cut.get(),
+        (Ok(proof), Ok(expected)) => *proof == expected,
+        (Err(error), Err(expected)) => stop(error) == Some(expected),
         _ => false,
-    })
+    };
+    Ok(matches && COPIED.get() <= logs.max_bytes)
+}
+
+/// Why `error` stopped a proof, or `None` for another error.
+fn stop(error: &OutcomeError) -> Option<Stop> {
+    match error {
+        OutcomeError::Stopped { reason, .. } => Some(Stop::Stopped(*reason)),
+        OutcomeError::Oversized { .. } => Some(Stop::Oversized),
+        _ => None,
+    }
 }
 
 /// Proves the outcome from the reads of the model logs, as
 /// [`read::outcome`](super::super::read) does after its offset checks. Sets
 /// `cut` when a read stops at its cut.
-fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Outcome, OutcomeError> {
+fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Proof, OutcomeError> {
     conclude(
         targets,
+        logs.max_bytes,
         |pass| drive(pass, logs.events(targets, true), logs.committed_cut, cut),
         |pass| drive(pass, logs.events(targets, false), logs.uncommitted_cut, cut),
     )
@@ -202,12 +238,23 @@ impl Logs {
                 .map_or(0, |&choice| usize::from(choice) % open.len());
             slots.push(open.remove(choice));
         }
+        let size: usize = slots
+            .iter()
+            .map(|&(partition, offset)| size(&seen(partition, offset, ours(partition, offset)).raw))
+            .sum();
+        let max_bytes = match case.budget % 3 {
+            0 => size,
+            1 => size.saturating_sub(1),
+            _ => usize::MAX,
+        };
         Self {
             partitions: logs,
             slots,
             picks: case.picks,
             committed_cut: case.committed_cut,
             uncommitted_cut: case.uncommitted_cut,
+            size,
+            max_bytes,
         }
     }
 
@@ -218,7 +265,7 @@ impl Logs {
     }
 
     /// The outcome that the full reads prove.
-    fn expected(&self) -> Result<Outcome, Reason> {
+    fn expected(&self) -> Result<Proof, Stop> {
         let entries: Vec<_> = self
             .slots
             .iter()
@@ -234,10 +281,10 @@ impl Logs {
             )
         };
         if entries.iter().all(visible) {
-            return Ok(Outcome::Committed);
+            return Ok(Proof::Committed);
         }
         if entries.iter().any(visible) {
-            return Err(Reason::Mixed);
+            return Err(Stop::Stopped(Reason::Mixed));
         }
         if entries.iter().any(|entry| {
             matches!(
@@ -248,9 +295,12 @@ impl Logs {
                 }
             )
         }) {
-            return Err(Reason::Missing);
+            return Err(Stop::Stopped(Reason::Missing));
         }
-        Ok(Outcome::Aborted(
+        if self.size > self.max_bytes {
+            return Err(Stop::Oversized);
+        }
+        Ok(Proof::Aborted(
             self.slots
                 .iter()
                 .map(|&(partition, offset)| seen(partition, offset, ours(partition, offset)).raw)
@@ -327,7 +377,13 @@ impl Received for Seen {
         Some(self.id.as_str().as_bytes())
     }
 
+    fn bytes(&self) -> Option<usize> {
+        self.raw.bytes()
+    }
+
+    /// Adds the bytes of each copy to [`COPIED`].
     fn raw(&self) -> RawRecord {
+        COPIED.set(COPIED.get() + size(&self.raw));
         self.raw.clone()
     }
 }
@@ -348,6 +404,7 @@ impl Arbitrary for Case {
             order: Vec::arbitrary(g),
             committed_cut: cut(g),
             uncommitted_cut: cut(g),
+            budget: u8::arbitrary(g),
         }
     }
 
@@ -359,15 +416,17 @@ impl Arbitrary for Case {
             self.order.clone(),
             self.committed_cut,
             self.uncommitted_cut,
+            self.budget,
         );
         Box::new(raw.shrink().map(
-            |(logs, mode, picks, order, committed_cut, uncommitted_cut)| Self {
+            |(logs, mode, picks, order, committed_cut, uncommitted_cut, budget)| Self {
                 logs,
                 mode,
                 picks,
                 order,
                 committed_cut,
                 uncommitted_cut,
+                budget,
             },
         ))
     }
@@ -381,6 +440,17 @@ fn topic() -> Topic {
 /// The identity of the output at `partition` and `offset`.
 fn ours(partition: Partition, offset: Offset) -> RecordId {
     RecordId::from(&*format!("ours-{partition}-{offset}"))
+}
+
+/// The bytes of the key, the value, and each header name and value of `raw`.
+fn size(raw: &RawRecord) -> usize {
+    let len = |bytes: &Option<Box<[u8]>>| bytes.as_ref().map_or(0, |bytes| bytes.len());
+    let headers: usize = raw
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + len(value))
+        .sum();
+    len(&raw.key) + len(&raw.payload) + headers
 }
 
 /// The record `id` at `partition` and `offset`. An odd offset holds a

@@ -38,13 +38,16 @@ use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, watch};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, Semaphore, watch};
 use tokio::time::sleep;
 use tracing::Span;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The partitions of each topic.
 const PARTITIONS: usize = 3;
+
+/// The concurrent proofs of the broker.
+const PROOFS: usize = 8;
 
 /// A record as a reader sees it: its topic, its key, and its payload.
 pub(crate) type Seen = (Topic, Key, Option<Box<[u8]>>);
@@ -101,7 +104,18 @@ struct Log {
     changes: watch::Sender<u64>,
     /// The proofs so far.
     proofs: watch::Sender<Proofs>,
+    /// The permits of concurrent proofs. A replay keeps one until it drops.
+    permits: Permits,
     verify: verify::Verify,
+}
+
+/// The permits of concurrent proofs, as many as a real outcome reader has.
+struct Permits(Arc<Semaphore>);
+
+impl Default for Permits {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(PROOFS)))
+    }
 }
 
 /// The proofs that the broker answered.
@@ -181,6 +195,11 @@ impl Broker {
             }
         }
         self.log.changes.send_modify(|changes| *changes += 1);
+    }
+
+    /// The proof permits that replays hold now.
+    pub(super) fn replays(&self) -> usize {
+        PROOFS - self.log.permits.0.available_permits()
     }
 
     /// The count of the transactions that began.

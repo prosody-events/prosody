@@ -1,6 +1,7 @@
 //! The whole proof against a real broker, with the transactions of a test
 //! producer.
 
+use super::super::pass::Proof;
 use super::fixture::{LONG_TIMEOUT, SHORT_TIMEOUT, TestTransaction, Written, raw};
 use super::*;
 use crate::kafka::base_config;
@@ -8,7 +9,7 @@ use crate::otel::SpanRelation;
 use crate::test_util::kafka::{BOOTSTRAP, admin, create_topic, delete_topic, with_topic};
 use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
 use color_eyre::Result;
-use color_eyre::eyre::{bail, eyre};
+use color_eyre::eyre::{OptionExt, bail, eyre};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use std::sync::OnceLock;
@@ -60,7 +61,8 @@ fn proves_the_outcome_of_each_transaction() -> Result<()> {
 /// An aborted record at the tail of an idle partition proves aborted. A
 /// producer that dies after its commit proves committed. A producer that dies
 /// with its transaction open proves nothing until the broker aborts it, and
-/// then proves aborted.
+/// then proves aborted. The broker holds each fetch of the reader, so a poll
+/// returns nothing before the records arrive. Such a poll proves nothing.
 #[tokio::test]
 async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
     with_topic(
@@ -68,7 +70,7 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
         PARTITIONS,
         async |name| {
             let topic = Topic::from(name);
-            let reader = reader()?;
+            let reader = held_reader()?;
 
             // An aborted record at the tail of a partition with no later
             // traffic.
@@ -78,16 +80,18 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             let Some(&Written { offset, .. }) = aborted.first() else {
                 bail!("the fixture returned no record");
             };
+            assert_eq!(
+                proof(reader.prove(&batch(&aborted)?, WAIT).await?),
+                Proof::Aborted(records(&aborted)),
+                "an aborted tail proves aborted"
+            );
+            // The proof waited for the committed end, so the abort marker is
+            // in the log.
             let (_, end) = log_end(topic, 0).await?;
             assert_eq!(
                 end,
                 offset + 2,
                 "the record and its marker end the partition"
-            );
-            assert_eq!(
-                reader.prove(&batch(&aborted)?, &ids(), WAIT).await?,
-                Outcome::Aborted(records(&aborted)),
-                "an aborted tail proves aborted"
             );
 
             // The producer dies after its commit.
@@ -97,8 +101,8 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
                 .await?;
             committed.commit().await?;
             assert_eq!(
-                reader.prove(&batch(&written)?, &ids(), WAIT).await?,
-                Outcome::Committed,
+                proof(reader.prove(&batch(&written)?, WAIT).await?),
+                Proof::Committed,
                 "a commit before the producer dies proves committed"
             );
 
@@ -110,9 +114,11 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
                 .await?;
             killed.kill().await?;
             let targets = batch(&written)?;
+            // The broker holds each fetch for 500 ms, and the proof of an
+            // abort makes two reads, so it needs more than SHORT_WAIT.
             let resolved = timeout(Duration::from_mins(2), async {
                 loop {
-                    match reader.prove(&targets, &ids(), SHORT_WAIT).await? {
+                    match reader.prove(&targets, WAIT).await? {
                         Outcome::Unresolved => {}
                         outcome => return Ok::<_, OutcomeError>(outcome),
                     }
@@ -121,8 +127,8 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             .await
             .map_err(|_| eyre!("the broker never aborted the transaction"))??;
             assert_eq!(
-                resolved,
-                Outcome::Aborted(records(&written)),
+                proof(resolved),
+                Proof::Aborted(records(&written)),
                 "the broker aborts the transaction of a dead producer"
             );
             Ok(())
@@ -149,15 +155,15 @@ async fn an_open_transaction_is_unresolved() -> Result<()> {
 
         for _ in 0..3_u8 {
             assert_eq!(
-                reader.prove(&targets, &ids(), SHORT_WAIT).await?,
-                Outcome::Unresolved,
+                proof(reader.prove(&targets, SHORT_WAIT).await?),
+                Proof::Unresolved,
                 "a timeout proves no outcome"
             );
         }
         open.commit().await?;
         assert_eq!(
-            reader.prove(&targets, &ids(), WAIT).await?,
-            Outcome::Committed,
+            proof(reader.prove(&targets, WAIT).await?),
+            Proof::Committed,
             "the commit proves committed"
         );
         Ok(())
@@ -178,8 +184,7 @@ async fn a_dropped_proof_stops_its_reads() -> Result<()> {
             .await?;
         let targets = batch(&written)?;
 
-        let ids = ids();
-        let proof = reader.prove(&targets, &ids, LONG_TIMEOUT);
+        let proof = reader.prove(&targets, LONG_TIMEOUT);
         if timeout(SHORT_WAIT, proof).await.is_ok() {
             bail!("an open transaction ended its proof");
         }
@@ -193,8 +198,9 @@ async fn a_dropped_proof_stops_its_reads() -> Result<()> {
 }
 
 /// Mixed evidence, another identity in either log, no identity in the full
-/// log, a missing record, a truncated log, a changed topic, and an expired
-/// deadline each stop the proof.
+/// log, a missing record, a truncated log, and an expired deadline each stop
+/// the proof. Aborted records over the byte limit stop
+/// it too.
 #[tokio::test]
 async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
     with_topic(
@@ -240,19 +246,13 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
             ];
             for (outputs, expected) in cases {
                 let targets = targets(outputs, CompactDateTime::MAX)?;
-                let result = reader.prove(&targets, &ids(), WAIT).await;
+                let result = reader.prove(&targets, WAIT).await;
                 assert_eq!(reason(&result), Some(expected), "{result:?}");
             }
 
             let targets = targets(vec![at(a, a.offset, &a.id)], CompactDateTime::MIN)?;
-            let result = reader.prove(&targets, &ids(), WAIT).await;
+            let result = reader.prove(&targets, WAIT).await;
             assert_eq!(reason(&result), Some(Reason::Expired), "{result:?}");
-
-            let targets = batch(&committed)?;
-            for changed in [Some(TopicId::from(Uuid::new_v4())), None] {
-                let result = reader.prove(&targets, &Ids(changed), WAIT).await;
-                assert_eq!(reason(&result), Some(Reason::TopicChanged), "{result:?}");
-            }
 
             let fourth = TestTransaction::begin(LONG_TIMEOUT).await?;
             let deleted = fourth
@@ -265,12 +265,37 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
             admin()?
                 .delete_records([(topic, 1_i32, c.offset + 1)])
                 .await?;
-            let result = reader.prove(&batch(&deleted)?, &ids(), WAIT).await;
+            let result = reader.prove(&batch(&deleted)?, WAIT).await;
             assert_eq!(reason(&result), Some(Reason::Truncated), "{result:?}");
+
+            // The aborted record fits a limit of its own size, and passes a
+            // limit one byte lower.
+            let size = b.record.bytes().ok_or_eyre("the record size overflows")?;
+            let mut tight = OutcomeReader {
+                max_bytes: size,
+                ..reader.clone()
+            };
+            let fits = proof(tight.prove(&batch(&aborted)?, WAIT).await?);
+            assert_eq!(fits, Proof::Aborted(records(&aborted)), "at the limit");
+            tight.max_bytes = size - 1;
+            let result = tight.prove(&batch(&aborted)?, WAIT).await;
+            assert!(
+                matches!(result, Err(OutcomeError::Oversized { .. })),
+                "one byte over the limit: {result:?}"
+            );
             Ok(())
         },
     )
     .await
+}
+
+/// The proof that `outcome` shows, with the records of a replay.
+fn proof(outcome: Outcome) -> Proof {
+    match outcome {
+        Outcome::Committed => Proof::Committed,
+        Outcome::Aborted(replay) => Proof::Aborted(replay.records().to_vec()),
+        Outcome::Unresolved => Proof::Unresolved,
+    }
 }
 
 /// Writes `batch` in one transaction, ends it, and checks the proof.
@@ -295,12 +320,12 @@ fn proves_batch(case: Batch) -> Result<bool> {
         let written = transaction.send(sent).await?;
         let expected = if case.commit {
             transaction.commit().await?;
-            Outcome::Committed
+            Proof::Committed
         } else {
             transaction.abort().await?;
-            Outcome::Aborted(records(&written))
+            Proof::Aborted(records(&written))
         };
-        Ok(reader()?.prove(&batch(&written)?, &ids(), WAIT).await? == expected)
+        Ok(proof(reader()?.prove(&batch(&written)?, WAIT).await?) == expected)
     })
 }
 
@@ -348,21 +373,35 @@ fn records(written: &[Written]) -> Vec<RawRecord> {
         .collect()
 }
 
+/// A reader whose broker holds each fetch for 500 ms, because the fetch
+/// asks for more bytes than the partition has.
+fn held_reader() -> Result<OutcomeReader> {
+    let mut reader = reader()?;
+    reader
+        .client
+        .set("fetch.min.bytes", "100000000")
+        .set("fetch.wait.max.ms", "500");
+    Ok(reader)
+}
+
 /// A reader for the local broker.
 fn reader() -> Result<OutcomeReader> {
-    Ok(OutcomeReader::new(&LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
-        group_id: "prosody-test".to_owned(),
-        rack: None,
-        connections_max_idle: None,
-        max_permits: 1,
-        cache_size: 1,
-        cassandra_ttl: Duration::from_hours(1),
-        seek_timeout: Duration::from_secs(5),
-        discard_threshold: 0,
-        message_spans: SpanRelation::default(),
-        responder: None,
-    })?)
+    Ok(OutcomeReader::new(
+        &LoaderConfiguration {
+            bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+            group_id: "prosody-test".to_owned(),
+            rack: None,
+            connections_max_idle: None,
+            max_permits: 1,
+            cache_size: 1,
+            cassandra_ttl: Duration::from_hours(1),
+            seek_timeout: Duration::from_secs(5),
+            discard_threshold: 0,
+            message_spans: SpanRelation::default(),
+            responder: None,
+        },
+        Limits::DEFAULT,
+    )?)
 }
 
 /// The fresh low and high watermarks of the full log of `partition`. A

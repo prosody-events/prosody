@@ -34,10 +34,12 @@ mod kafka;
 mod memory;
 mod tiered;
 
-pub(crate) use kafka::{At, Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Targets};
 pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
     LoaderConfiguration,
+};
+pub(crate) use kafka::{
+    Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Replay, Targets,
 };
 pub use memory::{MemoryLoader, MemoryLoaderError};
 

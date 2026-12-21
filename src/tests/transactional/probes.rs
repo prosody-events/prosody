@@ -6,7 +6,7 @@ use super::broker::Owner;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::coordinator::{Completes, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
-use crate::decision::store::{DecisionStore, MemoryDecisionStore};
+use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use bytes::Bytes;
@@ -74,7 +74,7 @@ impl Decisions {
 impl DecisionStore for Decisions {
     type Error = Lost;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Lost> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Lost> {
         self.inner.read(key).await.map_err(|never| match never {})
     }
 

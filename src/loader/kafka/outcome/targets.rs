@@ -1,10 +1,9 @@
 //! The saved outputs of a decision, grouped by destination partition.
 
-use super::{At, OutcomeError, Reason, TopicIds};
-use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint, SegmentKey};
+use super::{At, OutcomeError, Reason};
+use crate::decision::{BatchId, Decision, Output, RecordFingerprint, SegmentKey};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Partition, Topic};
-use futures::future::try_join_all;
 
 /// One saved output at its slot: its index in the outputs of the decision,
 /// in run order and then call order.
@@ -45,8 +44,6 @@ pub(crate) struct Targets {
     deadline: CompactDateTime,
     /// The coordinates of the first output.
     first: At,
-    /// Each distinct destination, with the coordinates of its first output.
-    destinations: Vec<(Destination, At)>,
     partitions: Vec<PartitionTargets>,
     slots: usize,
 }
@@ -63,16 +60,7 @@ impl Targets {
             .collect();
         let slots = outputs.len();
 
-        let mut destinations: Vec<(Destination, At)> = Vec::new();
-        for (_, output) in &outputs {
-            if destinations
-                .iter()
-                .all(|(destination, _)| destination.name != output.destination.name)
-            {
-                destinations.push((output.destination, at(output)));
-            }
-        }
-        let &(_, first) = destinations.first()?;
+        let first = outputs.first().map(|&(_, output)| at(output))?;
 
         outputs.sort_by(|(_, a), (_, b)| {
             (a.destination.name.as_ref(), a.partition, a.offset).cmp(&(
@@ -110,7 +98,6 @@ impl Targets {
             batch: decision.batch(),
             deadline: decision.deadline(),
             first,
-            destinations,
             partitions,
             slots,
         })
@@ -126,8 +113,23 @@ impl Targets {
         self.slots
     }
 
+    /// The coordinates and the record fingerprint of each output, in slot
+    /// order, for a test prover.
+    #[cfg(test)]
+    pub(crate) fn outputs(&self) -> Vec<(At, RecordFingerprint)> {
+        let mut outputs: Vec<_> = (self.partitions.iter())
+            .flat_map(|partition| &partition.targets)
+            .map(|target| (target.slot, target.at, target.record))
+            .collect();
+        outputs.sort_unstable_by_key(|&(slot, ..)| slot);
+        outputs
+            .into_iter()
+            .map(|(_, at, record)| (at, record))
+            .collect()
+    }
+
     /// The error that stops the proof for `reason` at `at`.
-    pub(super) fn stop(&self, reason: Reason, at: At) -> OutcomeError {
+    pub(crate) fn stop(&self, reason: Reason, at: At) -> OutcomeError {
         OutcomeError::Stopped {
             segment: self.segment,
             batch: self.batch,
@@ -136,28 +138,24 @@ impl Targets {
         }
     }
 
-    /// Checks that the recovery deadline has not passed and that each
-    /// destination keeps its Kafka id.
+    /// The error for records that pass `max_bytes` at `at`.
+    pub(super) fn oversized(&self, at: At, max_bytes: usize) -> OutcomeError {
+        OutcomeError::Oversized {
+            segment: self.segment,
+            batch: self.batch,
+            at,
+            max_bytes,
+        }
+    }
+
+    /// Checks that the recovery deadline has not passed.
     ///
     /// # Errors
     ///
-    /// Returns [`Reason::Expired`] or [`Reason::TopicChanged`], or the error
-    /// of an id lookup.
-    pub(super) async fn check<I: TopicIds>(&self, ids: &I) -> Result<(), OutcomeError> {
+    /// Returns [`Reason::Expired`], or an error when the clock is invalid.
+    pub(super) fn check(&self) -> Result<(), OutcomeError> {
         if CompactDateTime::now()? >= self.deadline {
             return Err(self.stop(Reason::Expired, self.first));
-        }
-
-        let current = try_join_all(
-            self.destinations
-                .iter()
-                .map(|(destination, _)| ids.current(destination.name)),
-        )
-        .await?;
-        for ((destination, at), id) in self.destinations.iter().zip(current) {
-            if id != Some(destination.id) {
-                return Err(self.stop(Reason::TopicChanged, *at));
-            }
         }
         Ok(())
     }

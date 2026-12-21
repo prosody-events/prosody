@@ -249,6 +249,7 @@ impl StoredSegment {
     }
 
     /// The version of the segment.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn version(&self) -> SegmentVersion {
         self.segment.version

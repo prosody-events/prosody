@@ -84,8 +84,7 @@ async fn test_concurrent_migration_lock_safety() -> Result<()> {
             let session = Box::pin(create_test_session()).await?;
             let migrator = CassandraMigrator::new(&session, &keyspace_clone).await?;
 
-            // Each migrator attempts to run migrations - this is where the
-            // locking happens
+            // Each migrator attempts to run migrations - this is where the locking happens
             let result = migrator.migrate().await;
 
             Ok((i, result))

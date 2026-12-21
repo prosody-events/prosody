@@ -6,11 +6,12 @@ use super::super::dispatch::{Dispatch, EVENT, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::oracle::expect;
 use super::super::probes::Decisions;
-use super::{Crash, Gated, VERSION, recover, stop_at};
+use super::{Crash, Gated, VERSION, recover, stop_at, triggers};
 use crate::decision::Decision;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
-use crate::decision::store::DecisionStore;
+use crate::decision::store::{DecisionStore, Stored};
 use crate::test_util::TEST_RUNTIME;
+use crate::timers::store::SegmentVersion;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure};
@@ -39,7 +40,7 @@ fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
         drop((&mut dispatch.handle).await);
 
         let segment = dispatch.segment;
-        let Some(saved) = dispatch.decisions.read(segment).await? else {
+        let Stored::Value(saved) = dispatch.decisions.read(segment).await? else {
             bail!("the first owner saved no decision");
         };
         stops(&dispatch, &owner, &saved).await?;
@@ -107,11 +108,15 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
             "limits",
             Some(wider(saved)?),
             VERSION,
-            "more than the limit of 65536",
+            "Raise max_transactional_sends_per_call to at least 2100",
         ),
     ];
     for (case, row, version, reason) in rows {
-        let store = Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT);
+        // On V6 a missing row is lost evidence, never a new segment.
+        let store = Gated {
+            triggers: triggers(SegmentVersion::V6),
+            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+        };
         if let Some(row) = &row {
             store.inner.write(segment, row.clone()).await?;
         }
@@ -130,6 +135,7 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
             "{case}: the stopped recovery wrote the row {writes} times"
         );
         let kept = store.inner.read(segment).await?;
+        let row = row.map_or(Stored::Missing, Stored::Value);
         ensure!(kept == row, "{case}: the stopped recovery changed the row");
     }
     Ok(())

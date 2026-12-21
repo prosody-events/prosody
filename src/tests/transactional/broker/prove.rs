@@ -1,47 +1,28 @@
 //! The proof of the Kafka outcome of a decision from the log of the broker.
 
 use super::{Broker, State};
-use crate::decision::{Decision, RecordFingerprint, SegmentKey};
-use crate::loader::{At, Outcome, OutcomeError, RawRecord, Reason};
+use crate::decision::RecordFingerprint;
+use crate::loader::{Outcome, OutcomeError, RawRecord, Reason, Replay, Targets};
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::recovery::Prove;
 use std::str::from_utf8;
+use std::sync::Arc;
+use std::time::Duration;
 
-/// The outcome of `decision` in the log of `broker` now.
-fn outcome(
-    broker: &Broker,
-    segment: SegmentKey,
-    decision: &Decision,
-) -> Result<Outcome, OutcomeError> {
+/// The outcome of the outputs of `targets` in the log of `broker` now.
+fn outcome(broker: &Broker, targets: &Targets) -> Result<Proof, OutcomeError> {
     let entries = broker.log.entries.lock();
-    let stop = |reason, at| OutcomeError::Stopped {
-        segment,
-        batch: decision.batch(),
-        reason,
-        at,
-    };
+    let outputs = targets.outputs();
     let (mut committed, mut aborted, mut open) = (0_usize, Vec::new(), false);
-    let mut first = None;
-    let outputs: Vec<_> = decision
-        .runs()
-        .iter()
-        .flat_map(|run| &run.outputs)
-        .collect();
-    for output in &outputs {
-        let at = At {
-            topic: output.destination.name,
-            partition: output.partition,
-            offset: output.offset,
-        };
-        first.get_or_insert(at);
+    for &(at, record) in &outputs {
         let Some(entry) = entries.iter().find(|entry| {
             (entry.raw.topic, entry.raw.partition, entry.offset)
                 == (at.topic, at.partition, at.offset)
         }) else {
-            return Err(stop(Reason::Missing, at));
+            return Err(targets.stop(Reason::Missing, at));
         };
-        if fingerprint(&entry.raw) != Some(output.record) {
-            return Err(stop(Reason::Mismatch, at));
+        if fingerprint(&entry.raw) != Some(record) {
+            return Err(targets.stop(Reason::Mismatch, at));
         }
         match entry.state {
             State::Open => open = true,
@@ -49,36 +30,55 @@ fn outcome(
             State::Aborted => aborted.push(entry.raw.clone()),
         }
     }
-    match first {
-        _ if open => Ok(Outcome::Unresolved),
-        _ if aborted.len() == outputs.len() => Ok(Outcome::Aborted(aborted)),
-        _ if committed == outputs.len() => Ok(Outcome::Committed),
-        Some(at) => Err(stop(Reason::Mixed, at)),
-        None => Ok(Outcome::Aborted(aborted)),
+    match outputs.first() {
+        _ if open => Ok(Proof::Unresolved),
+        _ if aborted.len() == outputs.len() => Ok(Proof::Aborted(aborted)),
+        _ if committed == outputs.len() => Ok(Proof::Committed),
+        Some(&(at, _)) => Err(targets.stop(Reason::Mixed, at)),
+        None => Err(OutcomeError::Closed),
     }
 }
 
+/// The result of one proof, before an abort takes its permit.
+enum Proof {
+    Committed,
+    Aborted(Vec<RawRecord>),
+    Unresolved,
+}
+
 impl Prove for Broker {
-    /// Answers from the log now. A proof that finds an open transaction waits
-    /// for the next change of a transaction state before it returns
-    /// [`Outcome::Unresolved`], as a real proof waits for its reads.
+    /// Answers from the log now, under one of the proof permits of the
+    /// broker. A replay keeps its permit. A proof that finds an open
+    /// transaction waits for the next change of a transaction state before
+    /// it returns [`Outcome::Unresolved`], as a real proof waits for its
+    /// reads.
     async fn prove(
         &self,
-        segment: SegmentKey,
-        decision: &Decision,
+        targets: &Arc<Targets>,
+        _wait: Duration,
     ) -> Result<Outcome, OutcomeError> {
+        let permit = (self.log.permits.0.clone())
+            .acquire_owned()
+            .await
+            .map_err(|_| OutcomeError::Closed)?;
         let mut changes = self.log.changes.subscribe();
-        let outcome = outcome(self, segment, decision);
-        let unresolved = matches!(outcome, Ok(Outcome::Unresolved));
+        let proof = outcome(self, targets);
+        let unresolved = matches!(proof, Ok(Proof::Unresolved));
         self.log.proofs.send_modify(|proofs| {
             proofs.total += 1;
             proofs.unresolved += usize::from(unresolved);
         });
         if unresolved {
+            drop(permit);
             // The sender lives in the log, so the wait ends at a change.
             drop(changes.changed().await);
+            return Ok(Outcome::Unresolved);
         }
-        outcome
+        Ok(match proof? {
+            Proof::Committed => Outcome::Committed,
+            Proof::Aborted(records) => Outcome::Aborted(Replay::new(records, permit)),
+            Proof::Unresolved => Outcome::Unresolved,
+        })
     }
 }
 

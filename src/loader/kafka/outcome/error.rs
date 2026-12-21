@@ -31,8 +31,6 @@ pub(crate) enum Reason {
     Mismatch,
     /// No record exists at a saved offset in the uncommitted log.
     Missing,
-    /// A destination topic has another Kafka id, or no longer exists.
-    TopicChanged,
     /// The log no longer holds a saved offset. Kafka deleted it, or the log
     /// ends before it.
     Truncated,
@@ -58,6 +56,24 @@ pub(crate) enum OutcomeError {
         reason: Reason,
         /// The output where the proof stopped.
         at: At,
+    },
+
+    /// The aborted records of the batch exceed the call byte limit of the
+    /// client. The decision stays. A client with a higher limit can recover
+    /// the batch.
+    #[error(
+        "the aborted records of transactional batch {batch:?} of segment {segment:?} exceed the \
+         call byte limit of {max_bytes} bytes at {at}. Prosody keeps the decision and tries again"
+    )]
+    Oversized {
+        /// The segment of the decision.
+        segment: SegmentKey,
+        /// The batch of the decision.
+        batch: BatchId,
+        /// The output whose record passed the limit.
+        at: At,
+        /// The call byte limit of the client.
+        max_bytes: usize,
     },
 
     /// A Kafka request failed.
@@ -93,7 +109,6 @@ impl Display for Reason {
             Self::Mixed => "some outputs committed and others did not",
             Self::Mismatch => "the record at the saved offset has another identity",
             Self::Missing => "no record exists at the saved offset",
-            Self::TopicChanged => "the topic has another Kafka id or no longer exists",
             Self::Truncated => "the log no longer holds the saved offset",
             Self::Expired => "the recovery deadline passed",
         })
@@ -106,7 +121,7 @@ impl ClassifyError for OutcomeError {
             Self::Stopped { .. } => ErrorCategory::Permanent,
             Self::Kafka(error) => error.classify_error(),
             Self::Clock(error) => error.classify_error(),
-            Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
+            Self::Oversized { .. } | Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
             Self::Hostname(_) => ErrorCategory::Terminal,
         }
     }
