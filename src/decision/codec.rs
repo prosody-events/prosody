@@ -182,11 +182,22 @@ impl Decision {
         size(&self.version, destinations, runs)
     }
 
-    /// Checks that the decision of one planned run fits `limits`. The run
-    /// takes `run` bytes before its `records` outputs, per
-    /// [`Run::planned_len`]. Its outputs go to the distinct `destinations`,
-    /// and its dedup ids have the version `version`. A prepare checks it
-    /// before it reserves capacity.
+    /// The size of the decision of one planned run. The run takes `run`
+    /// bytes before its `records` outputs, per [`Run::planned_len`]. Its
+    /// outputs go to the distinct `destinations`, and its dedup ids have the
+    /// version `version`.
+    pub(crate) fn planned_len(
+        version: &str,
+        destinations: &[Destination],
+        run: usize,
+        records: usize,
+    ) -> usize {
+        size(version, destinations, run + OUTPUT * records)
+    }
+
+    /// Checks that the decision of one planned run fits `limits`, with the
+    /// arguments of [`Self::planned_len`]. A prepare checks it before it
+    /// reserves capacity.
     ///
     /// # Errors
     ///
@@ -198,8 +209,8 @@ impl Decision {
         records: usize,
         limits: Limits,
     ) -> Result<(), OverLimit> {
-        let run = run + OUTPUT * records;
-        check_limits(size(version, destinations, run), records, limits)
+        let len = Self::planned_len(version, destinations, run, records);
+        check_limits(len, records, limits)
     }
 }
 

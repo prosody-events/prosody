@@ -1,0 +1,290 @@
+//! One batch of a source partition: the members that share its Kafka
+//! transaction and its decision.
+//!
+//! A member is the held sends of one key run or of one context commit. Each
+//! member reports its steps in its own entry. The task of the batch reports
+//! the progress of the batch to every member.
+
+use super::error::PartitionError;
+use crate::batch::Sends;
+use crate::coordinator::Undecided;
+use crate::decision::Run;
+use crate::producer::transaction::Reservation;
+use parking_lot::Mutex;
+use smallvec::{SmallVec, smallvec};
+use std::sync::Arc;
+use tokio::sync::{Notify, watch};
+
+/// The members that a batch holds without a heap allocation.
+pub(super) const INLINE: usize = 4;
+
+/// The state that the task of a batch shares with its members.
+pub(super) struct Batch {
+    entries: Mutex<SmallVec<[Entry; INLINE]>>,
+    /// Wakes the task after a member reports a step. The task is the only
+    /// waiter, so a report before its wait keeps one permit.
+    changed: Notify,
+    /// The progress of the batch. Only the task sends it, so the channel
+    /// closes when the task ends.
+    progress: watch::Receiver<Progress>,
+}
+
+/// What one member reports, and what the task gives back to it.
+pub(super) struct Entry {
+    /// The held sends. The member keeps a clone, so it can join a later batch
+    /// with the same records.
+    pub(super) sends: Arc<Sends>,
+    /// The capacity of the records, until the task joins it to the lease.
+    pub(super) reservation: Option<Reservation>,
+    /// The run of the decision of the member, without its outputs. The
+    /// member sets it when it decides.
+    pub(super) run: Option<Run>,
+    /// The last step that the member reported.
+    pub(super) step: Step,
+    /// Whether the member left the batch: it aborted or dropped its handle.
+    pub(super) left: bool,
+    /// Why the batch released the member before its decision.
+    pub(super) end: Option<End>,
+}
+
+/// A step of a member, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Step {
+    Joined,
+    Decided,
+    Promoted,
+    Retired,
+}
+
+/// Why a batch released a member before its decision.
+pub(super) enum End {
+    /// Another member failed. The member joins a later batch with the same
+    /// sends, and its handler does not run again.
+    Again,
+    /// The batch failed before every record arrived, for this member.
+    Failed(Arc<PartitionError>),
+    /// The batch made no durable decision.
+    Undecided(Undecided),
+}
+
+/// The progress of a batch, as its members see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Progress {
+    /// Members join. The batch waits for its lease.
+    Open,
+    /// Every record of every member arrived.
+    Sent,
+    /// The batch ended before its decision. Each member reads its end.
+    Undone,
+    /// The decision is durable.
+    Decided,
+    /// Kafka committed the transaction.
+    Committed,
+    /// Kafka did not commit, or a member left after the decision. Recovery
+    /// owns the batch.
+    Stopped,
+    /// Every member retired or left, and the batch ended.
+    Ended,
+}
+
+/// The place of one member in its batch. When it drops before the member
+/// retired, the member leaves the batch.
+pub(super) struct Link {
+    batch: Arc<Batch>,
+    index: usize,
+}
+
+/// Why a member did not decide in its batch.
+pub(super) enum Unsettled {
+    /// Another member failed. The member joins a later batch with its run.
+    Again(Run),
+    /// The batch made no durable decision.
+    Undecided(Undecided),
+}
+
+impl Entry {
+    /// The entry of a member that joins with `sends` and `reservation`.
+    pub(super) fn new(sends: Arc<Sends>, reservation: Option<Reservation>) -> Self {
+        Self {
+            sends,
+            reservation,
+            run: None,
+            step: Step::Joined,
+            left: false,
+            end: None,
+        }
+    }
+}
+
+impl Batch {
+    /// A batch whose first member is `entry`, and the sender of its
+    /// progress for its task.
+    pub(super) fn new(entry: Entry) -> (Arc<Self>, watch::Sender<Progress>) {
+        let (sender, progress) = watch::channel(Progress::Open);
+        let batch = Arc::new(Self {
+            entries: Mutex::new(smallvec![entry]),
+            changed: Notify::new(),
+            progress,
+        });
+        (batch, sender)
+    }
+
+    /// Adds `entry`, and returns its index.
+    pub(super) fn add(&self, entry: Entry) -> usize {
+        let mut entries = self.entries.lock();
+        entries.push(entry);
+        entries.len() - 1
+    }
+
+    /// Runs `f` on the entries.
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut SmallVec<[Entry; INLINE]>) -> R) -> R {
+        f(&mut self.entries.lock())
+    }
+
+    /// Waits until each member of `members` reported `step`, or one of them
+    /// left. Returns `false` when one left.
+    pub(super) async fn gather(&self, members: &[usize], step: Step) -> bool {
+        loop {
+            let reached = self.with(|entries| {
+                let mut all = true;
+                for &at in members {
+                    match entries.get(at) {
+                        Some(entry) if !entry.left => all &= entry.step >= step,
+                        _ => return Some(false),
+                    }
+                }
+                all.then_some(true)
+            });
+            if let Some(reached) = reached {
+                return reached;
+            }
+            self.changed.notified().await;
+        }
+    }
+
+    /// Ends the batch before its decision, and sends it to `progress`. Each
+    /// member of `members` that did not leave gets the end that `end` gives
+    /// its index.
+    pub(super) fn release(
+        &self,
+        progress: &watch::Sender<Progress>,
+        members: &[usize],
+        mut end: impl FnMut(usize) -> End,
+    ) {
+        self.with(|entries| {
+            for &at in members {
+                if let Some(entry) = entries.get_mut(at).filter(|entry| !entry.left) {
+                    entry.end = Some(end(at));
+                }
+            }
+        });
+        progress.send_replace(Progress::Undone);
+    }
+}
+
+impl Link {
+    /// The place of member `index` of `batch`.
+    pub(super) fn new(batch: Arc<Batch>, index: usize) -> Self {
+        Self { batch, index }
+    }
+
+    /// Applies `report` to the entry of the member, and wakes the task.
+    fn report(&self, report: impl FnOnce(&mut Entry)) {
+        self.batch.with(|entries| {
+            if let Some(entry) = entries.get_mut(self.index) {
+                report(entry);
+            }
+        });
+        self.batch.changed.notify_one();
+    }
+
+    /// Waits until the progress of the batch passes `passed`. Returns `None`
+    /// when the task ended without it.
+    async fn wait(&self, passed: impl Fn(Progress) -> bool) -> Option<Progress> {
+        let mut progress = self.batch.progress.clone();
+        let reached =
+            (progress.wait_for(|progress| passed(*progress)).await).map(|progress| *progress);
+        reached.ok()
+    }
+
+    /// Takes the end that the batch gave the member.
+    fn end(&self) -> Option<End> {
+        (self.batch).with(|entries| entries.get_mut(self.index)?.end.take())
+    }
+
+    /// Waits until every record of the batch arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns `None` when the member must join a later batch, and the
+    /// failure of the batch for this member otherwise.
+    pub(super) async fn sent(&self) -> Result<(), Option<Arc<PartitionError>>> {
+        let progress = self.wait(|progress| progress != Progress::Open).await;
+        match (progress, self.end()) {
+            (_, Some(End::Again)) => Err(None),
+            (_, Some(End::Failed(error))) => Err(Some(error)),
+            (Some(_), None) => Ok(()),
+            (None, _) | (_, Some(End::Undecided(_))) => {
+                Err(Some(Arc::new(PartitionError::Stopped)))
+            }
+        }
+    }
+
+    /// Reports the run of the member, and waits until the batch decided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unsettled`] when the batch made no decision for the member.
+    pub(super) async fn decided(&self, run: Run) -> Result<(), Unsettled> {
+        self.report(|entry| {
+            entry.run = Some(run);
+            entry.step = Step::Decided;
+        });
+        let undecided = |progress: Progress| matches!(progress, Progress::Open | Progress::Sent);
+        let progress = self.wait(|progress| !undecided(progress)).await;
+        match (progress, self.end()) {
+            (_, Some(End::Again)) => {
+                let run = (self.batch).with(|entries| entries.get_mut(self.index)?.run.take());
+                Err(run.map_or(Unsettled::Undecided(Undecided::Aborted), Unsettled::Again))
+            }
+            (_, Some(End::Undecided(undecided))) => Err(Unsettled::Undecided(undecided)),
+            (_, Some(End::Failed(_))) => Err(Unsettled::Undecided(Undecided::Aborted)),
+            (Some(_), None) => Ok(()),
+            (None, None) => Err(Unsettled::Undecided(Undecided::Lost)),
+        }
+    }
+
+    /// Reports that the member promoted its stage, and waits for the Kafka
+    /// commit of the batch. Returns whether Kafka committed.
+    pub(super) async fn committed(&self) -> bool {
+        self.report(|entry| entry.step = Step::Promoted);
+        let ended = |progress: Progress| {
+            matches!(
+                progress,
+                Progress::Committed | Progress::Stopped | Progress::Ended
+            )
+        };
+        self.wait(ended).await == Some(Progress::Committed)
+    }
+
+    /// Reports that the member recorded its dedup ids, and waits until the
+    /// batch ended.
+    pub(super) async fn retired(&self) {
+        self.report(|entry| entry.step = Step::Retired);
+        self.wait(|progress| progress == Progress::Ended).await;
+    }
+
+    /// Leaves the batch before its decision, and waits until the batch
+    /// aborted its transaction.
+    pub(super) async fn abort(&self) {
+        self.report(|entry| entry.left = true);
+        let open = |progress: Progress| matches!(progress, Progress::Open | Progress::Sent);
+        self.wait(|progress| !open(progress)).await;
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.report(|entry| entry.left |= entry.step != Step::Retired);
+    }
+}

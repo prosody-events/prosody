@@ -151,7 +151,10 @@ fn check(case: &Case) -> TestResult {
             outcome(&admitted) == expected,
             "admission gave {admitted:?}, not {expected:?}"
         );
-        if let Admission::Alone(Admitted(size)) | Admission::Join(Admitted(size)) = &admitted {
+        if let Admission::Alone(Admitted(size))
+        | Admission::Join(Admitted(size))
+        | Admission::Queue(Admitted(size)) = &admitted
+        {
             ensure!(
                 *size == run,
                 "admission changed the size {run:?} to {size:?}"
@@ -271,7 +274,7 @@ fn outcome(admission: &Admission) -> Outcome {
     match admission {
         Admission::Reject(_) => Outcome::Reject,
         Admission::Alone(_) => Outcome::Alone,
-        Admission::Queue => Outcome::Queue,
+        Admission::Queue(_) => Outcome::Queue,
         Admission::Join(_) => Outcome::Join,
     }
 }

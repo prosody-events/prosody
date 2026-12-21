@@ -132,7 +132,10 @@ impl Reservation {
     ///
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
-    pub(super) fn consume<R: Outgoing>(&mut self, records: &[R]) -> Result<(), SendError> {
+    pub(super) fn consume<'r, R: Outgoing + 'r>(
+        &mut self,
+        records: impl IntoIterator<Item = &'r R>,
+    ) -> Result<(), SendError> {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
@@ -144,8 +147,13 @@ impl Reservation {
         Ok(())
     }
 
+    /// The records and bytes that no send used yet. Before the first send,
+    /// this is the measure of the reserved records.
+    pub(crate) fn budget(&self) -> Budget {
+        self.unused
+    }
+
     /// Adds `other` to this reservation: its permits, and its unused part.
-    #[cfg(test)]
     pub(super) fn join(&mut self, other: Self) {
         let Self {
             _permits: permits,
@@ -166,14 +174,20 @@ impl Reservation {
 }
 
 /// The budget of `records`. Its bytes are those of [`Outgoing::size`].
-fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
-    Budget {
-        records: records.len(),
-        bytes: records
-            .iter()
-            .map(|record| record.size(source_system))
-            .sum(),
-    }
+fn weight<'r, R: Outgoing + 'r>(
+    records: impl IntoIterator<Item = &'r R>,
+    source_system: &str,
+) -> Budget {
+    records.into_iter().fold(
+        Budget {
+            records: 0,
+            bytes: 0,
+        },
+        |budget, record| Budget {
+            records: budget.records + 1,
+            bytes: budget.bytes + record.size(source_system),
+        },
+    )
 }
 
 /// Whether both counts of `budget` are at most those of `limit`. A

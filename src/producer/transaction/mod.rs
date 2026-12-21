@@ -18,8 +18,8 @@ use crate::coordinator::DestinationError;
 use crate::decision::limits::Budget;
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
-pub(crate) use capacity::CapacityError;
-use capacity::{Capacity, Reservation};
+use capacity::Capacity;
+pub(crate) use capacity::{CapacityError, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 #[cfg(test)]
 pub(crate) use lease::Failure;

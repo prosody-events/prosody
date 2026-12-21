@@ -1,10 +1,12 @@
 //! The failure of a prepare.
 
+use crate::batch::CallLimitError;
 use crate::coordinator::DestinationError;
 use crate::decision::InvalidDecision;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{CapacityError, LeaseError, SendError};
 use crate::timers::datetime::CompactDateTimeError;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// A failed prepare.
@@ -51,6 +53,16 @@ pub(crate) enum PartitionError {
     /// publishes nothing more until recovery finishes the batch.
     #[error("a decided batch of the partition waits for recovery")]
     Stopped,
+
+    /// The run exceeds the limits of one call. The held work refuses such a
+    /// call first, so this shows a defect.
+    #[error(transparent)]
+    Refused(CallLimitError),
+
+    /// The batch of the run failed. Every member of the batch that the
+    /// failure concerns gets the same error.
+    #[error(transparent)]
+    Shared(Arc<PartitionError>),
 }
 
 impl ClassifyError for PartitionError {
@@ -68,6 +80,7 @@ impl ClassifyError for PartitionError {
             // A call or a decision over its limits shows a limit that does not
             // match the handler. No data is corrupt, so the key retries.
             Self::Invalid(_)
+            | Self::Refused(_)
             | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Clock(_)
             | Self::Cancelled
@@ -75,6 +88,7 @@ impl ClassifyError for PartitionError {
                 ErrorCategory::Transient
             }
             Self::Send(SendError::Kafka(error)) => error.classify_error(),
+            Self::Shared(error) => error.classify_error(),
         }
     }
 }
