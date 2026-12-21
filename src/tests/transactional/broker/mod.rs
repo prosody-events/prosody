@@ -8,9 +8,11 @@
 //!
 //! A restart kills the producers of the earlier owner: their later calls
 //! change nothing, as after a crash. Their open transactions stay open until
-//! [`Broker::expire`], as until the transaction timeout of Kafka. Each owner
-//! has its own source system and its own partitioner, so a send that builds
-//! its record again from the current owner changes the record.
+//! [`Broker::expire`], as until the transaction timeout of Kafka. Another
+//! client can also join without a restart, and the producers of each client
+//! then stay alive. Each owner has its own source system and its own
+//! partitioner, so a send that builds its record again from the current owner
+//! changes the record.
 //!
 //! The broker also proves the outcome of a decision from its log, as the
 //! outcome reader does from the brokers, and [`coordinator`] builds the
@@ -57,6 +59,8 @@ pub(crate) struct Broker {
     log: Arc<Log>,
     /// The owner generation. The producers of an earlier generation are dead.
     epoch: usize,
+    /// The client of this view. It selects the partitioner.
+    client: usize,
     /// The source system of the records of this owner.
     source: Arc<str>,
 }
@@ -91,6 +95,11 @@ struct Log {
     committing: Notify,
     /// Notified when a commit applied.
     committed: Notify,
+    /// Each begin waits to read it. A test holds its write lock to stop
+    /// them.
+    hold_begins: Arc<RwLock<()>>,
+    /// Notified when a begin starts.
+    beginning: Notify,
     /// Each record that a producer enqueued, in enqueue order.
     entries: Mutex<Vec<Entry>>,
     /// The entries that a `read_committed` reader sees, in commit order.
@@ -99,6 +108,8 @@ struct Log {
     next: Mutex<[Offset; PARTITIONS]>,
     /// The current owner generation.
     epoch: AtomicUsize,
+    /// The clients so far, after the first.
+    clients: AtomicUsize,
     /// Counts each change of a transaction state, so a proof can wait.
     changes: watch::Sender<u64>,
     /// The proofs so far.
@@ -163,6 +174,7 @@ impl Broker {
                 ..Log::default()
             }),
             epoch: 0,
+            client: 0,
             source: Arc::from("owner-0"),
         }
     }
@@ -172,9 +184,20 @@ impl Broker {
     pub(super) fn restarted(&self) -> Self {
         let epoch = self.log.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
-            log: self.log.clone(),
             epoch,
-            source: Arc::from(format!("owner-{epoch}")),
+            ..self.joined()
+        }
+    }
+
+    /// The broker as another client sees it. The producers of every client
+    /// stay alive.
+    pub(super) fn joined(&self) -> Self {
+        let client = self.log.clients.fetch_add(1, Ordering::SeqCst) + 1;
+        Self {
+            log: self.log.clone(),
+            epoch: self.log.epoch.load(Ordering::SeqCst),
+            client,
+            source: Arc::from(format!("owner-{client}")),
         }
     }
 
@@ -296,6 +319,16 @@ impl Broker {
         self.log.hold_returns.clone().write_owned().await
     }
 
+    /// Stops each begin of a transaction until the guard drops.
+    pub(super) async fn hold_begins(&self) -> OwnedRwLockWriteGuard<()> {
+        self.log.hold_begins.clone().write_owned().await
+    }
+
+    /// Completes when a begin starts.
+    pub(super) async fn beginning(&self) {
+        self.log.beginning.notified().await;
+    }
+
     /// Completes when a commit starts.
     pub(super) async fn committing(&self) {
         self.log.committing.notified().await;
@@ -341,7 +374,7 @@ impl Broker {
     /// has another partitioner.
     fn partition_of(&self, key: &str) -> Partition {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
-        Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
+        Partition::try_from((hash + self.client) % PARTITIONS).unwrap_or(0)
     }
 
     /// The destination checks that the broker answers.

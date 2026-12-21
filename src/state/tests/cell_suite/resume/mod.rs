@@ -61,6 +61,8 @@ pub(crate) struct ResumeCase {
     /// The committed cells of each collection before the stage.
     base: [Vec<((u8, u8), u8)>; 2],
     /// The staged cells of the first collection. The second stages none.
+    /// Half the cases add a wide run of cells to section 0, near or past the
+    /// size of one read batch.
     writes: Vec<((u8, u8), Mutation)>,
     /// The cleared sections of each collection. The second clears one or
     /// more.
@@ -176,6 +178,13 @@ impl Arbitrary for ResumeCase {
             if !writes.iter().any(|(written, _)| *written == next.0) {
                 writes.push(next);
             }
+        }
+        // The wide run starts after the pool, so its cells are distinct.
+        if bool::arbitrary(g) {
+            let wide = CELL_BATCH.get() - 8 + usize::from(u8::arbitrary(g) % 120);
+            let cells =
+                (0..wide).map(|offset| ((0, RESUME_CELLS + offset as u8), Mutation::arbitrary(g)));
+            writes.extend(cells);
         }
         let sections = |g: &mut Gen| (0..2).filter(|_| bool::arbitrary(g)).collect::<Vec<u8>>();
         let mut second = sections(g);
