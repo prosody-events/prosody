@@ -30,7 +30,7 @@ use tracing::warn;
 
 /// The longest wait of one poll. The read checks its deadline and its
 /// positions after each poll.
-const POLL: Duration = Duration::from_millis(100);
+pub(super) const POLL: Duration = Duration::from_millis(100);
 
 /// The longest wait of one offsets request. librdkafka also uses it as the
 /// request timeout, so a shorter value can starve a slow leader. The read
@@ -46,9 +46,9 @@ type Reader = BaseConsumer<LogContext>;
 
 /// The time that the reads of one proof have. It ends at the deadline, or
 /// when the caller drops the receiver of the answer.
-struct Window<'a> {
-    deadline: Instant,
-    answer: &'a Sender<Result<Outcome, OutcomeError>>,
+pub(super) struct Window<'a> {
+    pub(super) deadline: Instant,
+    pub(super) answer: &'a Sender<Result<Outcome, OutcomeError>>,
 }
 
 /// Proves the outcome of `targets` by the deadline, on a thread of its own.
@@ -172,9 +172,8 @@ fn committed_end_passes(
 /// start, or [`KafkaOffset::End`] for the end at the isolation level of
 /// `reader`. Returns `None` when the window ends first.
 ///
-/// One request goes to each leader, for all of its partitions at once. A
-/// request that fails for a [`retried`] error proves nothing. Such an error
-/// can return at once, so the read waits one poll interval and asks again.
+/// One request goes to each leader, for all of its partitions at once. The
+/// read asks again as [`ask_again`] says.
 fn offsets(
     reader: &Reader,
     targets: &Targets,
@@ -186,16 +185,38 @@ fn offsets(
         query.add_partition_offset(partition.topic.as_ref(), partition.partition, which)?;
     }
 
+    let Some(answer) = ask_again(
+        window,
+        |timeout| reader.offsets_for_times(query.clone(), timeout),
+        sleep,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(answered(targets, &answer)?))
+}
+
+/// Calls `request` with the time that it may wait, until it answers or the
+/// window ends. Returns `None` when the window ends first.
+///
+/// A request that fails for a [`retried`] error proves nothing. Such an error
+/// can return at once, so `wait` runs for one poll interval before the next
+/// request.
+pub(super) fn ask_again<T>(
+    window: &Window,
+    mut request: impl FnMut(Duration) -> Result<T, KafkaError>,
+    wait: impl Fn(Duration),
+) -> Result<Option<T>, KafkaError> {
     loop {
         let Some(left) = window.left() else {
             return Ok(None);
         };
-        match reader.offsets_for_times(query.clone(), left.min(REQUEST)) {
+        match request(left.min(REQUEST)) {
             Err(error) if retried(&error) => {
                 warn!(%error, "An outcome read asks Kafka for its offsets again.");
-                sleep(left.min(POLL));
+                wait(left.min(POLL));
             }
-            answer => return Ok(Some(answered(targets, &answer?)?)),
+            answer => return answer.map(Some),
         }
     }
 }
