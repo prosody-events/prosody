@@ -154,6 +154,13 @@ impl<F: Factory> Transactions<F> {
         self.capacity.reserve(records).await
     }
 
+    /// Waits until no reservation holds client capacity. Returns `false`
+    /// after the client stops.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) -> bool {
+        self.capacity.idle().await
+    }
+
     /// Checks through the factory that `topic` keeps each record for at
     /// least `window`. See [`Factory::verify`].
     ///

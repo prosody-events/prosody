@@ -92,6 +92,20 @@ impl Capacity {
         })
     }
 
+    /// Waits until no reservation holds any capacity. Returns `false` after
+    /// the client stops.
+    #[cfg(test)]
+    pub(super) async fn idle(&self) -> bool {
+        let (Ok(records), Ok(bytes)) = (
+            u32::try_from(self.limit.records),
+            u32::try_from(self.limit.bytes),
+        ) else {
+            return false;
+        };
+        let records = self.records.acquire_many(records).await;
+        records.is_ok() && self.bytes.acquire_many(bytes).await.is_ok()
+    }
+
     /// Stops each waiting and later reservation.
     pub(super) fn close(&self) {
         self.records.close();

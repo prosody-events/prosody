@@ -106,8 +106,9 @@ impl DecisionStore for Gated {
 ///
 /// The owner derives dedup ids with `version`, and has the producer of the
 /// mode of `store`. When `stop` completes first, the recovery stops as at a
-/// crash, and the function returns what `stop` returned. Otherwise the
-/// recovery must succeed, and the function returns `None`.
+/// crash. The function then returns what `stop` returned, and the client of
+/// the stopped recovery. Otherwise the recovery must succeed, and the
+/// function returns `None`.
 ///
 /// After a success, the function calls the hook once more, as before the
 /// next dispatch. That call must read no row, write no row and begin no
@@ -119,7 +120,7 @@ pub(super) async fn recover<H>(
     name: &str,
     version: &str,
     stop: impl Future<Output = Result<H>>,
-) -> Result<Option<H>> {
+) -> Result<Option<(H, Arc<Transactions<Broker>>)>> {
     let restarted = dispatch.fixture.restarted(name)?;
     let (_timers, timers, _shutdown) = setup_timer_manager_with_store(
         store.triggers.clone(),
@@ -142,8 +143,8 @@ pub(super) async fn recover<H>(
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
     let sending = match store.mode {
         Mode::NoProducer => Sending::NoProducer,
-        Mode::Unselected => Sending::Unselected(transactions),
-        Mode::Selected => Sending::Selected(transactions),
+        Mode::Unselected => Sending::Unselected(transactions.clone()),
+        Mode::Selected => Sending::Selected(transactions.clone()),
     };
     let recovering = Recovering::new(
         sending,
@@ -179,7 +180,9 @@ pub(super) async fn recover<H>(
     match timeout(GUARD, select(pin!(recover), pin!(stop))).await {
         Err(_) => bail!("the recovery never finished"),
         Ok(Either::Left((recovered, _))) => recovered?,
-        Ok(Either::Right((stopped, _))) => return stopped.map(Some),
+        Ok(Either::Right((stopped, _))) => {
+            return stopped.map(|held| Some((held, transactions)));
+        }
     }
 
     let cost = || {
