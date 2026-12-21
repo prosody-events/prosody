@@ -156,8 +156,6 @@ pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
 pub(crate) use set::{BatchSettings, MAX_GROUP_CAPACITY, register};
 pub use signal::CancelSignal;
-#[cfg(test)]
-pub(crate) use signal::Canceller;
 use table::Table;
 pub(crate) use tables::Tables;
 
