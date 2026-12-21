@@ -34,9 +34,9 @@ use super::{Commit, Expect, Leave, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
-use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
+use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::error::ErrorCategory;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::tests::transactional::broker::Broker;
@@ -218,6 +218,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let shared = Shared {
         timers,
         shutdown_rx: shutdown.subscribe(),
+        stop: Stop::new("test-topic".into(), 0),
     };
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
@@ -390,11 +391,12 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
     )
 }
 
-/// The timers and the shutdown signal that each owner of the partition
-/// shares.
+/// The timers, the shutdown signal and the partition stop that each owner
+/// of the partition shares.
 struct Shared {
     timers: TimerManager<Adapter>,
     shutdown_rx: watch::Receiver<ShutdownPhase>,
+    stop: Stop,
 }
 
 impl Shared {
@@ -404,6 +406,7 @@ impl Shared {
             shutdown_rx: &self.shutdown_rx,
             timer_manager: &self.timers,
             state_manager: manager,
+            stop: &self.stop,
         }
     }
 }

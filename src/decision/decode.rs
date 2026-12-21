@@ -50,8 +50,9 @@ pub(super) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Decision, Decod
     }
 
     // The smallest run has an empty key, an empty list of completed
-    // calls, a clean stage, and one output.
-    let count = take_count(buf, LEN + 1 + LEN + 1 + LEN + OUTPUT)?;
+    // calls, a clean stage, and no outputs. The shape check then rejects a
+    // run with no outputs, as construction does.
+    let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
     check_runs(count)?;
     let mut runs = Vec::with_capacity(count);
     for _ in 0..count {

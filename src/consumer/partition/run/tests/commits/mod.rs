@@ -48,6 +48,7 @@ use selected::{Log, check_commit_run};
 
 mod checkpoint;
 mod selected;
+mod split;
 mod timer;
 
 /// The topic of the records that the calls send.

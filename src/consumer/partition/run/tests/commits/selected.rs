@@ -31,7 +31,7 @@ use crate::state::tests::support::CountingCellStore;
 use crate::tests::transactional::broker::{Broker, Owner, coordinator};
 
 /// The recovery window of the coordinator, in seconds.
-const WINDOW: u32 = 600;
+pub(super) const WINDOW: u32 = 600;
 
 /// The cell store of each owner of a selected partition: the shared cells,
 /// with a poison and a count of promotions.
@@ -204,6 +204,6 @@ pub(super) fn check_commit_run(
 }
 
 /// The segment row of the partition.
-fn row() -> SegmentKey {
+pub(super) fn row() -> SegmentKey {
     SegmentKey::new(SENDS.into(), 0, "commits")
 }

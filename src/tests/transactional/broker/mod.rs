@@ -18,28 +18,29 @@
 //! commit, forbid commits for a while, and revoke the source partition.
 
 mod coordinator;
+mod producer;
 mod prove;
+mod verify;
+
+pub(crate) use producer::Producer;
 
 pub(crate) use coordinator::coordinator;
 
-use crate::batch::{EnqueueError, Record};
+use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
-use crate::producer::transaction::{Factory, Failure, Member, Ownership, SendError};
+use crate::producer::transaction::{Factory, Ownership};
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::timers::datetime::CompactDateTime;
-use crate::{Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic};
+use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
-use rdkafka::error::{KafkaError, KafkaResult};
-use std::future::Future;
-use std::mem::take;
+use rdkafka::error::KafkaResult;
+use std::future::{Future, ready};
 use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, Semaphore, watch};
-use tokio::time::sleep;
-use tracing::Span;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The partitions of each topic.
@@ -111,6 +112,7 @@ struct Log {
     proofs: watch::Sender<Proofs>,
     /// The permits of concurrent proofs. A replay keeps one until it drops.
     permits: Permits,
+    verify: verify::Verify,
 }
 
 /// The permits of concurrent proofs, as many as a real outcome reader has.
@@ -146,12 +148,6 @@ enum State {
     Open,
     Committed,
     Aborted,
-}
-
-/// A producer of the broker. It holds the entries of its open transaction.
-pub(crate) struct Producer {
-    broker: Broker,
-    open: Mutex<Vec<usize>>,
 }
 
 /// The owner of the source partition. Clones share it. It holds the
@@ -369,45 +365,10 @@ impl Broker {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
         Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
     }
-}
 
-impl Producer {
-    /// Ends the open transaction with `state`, unless the producer is dead.
-    fn end(&self, state: State) -> Result<(), Failure> {
-        if self.broker.dead() {
-            return Err(Failure::Unknown(KafkaError::Canceled));
-        }
-        let log = &self.broker.log;
-        let open = take(&mut *self.open.lock());
-        if open.is_empty() {
-            log.empty.fetch_add(1, Ordering::SeqCst);
-        }
-        {
-            let mut entries = log.entries.lock();
-            for &index in &open {
-                if let Some(entry) = entries.get_mut(index) {
-                    entry.state = state;
-                }
-            }
-        }
-        if state == State::Committed {
-            log.visible.lock().extend(open);
-        }
-        log.changes.send_modify(|changes| *changes += 1);
-        Ok(())
-    }
-
-    /// The future of the delivery of an entry at `offset` of `partition`.
-    fn delivery(
-        &self,
-        partition: Partition,
-        offset: Offset,
-    ) -> impl Future<Output = Result<(Partition, Offset), SendError>> + Send + use<> {
-        let delay = self.broker.log.delay;
-        async move {
-            sleep(delay).await;
-            Ok((partition, offset))
-        }
+    /// The destination checks that the broker answers.
+    pub(in crate::tests::transactional) fn checker(&self) -> &verify::Verify {
+        &self.log.verify
     }
 }
 
@@ -424,94 +385,13 @@ impl Factory for Broker {
     fn source_system(&self) -> &str {
         &self.source
     }
-}
 
-impl Member for Producer {
-    fn begin(&self) -> KafkaResult<()> {
-        self.broker.log.begins.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn commit(&self) -> Result<(), Failure> {
-        let log = &self.broker.log;
-        log.commits.fetch_add(1, Ordering::SeqCst);
-        if log.forbidden.load(Ordering::SeqCst) {
-            log.early.fetch_add(1, Ordering::SeqCst);
-        }
-        log.committing.notify_one();
-        if log.failing.load(Ordering::SeqCst) {
-            return Err(Failure::Unknown(KafkaError::Canceled));
-        }
-        drop(log.hold_commits.blocking_read());
-        self.end(State::Committed)?;
-        log.committed.notify_one();
-        drop(log.hold_returns.blocking_read());
-        Ok(())
-    }
-
-    fn abort(&self) -> Result<(), Failure> {
-        let log = &self.broker.log;
-        log.aborting.notify_waiters();
-        drop(log.hold.blocking_read());
-        self.end(State::Aborted)?;
-        log.aborts.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn enqueue<'a>(
-        &'a self,
-        record: &'a Record,
-        _span: &Span,
-    ) -> Result<
-        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
-        EnqueueError<SendError>,
-    > {
-        if self.broker.dead() {
-            return Err(EnqueueError::Failed(KafkaError::Canceled.into()));
-        }
-        let broker = &self.broker;
-        let mut first = broker.log.first.lock();
-        if first.is_none()
-            && let Ok(now) = CompactDateTime::now()
-        {
-            *first = Some(now);
-        }
-        drop(first);
-        let partition = broker.partition_of(&record.key);
-        let raw = RawRecord {
-            topic: record.topic,
-            partition,
-            key: Some(record.key.as_bytes().into()),
-            payload: record.payload.clone(),
-            headers: vec![
-                (
-                    SOURCE_SYSTEM_HEADER.into(),
-                    Some(broker.source.as_bytes().into()),
-                ),
-                (
-                    RECORD_ID_HEADER.into(),
-                    Some(record.id.as_str().as_bytes().into()),
-                ),
-            ],
-        };
-        let (_, offset) = broker.append(self, raw);
-        broker.log.enqueued.notify_waiters();
-        Ok(self.delivery(partition, offset))
-    }
-
-    fn resend<'a>(
-        &'a self,
-        record: &'a RawRecord,
-        _span: &Span,
-    ) -> Result<
-        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
-        EnqueueError<SendError>,
-    > {
-        if self.broker.dead() {
-            return Err(EnqueueError::Failed(KafkaError::Canceled.into()));
-        }
-        let (_, offset) = self.broker.append(self, record.clone());
-        Ok(self.delivery(record.partition, offset))
+    fn verify(
+        &self,
+        topic: Topic,
+        _: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
+        ready(self.log.verify.check(topic))
     }
 }
 

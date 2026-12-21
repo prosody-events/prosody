@@ -13,9 +13,10 @@ use std::future::{Future, ready};
 /// partition decided and did not finish. `C` is the cell store and `D` the
 /// message dedup store of the partition.
 ///
-/// The partition runs it once for each assignment, after its timer manager
-/// starts and before the admission of any key. While it runs, no event of the
-/// partition dispatches.
+/// The partition runs it after its timer manager starts and before the first
+/// admission, and no event dispatches until it returns. The partition runs it
+/// again before each later admission. A later run recovers only a batch that
+/// lost the writer of the partition, and otherwise takes no I/O.
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;

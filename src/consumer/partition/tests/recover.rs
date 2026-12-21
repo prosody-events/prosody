@@ -1,5 +1,5 @@
-//! A partition recovers its pending batch before the first admission, and a
-//! stopped recovery processes no events.
+//! A partition recovers its pending batch before each admission, and a
+//! failed recovery stops the partition.
 
 use super::*;
 use crate::state::EventRef;
@@ -12,7 +12,7 @@ use crate::timers::store::TriggerStore;
 use color_eyre::eyre::{Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 
 /// The hang guard of each wait.
@@ -22,6 +22,13 @@ const GUARD: Duration = Duration::from_secs(10);
 struct Gate {
     /// `None` holds each recovery. `Some` ends it with that result.
     outcome: watch::Sender<Option<Result<(), Stopped>>>,
+    /// The recoveries that started.
+    calls: AtomicUsize,
+    /// The number of the recovery that waits for `fail`, from 1. Zero
+    /// selects none.
+    failing: AtomicUsize,
+    /// Ends the selected recovery with [`Stopped`].
+    fail: Notify,
     /// Whether a recovery returned `Ok`.
     recovered: AtomicBool,
     /// The admissions of the partition.
@@ -116,7 +123,13 @@ impl<M: PartitionStateManager> PartitionStateManager for GatedManager<M> {
         T: TriggerStore,
     {
         let mut outcome = self.gate.outcome.subscribe();
+        let call = self.gate.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        let failing = self.gate.failing.load(Ordering::Acquire) == call;
         async move {
+            if failing {
+                self.gate.fail.notified().await;
+                return Err(Stopped);
+            }
             let result = match outcome.wait_for(Option::is_some).await {
                 Ok(result) => (*result).unwrap_or(Err(Stopped)),
                 Err(_) => Err(Stopped),
@@ -179,6 +192,9 @@ fn start_gated(
 ) {
     let gate = Arc::new(Gate {
         outcome: watch::Sender::new(None),
+        calls: AtomicUsize::new(0),
+        failing: AtomicUsize::new(0),
+        fail: Notify::new(),
         recovered: AtomicBool::new(false),
         admits: AtomicUsize::new(0),
         early: AtomicUsize::new(0),
@@ -291,6 +307,45 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
     );
     let processed = handler.inner.processed_offsets.lock().await.len();
     ensure!(processed == 0, "the partition processed {processed} events");
+    partition.shutdown().await;
+    Ok(())
+}
+
+/// A recovery that fails before an admission stops the partition, as a
+/// stopped recovery at the assignment does. The partition ends, and no later
+/// event on any key admits, runs, or commits its offset. A message of the
+/// same key that waited for the failed event releases its offset too.
+#[tokio::test]
+async fn a_failed_refill_stops_the_partition() -> Result<()> {
+    init_test_logging();
+    let (handler, mut shutdown) = signalling();
+    let (partition, records, gate) = start_gated(handler.clone());
+    let message = |offset, key| create_test_message(offset, key).map(ConsumerRecord::Message);
+
+    gate.outcome.send_replace(Some(Ok(())));
+    records.send(message(0, "a")?).await?;
+    wait_for_processed_offsets(&handler.inner, 1, GUARD).await?;
+
+    // The assignment and message 0 recovered. Message 1 waits in its
+    // recovery, so message 2 of the same key waits behind it. Message 3
+    // processes, so message 2 left the stream before the failure.
+    gate.failing.store(3, Ordering::Release);
+    records.send(message(1, "b")?).await?;
+    records.send(message(2, "b")?).await?;
+    records.send(message(3, "c")?).await?;
+    wait_for_processed_offsets(&handler.inner, 2, GUARD).await?;
+    let admits = gate.admits.load(Ordering::Acquire);
+    gate.fail.notify_one();
+    timeout(GUARD, shutdown.wait_for(|ended| *ended))
+        .await
+        .map_err(|_| eyre!("the partition kept running after its recovery failed"))??;
+
+    let later = gate.admits.load(Ordering::Acquire) - admits;
+    ensure!(later == 0, "{later} admissions started after the failure");
+    let processed = handler.inner.processed_offsets.lock().await.clone();
+    ensure!(processed == [0, 3], "the partition processed {processed:?}");
+    let watermark = partition.watermark();
+    ensure!(watermark == Some(0), "the watermark moved to {watermark:?}");
     partition.shutdown().await;
     Ok(())
 }

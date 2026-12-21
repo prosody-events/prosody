@@ -25,7 +25,7 @@ use super::method::flush_held;
 use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
-use crate::coordinator::Transactional;
+use crate::coordinator::{Plan, Transactional};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::Sender;
 use crate::state::descriptor::Registered;
@@ -245,15 +245,16 @@ impl ClassifyError for CommitWithSends {
 
 /// Flushes `sends`. A partition that sends transactionally sends them in a
 /// transaction, which settle or the whole commit then publishes. Any other
-/// partition sends them through `outbox`. `publishes` is whether a
-/// transaction can follow this flush. A `refused` flush fails before any send.
+/// partition sends them through `outbox`. `publish` names the calls that a
+/// transaction of this flush completes, and is `None` when no transaction
+/// can follow this flush. A `refused` flush fails before any send.
 async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
     refused: Option<Excess>,
     cancel: CancelSignal<'_>,
-    publishes: bool,
+    publish: Option<Plan>,
 ) -> Option<PhaseFailure<F>>
 where
     C: EventContext,
@@ -266,10 +267,14 @@ where
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
     };
-    if !publishes && lifecycle.transactional().selected() {
-        return flush_held(SEND, cancel, ready(Err(CommitWithSends))).await;
-    }
-    match lifecycle.prepare(sends, cancel) {
+    let plan = match publish {
+        Some(plan) => plan,
+        None if lifecycle.transactional().selected() => {
+            return flush_held(SEND, cancel, ready(Err(CommitWithSends))).await;
+        }
+        None => return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await,
+    };
+    match lifecycle.prepare(sends, plan, cancel) {
         Ok(prepare) => flush_held(SEND, cancel, prepare).await,
         Err(sends) => flush_held(SEND, cancel, sends.flush(outbox, cancel)).await,
     }
@@ -299,15 +304,16 @@ impl Unflushed {
     /// part with no work does not run. Returns the more severe failure. An
     /// answer that does not arrive is no failure of the flush.
     ///
-    /// `publishes` is whether a transaction can follow this flush: the end of
-    /// an attempt and a whole commit. Only then can the sends of a partition
-    /// that sends transactionally flush.
+    /// `publish` names the calls that a transaction of this flush completes.
+    /// It is `None` when no transaction can follow this flush: only the end
+    /// of an attempt and a whole commit can publish. Only then can the sends
+    /// of a partition that sends transactionally flush.
     pub(crate) async fn flush<C, O, F>(
         self,
         context: &C,
         outbox: &O,
         cancel: CancelSignal<'_>,
-        publishes: bool,
+        publish: Option<Plan>,
     ) -> Option<PhaseFailure<F>>
     where
         C: EventContext,
@@ -320,7 +326,7 @@ impl Unflushed {
             refused,
         } = self;
         let sends = (refused.is_some() || !sends.is_empty())
-            .then(|| send(context, outbox, sends, refused, cancel, publishes));
+            .then(|| send(context, outbox, sends, refused, cancel, publish));
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));

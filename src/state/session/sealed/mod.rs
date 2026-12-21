@@ -2,7 +2,7 @@ use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 #[cfg(test)]
 use crate::coordinator::Completes;
-use crate::coordinator::Transactional;
+use crate::coordinator::{Plan, Transactional};
 #[cfg(test)]
 use crate::decision::Run;
 use crate::state::TimerEventRef;
@@ -142,7 +142,8 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// Sends `sends` in a new Kafka transaction when the partition sends
     /// transactionally, and keeps the open transaction for
     /// [`Self::take_prepared`]. Returns `sends` when the partition does not
-    /// send transactionally. See [`Transactional::prepare`].
+    /// send transactionally. The transaction completes the calls of `plan`.
+    /// See [`Transactional::prepare`].
     ///
     /// # Errors
     ///
@@ -150,6 +151,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn prepare<'a>(
         &'a self,
         sends: Sends,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<
         impl Future<Output = Result<(), <Self::Transactional as Transactional>::Error>> + Send + 'a,
@@ -178,6 +180,12 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// Whether recovery owns the event. See [`Self::give_to_recovery`].
     fn recovery_owns(&self) -> bool;
+
+    /// The size in bytes of the run of a batch decision for the calls of
+    /// `plan`, without its outputs. The stage names each collection that the
+    /// attempt changed so far. A prepare sizes the decision from it.
+    #[cfg(test)]
+    fn planned_len(&self, plan: Plan) -> usize;
 
     /// The run of a batch decision for the stage result `stage`, with no
     /// outputs. Its source names the calls of `completes`. `None` when the

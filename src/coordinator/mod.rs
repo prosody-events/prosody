@@ -21,8 +21,9 @@
 //! A `read_committed` reader can see a record only after every promotion of
 //! its stage. Every other end of the attempt calls [`Transactional::abort`]
 //! and waits for it. After the decision write starts, no handler call runs for
-//! the event again. A failure then leaves the decision to recovery, and the
-//! partition publishes nothing more until the next assignment.
+//! the event again. A failure then leaves the decision to recovery. The
+//! partition recovers the batch before its next admission. When that recovery
+//! fails, the partition processes no events until its next assignment.
 
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::error::ClassifyError;
@@ -33,8 +34,12 @@ use std::error::Error;
 use std::future::{Future, Pending, pending};
 
 #[cfg(test)]
+mod destinations;
+#[cfg(test)]
 mod partition;
 mod publish;
+#[cfg(test)]
+pub(crate) use destinations::{DestinationError, describe};
 #[cfg(test)]
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
@@ -65,6 +70,25 @@ pub enum Completes<'a> {
     Commit(Option<&'a EarlierCalls>),
 }
 
+/// The calls that the transaction of a flush completes. The prepare sizes
+/// the decision of the transaction from them, before any send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// The end of an attempt completes its event and `later` messages of its
+    /// run.
+    Attempt {
+        /// The count of the later messages of the run.
+        later: usize,
+    },
+    /// A whole context commit completes the `calls` calls of a run that
+    /// returned before it. The count is zero outside a run and in its first
+    /// call.
+    Commit {
+        /// The count of the calls that returned.
+        calls: usize,
+    },
+}
+
 /// The transactional sends of one source partition.
 ///
 /// The state backend of a partition supplies it. `()` never sends
@@ -81,7 +105,8 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// A batch whose decision is durable and whose transaction is open.
     /// Dropping it schedules an abort and keeps the decision for recovery.
-    /// The partition then stops: each later prepare fails `Terminal`.
+    /// Each later prepare then fails `Terminal` until the recovery before the
+    /// next admission finishes the batch.
     type Decided: Send + 'static;
 
     /// A decided batch whose transaction committed. Dropping it keeps the
@@ -100,22 +125,27 @@ pub trait Transactional: Clone + Send + Sync + 'static {
         self.call_limit().is_some()
     }
 
-    /// Sends `sends` in a new transaction when the source partition sends
-    /// transactionally. Returns `sends` when it does not.
+    /// Sends `sends` of `session` in a new transaction when the source
+    /// partition sends transactionally. Returns `sends` when it does not.
+    /// The transaction completes the calls of `plan`.
     ///
-    /// The future reserves capacity for the records and leases a producer.
-    /// It reads the clock for the recovery deadline before the first enqueue,
-    /// and then waits for each delivery. It stops when `cancel` fires. A
-    /// failed prepare aborts its transaction, so no part of it commits.
+    /// The future first sizes the decision of the transaction. It then
+    /// reserves capacity for the records and leases a producer. It reads the
+    /// clock for the recovery deadline before the first enqueue, and then
+    /// waits for each delivery. It stops when `cancel` fires. A failed
+    /// prepare aborts its transaction, so no part of it commits.
     ///
     /// # Errors
     ///
     /// The future returns [`Self::Error`] when the partition stopped, the
-    /// records break a batch limit or do not fit, the lease fails, a record
-    /// fails, or `cancel` stops it. The first two fail before any send.
-    fn prepare<'a>(
+    /// decision breaks a batch limit, the records do not fit, the lease
+    /// fails, a record fails, or `cancel` stops it. The first three fail
+    /// before any send.
+    fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
+        session: &'a L,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Self::Prepared, Self::Error>> + Send + 'a, Sends>;
 
@@ -177,9 +207,11 @@ impl Transactional for () {
         None
     }
 
-    fn prepare<'a>(
+    fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
+        _session: &'a L,
+        _plan: Plan,
         _cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Infallible, Infallible>> + Send + 'a, Sends> {
         Err::<Pending<_>, _>(sends)

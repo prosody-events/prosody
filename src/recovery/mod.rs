@@ -40,7 +40,6 @@ use crate::state::store::CellStore;
 use crate::timers::store::{SegmentVersion, TriggerStore};
 use std::error::Error;
 use std::future::Future;
-use std::mem::replace;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -56,6 +55,13 @@ pub(crate) use partition::{Recovering, Sending};
 /// The longest read of one proof. A proof without complete evidence then
 /// returns, and recovery proves again.
 const WAIT: Duration = Duration::from_secs(5);
+
+const VERIFY: Step<'static> = Step {
+    action: "check a destination topic of a decided batch",
+    key: None,
+    collection: None,
+    on_rejection: "Prosody keeps the decision, sends nothing, and checks again.",
+};
 
 const RAISE: Step<'static> = Step {
     action: "raise the timer segment version of a partition to version 6",
@@ -91,8 +97,11 @@ const RESEND: Step<'static> = Step {
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {
     /// Proves the outcome of the transaction of `targets`, the outputs of a
-    /// decision. Every valid decision has an output, so `targets` is never
-    /// empty. The proof uses no producer, and reads for up to `wait`.
+    /// decision. The proof uses no producer, and reads for up to `wait`.
+    ///
+    /// `targets` is never empty. A valid decision always has an output, so a
+    /// decision without one is corrupt data. Recovery then stops before any
+    /// proof and keeps the row. It never takes such a decision as aborted.
     ///
     /// [`Outcome::Aborted`] holds one record for each output, in run order
     /// and then call order. Its replay keeps a proof permit until it drops.
@@ -217,6 +226,16 @@ where
             };
             self.keyed.finish(decision.runs(), &alert, lost).await?;
 
+            // Each destination must keep the records of the resend for the
+            // recovery window. The check bypasses the cache of the client.
+            let window = self.settings.window.into();
+            for destination in decision.destinations() {
+                let check = || transactions.verify(destination.name, window);
+                if !retry_until_done(&alert, lost, VERIFY, check).await {
+                    return Err(RecoveryError::Revoked);
+                }
+            }
+
             // The replay keeps its proof permit until the resend commits or
             // fails, so the copies of its records stay within the bound.
             let records = replay.records();
@@ -286,9 +305,9 @@ where
             let mut coordinates = Vec::with_capacity(records.len());
             match lease.send(records, |placed| coordinates.push(placed)).await {
                 Ok(lease) => Ok((lease, coordinates)),
-                Err(mut failed) => {
-                    let error = replace(&mut failed.error, SendError::Unreserved);
-                    if let Err(abort) = failed.abort().await {
+                Err(failed) => {
+                    let (error, aborted) = failed.abort().await;
+                    if let Err(abort) = aborted {
                         warn!(%abort, "Kafka did not confirm the abort of a resend.");
                     }
                     Err(ResendError::Send(error))
